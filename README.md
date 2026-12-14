@@ -1,23 +1,40 @@
 # GRAI for Java
 
-Understand Java code with your AI assistant.
+GRAI maps Java declarations, callers and tests to the files and lines that define them. It stores Markdown maps under `.grai/src/` and a searchable graph in `.grai/index.db`. The Rust MCP server and Java analyzer run on your Mac. Answers can include source snippets shared with your assistant. Check inferred paths against the code.
 
-GRAI builds local Markdown maps and a searchable static Java graph. Use the same graph from a terminal, a Codex plugin or a Claude Desktop extension. The pilot runs on macOS. Start with the five files in [examples/shop](examples/shop) and ask which tests might depend on `Checkout.reserve`.
+## Install with your AI assistant
 
-## Build and try it
+Install GRAI once, then choose a project in chat. The current build targets macOS and requires a full JDK 21+. The first installation builds from source with Git, Apple command line tools, Maven, Rust 1.91+ with Cargo and Python 3.10+. See [prerequisites and manual installation](INSTALL.md).
 
-Run these commands from the GRAI repository root. A full JDK 21 or newer, Maven, Rust 1.91 or newer with Cargo, Apple's command line tools and Python 3.10+ are required to build locally. The initial build needs access to dependency registries unless the Maven and Cargo caches are populated. The build script can also use a Rust installation in `target/toolchain/{cargo,rustup}`. The packaged runtime needs the JDK. Its macOS launcher selects the default JDK through `/usr/libexec/java_home`.
+**In Codex**, send these two messages in order. The first adds the standalone [installer skill](.agents/skills/grai-install/SKILL.md). If you already opened this repository in Codex, skip the first message.
+
+```text
+$skill-installer Install https://github.com/gaterook/grai/tree/main/.agents/skills/grai-install
+```
+
+```text
+$grai-install Install GRAI in Codex and verify it.
+```
+
+**In another local AI IDE**, open a clone of this repository and ask the agent to use `.agents/skills/grai-install/SKILL.md` to set up GRAI for that editor. See [Claude Code](INSTALL.md#claude-code), [Claude Desktop](INSTALL.md#claude-desktop) or [Cursor and other MCP editors](INSTALL.md#cursor-and-other-mcp-editors). Claude Desktop requires approval of the local extension in Settings.
+
+## First analysis
+
+In a new Codex chat, open your Java repository and send **`$grai:analyze`**. Check the proposed folder and approve it in macOS. From a subdirectory, GRAI selects the nearest Git checkout. Use `$grai:analyze /absolute/project/path` to switch projects or limit analysis to a single module, including a folder outside Git.
+
+Ask `$grai:explore Which tests call this method? Include file and line references.` In other MCP clients ask for `grai_analyze` in ordinary chat, then ask the same question. Use `index_status` to check the active project and `grai_close` to stop watching it. Installation alone never indexes a project.
+
+## Build and install manually
 
 ```sh
+git clone https://github.com/gaterook/grai.git
+cd grai
 ./build.sh
 ```
 
-This builds the Rust executable and Java worker, runs their tests and produces both local packages. **Install once, then select projects from chat.** Neither package embeds a repository or scans a workspace on startup. See [installation, upgrades and removal](INSTALL.md).
+The build runs Java and Rust tests and creates `dist/grai-codex.zip` and `dist/grai.mcpb`. Follow the [Codex installation steps](INSTALL.md#codex) or [install the Claude Desktop bundle](INSTALL.md#claude-desktop). The GitHub source checkout contains the build inputs. Its root is not a ready-to-install Codex marketplace.
 
-- In Codex, run **`$grai:analyze`** without arguments. GRAI checks the chat's current working directory and walks up to the nearest Git checkout. Running from a module indexes the containing repository. A nested repository or linked worktree gets its own index.
-- Use `$grai:analyze /absolute/project/path` to select an exact folder, such as one module or a Java project outside Git. Automatic discovery stops if it finds no checkout. It never chooses a neighboring repository.
-- In Claude Desktop, ask “Run `grai_analyze` for the current repository.” When the host has no working directory, provide an absolute path or ask to choose the folder in macOS.
-- Approve the displayed folder in macOS. Ask “Which tests depend on this method?” or run another analysis to change projects. Ask for `grai_close` to disconnect. A failed switch leaves the old selection intact.
+## Try the CLI on the shop example
 
 To try the CLI independently, index the example explicitly. The two runtime files must stay together.
 

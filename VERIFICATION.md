@@ -22,6 +22,7 @@ Run from the GRAI repository root. The corpus check copies this checkout's Java 
 python3 tests/navigation.py
 python3 tests/updates.py
 python3 tests/sessions.py
+python3 tests/installation.py
 python3 tests/workspace.py
 python3 tests/host_roots.py
 python3 tests/corpus.py
@@ -45,7 +46,8 @@ The GRAI 0.2.1 check used Rust 1.100.1, Maven 3.8.1 on JDK 21, a JDK 26 runtime,
 | MCP workspace discovery | Three tests cover local roots, ambiguous or invalid responses, explicit overrides, cancellation, root changes and timeouts. |
 | Shop navigation | Seven query tools, evidence, CLI parity, expired cursors, verified source chunk assembly and identical ranking on fresh 5/1/5-worker builds. The expected result ranked first on 8 of 10 fixed questions and in the first three on all 10. |
 | Filesystem and Git | Seven integration cases cover changes with preserved timestamp and size, checkout, move/delete, stale reads, policy changes, renewed approval, writer contention, edited cards, invalid bytes, links, tampered database, directory replacement, profile restrictions, map export and A → B → A cache invalidation. |
-| Client packaging | Installed the portable marketplace in an isolated Codex profile. Verified onboarding and analysis skills and actual MCP calls via the app server. Validated and extracted the Claude MCPB archive and launched the bundled server. The original launch settings started idle and refused unconfirmed writes. Separate launches with two explicitly allowed test folders exercised discovery from a repository's source subdirectory, indexing, switching, evidence, automatic refresh, exclusion changes, watch opt-out and close. Native dialogs and model behavior were outside the automated run. |
+| Guided installation | Five offline cases cover first use, reuse, the real stdio status call, isolation from project Git settings, changed files, redirected paths and unrelated existing folders. They substitute local build outputs for Git and compilation. A separate full run built the pinned revision and registered it in a disposable Codex profile. |
+| Client packaging | Installed the portable marketplace in an isolated Codex profile. Verified onboarding and analysis skills and actual MCP calls via the app server. Validated and extracted the Claude MCPB archive and launched the bundled server. The original launch settings started idle and refused unconfirmed writes. Separate launches with two explicitly allowed test folders exercised discovery from a repository's source subdirectory, indexing, switching, evidence, automatic refresh, exclusion changes, watch opt-out and close. An isolated Claude Code 2.1.332 user profile also connected to the stdio server and removed it successfully. Native dialogs, Cursor and model behavior were outside the automated run. |
 
 ### GRAI Java corpus
 
