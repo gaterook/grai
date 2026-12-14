@@ -5,6 +5,7 @@ mod files;
 mod host_roots;
 mod markdown;
 mod mcp;
+mod progress;
 mod quick;
 mod scip;
 mod session;
@@ -54,6 +55,11 @@ enum Action {
     },
     /// Search the current Java index using plain text.
     Search { query: String },
+    /// Locate the private, auto-refreshing progress dashboard. No project scan.
+    Progress {
+        #[arg(conflicts_with = "repo")]
+        path: Option<PathBuf>,
+    },
     /// Check the local CLI and Java query worker without opening a project.
     Doctor,
     /// Start a local multi-project MCP server on stdio. Open nothing until approved.
@@ -185,6 +191,17 @@ fn run() -> Result<()> {
                 cli.text,
             );
         }
+        Action::Progress { path } => {
+            let report_data = quick::progress(path.as_deref().or(cli.repo.as_deref()))?;
+            if cli.text {
+                println!(
+                    "{}",
+                    report_data["progress_path"].as_str().unwrap_or_default()
+                );
+                return Ok(());
+            }
+            return report(report_data, false);
+        }
         Action::Doctor => return report(quick::doctor()?, cli.text),
         Action::Eval { suite } => return report(eval::run(suite)?, cli.text),
         _ => (),
@@ -307,6 +324,7 @@ fn run() -> Result<()> {
         Action::Eval { .. }
         | Action::Analyze { .. }
         | Action::Doctor
+        | Action::Progress { .. }
         | Action::Search { .. }
         | Action::Mcp { .. } => unreachable!(),
         Action::Check => e.status(true)?,

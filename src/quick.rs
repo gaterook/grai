@@ -25,18 +25,72 @@ fn probe() -> Result<usize> {
     Ok(tools.len())
 }
 
+// Report counts only. Never interrupt a client or inspect another user's sessions.
+#[cfg(target_os = "macos")]
+fn stale_servers() -> Option<usize> {
+    let codex = env::var_os("CODEX_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| Path::new(&h).join(".codex")))?;
+    let cache = codex.join("plugins/cache/grai-local/grai");
+    let uid = rustix::process::getuid().as_raw().to_string();
+    let output = std::process::Command::new("/usr/sbin/lsof")
+        .env_clear()
+        .args([
+            "-nP", "-a", "-c", "/^grai$/", "-u", &uid, "-d", "cwd", "-Fn",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let paths = std::str::from_utf8(&output.stdout).ok()?;
+    Some(
+        paths
+            .lines()
+            .filter_map(|line| line.strip_prefix('n'))
+            .map(Path::new)
+            .filter(|path| {
+                path.parent() == Some(cache.as_path()) && !path.join("server/grai.jar").is_file()
+            })
+            .count(),
+    )
+}
+
+pub fn progress(path: Option<&Path>) -> Result<Value> {
+    let path = match path {
+        Some(path) => path.to_path_buf(),
+        None => workspace::discover(&env::current_dir()?, &[])?,
+    };
+    let root = Root::new(&path)?;
+    let trust = Trust::for_root(&root)?;
+    let file = trust.database_path().with_file_name("progress.html");
+    let available = trust.has_progress()?;
+    Ok(json!({"project_path":root.path,"progress_path":file,"available":available}))
+}
+
 pub fn doctor() -> Result<Value> {
     // This handshake needs neither a repository nor a trust receipt.
     let result = probe();
     let mut report = json!({
         "ok":result.is_ok(), "version":env!("CARGO_PKG_VERSION"),
         "platform":env::consts::OS, "architecture":env::consts::ARCH,
+        "java_heap_mib":crate::worker::heap_mib(),
         "java_worker":if result.is_ok() {"ready"} else {"unavailable"},
         "query_tools":result.as_ref().copied().unwrap_or_default(),
         "selected":false, "indexed":false, "watching":false,
         "remote_requests":false, "model_spend_usd":0, "api_key_required":false,
         "next":"In a Java Git checkout run grai analyze --dry-run, or pass an exact directory to grai analyze."
     });
+    #[cfg(target_os = "macos")]
+    if let Some(count) = stale_servers() {
+        report["stale_cache_servers"] = json!(count);
+        if count > 0 {
+            report["restart_required"] = json!(true);
+            report["next"] = json!(
+                "Completely quit and restart Codex and any older CLI sessions. Verify the live version via index_status before analyzing."
+            );
+        }
+    }
     if let Err(err) = result {
         report["error"] = json!(err.to_string());
         report["next"] = json!(

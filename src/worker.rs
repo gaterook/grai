@@ -4,7 +4,7 @@ use std::{
     io::{BufRead, BufReader, BufWriter, Read, Write},
     path::PathBuf,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::mpsc,
+    sync::{OnceLock, mpsc},
     thread,
     time::Duration,
 };
@@ -13,6 +13,7 @@ pub struct Worker {
     child: Child,
     input: BufWriter<ChildStdin>,
     output: BufReader<ChildStdout>,
+    _archive: Option<tempfile::NamedTempFile>,
 }
 
 fn java() -> Result<PathBuf> {
@@ -31,8 +32,40 @@ fn java() -> Result<PathBuf> {
         .unwrap_or_else(|| PathBuf::from("/usr/bin/java")))
 }
 
+fn heap_for_memory(bytes: u64) -> u32 {
+    if bytes >= (48 << 30) {
+        8192
+    } else if bytes >= (24 << 30) {
+        4096
+    } else {
+        2048
+    }
+}
+
+pub fn heap_mib() -> u32 {
+    static HEAP: OnceLock<u32> = OnceLock::new();
+    *HEAP.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        let bytes = Command::new("/usr/sbin/sysctl")
+            .env_clear()
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| std::str::from_utf8(&out.stdout).ok()?.trim().parse().ok())
+            .unwrap_or_default();
+        #[cfg(not(target_os = "macos"))]
+        let bytes = 0;
+        heap_for_memory(bytes)
+    })
+}
+
+// A plugin manager can evict or replace a package while stdio is still open.
+// Preserve this binary's matching worker before accepting any requests.
+static SERVER_JAR: OnceLock<Vec<u8>> = OnceLock::new();
+
 impl Worker {
-    pub fn start() -> Result<Self> {
+    fn bundled_jar() -> Result<PathBuf> {
         let mut jar = std::env::current_exe()?
             .canonicalize()?
             .with_file_name("grai.jar");
@@ -53,6 +86,30 @@ impl Worker {
             jar.is_file(),
             "Build grai.jar first or reinstall the complete package"
         );
+        Ok(jar)
+    }
+
+    pub fn pin_server_jar() -> Result<()> {
+        let bytes = std::fs::read(Self::bundled_jar()?).context("Cannot read bundled grai.jar")?;
+        ensure!(SERVER_JAR.set(bytes).is_ok(), "Server already initialized");
+        Ok(())
+    }
+
+    pub fn start() -> Result<Self> {
+        let archive = if let Some(bytes) = SERVER_JAR.get() {
+            let mut file = tempfile::Builder::new()
+                .prefix("grai-worker-")
+                .suffix(".jar")
+                .tempfile()?;
+            file.write_all(bytes)?;
+            Some(file)
+        } else {
+            None
+        };
+        let jar = match &archive {
+            Some(file) => file.path().to_path_buf(),
+            None => Self::bundled_jar()?,
+        };
         let mut child = Command::new(java()?)
             .current_dir("/")
             .env_clear()
@@ -60,7 +117,7 @@ impl Worker {
             .env("LANG", "en_US.UTF-8")
             .args([
                 "-XX:-UsePerfData",
-                "-Xmx2048m",
+                &format!("-Xmx{}m", heap_mib()),
                 "-Dfile.encoding=UTF-8",
                 "-Djava.awt.headless=true",
                 "-jar",
@@ -75,6 +132,7 @@ impl Worker {
             input: BufWriter::new(child.stdin.take().context("Missing worker input")?),
             output: BufReader::new(child.stdout.take().context("Missing worker output")?),
             child,
+            _archive: archive,
         })
     }
     pub fn request<T: Serialize, R: DeserializeOwned>(&mut self, msg: &T) -> Result<R> {
@@ -96,7 +154,7 @@ impl Worker {
             self.input.write_all(b"\n")?;
             self.input.flush()?;
             Ok((&mut self.output)
-                .take(512 * 1024 * 1024)
+                .take(crate::files::MAX_GRAPH as u64)
                 .read_until(b'\n', &mut buf)?)
         })?;
         ensure!(
@@ -114,5 +172,18 @@ impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn heap_defaults_conservatively_and_caps_large_hosts() {
+        assert_eq!(super::heap_for_memory(0), 2048);
+        assert_eq!(super::heap_for_memory((24 << 30) - 1), 2048);
+        assert_eq!(super::heap_for_memory(24 << 30), 4096);
+        assert_eq!(super::heap_for_memory((48 << 30) - 1), 4096);
+        assert_eq!(super::heap_for_memory(48 << 30), 8192);
+        assert_eq!(super::heap_for_memory(u64::MAX), 8192);
     }
 }

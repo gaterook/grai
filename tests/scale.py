@@ -25,6 +25,9 @@ def measure(project, options, size):
             f"package sample;\nclass C{n} {{\n  static int step(int x) {{ return {expression}; }}\n}}\n",
             encoding="utf-8")
     command = [TARGET / "grai", "--repo", project]
+    doctor = json.loads(subprocess.check_output([TARGET / "grai", "doctor"], timeout=45, **options))
+    heap = doctor["java_heap_mib"]
+    file_limit = 12_000 if heap >= 8192 else 6_000 if heap >= 4096 else 3_000
 
     def sync(*args):
         start = perf_counter()
@@ -34,8 +37,7 @@ def measure(project, options, size):
     first, cold = sync()
     assert first["files"] == size and first["threads"] == 5 and not first["skipped"]
     assert len(list((project / ".grai/src").rglob("*.java.grai"))) == size
-    if size > 3000:
-        assert "syntax_only_semantic_memory_limit" in first["limitations"]
+    assert ("syntax_only_semantic_memory_limit" in first["limitations"]) == (size > file_limit)
     unchanged, idle = sync()
     assert unchanged["unchanged"] and unchanged["maps_written"] == 0
     with session(command, options) as request:
@@ -62,9 +64,9 @@ def measure(project, options, size):
     assert update["database_path"] == unchanged["database_path"] == str(db)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
         calls = dict(conn.execute("SELECT status,count(*) FROM sites WHERE op='CALL' GROUP BY status"))
-    assert sum(calls.values()) == size - 1
+    assert calls == {("inferred" if size > file_limit else "resolved"): size - 1}, calls
     samples.sort()
-    return dict(files=size, five_worker_index_ms=cold, unchanged_ms=idle,
+    return dict(files=size, java_heap_mib=heap, five_worker_index_ms=cold, unchanged_ms=idle,
                 update_one_source_ms=change, maps_written_on_update=update["maps_written"],
                 first_mcp_query_ms=first_query, warm_samples=len(samples),
                 p50_ms=round(samples[9], 1), p95_ms=round(samples[math.ceil(len(samples) * .95)-1], 1),
@@ -75,8 +77,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--files", type=int, default=1000)
     args = parser.parse_args()
-    if not __debug__ or not 5 <= args.files <= 5000:
-        parser.error("Use assertions and between 5 and 5,000 files")
+    if not __debug__ or not 5 <= args.files <= 12_001:
+        parser.error("Use assertions and between 5 and 12,001 files")
     signal.signal(signal.SIGALRM, timeout)
     with tempfile.TemporaryDirectory(dir=TARGET, prefix="scale-") as tmp:
         root = Path(tmp).resolve()

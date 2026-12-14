@@ -62,6 +62,19 @@ class Quick(unittest.TestCase):
         self.assertIn("error", broken)
         self.assertEqual(self.files(), before)
 
+    def test_progress_locates_exact_dashboard_without_scanning(self):
+        checkout(self.project)
+        before = self.files()
+        planned = self.cli("progress")
+        self.assertFalse(planned["available"])
+        self.assertEqual(planned["project_path"],str(self.project))
+        self.assertEqual(self.files(),before)
+        report = self.cli("analyze")
+        live = self.cli("progress",self.project)
+        self.assertTrue(live["available"])
+        self.assertEqual(live["progress_path"],planned["progress_path"])
+        self.assertEqual(live["progress_path"],report["progress_path"])
+
     def test_automatic_root_preview_index_and_read_only_search(self):
         checkout(self.project)
         before = self.files()
@@ -105,6 +118,57 @@ class Quick(unittest.TestCase):
         self.assertEqual(self.cli("search", "reserve", fail=True)["error"], "source_changed")
         self.assertEqual(self.cli("analyze")["changes"]["modified"], 1)
         self.assertFalse(self.cli("search", "reserve")["results"])
+
+    def test_status_verifies_live_sources_and_database_before_using_summary(self):
+        checkout(self.project)
+        db = Path(self.cli("analyze")["database_path"])
+        record = self.home / ".grai" / f"{db.parent.name}.json"
+        original = record.read_bytes()
+        receipt = json.loads(original)
+        full = self.cli("check", cwd=self.project)
+        self.assertEqual(self.cli("status", cwd=self.project), full)
+        self.assertEqual(receipt["status_cache"]["summary"]["symbols"], full["symbols"])
+
+        # An incomplete cache, a corrupted summary and a pre-cache receipt
+        # must all fall back to the authenticated database without writing.
+        del receipt["status_cache"]["summary"]["sites"]
+        record.write_text(json.dumps(receipt))
+        self.assertEqual(self.cli("status", cwd=self.project), full)
+        receipt = json.loads(original)
+        receipt["status_cache"]["summary"]["symbols"] += 1
+        record.write_text(json.dumps(receipt))
+        self.assertEqual(self.cli("status", cwd=self.project), full)
+        del receipt["status_cache"]
+        record.write_text(json.dumps(receipt))
+        self.assertEqual(self.cli("status", cwd=self.project), full)
+        self.assertNotIn("status_cache", json.loads(record.read_text()))
+        # The verified database must still contain the selected graph.
+        mismatch = json.loads(original)
+        mismatch["source_snapshot"] = mismatch["snapshot"]
+        mismatch["snapshot"] = "0" * 64
+        record.write_text(json.dumps(mismatch))
+        self.cli("status", cwd=self.project, fail=True)
+        record.write_bytes(original)
+
+        self.source.write_text("class Inner { void book() {} }\n")
+        stale = self.cli("status", cwd=self.project)
+        self.assertTrue(stale["stale"])
+        self.assertEqual(stale["changes"], {"added": 0, "modified": 1, "removed": 0})
+        self.cli("analyze")
+        refreshed = self.cli("status", cwd=self.project)
+        self.assertEqual(refreshed["previous"], full["snapshot"])
+        self.assertEqual(refreshed, self.cli("check", cwd=self.project))
+        next_record = json.loads(record.read_text())
+        next_record["status_cache"] = json.loads(original)["status_cache"]
+        record.write_text(json.dumps(next_record))
+        self.assertEqual(self.cli("status", cwd=self.project), refreshed)
+
+        with db.open("ab") as target:
+            target.write(b"tampered")
+        corrupt = self.cli("status", cwd=self.project)
+        self.assertFalse(corrupt["indexed"])
+        self.assertNotIn("enrichment", corrupt)
+        self.cli("check", cwd=self.project, fail=True)
 
     def test_nested_checkout_and_explicit_selection(self):
         checkout(self.project)

@@ -23,7 +23,17 @@ import javax.tools.JavaFileObject;
 
 /** In-memory syntax indexing followed by optional attribution against the same source bytes. */
 final class JavaAnalyzer {
+    private static final long GIB = 1L << 30;
+
     private JavaAnalyzer() {}
+
+    // javac keeps every attributed tree live. Size the whole pass against the shared
+    // worker heap, not the number of parser threads or available RAM on the host.
+    static boolean fitsAttributionBudget(int files, long chars, long heapBytes) {
+        if (heapBytes >= 8 * GIB) return files <= 12_000 && chars <= 80_000_000L;
+        if (heapBytes >= 4 * GIB) return files <= 6_000 && chars <= 44_000_000L;
+        return files <= 3_000 && chars <= Math.min(20_000_000L, heapBytes / 64);
+    }
 
     static Analysis analyze(List<Source> files, int threads) throws IOException {
         if (threads < 1 || threads > 32) throw new IllegalArgumentException("Expected 1 to 32 Java workers.");
@@ -96,10 +106,9 @@ final class JavaAnalyzer {
         }
         var eligible = sources.stream().filter(s -> !excluded.contains(s.path())).toList();
         if (eligible.isEmpty()) return syntax.finish();
-        // Semantic attribution keeps every attributed tree live. Preserve navigation on larger
-        // inputs without exhausting the worker heap or attributing arbitrary partial batches.
+        // Preserve syntax navigation instead of attributing arbitrary partial batches.
         long chars = eligible.stream().mapToLong(s -> s.text().length()).sum();
-        if (eligible.size() > 3000 || chars > Math.min(20_000_000L, Runtime.getRuntime().maxMemory() / 64)) {
+        if (!fitsAttributionBudget(eligible.size(), chars, Runtime.getRuntime().maxMemory())) {
             syntax.limitations.add("syntax_only_semantic_memory_limit");
             return syntax.finish();
         }

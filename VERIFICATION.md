@@ -11,7 +11,7 @@ Use this build to locate declarations, inspect references, follow small call cha
 3. **Evidence.** File-scoped IDs include declaration kind and signature. An ID can change on rename. Each site has its own position, operation and resolution. Field reads/writes, constructors, references and calls stay distinct. Inferred and ambiguous edges remain distinguishable. Method references and possible interface implementations are not evidence of observed runtime calls. An implicit record accessor points to the record component.
 4. **Persistence.** A private per-checkout SQLite image under `~/.grai/db/` contains normalized lookup tables, the current serialized graph, an optional prior graph and contentless FTS5 terms. Text search indexes names, paths, summaries and prefixes of the declaration bodies (180 characters for types, 1,800 otherwise). It cannot replace an unrestricted source-text search. Rust verifies the image before deserialization. The server caches by database digest, so an A → B → A sequence cannot reuse the wrong comparison graph.
 5. **Freshness.** Hashing the files themselves works with and without Git. It avoids invoking project hooks or trusting an unchanged timestamp. Changed snapshots pay for a fresh graph to catch downstream binding changes. Independent card writes run in the same bounded worker pool and only changed cards are written. A cooperative lock serializes writers. A source rescan precedes publication. The reader verifies the receipt after traversal and rechecks the requested file for source excerpts. New edits can always arrive after verification.
-6. **Operating limits.** The desktop worker uses a 2 GiB heap limit, an isolated process environment and a five-minute request watchdog. Commands are serialized within a server. Long refreshes can delay other queries. Limits include 2 MiB per input file, 128 MiB total eligible bytes, 50,000 files, 32 MiB per card, a 768 MiB SQLite image and a 16 MiB integrity receipt. These are refusal thresholds. Memory use includes both the native process and the JVM and can exceed the size of the index several times. Projects over 3,000 eligible compilation units or 20 million Java characters can fall back to syntax-only navigation earlier than these thresholds. Select a module if attribution matters.
+6. **Operating limits.** The desktop worker uses a memory-dependent heap limit, an isolated process environment and a five-minute request watchdog. Commands are serialized within a server. Long refreshes can delay other queries. Limits include 2 MiB per input file, 128 MiB total eligible bytes, 50,000 files, 32 MiB per card, a 768 MiB SQLite image and a 16 MiB integrity receipt. These are refusal thresholds. Memory use includes both the native process and the JVM and can exceed the size of the index several times. The Mac runtime uses a 2 GiB heap cap by default, 4 GiB with at least 24 GiB physical memory, and 8 GiB with at least 48 GiB. The corresponding javac budgets are 3,000/6,000/12,000 eligible files and 20/44/80 million UTF-16 units. Exceeding either budget enables syntax-only navigation. `grai doctor` reports the selected heap cap. Select a smaller module when attribution matters.
 
 ## Reproducing the checks
 
@@ -21,6 +21,7 @@ Run from the GRAI repository root. The corpus check copies this checkout's Java 
 ./build.sh
 python3 tests/commands.py
 python3 tests/quick.py
+python3 tests/progress.py
 python3 tests/git_storage.py
 python3 tests/enrichment.py
 python3 tests/multi.py
@@ -41,7 +42,31 @@ python3 packaging/check.py --codex
 
 [INSTALL.md](INSTALL.md) gives the additional MCPB validator command. With rustfmt and Clippy installed, run `cargo fmt --check` and `cargo clippy --release --all-targets --locked -- -D warnings` from the repository root. The build already runs Maven tests and Cargo release tests. No target project compilation or cloud model request enters the measurements.
 
-## Observations on macOS arm64
+## Large-project verification
+
+GRAI 0.3.1 was exercised on a disposable [Spring Framework checkout](https://github.com/spring-projects/spring-framework/tree/0f5917c1f22796e71dfaba6b81f2afd563e2c64c) on a 64 GiB Apple Silicon Mac with JDK 26 and five workers. No Gradle task, repository hook or annotation processor ran. The optional test below writes local maps into the disposable checkout. Use one dedicated private home across runs. The sample assertion binds to a specific method and source span in this revision.
+
+```sh
+scratch="$(mktemp -d)"
+git clone --filter=blob:none --no-checkout https://github.com/spring-projects/spring-framework.git "$scratch/spring-framework"
+git -C "$scratch/spring-framework" checkout --detach 0f5917c1f22796e71dfaba6b81f2afd563e2c64c
+python3 -B tests/spring.py --repo "$scratch/spring-framework" --home "$scratch/home" --require-resolved
+```
+
+| Check | Result |
+| --- | --- |
+| Scope | 9,302 Java files present, 9,238 indexed in 24 top-level directories. Directory and ignore rules excluded 60 before counting. Four additional files were skipped. |
+| Static graph | 153,691 symbols and 904,343 sites. 628,364 resolved, 192,971 unresolved, 80,953 external, 769 inferred and 1,286 ambiguous. The compiler reported duplicate signatures, duplicate types and attribution errors. |
+| Publication | A cold CLI run took 162 seconds including 10,952 Markdown writes while a synthetic test also ran. The private SQLite image used about 385 MB. A later MCP selection verified the existing index in 12 seconds with zero rewritten maps. |
+| Evidence | Search ranked `StringUtils.delete` first for the scoped query. Its outgoing `replace` call matched the source bytes, line 475, the declaration ID and the offered AI task site. A separate query crossed from `spring-aop` into `spring-core`. |
+| Invalidation | A test description and site explanation were saved. A method edit changed two maps, invalidated the description and rejected the old submission. Restoring the test source restored its initial snapshot. Full source synchronization still reanalyzes the selected scope. |
+| Enrichment | One reviewed submission out of 115,359 eligible jobs changed nine 16 KiB blocks between the SQLite images. A replay accepted zero new claims. Search and graph reads still verify the worktree. The image difference measures logical changes, not physical SSD traffic. |
+| Capacity controls | On the same machine 3,001 synthetic files produced 3,000 resolved calls. The 12,001-file control surfaced the syntax-only warning with 12,000 inferred calls. |
+| Progress and upgrades | Isolated tests exercised MCP progress tokens, the sandbox resource, private dashboards and cache removal during an active session. A Chromium iframe harness exercised the widget handshake and project-scoped refresh. Actual inline rendering depends on the host. |
+
+These are local samples under concurrent load. They do not establish full project binding accuracy, host throughput or complete AI coverage. Run `grai check` and review unresolved sites before relying on the graph.
+
+## Historical observations on macOS arm64
 
 The GRAI 0.3.0 check used Rust 1.100.1, Maven 3.8.1 on JDK 21, a JDK 26 runtime, Codex CLI 0.173.0 and MCPB 2.1.2. Durations are individual local samples. Disk conditions, concurrent processes and JDK warm-up affect them.
 
@@ -86,7 +111,7 @@ Each file declares one class with one static method. Each class after the first 
 | 1,000 | 6.141 s | 0.451 s | 1.579 s | 92.0 / 108.0 ms | 999 resolved |
 | 3,001 | 21.865 s | 1.484 s | 2.540 s | 259.9 / 311.5 ms | 3,000 inferred, syntax-only |
 
-Both edits wrote two maps, the modified source card and the root index. A change to an API or to a caller can legitimately update additional cards. The syntax-only run illustrates the cost of the current semantic cutoff. Large generated projects with many overloads or long methods may behave differently.
+Both edits wrote two maps, the modified source card and the root index. A change to an API or to a caller can legitimately update additional cards. The syntax-only run illustrates the earlier 0.3.0 semantic cutoff. Large generated projects with many overloads or long methods may behave differently.
 
 ## Remaining validation and risks
 

@@ -22,6 +22,23 @@ final class JavaAnalyzerTest {
                 .orElseThrow(() -> new AssertionError("Missing " + signature + " from " + graph));
     }
 
+    @Test void attributionBudgetUsesOneHeapForAllParsers() {
+        long gib = 1L << 30;
+        assertTrue(JavaAnalyzer.fitsAttributionBudget(3_000, 20_000_000, 2 * gib));
+        assertFalse(JavaAnalyzer.fitsAttributionBudget(3_000, 20_000_001, 2 * gib));
+        assertFalse(JavaAnalyzer.fitsAttributionBudget(3_001, 1_000_000, 2 * gib));
+        assertFalse(JavaAnalyzer.fitsAttributionBudget(1, gib / 64 + 1, gib));
+        assertFalse(JavaAnalyzer.fitsAttributionBudget(2_950, 31_000_000, 4 * gib - 1));
+        assertTrue(JavaAnalyzer.fitsAttributionBudget(2_950, 31_000_000, 4 * gib));
+        assertTrue(JavaAnalyzer.fitsAttributionBudget(6_000, 44_000_000, 4 * gib));
+        assertFalse(JavaAnalyzer.fitsAttributionBudget(6_000, 44_000_001, 4 * gib));
+        assertFalse(JavaAnalyzer.fitsAttributionBudget(6_001, 1_000_000, 4 * gib));
+        assertFalse(JavaAnalyzer.fitsAttributionBudget(9_500, 50_000_000, 8 * gib - 1));
+        assertTrue(JavaAnalyzer.fitsAttributionBudget(12_000, 80_000_000, 8 * gib));
+        assertFalse(JavaAnalyzer.fitsAttributionBudget(12_000, 80_000_001, 8 * gib));
+        assertFalse(JavaAnalyzer.fitsAttributionBudget(12_001, 1_000_000, 16 * gib));
+    }
+
     @Test void overloadChangesRebindUntouchedFiles() throws IOException {
         var caller = input("module/src/p/Caller.java", "package p; class Caller { void run(){ Api.f(\"x\"); } }");
         var before = run(caller, input("Api.java", "package p; class Api { static void f(Object v) {} }"));

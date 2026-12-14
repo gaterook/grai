@@ -4,6 +4,8 @@
 from bisect import bisect_right
 from collections import Counter
 from contextlib import closing
+import ctypes
+import sys
 from hashlib import sha256
 import json
 import os
@@ -54,10 +56,33 @@ def copy_sources(project):
     return sources
 
 
+def decode_snapshot(blob):
+    """Use an independent block decoder to check the large-graph wire format."""
+    magic = b"GRAI-LZ4-1\0"
+    if not blob.startswith(magic):
+        return json.loads(blob)
+    size = int.from_bytes(blob[len(magic):len(magic) + 4], "little")
+    assert 0 < size < 768 * 1024 * 1024
+    compressed = blob[len(magic) + 4:]
+    dest = ctypes.create_string_buffer(size + 1)
+    if sys.platform == "darwin":
+        decode = ctypes.CDLL("/usr/lib/libcompression.dylib").compression_decode_buffer
+        decode.restype = ctypes.c_size_t
+        decode.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p,
+                           ctypes.c_size_t, ctypes.c_void_p, ctypes.c_int]
+        actual = decode(dest, len(dest), compressed, len(compressed), None, 0x101)  # COMPRESSION_LZ4_RAW
+    else:
+        decode = ctypes.CDLL("liblz4.so.1").LZ4_decompress_safe
+        decode.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        actual = decode(compressed, dest, len(compressed), len(dest))
+    assert actual == size
+    return json.loads(dest.raw[:size])
+
+
 def verify_graph(db, sources, status):
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
         conn.execute("PRAGMA trusted_schema=OFF")
-        snapshot = json.loads(conn.execute("SELECT graph FROM snapshots WHERE slot=0").fetchone()[0])
+        snapshot = decode_snapshot(conn.execute("SELECT graph FROM snapshots WHERE slot=0").fetchone()[0])
     assert snapshot["id"] == status["snapshot"]
     assert snapshot["hashes"] == {name: sha256(data).hexdigest() for name, data in sources.items()}
     graph = snapshot["analysis"]

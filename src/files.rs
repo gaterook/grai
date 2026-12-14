@@ -17,6 +17,7 @@ use std::{
     },
 };
 
+pub const MAX_GRAPH: usize = 768 * 1024 * 1024;
 pub const MAX_DB: usize = 768 * 1024 * 1024;
 pub const MAX_FILE: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_TOTAL: u64 = 128 * 1024 * 1024;
@@ -262,30 +263,139 @@ impl Root {
         Ok(())
     }
 
-    pub fn write(&self, path: &str, bytes: &[u8]) -> Result<()> {
-        self.verify()?;
-        let (parent, name) = self.parent(path, true)?;
-        let tmp = format!(
+    fn temp_name() -> String {
+        format!(
             ".grai-tmp-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
-        );
+        )
+    }
+
+    // Call only after exclusive creation. A colliding name must never be unlinked.
+    fn publish_temp(
+        &self,
+        parent: &File,
+        tmp: &str,
+        name: &str,
+        prepare: impl FnOnce() -> Result<File>,
+    ) -> Result<()> {
+        let result = (|| -> Result<()> {
+            let file = prepare()?;
+            file.sync_all()?;
+            self.verify()?;
+            sys::renameat(parent, tmp, parent, name)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = sys::unlinkat(parent, tmp, AtFlags::empty());
+        }
+        result
+    }
+
+    pub fn write(&self, path: &str, bytes: &[u8]) -> Result<()> {
+        self.verify()?;
+        let (parent, name) = self.parent(path, true)?;
+        let tmp = Self::temp_name();
         let mut file = File::from(sys::openat(
             &parent,
             tmp.as_str(),
             OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::from_raw_mode(0o600),
         )?);
-        let result = (|| -> Result<()> {
+        self.publish_temp(&parent, &tmp, &name, || {
             file.write_all(bytes)?;
-            file.sync_all()?;
-            sys::renameat(&parent, tmp.as_str(), &parent, name.as_str())?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = sys::unlinkat(&parent, tmp.as_str(), AtFlags::empty());
+            Ok(file)
+        })
+    }
+
+    fn check_database_file(file: &File) -> Result<()> {
+        let m = file.metadata()?;
+        ensure!(
+            m.is_file()
+                && m.uid() == rustix::process::getuid().as_raw()
+                && m.nlink() == 1
+                && m.mode() & 0o7777 == 0o600
+                && m.len() <= MAX_DB as u64,
+            "Expected a private single-link database (0600) within size limits"
+        );
+        Ok(())
+    }
+
+    /// Replace a complete SQLite image. Never patch the database visible to readers.
+    pub fn write_database(&self, bytes: &[u8]) -> Result<()> {
+        const DB: &str = "index.db";
+        const FLAGS: OFlags = OFlags::NOFOLLOW
+            .union(OFlags::NONBLOCK)
+            .union(OFlags::CLOEXEC);
+        use rustix::io::Errno;
+
+        self.verify()?;
+        ensure!(bytes.len() <= MAX_DB, "Database exceeds size limit");
+        let dir = self.dir.metadata()?;
+        ensure!(
+            dir.uid() == rustix::process::getuid().as_raw() && dir.mode() & 0o077 == 0,
+            "Expected a private database directory (0700)"
+        );
+        let source = match sys::openat(&self.dir, DB, FLAGS | OFlags::RDONLY, Mode::empty()) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::NOENT) => return self.write(DB, bytes),
+            Err(e) => return Err(e.into()),
+        };
+        Self::check_database_file(&source)?;
+        #[cfg(target_os = "macos")]
+        {
+            let tmp = Self::temp_name();
+            match sys::fclonefileat(
+                &source,
+                &self.dir,
+                tmp.as_str(),
+                sys::CloneFlags::NOOWNERCOPY,
+            ) {
+                Ok(()) => {
+                    return self.publish_temp(&self.dir, &tmp, DB, || {
+                        let clone = File::from(sys::openat(
+                            &self.dir,
+                            tmp.as_str(),
+                            FLAGS | OFlags::RDWR,
+                            Mode::empty(),
+                        )?);
+                        Self::check_database_file(&clone)?;
+                        ensure!(
+                            clone.metadata()?.ino() != source.metadata()?.ino(),
+                            "Invalid database clone"
+                        );
+                        Self::update_pages(&clone, bytes)?;
+                        Ok(clone)
+                    });
+                }
+                Err(Errno::NOTSUP | Errno::OPNOTSUPP | Errno::NOSYS | Errno::XDEV) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
-        result
+        self.write(DB, bytes)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn update_pages(file: &File, bytes: &[u8]) -> Result<usize> {
+        use std::os::unix::fs::FileExt;
+
+        const PAGE: usize = 16 * 1024;
+        let mut buffer = [0; PAGE];
+        let mut changed = 0;
+        if file.metadata()?.len() != bytes.len() as u64 {
+            file.set_len(bytes.len() as u64)?;
+        }
+        // Compare the actual clone to the full desired image, including its last partial page.
+        for (i, page) in bytes.chunks(PAGE).enumerate() {
+            let offset = (i * PAGE) as u64;
+            let before = &mut buffer[..page.len()];
+            file.read_exact_at(before, offset)?;
+            if before != page {
+                file.write_all_at(page, offset)?;
+                changed += 1;
+            }
+        }
+        Ok(changed)
     }
 
     pub fn remove_card(&self, path: &str) -> Result<()> {
@@ -386,10 +496,20 @@ impl Root {
             .iter()
             .map(|s| (s.path.clone(), s.sha256.clone()))
             .collect();
+        // Preserve existing small-project IDs. A larger compiler budget can change
+        // bindings for the same bytes, invalidating cursors and outstanding batches.
+        let bytes = files.iter().map(|f| f.text.len()).sum::<usize>();
+        let profile_id = if (bytes > 44_000_000 || files.len() > 6000)
+            && crate::worker::heap_mib() >= 8192
+        {
+            "0.3.1-xl"
+        } else if (bytes > 20_000_000 || files.len() > 3000) && crate::worker::heap_mib() >= 4096 {
+            "0.3.1-large"
+        } else {
+            "0.2.1"
+        };
         let id = digest(serde_json::to_vec(&(
-            // Change this salt when source discovery or Java binding semantics change.
-            // Descriptions are independently versioned and never change source identity.
-            "0.2.1",
+            profile_id,
             &policy,
             listing.skipped,
             &hashes,
@@ -515,6 +635,104 @@ pub(crate) fn validate(path: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    fn private_directory() -> Result<tempfile::TempDir> {
+        let dir = tempfile::tempdir()?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn database_replacement_keeps_existing_readers_and_replaces_stale_bytes() -> Result<()> {
+        let dir = private_directory()?;
+        let root = Root::new(dir.path())?;
+        let original = vec![1; 70_000];
+        root.write_database(&original)?;
+        let path = dir.path().join("index.db");
+        let mut reader = File::open(&path)?;
+        let mut next = original.clone();
+        next[35_000] = 42;
+        next.resize(91_003, 2);
+        root.write_database(&next)?;
+        let mut old = Vec::new();
+        reader.read_to_end(&mut old)?;
+        assert_eq!(old, original);
+        assert_eq!(fs::read(&path)?, next);
+        root.write_database(&next[..27_001])?;
+        assert_eq!(fs::read(&path)?, &next[..27_001]);
+        assert_eq!(path.metadata()?.mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn database_rejects_unsafe_files_and_redirected_roots() -> Result<()> {
+        let dir = private_directory()?;
+        let root = Root::new(dir.path())?;
+        let db = dir.path().join("index.db");
+        let original = dir.path().join("other");
+        root.write("other", b"untouched")?;
+        std::os::unix::fs::symlink(&original, &db)?;
+        assert!(root.write_database(b"x").is_err());
+        fs::remove_file(&db)?;
+        fs::hard_link(&original, &db)?;
+        assert!(root.write_database(b"x").is_err());
+        assert_eq!(fs::read(&original)?, b"untouched");
+        fs::remove_file(&db)?;
+        fs::create_dir(&db)?;
+        assert!(root.write_database(b"x").is_err());
+        fs::remove_dir(&db)?;
+        root.write_database(b"private")?;
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o644))?;
+        assert!(root.write_database(b"x").is_err());
+        assert_eq!(fs::read(&db)?, b"private");
+        fs::remove_file(&db)?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755))?;
+        assert!(root.write_database(b"x").is_err());
+        let nested = dir.path().join("nested");
+        fs::create_dir(&nested)?;
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o700))?;
+        let stale = Root::new(&nested)?;
+        fs::rename(&nested, dir.path().join("moved"))?;
+        fs::create_dir(&nested)?;
+        assert!(stale.write_database(b"x").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_preparation_preserves_database_and_cleans_temporary_file() -> Result<()> {
+        let dir = private_directory()?;
+        let root = Root::new(dir.path())?;
+        root.write_database(b"original")?;
+        let temp = Root::temp_name();
+        root.write(&temp, b"incomplete")?;
+        assert!(
+            root.publish_temp(&root.dir, &temp, "index.db", || bail!("interrupted"))
+                .is_err()
+        );
+        assert_eq!(fs::read(dir.path().join("index.db"))?, b"original");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn page_updates_skip_unchanged_data_and_handle_partial_boundaries() -> Result<()> {
+        let file = tempfile::tempfile()?;
+        let mut data = vec![1; 32_777];
+        assert_eq!(Root::update_pages(&file, &data)?, 3);
+        assert_eq!(Root::update_pages(&file, &data)?, 0);
+        data[16_384] = 7;
+        assert_eq!(Root::update_pages(&file, &data)?, 1);
+        data[32_776] = 8;
+        assert_eq!(Root::update_pages(&file, &data)?, 1);
+        assert_eq!(Root::update_pages(&file, &data[..32_000])?, 0);
+        assert_eq!(file.metadata()?.len(), 32_000);
+        assert_eq!(Root::update_pages(&file, &[])?, 0);
+        assert_eq!(file.metadata()?.len(), 0);
+        Ok(())
+    }
+
     #[test]
     fn no_traversal_or_redirected_output() -> Result<()> {
         let dir = tempfile::tempdir()?;

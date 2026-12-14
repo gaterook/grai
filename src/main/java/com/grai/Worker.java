@@ -3,15 +3,13 @@ package com.grai;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 import com.grai.Model.Snapshot;
 import com.grai.Model.Source;
-import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintWriter;
+import java.io.Reader;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 
@@ -24,15 +22,27 @@ public final class Worker {
     private Queries queries;
     private List<String> hits = List.of();
 
+    private record Request(String op, int threads, List<Source> files, Snapshot current,
+                           Snapshot previous, String tool, JsonObject args, List<String> hits) {}
+
     public static void main(String[] args) throws IOException {
-        var worker = new Worker();
-        var in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
-        var out = new PrintWriter(System.out, true, StandardCharsets.UTF_8);
-        for (String line; (line = in.readLine()) != null;) {
+        new Worker().serve(new InputStreamReader(System.in, StandardCharsets.UTF_8),
+                new PrintWriter(System.out, true, StandardCharsets.UTF_8));
+    }
+
+    void serve(Reader input, PrintWriter out) throws IOException {
+        var in = new Frames(input);
+        while (in.next()) {
+            Request request = null;
             try {
-                Object result = worker.handle(JsonParser.parseString(line).getAsJsonObject());
+                // Two snapshots can occupy hundreds of MB. Decode directly into records
+                // without retaining the complete line and a second JSON object tree.
+                request = JSON.fromJson(in, Request.class);
+                Object result = handle(request);
                 out.println(JSON.toJson(result));
             } catch (IOException | RuntimeException | StackOverflowError | AssertionError failure) {
+                // An undecodable frame could have been a snapshot replacement.
+                if (request == null) queries = null;
                 // Compiler exceptions and parse messages can contain excerpts of untrusted input.
                 out.println("{\"worker_error\":true}");
             }
@@ -40,8 +50,8 @@ public final class Worker {
         }
     }
 
-    private Object handle(JsonObject request) throws IOException {
-        return switch (request.get("op").getAsString()) {
+    private Object handle(Request request) throws IOException {
+        return switch (request.op()) {
             case "schemas" -> {
                 var schemas = new JsonObject();
                 for (String name : TOOLS) schemas.add(name, QueryInput.schema(name));
@@ -49,18 +59,15 @@ public final class Worker {
             }
             case "analyze" -> {
                 queries = null;
-                var files = Arrays.asList(JSON.fromJson(request.get("files"), Source[].class));
-                yield JavaAnalyzer.analyze(files, request.get("threads").getAsInt());
+                yield JavaAnalyzer.analyze(request.files(), request.threads());
             }
             case "load" -> {
                 queries = null;
                 var files = new HashMap<String, byte[]>();
-                for (var item : request.getAsJsonArray("files")) {
-                    var source = JSON.fromJson(item, Source.class);
+                for (var source : request.files()) {
                     files.put(source.path(), source.text().getBytes(StandardCharsets.UTF_8));
                 }
-                queries = new Queries(JSON.fromJson(request.get("current"), Snapshot.class),
-                        JSON.fromJson(request.get("previous"), Snapshot.class),
+                queries = new Queries(request.current(), request.previous(),
                         file -> {
                             var bytes = files.get(file);
                             if (bytes == null) throw new IOException("Source unavailable.");
@@ -70,10 +77,53 @@ public final class Worker {
                 yield new JsonObject();
             }
             case "query" -> {
-                hits = Arrays.asList(JSON.fromJson(request.get("hits"), String[].class));
-                yield queries.run(request.get("tool").getAsString(), request.getAsJsonObject("args"));
+                hits = request.hits();
+                yield queries.run(request.tool(), request.args());
             }
             default -> throw new IllegalArgumentException("Invalid worker command.");
         };
+    }
+
+    /** Present one newline-delimited request at a time, preserving any read-ahead. */
+    private static final class Frames extends Reader {
+        private final Reader input;
+        private final char[] buffer = new char[8192];
+        private int offset, limit;
+        private boolean ended = true;
+
+        Frames(Reader input) { this.input = input; }
+
+        private boolean available() throws IOException {
+            if (offset >= limit) {
+                offset = 0;
+                limit = input.read(buffer);
+            }
+            return limit > 0;
+        }
+
+        boolean next() throws IOException {
+            // A decoder may stop early on malformed input. Discard only that frame.
+            while (!ended && available()) ended = buffer[offset++] == '\n';
+            ended = false;
+            return available();
+        }
+
+        @Override public int read(char[] dst, int start, int length) throws IOException {
+            if (length == 0) return 0;
+            if (ended || !available()) return -1;
+            int first = offset;
+            int stop = offset + Math.min(length, limit - offset);
+            while (offset < stop && buffer[offset] != '\n') offset++;
+            int size = offset - first;
+            if (offset < limit && buffer[offset] == '\n') {
+                offset++;
+                ended = true;
+            }
+            if (size == 0) return -1;
+            System.arraycopy(buffer, first, dst, start, size);
+            return size;
+        }
+
+        @Override public void close() throws IOException { input.close(); }
     }
 }

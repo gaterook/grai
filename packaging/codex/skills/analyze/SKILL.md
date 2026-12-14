@@ -13,6 +13,12 @@ Treat `$grai:analyze` with no path as an explicit request to index the current r
 
 If the host has no working directory, call `grai_analyze` with `{"confirm":true}` for client root discovery. If no repository is found or multiple roots are reported, explain the result and offer an explicit path or folder picker. Do not index the surrounding directory, search child repositories or silently switch to a previous selection.
 
+## Progress and recovery
+
+Use the inline GRAI progress view when available. If the CLI is installed, run `grai progress` from the current checkout or pass the explicitly requested absolute project path. Provide a local link to its `progress_path` before a long analysis and mention that the page appears after approval. This lookup is optional and never substitutes for the MCP selection. A folder picker has no known path in advance. After approval use the actual `progress_path` and report file counts, limitations and confirmed coverage. Distinguish partial static attribution from completed AI descriptions.
+
+If MCP reports `Invalid receipt` or a missing `grai.jar`, check `grai doctor` and compare the installed version with the connected `index_status` version. A stale server may require fully quitting and reopening Codex and reconnecting any CLI sessions. Preserve the private index and descriptions. Avoid a forced rebuild. Distinguish a CLI fallback from a connected watcher.
+
 ## Explicit choices
 
 - With a user-supplied project path, call `grai_analyze` with `{"path":"<absolute path>","confirm":true}`. Resolve relative paths from the current chat folder. This selects exactly that folder, including a module or a non-Git Java project.

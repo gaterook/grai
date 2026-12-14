@@ -1,6 +1,6 @@
 # GRAI for Java
 
-GRAI 0.3.0 helps Codex and Claude find Java declarations, trace callers and identify tests worth running. The **Rust MCP server** runs a local Java analyzer on your Mac. It stores a searchable graph under `~/.grai/db/` and Markdown maps in `.grai/src/`. Your signed-in assistant can add descriptions with source references. GRAI needs no separate account or model API key.
+GRAI 0.3.1 helps Codex and Claude find Java declarations, trace callers and identify tests worth running. The **Rust MCP server** handles selection, storage, full-text search, description jobs and validation. A local Java worker parses sources, resolves references and answers graph queries. Keep a JDK installed for navigation as well as indexing. It stores a searchable graph under `~/.grai/db/` and Markdown maps in `.grai/src/`. Your signed-in assistant can add descriptions with source references. GRAI needs no separate account or model API key.
 
 ## Install
 
@@ -60,9 +60,17 @@ Open a Codex chat in a Java repository and send **`$grai:analyze`**. Verify the 
 
 **In Claude**, ask “Run `grai_analyze` for the current Git repository. Then use `grai_tasks` and `grai_submit` in this conversation to describe pending declarations and calls.” If there is no workspace, supply a path or ask for the macOS folder picker. Ask for `index_status` to see progress and `grai_close` to disconnect.
 
+### Follow progress
+
+The MCP app shows two indicators. Code analysis reports scanning, compiler work, SQLite preparation and publication. AI coverage counts only verified descriptions saved by the assistant, with pending tasks and explained calls shown separately. On clients that support [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview), request `index_status` for the selected project. Hosts that send a progress token also receive stage notifications during each write.
+
+For a browser view, run `grai progress --text` in the repository or `grai progress /absolute/path --text` for an explicit directory. Open the printed HTML file after indexing starts. This private page refreshes from disk while work is pending. It requires no local port. Check the update time and use `index_status` to verify freshness. A waiting queue consumes no model time.
+
+For a measured run on 9,238 indexed Java files from Spring Framework, see [large-project verification](VERIFICATION.md#large-project-verification).
+
 ### What uses your subscription
 
-Local indexing makes no model requests. The Codex analysis skill automatically continues with [enrichment](ENRICHMENT.md) unless you request structure only. The assistant requests five tasks at a time by default and can use up to five native host workers. It checks each claim against source lines or call sites and submits the entire batch together. With no worker support it can do the work in the current conversation. The host's usage limits and data policies apply. Source excerpts may reach the host's model.
+Local indexing makes no model requests. The Codex analysis skill automatically continues with [enrichment](ENRICHMENT.md) unless you request structure only. The assistant can request up to 25 tasks per batch on large projects and split them among up to five native host workers. It checks each claim against source lines or call sites and submits the entire batch together. With no worker support it can do the work in the current conversation. The host's usage limits and data policies apply. Source excerpts may reach the host's model.
 
 Check `index_status.enrichment` for eligible, completed and pending declarations and saved link explanations. A watcher can invalidate descriptions when evidence changes. It cannot initiate another model turn. Resume in chat when ready. Use generated text as a search aid. Verify important claims against source, especially statements about runtime behavior.
 
@@ -121,6 +129,7 @@ The database belongs to one local checkout. Git only needs the source changes. A
 | `~/.grai/db/<id>/index.db` | SQLite graph, lexical FTS5 index, descriptions and at most one previous graph. |
 | `~/.grai/db/<id>/descriptions.json` | Verified description recovery data with source-relative evidence. |
 | `~/.grai/<id>.json` | Publication receipt, hashes and watch approval. |
+| `~/.grai/db/<id>/progress.html` | Local view of the last operation and aggregate coverage. Excludes source text and project paths. |
 | `~/.grai/staged/<snapshot>/` | Private Java copies for the optional [staged view](STAGED.md). |
 
 The ID hashes the canonical path and directory identity. A different clone or replacement folder cannot inherit the original approval. Use `grai status --repo /absolute/path` to see `database_path`. A plugin upgrade leaves this directory in place.

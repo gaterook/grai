@@ -2,7 +2,7 @@ use crate::files::{Root, Scan, digest};
 use crate::store::{Receipt, Site, Snapshot, Symbol};
 use anyhow::{Context, Result, ensure};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use unicode_normalization::UnicodeNormalization;
 
 const ROOT_INDEX: &str = ".grai/_index.grai";
@@ -215,17 +215,49 @@ fn render(
 }
 
 pub fn cards(scan: &Scan, graph: &Snapshot) -> Result<Cards> {
+    render_cards(scan, graph, None)
+}
+
+/// Only the declaring file displays a description or a call rationale.
+/// Other cards link by static signature, and only the root shows coverage.
+pub fn batch_cards(scan: &Scan, graph: &Snapshot, ids: &[&str]) -> Result<Cards> {
+    render_cards(scan, graph, Some(ids))
+}
+
+fn render_cards(scan: &Scan, graph: &Snapshot, batch: Option<&[&str]>) -> Result<Cards> {
+    let all: HashMap<_, _> = graph
+        .analysis
+        .symbols
+        .iter()
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+    let mut files = HashSet::new();
+    if let Some(ids) = batch {
+        ensure!(!ids.is_empty(), "No declarations to render");
+        for id in ids {
+            files.insert(all.get(id).context("Unknown declaration")?.file.as_str());
+        }
+    }
+    let included = |path: &str| batch.is_none() || files.contains(path);
     let mut per_file: HashMap<&str, Vec<&Symbol>> = HashMap::new();
-    let mut all = HashMap::new();
+    let mut affected = HashSet::new();
+    for s in &graph.analysis.symbols {
+        if included(&s.file) {
+            per_file.entry(&s.file).or_default().push(s);
+            if batch.is_some() {
+                affected.insert(s.id.as_str());
+            }
+        }
+    }
     let mut sites: HashMap<&str, Vec<&Site>> = HashMap::new();
     let mut incoming: HashMap<&str, Vec<&Site>> = HashMap::new();
-    for s in &graph.analysis.symbols {
-        per_file.entry(&s.file).or_default().push(s);
-        all.insert(s.id.as_str(), s);
-    }
     for p in &graph.analysis.sites {
-        sites.entry(&p.owner).or_default().push(p);
-        if let Some(target) = &p.target {
+        if batch.is_none() || affected.contains(p.owner.as_str()) {
+            sites.entry(&p.owner).or_default().push(p);
+        }
+        if let Some(target) = &p.target
+            && (batch.is_none() || affected.contains(target.as_str()))
+        {
             incoming.entry(target).or_default().push(p);
         }
     }
@@ -233,15 +265,24 @@ pub fn cards(scan: &Scan, graph: &Snapshot) -> Result<Cards> {
     let mut children: BTreeMap<&str, BTreeSet<(&str, String)>> = BTreeMap::new();
     children.entry("").or_default();
     for file in &scan.files {
-        let names = per_file
-            .get(file.path.as_str())
-            .map_or(&[][..], Vec::as_slice);
         let mut out = format!(".grai/src/{}.grai", file.path);
-        cards.insert(
-            out.clone(),
-            render(file, names, &all, &sites, &incoming, graph),
-        );
+        if included(&file.path) {
+            let names = per_file
+                .get(file.path.as_str())
+                .map_or(&[][..], Vec::as_slice);
+            cards.insert(
+                out.clone(),
+                render(file, names, &all, &sites, &incoming, graph),
+            );
+        }
         let mut path = file.path.as_str();
+        if batch.is_some()
+            && let Some((top, _)) = path.split_once('/')
+        {
+            // Keep every root link without generating unchanged directory cards.
+            path = top;
+            out = index_path(top);
+        }
         loop {
             let (parent, child) = path.rsplit_once('/').unwrap_or(("", path));
             if !children.entry(parent).or_default().insert((child, out)) || parent.is_empty() {
@@ -251,6 +292,10 @@ pub fn cards(scan: &Scan, graph: &Snapshot) -> Result<Cards> {
             path = parent;
         }
     }
+    ensure!(
+        batch.is_none() || cards.len() == files.len(),
+        "Missing declaration source"
+    );
     for (directory, items) in children {
         let path = index_path(directory);
         let mut text = if directory.is_empty() {
@@ -302,6 +347,23 @@ pub fn guard(root: &Root, receipt: &Receipt, path: &str) -> Result<()> {
 }
 
 pub fn plan(root: &Root, receipt: &Receipt, cards: &Cards) -> Result<(Vec<String>, Vec<String>)> {
+    plan_changes(root, receipt, cards, false)
+}
+
+pub fn batch_plan(
+    root: &Root,
+    receipt: &Receipt,
+    cards: &Cards,
+) -> Result<(Vec<String>, Vec<String>)> {
+    plan_changes(root, receipt, cards, true)
+}
+
+fn plan_changes(
+    root: &Root,
+    receipt: &Receipt,
+    cards: &Cards,
+    partial: bool,
+) -> Result<(Vec<String>, Vec<String>)> {
     let mut update = vec![];
     let mut remove = vec![];
     let mut ordered = cards
@@ -314,6 +376,13 @@ pub fn plan(root: &Root, receipt: &Receipt, cards: &Cards) -> Result<(Vec<String
     for p in ordered {
         let old = root.read(p, MAX_CARD)?.map(digest);
         let wanted = cards.get(p).map(digest);
+        if partial && wanted.is_none() {
+            ensure!(
+                old.is_some() && old.as_ref() == receipt.outputs.get(p),
+                "Map conflict. An unchanged card is missing or edited. Review local changes and run grai sync"
+            );
+            continue;
+        }
         if old == wanted {
             continue;
         }

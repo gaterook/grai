@@ -192,6 +192,29 @@ class Enrichment(unittest.TestCase):
             self.assertEqual(self.artifacts(), before)
             self.assertEqual(call("index_status")["enrichment"]["completed"], 0)
 
+    def test_large_graph_bytes_survive_enrichment_and_restart(self):
+        # Keep the graph large enough for compression without a large filesystem fixture.
+        self.source.with_name("Work.java").write_text(
+            "package demo; class Work { int v; void many() {\n" + "v++;\n" * 6500 + "} }\n")
+
+        def graph():
+            with closing(sqlite3.connect(self.db.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                return db.execute("SELECT graph FROM snapshots WHERE slot=0").fetchone()[0]
+
+        with self.server() as call:
+            original = graph()
+            self.assertTrue(original.startswith(b"GRAI-LZ4-1"))
+            batch = self.batch(call, TOTAL)
+            self.assertEqual(call("grai_submit", **batch)["accepted"], 1)
+            self.assertEqual(graph(), original)
+        with self.server(readonly=True) as call:
+            symbol, = call("get_symbol", symbol=TOTAL)["results"]
+            self.assertEqual(symbol["derived_summary"], SUMMARY)
+            edge, = call("get_calls", symbol=TOTAL, direction="out")["results"]
+            self.assertEqual(edge["derived_rationale"], REASON)
+            self.assertFalse(call("grai_tasks", symbol=TOTAL)["tasks"])
+            self.assertEqual(call("index_status")["enrichment"]["completed"], 1)
+
     def test_submit_retry_restart_and_readonly_mode(self):
         with self.server(watch=True) as call:
             batch = self.batch(call, TOTAL)
@@ -388,6 +411,35 @@ class Enrichment(unittest.TestCase):
         for term in ("A supported purpose.", "Unknown", "runtime_target"):
             self.assertIn(term, self.card.read_text())
         self.assertEqual(cli("describe", "--file", FILE)["tasks"], [])
+
+    def test_batch_verifies_omitted_cards_and_keeps_directory_links(self):
+        (self.root / "Top.java").write_text(
+            "package demo; class Top { int price() { return new Invoice().total(); } }\n")
+        with self.server() as call:
+            batch = self.batch(call, TOTAL, DUE)
+            mirror = self.root / ".grai"
+            untouched = [mirror / "src/src/Extra.java.grai", mirror / "index/src/_index.grai",
+                         mirror / "src/Top.java.grai"]
+            for path in untouched:
+                saved = path.read_bytes()
+                for edit in (None, b"Local changes\n"):
+                    if edit is None:
+                        path.unlink()
+                    else:
+                        path.write_bytes(edit)
+                    before = self.artifacts()
+                    call("grai_submit", reject=True, **batch)
+                    self.assertEqual(self.artifacts(), before)
+                    path.write_bytes(saved)
+            before = self.artifacts()
+            submitted = call("grai_submit", **batch)
+            self.assertEqual(submitted["maps_written"], 2)
+            after = self.artifacts()
+            self.assertEqual(before.keys(), after.keys())
+            changed = {p for p in before if p.suffix == ".grai" and before[p] != after[p]}
+            self.assertEqual(changed, {self.card, mirror / "_index.grai"})
+            self.assertIn("demo.Top#price()", self.card.read_text())
+            self.assertEqual(call("grai_index", confirm=True)["maps_written"], 0)
 
     def test_card_conflict_and_altered_database(self):
         with self.server() as call:

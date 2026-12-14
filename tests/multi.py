@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import subprocess
 import tempfile
 import time
@@ -27,13 +28,13 @@ class MultiProject(unittest.TestCase):
         write_source(self.a, "alpha")
         write_source(self.b, "beta")
 
-    def server(self, *extra, alias=False, no_watch=False):
+    def server(self, *extra, alias=False, no_watch=False, binary=TARGET / "grai"):
         args = ["mcp"] if alias else ["serve", "--interactive", "--multi", "--setup", "--watch"]
         if no_watch:
             args.append("--no-watch")
         for project in (self.a, self.b, *extra):
             args.extend(["--allow-root", project])
-        child = subprocess.Popen([TARGET / "grai", *args], cwd=self.home, env=self.env,
+        child = subprocess.Popen([binary, *args], cwd=self.home, env=self.env,
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
 
         def stop():
@@ -110,6 +111,17 @@ class MultiProject(unittest.TestCase):
         for tool, args in [("index_status", {}), ("grai_tasks", {}), ("outline", {}),
                            ("grai_index", {"confirm": True}), ("grai_close", {})]:
             call(tool, project_id=key, reject=True, **args)
+
+    def test_portable_server_survives_cache_eviction(self):
+        cache = self.base / "portable server"
+        cache.mkdir()
+        for name in ("grai", "grai.jar"):
+            shutil.copy2(TARGET / name, cache)
+        call = self.server(binary=cache / "grai")
+        shutil.rmtree(cache)
+        first = self.open(call, self.a)
+        self.open(call, self.b)
+        call("outline", project_id=first)
 
     def test_explicit_project_routing_and_reselection(self):
         malformed = self.base / "malformed"

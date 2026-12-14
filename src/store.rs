@@ -64,6 +64,9 @@ pub struct Snapshot {
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct Receipt {
     pub db: String,
+    // An optional hint. Old receipts and malformed hints still use the full graph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_cache: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<String>,
     pub policy: String,
@@ -171,6 +174,28 @@ impl Trust {
         Ok(Some(Self::open_private(&path)?))
     }
 
+    pub fn has_progress(&self) -> Result<bool> {
+        let Some(area) = self.area(false)? else {
+            return Ok(false);
+        };
+        Ok(area
+            .read("progress.html", 128 * 1024)?
+            .is_some_and(|b| b.starts_with(b"<!doctype html><!-- GRAI progress -->")))
+    }
+
+    pub fn progress_dir(&self) -> Result<Root> {
+        let area = self
+            .area(true)?
+            .context("Missing private database directory")?;
+        if let Some(bytes) = area.read("progress.html", 128 * 1024)? {
+            ensure!(
+                bytes.starts_with(b"<!doctype html><!-- GRAI progress -->"),
+                "Unknown local progress file"
+            );
+        }
+        Ok(area)
+    }
+
     pub fn database(&self) -> Result<Option<Vec<u8>>> {
         match self.area(false)? {
             Some(area) => area.read("index.db", MAX_DB),
@@ -200,11 +225,15 @@ impl Trust {
         Ok(())
     }
 
-    pub fn publish_data(&self, bytes: &[u8], backup: &[u8]) -> Result<()> {
+    pub fn publish_data(&self, bytes: &[u8], backup: &[u8], batch: bool) -> Result<()> {
         let area = self
             .area(true)?
             .context("Missing private database directory")?;
-        area.write("index.db", bytes)?;
+        if batch {
+            area.write_database(bytes)?;
+        } else {
+            area.write("index.db", bytes)?;
+        }
         area.write("descriptions.json", backup)
     }
 
@@ -334,6 +363,7 @@ pub struct Store {
     pub digest: String,
     pub current: Snapshot,
     pub previous: Option<Snapshot>,
+    packed: bool,
     conn: Connection,
 }
 fn split_identifiers(s: &str) -> String {
@@ -349,6 +379,34 @@ fn split_identifiers(s: &str) -> String {
     out
 }
 
+// Keep old JSON snapshots readable. Compress large graphs independently so
+// carrying history does not require two uncompressed copies in SQLite.
+const PACKED: &[u8] = b"GRAI-LZ4-1\0";
+
+fn pack_graph(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    ensure!(
+        bytes.len() <= crate::files::MAX_GRAPH,
+        "Graph exceeds local limit, select one module"
+    );
+    if bytes.len() < 1024 * 1024 {
+        return Ok(bytes);
+    }
+    let mut packed = PACKED.to_vec();
+    packed.extend(lz4_flex::block::compress_prepend_size(&bytes));
+    Ok(packed)
+}
+
+fn unpack_graph(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+    let Some(block) = bytes.strip_prefix(PACKED) else {
+        return Ok(std::borrow::Cow::Borrowed(bytes));
+    };
+    let (len, compressed) = lz4_flex::block::uncompressed_size(block)?;
+    ensure!(len <= crate::files::MAX_GRAPH, "Graph exceeds local limit");
+    let result = lz4_flex::block::decompress(compressed, len)?;
+    ensure!(result.len() == len, "Truncated graph");
+    Ok(std::borrow::Cow::Owned(result))
+}
+
 impl Store {
     pub fn read(trust: &Trust, receipt: &Receipt) -> Result<Self> {
         let data = trust
@@ -362,10 +420,11 @@ impl Store {
             "Unverified index.db. Restore the local index or rebuild with the CLI"
         );
         let mut conn = Connection::open_in_memory()?;
-        conn.deserialize_read_exact(MAIN_DB, data.as_slice(), data.len(), true)?;
+        // A verified copy stays query-only except during a private batch transaction.
+        conn.deserialize_read_exact(MAIN_DB, data.as_slice(), data.len(), false)?;
         drop(data);
         conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
-        let get = |slot: i64| -> Result<Option<Snapshot>> {
+        let get = |slot: i64| -> Result<Option<(Snapshot, bool)>> {
             use rusqlite::OptionalExtension;
             let bytes: Option<Vec<u8>> = conn
                 .query_row("SELECT graph FROM snapshots WHERE slot=?1", [slot], |r| {
@@ -373,16 +432,58 @@ impl Store {
                 })
                 .optional()?;
             bytes
-                .map(|b| serde_json::from_slice(&b).context("Invalid graph"))
+                .map(|b| {
+                    Ok((
+                        serde_json::from_slice(&unpack_graph(&b)?).context("Invalid graph")?,
+                        b.starts_with(PACKED),
+                    ))
+                })
                 .transpose()
         };
-        let current = get(0)?.context("Missing current graph")?;
+        let (mut current, packed) = get(0)?.context("Missing current graph")?;
+        if packed {
+            // Packed graph bytes stay immutable during enrichment. Rows in the
+            // same verified database own all current descriptions and links.
+            let mut stmt = conn.prepare(
+                "SELECT owner,fingerprint,host,model,summary,evidence,cache_key FROM descriptions",
+            )?;
+            let mut rows = stmt.query([])?;
+            current.descriptions.clear();
+            while let Some(row) = rows.next()? {
+                let owner: String = row.get(0)?;
+                current.descriptions.insert(
+                    owner.clone(),
+                    crate::enrich::Description {
+                        owner,
+                        fingerprint: row.get(1)?,
+                        host: row.get(2)?,
+                        model: row.get(3)?,
+                        summary: row.get(4)?,
+                        evidence: serde_json::from_str(&row.get::<_, String>(5)?)?,
+                        cache_key: row.get(6)?,
+                        links: Default::default(),
+                    },
+                );
+            }
+            let mut stmt =
+                conn.prepare("SELECT owner,start_byte,summary FROM link_descriptions")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                current
+                    .descriptions
+                    .get_mut(&row.get::<_, String>(0)?)
+                    .context("Missing description owner")?
+                    .links
+                    .insert(usize::try_from(row.get::<_, i64>(1)?)?, row.get(2)?);
+            }
+        }
         ensure!(current.id == receipt.snapshot, "Wrong graph version");
-        let previous = get(1)?;
+        let previous = get(1)?.map(|(snapshot, _)| snapshot);
         Ok(Self {
             digest: receipt.db.clone(),
             current,
             previous,
+            packed,
             conn,
         })
     }
@@ -408,7 +509,7 @@ impl Store {
         for (slot, s) in std::iter::once(current).chain(previous).enumerate() {
             tx.execute(
                 "INSERT INTO snapshots VALUES(?,?,?)",
-                params![slot as i64, &s.id, serde_json::to_vec(s)?],
+                params![slot as i64, &s.id, pack_graph(serde_json::to_vec(s)?)?],
             )?;
         }
         let files: BTreeMap<_, _> = scan.files.iter().map(|s| (&s.path, &s.text)).collect();
@@ -426,15 +527,7 @@ impl Store {
                     s.start_byte as i64,
                     s.end_byte as i64
                 ])?;
-            let body = files[&s.file]
-                .get(s.start_byte..s.end_byte)
-                .context("Invalid declaration span")?;
-            let body = body
-                .chars()
-                .take(if s.kind == "type" { 180 } else { 1800 })
-                .collect::<String>();
             let row = tx.last_insert_rowid();
-            let mut text = s.summary.clone();
             if crate::enrich::eligible(s) {
                 let state = if current.descriptions.contains_key(&s.id) {
                     "completed"
@@ -444,37 +537,14 @@ impl Store {
                 tx.prepare_cached("INSERT INTO description_jobs VALUES(?,?,?)")?
                     .execute(params![s.id, current.id, state])?;
             }
-            if let Some(d) = current.descriptions.get(&s.id) {
-                tx.prepare_cached("INSERT INTO descriptions VALUES(?,?,?,?,?,?,?)")?
-                    .execute(params![
-                        s.id,
-                        d.fingerprint,
-                        d.host,
-                        d.model,
-                        d.summary,
-                        serde_json::to_string(&d.evidence)?,
-                        d.cache_key
-                    ])?;
-                text.push(' ');
-                text.push_str(&d.summary);
-                for (start, reason) in &d.links {
-                    tx.prepare_cached("INSERT INTO link_descriptions VALUES(?,?,?)")?
-                        .execute(params![s.id, *start as i64, reason])?;
-                    text.push(' ');
-                    text.push_str(reason);
-                }
-            }
-            tx.prepare_cached(
-                "INSERT INTO documents(rowid,name,signature,path,summary,body) VALUES(?,?,?,?,?,?)",
-            )?
-            .execute(params![
+            Self::document(
+                &tx,
                 row,
-                format!("{} {}", s.name, split_identifiers(&s.name)),
-                s.signature,
-                s.file,
-                text,
-                split_identifiers(&body)
-            ])?;
+                s,
+                files[&s.file],
+                current.descriptions.get(&s.id),
+                false,
+            )?;
         }
         for p in &current.analysis.sites {
             tx.prepare_cached("INSERT INTO sites VALUES(?,?,?,?,?,?)")?
@@ -497,6 +567,98 @@ impl Store {
                 .execute(params![rel.from, rel.to, rel.kind])?;
         }
         tx.commit()?;
+        Self::serialize(&mut conn)
+    }
+
+    fn document(
+        tx: &Connection,
+        row: i64,
+        s: &Symbol,
+        source: &str,
+        description: Option<&crate::enrich::Description>,
+        update: bool,
+    ) -> Result<()> {
+        let body = source
+            .get(s.start_byte..s.end_byte)
+            .context("Invalid declaration span")?;
+        let body = split_identifiers(
+            &body
+                .chars()
+                .take(if s.kind == "type" { 180 } else { 1800 })
+                .collect::<String>(),
+        );
+        let name = format!("{} {}", s.name, split_identifiers(&s.name));
+        let mut text = s.summary.clone();
+        if update {
+            // A contentless FTS5 index requires the exact old tokens to delete a row.
+            tx.prepare_cached("INSERT INTO documents(documents,rowid,name,signature,path,summary,body) VALUES('delete',?,?,?,?,?,?)")?
+                .execute(params![row, name, s.signature, s.file, text, body])?;
+        }
+        if let Some(d) = description {
+            tx.prepare_cached("INSERT INTO descriptions VALUES(?,?,?,?,?,?,?)")?
+                .execute(params![
+                    s.id,
+                    d.fingerprint,
+                    d.host,
+                    d.model,
+                    d.summary,
+                    serde_json::to_string(&d.evidence)?,
+                    d.cache_key
+                ])?;
+            text.push(' ');
+            text.push_str(&d.summary);
+            for (start, reason) in &d.links {
+                tx.prepare_cached("INSERT INTO link_descriptions VALUES(?,?,?)")?
+                    .execute(params![s.id, *start as i64, reason])?;
+                text.push(' ');
+                text.push_str(reason);
+            }
+        }
+        tx.prepare_cached(
+            "INSERT INTO documents(rowid,name,signature,path,summary,body) VALUES(?,?,?,?,?,?)",
+        )?
+        .execute(params![row, name, s.signature, s.file, text, body])?;
+        Ok(())
+    }
+
+    pub fn batch_image(&mut self, scan: &Scan, ids: &[&str]) -> Result<Vec<u8>> {
+        // This connection is an in-memory copy of the receipt-verified image.
+        // No SQLite handle ever opens a path or mutates a reader's live store.
+        self.conn.execute_batch("PRAGMA query_only=OFF;")?;
+        let tx = self.conn.transaction()?;
+        let ids: std::collections::BTreeSet<_> = ids.iter().copied().collect();
+        let files: BTreeMap<_, _> = scan.files.iter().map(|s| (&s.path, &s.text)).collect();
+        let mut count = 0;
+        for s in &self.current.analysis.symbols {
+            if !ids.contains(s.id.as_str()) {
+                continue;
+            }
+            let d = self
+                .current
+                .descriptions
+                .get(&s.id)
+                .context("Missing reviewed description")?;
+            let row: i64 = tx.query_row("SELECT rowid FROM symbols WHERE id=?", [&s.id], |r| {
+                r.get(0)
+            })?;
+            ensure!(tx.execute("UPDATE description_jobs SET state='completed' WHERE owner=? AND state='pending'", [&s.id])?==1, "Description job changed");
+            Self::document(&tx, row, s, files[&s.file], Some(d), true)?;
+            count += 1;
+        }
+        ensure!(count == ids.len(), "Missing description jobs");
+        if !self.packed {
+            // Legacy JSON readers expect descriptions inside their graph as well.
+            tx.execute(
+                "UPDATE snapshots SET graph=? WHERE slot=0",
+                [pack_graph(serde_json::to_vec(&self.current)?)?],
+            )?;
+        }
+        tx.commit()?;
+        self.conn.execute_batch("PRAGMA query_only=ON;")?;
+        Self::serialize(&mut self.conn)
+    }
+
+    fn serialize(conn: &mut Connection) -> Result<Vec<u8>> {
         let bytes = conn.serialize(MAIN_DB)?.to_vec();
         ensure!(
             bytes.len() <= MAX_DB,
@@ -520,5 +682,21 @@ impl Store {
         Ok(stmt
             .query_map([expr], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_legacy_snapshots_and_bounds_compressed_graphs() {
+        assert_eq!(&*unpack_graph(b"{}").unwrap(), b"{}");
+        let graph = b"{\"graph\":true}".repeat(100_000);
+        let packed = pack_graph(graph.clone()).unwrap();
+        assert!(packed.len() < graph.len() / 4);
+        assert_eq!(&*unpack_graph(&packed).unwrap(), &graph);
+        assert!(unpack_graph(&packed[..packed.len() - 1]).is_err());
+        assert!(unpack_graph(&[PACKED, &u32::MAX.to_le_bytes()].concat()).is_err());
     }
 }

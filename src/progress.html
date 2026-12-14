@@ -1,0 +1,165 @@
+<!doctype html><!-- GRAI progress -->
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>GRAI · Progress</title>
+<style>
+:root{color-scheme:light dark;--ink:#18243a;--sub:#53637b;--bg:#f4f6fa;--paper:white;--line:#dde4ec;--track:#e5ebf2;--green:#007862;--blue:#4456d7;--warning:#a34813}
+@media(prefers-color-scheme:dark){:root{--ink:#f2f5fd;--sub:#adbace;--bg:#10141b;--paper:#191f2b;--line:#323c4c;--track:#323e50;--green:#5edbb4;--blue:#99a8ff;--warning:#ffb978}}
+*{box-sizing:border-box}
+body{margin:0;background:transparent;color:var(--ink);font:14px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+body.local{background:var(--bg);padding:clamp(12px,6vh,64px) 14px}
+main{margin:auto;max-width:740px;background:var(--paper);padding:18px;border-radius:18px}
+.local main{border:1px solid var(--line);box-shadow:0 6px 24px #16325908}
+header,footer,.row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+header strong{font-size:14px;display:flex;gap:8px;align-items:center}
+header span,footer,time,small,p{font-size:12px;color:var(--sub)}
+svg{color:var(--green)}
+section{margin-top:16px;padding:16px;border:1px solid var(--line);border-radius:13px;--accent:var(--green)}
+section+section{--accent:var(--blue);margin-top:10px}
+h2{font-size:15px;font-weight:600;margin:0}
+b{font-size:14px;color:var(--accent)}
+output{display:block;font-weight:650;letter-spacing:-.03em;font-size:clamp(21px,4.3vw,28px);line-height:1.2;margin:12px 0}
+output span{color:var(--sub);font-size:16px;font-weight:500;letter-spacing:0}
+progress{display:block;width:100%;height:8px;border:none;border-radius:8px;background:var(--track);overflow:hidden;accent-color:var(--accent)}
+progress::-webkit-progress-bar{background:var(--track)}
+progress::-webkit-progress-value{background:var(--accent);border-radius:8px}
+progress::-moz-progress-bar{background:var(--accent)}
+p{margin:9px 0 0}
+footer{margin-top:15px}
+button{font:inherit;color:var(--ink);border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:6px 12px;cursor:pointer}
+button:hover{background:var(--track)}
+button:disabled{opacity:.6;cursor:default}
+.warn{color:var(--warning)}
+@media(max-width:380px){main,section{padding:12px}header span{display:none}}
+</style></head>
+<body>
+<main>
+<header><strong><svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6v12m0-6h6l6-6m-6 6 6 6"/><g fill="currentColor"><circle cx="6" cy="5" r="2"/><circle cx="18" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="19" r="2"/></g></svg>GRAI <span>Java workspace</span></strong><time id="time"></time></header>
+<section>
+<div class="row"><h2>Code analysis</h2><b id="state">Waiting</b></div>
+<output id="count">—</output>
+<progress id="analysis" aria-label="Index publication stages" max="6" value="0"></progress>
+<p id="details" aria-live="polite">Waiting for an approved project.</p>
+</section>
+<section>
+<div class="row"><h2>AI descriptions</h2><b id="ratio">—</b></div>
+<output id="saved">—</output>
+<progress id="coverage" aria-label="Confirmed descriptions" max="1" value="0"></progress>
+<p id="notes">Counts update after each verified batch.</p>
+</section>
+<footer><span id="message" role="status">Local index</span><button type="button" id="refresh" hidden>Refresh</button></footer>
+</main>
+<script>
+'use strict';
+const initial = /*GRAI_STATE*/null;
+const local = window.parent === window;
+const el = id => document.getElementById(id);
+const num = n => Number.isSafeInteger(n) && n >= 0 ? n.toLocaleString('en-US') : '—';
+const text = (id, value) => { el(id).textContent = value; };
+function count(id, n, label) {
+  const suffix = document.createElement('span');
+  suffix.textContent = ' ' + label;
+  el(id).replaceChildren(num(n), suffix);
+}
+let handle, origin, waiting = false, serial = 1, canRefresh = false;
+function render(data) {
+  const saved = data.enrichment;
+  const syntax = data.syntax_only || (Array.isArray(data.limitations) &&
+      data.limitations.some(s => String(s).startsWith('syntax_only_')));
+  const failed = data.failed || data.error || data.watch_error;
+  const ready = data.indexed === true || Number.isSafeInteger(data.accepted) || data.batch === true;
+  const pending = data.step !== undefined && !data.indexed && !failed;
+  const stale = data.stale || data.policy_changed;
+  const state = failed ? 'Stopped' : stale ? 'Refresh needed' : pending && !data.batch ? 'In progress' :
+      syntax ? 'Syntax only' : ready ? 'Indexed' : 'Waiting';
+  text('state', state);
+  el('state').classList.toggle('warn', Boolean(syntax || failed || stale));
+  count('count', data.files, 'Java files');
+  el('analysis').value = ready && !stale ? 6 : data.step || 0;
+  text('details', failed ? 'Check index_status before resuming.' : stale ? 'The last snapshot is out of date.' :
+    pending ? data.message : ready ? num(data.skipped) + ' skipped' +
+    (syntax ? ' · Limited references' : ' · Static analysis') +
+    (data.watching === true ? ' · Watching' : data.watching === false ? ' · Watch off' : '') :
+    'Waiting for an approved project.');
+  if (saved && Number.isSafeInteger(saved.eligible) && Number.isSafeInteger(saved.completed)) {
+    const ratio = saved.eligible ? 100 * saved.completed / saved.eligible : 0;
+    text('ratio', !saved.eligible ? 'No tasks' : ratio > 0 && ratio < .01 ? '<0.01%' :
+      ratio > 99.99 && ratio < 100 ? '>99.99%' : Number(ratio.toFixed(2)) + '%');
+    count('saved', saved.completed, 'of ' + num(saved.eligible) + ' saved');
+    el('coverage').max = Math.max(1, saved.eligible);
+    el('coverage').value = saved.completed;
+    text('notes', num(saved.pending) + ' pending · ' + num(saved.links) + ' call explanations');
+  } else {
+    text('ratio', data.batch ? 'Saving' : '—');
+    text('saved', '—');
+    el('coverage').value = 0;
+    text('notes', 'Counts update after each verified batch.');
+  }
+  const date = data.updated ? new Date(data.updated * 1000) : new Date();
+  text('time', 'Updated ' + date.toLocaleTimeString());
+  text('message', failed ? 'Last operation failed' : pending ? 'Local operation running' :
+    stale ? 'Previous coverage' : saved?.pending ? 'Resume in chat with GRAI Enrich' :
+    ready ? 'Queue complete' : 'No active project');
+  if (local && (pending || saved?.pending) && !failed && Date.now() - date < 30 * 60 * 1000) {
+    setTimeout(() => { if (!document.hidden) location.reload(); }, pending ? 3000 : 10000);
+  }
+}
+function send(value) {
+  parent.postMessage({jsonrpc:'2.0', ...value}, origin && origin !== 'null' ? origin : '*');
+}
+function notify(method, params) { send({method, params}); }
+function result(reply) {
+  const data = reply?.structuredContent;
+  if (reply?.isError || !data || (handle && handle !== data.project_id)) {
+    text('message','Project unavailable. Check the selection in chat.');
+    el('state').textContent = 'Stopped';
+    el('analysis').value = 0;
+    el('refresh').hidden = true;
+    return;
+  }
+  if (/^[0-9a-f]{32}$/.test(data.project_id)) handle = data.project_id;
+  render(data);
+  el('refresh').hidden = !canRefresh || !handle;
+}
+el('refresh').onclick = () => {
+  if (local) return location.reload();
+  if (!handle || !canRefresh || waiting) return;
+  waiting = el('refresh').disabled = true;
+  send({id:++serial,method:'tools/call',params:{name:'index_status',arguments:{project_id:handle}}});
+};
+if (local) {
+  document.body.classList.add('local');
+  el('refresh').hidden = false;
+  if (initial) render(initial);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && initial) location.reload(); });
+} else {
+  window.addEventListener('message', e => {
+    const msg = e.data;
+    if (e.source !== parent || msg?.jsonrpc !== '2.0' || (origin !== undefined && e.origin !== origin)) return;
+    if (origin === undefined) {
+      if (msg.id !== 1 || !msg.result?.protocolVersion) return;
+      origin = e.origin;
+      canRefresh = Boolean(msg.result.hostCapabilities?.serverTools);
+      notify('ui/notifications/initialized',{});
+      new ResizeObserver(() => notify('ui/notifications/size-changed',{height:document.body.offsetHeight}))
+        .observe(document.body);
+      return;
+    }
+    if (msg.method === 'ui/notifications/tool-input') {
+      el('analysis').removeAttribute('value');
+      text('state','Working');
+      text('details','Waiting for the local operation to finish.');
+    } else if (msg.method === 'ui/notifications/tool-result') result(msg.params);
+    else if (msg.method === 'ui/notifications/tool-cancelled') result(null);
+    else if (msg.method === 'ui/resource-teardown') send({id:msg.id,result:{}});
+    else if (waiting && msg.id === serial) {
+      waiting = el('refresh').disabled = false;
+      result(msg.result);
+    }
+  });
+  send({method:'ui/initialize',id:1,params:{protocolVersion:'2026-01-26',
+    appInfo:{name:'GRAI progress',version:'0.3.1'},appCapabilities:{}}});
+}
+</script></body></html>

@@ -2,6 +2,7 @@ use crate::{
     enrich,
     files::{MAX_FILE, Root, Scan, Source, digest},
     markdown,
+    progress::Progress,
     store::{Analysis, Receipt, Snapshot, Store, Trust},
     worker::Worker,
 };
@@ -23,6 +24,18 @@ struct Analyze<'a> {
     op: &'a str,
     threads: usize,
     files: &'a [Source],
+}
+
+enum Publication<'a> {
+    Index {
+        current: &'a Snapshot,
+        old: Option<&'a Snapshot>,
+        watch: bool,
+    },
+    Batch {
+        state: &'a mut Store,
+        ids: &'a [&'a str],
+    },
 }
 
 pub struct Engine {
@@ -136,31 +149,46 @@ impl Engine {
             "threads":self.threads,"watching":watching,"watch_error":self.watch_error,"policy_changed":policy_changed,"next":action,
             "maps":".grai/src/","root_index":".grai/_index.grai"});
         if indexed {
-            let state = Store::decode(
-                db.context("No database")?,
-                receipt.as_ref().context("No receipt")?,
-            )?;
-            if verify_cards {
-                markdown::verify_layout(
-                    &self.root,
-                    &scan,
-                    &state.current,
-                    receipt.as_ref().context("No receipt")?,
-                )?;
-            }
-            response["enrichment"] = enrich::status(&state.current);
-            response["scip"] = json!(state.current.scip);
+            let receipt = receipt.as_ref().context("No receipt")?;
+            // Only graph statistics are reusable. Always scan sources and verify
+            // the database digest, permissions and current watch state above.
+            let cached = receipt
+                .status_cache
+                .as_ref()
+                .filter(|_| !verify_cards && !stale && !policy_changed);
+            let summary = if let Some(cache) = cached
+                && cache["checksum"]
+                    == summary_checksum(
+                        &receipt.db,
+                        &receipt.snapshot,
+                        &scan.id,
+                        &cache["summary"],
+                    )?
+                && let Ok(summary) =
+                    serde_json::from_value::<GraphSummary>(cache["summary"].clone())
+            {
+                response["changes"] = json!({"added":0,"modified":0,"removed":0});
+                summary
+            } else {
+                let state = Store::decode(db.context("No database")?, receipt)?;
+                if verify_cards {
+                    markdown::verify_layout(&self.root, &scan, &state.current, receipt)?;
+                }
+                response["changes"] = changes(&state.current, &scan);
+                GraphSummary::new(&state.current, state.previous.as_ref())
+            };
             response["source_snapshot"] = json!(scan.id);
-            response["changes"] = changes(&state.current, &scan);
-            response["symbols"] = json!(state.current.analysis.symbols.len());
-            response["sites"] = json!(state.current.analysis.sites.len());
-            let mut resolution = std::collections::BTreeMap::new();
-            for site in &state.current.analysis.sites {
-                *resolution.entry(site.resolution.as_str()).or_insert(0usize) += 1;
+            if self.trust.has_progress().unwrap_or(false) {
+                response["progress_path"] =
+                    json!(self.trust.database_path().with_file_name("progress.html"));
             }
-            response["resolution"] = json!(resolution);
-            response["previous"] = json!(state.previous.as_ref().map(|s| &s.id));
-            response["limitations"] = json!(state.current.analysis.limitations);
+            response["enrichment"] = summary.enrichment;
+            response["scip"] = summary.scip;
+            response["symbols"] = json!(summary.symbols);
+            response["sites"] = json!(summary.sites);
+            response["resolution"] = json!(summary.resolution);
+            response["previous"] = summary.previous;
+            response["limitations"] = json!(summary.limitations);
         }
         Ok(response)
     }
@@ -256,9 +284,11 @@ impl Engine {
             approval || (!receipt.db.is_empty() && (!self.watch || receipt.watch)),
             "Indexing or watch approval missing. Request a new project selection"
         );
+        let mut progress = Progress::start(&self.trust, !dry_run, None);
         let scan = self
             .root
             .scan_with_policy(&self.pool, (!approval).then_some(receipt.policy.as_str()))?;
+        progress.scan(&scan);
         self.active = None;
         if approval && self.selection.is_some() {
             self.approved_policy = Some(scan.policy.clone());
@@ -290,9 +320,16 @@ impl Engine {
         let (current, old) = if import.is_none()
             && before.as_ref().is_some_and(|_| receipt.source() == scan.id)
         {
+            progress.stage(2., "Checking existing maps");
             let state = before.context("Missing active snapshot")?;
-            let cards = markdown::cards(&scan, &state.current)?;
-            let (update, remove) = markdown::plan(&self.root, &receipt, &cards)?;
+            let (update, remove) = if receipt.status_cache.is_some()
+                && markdown::check(&self.root, &receipt).is_ok()
+            {
+                (Vec::new(), Vec::new())
+            } else {
+                let cards = markdown::cards(&scan, &state.current)?;
+                markdown::plan(&self.root, &receipt, &cards)?
+            };
             if dry_run {
                 return Ok(
                     json!({"dry_run":true,"files":scan.files.len(),"skipped":scan.skipped,"snapshot":state.current.id,
@@ -306,10 +343,10 @@ impl Engine {
                     self.trust.save(&Receipt { watch, ..receipt })?;
                 }
                 self.watch_error = false;
-                return Ok(
+                return Ok(progress.finish(
                     json!({"indexed":true,"snapshot":state.current.id,"scip":state.current.scip,"files":scan.files.len(),"unchanged":true,"maps_written":0,"watching":watch,"threads":self.threads,"changes":changed,"skipped":scan.skipped,
                         "enrichment":enrich::status(&state.current),"symbols":state.current.analysis.symbols.len(),"sites":state.current.analysis.sites.len(),"limitations":state.current.analysis.limitations}),
-                );
+                ));
             }
             (state.current, state.previous)
         } else {
@@ -319,6 +356,14 @@ impl Engine {
                 threads: self.threads,
                 files: &scan.files,
             };
+            progress.stage(
+                2.,
+                &format!(
+                    "Analyzing {} Java files with {} workers",
+                    scan.files.len(),
+                    self.threads
+                ),
+            );
             let mut analysis: Analysis = self.worker()?.request(&msg)?;
             if scan.skipped > 0 {
                 analysis.limitations.push("some_files_skipped".into());
@@ -368,13 +413,22 @@ impl Engine {
                 "scip":current.scip,"would_write":writes,"would_remove":remove,"enrichment":enrich::status(&current)}),
             );
         }
-        let (written, removed) = self.publish(&receipt, &scan, &current, old.as_ref(), watch)?;
-        Ok(
+        let (written, removed) = self.publish(
+            &receipt,
+            &scan,
+            Publication::Index {
+                current: &current,
+                old: old.as_ref(),
+                watch,
+            },
+            &mut progress,
+        )?;
+        Ok(progress.finish(
             json!({"indexed":true,"snapshot":current.id,"scip":current.scip,"previous":old.map(|s|s.id),"files":scan.files.len(),"skipped":scan.skipped,"threads":self.threads,
             "maps_written":written,"maps_removed":removed,"enrichment":enrich::status(&current),"changes":changed,"watching":watch,"root_index":".grai/_index.grai",
             "symbols":current.analysis.symbols.len(),"sites":current.analysis.sites.len(),"limitations":current.analysis.limitations,
             "elapsed_ms":start.elapsed().as_millis()}),
-        )
+        ))
     }
 
     // Both analysis and host submissions go through the same guarded publication.
@@ -383,22 +437,60 @@ impl Engine {
         &mut self,
         receipt: &Receipt,
         scan: &Scan,
-        current: &Snapshot,
-        old: Option<&Snapshot>,
-        watch: bool,
+        publication: Publication<'_>,
+        progress: &mut Progress,
     ) -> Result<(usize, usize)> {
-        let cards = markdown::cards(scan, current)?;
-        let db = Store::image(scan, current, old)?;
+        let batch = matches!(&publication, Publication::Batch { .. });
+        progress.stage(3., "Rendering Markdown maps");
+        let (current, old, watch, cards, db) = match publication {
+            Publication::Index {
+                current,
+                old,
+                watch,
+            } => {
+                let cards = markdown::cards(scan, current)?;
+                progress.stage(4., "Building the private SQLite index");
+                (
+                    current,
+                    old,
+                    watch,
+                    cards,
+                    Store::image(scan, current, old)?,
+                )
+            }
+            Publication::Batch { state, ids } => {
+                let cards = markdown::batch_cards(scan, &state.current, ids)?;
+                progress.stage(4., "Updating the description and search indexes");
+                let db = state.batch_image(scan, ids)?;
+                (
+                    &state.current,
+                    state.previous.as_ref(),
+                    receipt.watch,
+                    cards,
+                    db,
+                )
+            }
+        };
         let backup = enrich::backup(current)?;
+        let db_hash = digest(&db);
+        let summary = serde_json::to_value(GraphSummary::new(current, old))?;
+        let checksum = summary_checksum(&db_hash, &current.id, &scan.id, &summary)?;
+        let mut outputs = if batch {
+            receipt.outputs.clone()
+        } else {
+            Default::default()
+        };
+        outputs.extend(cards.iter().map(|(p, s)| (p.clone(), digest(s))));
         let next = Receipt {
+            status_cache: Some(json!({"checksum":checksum,"summary":summary})),
             backup: Some(digest(&backup)),
             pending: None,
             snapshot: current.id.clone(),
             source_snapshot: (current.id != scan.id).then(|| scan.id.clone()),
-            db: digest(&db),
+            db: db_hash,
             watch,
             policy: scan.policy.clone(),
-            outputs: cards.iter().map(|(p, s)| (p.clone(), digest(s))).collect(),
+            outputs,
         };
         next.encode()?;
         self.trust.check_destinations()?;
@@ -413,7 +505,11 @@ impl Engine {
             self.trust.load()?.unwrap_or_default().db == receipt.db,
             "Concurrent publication detected. Retry"
         );
-        let (update, remove) = markdown::plan(&self.root, receipt, &cards)?;
+        let (update, remove) = if batch {
+            markdown::batch_plan(&self.root, receipt, &cards)?
+        } else {
+            markdown::plan(&self.root, receipt, &cards)?
+        };
         self.root.ignore_outputs()?;
         // Readers refuse a torn publication. An explicitly approved sync can
         // recover a crash on either side of the atomic database replacement.
@@ -424,20 +520,27 @@ impl Engine {
         // Only independent cards run concurrently. The root index and receipt
         // remain publication markers and follow the completed database write.
         let root = &self.root;
-        self.pool.install(|| {
-            update
-                .par_iter()
-                .filter(|p| p.as_str() != ".grai/_index.grai")
-                .try_for_each(|p| {
-                    markdown::guard(root, receipt, p)?;
-                    root.write(p, cards[p].as_bytes())
-                })
-        })?;
+        for (i, batch) in update.chunks(512).enumerate() {
+            let written = i * 512;
+            progress.stage(
+                5. + written as f64 / update.len() as f64,
+                &format!("Publishing maps · {written} of {}", update.len()),
+            );
+            self.pool.install(|| {
+                batch
+                    .par_iter()
+                    .filter(|p| p.as_str() != ".grai/_index.grai")
+                    .try_for_each(|p| {
+                        markdown::guard(root, receipt, p)?;
+                        root.write(p, cards[p].as_bytes())
+                    })
+            })?;
+        }
         for p in &remove {
             markdown::guard(&self.root, receipt, p)?;
             self.root.remove_card(p)?;
         }
-        self.trust.publish_data(&db, &backup)?;
+        self.trust.publish_data(&db, &backup, batch)?;
         if update.iter().any(|p| p == ".grai/_index.grai") {
             markdown::guard(&self.root, receipt, ".grai/_index.grai")?;
             self.root
@@ -494,26 +597,41 @@ impl Engine {
             tasks["enrichment"] = enrich::status(&state.current);
             return Ok(tasks);
         }
+        let previous = enrich::status(&state.current);
+        let ids: Vec<_> = args["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["id"].as_str())
+            .filter(|id| !state.current.descriptions.contains_key(*id))
+            .collect();
         let accepted = enrich::submit(&scan, &mut state.current, args, Some(&scope))?;
         if dry_run {
             return Ok(json!({"dry_run":true,"would_accept":accepted,"snapshot":state.current.id}));
         }
+        // An invalid batch must not replace even the private progress view.
+        let mut progress = Progress::start(&self.trust, true, Some(previous));
+        progress.scan(&scan);
+        progress.stage(2., &format!("Validated {accepted} new descriptions"));
         let written = if accepted > 0 {
             self.publish(
                 &receipt,
                 &scan,
-                &state.current,
-                state.previous.as_ref(),
-                receipt.watch,
+                Publication::Batch {
+                    state: &mut state,
+                    ids: &ids,
+                },
+                &mut progress,
             )?
             .0
         } else {
             0
         };
-        Ok(
+        Ok(progress.finish(
             json!({"snapshot":state.current.id, "accepted":accepted,"maps_written":written,
+            "files":scan.files.len(),"skipped":scan.skipped,"limitations":state.current.analysis.limitations,
             "enrichment":enrich::status(&state.current)}),
-        )
+        ))
     }
 
     fn load(&mut self, receipt: &Receipt, scan: &Scan) -> Result<()> {
@@ -606,6 +724,50 @@ impl Engine {
         }
         Ok(result)
     }
+}
+
+#[derive(Serialize, serde::Deserialize)]
+struct GraphSummary {
+    enrichment: Value,
+    scip: Value,
+    symbols: usize,
+    sites: usize,
+    resolution: std::collections::BTreeMap<String, usize>,
+    previous: Value,
+    limitations: Vec<String>,
+}
+
+impl GraphSummary {
+    fn new(current: &Snapshot, previous: Option<&Snapshot>) -> Self {
+        let mut resolution = std::collections::BTreeMap::new();
+        for site in &current.analysis.sites {
+            *resolution.entry(site.resolution.as_str()).or_insert(0usize) += 1;
+        }
+        Self {
+            enrichment: enrich::status(current),
+            scip: json!(current.scip),
+            symbols: current.analysis.symbols.len(),
+            sites: current.analysis.sites.len(),
+            resolution: resolution
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect(),
+            previous: json!(previous.map(|s| &s.id)),
+            limitations: current.analysis.limitations.clone(),
+        }
+    }
+}
+
+// Bind the hint to the exact published image, including enrichment-only
+// updates that retain the same source and graph identifiers.
+fn summary_checksum(db: &str, snapshot: &str, source: &str, summary: &Value) -> Result<String> {
+    Ok(digest(serde_json::to_vec(&(
+        "status-v1",
+        db,
+        snapshot,
+        source,
+        summary,
+    ))?))
 }
 
 fn changes(base: &Snapshot, scan: &Scan) -> Value {

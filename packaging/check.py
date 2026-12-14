@@ -91,7 +91,7 @@ def check_packaging(base, claude):
     config = json.loads((plugin / ".mcp.json").read_text(encoding="utf-8"))
     assert config["mcpServers"]["grai"]["args"] == ARGS
     assert str(base) not in json.dumps(config) and str(ROOT) not in json.dumps(config)
-    assert json.loads((plugin / ".codex-plugin/plugin.json").read_text())["version"] == "0.3.0"
+    assert json.loads((plugin / ".codex-plugin/plugin.json").read_text())["version"] == "0.3.1"
     assert {p.name for p in (plugin / "server").iterdir()} == {"grai", "grai.jar"}
     target = claude / "src/Demo.java"
     extra = plugin / "extra"
@@ -276,7 +276,7 @@ def check_claude(base, env, mcpb, project, other):
         run([mcpb, "unpack", bundle, root], base, env)
         run([mcpb, "validate", root / "manifest.json"], base, env)
     manifest = json.loads((root / "manifest.json").read_text())
-    assert manifest["version"] == "0.3.0" and not manifest.get("user_config")
+    assert manifest["version"] == "0.3.1" and not manifest.get("user_config")
     conf = manifest["server"]["mcp_config"]
     assert conf["command"] == "${__dirname}/server/grai"
     assert conf["args"] == ARGS
