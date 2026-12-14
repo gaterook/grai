@@ -1,0 +1,644 @@
+//! Evidence and validation for optional, host-provided Java descriptions.
+use crate::{
+    files::{SENSITIVE, Scan, Source, digest},
+    store::{Site, Snapshot, Symbol},
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::LazyLock,
+};
+
+const SCHEMA: &str = "java-v2";
+const MAX_CONTEXT: usize = 60 * 1024;
+const MAX_LINKS: usize = 32;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Description {
+    pub owner: String,
+    pub fingerprint: String,
+    pub summary: String,
+    pub model: String,
+    pub host: String,
+    pub links: BTreeMap<usize, String>,
+    pub evidence: Proof,
+    pub cache_key: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Claim {
+    pub text: String,
+    pub lines: Vec<u32>,
+    pub sites: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Proof {
+    pub schema: String,
+    pub language: String,
+    pub facts: Vec<Claim>,
+    pub purpose: Option<Claim>,
+    pub unknown: Vec<String>,
+}
+
+pub(crate) fn eligible(s: &Symbol) -> bool {
+    s.kind == "type"
+        || (s.kind == "method"
+            && s.name != "<lambda>"
+            && !s.summary.starts_with("Synthetic record accessor."))
+}
+
+pub fn status(graph: &Snapshot) -> Value {
+    let eligible = graph
+        .analysis
+        .symbols
+        .iter()
+        .filter(|s| eligible(s))
+        .count();
+    let completed = graph.descriptions.len();
+    let links: usize = graph.descriptions.values().map(|d| d.links.len()).sum();
+    json!({"eligible":eligible,"completed":completed,"pending":eligible.saturating_sub(completed),
+           "links":links,"parallelism":5})
+}
+
+struct Catalog<'a> {
+    files: HashMap<&'a str, &'a Source>,
+    symbols: HashMap<&'a str, &'a Symbol>,
+    calls: HashMap<&'a str, Vec<&'a Site>>,
+    hashes: HashMap<&'a str, String>,
+    language: &'a str,
+}
+
+struct Evidence<'a> {
+    fingerprint: String,
+    links: Vec<(&'a Site, &'a Symbol)>,
+    links_truncated: bool,
+}
+
+impl<'a> Catalog<'a> {
+    fn new(scan: &'a Scan, graph: &'a Snapshot) -> Result<Self> {
+        ensure!(
+            scan.id
+                == graph
+                    .scip
+                    .as_ref()
+                    .and_then(|p| p["source_snapshot"].as_str())
+                    .unwrap_or(&graph.id),
+            "Index is stale. Synchronize before enrichment"
+        );
+        let mut calls: HashMap<&str, Vec<&Site>> = HashMap::new();
+        for p in &graph.analysis.sites {
+            if matches!(p.op.as_str(), "CALL" | "CONSTRUCT") {
+                calls.entry(&p.owner).or_default().push(p);
+            }
+        }
+        Ok(Self {
+            files: scan.files.iter().map(|s| (s.path.as_str(), s)).collect(),
+            symbols: graph
+                .analysis
+                .symbols
+                .iter()
+                .map(|s| (s.id.as_str(), s))
+                .collect(),
+            calls,
+            hashes: HashMap::new(),
+            language: &scan.language,
+        })
+    }
+
+    fn source(&self, s: &Symbol) -> Result<&'a str> {
+        self.files
+            .get(s.file.as_str())
+            .and_then(|f| f.text.get(s.start_byte..s.end_byte))
+            .context("Missing declaration evidence")
+    }
+
+    fn hash(&mut self, s: &'a Symbol) -> Result<String> {
+        if let Some(value) = self.hashes.get(s.id.as_str()) {
+            return Ok(value.clone());
+        }
+        let value = digest(self.source(s)?);
+        self.hashes.insert(&s.id, value.clone());
+        Ok(value)
+    }
+
+    fn evidence(&mut self, s: &'a Symbol) -> Result<Evidence<'a>> {
+        // JavaFacts orders sites by source byte. A chain such as a().b() has
+        // two sites at one offset, so neither can safely carry a rationale.
+        let sites = self.calls.get(s.id.as_str()).map_or(&[][..], Vec::as_slice);
+        let mut links = Vec::new();
+        let mut links_truncated = false;
+        let mut bytes = 0;
+        for group in sites.chunk_by(|a, b| a.start_byte == b.start_byte) {
+            let [p] = group else { continue };
+            let Some(target) = p.target.as_deref().and_then(|id| self.symbols.get(id)) else {
+                continue;
+            };
+            if p.resolution != "resolved"
+                || p.candidates.len() > 1
+                || p.candidates.first().is_some_and(|id| id != &target.id)
+                || p.start_byte < s.start_byte
+                || p.start_byte >= p.end_byte
+                || p.end_byte > s.end_byte
+            {
+                continue;
+            }
+            bytes += target.signature.len();
+            if links.len() == MAX_LINKS || bytes > 8192 {
+                links_truncated = true;
+                break;
+            }
+            links.push((*p, *target));
+        }
+        // Only relative offsets and direct target evidence matter. Hashing a
+        // whole file here would discard unchanged work on every unrelated edit.
+        let mut context = Vec::with_capacity(links.len());
+        for (p, t) in &links {
+            context.push((
+                p.start_byte - s.start_byte,
+                p.end_byte - s.start_byte,
+                &p.op,
+                &p.dispatch,
+                &p.condition,
+                &t.id,
+                &t.signature,
+                self.hash(t)?,
+            ));
+        }
+        let fingerprint = digest(serde_json::to_vec(&(
+            SCHEMA,
+            self.language,
+            &s.file,
+            &s.kind,
+            &s.signature,
+            self.hash(s)?,
+            context,
+            links_truncated,
+        ))?);
+        Ok(Evidence {
+            fingerprint,
+            links,
+            links_truncated,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Backup {
+    symbols: Vec<Symbol>,
+    descriptions: BTreeMap<String, Description>,
+}
+
+pub fn backup(graph: &Snapshot) -> Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Saved<'a> {
+        symbols: Vec<&'a Symbol>,
+        descriptions: &'a BTreeMap<String, Description>,
+    }
+    Ok(serde_json::to_vec(&Saved {
+        symbols: graph
+            .analysis
+            .symbols
+            .iter()
+            .filter(|s| graph.descriptions.contains_key(&s.id))
+            .collect(),
+        descriptions: &graph.descriptions,
+    })?)
+}
+
+pub fn reconcile(
+    scan: &Scan,
+    current: &mut Snapshot,
+    previous: Option<&Snapshot>,
+    backup: Option<&Backup>,
+) -> Result<()> {
+    current.descriptions.clear();
+    let (symbols, descriptions) = if let Some(p) = previous {
+        (&p.analysis.symbols, &p.descriptions)
+    } else if let Some(b) = backup {
+        (&b.symbols, &b.descriptions)
+    } else {
+        return Ok(());
+    };
+    if descriptions.is_empty() {
+        return Ok(());
+    }
+    let mut catalog = Catalog::new(scan, current)?;
+    let mut kept = BTreeMap::new();
+    for before in symbols {
+        let Some(d) = descriptions.get(&before.id) else {
+            continue;
+        };
+        let Some(s) = catalog
+            .symbols
+            .get(before.id.as_str())
+            .copied()
+            .filter(|s| eligible(s))
+        else {
+            continue;
+        };
+        let evidence = catalog.evidence(s)?;
+        if d.owner != s.id || d.fingerprint != evidence.fingerprint {
+            continue;
+        }
+        let mut relocated = d.clone();
+        relocated.links.clear();
+        let proof = &mut relocated.evidence;
+        for claim in proof.facts.iter_mut().chain(proof.purpose.iter_mut()) {
+            for line in &mut claim.lines {
+                *line = s.start_line + (*line - before.start_line);
+            }
+        }
+        for (site, _) in evidence.links {
+            let offset = before.start_byte + (site.start_byte - s.start_byte);
+            if let Some(text) = d.links.get(&offset) {
+                relocated.links.insert(site.start_byte, text.clone());
+            }
+        }
+        if relocated.links.len() == d.links.len() {
+            kept.insert(s.id.clone(), relocated);
+        }
+    }
+    current.descriptions = kept;
+    Ok(())
+}
+
+fn fields(value: &Value, allowed: &[&str]) -> Result<()> {
+    ensure!(
+        value
+            .as_object()
+            .is_some_and(|m| m.keys().all(|k| allowed.contains(&k.as_str()))),
+        "Expected an object with recognized fields"
+    );
+    Ok(())
+}
+
+fn text(value: &Value) -> Result<&str> {
+    value
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .context("Expected nonempty text")
+}
+
+fn batch_id(scope: Option<&str>, snapshot: &str, mut ids: Vec<&str>) -> Result<String> {
+    ids.sort_unstable();
+    Ok(digest(serde_json::to_vec(&(SCHEMA, scope, snapshot, ids))?))
+}
+
+fn site_id(s: &Symbol, p: &Site) -> String {
+    format!("s{}", p.start_byte - s.start_byte)
+}
+
+pub fn tasks(scan: &Scan, graph: &Snapshot, args: &Value, scope: Option<&str>) -> Result<Value> {
+    fields(args, &["limit", "file", "symbol", "after", "ids"])?;
+    let limit = args
+        .get("limit")
+        .unwrap_or(&json!(5))
+        .as_u64()
+        .filter(|n| (1..=25).contains(n))
+        .context("Use a task limit from 1 to 25")? as usize;
+    let file = args.get("file").map(text).transpose()?;
+    let symbol = args.get("symbol").map(text).transpose()?;
+    let ids = args
+        .get("ids")
+        .map(|v| {
+            array(v, 1, 25)?
+                .iter()
+                .map(text)
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?;
+    let mut catalog = Catalog::new(scan, graph)?;
+    let mut members: HashMap<&str, Vec<&str>> = HashMap::new();
+    for s in &graph.analysis.symbols {
+        if !s.parent.is_empty() && (s.kind != "method" || eligible(s)) {
+            members.entry(&s.parent).or_default().push(&s.signature);
+        }
+    }
+    let mut after = args.get("after").map(text).transpose()?;
+    let mut rows = Vec::new();
+    let mut truncated = false;
+    let mut budget = MAX_CONTEXT - 1024;
+    for s in &graph.analysis.symbols {
+        if let Some(last) = after {
+            if last == s.id {
+                after = None
+            }
+            continue;
+        }
+        if !eligible(s)
+            || ids
+                .as_ref()
+                .is_some_and(|list| !list.contains(&s.id.as_str()))
+            || file.is_some_and(|f| f != s.file)
+            || symbol.is_some_and(|id| id != s.id && id != s.signature)
+            || graph.descriptions.contains_key(&s.id)
+        {
+            continue;
+        }
+        if rows.len() == limit {
+            truncated = true;
+            break;
+        }
+        let evidence = catalog.evidence(s)?;
+        let links: Vec<_> = evidence
+            .links
+            .iter()
+            .map(|(p, t)| {
+                json!({
+                    "site_id":site_id(s,p),"start_byte":p.start_byte,"end_byte":p.end_byte,"line":p.line,
+                    "op":p.op,"dispatch":p.dispatch,"target":t.signature,"target_id":t.id
+                })
+            })
+            .collect();
+        let all = members.get(s.id.as_str()).map_or(&[][..], Vec::as_slice);
+        let mut size = 0;
+        let names: Vec<_> = all
+            .iter()
+            .take(32)
+            .take_while(|name| {
+                size += name.len();
+                size <= 4096
+            })
+            .collect();
+        let body = catalog.source(s)?;
+        let mut source = &body[..body.floor_char_boundary(8192)];
+        while serde_json::to_vec(source)?.len() > 12 * 1024 {
+            source = &source[..source.floor_char_boundary(source.len() / 2)];
+        }
+        let row = json!({
+            "id":s.id,"fingerprint":evidence.fingerprint,"signature":s.signature,"kind":s.kind,
+            "file":s.file,"source_sha256":catalog.files[s.file.as_str()].sha256,
+            "start_line":s.start_line,"end_line":s.end_line,"start_byte":s.start_byte,"end_byte":s.end_byte,
+            "source":source,"source_truncated":source.len() < body.len(),
+            "members":names,"members_truncated":names.len() < all.len(),
+            "links":links,"links_truncated":evidence.links_truncated
+        });
+        let cost = serde_json::to_vec(&row)?.len() + 1;
+        if cost > budget {
+            ensure!(
+                !rows.is_empty(),
+                "Declaration metadata exceeds the response budget"
+            );
+            truncated = true;
+            break;
+        }
+        budget -= cost;
+        rows.push(row);
+    }
+    ensure!(
+        after.is_none(),
+        "Invalid position. Request the first page again"
+    );
+    let batch = batch_id(
+        scope,
+        &graph.id,
+        rows.iter().map(|t| text(&t["id"])).collect::<Result<_>>()?,
+    )?;
+    Ok(
+        json!({"snapshot":graph.id,"batch":batch,"schema":SCHEMA,"language":scan.language,"tasks":rows,"truncated":truncated}),
+    )
+}
+
+// Generated text is untrusted even when the host is local. Keep values on one
+// line and reject markup, invisible formatting and high-signal credential forms.
+static UNSAFE_TEXT: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\x60<>]|\]\s*[(\[]|://|\bbearer\s+\S+|\b(?:password|passwd|api[_-]?key|(?:access[_-]?)?token|(?:client[_-]?)?secret|secret[_-]?key)\s*[:=]|\b(?:sk-|gh[pousr]_|github_pat_)[a-z0-9_-]{12,}|\bAKIA[A-Z0-9]{16}\b")
+        .expect("constant generated text pattern")
+});
+
+fn summary(value: &Value, limit: usize) -> Result<String> {
+    let s = text(value)?;
+    ensure!(
+        s.chars().count() <= limit && !SENSITIVE.is_match(s) && !UNSAFE_TEXT.is_match(s),
+        "Use plain single-line text up to {limit} characters without secrets or markup"
+    );
+    Ok(s.to_owned())
+}
+
+fn array(value: &Value, min: usize, max: usize) -> Result<&[Value]> {
+    value
+        .as_array()
+        .filter(|v| (min..=max).contains(&v.len()))
+        .map(Vec::as_slice)
+        .context("Invalid task array length or type")
+}
+
+fn validate_claim(
+    raw: &Value,
+    s: &Symbol,
+    evidence: &Evidence,
+    links: &mut BTreeMap<usize, String>,
+) -> Result<Claim> {
+    fields(raw, &["text", "lines", "sites"])?;
+    let mut lines = Vec::new();
+    let mut sites = Vec::new();
+    if let Some(values) = raw.get("lines") {
+        for value in array(values, 1, 16)? {
+            let line = value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| (s.start_line..=s.end_line).contains(n))
+                .context("Invalid line outside the declaration")?;
+            ensure!(!lines.contains(&line), "Duplicate evidence line");
+            lines.push(line);
+        }
+    }
+    let message = summary(
+        &raw["text"],
+        if raw.get("sites").is_some() { 140 } else { 500 },
+    )?;
+    if let Some(values) = raw.get("sites") {
+        for value in array(values, 1, MAX_LINKS)? {
+            let id = text(value)?;
+            let (site, _) = evidence
+                .links
+                .iter()
+                .find(|(p, _)| site_id(s, p) == id)
+                .context("Invalid site for this declaration")?;
+            ensure!(
+                links.insert(site.start_byte, message.clone()).is_none(),
+                "Duplicate evidence site"
+            );
+            sites.push(id.to_owned());
+        }
+    }
+    ensure!(
+        !lines.is_empty() || !sites.is_empty(),
+        "Invalid claim without evidence"
+    );
+    Ok(Claim {
+        text: message,
+        lines,
+        sites,
+    })
+}
+
+fn describe(
+    item: &Value,
+    s: &Symbol,
+    ev: Evidence,
+    host: &str,
+    model: &str,
+    language: &str,
+) -> Result<Description> {
+    let mut links = BTreeMap::new();
+    let facts = array(&item["facts"], 0, 40)?
+        .iter()
+        .map(|v| validate_claim(v, s, &ev, &mut links))
+        .collect::<Result<Vec<_>>>()?;
+    let purpose = match item.get("purpose").context("Missing purpose")? {
+        Value::Null => None,
+        claim => Some(validate_claim(claim, s, &ev, &mut links)?),
+    };
+    let unknown = array(&item["unknown"], 0, 8)?
+        .iter()
+        .map(|v| summary(v, 100))
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        !facts.is_empty() || !unknown.is_empty(),
+        "Explain missing facts in unknown"
+    );
+    let prose = facts
+        .iter()
+        .filter(|f| !f.lines.is_empty())
+        .chain(purpose.iter())
+        .map(|f| f.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let limit = if s.kind == "type" { 500 } else { 300 };
+    ensure!(
+        prose.chars().count() <= limit,
+        "Invalid description length. Limit is {limit} characters"
+    );
+    let cache_key = digest(serde_json::to_vec(&(
+        SCHEMA,
+        &ev.fingerprint,
+        host,
+        model,
+        language,
+    ))?);
+    Ok(Description {
+        owner: s.id.clone(),
+        fingerprint: ev.fingerprint,
+        summary: prose,
+        model: model.into(),
+        host: host.into(),
+        links,
+        cache_key,
+        evidence: Proof {
+            schema: SCHEMA.into(),
+            language: language.into(),
+            facts,
+            purpose,
+            unknown,
+        },
+    })
+}
+
+pub fn submit(
+    scan: &Scan,
+    current: &mut Snapshot,
+    args: &Value,
+    scope: Option<&str>,
+) -> Result<usize> {
+    fields(
+        args,
+        &[
+            "snapshot", "batch", "language", "confirm", "host", "model", "items",
+        ],
+    )?;
+    ensure!(args["confirm"] == true, "Confirm enrichment before writing");
+    ensure!(
+        args["snapshot"] == current.id,
+        "Stale snapshot. Request tasks again"
+    );
+    let host = text(&args["host"])?;
+    ensure!(
+        matches!(host, "codex" | "claude"),
+        "Expected host codex or claude"
+    );
+    let model = summary(&args["model"], 80)?;
+    ensure!(
+        model.as_bytes()[0].is_ascii_alphanumeric()
+            && model
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:/+ -".contains(&b)),
+        "Invalid model name"
+    );
+    let items = args["items"]
+        .as_array()
+        .filter(|a| (1..=25).contains(&a.len()))
+        .context("Submit 1 to 25 items")?;
+    ensure!(
+        args["language"] == scan.language,
+        "Invalid description language"
+    );
+    ensure!(
+        args["batch"]
+            == batch_id(
+                scope,
+                &current.id,
+                items
+                    .iter()
+                    .map(|i| text(&i["id"]))
+                    .collect::<Result<_>>()?
+            )?,
+        "Invalid batch. Return all and only the requested task IDs"
+    );
+    let mut catalog = Catalog::new(scan, current)?;
+    let mut batch = BTreeMap::new();
+    for item in items {
+        fields(item, &["id", "fingerprint", "facts", "purpose", "unknown"])?;
+        let id = text(&item["id"])?;
+        let s = catalog
+            .symbols
+            .get(id)
+            .copied()
+            .filter(|s| eligible(s))
+            .context("Unknown or ineligible task")?;
+        let evidence = catalog.evidence(s)?;
+        ensure!(
+            item["fingerprint"] == evidence.fingerprint,
+            "Stale task fingerprint. Request tasks again"
+        );
+        let d = describe(item, s, evidence, host, &model, &scan.language)?;
+        ensure!(
+            current.descriptions.get(id).is_none_or(|known| *known == d),
+            "Conflicting description. Existing work was preserved"
+        );
+        ensure!(batch.insert(s.id.clone(), d).is_none(), "Duplicate task");
+    }
+    // Validate the entire batch before changing even one entry. Identical
+    // retries are accepted without publishing a replacement.
+    batch.retain(|id, _| !current.descriptions.contains_key(id));
+    let added = batch.len();
+    current.descriptions.extend(batch);
+    Ok(added)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn generated_text_is_bounded_plain_prose() {
+        assert!(summary(&json!("é".repeat(140)), 140).is_ok());
+        assert!(summary(&json!("é".repeat(141)), 140).is_err());
+        for value in [
+            "",
+            "  ",
+            "a\nb",
+            "a\u{202e}b",
+            "a\u{2028}b",
+            "![x](payload)",
+            "<img>",
+            "Authorization: Bearer example",
+            "password = example",
+            "-----BEGIN RSA PRIVATE KEY-----",
+        ] {
+            assert!(summary(&json!(value), 140).is_err());
+        }
+    }
+}

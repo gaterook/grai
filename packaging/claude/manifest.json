@@ -2,9 +2,9 @@
   "manifest_version": "0.3",
   "name": "grai",
   "display_name": "GRAI",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Analyze Java repositories from chat. Choose a folder when you start an analysis. Requires JDK 21 or newer.",
-  "long_description": "Ask Claude to run grai_analyze for the current repository. When no workspace is available, select a folder in macOS or provide an absolute path. After approval, five workers build a local index and Markdown maps under .grai/ and watch saved edits. Run grai_analyze again to switch projects. Ask Claude to run grai_close to disconnect. Tool results can include source code, so choose projects you can share with your assistant.",
+  "long_description": "Ask Claude to run grai_analyze for the current repository. When no workspace is available, select a folder in macOS or provide an absolute path. After approval, five workers build a local index and Markdown maps under .grai/ and watch saved edits. Ask Claude to use grai_tasks and grai_submit in this chat to describe pending types, methods and calls. No API key is needed. Keep up to five projects open. Use grai_projects and verify each path before querying that project_id. Ask Claude to run grai_close to disconnect. Tool results can include source code, so choose projects you can share with your assistant.",
   "author": { "name": "GRAI" },
   "compatibility": { "platforms": ["darwin"] },
   "server": {
@@ -12,7 +12,7 @@
     "entry_point": "server/grai",
     "mcp_config": {
       "command": "${__dirname}/server/grai",
-      "args": ["serve", "--interactive", "--threads", "5", "--setup", "--watch"]
+      "args": ["serve", "--interactive", "--multi", "--threads", "5", "--setup", "--watch"]
     }
   },
   "tools_generated": true

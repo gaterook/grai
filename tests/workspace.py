@@ -70,8 +70,11 @@ class Workspace(unittest.TestCase):
                                        dict(workspace=self.deep, confirm=True))
         for report in [*answers, status]:
             self.assertEqual(report.get("project_path"), str(self.project), report)
+            self.assertEqual(report["database_path"], status["database_path"])
             self.assertEqual(report["files"], 2)
             self.assertTrue(report["indexed"] and report["watching"])
+        self.assertEqual(Path(status["database_path"]).parent.parent, self.home / ".grai/db")
+        self.assertFalse(list(self.project.rglob("index.db*")))
         self.assertTrue(answers[-1]["unchanged"])
         self.assertTrue((self.project / ".grai/src/module/src/main/java/Inner.java.grai").is_file())
         self.assertFalse((self.deep / ".grai").exists())

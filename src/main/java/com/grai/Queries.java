@@ -93,7 +93,7 @@ final class Queries {
         void ambiguous(QueryGraph graph, List<Symbol> matches) {
             error("ambiguous_symbol");
             JsonArray options = new JsonArray();
-            matches.stream().limit(5).forEach(symbol -> options.add(graph.symbol(symbol)));
+            matches.stream().limit(5).forEach(symbol -> options.add(graph.staticSymbol(symbol)));
             value.add("candidates", options);
             truncated = matches.size() > 5;
         }
@@ -308,7 +308,7 @@ final class Queries {
                 }
             }
         }
-        JsonObject item = graph.symbol(s);
+        JsonObject item = graph.staticSymbol(s);
         item.addProperty("excerpt_start_line", first);
         item.addProperty("excerpt_end_line", last);
         item.addProperty("source", new String(bytes, lo, hi - lo, StandardCharsets.UTF_8));

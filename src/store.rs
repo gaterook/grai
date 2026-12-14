@@ -55,22 +55,43 @@ pub struct Snapshot {
     pub id: String,
     pub hashes: BTreeMap<String, String>,
     pub analysis: Analysis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scip: Option<serde_json::Value>,
+    #[serde(default)]
+    pub descriptions: BTreeMap<String, crate::enrich::Description>,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct Receipt {
     pub db: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<String>,
     pub policy: String,
     pub snapshot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_snapshot: Option<String>,
+    // Older writers must fail closed before dropping semantic state.
+    #[serde(rename = "watch_v2", alias = "watch")]
     pub watch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Box<Receipt>>,
     pub outputs: BTreeMap<String, String>,
 }
 const MAX_RECEIPT: usize = 16 * 1024 * 1024;
 impl Receipt {
+    pub fn source(&self) -> &str {
+        self.source_snapshot.as_deref().unwrap_or(&self.snapshot)
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let data = serde_json::to_vec(self)?;
         ensure!(
-            data.len() <= MAX_RECEIPT,
+            data.len()
+                <= if self.pending.is_some() {
+                    MAX_RECEIPT * 2 + 128
+                } else {
+                    MAX_RECEIPT
+                },
             "Too many map paths. Select a smaller module"
         );
         Ok(data)
@@ -82,35 +103,207 @@ impl Receipt {
 pub struct Trust {
     dir: PathBuf,
     name: String,
+    key: String,
+    legacy: PathBuf,
 }
 impl Trust {
     pub fn for_root(root: &Root) -> Result<Self> {
-        let name = format!("{}.json", root.identity()?);
-        let dir =
-            PathBuf::from(env::var_os("HOME").context("Missing HOME")?).join(".local/state/grai");
+        let key = root.identity()?;
+        let name = format!("{key}.json");
+        let home = PathBuf::from(env::var_os("HOME").context("Missing HOME")?).canonicalize()?;
+        let dir = home.join(".grai");
+        let legacy = home.join(".local/state/grai");
+        ensure!(
+            !root.path.starts_with(&dir) || root.path.starts_with(dir.join("staged")),
+            "Choose a project outside private state"
+        );
         ensure!(
             dir.is_absolute() && !dir.starts_with(&root.path),
             "Private state must be outside the project"
         );
-        Ok(Self { dir, name })
+        Ok(Self {
+            dir,
+            name,
+            key,
+            legacy,
+        })
     }
-    fn open(&self) -> Result<Root> {
+
+    pub fn database_path(&self) -> PathBuf {
+        self.dir.join("db").join(&self.key).join("index.db")
+    }
+
+    fn open_private(path: &std::path::Path) -> Result<Root> {
         use std::os::unix::fs::MetadataExt;
-        let m = self.dir.symlink_metadata()?;
+        let m = path.symlink_metadata()?;
         ensure!(
             m.is_dir() && m.uid() == rustix::process::getuid().as_raw() && m.mode() & 0o077 == 0,
             "GRAI state directory must be private (0700)"
         );
-        Root::new(&self.dir)
+        let root = Root::new(path)?;
+        ensure!(root.path == path, "Redirected GRAI state directory");
+        Ok(root)
     }
-    pub fn load(&self) -> Result<Option<Receipt>> {
-        if !self.dir.try_exists()? {
-            return Ok(None);
+
+    fn open(&self) -> Result<Root> {
+        Self::open_private(&self.dir)
+    }
+
+    fn area(&self, create: bool) -> Result<Option<Root>> {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut path = self.dir.clone();
+        for part in ["", "db", self.key.as_str()] {
+            if !part.is_empty() {
+                path.push(part);
+            }
+            if !path.try_exists()? {
+                if !create {
+                    return Ok(None);
+                }
+                match fs::DirBuilder::new().mode(0o700).create(&path) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Self::open_private(&path)?;
         }
-        self.open()?
-            .read(&self.name, MAX_RECEIPT)?
-            .map(|s| serde_json::from_slice(&s).context("Invalid receipt"))
-            .transpose()
+        Ok(Some(Self::open_private(&path)?))
+    }
+
+    pub fn database(&self) -> Result<Option<Vec<u8>>> {
+        match self.area(false)? {
+            Some(area) => area.read("index.db", MAX_DB),
+            None => Ok(None),
+        }
+    }
+
+    pub fn check_destinations(&self) -> Result<()> {
+        let area = self
+            .area(true)?
+            .context("Missing private database directory")?;
+        for name in ["index.db", "descriptions.json"] {
+            match area.path.join(name).symlink_metadata() {
+                Ok(m) => {
+                    use std::os::unix::fs::MetadataExt;
+                    ensure!(
+                        m.is_file()
+                            && m.nlink() == 1
+                            && m.uid() == rustix::process::getuid().as_raw(),
+                        "Unsafe private database destination"
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn publish_data(&self, bytes: &[u8], backup: &[u8]) -> Result<()> {
+        let area = self
+            .area(true)?
+            .context("Missing private database directory")?;
+        area.write("index.db", bytes)?;
+        area.write("descriptions.json", backup)
+    }
+
+    pub fn backup(&self, receipt: &Receipt) -> Result<Option<crate::enrich::Backup>> {
+        let Some(hash) = &receipt.backup else {
+            return Ok(None);
+        };
+        let Some(area) = self.area(false)? else {
+            return Ok(None);
+        };
+        let Some(bytes) = area.read("descriptions.json", MAX_DB)? else {
+            return Ok(None);
+        };
+        ensure!(
+            digest(&bytes) == *hash,
+            "Unverified description backup. Inspect it or explicitly rebuild"
+        );
+        Ok(Some(
+            serde_json::from_slice(&bytes).context("Invalid description backup")?,
+        ))
+    }
+
+    pub fn refresh_backup(&self, receipt: &Receipt, current: &Snapshot) -> Result<()> {
+        if let Some(expected) = &receipt.backup {
+            let area = self
+                .area(true)?
+                .context("Missing private database directory")?;
+            if area.read("descriptions.json", MAX_DB)?.map(digest).as_ref() != Some(expected) {
+                let bytes = crate::enrich::backup(current)?;
+                ensure!(digest(&bytes) == *expected, "Description backup mismatch");
+                area.write("descriptions.json", &bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load(&self) -> Result<Option<Receipt>> {
+        let saved = self.read_record()?;
+        ensure!(
+            !saved.as_ref().is_some_and(|r| r.pending.is_some()),
+            "Publication in progress or interrupted. Retry or run grai sync"
+        );
+        Ok(saved)
+    }
+
+    /// Called only while holding the project writer lock. Accept exactly the
+    /// two images prepared by this account, preserving any other map as an edit.
+    pub fn recover(&self, root: &Root, force: bool) -> Result<Receipt> {
+        let mut prior = self.read_record()?.unwrap_or_default();
+        let Some(pending) = prior.pending.take() else {
+            return Ok(prior);
+        };
+        let db = self.database()?.map(digest).unwrap_or_default();
+        ensure!(
+            force || db.is_empty() || db == pending.db || db == prior.db,
+            "Unverified database during interrupted publication. Review and rebuild"
+        );
+        let (mut base, other) = if db == pending.db {
+            (*pending, prior)
+        } else {
+            (prior, *pending)
+        };
+        for (path, hash) in other.outputs {
+            if base.outputs.get(&path) != Some(&hash)
+                && root
+                    .read(&path, crate::markdown::MAX_CARD)?
+                    .map(digest)
+                    .as_ref()
+                    == Some(&hash)
+            {
+                base.outputs.insert(path, hash);
+            }
+        }
+        if !db.is_empty() && !force && db == base.db {
+            let image = Store::read(self, &base)?;
+            self.refresh_backup(&base, &image.current)?;
+        }
+        self.save(&base)?;
+        Ok(base)
+    }
+
+    fn read_record(&self) -> Result<Option<Receipt>> {
+        if self.dir.try_exists()?
+            && let Some(s) = self.open()?.read(&self.name, MAX_RECEIPT * 2 + 128)?
+        {
+            return Ok(Some(serde_json::from_slice(&s).context("Invalid receipt")?));
+        }
+        // The earlier installation kept its receipt outside Git too. Import only
+        // the owner's map hashes. Never open a database supplied by a checkout.
+        if self.legacy.join(&self.name).try_exists()?
+            && let Some(s) = Self::open_private(&self.legacy)?.read(&self.name, MAX_RECEIPT)?
+        {
+            let previous: Receipt = serde_json::from_slice(&s).context("Invalid legacy receipt")?;
+            return Ok(Some(Receipt {
+                outputs: previous.outputs,
+                ..Receipt::default()
+            }));
+        }
+        Ok(None)
     }
     pub fn prepare(&self) -> Result<Root> {
         use std::os::unix::fs::DirBuilderExt;
@@ -123,7 +316,17 @@ impl Trust {
         self.open()
     }
     pub fn save(&self, r: &Receipt) -> Result<()> {
-        self.prepare()?.write(&self.name, &r.encode()?)
+        let area = self.prepare()?;
+        if !self.dir.join(&self.name).try_exists()? && self.legacy.join(&self.name).try_exists()? {
+            // Prevent an older watcher from republishing stale maps after migration.
+            let old = Self::open_private(&self.legacy)?;
+            if let Some(bytes) = old.read(&self.name, MAX_RECEIPT)? {
+                let mut receipt: Receipt = serde_json::from_slice(&bytes)?;
+                receipt.watch = false;
+                old.write(&self.name, &receipt.encode()?)?;
+            }
+        }
+        area.write(&self.name, &r.encode()?)
     }
 }
 
@@ -147,10 +350,10 @@ fn split_identifiers(s: &str) -> String {
 }
 
 impl Store {
-    pub fn read(root: &Root, receipt: &Receipt) -> Result<Self> {
-        let data = root
-            .read(".grai/index.db", MAX_DB)?
-            .context("Missing index.db. Rebuild from source")?;
+    pub fn read(trust: &Trust, receipt: &Receipt) -> Result<Self> {
+        let data = trust
+            .database()?
+            .context("Missing private index.db. Analyze the project to recreate it")?;
         Self::decode(data, receipt)
     }
     pub fn decode(data: Vec<u8>, receipt: &Receipt) -> Result<Self> {
@@ -191,9 +394,16 @@ impl Store {
             CREATE TABLE files(path TEXT PRIMARY KEY, sha256 TEXT NOT NULL);
             CREATE TABLE symbols(id TEXT PRIMARY KEY, file TEXT NOT NULL, signature TEXT NOT NULL, kind TEXT NOT NULL, start_byte INTEGER, end_byte INTEGER);
             CREATE TABLE sites(owner TEXT NOT NULL, target TEXT, op TEXT NOT NULL, status TEXT NOT NULL, start_byte INTEGER, end_byte INTEGER);
+            CREATE TABLE candidates(site_row INTEGER NOT NULL, target TEXT NOT NULL, PRIMARY KEY(site_row,target));
             CREATE INDEX callers ON sites(target,op);
             CREATE INDEX callees ON sites(owner);
             CREATE TABLE relations(src TEXT, dst TEXT, kind TEXT);
+            CREATE TABLE descriptions(owner TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+                host TEXT NOT NULL, model TEXT NOT NULL, summary TEXT NOT NULL,
+                evidence TEXT NOT NULL, cache_key TEXT NOT NULL);
+            CREATE TABLE description_jobs(owner TEXT PRIMARY KEY, snapshot TEXT NOT NULL, state TEXT NOT NULL);
+            CREATE TABLE link_descriptions(owner TEXT NOT NULL, start_byte INTEGER NOT NULL,
+                summary TEXT NOT NULL, PRIMARY KEY(owner,start_byte));
             CREATE VIRTUAL TABLE documents USING fts5(name,signature,path,summary,body,content='',tokenize='unicode61');")?;
         for (slot, s) in std::iter::once(current).chain(previous).enumerate() {
             tx.execute(
@@ -223,15 +433,46 @@ impl Store {
                 .chars()
                 .take(if s.kind == "type" { 180 } else { 1800 })
                 .collect::<String>();
+            let row = tx.last_insert_rowid();
+            let mut text = s.summary.clone();
+            if crate::enrich::eligible(s) {
+                let state = if current.descriptions.contains_key(&s.id) {
+                    "completed"
+                } else {
+                    "pending"
+                };
+                tx.prepare_cached("INSERT INTO description_jobs VALUES(?,?,?)")?
+                    .execute(params![s.id, current.id, state])?;
+            }
+            if let Some(d) = current.descriptions.get(&s.id) {
+                tx.prepare_cached("INSERT INTO descriptions VALUES(?,?,?,?,?,?,?)")?
+                    .execute(params![
+                        s.id,
+                        d.fingerprint,
+                        d.host,
+                        d.model,
+                        d.summary,
+                        serde_json::to_string(&d.evidence)?,
+                        d.cache_key
+                    ])?;
+                text.push(' ');
+                text.push_str(&d.summary);
+                for (start, reason) in &d.links {
+                    tx.prepare_cached("INSERT INTO link_descriptions VALUES(?,?,?)")?
+                        .execute(params![s.id, *start as i64, reason])?;
+                    text.push(' ');
+                    text.push_str(reason);
+                }
+            }
             tx.prepare_cached(
                 "INSERT INTO documents(rowid,name,signature,path,summary,body) VALUES(?,?,?,?,?,?)",
             )?
             .execute(params![
-                tx.last_insert_rowid(),
+                row,
                 format!("{} {}", s.name, split_identifiers(&s.name)),
                 s.signature,
                 s.file,
-                s.summary,
+                text,
                 split_identifiers(&body)
             ])?;
         }
@@ -245,6 +486,11 @@ impl Store {
                     p.start_byte as i64,
                     p.end_byte as i64
                 ])?;
+            let site_row = tx.last_insert_rowid();
+            for candidate in &p.candidates {
+                tx.prepare_cached("INSERT INTO candidates VALUES(?,?)")?
+                    .execute(params![site_row, candidate])?;
+            }
         }
         for rel in &current.analysis.relations {
             tx.prepare_cached("INSERT INTO relations VALUES(?,?,?)")?

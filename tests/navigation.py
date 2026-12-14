@@ -241,12 +241,16 @@ def main():
 
         indexed = cli("index")
         assert indexed["files"] == 5 and indexed["threads"] == 5
+        db = Path(indexed["database_path"])
+        assert db.parent.parent == home / ".grai/db" and db.name == "index.db" and db.is_file()
+        assert not (project / ".grai/index.db").exists()
         cli_search = cli("query", "search", json.dumps({"query": "reserve", "limit": 1}))
         with session(command, options) as call:
             baseline = trial(call)
         for threads in (1, 5):
             rebuilt = cli("rebuild", "--threads", str(threads))
             assert rebuilt["snapshot"] == indexed["snapshot"]
+            assert rebuilt["database_path"] == str(db)
             with session(command, options) as call:
                 assert trial(call) == baseline, "Top-three rankings changed across clean builds"
                 if threads == 5:

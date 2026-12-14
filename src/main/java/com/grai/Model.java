@@ -18,7 +18,24 @@ final class Model {
     record Relation(String from, String to, String kind) {}
     record Analysis(List<Symbol> symbols, List<Site> sites, List<Relation> relations,
                     List<String> limitations) {}
-    record Snapshot(String id, Map<String,String> hashes, Analysis analysis) {}
+    record Description(String owner, String fingerprint, String summary, String model,
+                       String host, Map<Integer, String> links) {}
+    record Snapshot(String id, Map<String, String> hashes, Analysis analysis,
+                    Map<String, Description> descriptions) {
+        Snapshot {
+            // Snapshots from before semantic enrichment omit this field.
+            if (descriptions == null) descriptions = Map.of();
+        }
+
+        Snapshot(String id, Map<String, String> hashes, Analysis analysis) {
+            this(id, hashes, analysis, Map.of());
+        }
+
+        Description description(String id) {
+            Description d = descriptions.get(id);
+            return d != null && id.equals(d.owner()) ? d : null;
+        }
+    }
     @FunctionalInterface interface Reader {
         byte[] read(String file) throws IOException;
     }

@@ -73,9 +73,13 @@ class HostRoots(unittest.TestCase):
         self.send(id=3, method="ping")
         self.receive(3)
         self.send(id=request, result={"roots": [self.root]})
-        self.assertEqual(self.receive(2)["structuredContent"]["project_path"], str(self.repo))
+        selected = self.receive(2)["structuredContent"]
+        self.assertEqual(selected["project_path"], str(self.repo))
+        self.assertEqual(Path(selected["database_path"]).parent.parent, self.repo.parent / ".grai/db")
         self.analyze(4, path=str(self.repo))
-        self.assertTrue(self.receive(4)["structuredContent"]["indexed"])
+        explicit = self.receive(4)["structuredContent"]
+        self.assertTrue(explicit["indexed"])
+        self.assertEqual(explicit["database_path"], selected["database_path"])
         self.analyze(5)
         self.send(id=self.receive(), result={"roots": []})
         self.assertTrue(self.receive(5)["isError"])

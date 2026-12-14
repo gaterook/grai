@@ -1,4 +1,4 @@
-//! A stdio connection has at most one live project. Arguments never grant filesystem authority.
+//! Each open project owns a separate verified directory, engine and selection ID.
 use crate::{engine::Engine, files::Root, mcp, worker::Worker, workspace};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -8,14 +8,42 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+const MAX_PROJECTS: usize = 5;
+
+struct Project {
+    handle: String,
+    engine: Engine,
+}
+
+impl Project {
+    fn identify(&self, mut response: Value) -> Value {
+        response["selected"] = json!(true);
+        response["project_path"] = json!(self.engine.path());
+        response["project_id"] = json!(self.handle);
+        if response["policy_changed"] == true
+            || (self.engine.watch && response["watch_approved"] == false)
+        {
+            response["next"] = json!(
+                "Review permissions and exclusions. Request a new selection using grai_analyze before resuming updates."
+            );
+        }
+        response
+    }
+
+    fn status(&self) -> Result<Value> {
+        Ok(self.identify(self.engine.status(false)?))
+    }
+}
+
 pub struct Session {
     pub setup: bool,
     pub watch: bool,
     threads: usize,
     // None for a fixed server. An empty list selects the native approval flow.
     grants: Option<Vec<Root>>,
-    active: Option<Engine>,
-    handle: Option<String>,
+    pub multi: bool,
+    // Most recently approved project is last. Queries never change the default.
+    projects: Vec<Project>,
     schemas: Option<Value>,
 }
 
@@ -26,13 +54,21 @@ impl Session {
             watch: engine.watch,
             threads: 0,
             grants: None,
-            active: Some(engine),
-            handle: None,
+            multi: false,
+            projects: vec![Project {
+                handle: String::new(),
+                engine,
+            }],
             schemas: None,
         }
     }
 
-    pub fn interactive(threads: usize, watch: bool, paths: &[PathBuf]) -> Result<Self> {
+    pub fn interactive(
+        threads: usize,
+        watch: bool,
+        paths: &[PathBuf],
+        multi: bool,
+    ) -> Result<Self> {
         ensure!((1..=32).contains(&threads), "Use 1 to 32 workers");
         let grants = paths
             .iter()
@@ -43,8 +79,8 @@ impl Session {
             watch,
             threads,
             grants: Some(grants),
-            active: None,
-            handle: None,
+            multi,
+            projects: vec![],
             schemas: None,
         })
     }
@@ -64,7 +100,8 @@ impl Session {
     }
 
     pub fn poll(&mut self) {
-        if let Some(engine) = self.active.as_mut() {
+        for p in &mut self.projects {
+            let engine = &mut p.engine;
             engine.watch_error = engine.poll().is_err();
             if engine.watch_error {
                 engine.forget();
@@ -78,21 +115,47 @@ impl Session {
             "next":"For the current Git repository call grai_analyze with confirm=true and workspace set to the chat's physical working directory. Use path for an explicit folder or choose_folder=true for the macOS picker."})
     }
 
-    fn identify(&self, mut response: Value) -> Result<Value> {
-        let engine = self
-            .active
-            .as_ref()
-            .context("Select a project with grai_analyze")?;
-        response["selected"] = json!(true);
-        response["project_path"] = json!(engine.path());
-        response["project_id"] = json!(self.handle);
-        if response["policy_changed"] == true || (self.watch && response["watch_approved"] == false)
-        {
-            response["next"] = json!(
-                "Review permissions and exclusions. Request a new selection using grai_analyze before resuming updates."
-            );
+    fn current(&self) -> Result<Value> {
+        match self.projects.last() {
+            Some(p) => p.status(),
+            None => Ok(self.empty_status()),
         }
-        Ok(response)
+    }
+
+    fn list(&self) -> Value {
+        let projects: Vec<_> = self
+            .projects
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let mut info = json!({"project_id":p.handle,"project_path":p.engine.path(),
+                "active":i+1==self.projects.len(),"watching":false});
+                match p.engine.status(false) {
+                    Ok(status) => {
+                        for k in [
+                            "watching",
+                            "indexed",
+                            "stale",
+                            "policy_changed",
+                            "enrichment",
+                            "watch_error",
+                        ] {
+                            info[k] = status[k].clone()
+                        }
+                    }
+                    Err(_) => info["unavailable"] = json!(true),
+                }
+                info
+            })
+            .collect();
+        json!({"projects":projects,"limit":MAX_PROJECTS,"schema":1})
+    }
+
+    fn position(&self, id: &str) -> Result<usize> {
+        self.projects
+            .iter()
+            .position(|p| p.handle == id)
+            .context("Missing or expired project_id. Verify the current folder with index_status")
     }
 
     fn analyze(&mut self, args: &Value) -> Result<Value> {
@@ -158,53 +221,87 @@ impl Session {
                 "Workspace changed during approval. Retry the command"
             );
         }
+        ensure!(
+            !self.multi
+                || self.projects.len() < MAX_PROJECTS
+                || self.projects.iter().any(|p| p.engine.path() == root.path),
+            "Five projects already open. Use grai_close for a project before adding another"
+        );
         // Always rotate the selection, including A -> B -> A and across processes.
         let mut token = [0u8; 16];
         File::open("/dev/urandom")?.read_exact(&mut token)?;
         let handle = format!("{:032x}", u128::from_be_bytes(token));
         let mut candidate = Engine::from_root(root, self.threads, true, self.watch)?;
-        let indexed = candidate.index(false, true)?;
+        candidate.selection = Some(handle.clone());
+        let mut indexed = candidate.index(false, true)?;
+        indexed["next"] = json!(
+            "For semantic analysis use grai_tasks and submit grounded results with grai_submit in this session. No key required. Skip this step for structure only."
+        );
         // A rejected selection or failed analysis leaves the previous engine untouched.
-        self.active = Some(candidate);
-        self.handle = Some(handle);
-        self.identify(indexed)
+        self.projects
+            .retain(|p| self.multi && p.engine.path() != candidate.path());
+        // Never retain five JVM heaps or large graph images between operations.
+        for p in &mut self.projects {
+            p.engine.forget();
+        }
+        let project = Project {
+            handle,
+            engine: candidate,
+        };
+        let response = project.identify(indexed);
+        self.projects.push(project);
+        Ok(response)
     }
 
     pub fn call(&mut self, name: &str, mut args: Value) -> Result<Value> {
         let interactive = self.selectable();
-        if interactive {
-            match name {
-                "grai_analyze" => return self.analyze(&args),
-                "index_status" => {
-                    ensure!(args == json!({}), "index_status takes no arguments");
-                    return match self.active.as_ref() {
-                        Some(engine) => self.identify(engine.status(false)?),
-                        None => Ok(self.empty_status()),
-                    };
-                }
-                _ => (),
+        let idx = if interactive {
+            if name == "grai_analyze" {
+                return self.analyze(&args);
             }
-            let id = self
-                .handle
-                .as_deref()
-                .context("No project selected. Use grai_analyze first")?;
+            if name == "grai_projects" && self.multi {
+                ensure!(args == json!({}), "grai_projects takes no arguments");
+                return Ok(self.list());
+            }
+            if name == "index_status" {
+                if args == json!({}) {
+                    return self.current();
+                }
+                ensure!(
+                    self.multi && args.as_object().is_some_and(|o| o.len() == 1),
+                    "Invalid status arguments"
+                );
+                let id = args["project_id"].as_str().context("Missing project_id")?;
+                return self.projects[self.position(id)?].status();
+            }
             let fields = args
                 .as_object_mut()
                 .context("Expected an arguments object")?;
-            ensure!(
-                fields.remove("project_id").as_ref().and_then(Value::as_str) == Some(id),
-                "Missing or expired project_id. Verify the current folder with index_status"
-            );
+            let handle = fields.remove("project_id").context(
+                "Missing or expired project_id. Verify the current folder with index_status",
+            )?;
+            let idx = self.position(handle.as_str().context("Invalid project_id")?)?;
             if name == "grai_close" {
                 ensure!(fields.is_empty(), "grai_close takes only project_id");
-                self.active = None;
-                self.handle = None;
-                return Ok(self.empty_status());
+                self.projects.remove(idx);
+                return self.current().or_else(|_| {
+                    let p = self.projects.last().context("No remaining project")?;
+                    Ok(p.identify(json!({"unavailable":true,"watching":false})))
+                });
+            }
+            idx
+        } else {
+            0
+        };
+        if self.multi {
+            for (i, p) in self.projects.iter_mut().enumerate() {
+                if i != idx {
+                    p.engine.forget()
+                }
             }
         }
-        let engine = self.active.as_mut().context("No project selected")?;
-        // A refresh cannot authorize new exclusions or restore a revoked watch.
-        // Only a fresh grai_analyze selection can do that in interactive mode.
+        let project = &mut self.projects[idx];
+        let engine = &mut project.engine;
         let answer = if interactive && name == "grai_index" {
             ensure!(
                 args == json!({"confirm":true}),
@@ -212,13 +309,18 @@ impl Session {
             );
             engine.index(false, false)
         } else {
-            mcp::scoped_query(engine, name, args, self.handle.as_deref())
+            mcp::scoped_query(
+                engine,
+                name,
+                args,
+                interactive.then_some(project.handle.as_str()),
+            )
         };
         if answer.is_err() {
             engine.forget();
         }
-        if interactive && name == "grai_index" {
-            return self.identify(answer?);
+        if interactive && matches!(name, "grai_index" | "grai_tasks" | "grai_submit") {
+            return Ok(project.identify(answer?));
         }
         answer
     }
@@ -249,7 +351,9 @@ fn project_root(path: &Path) -> Result<Root> {
     check_path(&root.path)?;
     let home = PathBuf::from(std::env::var_os("HOME").context("Missing HOME")?).canonicalize()?;
     ensure!(
-        !home.starts_with(&root.path) && !root.path.starts_with(home.join(".local/state/grai")),
+        !home.starts_with(&root.path)
+            && !root.path.starts_with(home.join(".local/state/grai"))
+            && !root.path.starts_with(home.join(".grai")),
         "Choose a project outside private state, below a specific project directory"
     );
     Ok(root)
@@ -286,9 +390,9 @@ fn dialog(candidate: Option<&Path>, watch: bool) -> Result<String> {
         time::{Duration, Instant},
     };
     let action = if watch {
-        "Read Java files, write .grai/ and watch saved changes. Tool results can be shared with your AI assistant."
+        "Read Java files, write .grai/ and watch saved changes. Java excerpts can be shared with your assistant to generate descriptions using your session allowance."
     } else {
-        "Read Java files and write .grai/. Tool results can be shared with your AI assistant."
+        "Read Java files and write .grai/. Java excerpts can be shared with your assistant to generate descriptions using your session allowance."
     };
     let mut command = Command::new("/usr/bin/osascript");
     command

@@ -54,8 +54,7 @@ def copy_sources(project):
     return sources
 
 
-def verify_graph(project, sources, status):
-    db = project / ".grai/index.db"
+def verify_graph(db, sources, status):
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
         conn.execute("PRAGMA trusted_schema=OFF")
         snapshot = json.loads(conn.execute("SELECT graph FROM snapshots WHERE slot=0").fetchone()[0])
@@ -133,14 +132,19 @@ def assess(scratch):
     assert result["threads"] == 5 and result["files"] == len(sources) and not result["skipped"]
     assert repeat["unchanged"] and repeat["maps_written"] == 0
     assert repeat["snapshot"] == result["snapshot"]
+    db = Path(result["database_path"])
+    assert db.parent.parent == home / ".grai/db" and db.name == "index.db"
+    assert db.resolve(strict=True) == db and not (project / ".grai/index.db").exists()
     status = cli("status")
+    assert repeat["database_path"] == str(db)
     for report in (status, cli("check")):
+        assert report["database_path"] == str(db)
         assert report["indexed"] and not report["stale"] and report["snapshot"] == result["snapshot"]
     mirror = project / ".grai/src"
     assert {p.relative_to(mirror).as_posix() for p in mirror.rglob("*.java.grai")} == {
         name + ".grai" for name in sources}
     assert result["maps_written"] == len(list((project / ".grai").rglob("*.grai")))
-    graph = verify_graph(project, sources, status)
+    graph = verify_graph(db, sources, status)
     checked = verify_paths(cli, sources, status)
     calls = [s for s in graph["sites"] if s["op"] == "CALL"]
     test_ids = {s["id"] for s in graph["symbols"] if s["file"].startswith(SOURCE_ROOTS[1])}

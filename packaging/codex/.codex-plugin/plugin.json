@@ -1,7 +1,7 @@
 {
   "name": "grai",
-  "version": "0.2.1",
-  "description": "Analyze a Java project from chat, follow call paths and switch repositories without reinstalling.",
+  "version": "0.3.0",
+  "description": "Analyze a Java project from chat, follow call paths and query up to five local repositories independently.",
   "author": { "name": "GRAI" },
   "skills": "./skills/",
   "extensions": { "com.openai": { "onboardingSkill": "./skills/setup/SKILL.md" } },
@@ -9,7 +9,7 @@
   "interface": {
     "displayName": "GRAI",
     "shortDescription": "Explore Java declarations, calls, paths and tests.",
-    "longDescription": "Run $grai:analyze to index the Git repository containing your current folder. You can also give an explicit project path. Approve the folder in macOS to build and maintain local Markdown maps. Use $grai:explore for source-backed answers.",
+    "longDescription": "Run $grai:analyze to index the Git repository containing your current folder. You can also give an explicit project path. Approve the folder in macOS to build and maintain local Markdown maps. The current Codex session describes types, methods and selected calls. Use $grai:enrich to resume pending work and $grai:explore for source-backed answers.",
     "category": "Developer Tools",
     "capabilities": ["Read", "Write"],
     "defaultPrompt": [

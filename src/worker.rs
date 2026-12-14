@@ -33,7 +33,9 @@ fn java() -> Result<PathBuf> {
 
 impl Worker {
     pub fn start() -> Result<Self> {
-        let mut jar = std::env::current_exe()?.with_file_name("grai.jar");
+        let mut jar = std::env::current_exe()?
+            .canonicalize()?
+            .with_file_name("grai.jar");
         if !jar.is_file()
             && matches!(
                 jar.parent()

@@ -1,0 +1,103 @@
+//! Repository-aware CLI shortcuts using the same analyzer and verified query path as MCP.
+use crate::{engine::Engine, files::Root, mcp, store::Trust, worker::Worker, workspace};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{env, path::Path};
+
+fn probe() -> Result<usize> {
+    let schemas: Value = Worker::start()?.request(&json!({"op":"schemas"}))?;
+    let tools = [
+        "search",
+        "get_symbol",
+        "get_calls",
+        "find_path",
+        "impact",
+        "outline",
+        "get_source",
+    ];
+    ensure!(
+        tools
+            .iter()
+            .all(|&name| schemas[name]["type"] == "object"
+                && schemas[name]["properties"].is_object()),
+        "Incompatible Java worker schemas"
+    );
+    Ok(tools.len())
+}
+
+pub fn doctor() -> Result<Value> {
+    // This handshake needs neither a repository nor a trust receipt.
+    let result = probe();
+    let mut report = json!({
+        "ok":result.is_ok(), "version":env!("CARGO_PKG_VERSION"),
+        "platform":env::consts::OS, "architecture":env::consts::ARCH,
+        "java_worker":if result.is_ok() {"ready"} else {"unavailable"},
+        "query_tools":result.as_ref().copied().unwrap_or_default(),
+        "selected":false, "indexed":false, "watching":false,
+        "remote_requests":false, "model_spend_usd":0, "api_key_required":false,
+        "next":"In a Java Git checkout run grai analyze --dry-run, or pass an exact directory to grai analyze."
+    });
+    if let Err(err) = result {
+        report["error"] = json!(err.to_string());
+        report["next"] = json!(
+            "Check that a full JDK 21+ is available and the matching grai.jar is beside grai."
+        );
+    }
+    Ok(report)
+}
+
+pub fn analyze(path: Option<&Path>, threads: usize, dry_run: bool) -> Result<Value> {
+    let path = match path {
+        Some(path) => path.to_path_buf(),
+        None => workspace::discover(&env::current_dir()?, &[])?,
+    };
+    let mut engine = Engine::new(&path, threads, true, false)?;
+    let project = engine
+        .path()
+        .to_str()
+        .context("Expected a UTF-8 project path")?
+        .to_owned();
+    let mut result = engine.index_with(false, true, None, dry_run)?;
+    result["project_path"] = json!(project);
+    result["threads"] = json!(threads);
+    result["dry_run"] = json!(dry_run);
+    result["remote_requests"] = json!(false);
+    result["model_spend_usd"] = json!(0);
+    result["next"] = json!(if dry_run {
+        "Review project_path and planned changes. Repeat without --dry-run to publish the index."
+    } else {
+        "Use grai search with --repo set to project_path. For descriptions, pass that path to $grai:analyze in Codex or grai_analyze in Claude. Host usage limits apply."
+    });
+    Ok(result)
+}
+
+pub fn search(root: Option<&Path>, threads: usize, query: &str) -> Result<Value> {
+    ensure!(!query.trim().is_empty(), "Invalid empty search query");
+    let root = match root {
+        Some(path) => Root::new(path)?,
+        None => {
+            let cwd = env::current_dir()?;
+            match workspace::discover(&cwd, &[]) {
+                Ok(path) => Root::new(&path)?,
+                Err(error) => {
+                    // Outside Git, only an existing local index in this exact
+                    // directory is eligible. Never search siblings or children.
+                    let current = Root::new(&cwd)?;
+                    if Trust::for_root(&current)?.load()?.is_none() {
+                        return Err(error);
+                    }
+                    current
+                }
+            }
+        }
+    };
+    let mut engine = Engine::from_root(root, threads, false, false)?;
+    let mut result = mcp::query(&mut engine, "search", json!({"query":query}))?;
+    result["project_path"] = json!(
+        engine
+            .path()
+            .to_str()
+            .context("Expected a UTF-8 project path")?
+    );
+    Ok(result)
+}

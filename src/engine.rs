@@ -1,5 +1,6 @@
 use crate::{
-    files::{MAX_DB, MAX_FILE, Root, Scan, Source, digest},
+    enrich,
+    files::{MAX_FILE, Root, Scan, Source, digest},
     markdown,
     store::{Analysis, Receipt, Snapshot, Store, Trust},
     worker::Worker,
@@ -31,6 +32,8 @@ pub struct Engine {
     threads: usize,
     worker: Option<Worker>,
     active: Option<Store>,
+    pub selection: Option<String>,
+    approved_policy: Option<String>,
     pub setup: bool,
     pub watch: bool,
     pub watch_error: bool,
@@ -38,6 +41,12 @@ pub struct Engine {
 impl Engine {
     pub fn new(path: &Path, threads: usize, setup: bool, watch: bool) -> Result<Self> {
         Self::from_root(Root::new(path)?, threads, setup, watch)
+    }
+    pub fn scope(&self) -> Result<String> {
+        match &self.selection {
+            Some(id) => Ok(id.clone()),
+            None => self.root.identity(),
+        }
     }
     pub fn path(&self) -> &Path {
         &self.root.path
@@ -55,6 +64,8 @@ impl Engine {
             threads,
             worker: None,
             active: None,
+            selection: None,
+            approved_policy: None,
             setup,
             watch,
             watch_error: false,
@@ -72,13 +83,25 @@ impl Engine {
     }
 
     pub fn status(&self, verify_cards: bool) -> Result<Value> {
-        let scan = self.root.scan(&self.pool)?;
         let receipt = self.trust.load()?;
-        let db = self.root.read(".grai/index.db", MAX_DB)?;
+        let scan = match self
+            .root
+            .scan_with_policy(&self.pool, self.approved_policy.as_deref())
+        {
+            Err(e) if e.is::<crate::files::PolicyChanged>() => {
+                return Ok(
+                    json!({"schema":1,"version":env!("CARGO_PKG_VERSION"),"indexed":false,"policy_changed":true,
+                    "watching":false,"watch_approved":false,"stale":true,"snapshot":receipt.as_ref().map(|r|&r.snapshot),
+                    "next":"Review permissions and exclusions. Use grai_analyze to approve a new selection."}),
+                );
+            }
+            result => result?,
+        };
+        let db = self.trust.database()?;
         let indexed = receipt
             .as_ref()
             .is_some_and(|r| db.as_ref().is_some_and(|d| digest(d) == r.db));
-        let stale = indexed && receipt.as_ref().is_some_and(|r| r.snapshot != scan.id);
+        let stale = indexed && receipt.as_ref().is_some_and(|r| r.source() != scan.id);
         let policy_changed = receipt.as_ref().is_some_and(|r| r.policy != scan.policy);
         let watching =
             indexed && !policy_changed && self.watch && receipt.as_ref().is_some_and(|r| r.watch);
@@ -99,12 +122,14 @@ impl Engine {
         };
         if verify_cards {
             ensure!(
-                indexed && !stale,
-                "Index missing, stale or unverified. Run grai sync"
+                indexed || db.is_none(),
+                "Unverified database. Review local state and use grai rebuild"
             );
+            ensure!(indexed && !stale, "Index missing or stale. Run grai sync");
             markdown::check(&self.root, receipt.as_ref().context("No index")?)?;
         }
-        let mut response = json!({"project":self.root.path.file_name().and_then(|s|s.to_str()),"indexed":indexed,"stale":stale,
+        let mut response = json!({"schema":1,"database_path":self.trust.database_path(),"storage":"user_private",
+            "legacy_database_present":self.root.path.join(".grai/index.db").symlink_metadata().is_ok(),"description_language":scan.language,"project":self.root.path.file_name().and_then(|s|s.to_str()),"indexed":indexed,"stale":stale,
             "version":env!("CARGO_PKG_VERSION"),"source_bytes":scan.files.iter().map(|s|s.text.len()).sum::<usize>(),
             "remote_requests":false, "model_spend_usd":0, "watch_approved":!policy_changed && receipt.as_ref().is_some_and(|r|r.watch),
             "snapshot":receipt.as_ref().filter(|_|indexed).map(|r|&r.snapshot),"files":scan.files.len(),"skipped":scan.skipped,
@@ -115,6 +140,17 @@ impl Engine {
                 db.context("No database")?,
                 receipt.as_ref().context("No receipt")?,
             )?;
+            if verify_cards {
+                markdown::verify_layout(
+                    &self.root,
+                    &scan,
+                    &state.current,
+                    receipt.as_ref().context("No receipt")?,
+                )?;
+            }
+            response["enrichment"] = enrich::status(&state.current);
+            response["scip"] = json!(state.current.scip);
+            response["source_snapshot"] = json!(scan.id);
             response["changes"] = changes(&state.current, &scan);
             response["symbols"] = json!(state.current.analysis.symbols.len());
             response["sites"] = json!(state.current.analysis.sites.len());
@@ -134,19 +170,25 @@ impl Engine {
         }
         if let Some(r) = self.trust.load()?
             && r.watch
-            && self.root.scan_with_policy(&self.pool, Some(&r.policy))?.id != r.snapshot
+            && self.approved_policy.as_ref().is_none_or(|p| p == &r.policy)
+            && (!self.trust.database_path().try_exists()?
+                || self.root.scan_with_policy(&self.pool, Some(&r.policy))?.id != r.source())
         {
             self.index(false, false)?;
+            self.forget();
         }
         Ok(())
     }
-    pub fn export(&self) -> Result<Value> {
-        let _lock = self.root.lock()?;
+    pub fn export(&self, dry_run: bool) -> Result<Value> {
+        let _lock = (!dry_run).then(|| self.root.lock()).transpose()?;
         let receipt = self.trust.load()?.context("Index the project first")?;
         let scan = self.root.scan(&self.pool)?;
-        ensure!(scan.id == receipt.snapshot, "Index is stale. Run grai sync");
-        let state = Store::read(&self.root, &receipt)?;
+        ensure!(scan.id == receipt.source(), "Index is stale. Run grai sync");
+        let state = Store::read(&self.trust, &receipt)?;
         let cards = markdown::cards(&scan, &state.current)?;
+        if !dry_run {
+            markdown::preserve_conflicts(&self.root, &receipt, &cards)?;
+        }
         let (writes, drops) = markdown::plan(&self.root, &receipt, &cards)?;
         ensure!(
             drops.is_empty()
@@ -155,16 +197,61 @@ impl Engine {
                     .all(|(p, body)| receipt.outputs.get(p) == Some(&digest(body))),
             "Map format changed. Run grai rebuild"
         );
+        if dry_run {
+            return Ok(json!({"dry_run":true,"would_write":writes,"snapshot":state.current.id}));
+        }
         for p in &writes {
             markdown::guard(&self.root, &receipt, p)?;
             self.root.write(p, cards[p].as_bytes())?;
         }
-        Ok(json!({"maps_written":writes.len(),"snapshot":scan.id}))
+        Ok(json!({"maps_written":writes.len(),"snapshot":state.current.id}))
     }
     pub fn index(&mut self, force: bool, approval: bool) -> Result<Value> {
+        self.index_with(force, approval, None, false)
+    }
+
+    pub fn index_with(
+        &mut self,
+        force: bool,
+        approval: bool,
+        import: Option<(&Path, &Path, &str)>,
+        dry_run: bool,
+    ) -> Result<Value> {
+        let mut result = self.build_index(force, approval, import, dry_run)?;
+        result["database_path"] = json!(self.trust.database_path());
+        result["storage"] = json!("user_private");
+        result["legacy_database_present"] = json!(
+            self.root
+                .path
+                .join(".grai/index.db")
+                .symlink_metadata()
+                .is_ok()
+        );
+        Ok(result)
+    }
+
+    fn build_index(
+        &mut self,
+        force: bool,
+        approval: bool,
+        import: Option<(&Path, &Path, &str)>,
+        dry_run: bool,
+    ) -> Result<Value> {
         let start = std::time::Instant::now();
-        let _lock = self.root.lock()?;
-        let receipt = self.trust.load()?.unwrap_or_default();
+        let _lock = (!dry_run).then(|| self.root.lock()).transpose()?;
+        let receipt = if dry_run || !approval {
+            self.trust.load()?.unwrap_or_default()
+        } else {
+            self.trust.recover(&self.root, force)?
+        };
+        ensure!(
+            approval
+                || self
+                    .approved_policy
+                    .as_ref()
+                    .is_none_or(|p| p == &receipt.policy),
+            "Approval changed. Select the project again"
+        );
         ensure!(
             approval || (!receipt.db.is_empty() && (!self.watch || receipt.watch)),
             "Indexing or watch approval missing. Request a new project selection"
@@ -173,46 +260,60 @@ impl Engine {
             .root
             .scan_with_policy(&self.pool, (!approval).then_some(receipt.policy.as_str()))?;
         self.active = None;
+        if approval && self.selection.is_some() {
+            self.approved_policy = Some(scan.policy.clone());
+        }
         let watch = if approval { self.watch } else { receipt.watch };
         let before = if force {
             None
-        } else if !receipt.db.is_empty() {
-            Some(Store::read(&self.root, &receipt)?)
-        } else {
+        } else if let Some(bytes) = self.trust.database()? {
             ensure!(
-                self.root.read(".grai/index.db", MAX_DB)?.is_none(),
-                "Found an unverified index. Review it and use the CLI rebuild command"
+                !receipt.db.is_empty(),
+                "Found an unverified private index. Review and use the CLI rebuild command"
             );
+            Some(Store::decode(bytes, &receipt)?)
+        } else {
+            None
+        };
+        let recoverable =
+            !force && before.is_none() && !receipt.db.is_empty() && receipt.policy == scan.policy;
+        let backup = if recoverable {
+            self.trust.backup(&receipt)?
+        } else {
             None
         };
         ensure!(
-            !scan.files.is_empty() || before.is_some(),
+            !scan.files.is_empty() || before.is_some() || recoverable,
             "No eligible Java source files in this project"
         );
         let changed = before.as_ref().map(|state| changes(&state.current, &scan));
-        let (current, old) = if before
-            .as_ref()
-            .is_some_and(|state| state.current.id == scan.id)
+        let (current, old) = if import.is_none()
+            && before.as_ref().is_some_and(|_| receipt.source() == scan.id)
         {
             let state = before.context("Missing active snapshot")?;
             let cards = markdown::cards(&scan, &state.current)?;
             let (update, remove) = markdown::plan(&self.root, &receipt, &cards)?;
+            if dry_run {
+                return Ok(
+                    json!({"dry_run":true,"files":scan.files.len(),"skipped":scan.skipped,"snapshot":state.current.id,
+                    "scip":state.current.scip,"would_write":update,"would_remove":remove,"enrichment":enrich::status(&state.current)}),
+                );
+            }
             if update.is_empty() && remove.is_empty() {
                 self.root.ignore_outputs()?;
+                self.trust.refresh_backup(&receipt, &state.current)?;
                 if watch != receipt.watch {
                     self.trust.save(&Receipt { watch, ..receipt })?;
                 }
                 self.watch_error = false;
                 return Ok(
-                    json!({"indexed":true,"snapshot":scan.id,"files":scan.files.len(),"unchanged":true,"maps_written":0,"watching":watch,"threads":self.threads,"changes":changed,"skipped":scan.skipped,
-                        "symbols":state.current.analysis.symbols.len(),"sites":state.current.analysis.sites.len(),"limitations":state.current.analysis.limitations}),
+                    json!({"indexed":true,"snapshot":state.current.id,"scip":state.current.scip,"files":scan.files.len(),"unchanged":true,"maps_written":0,"watching":watch,"threads":self.threads,"changes":changed,"skipped":scan.skipped,
+                        "enrichment":enrich::status(&state.current),"symbols":state.current.analysis.symbols.len(),"sites":state.current.analysis.sites.len(),"limitations":state.current.analysis.limitations}),
                 );
             }
             (state.current, state.previous)
         } else {
-            let old = before
-                .filter(|_| receipt.policy == scan.policy && scan.skipped == 0)
-                .map(|state| state.current);
+            let prior = before.filter(|_| receipt.policy == scan.policy);
             let msg = Analyze {
                 op: "analyze",
                 threads: self.threads,
@@ -223,26 +324,84 @@ impl Engine {
                 analysis.limitations.push("some_files_skipped".into());
             }
             analysis.limitations.push("static_analysis_only".into());
-            (
-                Snapshot {
-                    id: scan.id.clone(),
-                    hashes: scan.hashes.clone(),
-                    analysis,
-                },
-                old,
-            )
+            let scip = if let Some((artifact, manifest, pin)) = import {
+                let proof = crate::scip::apply(&scan, &mut analysis, artifact, manifest, pin)?;
+                ensure!(
+                    proof["verified"] == true && proof["source_snapshot"] == scan.id,
+                    "SCIP provenance mismatch"
+                );
+                Some(proof)
+            } else {
+                None
+            };
+            let id = match &scip {
+                Some(proof) => digest(serde_json::to_vec(&(&scan.id, proof))?),
+                None => scan.id.clone(),
+            };
+            let mut current = Snapshot {
+                id,
+                scip,
+                hashes: scan.hashes.clone(),
+                analysis,
+                descriptions: Default::default(),
+            };
+            enrich::reconcile(
+                &scan,
+                &mut current,
+                prior.as_ref().map(|s| &s.current),
+                backup.as_ref(),
+            )?;
+            let old = prior.filter(|_| scan.skipped == 0).and_then(|s| {
+                if s.current.id == current.id {
+                    s.previous
+                } else {
+                    Some(s.current)
+                }
+            });
+            (current, old)
         };
-        let cards = markdown::cards(&scan, &current)?;
-        let db = Store::image(&scan, &current, old.as_ref())?;
+        if dry_run {
+            let cards = markdown::cards(&scan, &current)?;
+            let (writes, remove) = markdown::plan(&self.root, &receipt, &cards)?;
+            return Ok(
+                json!({"dry_run":true,"files":scan.files.len(),"skipped":scan.skipped,"snapshot":current.id,
+                "scip":current.scip,"would_write":writes,"would_remove":remove,"enrichment":enrich::status(&current)}),
+            );
+        }
+        let (written, removed) = self.publish(&receipt, &scan, &current, old.as_ref(), watch)?;
+        Ok(
+            json!({"indexed":true,"snapshot":current.id,"scip":current.scip,"previous":old.map(|s|s.id),"files":scan.files.len(),"skipped":scan.skipped,"threads":self.threads,
+            "maps_written":written,"maps_removed":removed,"enrichment":enrich::status(&current),"changes":changed,"watching":watch,"root_index":".grai/_index.grai",
+            "symbols":current.analysis.symbols.len(),"sites":current.analysis.sites.len(),"limitations":current.analysis.limitations,
+            "elapsed_ms":start.elapsed().as_millis()}),
+        )
+    }
+
+    // Both analysis and host submissions go through the same guarded publication.
+    // The caller holds the worktree writer lock through the final receipt update.
+    fn publish(
+        &mut self,
+        receipt: &Receipt,
+        scan: &Scan,
+        current: &Snapshot,
+        old: Option<&Snapshot>,
+        watch: bool,
+    ) -> Result<(usize, usize)> {
+        let cards = markdown::cards(scan, current)?;
+        let db = Store::image(scan, current, old)?;
+        let backup = enrich::backup(current)?;
         let next = Receipt {
-            snapshot: scan.id.clone(),
+            backup: Some(digest(&backup)),
+            pending: None,
+            snapshot: current.id.clone(),
+            source_snapshot: (current.id != scan.id).then(|| scan.id.clone()),
             db: digest(&db),
             watch,
             policy: scan.policy.clone(),
             outputs: cards.iter().map(|(p, s)| (p.clone(), digest(s))).collect(),
         };
         next.encode()?;
-        self.trust.prepare()?;
+        self.trust.check_destinations()?;
         ensure!(
             self.root
                 .scan_with_policy(&self.pool, Some(&scan.policy))?
@@ -254,8 +413,14 @@ impl Engine {
             self.trust.load()?.unwrap_or_default().db == receipt.db,
             "Concurrent publication detected. Retry"
         );
-        let (update, remove) = markdown::plan(&self.root, &receipt, &cards)?;
+        let (update, remove) = markdown::plan(&self.root, receipt, &cards)?;
         self.root.ignore_outputs()?;
+        // Readers refuse a torn publication. An explicitly approved sync can
+        // recover a crash on either side of the atomic database replacement.
+        self.trust.save(&Receipt {
+            pending: Some(Box::new(next.clone())),
+            ..receipt.clone()
+        })?;
         // Only independent cards run concurrently. The root index and receipt
         // remain publication markers and follow the completed database write.
         let root = &self.root;
@@ -264,33 +429,95 @@ impl Engine {
                 .par_iter()
                 .filter(|p| p.as_str() != ".grai/_index.grai")
                 .try_for_each(|p| {
-                    markdown::guard(root, &receipt, p)?;
+                    markdown::guard(root, receipt, p)?;
                     root.write(p, cards[p].as_bytes())
                 })
         })?;
         for p in &remove {
-            markdown::guard(&self.root, &receipt, p)?;
+            markdown::guard(&self.root, receipt, p)?;
             self.root.remove_card(p)?;
         }
-        self.root.write(".grai/index.db", &db)?;
+        self.trust.publish_data(&db, &backup)?;
         if update.iter().any(|p| p == ".grai/_index.grai") {
-            markdown::guard(&self.root, &receipt, ".grai/_index.grai")?;
+            markdown::guard(&self.root, receipt, ".grai/_index.grai")?;
             self.root
                 .write(".grai/_index.grai", cards[".grai/_index.grai"].as_bytes())?;
         }
         self.trust.save(&next)?;
         self.active = None;
         self.watch_error = false;
+        Ok((update.len(), remove.len()))
+    }
+
+    pub fn submit(&mut self, args: &Value, dry_run: bool) -> Result<Value> {
+        self.enrichment(args, true, dry_run)
+    }
+    fn enrichment(&mut self, args: &Value, write: bool, dry_run: bool) -> Result<Value> {
+        ensure!(!write || self.setup, "Server is read-only");
+        ensure!(
+            !write || args["confirm"] == true,
+            "Confirm enrichment before writing"
+        );
+        let _lock = (write && !dry_run).then(|| self.root.lock()).transpose()?;
+        let receipt = self
+            .trust
+            .load()?
+            .context("Select and index a project first")?;
+        ensure!(
+            self.approved_policy
+                .as_ref()
+                .is_none_or(|p| p == &receipt.policy),
+            "Approval changed. Select the project again"
+        );
+        ensure!(
+            !self.watch || receipt.watch,
+            "Watch approval revoked. Select the project again"
+        );
+        let scan = self
+            .root
+            .scan_with_policy(&self.pool, Some(&receipt.policy))?;
+        ensure!(
+            scan.id == receipt.source(),
+            "Source changed. Refresh before requesting new tasks"
+        );
+        let mut state = Store::read(&self.trust, &receipt)?;
+        let scope = self.scope()?;
+        if !write {
+            let mut tasks = enrich::tasks(&scan, &state.current, args, Some(&scope))?;
+            ensure!(
+                self.trust
+                    .load()?
+                    .is_some_and(|r| r.db == receipt.db && r.watch == receipt.watch),
+                "Index changed while reading tasks. Retry"
+            );
+            self.root.verify()?;
+            tasks["enrichment"] = enrich::status(&state.current);
+            return Ok(tasks);
+        }
+        let accepted = enrich::submit(&scan, &mut state.current, args, Some(&scope))?;
+        if dry_run {
+            return Ok(json!({"dry_run":true,"would_accept":accepted,"snapshot":state.current.id}));
+        }
+        let written = if accepted > 0 {
+            self.publish(
+                &receipt,
+                &scan,
+                &state.current,
+                state.previous.as_ref(),
+                receipt.watch,
+            )?
+            .0
+        } else {
+            0
+        };
         Ok(
-            json!({"indexed":true,"snapshot":current.id,"previous":old.map(|s|s.id),"files":scan.files.len(),"skipped":scan.skipped,"threads":self.threads,
-            "maps_written":update.len(),"maps_removed":remove.len(),"changes":changed,"watching":watch,"root_index":".grai/_index.grai",
-            "symbols":current.analysis.symbols.len(),"sites":current.analysis.sites.len(),"limitations":current.analysis.limitations,
-            "elapsed_ms":start.elapsed().as_millis()}),
+            json!({"snapshot":state.current.id, "accepted":accepted,"maps_written":written,
+            "enrichment":enrich::status(&state.current)}),
         )
     }
 
     fn load(&mut self, receipt: &Receipt, scan: &Scan) -> Result<()> {
-        let store = Store::read(&self.root, receipt)?;
+        let store = Store::read(&self.trust, receipt)?;
         let msg = Load {
             op: "load",
             current: &store.current,
@@ -304,6 +531,8 @@ impl Engine {
     pub fn call(&mut self, tool: &str, args: &Value) -> Result<Value> {
         ensure!(args.is_object(), "Expected an arguments object");
         match tool {
+            "grai_tasks" => return self.enrichment(args, false, false),
+            "grai_submit" => return self.submit(args, false),
             "index_status" => {
                 ensure!(args == &json!({}), "index_status takes no arguments");
                 return self.status(false);
@@ -322,10 +551,16 @@ impl Engine {
             .trust
             .load()?
             .context("Not indexed. Check index_status for setup instructions")?;
+        ensure!(
+            self.approved_policy
+                .as_ref()
+                .is_none_or(|p| p == &receipt.policy),
+            "Approval changed. Select the project again"
+        );
         let scan = self
             .root
             .scan_with_policy(&self.pool, Some(&receipt.policy))?;
-        if scan.id != receipt.snapshot {
+        if scan.id != receipt.source() {
             self.forget();
             return Ok(
                 json!({"error":"source_changed","stale":true,"next":"Wait for watch or request an approved sync. Check index_status."}),
@@ -334,10 +569,7 @@ impl Engine {
         if self.active.as_ref().is_none_or(|s| s.digest != receipt.db) {
             self.load(&receipt, &scan)?;
         } else {
-            let bytes = self
-                .root
-                .read(".grai/index.db", MAX_DB)?
-                .context("Missing database")?;
+            let bytes = self.trust.database()?.context("Missing database")?;
             ensure!(
                 digest(bytes) == receipt.db,
                 "Index changed. Check local state and rebuild"
@@ -351,7 +583,8 @@ impl Engine {
         } else {
             vec![]
         };
-        let result: Value = self
+        let enriched = !store.current.descriptions.is_empty();
+        let mut result: Value = self
             .worker()?
             .request(&json!({"op":"query","tool":tool,"args":args,"hits":hits}))?;
         ensure!(
@@ -367,6 +600,9 @@ impl Engine {
                 digest(bytes) == row["source_sha256"],
                 "Source changed during read. Refresh and retry"
             );
+        }
+        if enriched && result.get("error").is_none() {
+            result["freshness"] = json!({"descriptions":"mixed"});
         }
         Ok(result)
     }

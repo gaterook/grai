@@ -18,9 +18,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import package
 
-TOOLS = {"grai_analyze", "grai_close", "grai_index", "index_status", "get_symbol",
+TOOLS = {"grai_projects", "grai_tasks", "grai_submit", "grai_analyze", "grai_close", "grai_index", "index_status", "get_symbol",
          "get_calls", "search", "find_path", "outline", "impact", "get_source"}
-ARGS = ["serve", "--interactive", "--threads", "5", "--setup", "--watch"]
+ARGS = ["serve", "--interactive", "--multi", "--threads", "5", "--setup", "--watch"]
 PROJECT = "class Demo { void checkout() { reserve(); } void reserve() {} }\n"
 
 
@@ -91,7 +91,7 @@ def check_packaging(base, claude):
     config = json.loads((plugin / ".mcp.json").read_text(encoding="utf-8"))
     assert config["mcpServers"]["grai"]["args"] == ARGS
     assert str(base) not in json.dumps(config) and str(ROOT) not in json.dumps(config)
-    assert json.loads((plugin / ".codex-plugin/plugin.json").read_text())["version"] == "0.2.1"
+    assert json.loads((plugin / ".codex-plugin/plugin.json").read_text())["version"] == "0.3.0"
     assert {p.name for p in (plugin / "server").iterdir()} == {"grai", "grai.jar"}
     target = claude / "src/Demo.java"
     extra = plugin / "extra"
@@ -110,6 +110,7 @@ def check_unbound(call, project):
     before = answer(call("index_status", {}))
     assert not before["selected"] and not before["indexed"] and not before["watching"], before
     assert not before.get("project_path") and not before.get("project_id"), before
+    assert not before.get("database_path"), before
     assert call("grai_analyze", {"confirm": False, "path": str(project)}).get("isError")
     assert call("grai_index", {"confirm": True}).get("isError")
     assert call("search", {"query": "reserve"}).get("isError")
@@ -121,7 +122,7 @@ def headless_args(project, other):
     return [*ARGS, "--allow-root", str(project), "--allow-root", str(other)]
 
 
-def exercise(call, project, other, env):
+def exercise(call, project, other, env, host):
     check_unbound(call, project)
     output = project / ".grai"
     denied = project.parent / "Unauthorized"
@@ -146,10 +147,14 @@ def exercise(call, project, other, env):
     assert not (project / "src/.grai").exists()
     assert indexed["selected"] and indexed["project_path"] == str(project), indexed
     assert indexed["indexed"] and indexed["threads"] == 5 and indexed["watching"], indexed
+    db = Path(indexed["database_path"])
+    assert db.parent.parent == Path(env["HOME"]) / ".grai/db", db
+    assert db.name == "index.db" and db.is_file() and not list(output.rglob("index.db*"))
     first_id = indexed["project_id"]
     assert first_id and not (other / ".grai").exists()
     status = answer(call("index_status", {}))
     assert status["project_path"] == str(project) and status["project_id"] == first_id, status
+    assert status["database_path"] == str(db), status
     assert status["files"] == 1 and status["watching"], status
     assert call("grai_analyze", {"confirm": True, "path": str(denied)}).get("isError")
     assert answer(call("index_status", {}))["project_id"] == first_id
@@ -157,6 +162,7 @@ def exercise(call, project, other, env):
     assert call("grai_index", {"project_id": first_id, "confirm": True, "repo": ".."}).get("isError")
     refresh = answer(call("grai_index", {"project_id": first_id, "confirm": True}))
     assert refresh["project_id"] == first_id and refresh["watching"], refresh
+    assert refresh["database_path"] == str(db), refresh
     assert refresh["unchanged"] and refresh["maps_written"] == 0, refresh
     assert call("search", {"query": "reserve"}).get("isError")
     card = output / "src/src/Demo.java.grai"
@@ -167,6 +173,18 @@ def exercise(call, project, other, env):
     evidence = {k: hit[k] for k in ["source_id", "snapshot", "source_sha256"]}
     evidence["project_id"] = first_id
     assert "void reserve()" in answer(call("get_source", evidence))["results"][0]["source"]
+    page = answer(call("grai_tasks", {"project_id": first_id, "symbol": "Demo#checkout()"}))
+    assert page["snapshot"] == result["snapshot"] and len(page["tasks"]) == 1
+    task, = [t for t in page["tasks"] if t["signature"] == "Demo#checkout()"]
+    note = "Delegates checkout to the reservation step."
+    receipt = answer(call("grai_submit", {"project_id": first_id, "snapshot": page["snapshot"],
+        "confirm": True, "batch": page["batch"], "language": page["language"], "host": host, "model": "fixture", "items": [{
+            "id": task["id"], "fingerprint": task["fingerprint"], "purpose": None, "unknown": [],
+            "facts": [{"text": note, "lines": [task["start_line"]]},
+                      {"sites": [task["links"][0]["site_id"]], "text": "Invokes the reservation hook."}]
+        }]}))
+    assert receipt["accepted"] == receipt["enrichment"]["links"] == 1 and note in card.read_text()
+    assert answer(call("search", {"project_id": first_id, "query": "delegates"}))["results"][0]["derived_summary"] == note
     body = PROJECT.replace("reserve", "reserveLater")
     (project / "src/Demo.java").write_text(body, encoding="utf-8")
     deadline = time.monotonic() + 30
@@ -176,6 +194,7 @@ def exercise(call, project, other, env):
         time.sleep(0.2)
     status = answer(call("index_status", {}))
     assert status["watching"] and not status["stale"] and not status["watch_error"], status
+    assert status["enrichment"]["completed"] == 0 and note not in card.read_text()
     assert status["snapshot"] != indexed["snapshot"] and status["previous"] == indexed["snapshot"]
     assert call("get_source", evidence).get("isError"), "Stale source lookup succeeded"
     updated = answer(call("search", {"project_id": first_id, "query": "reserveLater"}))
@@ -198,8 +217,8 @@ def exercise(call, project, other, env):
 
     check_switch(call, project, other, renewed["project_id"])
     # Opt out through the CLI while the packaged client remains connected.
-    cli = run([ROOT / "target/grai", "index", "--repo", project], project.parent, env)
-    assert not json.loads(cli)["watching"]
+    cli = json.loads(run([ROOT / "target/grai", "index", "--repo", project], project.parent, env))
+    assert not cli["watching"] and cli["database_path"] == str(db), cli
     inactive = answer(call("index_status", {}))
     assert not inactive["watching"], inactive
     assert call("grai_index", {"project_id": inactive["project_id"], "confirm": True}).get("isError")
@@ -225,14 +244,15 @@ def check_switch(call, project, other, first_id):
     second = answer(call("grai_analyze", {"path": str(other), "confirm": True}))
     second_id = second["project_id"]
     assert second["project_path"] == str(other) and second_id != first_id, second
-    assert call("search", {"project_id": first_id, "query": "alternateOnly"}).get("isError")
-    assert call("grai_index", {"project_id": first_id, "confirm": True}).get("isError")
-    assert call("grai_close", {"project_id": first_id}).get("isError")
+    info = answer(call("grai_projects", {}))
+    assert {p["project_id"] for p in info["projects"]} == {first_id, second_id}
+    assert not answer(call("search", {"project_id": first_id, "query": "alternateOnly"}))["results"]
+    assert answer(call("index_status", {"project_id": first_id}))["project_path"] == str(project)
     alternate = answer(call("search", {"project_id": second_id, "query": "alternateOnly"}))
     assert alternate["results"][0]["symbol"] == "Demo#alternateOnly()", alternate
     assert call("get_symbol", {"project_id": second_id, "symbol": "reserveLater"}).get("isError")
     answer(call("grai_close", {"project_id": second_id}))
-    assert not answer(call("index_status", {}))["selected"]
+    assert answer(call("index_status", {}))["project_id"] == first_id
     assert call("outline", {"project_id": second_id}).get("isError")
     (other / "src/Demo.java").write_text(PROJECT, encoding="utf-8")
     reopened = answer(call("grai_analyze", {"path": str(project), "confirm": True}))
@@ -256,7 +276,7 @@ def check_claude(base, env, mcpb, project, other):
         run([mcpb, "unpack", bundle, root], base, env)
         run([mcpb, "validate", root / "manifest.json"], base, env)
     manifest = json.loads((root / "manifest.json").read_text())
-    assert manifest["version"] == "0.2.1" and not manifest.get("user_config")
+    assert manifest["version"] == "0.3.0" and not manifest.get("user_config")
     conf = manifest["server"]["mcp_config"]
     assert conf["command"] == "${__dirname}/server/grai"
     assert conf["args"] == ARGS
@@ -267,7 +287,7 @@ def check_claude(base, env, mcpb, project, other):
             rpc("notifications/initialized", {}, notify=True)
             tools = {t["name"]: t for t in rpc("tools/list", {})["tools"]}
             assert TOOLS <= tools.keys()
-            for name in TOOLS - {"index_status", "grai_analyze"}:
+            for name in TOOLS - {"index_status", "grai_analyze", "grai_projects"}:
                 assert "project_id" in tools[name]["inputSchema"]["required"], name
             assert "path" not in tools["grai_analyze"]["inputSchema"]["required"]
 
@@ -277,7 +297,7 @@ def check_claude(base, env, mcpb, project, other):
             if args == ARGS:
                 check_unbound(call, project)
             else:
-                exercise(call, project, other, env)
+                exercise(call, project, other, env, "claude")
     print("Claude bundle passed unbound startup and headless selection, switching, watch and close checks")
 
 
@@ -307,7 +327,7 @@ def check_codex(base, env, market, project, other, headless):
             "marketplacePath": str(market / ".agents/plugins/marketplace.json"), "pluginName": "grai"
         })["plugin"]
         assert plugin["summary"]["enabled"] and plugin["onboardingSkill"]["name"] == "grai:setup"
-        assert {s["name"] for s in plugin["skills"]} == {"grai:setup", "grai:analyze", "grai:explore"}
+        assert {s["name"] for s in plugin["skills"]} == {"grai:setup", "grai:projects", "grai:analyze", "grai:enrich", "grai:explore"}
         servers = rpc("mcpServerStatus/list", {"serverName": "grai"})["data"]
         assert len(servers) == 1 and TOOLS <= set(servers[0]["tools"]), servers
         thread = rpc("thread/start", {"ephemeral": True, "cwd": str(project / "src"), "sandbox": "read-only"})
@@ -318,7 +338,7 @@ def check_codex(base, env, market, project, other, headless):
             })
 
         if headless:
-            exercise(call, project, other, env)
+            exercise(call, project, other, env, "codex")
         else:
             check_unbound(call, project)
     run(["codex", "plugin", "remove", "grai@grai-local"], base, env)

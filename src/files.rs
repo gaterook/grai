@@ -19,7 +19,7 @@ use std::{
 
 pub const MAX_DB: usize = 768 * 1024 * 1024;
 pub const MAX_FILE: usize = 2 * 1024 * 1024;
-const MAX_TOTAL: u64 = 128 * 1024 * 1024;
+pub(crate) const MAX_TOTAL: u64 = 128 * 1024 * 1024;
 const PRIVATE: Mode = Mode::from_raw_mode(0o700);
 const DIRECTORY: OFlags = OFlags::DIRECTORY
     .union(OFlags::RDONLY)
@@ -28,7 +28,7 @@ const DIRECTORY: OFlags = OFlags::DIRECTORY
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 // A last-resort filter for high-signal literals. Project exclusions are still essential.
-static SENSITIVE: LazyLock<regex::Regex> = LazyLock::new(|| {
+pub(crate) static SENSITIVE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r#"(?i)-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|\b(?:password|passwd|api_?key|access_?token|client_?secret|secret_?key)\s*=\s*"[^"\r\n]{6,}"|\b(?:gh[pousr]_|github_pat_|sk-proj-)[A-Za-z0-9_-]{24,}"#)
         .expect("constant credential pattern")
 });
@@ -50,15 +50,90 @@ pub struct Scan {
     pub id: String,
     pub skipped: usize,
     pub policy: String,
+    pub language: String,
 }
 const CONFIG: &str = ".grai/config.yaml";
 const DEFAULT_PROFILE: &[u8] = b"{\"version\":1,\"exclude\":[]}\n";
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Profile {
-    version: u8,
-    exclude: Vec<String>,
+pub(crate) struct Profile {
+    pub version: u8,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
 }
+
+// Project configuration can narrow the scan. All authority remains outside it.
+// Accept explicit defaults for fixed capabilities without treating them as switches.
+pub(crate) fn profile(data: &[u8]) -> Result<Profile> {
+    use serde_json::{Value, json};
+    let raw: serde_yaml_ng::Value = serde_yaml_ng::from_slice(data)
+        .map_err(|_| anyhow::anyhow!("Invalid YAML configuration"))?;
+    let mut config = serde_json::to_value(raw).context("Invalid configuration structure")?;
+    let fields = config
+        .as_object_mut()
+        .context("Expected a mapping in .grai/config.yaml")?;
+    ensure!(
+        !fields.contains_key("language"),
+        "Use descriptions.language"
+    );
+    if let Some(languages) = fields.remove("languages") {
+        ensure!(languages == json!(["java"]), "Only Java is supported");
+    }
+    let fixed = json!({
+        "analysis":{"default":"syntax","build_execution":false,"annotation_processors":false,"semantic_import":"verified_only"},
+        "markdown":{"format":"grai-md/1","naming":"full","tracking":"local","notes":".grai/notes"},
+        "descriptions":{"generator":"off_by_default","call_policy":"evidence_first","max_spend_usd":0},
+        "search":{"lexical":true,"vectors":false,"max_results":10},
+        "mcp":{"transport":"stdio","refresh_on_read":false,"max_tokens_default":1500,"max_tokens_cap":8000},
+        "privacy":{"remote_requests":false,"query_log":false,"secret_scan":true}
+    });
+    for section in [
+        "analysis",
+        "markdown",
+        "descriptions",
+        "search",
+        "mcp",
+        "privacy",
+    ] {
+        if let Some(mut group) = fields.remove(section) {
+            let opts = group.as_object_mut().context("Invalid profile section")?;
+            if section == "descriptions"
+                && let Some(value) = opts.remove("language")
+            {
+                let lang = value.as_str().context("Expected a language code")?;
+                ensure!(
+                    (2..=3).contains(&lang.len()) && lang.bytes().all(|b| b.is_ascii_lowercase()),
+                    "Use a lowercase language code"
+                );
+                if lang != "en" {
+                    fields.insert("language".into(), Value::String(lang.to_owned()));
+                }
+            }
+            ensure!(
+                opts.iter()
+                    .all(|(key, val)| fixed[section].get(key) == Some(val)),
+                "Unsupported or unsafe profile option in {section}"
+            );
+        }
+    }
+    let profile: Profile = serde_json::from_value(config)
+        .map_err(|_| anyhow::anyhow!("Invalid or unsupported GRAI profile"))?;
+    ensure!(profile.version == 1, "Unsupported GRAI profile");
+    Ok(profile)
+}
+
+#[derive(Debug)]
+pub struct PolicyChanged;
+impl std::fmt::Display for PolicyChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Exclusions changed. Explicit indexing approval required")
+    }
+}
+impl std::error::Error for PolicyChanged {}
 
 pub struct Root {
     pub path: PathBuf,
@@ -164,7 +239,7 @@ impl Root {
         self.create_default(".grai/.gitignore", b"*\n")?;
         self.create_default(CONFIG, DEFAULT_PROFILE)
     }
-    fn create_default(&self, path: &str, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn create_default(&self, path: &str, bytes: &[u8]) -> Result<()> {
         let (dir, name) = self.parent(path, true)?;
         match sys::openat(
             &dir,
@@ -174,7 +249,13 @@ impl Root {
         ) {
             Ok(fd) => File::from(fd).write_all(bytes)?,
             Err(rustix::io::Errno::EXIST) => {
-                self.read(path, 256 * 1024)?;
+                let existing = self.read(path, bytes.len().max(256 * 1024))?;
+                if path.starts_with(".grai/conflicts/") {
+                    ensure!(
+                        existing.as_deref() == Some(bytes),
+                        "Conflict copy already exists with different content"
+                    );
+                }
             }
             Err(e) => return Err(e.into()),
         }
@@ -228,9 +309,20 @@ impl Root {
         self.verify()?;
         let mut listing = Listing::default();
         let config = self.read(CONFIG, 64 * 1024)?;
-        let profile: Profile = serde_json::from_slice(config.as_deref().unwrap_or(DEFAULT_PROFILE))
-            .context("Expected a version 1 JSON-style .grai/config.yaml with an exclude array")?;
-        ensure!(profile.version == 1, "Unsupported GRAI profile");
+        let profile = profile(config.as_deref().unwrap_or(DEFAULT_PROFILE))?;
+        let mut include = GitignoreBuilder::new(&self.path);
+        for pattern in &profile.include {
+            ensure!(
+                !pattern.is_empty()
+                    && !pattern.starts_with(['!', '#'])
+                    && !pattern.chars().any(char::is_control),
+                "Invalid include pattern"
+            );
+            include
+                .add_line(None, pattern)
+                .context("Invalid include pattern")?;
+        }
+        let include = include.build()?;
         let mut excludes = GitignoreBuilder::new(&self.path);
         for line in &profile.exclude {
             ensure!(
@@ -248,10 +340,12 @@ impl Root {
             .insert(CONFIG.to_string(), digest(serde_json::to_vec(&profile)?));
         self.walk("", &mut vec![excludes.build()?], &mut listing)?;
         let policy = digest(serde_json::to_vec(&listing.policy)?);
-        ensure!(
-            expected.is_none_or(|id| id == policy),
-            "Exclusions changed. Explicit indexing approval required"
-        );
+        ensure!(expected.is_none_or(|id| id == policy), PolicyChanged);
+        if !profile.include.is_empty() {
+            listing
+                .paths
+                .retain(|p| include.matched(self.path.join(p), false).is_ignore());
+        }
         listing.paths.sort();
         let total = AtomicU64::new(0);
         let mut files: Vec<Source> = pool.install(|| {
@@ -293,7 +387,9 @@ impl Root {
             .map(|s| (s.path.clone(), s.sha256.clone()))
             .collect();
         let id = digest(serde_json::to_vec(&(
-            env!("CARGO_PKG_VERSION"),
+            // Change this salt when source discovery or Java binding semantics change.
+            // Descriptions are independently versioned and never change source identity.
+            "0.2.1",
             &policy,
             listing.skipped,
             &hashes,
@@ -303,6 +399,7 @@ impl Root {
             hashes,
             id,
             skipped: listing.skipped,
+            language: profile.language.unwrap_or_else(|| "en".into()),
             policy,
         })
     }
@@ -337,22 +434,7 @@ impl Root {
         for entry in sys::Dir::read_from(&dir_handle)? {
             let entry = entry?;
             let name = entry.file_name().to_str().context("Expected UTF-8 path")?;
-            if name.starts_with('.')
-                || matches!(
-                    name,
-                    "node_modules"
-                        | "build"
-                        | "target"
-                        | "out"
-                        | "dist"
-                        | "vendor"
-                        | "generated"
-                        | "generated-sources"
-                        | "keys"
-                        | "secrets"
-                        | "__pycache__"
-                )
-            {
+            if excluded(name) {
                 continue;
             }
             let path = join(name);
@@ -397,7 +479,25 @@ struct Listing {
     skipped: usize,
     policy: BTreeMap<String, String>,
 }
-fn validate(path: &str) -> Result<()> {
+pub(crate) fn excluded(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "node_modules"
+                | "build"
+                | "target"
+                | "out"
+                | "dist"
+                | "vendor"
+                | "generated"
+                | "generated-sources"
+                | "keys"
+                | "secrets"
+                | "__pycache__"
+        )
+}
+
+pub(crate) fn validate(path: &str) -> Result<()> {
     ensure!(
         !path.is_empty()
             && path.len() <= 4096

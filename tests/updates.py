@@ -34,7 +34,8 @@ class Updates(unittest.TestCase):
         self.args = [BIN, "--repo", self.project]
         self.source = self.project / FILE
         self.card = self.project / CARD
-        self.db = self.project / ".grai/index.db"
+        self.maps = self.project / ".grai"
+        self.state = self.home / ".grai"
 
     def run_cli(self, *args, fail=False):
         r = subprocess.run([*self.args, *args], env=self.env, capture_output=True, text=True, timeout=45)
@@ -134,7 +135,7 @@ class Updates(unittest.TestCase):
         self.assertIn("error", call("grai_index", confirm=False))
         self.assertIn("error", call("grai_index", confirm=True, repo="/"))
         self.assertFalse(call("index_status")["indexed"])
-        self.assertFalse(self.db.parent.exists())
+        self.assertFalse(self.maps.exists() or self.state.exists())
         self.assertTrue(call("grai_index", confirm=True)["watching"])
         self.source.write_bytes(self.source.read_bytes().replace(b"void buy", b"void pay"))
         deadline = time.monotonic() + 20
@@ -169,21 +170,33 @@ class Updates(unittest.TestCase):
         result = self.run_cli("init")
         self.assertEqual((result["files"], result["skipped"]), (5, 4))
         self.assertIn("some_files_skipped", result["limitations"])
-        data = self.db.read_bytes()
+        database = Path(result["database_path"])
+        self.assertTrue(database.is_relative_to(self.state / "db"))
+        data = database.read_bytes()
         for name in (b"fixtureValue", b"CannotRead", b"Omitted"):
             self.assertNotIn(name, data)
         self.assertEqual(len(list((self.project / ".grai/src").rglob("*.grai"))), 5)
-        self.assertEqual(self.db.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(database.stat().st_mode & 0o777, 0o600)
         (self.project / "Large.java").unlink()
         self.assertTrue(self.run_cli("status")["stale"])
         self.assertIsNone(self.run_cli("sync")["previous"])
 
     def test_conflict_lock_integrity_and_recovery(self):
-        self.run_cli("index")
+        database = Path(self.run_cli("index")["database_path"])
+        self.assertTrue(database.resolve().is_relative_to(self.state / "db"))
         with (self.project / ".grai/write.lock").open("r+b") as f:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertIn("in progress", self.run_cli("index", fail=True))
+        generated = self.card.read_bytes()
         self.card.write_text("Handwritten\n")
+        self.assertIn("conflict", self.run_cli("export", "--markdown", "--dry-run", fail=True))
+        self.assertFalse((self.maps / "conflicts").exists())
+        self.assertIn("conflict", self.run_cli("export", "--markdown", fail=True))
+        proposed, = (self.maps / "conflicts").glob("*.md")
+        self.assertEqual(proposed.read_bytes(), generated)
+        proposed.write_bytes(b"New notes")
+        self.run_cli("export", "--markdown", fail=True)
+        self.assertEqual(proposed.read_bytes(), b"New notes")
         self.assertIn("conflict", self.run_cli("sync", fail=True))
         self.run_cli("check", fail=True)
         self.assertEqual(self.card.read_text(), "Handwritten\n")
@@ -191,7 +204,7 @@ class Updates(unittest.TestCase):
         self.assertEqual(self.run_cli("sync")["maps_written"], 1)
         call, _ = self.server()
         self.assertIn("results", call("outline"))
-        self.db.write_bytes(b"untrusted database")
+        database.write_bytes(b"untrusted database")
         self.assertIn("error", call("outline"))
         self.assertIn("error", call("grai_index", confirm=True))
         self.assertFalse(self.run_cli("status")["indexed"])
@@ -205,23 +218,53 @@ class Updates(unittest.TestCase):
         self.assertIn("error", call("outline"))
         self.assertFalse(self.run_cli("status")["indexed"])
 
+    def test_recover_interrupted_publication_before_and_after_database_switch(self):
+        database = Path(self.run_cli("index")["database_path"])
+        self.assertTrue(database.resolve().is_relative_to(self.state / "db"))
+        state = self.state / f"{database.parent.name}.json"
+        prior = json.loads(state.read_text())
+        original = database.read_bytes()
+        root = self.project / ".grai/_index.grai"
+        old_index = root.read_bytes()
+        self.source.write_text(self.source.read_text().replace("order == null", "null == order"))
+        new = self.run_cli("sync")
+        pending = json.loads(state.read_text())
+        self.assertNotEqual(prior["db"], pending["db"])
+        # Simulate a crash after the SQLite rename and before the root index.
+        root.write_bytes(old_index)
+        state.write_text(json.dumps(dict(prior, pending=pending)))
+        self.assertIn("interrupted", self.run_cli("check", fail=True))
+        self.run_cli("sync")
+        self.assertEqual(self.run_cli("check")["snapshot"], new["snapshot"])
+        # Simulate an earlier crash. A human edit still cannot be adopted.
+        database.write_bytes(original)
+        root.write_bytes(old_index)
+        state.write_text(json.dumps(dict(prior, pending=pending)))
+        self.source.write_text(self.source.read_text() + "// next change\n")
+        self.card.write_text("New notes")
+        self.assertIn("conflict", self.run_cli("sync", fail=True))
+        self.assertEqual(self.card.read_text(), "New notes")
+        self.card.rename(self.base / "kept.md")
+        self.run_cli("sync")
+        self.assertFalse(self.run_cli("check")["stale"])
+
     def test_profile_export_and_markdown_links(self):
         self.assertEqual(self.run_cli("init", "--dry-run")["files"], 5)
-        self.assertFalse(self.db.parent.exists())
+        self.assertFalse(self.maps.exists() or self.state.exists())
         first = self.run_cli("index", "--structure")
         self.assertIn("L12#1", self.card.read_text())
         ref = self.project / ".grai/src/src/main/java/shop/OrderManager.java.grai"
         self.assertIn("### Referenced by", ref.read_text())
         self.assertIn("shop.Basket#buy(shop.Order)", ref.read_text())
         self.assertIn("inferred", (self.card.parent / "Checkout.java.grai").read_text())
-        for path in self.db.parent.rglob("*.grai"):
+        for path in self.maps.rglob("*.grai"):
             for url in re.findall(r"\]\(([^)]+)\)", path.read_text()):
                 target = (path.parent / unquote(url)).resolve()
                 self.assertTrue(target.is_relative_to(self.project) and target.is_file(), url)
         self.card.unlink()
         self.assertEqual(self.run_cli("export", "--markdown")["maps_written"], 1)
         self.assertEqual(self.run_cli("check")["snapshot"], first["snapshot"])
-        profile = self.db.parent / "config.yaml"
+        profile = self.maps / "config.yaml"
         profile.write_text(json.dumps({"version": 1, "exclude": ["src/test/"]}))
         self.assertTrue(self.run_cli("status")["policy_changed"])
         self.run_cli("export", "--markdown", fail=True)
@@ -239,10 +282,10 @@ class Updates(unittest.TestCase):
         self.assertFalse(list(outside.iterdir()))
         (self.project / ".grai").unlink()
         self.run_cli("index", "--threads", "33", fail=True)
-        self.assertFalse(self.db.parent.exists())
+        self.assertFalse(self.maps.exists() or self.state.exists())
         self.source.write_bytes(b"\xff")
         self.run_cli("index", fail=True)
-        self.assertFalse(self.db.exists())
+        self.assertFalse(list(self.state.rglob("index.db")))
 
     def test_reload_previous_even_when_head_is_unchanged(self):
         a = self.run_cli("index")

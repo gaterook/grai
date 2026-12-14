@@ -17,10 +17,12 @@ If the host has no working directory, call `grai_analyze` with `{"confirm":true}
 
 - With a user-supplied project path, call `grai_analyze` with `{"path":"<absolute path>","confirm":true}`. Resolve relative paths from the current chat folder. This selects exactly that folder, including a module or a non-Git Java project.
 - If the user explicitly asks for a folder picker, call `grai_analyze` with `{"choose_folder":true,"confirm":true}`.
-- For a status or close request, use `index_status` with `{}`. To close, verify the intended active project and call `grai_close` with its `project_id`. Leave maps on disk.
+- For multiple projects, analyze each requested path separately and keep a mapping of full paths to returned IDs. Up to five projects can stay open. Never close another project to free a slot without the user's request. For a status or close request, check `grai_projects`, match the full path and call `index_status` with that `project_id`. Close only the requested project with `grai_close`. Leave maps on disk.
 
-## Review
+## Describe the code
 
-Local approval permits reading Java files, writing `.grai/` and watching saved edits. Respect cancellation. Verify `project_path` and `project_id` using `index_status` after selection. Never reuse the previous ID or cursor. Report the selected repository, coverage, skipped files and watch state. For a code question continue with the exploration workflow.
+Local approval permits reading Java files, writing `.grai/` and watching saved edits. Respect cancellation. Verify `project_path` and `project_id` using `index_status` with the returned ID after selection. Never reuse the previous ID or cursor. Tell the user how many types and methods are pending and that describing them uses the current Codex session. Unless the request explicitly limits analysis to structure or local-only indexing, continue directly with the [enrichment workflow](../enrich/SKILL.md). Do this after indexing or refreshing, including when the static graph was unchanged. Read batches with `grai_tasks`, use up to five native workers and save each reviewed batch through `grai_submit`. Keep API keys and external model clients out of this workflow.
+
+Report the selected repository, files, skipped count, watch state and confirmed semantic coverage. If any work remains, report its count and how to resume with `$grai:enrich`. For a code question continue with the exploration workflow.
 
 For an explicit refresh of the same verified project, use `grai_index` with the active `project_id` and `confirm: true`. If exclusions changed or watching was revoked, explain the change and request a new selection with `grai_analyze` after the user asks to resume. Run `grai_analyze` to change projects. Never install hooks or edit plugin settings to switch folders.

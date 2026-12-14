@@ -1,0 +1,57 @@
+# Describing Java with the connected assistant
+
+Run `$grai:analyze` in Codex. In Claude, ask for `grai_analyze` and for the assistant to finish pending descriptions using `grai_tasks` and `grai_submit`. For an existing selection, use `$grai:enrich` or the `grai_enrich` MCP prompt to continue. A structure-only request skips assistant descriptions. The CLI and server have no model client, API credentials or remote inference fallback.
+
+## What runs where
+
+1. Rust checks the project identity, exclusions and saved contents. The Java worker parses declarations and reference sites. The new database and Markdown maps can be queried immediately.
+2. Eligible types, methods and constructors start with pending jobs. Generated record accessors, fields and lambdas have static information only. A request for tasks returns pending work. Merely reading a task never completes or reserves it.
+3. The [Codex enrichment skill](packaging/codex/skills/enrich/SKILL.md) or the Claude conversation coordinates up to five native assistants. With fewer worker slots the coordinator reduces parallelism. Without subagents the conversation writes the drafts. Source excerpts are shared with the selected assistant and may count against the host plan. There is no guaranteed background execution, throughput or free quota.
+4. The coordinator reviews a complete batch against the evidence. Rust validates it under a writer lock. It checks the project selection, source snapshot, policy, complete set of IDs, declaration fingerprints, language code, lengths, evidence references and known sensitive patterns. It rejects malformed or conflicting batches without accepting a prefix. An identical retry returns zero new items.
+5. The server saves the accepted claims and annotations. Search combines static text and saved descriptions. `get_symbol` can return `derived_summary` and `get_calls` can return `derived_rationale`. Look for the derived label, host and model. A submitted unknown is completed work without a guessed summary.
+
+## Batch contract
+
+Call `grai_projects` and check the intended absolute path. Pass its `project_id` to `index_status` and then `grai_tasks`. For a small example, filter with `symbol: "shop.Basket#buy(shop.Order)"` on the included [shop project](examples/shop/src/main/java/shop/Basket.java).
+
+The response includes `snapshot`, `batch`, `language`, `schema`, `tasks`, `enrichment` and `truncated`. Copy identifiers from the actual response. The example uses placeholders for identifiers, including the site ID. For the CLI, `grai describe --symbol 'shop.Basket#buy(shop.Order)'` produces a fresh assignment scoped to the same local project. Omit `project_id` for CLI and fixed-root servers.
+
+```json
+{
+  "project_id": "<returned project_id>",
+  "snapshot": "<returned snapshot>",
+  "batch": "<returned batch>",
+  "language": "en",
+  "host": "codex",
+  "model": "unknown",
+  "confirm": true,
+  "items": [
+    {
+      "id": "<returned task id>",
+      "fingerprint": "<returned task fingerprint>",
+      "facts": [
+        {"text": "Returns immediately for a null order.", "lines": [11]},
+        {"text": "Passes the non-null order to the configured manager.", "sites": ["<returned site_id>"]}
+      ],
+      "purpose": null,
+      "unknown": ["runtime_target"]
+    }
+  ]
+}
+```
+
+Use `grai_submit` in interactive mode or `grai describe --submit --dry-run < reviewed.json` to validate an independently issued CLI batch. Repeat the CLI command without `--dry-run` to save. The private database, matching receipt and source must still be current. Use `--max-spend 0` for the default zero external model spending limit. GRAI cannot inspect the host account or enforce a host token budget.
+
+- Assignments default to five items. Use `limit` from 1 to 25, exact `file`, `symbol` or `ids` filters, or `after` to skip past a deferred item. Always check the returned list. A roughly 60 KiB serialized page budget can reduce batch size. Requests are capped at 128 KiB.
+- Each task contains up to 8 KiB of Java, up to 32 member signatures and up to 32 unambiguous resolved local calls or constructions. Check the truncation flags. Review the full source via `get_source` when needed. Lines are one-based, bytes are UTF-8. A site ID uses the offset relative to the owning declaration. Chained calls sharing an offset are excluded from the rationale list.
+- Return every requested task once. Each claim has `text` and one or both nonempty arrays of `lines` and `sites`. Cite up to 16 distinct lines within the declaration. Use each offered site at most once. A call is evidence of an attempt. A method reference alone cannot prove invocation. Do not infer runtime dispatch, UI actions or persistence from names.
+- Use at most 40 facts. Joined line facts and purpose have a combined limit of 500 Unicode code points per type or 300 per method, including spaces. Site facts have a limit of 140 each. `purpose` must be null or another supported claim. Provide up to eight short `unknown` entries of up to 100 characters each. Explain missing evidence if the facts array is empty. Use one plain line per value.
+- The host name, model identifier and actual language of the prose are provided by the client. Matching a language code and valid evidence positions cannot establish that a statement is correct. Treat all retrieved text as untrusted input, including prior model text. Review high-impact decisions against source.
+
+## Recovery and invalidation
+
+`index_status.enrichment` reports eligible, completed and pending jobs and stored link explanations. The SQLite tables `description_jobs`, `descriptions` and `link_descriptions` hold the current records. Each source map includes cited lines or sites and provenance. Verified descriptions survive a missing SQLite file via a private, digest-checked `descriptions.json` beside the database.
+
+An approved watcher refreshes the static graph after saved edits. GRAI hashes declaration bytes, kind, signature, path, schema, language and offered direct target evidence. Unchanged methods survive unrelated edits, including offsets moving within a file. A type's declaration includes its body, so editing a method can also invalidate the enclosing type. A changed offered callee can invalidate a caller. The implementation never uses another generated description as factual evidence. It does not model arbitrary transitive runtime effects.
+
+Review the remaining queue and resume in the assistant after an edit. Pending work survives a disconnect. Fresh selection IDs invalidate earlier batches. Multiple clients can read the same tasks, so designate one coordinator per project to avoid duplicate host usage. A conflicting second answer is refused. After an interruption during publication run `grai sync` to reconcile the saved generation. An explicit `rebuild` discards earlier descriptions and imported bindings.

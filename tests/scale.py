@@ -56,7 +56,10 @@ def measure(project, options, size):
         assert update["changes"] == {"added": 0, "modified": 1, "removed": 0}
         assert update["maps_written"] == 2, update
         assert request("get_calls", args)["snapshot"] == update["snapshot"]
-    db = project / ".grai/index.db"
+    db = Path(first["database_path"])
+    assert db.parent.parent == Path(options["env"]["HOME"]) / ".grai/db" and db.name == "index.db"
+    assert db.resolve(strict=True) == db and not (project / ".grai/index.db").exists()
+    assert update["database_path"] == unchanged["database_path"] == str(db)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
         calls = dict(conn.execute("SELECT status,count(*) FROM sites WHERE op='CALL' GROUP BY status"))
     assert sum(calls.values()) == size - 1

@@ -12,7 +12,7 @@ import unittest
 
 
 TARGET = Path(__file__).resolve().parents[1] / "target"
-SCOPED = {"grai_index", "grai_close", "search", "outline", "get_symbol", "get_source",
+SCOPED = {"grai_submit", "grai_tasks", "grai_index", "grai_close", "search", "outline", "get_symbol", "get_source",
           "get_calls", "find_path", "impact"}
 CARD = ".grai/src/src/Demo.java.grai"
 
@@ -93,7 +93,7 @@ class Sessions(unittest.TestCase):
         else:
             self.assertIn("grai_analyze", tools)
             self.assertIn("prompts", hello["capabilities"])
-            self.assertEqual(["grai_analyze"], [item["name"] for item in rpc("prompts/list", {})["prompts"]])
+            self.assertEqual(["grai_analyze","grai_enrich"], [item["name"] for item in rpc("prompts/list", {})["prompts"]])
             prompt = rpc("prompts/get", {"name": "grai_analyze"})
             self.assertIn("grai_analyze", prompt["messages"][0]["content"]["text"])
             for key in SCOPED:
@@ -113,7 +113,11 @@ class Sessions(unittest.TestCase):
         handle = result["project_id"]
         self.assertIsInstance(handle, str)
         self.assertTrue(handle)
-        self.assertEqual(call("index_status")["project_id"], handle)
+        status = call("index_status")
+        self.assertEqual(status["project_id"], handle)
+        self.assertEqual(status["database_path"], result["database_path"])
+        self.assertEqual(Path(result["database_path"]).parent.parent, self.home / ".grai/db")
+        self.assertFalse(list(project.rglob("index.db*")))
         return handle
 
     def check_source(self, call, handle, name):
@@ -183,11 +187,14 @@ class Sessions(unittest.TestCase):
         independent("get_source", project_id=parallel, reject=True, **continuation)
         self.reject_handle(call, parallel)
         second = self.analyze(call, self.b)
+        first_db = independent("index_status")["database_path"]
+        self.assertNotEqual(call("index_status")["database_path"], first_db)
         self.reject_handle(call, first)
         call("get_source", project_id=second, reject=True, **old)
         self.check_source(call, second, "beta")
         self.check_source(independent, parallel, "alpha")
         reopened = self.analyze(call, self.a)
+        self.assertEqual(call("index_status")["database_path"], first_db)
         self.assertEqual(len({first, second, reopened, parallel}), 4)
         self.reject_handle(call, first)
         self.reject_handle(call, second)

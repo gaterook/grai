@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""Submit host-authored descriptions through real MCP sessions without model calls."""
+
+from contextlib import closing, contextmanager
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import select
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+
+
+BIN = Path(__file__).resolve().parents[1] / "target/grai"
+FILE = "src/Invoice.java"
+TOTAL = "demo.Invoice#total()"
+RATE = "demo.Invoice#rate()"
+DUE = "demo.Invoice#due()"
+SUMMARY = "Computes the payable amount."
+REASON = "Uses the statutory multiplier."
+SOURCE = """package demo;
+class Invoice {
+    int due() { return 7; } // €
+    int total() { return rate(); }
+    int rate() { return 12; }
+}
+"""
+
+
+def item(task, summary=SUMMARY):
+    result = dict(id=task["id"], fingerprint=task["fingerprint"], purpose=None, unknown=[],
+                  facts=[dict(text=summary, lines=[task["start_line"]])])
+    for link in task["links"]:
+        result["facts"].append(dict(sites=[link["site_id"]], text=REASON))
+    return result
+
+
+class Enrichment(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(dir=BIN.parent, prefix="enrichment-")
+        self.addCleanup(scratch.cleanup)
+        self.home = Path(scratch.name).resolve()
+        self.env = dict(PATH=os.environ["PATH"], HOME=str(self.home), TMPDIR=str(self.home),
+                        LANG="en_US.UTF-8", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        self.root = self.home / "Java project"
+        self.source = self.root / FILE
+        self.source.parent.mkdir(parents=True)
+        self.source.write_text(SOURCE, encoding="utf-8")
+        self.source.with_name("Extra.java").write_text(
+            "package demo; class Extra { void run() {} }\n", encoding="utf-8")
+        self.card = self.root / f".grai/src/{FILE}.grai"
+        self.db = None
+
+    def check_database(self, report):
+        db = Path(report["database_path"])
+        state = self.home / ".grai"
+        self.assertEqual(db.parent.parent, state / "db")
+        self.assertEqual(db.name, "index.db")
+        self.assertEqual(db.resolve(strict=True), db)
+        with db.open("rb") as stream:
+            self.assertEqual(stream.read(16), b"SQLite format 3\0")
+        self.receipt = state / f"{db.parent.name}.json"
+        for private in (state, db.parent.parent, db.parent, db, self.receipt):
+            self.assertEqual(private.stat().st_mode & 0o077, 0, private)
+        self.assertFalse(list(self.root.rglob("index.db*")))
+        if self.db is not None:
+            self.assertEqual(db, self.db)
+        self.db = db
+        self.backup = db.with_name("descriptions.json")
+
+    @contextmanager
+    def server(self, *, readonly=False, watch=False):
+        flags = ["--repo", self.root] if readonly else ["--interactive", "--setup", "--allow-root", self.root]
+        if watch:
+            flags.append("--watch")
+        process = subprocess.Popen([BIN, "serve", *flags], cwd=self.home, env=self.env,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
+        serial = 0
+
+        def rpc(method, params, notify=False):
+            nonlocal serial
+            serial += 1
+            request = dict(jsonrpc="2.0", method=method, params=params)
+            if not notify:
+                request["id"] = serial
+            process.stdin.write(json.dumps(request) + "\n")
+            process.stdin.flush()
+            if not notify:
+                self.assertTrue(select.select([process.stdout], [], [], 45)[0], "MCP timeout")
+                reply = json.loads(process.stdout.readline())
+                self.assertEqual(reply["id"], serial)
+                return reply["result"]
+
+        scope = {}
+
+        def call(name, *, reject=False, scoped=True, **args):
+            if scoped and name not in ("grai_analyze", "index_status"):
+                args = {**scope, **args}
+            data = rpc("tools/call", dict(name=name, arguments=args))
+            value = data["structuredContent"]
+            self.assertEqual(data["isError"], reject, (name, value))
+            self.assertEqual("error" in value, reject, (name, value))
+            return value
+
+        try:
+            rpc("initialize", dict(protocolVersion="2025-11-25", capabilities={},
+                                   clientInfo=dict(name="enrichment-test", version="1")))
+            rpc("notifications/initialized", {}, notify=True)
+            tools = {t["name"]: t for t in rpc("tools/list", {})["tools"]}
+            self.assertTrue(tools["grai_tasks"]["annotations"]["readOnlyHint"])
+            if readonly:
+                self.assertNotIn("grai_submit", tools)
+            else:
+                self.assertFalse(tools["grai_submit"]["annotations"]["readOnlyHint"])
+                for name in ("grai_submit", "grai_tasks"):
+                    self.assertIn("project_id", tools[name]["inputSchema"]["required"])
+                report = call("grai_analyze", path=str(self.root), confirm=True)
+                scope["project_id"] = report["project_id"]
+                self.check_database(report)
+                status = call("index_status")
+                self.assertEqual(status["database_path"], str(self.db))
+                self.assertEqual(report["enrichment"], status["enrichment"])
+            yield call
+        finally:
+            process.stdin.close()
+            try:
+                self.assertEqual(process.wait(timeout=10), 0)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+                process.stdout.close()
+
+    def tasks(self, call):
+        page = call("grai_tasks", limit=25)
+        return page["snapshot"], {t["signature"]: t for t in page["tasks"]}
+
+    def batch(self, call, *symbols):
+        snapshot, tasks = self.tasks(call)
+        assigned = call("grai_tasks", ids=[tasks[s]["id"] for s in symbols])
+        return dict(snapshot=snapshot, batch=assigned["batch"], language=assigned["language"], host="codex", model="test-model", confirm=True,
+                    items=[item(tasks[s]) for s in symbols])
+
+    def artifacts(self):
+        paths = [self.db, self.backup, self.receipt, *(self.root / ".grai").rglob("*.grai")]
+        return {p: p.read_bytes() for p in paths if p.is_file()}
+
+    def test_pending_tasks_are_bounded_and_grounded_in_source(self):
+        with self.server() as call:
+            self.assertEqual(call("index_status")["enrichment"],
+                             dict(eligible=6, pending=6, completed=0, links=0, parallelism=5))
+            page = call("grai_tasks")
+            self.assertEqual(len(page["tasks"]), 5)
+            self.assertTrue(page["truncated"])
+            for limit in (0, 26):
+                call("grai_tasks", limit=limit, reject=True)
+            task, = call("grai_tasks", symbol=TOTAL)["tasks"]
+            self.assertEqual(call("grai_tasks", symbol=task["id"], file=FILE)["tasks"], [task])
+            self.assertFalse(call("grai_tasks", symbol=TOTAL, file="src/Extra.java")["tasks"])
+            self.assertEqual(task["source_sha256"], sha256(self.source.read_bytes()).hexdigest())
+            self.assertFalse(task["source_truncated"])
+            self.assertEqual(task["source"].encode(), self.source.read_bytes()[task["start_byte"]:task["end_byte"]])
+            self.assertEqual((task["file"], task["start_line"], task["end_line"]), (FILE, 4, 4))
+            link, = task["links"]
+            self.assertEqual((link["target"], link["line"], link["start_byte"]),
+                             (RATE, 4, SOURCE.encode().index(b"rate()")))
+
+    def test_rejected_batch_never_commits_a_valid_prefix(self):
+        with self.server() as call:
+            before = self.artifacts()
+            batch = self.batch(call, DUE, TOTAL)
+            first, last = batch["items"]
+            call("grai_tasks", scoped=False, reject=True)
+            call("grai_submit", scoped=False, reject=True, **batch)
+            call("grai_submit", reject=True, **{k: v for k, v in batch.items() if k != "confirm"})
+            for field, value in [("project_id", "0" * 32), ("confirm", False), ("host", "other"),
+                                 ("snapshot", "0" * 64), ("model", ""), ("items", [first, first]),
+                                 ("batch", "0" * 64), ("language", "xx"), ("items", [first])]:
+                with self.subTest(field=field):
+                    call("grai_submit", reject=True, **{**batch, field: value})
+            for patch in [dict(id=first["id"]), dict(fingerprint="0" * 64), dict(summary="extra"),
+                          dict(facts=[]), dict(facts=[dict(text=REASON)]),
+                          dict(purpose={"text": "No proof."}), dict(purpose={"text": "Bad.", "lines": [1]}),
+                          dict(unknown=["token = private"]), dict(facts=[dict(text=REASON, sites=["s0"])]),
+                          dict(facts=[dict(text=REASON, lines=[4], extra=True)]),
+                          dict(facts=[dict(text=REASON, lines=[4, 4])]), dict(facts=[dict(text=REASON, lines=[])]),
+                          dict(facts=[dict(text="a\nb", lines=[4])]), dict(facts=[dict(text="x" * 301, lines=[4])])]:
+                with self.subTest(patch=patch):
+                    call("grai_submit", reject=True, **dict(batch, items=[first, {**last, **patch}]))
+            self.assertEqual(self.artifacts(), before)
+            self.assertEqual(call("index_status")["enrichment"]["completed"], 0)
+
+    def test_submit_retry_restart_and_readonly_mode(self):
+        with self.server(watch=True) as call:
+            batch = self.batch(call, TOTAL)
+            valid = self.batch(call, DUE)
+            reply = call("grai_submit", **batch)
+            self.assertEqual((reply["snapshot"], reply["accepted"]), (batch["snapshot"], 1))
+            self.assertEqual(reply["enrichment"], dict(eligible=6, pending=5, completed=1, links=1, parallelism=5))
+            saved = self.artifacts()
+            self.assertEqual(call("grai_submit", **batch)["accepted"], 0)
+            call("grai_submit", reject=True, **dict(batch, host="claude"))
+            conflict = dict(batch["items"][0], facts=[dict(text="Replacement.", lines=[4])])
+            call("grai_submit", reject=True, **dict(batch, items=[conflict]))
+            self.assertTrue(call("index_status")["watching"])
+            for text in ("[derived]", SUMMARY, REASON):
+                self.assertIn(text, self.card.read_text())
+            with closing(sqlite3.connect(self.db)) as db:
+                self.assertEqual(db.execute("SELECT state,count(*) FROM description_jobs GROUP BY state ORDER BY state").fetchall(),
+                                 [("completed", 1), ("pending", 5)])
+                proof, key = db.execute("SELECT evidence,cache_key FROM descriptions").fetchone()
+                self.assertEqual(json.loads(proof)["facts"][0]["lines"], [4])
+                self.assertEqual(len(key), 64)
+                self.assertEqual(db.execute("SELECT summary FROM descriptions").fetchall(), [(SUMMARY,)])
+                self.assertEqual(db.execute("SELECT start_byte, summary FROM link_descriptions").fetchall(),
+                                 [(SOURCE.encode().index(b"rate()"), REASON)])
+        with self.server(readonly=True) as read:
+            self.assertEqual(read("index_status")["enrichment"], reply["enrichment"])
+            self.assertFalse(read("grai_tasks", symbol=TOTAL)["tasks"])
+            row, = read("get_symbol", symbol=TOTAL)["results"]
+            self.assertEqual(row["derived_summary"], SUMMARY)
+            self.assertEqual(row["provenance"], dict(kind="derived", host="codex", model="test-model",
+                                                     fingerprint=batch["items"][0]["fingerprint"]))
+            hit, = read("search", query="payable")["results"]
+            self.assertEqual((hit["symbol"], hit["basis"]), (TOTAL, "derived_summary"))
+            edge, = read("search", query="statutory", kinds=["call"])["results"]
+            self.assertEqual((edge["basis"], edge["derived_rationale"]), ("derived_rationale", REASON))
+            read("grai_submit", reject=True, **valid)
+            self.assertEqual(self.artifacts(), saved)
+
+    def test_approved_analysis_recovers_missing_database_and_host_evidence(self):
+        with self.server() as call:
+            submitted = call("grai_submit", **self.batch(call, TOTAL))
+            original, = call("get_symbol", symbol=TOTAL)["results"]
+            card = self.card.read_bytes()
+            self.assertEqual(self.backup.stat().st_mode & 0o077, 0)
+            receipt = json.loads(self.receipt.read_text())
+            self.assertEqual(receipt["backup"], sha256(self.backup.read_bytes()).hexdigest())
+            self.assertEqual(receipt["db"], sha256(self.db.read_bytes()).hexdigest())
+            self.assertFalse(list(self.root.rglob("descriptions.json")))
+        self.db.unlink()
+        with self.server(readonly=True) as read:
+            self.assertFalse(read("index_status")["indexed"])
+            read("get_symbol", symbol=TOTAL, reject=True)
+        self.assertFalse(self.db.exists())
+        with self.server() as call:
+            self.assertEqual(call("index_status")["enrichment"], submitted["enrichment"])
+            self.assertFalse(call("grai_tasks", symbol=TOTAL)["tasks"])
+            restored, = call("get_symbol", symbol=TOTAL)["results"]
+            self.assertEqual(restored["derived_summary"], SUMMARY)
+            self.assertEqual(restored["provenance"], original["provenance"])
+            hit, = call("search", query="payable")["results"]
+            self.assertEqual((hit["symbol"], hit["basis"]), (TOTAL, "derived_summary"))
+            edge, = call("search", query="statutory", kinds=["call"])["results"]
+            self.assertEqual(edge["derived_rationale"], REASON)
+            self.assertEqual(self.card.read_bytes(), card)
+
+    def test_recovery_never_replays_changed_method_claims(self):
+        with self.server() as call:
+            call("grai_submit", **self.batch(call, TOTAL))
+        self.db.unlink()
+        self.source.write_text(SOURCE.replace("return rate();", "return 0;"), encoding="utf-8")
+        with self.server() as call:
+            self.assertEqual(call("index_status")["enrichment"]["completed"], 0)
+            self.assertTrue(call("grai_tasks", symbol=TOTAL)["tasks"])
+            self.assertFalse(call("search", query="payable")["results"])
+            self.assertFalse(call("search", query="statutory")["results"])
+            self.assertNotIn(SUMMARY, self.card.read_text())
+
+    def test_repair_tampered_backup_only_from_verified_database(self):
+        with self.server() as call:
+            call("grai_submit", **self.batch(call, TOTAL))
+            saved = self.backup.read_bytes()
+            changed = saved.replace(SUMMARY.encode(), b"Untrusted replacement.")
+            self.assertNotEqual(changed, saved)
+            self.backup.write_bytes(changed)
+        with self.server() as call:
+            self.assertEqual(self.backup.read_bytes(), saved)
+            self.backup.write_bytes(changed)
+            self.db.unlink()
+            before = self.artifacts()
+            call("grai_analyze", path=str(self.root), confirm=True, reject=True)
+            self.assertEqual(self.artifacts(), before)
+            self.assertFalse(self.db.exists())
+
+    def test_stale_snapshot_and_incremental_reuse(self):
+        with self.server() as call:
+            batch = self.batch(call, DUE, TOTAL)
+            call("grai_submit", **dict(batch, host="claude"))
+            old = self.batch(call, RATE)
+            before = self.artifacts()
+            shifted = SOURCE.replace("return 7;", "return 1000;\n    ")
+            self.source.write_text(shifted, encoding="utf-8")
+            call("grai_submit", reject=True, **old)
+            call("grai_tasks", reject=True)
+            self.assertEqual(self.artifacts(), before)
+            report = call("grai_index", confirm=True)
+            self.assertEqual(report["enrichment"]["completed"], 1)
+            call("grai_submit", reject=True, **old)
+            snapshot, pending = self.tasks(call)
+            self.assertNotEqual(snapshot, old["snapshot"])
+            self.assertIn(DUE, pending)
+            self.assertNotIn(TOTAL, pending)
+            edge, = call("get_calls", symbol=TOTAL, direction="out")["results"]
+            self.assertEqual((edge["line"], edge["span"][0]), (5, shifted.encode().index(b"rate()")))
+            with closing(sqlite3.connect(self.db)) as db:
+                proof = json.loads(db.execute("SELECT evidence FROM descriptions").fetchone()[0])
+                self.assertEqual(proof["facts"][0]["lines"], [5])
+            self.assertEqual((edge["derived_rationale"], edge["provenance"]["host"]), (REASON, "claude"))
+            self.source.write_text(shifted.replace("return 12;", "return 14;"), encoding="utf-8")
+            self.assertEqual(call("grai_index", confirm=True)["enrichment"]["completed"], 0)
+            self.assertIn(TOTAL, self.tasks(call)[1])
+            self.assertNotIn(REASON, self.card.read_text())
+            self.assertFalse(call("search", query="payable")["results"])
+
+    def test_revoked_watch_disallows_submissions(self):
+        with self.server(watch=True) as call:
+            batch = self.batch(call, TOTAL)
+            subprocess.run([BIN, "--repo", self.root, "index"], env=self.env, capture_output=True,
+                           cwd=self.home, check=True, timeout=45)
+            self.assertFalse(call("index_status")["watch_approved"])
+            before = self.artifacts()
+            call("grai_tasks", reject=True)
+            call("grai_submit", reject=True, **batch)
+            self.assertEqual(self.artifacts(), before)
+
+    def test_peer_approval_never_expands_an_existing_selection(self):
+        ignore = self.root / ".graiignore"
+        ignore.write_text("Extra.java\n")
+        with self.server(watch=True) as first:
+            self.assertEqual(first("index_status")["files"], 1)
+            ignore.unlink()
+            self.assertTrue(first("index_status")["policy_changed"])
+            with self.server(watch=True) as second:
+                self.assertEqual(second("index_status")["files"], 2)
+                self.assertTrue(first("index_status")["policy_changed"])
+                first("grai_tasks", reject=True)
+                first("grai_index", confirm=True, reject=True)
+                first("search", query="Extra", reject=True)
+                self.assertTrue(second("search", query="Extra")["results"])
+
+    def test_disjoint_batches_survive_another_session_publishing_first(self):
+        with self.server() as first, self.server() as second:
+            # Prime both query workers before either session updates the same source snapshot.
+            for call in (first, second):
+                self.assertFalse(call("search", query="payable")["results"])
+            batch = self.batch(first, TOTAL)
+            other = self.batch(second, DUE)
+            other["items"][0]["facts"][0]["text"] = "Returns the payment deadline."
+            first("grai_submit", **batch)
+            hit, = second("search", query="payable")["results"]
+            self.assertEqual(hit["symbol"], TOTAL)
+            second("grai_submit", **dict(other, host="claude"))
+            hit, = first("search", query="deadline")["results"]
+            self.assertEqual(hit["symbol"], DUE)
+            page = first("grai_tasks")
+            remaining = page["tasks"]
+            self.assertEqual(len(remaining), 4)
+            first("grai_submit", **dict(batch, batch=page["batch"], items=[item(t, "Fixture description.") for t in remaining]))
+            self.assertEqual(second("grai_tasks")["tasks"], [])
+            self.assertEqual(second("grai_index", confirm=True)["enrichment"],
+                             dict(eligible=6, pending=0, completed=6, links=1, parallelism=5))
+
+    def test_unknown_and_purpose_cli_preview(self):
+        def cli(*args, packet=None, code=0):
+            proc = subprocess.run([BIN, "--repo", self.root, *args], input=packet, text=True,
+                                  env=self.env, capture_output=True, cwd=self.home, timeout=45)
+            self.assertEqual(proc.returncode, code, proc.stderr)
+            if code == 0:
+                return json.loads(proc.stdout)
+        for command in ("index", "status", "sync"):
+            self.check_database(cli(command))
+        page = cli("describe", "--file", FILE)
+        items = [item(t) for t in page["tasks"]]
+        self.assertEqual(len(items), 4)
+        items[0].update(facts=[], unknown=["runtime_target"])
+        items[1].update(purpose=dict(text="A supported purpose.", lines=[page["tasks"][1]["start_line"]]))
+        packet = json.dumps(dict(snapshot=page["snapshot"], batch=page["batch"], language=page["language"],
+                                 items=items, host="claude", model="unknown", confirm=True))
+        before = self.artifacts()
+        cli("describe", "--submit", packet=packet.replace('"facts":', '"facts": [], "facts":', 1), code=2)
+        self.assertEqual(cli("describe", "--submit", "--dry-run", packet=packet)["would_accept"], 4)
+        self.assertEqual(self.artifacts(), before)
+        self.assertEqual(cli("describe", "--submit", packet=packet)["accepted"], 4)
+        self.assertEqual(cli("describe", "--submit", packet=packet)["accepted"], 0)
+        for term in ("A supported purpose.", "Unknown", "runtime_target"):
+            self.assertIn(term, self.card.read_text())
+        self.assertEqual(cli("describe", "--file", FILE)["tasks"], [])
+
+    def test_card_conflict_and_altered_database(self):
+        with self.server() as call:
+            batch = self.batch(call, TOTAL)
+            original = self.card.read_bytes()
+            self.card.write_text("Local notes\n")
+            conflict = self.artifacts()
+            call("grai_submit", reject=True, **batch)
+            self.assertEqual(self.artifacts(), conflict)
+            self.card.write_bytes(original)
+            call("grai_submit", **batch)
+            pending = self.batch(call, DUE)
+            with closing(sqlite3.connect(self.db)) as db:
+                db.execute("UPDATE descriptions SET summary='Untrusted replacement'")
+                db.commit()
+            altered = self.artifacts()
+            call("grai_tasks", reject=True)
+            call("get_symbol", reject=True, symbol=TOTAL)
+            call("grai_submit", reject=True, **pending)
+            call("grai_analyze", path=str(self.root), confirm=True, reject=True)
+            self.assertEqual(self.artifacts(), altered)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

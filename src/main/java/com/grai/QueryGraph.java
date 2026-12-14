@@ -2,6 +2,7 @@ package com.grai;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
+import com.grai.Model.Description;
 import com.grai.Model.Relation;
 import com.grai.Model.Site;
 import com.grai.Model.Snapshot;
@@ -11,6 +12,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -32,6 +34,7 @@ final class QueryGraph {
     final Map<String, List<Relation>> relations = new HashMap<>();
     private final Map<String, List<Site>> incoming = new HashMap<>();
     private final Map<String, List<Site>> outgoing = new HashMap<>();
+    private final Map<Site, String> rationales = new IdentityHashMap<>();
 
     QueryGraph(Snapshot snapshot) {
         this.snapshot = snapshot;
@@ -61,6 +64,28 @@ final class QueryGraph {
                 .thenComparingInt(Site::startByte).thenComparingInt(Site::endByte).thenComparing(Site::op);
         outgoing.values().forEach(list -> list.sort(order));
         incoming.values().forEach(list -> list.sort(order));
+        for (String owner : snapshot.descriptions().keySet()) {
+            Description description = snapshot.description(owner);
+            if (description != null && description.links() != null && !description.links().isEmpty()) {
+                attachRationales(outgoing.getOrDefault(owner, List.of()), description.links());
+            }
+        }
+    }
+
+    private void attachRationales(List<Site> sites, Map<Integer, String> links) {
+        // Chained expressions can have multiple calls at the same byte. Only attach a
+        // rationale when its offset identifies a single call in the owning declaration.
+        Map<Integer, Site> unique = new HashMap<>();
+        for (Site site : sites) {
+            if (!links.containsKey(site.startByte()) ||
+                    !(site.op().equals("CALL") || site.op().equals("CONSTRUCT"))) continue;
+            unique.put(site.startByte(), unique.containsKey(site.startByte()) ? null : site);
+        }
+        for (Site site : unique.values()) {
+            if (site != null && site.resolution().equals("resolved") && symbols.containsKey(site.target())) {
+                rationales.put(site, links.get(site.startByte()));
+            }
+        }
     }
 
     private static List<String> targets(Site site) {
@@ -88,6 +113,26 @@ final class QueryGraph {
     }
 
     JsonObject symbol(Symbol s) {
+        JsonObject result = staticSymbol(s);
+        Description description = snapshot.description(s.id());
+        if (description != null) {
+            if (!description.summary().isEmpty()) result.addProperty("derived_summary", description.summary());
+            else result.addProperty("description_status", description.links().isEmpty() ? "unknown" : "sites_only");
+            result.add("provenance", provenance(description));
+        }
+        return result;
+    }
+
+    private static JsonObject provenance(Description description) {
+        JsonObject provenance = new JsonObject();
+        provenance.addProperty("kind", "derived");
+        provenance.addProperty("host", description.host());
+        provenance.addProperty("model", description.model());
+        provenance.addProperty("fingerprint", description.fingerprint());
+        return provenance;
+    }
+
+    JsonObject staticSymbol(Symbol s) {
         JsonObject result = location(s, s.startLine(), s.startByte(), s.endByte());
         result.addProperty("id", s.id());
         result.addProperty("kind", s.kind());
@@ -120,6 +165,10 @@ final class QueryGraph {
         }
     }
 
+    String rationale(Edge e) {
+        return e.possible() ? null : rationales.get(e.site());
+    }
+
     JsonObject edge(Edge e) {
         Site s = e.site();
         JsonObject r = location(e.owner(), s.line(), s.startByte(), s.endByte());
@@ -139,6 +188,11 @@ final class QueryGraph {
         }
         if (s.dispatch().equals("interface") || s.dispatch().equals("virtual")) {
             r.addProperty("runtime_target", "unknown");
+        }
+        String rationale = rationale(e);
+        if (rationale != null) {
+            r.addProperty("derived_rationale", rationale);
+            r.add("provenance", provenance(snapshot.description(s.owner())));
         }
         return r;
     }

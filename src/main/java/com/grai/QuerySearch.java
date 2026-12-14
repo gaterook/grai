@@ -1,6 +1,7 @@
 package com.grai;
 
 import com.google.gson.JsonObject;
+import com.grai.Model.Description;
 import com.grai.Model.Search;
 import com.grai.Model.Symbol;
 import com.grai.Queries.Reply;
@@ -55,7 +56,7 @@ final class QuerySearch {
 
     /** Names and tokens are matched locally even if no model or full text index is available. */
     private static Hit match(String raw, String query, List<String> terms, Symbol symbol,
-                             String kind, String label, Edge call, int fts) {
+                             String kind, String label, Edge call, int fts, String derived) {
         boolean declaration = call == null && symbol.kind().equals(kind);
         String name = declaration ? symbol.name() : label;
         String lower = fold(name);
@@ -75,6 +76,10 @@ final class QuerySearch {
         if (declaration && (fold(symbol.file()).contains(query) ||
                 symbol.summary() != null && fold(symbol.summary()).contains(query))) {
             return new Hit(symbol, kind, label, call, 1, "path_or_summary", fts);
+        }
+        if (derived != null && fold(derived).contains(query)) {
+            String basis = call == null ? "derived_summary" : "derived_rationale";
+            return new Hit(symbol, kind, label, call, 1, basis, fts);
         }
         return fts == 0 ? null : new Hit(symbol, kind, label, call, 0, "full_text", fts);
     }
@@ -112,17 +117,19 @@ final class QuerySearch {
         for (Symbol s : graph.symbols.values()) {
             if (!allowed.test(s)) continue;
             if (kinds.isEmpty() || kinds.contains(s.kind())) {
-                Hit match = match(raw, query, terms, s, s.kind(), s.signature(), null, ranks.getOrDefault(s.id(), 0));
+                Description description = graph.snapshot.description(s.id());
+                Hit match = match(raw, query, terms, s, s.kind(), s.signature(), null,
+                        ranks.getOrDefault(s.id(), 0), description == null ? null : description.summary());
                 if (match != null) found.add(match);
             }
             if (kinds.contains("file") && groups.add("file:" + s.file())) {
-                Hit match = match(raw, query, terms, s, "file", s.file(), null, 0);
+                Hit match = match(raw, query, terms, s, "file", s.file(), null, 0, null);
                 if (match != null) found.add(match);
             }
             if (kinds.contains("package") && s.kind().equals("type")) {
                 String pkg = packageName(graph, s);
                 if (groups.add("package:" + pkg)) {
-                    Hit match = match(raw, query, terms, s, "package", pkg, null, 0);
+                    Hit match = match(raw, query, terms, s, "package", pkg, null, 0, null);
                     if (match != null) found.add(match);
                 }
             }
@@ -130,7 +137,7 @@ final class QuerySearch {
                 graph.walk(s, false, false, out.budget, e -> {
                     if (!e.isCall() || !tests && e.target() != null && e.target().test()) return true;
                     String label = e.target() == null ? e.site().name() : e.target().signature();
-                    Hit match = match(raw, query, terms, s, "call", label, e, 0);
+                    Hit match = match(raw, query, terms, s, "call", label, e, 0, graph.rationale(e));
                     if (match != null) found.add(match);
                     return true;
                 });

@@ -1,8 +1,11 @@
 package com.grai;
 
+import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.grai.Model.Description;
+import com.grai.Model.Site;
 import com.grai.Model.Snapshot;
 import com.grai.Model.Source;
 import org.junit.jupiter.api.BeforeAll;
@@ -113,6 +116,57 @@ class QueriesTest {
         assertTrue(rows("find_path", "{'from':'cycle','to':'repeat'}").isEmpty());
     }
 
+    private static JsonArray enrichedRows(Queries q, String tool, String args) throws IOException {
+        JsonObject result = q.run(tool, JsonParser.parseString(args).getAsJsonObject());
+        assertFalse(result.has("error"), result::toString);
+        return result.getAsJsonArray("results");
+    }
+
+    @Test void optionalDescriptionsKeepSourceAndStaticFactsSeparate() throws Exception {
+        Gson json = new Gson();
+        var encoded = json.toJsonTree(original).getAsJsonObject();
+        encoded.remove("descriptions");
+        assertTrue(json.fromJson(encoded, Snapshot.class).descriptions().isEmpty());
+        var owner = new QueryGraph(original).resolve("checkOut").get(0);
+        Site call = original.analysis().sites().stream()
+                .filter(s -> owner.id().equals(s.owner()) && s.op().equals("CALL")).findFirst().orElseThrow();
+        String fingerprint = "f".repeat(64);
+        var d = new Description(owner.id(), fingerprint, "Allocates inventory", "model", "host",
+                Map.of(call.startByte(), "Prevent overselling", 999999, "Phantom dependency"));
+        encoded.add("descriptions", json.toJsonTree(Map.of(owner.id(), d)));
+        var q = new Queries(json.fromJson(encoded, Snapshot.class), null,
+                p -> CODE.getBytes(StandardCharsets.UTF_8), null);
+        var symbol = enrichedRows(q, "get_symbol", "{'symbol':'checkOut'}").get(0).getAsJsonObject();
+        assertEquals(owner.summary(), symbol.get("summary").getAsString());
+        assertEquals(d.summary(), symbol.get("derived_summary").getAsString());
+        var provenance = symbol.getAsJsonObject("provenance");
+        assertEquals("derived", provenance.get("kind").getAsString());
+        assertEquals(fingerprint, provenance.get("fingerprint").getAsString());
+        assertEquals(d.model(), provenance.get("model").getAsString());
+        assertEquals(d.host(), provenance.get("host").getAsString());
+        var args = new JsonObject();
+        for (var key : List.of("snapshot", "source_id", "source_sha256")) args.add(key, symbol.get(key));
+        assertFalse(q.run("get_source", args).toString().contains(d.summary()));
+
+        var search = enrichedRows(q, "search", "{'query':'INVENTORY'}").get(0).getAsJsonObject();
+        assertEquals("derived_summary", search.get("basis").getAsString());
+        assertEquals(owner.id(), search.get("id").getAsString());
+        var hit = enrichedRows(q, "search", "{'query':'overselling','kinds':['call']}").get(0).getAsJsonObject();
+        assertEquals("derived_rationale", hit.get("basis").getAsString());
+        assertTrue(enrichedRows(q, "search", "{'query':'phantom','kinds':['call']}").isEmpty());
+        var calls = enrichedRows(q, "get_calls", "{'symbol':'checkOut','direction':'out'}");
+        assertEquals(1, calls.size());
+        var row = calls.get(0).getAsJsonObject();
+        assertEquals("Prevent overselling", row.get("derived_rationale").getAsString());
+        assertEquals(provenance, row.getAsJsonObject("provenance"));
+        var path = enrichedRows(q, "find_path", "{'from':'checkOut','to':'demo.Stock#reserveItems()'}");
+        var step = path.get(0).getAsJsonObject().getAsJsonArray("steps").get(0).getAsJsonObject();
+        assertEquals(row.get("derived_rationale"), step.get("derived_rationale"));
+        var possible = enrichedRows(q, "get_calls",
+                "{'symbol':'demo.Warehouse#reserveItems()','direction':'in','expand_dispatch':true}");
+        assertFalse(possible.get(0).getAsJsonObject().has("derived_rationale"));
+    }
+
     @Test void dispatchIsOptInAndCarriesTheDeclaredTarget() throws Exception {
         String impl = "demo.Warehouse#reserveItems()";
         assertTrue(rows("find_path", "{'from':'checkOut','to':'" + impl + "'}").isEmpty());
@@ -121,6 +175,30 @@ class QueriesTest {
         assertEquals("possible_dispatch", row.get("binding").getAsString());
         assertEquals("demo.Stock#reserveItems()", row.get("declared_target").getAsString());
         assertEquals("unknown", row.get("runtime_target").getAsString());
+    }
+
+    @Test void ambiguousByteOffsetsCannotAttachRationalesToChainedCalls() throws Exception {
+        var source = source("Chain.java", """
+                class Chain {
+                    Chain next() { return this; }
+                    void finish() {}
+                    void start() { next().finish(); }
+                }
+                """);
+        var snapshot = snapshot("chain", List.of(source));
+        var owner = new QueryGraph(snapshot).resolve("start").getFirst();
+        var sites = snapshot.analysis().sites().stream()
+                .filter(s -> owner.id().equals(s.owner()) && s.op().equals("CALL")).toList();
+        assertEquals(2, sites.size());
+        assertEquals(sites.getFirst().startByte(), sites.getLast().startByte());
+        var description = new Description(owner.id(), "a".repeat(64), "Finishes the chain", "model", "host",
+                Map.of(sites.getFirst().startByte(), "Ambiguous explanation"));
+        var enriched = new Snapshot(snapshot.id(), snapshot.hashes(), snapshot.analysis(), Map.of(owner.id(), description));
+        var q = new Queries(enriched, null, null, null);
+        var calls = enrichedRows(q, "get_calls", "{'symbol':'start','direction':'out'}");
+        assertEquals(2, calls.size());
+        calls.forEach(c -> assertFalse(c.getAsJsonObject().has("derived_rationale")));
+        assertTrue(enrichedRows(q, "search", "{'query':'ambiguous','kinds':['call']}").isEmpty());
     }
 
     @Test void impactUsesOldGraphForDeletedMethodsAndReportsMissingBase() throws Exception {

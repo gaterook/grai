@@ -1,9 +1,14 @@
 mod engine;
+mod enrich;
+mod eval;
 mod files;
 mod host_roots;
 mod markdown;
 mod mcp;
+mod quick;
+mod scip;
 mod session;
+mod staged;
 mod store;
 mod worker;
 mod workspace;
@@ -11,7 +16,8 @@ mod workspace;
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use engine::Engine;
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::io::Read;
 use std::{
     path::{Path, PathBuf},
     thread,
@@ -31,11 +37,32 @@ struct Cli {
     /// Concurrent source readers and Java syntax workers.
     #[arg(long, global = true, default_value_t = 5)]
     threads: usize,
+    /// Print a concise terminal view instead of the JSON contract.
+    #[arg(long, global = true)]
+    text: bool,
     #[command(subcommand)]
     command: Action,
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Analyze the current Git checkout or one explicit Java directory.
+    Analyze {
+        #[arg(conflicts_with = "repo")]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Search the current Java index using plain text.
+    Search { query: String },
+    /// Check the local CLI and Java query worker without opening a project.
+    Doctor,
+    /// Start a local multi-project MCP server on stdio. Open nothing until approved.
+    Mcp {
+        #[arg(long)]
+        no_watch: bool,
+        #[arg(long, value_name = "ABSOLUTE_PATH")]
+        allow_root: Vec<PathBuf>,
+    },
     /// Serve local MCP over standard input and output. Read only unless --setup is present.
     Serve {
         #[arg(long)]
@@ -45,29 +72,72 @@ enum Action {
         /// Start without a project. Select one with grai_analyze.
         #[arg(long, requires = "setup", conflicts_with = "repo")]
         interactive: bool,
+        /// Keep up to five independently approved projects open.
+        #[arg(long, requires = "interactive")]
+        multi: bool,
         /// Restrict interactive selection to this exact preapproved directory (repeatable).
         #[arg(long, requires = "interactive", value_name = "ABSOLUTE_PATH")]
         allow_root: Vec<PathBuf>,
     },
-    /// Index or synchronize local Java sources. No network or project build.
-    #[command(alias = "init", alias = "sync")]
+    /// Local Java analysis. Optional SCIP input must be pinned independently.
+    #[command(alias = "init")]
     Index {
-        /// Perform structural indexing. This is also the default.
         #[arg(long)]
         structure: bool,
-        /// Show the source inventory and change counts without writing.
         #[arg(long)]
         dry_run: bool,
+        #[arg(long, requires_all=["scip_manifest","scip_trust"])]
+        scip: Option<PathBuf>,
+        #[arg(long, requires = "scip")]
+        scip_manifest: Option<PathBuf>,
+        #[arg(long, requires = "scip")]
+        scip_trust: Option<String>,
+    },
+    /// Refresh saved sources, or analyze the staged Git view in isolation.
+    Sync {
+        #[arg(long)]
+        staged: bool,
+        #[arg(long)]
+        dry_run: bool,
+        /// Project-relative hints. The resolver also checks dependencies.
+        paths: Vec<PathBuf>,
     },
     /// Regenerate missing Markdown using a current index.
     Export {
         #[arg(long, required = true)]
         markdown: bool,
+        #[arg(long)]
+        dry_run: bool,
     },
-    /// Discard an untrusted or damaged index and rebuild from source, keeping human edits.
-    Rebuild,
+    /// Discard an untrusted index and rebuild from source, keeping human edits.
+    Rebuild {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Preview pending tasks or accept reviewed JSON from the active host on stdin.
+    Describe {
+        #[arg(long, value_parser=clap::value_parser!(u8).range(1..=25))]
+        limit: Option<u8>,
+        #[arg(long)]
+        file: Option<String>,
+        #[arg(long)]
+        symbol: Option<String>,
+        #[arg(long, conflicts_with_all=["file","symbol","limit"])]
+        submit: bool,
+        #[arg(long, requires = "submit")]
+        dry_run: bool,
+        /// USD ceiling. GRAI never makes a billable model call.
+        #[arg(long, default_value_t = 0.0)]
+        max_spend: f64,
+    },
+    /// Run reproducible isolated Java controls.
+    Eval {
+        #[arg(value_parser=["graph","markdown","describe","search","agent","security"])]
+        suite: String,
+    },
+    /// Estimate local scope and host work without writing or contacting a model.
+    Estimate,
     /// Show current state and coverage.
-    #[command(alias = "estimate")]
     Status,
     /// Verify source hashes, the database receipt and generated maps.
     Check,
@@ -83,9 +153,54 @@ enum Action {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    match &cli.command {
+        Action::Mcp {
+            no_watch,
+            allow_root,
+        } => {
+            ensure!(
+                cli.repo.is_none() && !cli.text,
+                "Invalid options. Use grai mcp with --allow-root for an exact directory"
+            );
+            return mcp::serve(session::Session::interactive(
+                cli.threads,
+                !no_watch,
+                allow_root,
+                true,
+            )?);
+        }
+        Action::Analyze { path, dry_run } => {
+            return report(
+                quick::analyze(
+                    path.as_deref().or(cli.repo.as_deref()),
+                    cli.threads,
+                    *dry_run,
+                )?,
+                cli.text,
+            );
+        }
+        Action::Search { query } => {
+            return report(
+                quick::search(cli.repo.as_deref(), cli.threads, query)?,
+                cli.text,
+            );
+        }
+        Action::Doctor => return report(quick::doctor()?, cli.text),
+        Action::Eval { suite } => return report(eval::run(suite)?, cli.text),
+        _ => (),
+    }
+    let root = cli.repo.as_deref().unwrap_or(Path::new("."));
+    if let Action::Sync {
+        staged: true,
+        ref paths,
+        dry_run,
+    } = cli.command
+    {
+        return report(staged::sync(root, cli.threads, paths, dry_run)?, cli.text);
+    }
     let setup = matches!(
         cli.command,
-        Action::Serve { setup: true, .. } | Action::Watch
+        Action::Serve { setup: true, .. } | Action::Watch | Action::Describe { submit: true, .. }
     );
     let watch = matches!(
         cli.command,
@@ -93,6 +208,7 @@ fn run() -> Result<()> {
     );
     if let Action::Serve {
         interactive,
+        multi,
         ref allow_root,
         ..
     } = cli.command
@@ -103,6 +219,7 @@ fn run() -> Result<()> {
                 cli.threads,
                 watch,
                 allow_root,
+                multi,
             )?);
         }
         ensure!(
@@ -118,14 +235,83 @@ fn run() -> Result<()> {
     )?;
     let result = match cli.command {
         Action::Serve { .. } => return mcp::serve(session::Session::fixed(e)),
-        Action::Index { dry_run: true, .. } => e.status(false)?,
-        Action::Index { .. } => e.index(false, true)?,
-        Action::Export { .. } => e.export()?,
-        Action::Rebuild => e.index(true, true)?,
+        Action::Index {
+            scip,
+            scip_manifest,
+            scip_trust,
+            dry_run,
+            ..
+        } => {
+            let import = scip
+                .as_deref()
+                .zip(scip_manifest.as_deref())
+                .zip(scip_trust.as_deref())
+                .map(|((a, b), c)| (a, b, c));
+            e.index_with(false, true, import, dry_run)?
+        }
+        Action::Sync { paths, dry_run, .. } => {
+            for path in &paths {
+                files::validate(
+                    path.to_str()
+                        .ok_or_else(|| anyhow::anyhow!("Invalid path"))?,
+                )?;
+            }
+            let mut report = e.index_with(false, true, None, dry_run)?;
+            report["requested_paths"] = json!(paths.len());
+            report["scope"] = json!("working_tree_with_dependencies");
+            report
+        }
+        Action::Export { dry_run, .. } => e.export(dry_run)?,
+        Action::Rebuild { dry_run } => e.index_with(true, true, None, dry_run)?,
         Action::Status => e.status(false)?,
+        Action::Estimate => {
+            let mut report = e.status(false)?;
+            let bytes = report["source_bytes"].as_u64().unwrap_or_default();
+            let total = report["files"].as_u64().unwrap_or_default()
+                + report["skipped"].as_u64().unwrap_or_default();
+            report["estimate"] = json!({"skip_fraction":report["skipped"].as_f64().unwrap_or_default()/total.max(1) as f64,
+                "grai_spend_usd":[0,0],"host_usage":"unmetered_by_grai","raw_source_token_range":[bytes/5,bytes.div_ceil(2)],
+                "assumptions":"2 to 5 bytes per token for one raw pass. Excludes repeated excerpts, prompts, outputs and retries.",
+                "pending_batches_min_at_five":if report["stale"]==false {report["enrichment"]["pending"].as_u64().map(|n|n.div_ceil(5))}else{None}});
+            report
+        }
+        Action::Describe {
+            limit,
+            file,
+            symbol,
+            submit,
+            dry_run,
+            max_spend,
+        } => {
+            ensure!(
+                max_spend.is_finite() && max_spend >= 0.0,
+                "Invalid spending limit"
+            );
+            if submit {
+                let mut bytes = Vec::new();
+                std::io::stdin().take(131073).read_to_end(&mut bytes)?;
+                ensure!(bytes.len() <= 131072, "Submission budget exceeded");
+                let args = mcp::parse(&bytes)?;
+                e.submit(&args, dry_run)?
+            } else {
+                let mut args = json!({"limit":limit.unwrap_or(5)});
+                if let Some(f) = file {
+                    args["file"] = json!(f)
+                }
+                if let Some(s) = symbol {
+                    args["symbol"] = json!(s)
+                }
+                e.call("grai_tasks", &args)?
+            }
+        }
+        Action::Eval { .. }
+        | Action::Analyze { .. }
+        | Action::Doctor
+        | Action::Search { .. }
+        | Action::Mcp { .. } => unreachable!(),
         Action::Check => e.status(true)?,
         Action::Query { tool, arguments } => {
-            mcp::query(&mut e, &tool, serde_json::from_str::<Value>(&arguments)?)?
+            mcp::query(&mut e, &tool, mcp::parse(arguments.as_bytes())?)?
         }
         Action::Watch => {
             println!("{}", e.index(false, true)?);
@@ -138,7 +324,73 @@ fn run() -> Result<()> {
             }
         }
     };
-    println!("{}", serde_json::to_string_pretty(&result)?);
+    report(result, cli.text)
+}
+
+fn print_search(report: &Value) {
+    let plain = |value: &Value| {
+        value
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+    };
+    println!(
+        "{} matches · snapshot {}",
+        report["matches"],
+        plain(&report["snapshot"])
+    );
+    if let Some(rows) = report["results"].as_array() {
+        for hit in rows {
+            println!(
+                "{}  {}  {}:{}  [{}]",
+                hit["rank"],
+                plain(&hit["symbol"]),
+                plain(&hit["file"]),
+                hit["line"],
+                plain(&hit["basis"])
+            );
+            if let Some(reason) = hit
+                .get("derived_rationale")
+                .or_else(|| hit.get("derived_summary"))
+            {
+                println!("   [derived] {}", plain(reason))
+            }
+        }
+    }
+    println!(
+        "Coverage {} · freshness {} · limits {} · truncated {}",
+        report["coverage"], report["freshness"], report["limitations"], report["truncated"]
+    );
+    if let Some(cursor) = report["cursor"].as_str() {
+        println!("Cursor {cursor}")
+    }
+}
+
+fn report(mut result: Value, text: bool) -> Result<()> {
+    if result.get("schema").is_none() {
+        result["schema"] = json!(1);
+    }
+    if text && result["tool"] == "search" && result.get("error").is_none() {
+        print_search(&result);
+    } else if text {
+        if let Some(obj) = result.as_object() {
+            for (key, v) in obj {
+                if let Some(rows) = v.as_array() {
+                    println!("{key} ({})", rows.len());
+                    for row in rows {
+                        println!("  {row}");
+                    }
+                } else {
+                    println!("{key}  {v}");
+                }
+            }
+        }
+    } else {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    }
+
     if result.get("error").is_some() {
         std::process::exit(3)
     }
@@ -147,6 +399,48 @@ fn run() -> Result<()> {
 fn main() {
     if let Err(err) = run() {
         eprintln!("grai: {err}");
-        std::process::exit(3);
+        let reason = err.to_string().to_lowercase();
+        let code = if [
+            "integrity",
+            "conflict",
+            "unverified",
+            "tamper",
+            "digest",
+            "mismatch",
+            "altered",
+        ]
+        .iter()
+        .any(|p| reason.contains(p))
+        {
+            5
+        } else if reason.contains("budget") || reason.contains("exceeds") {
+            4
+        } else if err.is::<serde_json::Error>()
+            || [
+                "invalid ",
+                "unsupported ",
+                "unsafe path",
+                "use descriptions.",
+                "use a lowercase",
+                "only java",
+                "expected a mapping",
+                "expected a language",
+                "expected an object",
+                "expected nonempty",
+                "duplicate ",
+                "missing purpose",
+                "explain missing",
+                "use plain ",
+                "expected host ",
+                "submit 1 to",
+            ]
+            .iter()
+            .any(|p| reason.starts_with(p))
+        {
+            2
+        } else {
+            3
+        };
+        std::process::exit(code);
     }
 }
