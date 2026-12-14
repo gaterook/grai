@@ -1,6 +1,6 @@
 # Install GRAI on macOS
 
-GRAI 0.3.0 indexes Java through a local Rust CLI and MCP server with a Java compiler worker. Choose [guided installation](#guided-installation) for a local AI agent with shell access or [build from source](#build-from-source) and follow the steps for your client. Each installation works across projects. GRAI needs no account or API key of its own.
+GRAI 0.3.1 indexes Java through a local Rust CLI and MCP server with a Java compiler worker. Choose [guided installation](#guided-installation) for a local AI agent with shell access or [build from source](#build-from-source) and follow the steps for your client. Each installation works across projects. GRAI needs no account or API key of its own.
 
 Installation leaves projects untouched. A normal analysis in Codex or Claude can send source excerpts to your signed-in assistant for descriptions and consume host usage. For a local graph without generated descriptions, request **structure only** or use the [Java CLI](#java-cli).
 
@@ -35,7 +35,7 @@ From a trusted checkout with prerequisites installed, one command installs the C
 python3 -I .agents/skills/grai-install/scripts/prepare.py --install codex
 ```
 
-The helper builds the [pinned sources](https://github.com/gaterook/grai/commit/3bfb3fed2cd1be25d916a917bcdedc348b8ae339) in a temporary checkout. It keeps the output in `~/.local/share/grai/0.3.0/` and checks local file hashes before reuse. The skill uses the paths it returns to register the selected client. For an existing installation, see [upgrade and removal](#upgrade-and-removal). Keep that directory in place. Claude Desktop still requires you to install the bundle through Settings.
+The helper builds the [pinned sources](https://github.com/gaterook/grai/commit/bf4d1693ec4e3f459da9e125eab1491d0b0947de) in a temporary checkout. It keeps the output in `~/.local/share/grai/0.3.1/` and checks local file hashes before reuse. The skill uses the paths it returns to register the selected client. For an existing installation, see [upgrade and removal](#upgrade-and-removal). Keep that directory in place. Claude Desktop still requires you to install the bundle through Settings.
 
 To check prerequisites from a clone without installing, run `python3 -I .agents/skills/grai-install/scripts/prepare.py --check`. Without options the helper prepares the packages and prints their locations and MCP configuration as JSON. With `--install cli` or `--install codex` it also creates a verified symlink under `~/.local/bin/`. If `cli_on_path` is false, use `"$HOME/.local/bin/grai"` or add that directory to your shell's PATH. Shell startup files stay untouched.
 
@@ -55,7 +55,7 @@ The script runs the Java and Rust tests, then creates both desktop packages. It 
 
 Run `grai doctor` to check the CLI and Java worker. Run `grai analyze` inside a Java Git checkout and then `grai search "checkout" --text`. Neither command needs a running server.
 
-The CLI works independently of any chat client. From a manual build use `binary="$PWD/target/grai"`. After guided installation use `binary="$HOME/.local/share/grai/0.3.0/codex/plugins/grai/server/grai"`. Check the installation with `"$binary" --version` before selecting a project.
+The CLI works independently of any chat client. From a manual build use `binary="$PWD/target/grai"`. After guided installation use `binary="$HOME/.local/share/grai/0.3.1/codex/plugins/grai/server/grai"`. Check the installation with `"$binary" --version` before selecting a project.
 
 When ready, choose an exact project directory and run the commands you need. The CLI uses the supplied directory directly. The chat skills handle discovery of the nearest Git checkout.
 
@@ -80,8 +80,8 @@ Skip this step for guided installation. For a manual Codex or Claude Code instal
 ```sh
 packages="$HOME/.local/share/grai-manual"
 mkdir -p "$packages" &&
-  mkdir "$packages/0.3.0" &&
-  ditto -x -k dist/grai-codex.zip "$packages/0.3.0"
+  mkdir "$packages/0.3.1" &&
+  ditto -x -k dist/grai-codex.zip "$packages/0.3.1"
 ```
 
 If the version directory already exists, inspect and reuse a verified copy or choose a fresh destination. Leave older versions in place for rollback. The extracted package stays usable after moving the source checkout.
@@ -98,12 +98,12 @@ codex plugin list --marketplace grai-local --json
 For a fresh installation with no `grai-local` entry, register the following source. If the same marketplace is already registered, skip the first command. For an existing plugin or a different source, see [upgrade and removal](#upgrade-and-removal).
 
 ```sh
-codex plugin marketplace add "$HOME/.local/share/grai-manual/0.3.0/grai-local"
+codex plugin marketplace add "$HOME/.local/share/grai-manual/0.3.1/grai-local"
 codex plugin add grai@grai-local
 codex plugin list --marketplace grai-local --json
 ```
 
-Verify `grai@grai-local` is installed and enabled at version `0.3.0`. For a development installation you can register `"$PWD/dist/codex"` instead. In that case keep the checkout in place. Use `$grai:setup` in a fresh chat to confirm that the server answers `index_status`. A new server reports `selected: false`.
+Verify `grai@grai-local` is installed and enabled at version `0.3.1`. For a development installation you can register `"$PWD/dist/codex"` instead. In that case keep the checkout in place. Use `$grai:setup` in a fresh chat to confirm that the server answers `index_status`. A new server reports `selected: false`.
 
 Start a new chat in the project you want to analyze. Send the commands as chat messages.
 
@@ -135,7 +135,7 @@ For a manual installation, [extract the package](#extract-a-manual-package). You
 Register the executable at [user scope](https://code.claude.com/docs/en/mcp#user-scope). For a skill-prepared installation use the returned `mcpServers.grai.command` as the executable path.
 
 ```sh
-binary="$HOME/.local/share/grai-manual/0.3.0/grai-local/plugins/grai/server/grai"
+binary="$HOME/.local/share/grai-manual/0.3.1/grai-local/plugins/grai/server/grai"
 claude mcp add --scope user --transport stdio grai -- "$binary" serve --interactive --multi --threads 5 --setup --watch
 claude mcp get grai
 ```
@@ -150,15 +150,15 @@ Reload the client, verify that `index_status` is available and ask the agent to 
 
 ## Upgrade and removal
 
-An installation or connection check keeps an existing version in place. Request an upgrade explicitly. For example, use `$grai-install Upgrade my existing Codex GRAI plugin to 0.3.0 and keep the previous package for rollback.` Ensure the installer skill itself is current. Its helper reports the target version with `--check`. An older helper stays pinned to its own revision.
+An installation or connection check keeps an existing version in place. Request an upgrade explicitly. For example, use `$grai-install Upgrade my existing Codex GRAI plugin to 0.3.1 and keep the previous package for rollback.` Ensure the installer skill itself is current. Its helper reports the target version with `--check`. An older helper stays pinned to its own revision.
 
-For a guided upgrade from a managed 0.2.1 installation, use the current helper from this checkout.
+For a guided upgrade from a managed 0.2.1 or 0.3.0 installation, use the current helper from this checkout.
 
 ```sh
 python3 -I .agents/skills/grai-install/scripts/prepare.py --install codex --upgrade
 ```
 
-The helper preserves prior version directories and checks for a modified cache, disabled plugin or unrelated CLI. It attempts to restore the existing registration on failure. Restart the client before using the new installation. Once 0.3.0 publishes a project, an older writer will refuse the upgraded receipt. A binary rollback does not downgrade that project’s private index. Keep a backup of any descriptions you need.
+The helper preserves prior version directories and checks for a modified cache, disabled plugin or unrelated CLI. It attempts to restore the existing registration on failure. When the helper returns `restart_required` and `previous_version`, fully quit and reopen Codex and reconnect any older CLI sessions. A new chat can reuse a running MCP process. Check `grai doctor` and verify the live `index_status.version`. The managed marketplace launches from the persistent version directory. Portable archives retain relative paths. Each running server holds its matching Java worker archive across cache replacement. Version 0.2.1 cannot read migrated receipts and older builds cannot read compressed snapshots. A binary rollback does not downgrade that project’s private index. Keep a backup of any descriptions you need.
 
 For a manual switch, follow these steps.
 
@@ -169,7 +169,7 @@ For a manual switch, follow these steps.
 **Codex.** Confirm the current source with both list commands above. Only remove `grai-local` if it is the dedicated GRAI marketplace and no unrelated plugins use it. Removing the plugin clears its local cache. Keep the versioned source directory intact. For an approved replacement of that dedicated installation, run the commands in order and stop on any failure.
 
 ```sh
-marketplace="$HOME/.local/share/grai/0.3.0/codex"
+marketplace="$HOME/.local/share/grai/0.3.1/codex"
 codex plugin remove grai@grai-local &&
   codex plugin marketplace remove grai-local &&
   codex plugin marketplace add "$marketplace" &&
@@ -193,6 +193,8 @@ Removing a client integration leaves project maps and stored receipts on disk. K
 | --- | --- |
 | No `$grai:analyze` in Codex | Check `codex plugin list --marketplace grai-local` in the app's profile. Installing only `grai-install` prepares the installer skill. Run the installation skill and open a new chat. |
 | No marketplace found | Check `codex plugin marketplace list`. The marketplace directory must contain `.agents/plugins/marketplace.json`. Register the generated marketplace directory. |
+| `Invalid receipt` or a missing `grai.jar` after an upgrade | Run `grai doctor`. If it reports stale cache processes or a different version from the connected client, fully quit and reopen the client and reconnect existing CLI sessions. Preserve the database, backup and receipts. If the same version still fails, inspect the private state before recovery. |
+| Missing inline progress | Run `grai progress --text` in the checkout and open the resulting local file after approval. For a picker or module use the exact directory returned by the server. |
 | Java worker fails to start | Check `/usr/libexec/java_home --exec javac -version` and confirm that `grai.jar` is next to the executable. |
 | A client selects the wrong folder | Check `index_status` and request `grai_analyze` with an explicit absolute path. A failed switch keeps the previous project active. |
 | The helper reports a modified installation | Inspect the reported directory, preserve local changes and move it aside before rebuilding. |

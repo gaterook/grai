@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -79,6 +80,10 @@ class Installation(Fixture):
         self.assertEqual(result["revision"], prepare.REVISION)
         self.assertEqual(result["marketplace"], str(self.root / "codex"))
         self.assertTrue((Path(result["marketplace"]) / ".agents/plugins/marketplace.json").is_file())
+        with zipfile.ZipFile(self.root / "grai-codex.zip") as archive:
+            portable = json.loads(archive.read("grai-local/plugins/grai/.mcp.json"))["mcpServers"]["grai"]
+        self.assertEqual(portable["command"], "./server/grai")
+        self.assertEqual(portable["cwd"], ".")
         self.assertEqual(result["bundle"], str(self.root / "grai.mcpb"))
         self.assertTrue(Path(result["bundle"]).is_file())
         server = result["mcpServers"]["grai"]
@@ -125,6 +130,37 @@ class Installation(Fixture):
         self.reject()
         self.assertTrue(jar.is_symlink())
         self.assertEqual(outside.read_bytes(), original)
+
+    def test_manifest_cannot_redirect_to_cache_even_with_a_new_inventory(self):
+        self.invoke(build=True)
+        config = self.root / prepare.MCP
+        for field, path in [("command", self.cache / "server/grai"), ("cwd", self.cache)]:
+            with self.subTest(field=field):
+                data = prepare.codex_manifest(self.root)
+                data["mcpServers"]["grai"][field] = str(path)
+                config.write_text(json.dumps(data))
+                (self.root / prepare.RECEIPT).write_text(json.dumps(prepare.inventory(self.root)))
+                self.reject()
+        self.assertFalse(self.profile.exists())
+
+    def test_binding_rejects_a_linked_manifest_without_changing_the_target(self):
+        outside = self.base / "external.json"
+        original = (ROOT / "dist" / prepare.MCP).read_bytes()
+        outside.write_bytes(original)
+        build = self.offline_build
+
+        def redirected(command, cwd):
+            build(command, cwd)
+            if command == ["./build.sh"]:
+                config = cwd / "dist" / prepare.MCP
+                config.unlink()
+                config.symlink_to(outside)
+
+        with patch.object(self, "offline_build", redirected), self.assertRaisesRegex(ValueError, "portable Codex"):
+            self.invoke("--install", "cli", build=True)
+        self.assertEqual(outside.read_bytes(), original)
+        self.assertFalse(self.root.exists())
+        self.assertFalse(os.path.lexists(self.cli))
 
     def test_redirected_paths(self):
         self.invoke(build=True)
@@ -198,12 +234,16 @@ class CodexInstallation(Fixture):
         self.unrelated = '[plugins."example@other"]\nenabled = false\n'
         self.config.write_text(self.unrelated)
 
-    def previous(self):
+    def previous(self, version="0.3.0"):
         # Simulate the old package metadata with a local test runtime. Never run
         # the prior executable or obtain a release from the network.
         self.prepare_profile()
-        old = self.root.parent / "0.2.1"
+        old = self.root.parent / version
         shutil.copytree(self.root, old)
+        manifest = prepare.codex_manifest()
+        if version == "0.2.1":
+            manifest["mcpServers"]["grai"]["args"] = [a for a in prepare.ARGS if a != "--multi"]
+        (old / prepare.MCP).write_text(json.dumps(manifest))
         descriptor = old / "codex/plugins/grai/.codex-plugin/plugin.json"
         descriptor.write_text(json.dumps(dict(json.loads(descriptor.read_text()), version=old.name)))
         (old / prepare.RECEIPT).write_text(json.dumps(prepare.inventory(old, prepare.PREVIOUS_PINS[old.name])))
@@ -225,6 +265,8 @@ class CodexInstallation(Fixture):
         result = self.invoke(*args)
         self.assertEqual(result["plugin"], dict(id=prepare.PLUGIN, enabled=True, version=prepare.VERSION,
                                                marketplace=str(self.root / "codex")))
+        self.assertNotIn("restart_required", result)
+        self.assertNotIn("previous_version", result)
         self.assertEqual(self.state(), (self.root / "codex", prepare.VERSION))
         config = self.config.read_text()
         self.assertIn(self.unrelated, config)
@@ -232,16 +274,61 @@ class CodexInstallation(Fixture):
         self.assertEqual(self.config.read_text(), config)
         self.assertFalse(any(self.home.rglob(".grai")))
 
+    def test_live_server_can_start_java_after_codex_clears_its_cache(self):
+        self.prepare_profile()
+        self.invoke("--install", "codex")
+        cached = self.cache / prepare.VERSION
+        settings = json.loads((cached / ".mcp.json").read_text())["mcpServers"]["grai"]
+        self.assertEqual(settings["command"], str(self.root / prepare.SERVER))
+        self.assertEqual(settings["cwd"], str(self.root / "codex/plugins/grai"))
+        project = self.base / "Java project"
+        project.mkdir()
+        (project / "Demo.java").write_text("class Demo { void run() {} }\n")
+        messages = [
+            dict(id=1, method="initialize", params=dict(protocolVersion="2025-11-25",
+                 capabilities={}, clientInfo=dict(name="upgrade-test", version="1"))),
+            dict(method="notifications/initialized", params={}),
+            dict(id=2, method="tools/list", params={}),
+            dict(id=3, method="tools/call", params=dict(name="grai_analyze", arguments=dict(
+                path=str(project), confirm=True))),
+        ]
+        stdin = "".join(json.dumps(dict(jsonrpc="2.0", **m)) + "\n" for m in messages)
+        command = [settings["command"], *settings["args"], "--allow-root", project]
+        with subprocess.Popen(command, cwd=settings["cwd"], env=self.env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as server:
+            try:
+                # Simulate plugin replacement before the first worker starts.
+                shutil.rmtree(cached)
+                stdout, _ = server.communicate(stdin, timeout=45)
+            finally:
+                server.kill()
+        self.assertEqual(server.returncode, 0)
+        replies = [json.loads(line) for line in stdout.splitlines()]
+        self.assertEqual({t["name"] for t in replies[1]["result"]["tools"]}, prepare.TOOLS)
+        self.assertTrue(replies[2]["result"]["structuredContent"]["indexed"])
+        self.assertTrue((project / ".grai/src/Demo.java.grai").is_file())
+
+    def test_direct_upgrade_from_021(self):
+        old = self.previous("0.2.1")
+        result = self.invoke("--install", "codex", "--upgrade")
+        self.assertIs(result["restart_required"], True)
+        self.assertEqual(result["previous_version"], old.name)
+        self.assertEqual(self.state(), (self.root / "codex", prepare.VERSION))
+        self.assertTrue((old / prepare.SERVER).is_file())
+
     def test_only_explicit_upgrade_replaces_a_known_version(self):
         old = self.previous()
         with self.assertRaisesRegex(ValueError, "--upgrade"):
             self.invoke("--install", "codex")
         self.assertEqual(self.state(), (old / "codex", old.name))
-        self.invoke("--install", "codex", "--upgrade")
+        result = self.invoke("--install", "codex", "--upgrade")
+        self.assertIs(result["restart_required"], True)
+        self.assertEqual(result["previous_version"], old.name)
         self.assertEqual(self.cli.readlink(), self.root / prepare.SERVER)
         self.assertEqual(self.state(), (self.root / "codex", prepare.VERSION))
         self.assertIn(self.unrelated, self.config.read_text())
         self.assertTrue((old / prepare.SERVER).exists())
+        self.assertNotIn("restart_required", self.invoke("--install", "codex", "--upgrade"))
 
     def test_modified_cache_and_previous_build_are_preserved(self):
         old = self.previous()

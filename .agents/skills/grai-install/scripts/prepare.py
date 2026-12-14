@@ -13,9 +13,12 @@ import sys
 import tempfile
 
 REPOSITORY = "https://github.com/gaterook/grai.git"
-REVISION = "3bfb3fed2cd1be25d916a917bcdedc348b8ae339"
-VERSION = "0.3.0"
-PREVIOUS_PINS = {"0.2.1": "c6151a33785838323507b9130765270e23573f11"}
+REVISION = "bf4d1693ec4e3f459da9e125eab1491d0b0947de"
+VERSION = "0.3.1"
+PREVIOUS_PINS = {
+    "0.2.1": "c6151a33785838323507b9130765270e23573f11",
+    "0.3.0": "3bfb3fed2cd1be25d916a917bcdedc348b8ae339",
+}
 MARKET = "grai-local"
 PLUGIN = "grai@grai-local"
 ARGS = ["serve", "--interactive", "--multi", "--threads", "5", "--setup", "--watch"]
@@ -23,6 +26,7 @@ TOOLS = {"index_status", "grai_projects", "grai_analyze", "grai_close", "grai_in
          "grai_submit", "get_symbol", "get_calls", "outline", "get_source", "find_path", "impact", "search"}
 RECEIPT = ".grai-build.json"
 SERVER = Path("codex/plugins/grai/server/grai")
+MCP = Path("codex/plugins/grai/.mcp.json")
 
 
 def require(ok, message):
@@ -68,12 +72,26 @@ def inventory(root, revision=REVISION):
     return {"revision": revision, "files": result}
 
 
+def codex_manifest(root=None):
+    # Codex deletes the old cache on upgrade. Long-lived servers still need
+    # their own executable directory when they start another Java worker.
+    return {"mcpServers": {"grai": {
+        "command": str(root / SERVER) if root else "./server/grai",
+        "cwd": str(root / MCP.parent) if root else ".",
+        "args": ARGS,
+        "startup_timeout_sec": 30,
+        "tool_timeout_sec": 600,
+    }}}
+
+
 def verify(root, revision=REVISION):
     require(not root.is_symlink() and root.is_dir(), f"Unsafe install directory: {root}")
     receipt = root / RECEIPT
     error = f"Unrecognized or modified installation. Inspect and move it aside first: {root}"
     require(not receipt.is_symlink() and receipt.is_file(), error)
     require(json.loads(receipt.read_text()) == inventory(root, revision), error)
+    if root.name == VERSION:
+        require(json.loads((root / MCP).read_text()) == codex_manifest(root), "Unexpected Codex MCP configuration")
 
 
 def run(command, cwd):
@@ -94,6 +112,11 @@ def build(destination):
         run(["./build.sh"], checkout)
         dist = checkout / "dist"
         run([str(dist / SERVER), "--version"], dist)
+        # Bind only the private marketplace. Keep the portable ZIP relocatable.
+        config = dist / MCP
+        require(config.resolve() == config and json.loads(config.read_text()) == codex_manifest(),
+                "Unexpected portable Codex MCP configuration")
+        config.write_text(json.dumps(codex_manifest(destination), indent=2) + "\n", encoding="utf-8")
         (dist / RECEIPT).write_text(json.dumps(inventory(dist), sort_keys=True))
         require(not os.path.lexists(destination), "Another installation appeared. Retry.")
         dist.rename(destination)
@@ -266,9 +289,6 @@ def install(home, root, client, upgrade):
         require(not before[0] or before[0] == after[0] or upgrade,
                 "Existing GRAI marketplace. Use --upgrade only for an explicitly requested upgrade")
         require(not before[1] or before[1] == before[0].parent.name, "Codex source and plugin version disagree")
-        settings = json.loads((root / "codex/plugins/grai/.mcp.json").read_text())["mcpServers"]["grai"]
-        require(settings.get("args") == ARGS and settings.get("command") == "./server/grai"
-                and settings.get("cwd") == ".", "Unexpected Codex MCP configuration")
     try:
         if codex and before != after:
             codex.switch(before, after)
@@ -292,6 +312,9 @@ def install(home, root, client, upgrade):
     result = dict(cli=str(link), cli_on_path=shutil.which("grai") == str(link), mcp_check=check)
     if codex:
         result["plugin"] = dict(id=PLUGIN, version=VERSION, enabled=True, marketplace=str(root / "codex"))
+        if before[1] and before[1] != VERSION:
+            # Existing client sessions may still hold the previous MCP process.
+            result.update(restart_required=True, previous_version=before[1])
     return result
 
 

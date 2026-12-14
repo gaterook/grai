@@ -23,7 +23,7 @@ For the standalone CLI alone, substitute `--install cli`. Use `--check` by itsel
 
 The helper builds a pinned revision in a temporary checkout or verifies the prepared package. It checks the binary version and starts a temporary MCP process without a project. It creates the `~/.local/bin/grai` link and, for Codex, registers `grai@grai-local` through the Codex CLI. It verifies the marketplace path, plugin version, enabled state and cached files. Repeating the same installation rechecks the existing setup.
 
-Read the JSON result. Report `version`, the absolute `cli` path, `plugin` when requested, and the isolated `mcp_check`. If `cli_on_path` is false, use the quoted absolute path. Leave shell profiles untouched. Never evaluate output as shell code. For an independent CLI check, run the installed executable with `doctor`. For the live client follow [verification](#verification).
+Read the JSON result. Report `version`, the absolute `cli` path, `plugin` when requested, and the isolated `mcp_check`. If `cli_on_path` is false, use the quoted absolute path. Leave shell profiles untouched. Never evaluate output as shell code. For an independent CLI check, run the installed executable with `doctor`. If `restart_required` is true, report `previous_version` and ask the user to fully quit and reopen Codex and reconnect previous CLI sessions. A new chat may reuse the old server. For the live client follow [verification](#verification).
 
 ## Prerequisites and upgrades
 
@@ -43,7 +43,7 @@ For a request including the CLI, use `--install cli` and add `--upgrade` for an 
 
 ## Verification
 
-The packaged server exposes 14 tools. Check live inventory when available. Only call the read-only `index_status` with `{}` for the connection check. A fresh server returns `selected: false`. Keep existing selections intact. Distinguish the helper's isolated test from a verified connection in the running app. If a reload is needed, suggest `$grai:setup` in a fresh Codex chat or ask Claude to run `index_status`.
+The packaged server exposes 14 tools. Check live inventory when available. Only call the read-only `index_status` with `{}` for the connection check. A fresh server returns `selected: false`. Keep existing selections intact. Distinguish the helper's isolated test from a verified connection in the running app. Compare the connected version with the installed one. If they differ or the old connection reports `Invalid receipt` or a missing `grai.jar`, restart the client before checking `$grai:setup` or `index_status` again. Preserve all existing state.
 
 When relevant, explain how to start later. In Codex, `$grai:analyze` selects the current Git checkout and `$grai:analyze /absolute/path` selects an exact directory. The server can keep five approved projects open. Use `grai_projects` to identify the intended project before analysis. In Claude, request `grai_analyze` and ask for pending descriptions with `grai_tasks` and `grai_submit`. They use the current assistant session and can send excerpts to its model. In Codex, `$grai:enrich` resumes pending descriptions. For a local graph request structure only or use `grai analyze` in a Git checkout.
 
