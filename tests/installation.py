@@ -184,7 +184,7 @@ class Installation(Fixture):
         report = self.invoke("--install", "cli", build=True)
         self.assertEqual(report["cli"], str(self.cli))
         self.assertTrue(report["cli_on_path"])
-        self.assertEqual(report["mcp_check"], dict(isolated=True, selected=False, tools=14, version=prepare.VERSION))
+        self.assertEqual(report["mcp_check"], dict(isolated=True, selected=False, tools=15, version=prepare.VERSION))
         self.assertNotIn("plugin", report)
         self.assertEqual(self.cli.readlink(), self.root / prepare.SERVER)
         before = self.cli.lstat().st_ino
@@ -234,7 +234,7 @@ class CodexInstallation(Fixture):
         self.unrelated = '[plugins."example@other"]\nenabled = false\n'
         self.config.write_text(self.unrelated)
 
-    def previous(self, version="0.3.2"):
+    def previous(self, version="0.3.3"):
         # Simulate the old package metadata with a local test runtime. Never run
         # the prior executable or obtain a release from the network.
         self.prepare_profile()
@@ -329,6 +329,13 @@ class CodexInstallation(Fixture):
         self.assertEqual(self.state(), (self.root / "codex", prepare.VERSION))
         self.assertEqual(json.loads((old / prepare.MCP).read_text()), prepare.codex_manifest(old))
 
+    def test_upgrade_from_032_preserves_the_original_server_path(self):
+        old = self.previous("0.3.2")
+        result = self.invoke("--install", "codex", "--upgrade")
+        self.assertEqual(result["previous_version"], old.name)
+        self.assertEqual(self.state(), (self.root / "codex", prepare.VERSION))
+        self.assertEqual(json.loads((old / prepare.MCP).read_text()), prepare.codex_manifest(old))
+
     def test_upgrade_rejects_a_redirected_managed_manifest(self):
         old = self.previous()
         config = old / prepare.MCP
@@ -405,7 +412,7 @@ class CodexInstallation(Fixture):
         self.invoke(build=True)
         result = subprocess.check_output([sys.executable, "-I", SCRIPT, "--install", "codex"],
                                          env=self.env, cwd=self.home, text=True, timeout=60)
-        self.assertEqual(json.loads(result)["mcp_check"]["tools"], 14)
+        self.assertEqual(json.loads(result)["mcp_check"]["tools"], 15)
         self.assertEqual(self.state(), (self.root / "codex", prepare.VERSION))
         self.assertFalse(any(self.home.rglob(".grai")))
 
