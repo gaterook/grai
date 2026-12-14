@@ -13,8 +13,8 @@ import sys
 import tempfile
 
 REPOSITORY = "https://github.com/gaterook/grai.git"
-REVISION = "cfd4deec5d644c8e1c9ba3ac2365d7b6b1c0186d"
-VERSION = "0.3.5"
+REVISION = "5dd644bebd46e45d399e7f90c5d94cbbc927ceba"
+VERSION = "0.3.6"
 PREVIOUS_PINS = {
     "0.2.1": "c6151a33785838323507b9130765270e23573f11",
     "0.3.0": "3bfb3fed2cd1be25d916a917bcdedc348b8ae339",
@@ -22,12 +22,13 @@ PREVIOUS_PINS = {
     "0.3.2": "56a253695ab3e40d4c48e413a05ab4f204313add",
     "0.3.3": "49d299f70241a5a34864a84243b4d53bb6ad6451",
     "0.3.4": "621cf4df39b451dbb325ca0853e39f1ac6275a76",
+    "0.3.5": "cfd4deec5d644c8e1c9ba3ac2365d7b6b1c0186d",
 }
 MARKET = "grai-local"
 PLUGIN = "grai@grai-local"
 ARGS = ["serve", "--interactive", "--multi", "--threads", "5", "--setup", "--watch"]
 TOOLS = {"index_status", "grai_projects", "grai_analyze", "grai_close", "grai_index", "grai_tasks",
-         "grai_submit", "get_symbol", "get_calls", "outline", "get_source", "find_path", "impact", "search", "locate"}
+         "grai_submit", "get_symbol", "get_calls", "get_hierarchy", "outline", "get_source", "find_path", "impact", "search", "locate"}
 RECEIPT = ".grai-build.json"
 SERVER = Path("codex/plugins/grai/server/grai")
 MCP = Path("codex/plugins/grai/.mcp.json")
@@ -156,6 +157,10 @@ def probe(binary):
         require(server.get("name") == "grai" and server.get("version") == VERSION, "Wrong MCP version")
         names = [tool.get("name") for tool in catalog.get("tools", [])]
         require(len(names) == len(TOOLS) and set(names) == TOOLS, "Unexpected MCP tool inventory")
+        tasks = next(t for t in catalog["tools"] if t["name"] == "grai_tasks")
+        props = tasks.get("inputSchema", {}).get("properties", {})
+        require("file" in props.get("group_by", {}).get("enum", []) and "part" in props,
+                "GRAI does not support file assignments")
         idle = status.get("structuredContent", {})
         require(not status.get("isError") and idle.get("selected") is False and
                 idle.get("watching") is False and idle.get("indexed") is False, "MCP did not start idle")
