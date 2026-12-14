@@ -1,62 +1,64 @@
-# Разбор GRAI и проверка изменений
+# GRAI review and change verification
 
-Проверка от 14 декабря 2026 года. В отчёте сопоставлены выводы аудита GRAI 0.3.0 с кодом 0.3.5 на коммите `94b3f4e` и изменениями для 0.3.6. Приоритет получил сбой при подготовке ИИ-описаний. Векторный поиск и модели эмбеддингов не менялись.
+Review dated December 14, 2026. The report compares the findings of the GRAI 0.3.0 audit with the 0.3.5 code at commit `94b3f4e` and the changes for 0.3.6. The failure in preparing AI descriptions took priority. Vector search and embedding models were not changed.
 
-## Что изменилось для пользователя
+## What changed for users
 
-**Один Java-файл получает один воркер.** Если доступно пять воркеров и остался один файл, сервер выдаёт одно назначение. Если файлов пять, их можно описывать параллельно. Файл до 3 000 строк включительно приходит целиком. Файл из 6 002 строк приходит тому же воркеру тремя частями по 3 000, 3 000 и 2 строки. Метод на стыке частей можно описать после чтения его последней строки. Ссылки в описаниях сохраняют исходные номера строк.
+**One worker per Java file.** If five workers are available and one file remains, the server issues one assignment. If five files remain, they can be described in parallel. A file of up to and including 3,000 lines arrives whole. A file of 6,002 lines reaches the same worker in three parts of 3,000, 3,000 and 2 lines. A method that spans a boundary can be described after reading its last line. References in descriptions keep the original line numbers.
 
-Воркер сохраняет результаты группами до 25 деклараций с ограничением на размер метаданных. Следующая группа в той же части использует ранее прочитанный исходник. При остановке уже принятые группы сохраняются. Новый запуск получает только ожидающие описания и контекст соответствующих файлов. Координатор видит счётчики и назначения. Текст кода и черновики передаются напрямую между сервером и воркером.
+The worker saves results in groups of up to 25 declarations, with a limit on metadata size. The next group in the same part reuses the source read earlier. After a stop, the groups already accepted stay saved. A new run receives only pending descriptions and the context of their files. The coordinator sees counts and assignments. Source text and drafts pass directly between the server and the worker.
 
-Для полных файлов используется `grai_tasks` с `direct: true`, `group_by: "file"` и без `limit` и `run_limit`. Это стандартный режим прямой выдачи. Явный бюджет по декларациям может ограничить число описаний. Старый режим с фрагментами доступен через `group_by: "declaration"`. Предпросмотр, обычные пакетные запросы и CLI сохранили свои контракты. [Протокол и примеры](ENRICHMENT.md#direct-worker-assignments).
+For whole files, use `grai_tasks` with `direct: true`, `group_by: "file"` and no `limit` or `run_limit`. This is the default direct delivery mode. An explicit declaration budget can limit the number of descriptions. The previous fragment mode remains available through `group_by: "declaration"`. Previews, ordinary batch requests and the CLI keep their contracts. [Protocol and examples](ENRICHMENT.md#direct-worker-assignments).
 
-**Что получает модель.** В файловом режиме даже при выборе одного метода модель хоста может увидеть комментарии и весь остальной код этого файла. Действуют исключения проекта и фильтры GRAI. Предел в 3 000 строк ограничивает одну порцию исходника. Длинные строки могут занять много токенов, а общий объём контекста зависит от хоста.
+**What the model receives.** In file mode, even when one method is selected, the host model can see the comments and the rest of the code of that file. Project exclusions and GRAI filters apply. The 3,000-line limit bounds one portion of source. Long lines can take many tokens, and the total context size depends on the host.
 
-## Восстановление после сбоев
+## Recovery after failures
 
-Для одного воркера число впервые принятых описаний не может превышать число сохранённых. Если эти значения расходятся, проверьте состояние запуска через `index_status`. Прогресс всего проекта и счётчики отдельного воркера учитываются раздельно.
+For one worker, the number of descriptions accepted for the first time cannot exceed the number saved. If these values diverge, check the run state with `index_status`. Progress of the whole project and the counts of an individual worker are tracked separately.
 
-| Симптом | Поведение локальной сборки |
+| Symptom | Behavior of the local build |
 | --- | --- |
-| Повторное чтение сохранённой группы | Сервер возвращает `already_saved` и текущее продолжение или итог. В файловом режиме даже исходный токен восстанавливает позицию после нескольких сохранений. Повтор одинаковых данных не удваивает счётчики. Конфликтующая запись отклоняется. |
-| Назначение больше не активно | Попытка создать конкурирующий запуск на том же снимке возвращает `run_in_progress`. Для замены остановленного запуска нужна отмена по его собственному `batch`. При смене проекта или исходника старый токен по-прежнему непригоден. |
-| Истёк срок | Десять минут отсчитываются от выдачи или последнего нового сохранения в запуске. Опрос статуса и повтор квитанции срок не продлевают. Индикатор активности на 90 секунд независим. |
-| Отклонены поля | Воркер получает образец объекта. Для неверного набора полей сервер указывает `invalid_submission`, поле и ожидаемый формат. Проверки доказательств и принадлежности группы сохранены. |
-| Несогласованные счётчики | Воркер копирует готовый `worker_result`. Координатор сверяет `worker_run.saved`, `assigned`, `remaining_groups` и общую очередь через `index_status`. |
+| Rereading a saved group | The server returns `already_saved` and the current continuation or result. In file mode, even the original token restores the position after several saves. Repeating identical data does not double the counts. A conflicting write is rejected. |
+| Assignment no longer active | An attempt to create a competing run on the same snapshot returns `run_in_progress`. Replacing a stopped run requires cancelling it with its own `batch`. After a change of project or source, the old token stays unusable. |
+| Expired assignment | Ten minutes count from the issue or from the last new save in the run. Status polling and receipt replays do not extend the deadline. The 90-second activity indicator is independent. |
+| Rejected fields | The worker receives an example object. For a wrong set of fields, the server returns `invalid_submission` with the field and the expected format. Evidence and group membership checks remain. |
+| Inconsistent counts | The worker copies the ready `worker_result`. The coordinator compares `worker_run.saved`, `assigned`, `remaining_groups` and the overall queue through `index_status`. |
 
-## Решения по приложенному аудиту
+## Decisions on the attached audit
 
-| Пункты | Что реализовано и где проходит граница |
+Item codes follow the audit's numbering, transliterated to Latin letters.
+
+| Items | What is implemented and where the boundary lies |
 | --- | --- |
-| И-1. Повторные запросы | На каждом запросе GRAI проверяет правила доступа и список файлов. До 30 секунд можно переиспользовать прочитанные исходники и проверенный образ базы при совпадении устройства, inode, размера, mtime и ctime. Изменения и недостаточная точность ctime требуют полного чтения. Для `get_source` Rust заново проверяет хеш каждого запрошенного файла. Запись, статус и выдача заданий проходят полную проверку. |
-| И-4, И-6. Java | Ошибка без позиции в известном файле больше не делает ненадёжными все файлы проекта. Отдельно проверяются ошибки типов. Расширено распознавание точек входа Spring, GraphQL и JAX-RS и тестов jqwik. В статусе видны агрегированные причины пропусков без имён исключённых файлов. |
-| П-1, П-2, П-3. Лексический поиск | FTS5 разбирает составные имена, аббревиатуры и цифры. Добавлены английский стемминг и частичные совпадения при нехватке полных. Путь, виды деклараций и тесты фильтруются до ограничения кандидатов. Результаты учитывают точные имена, части сигнатур и инициалы, внутри уровня используется BM25. Добавлены индексы сигнатур и псевдонимов. Окно тела метода выросло с 1 800 до 8 192 символов. Полнота поиска по всему исходнику не гарантируется. |
-| А-1, А-2, А-7. Навигация | `get_source` принимает до десяти разных деклараций из одного снимка. Ошибка в одном элементе отклоняет весь пакет. Пагинация сохраняет границы UTF-8. Новый `get_hierarchy` показывает предков, реализации и переопределения на глубину до восьми. Добавлены подсказки при неоднозначных именах и ошибках аргументов. |
-| А-4. Описания | Кроме распределения по файлам, вызовы в цепочке с общим началом различаются по концу диапазона. Прежние однозначные ссылки сохранены. Если совпадают обе границы, GRAI не приписывает пояснение наугад. |
+| I-1. Repeated requests | On every request, GRAI checks the access rules and the file list. For up to 30 seconds it can reuse the sources it read and the verified database image when device, inode, size, mtime and ctime match. Changes and insufficient ctime precision require a full read. For `get_source`, Rust rechecks the hash of every requested file. Writes, status and task delivery pass the full check. |
+| I-4, I-6. Java | An error without a position in a known file no longer makes every project file unreliable. Type errors are checked separately. Recognition of Spring, GraphQL and JAX-RS entry points and of jqwik tests is extended. Status shows aggregate skip reasons without the names of excluded files. |
+| P-1, P-2, P-3. Lexical search | FTS5 splits compound names, abbreviations and digits. English stemming and partial matches, used when full matches are lacking, were added. Path, declaration kinds and tests are filtered before the candidate limit. Results weigh exact names, signature parts and initials, with BM25 within a tier. Signature and alias indexes were added. The method body window grew from 1,800 to 8,192 characters. Full recall over the whole source is not guaranteed. |
+| A-1, A-2, A-7. Navigation | `get_source` accepts up to ten distinct declarations from one snapshot. An error in one item rejects the whole batch. Pagination preserves UTF-8 boundaries. The new `get_hierarchy` shows ancestors, implementations and overrides up to depth eight. Hints were added for ambiguous names and argument errors. |
+| A-4. Descriptions | Beyond file assignments, chained calls that share a start are distinguished by the end of their range. Previous unambiguous references are kept. If both boundaries coincide, GRAI does not attribute an explanation at random. |
 
-В 0.3.5 уже есть `locate` с контекстом вызовов и тестов, обновление части таблиц при записи описаний, адаптивные лимиты Java и работа с подготовленными изменениями в CLI. Отдельный `get_context` существенно дублировал бы `locate`. Текущая реализация сохраняет проверку модели и хоста, а также привязку описаний к исходным доказательствам.
+Version 0.3.5 already has `locate` with call and test context, partial table updates when descriptions are saved, adaptive Java limits and staged changes in the CLI. A separate `get_context` would largely duplicate `locate`. The current implementation keeps the model and host checks and the binding of descriptions to source evidence.
 
-Отдельного проекта требуют подключение зависимостей для javac, точный пересчёт графа зависимостей при редактировании, системный наблюдатель за файлами, WAL, анализ произвольных Git-ревизий через MCP и поддержка других языков. В частности, исключение тела метода из проверки описания типа могло бы оставлять устаревшие утверждения о поведении. В этой версии проверка остаётся строгой.
+Dependency resolution for javac, exact recomputation of the dependency graph on edits, a system file watcher, WAL, analysis of arbitrary Git revisions through MCP and support for other languages each require a separate project. In particular, excluding the method body from the validation of a type description could leave stale claims about behavior. In this version validation stays strict.
 
-## Измерения
+## Measurements
 
-Тест [scale.py](tests/scale.py) создаёт цепочку Java-классов, меняет первый метод и проверяет реакцию MCP до и после синхронизации. Использованы пять потоков, лимит Java 8 192 МиБ и 20 повторных запросов `get_calls` за запуск. Приведены замеры на одной машине, по одному запуску на строку таблицы.
+The [scale.py](tests/scale.py) test creates a chain of Java classes, changes the first method and checks the MCP response before and after synchronization. It used five threads, a Java limit of 8,192 MiB and 20 repeated `get_calls` requests per run. The measurements come from one machine, with one run per table row.
 
-| Сборка | Файлов | Первый индекс | Первое чтение MCP | Повторное p50 | Повторное p95 | Изменён один файл |
+| Build | Files | First index | First MCP read | Repeat p50 | Repeat p95 | One file changed |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Исходная 0.3.5 | 1 000 | 5,53 с | 313 мс | 88,0 мс | 104,7 мс | 1,64 с |
-| Итоговая локальная | 1 000 | 6,25 с | 222 мс | 4,0 мс | 4,5 мс | 1,04 с |
-| Итоговая локальная | 3 001 | 16,39 с | 486 мс | 12,2 мс | 13,0 мс | 3,45 с |
+| Original 0.3.5 | 1,000 | 5.53 s | 313 ms | 88.0 ms | 104.7 ms | 1.64 s |
+| Final local build | 1,000 | 6.25 s | 222 ms | 4.0 ms | 4.5 ms | 1.04 s |
+| Final local build | 3,001 | 16.39 s | 486 ms | 12.2 ms | 13.0 ms | 3.45 s |
 
-На 3 001 файле достигнут ориентир из аудита для p95 менее 30 мс. Все 3 000 связей цепочки разрешены. При правке одного файла переписаны две карты. Первый индекс на 1 000 файлов в итоговом прогоне строился дольше. Образ базы с историей вырос с 2 236 416 до 2 293 760 байт. Выигрыш повторных запросов не распространяется на первичную индексацию.
+At 3,001 files the build reached the audit's target of a p95 below 30 ms. All 3,000 links of the chain were resolved. Editing one file rewrote two maps. The first index of 1,000 files took longer in the final run. The database image with history grew from 2,236,416 to 2,293,760 bytes. The gain for repeated requests does not extend to initial indexing.
 
-В [navigation.py](tests/navigation.py) на десяти контрольных запросах нужный результат оказался первым в девяти случаях и в первой тройке во всех десяти. Порядок повторился при трёх сборках с 5, 1 и 5 потоками. На собственном Java-коде GRAI [corpus.py](tests/corpus.py) проверил 21 файл, 758 символов и 5 985 мест использования. Из 4 357 вызовов 1 502 остались неразрешёнными. Анализ без стороннего classpath имеет ограничения. Отсутствие связи не доказывает отсутствие вызова.
+In [navigation.py](tests/navigation.py), the wanted result ranked first for nine of ten control queries and in the top three for all ten. The order repeated across three builds with 5, 1 and 5 threads. On GRAI's own Java code, [corpus.py](tests/corpus.py) checked 21 files, 758 symbols and 5,985 use sites. Of 4,357 calls, 1,502 remained unresolved. Analysis without a third-party classpath has limits. A missing link does not prove a missing call.
 
-## Проверки и внедрение
+## Checks and rollout
 
-- Пройдены 56 тестов Java, 30 тестов Rust, 180 проверок в наборах Python unittest и 10 тестов виджета. Проверки rustfmt и Clippy с запретом предупреждений прошли без замечаний.
-- [Файловые задания](tests/file_workers.py) проверены в девяти сценариях с реальным локальным MCP и тестовыми ответами. Включены файлы на 3 000 и 6 002 строки, CRLF, Unicode, 110 деклараций одного файла, конкурирующие воркеры, повтор квитанций и отмена.
-- [Проверки кеша](tests/query_cache.py) покрывают подмену с сохранением размера и mtime, смену исключений, права доступа, символьные и жёсткие ссылки. Проверки Codex и Claude выполнены в изолированных профилях. [Команды воспроизведения](VERIFICATION.md#reproducing-the-checks).
-- Реальные генерации Luna и Haiku в новой версии, стоимость токенов и продуктивность на пользовательском проекте не измерялись. Проверки подтверждают поведение протокола при имитации ответов модели.
+- 56 Java tests, 30 Rust tests, 180 checks in the Python unittest suites and 10 widget tests passed. The rustfmt and Clippy checks with warnings denied passed without findings.
+- [File assignments](tests/file_workers.py) were checked in nine scenarios with a real local MCP server and scripted answers. They include files of 3,000 and 6,002 lines, CRLF, Unicode, 110 declarations in one file, competing workers, receipt replays and cancellation.
+- [Cache checks](tests/query_cache.py) cover substitution that preserves size and mtime, exclusion changes, permissions, and symbolic and hard links. The Codex and Claude checks ran in isolated profiles. [Reproduction commands](VERIFICATION.md#reproducing-the-checks).
+- Real Luna and Haiku generations in the new version, token cost and productivity on a user's project were not measured. The checks confirm protocol behavior with simulated model answers.
 
-Сборка создаёт пакеты `dist/grai-codex.zip` и `dist/grai.mcpb`. Признаки новой сборки в живой сессии — `grai_tasks.group_by` и `get_hierarchy`. После подключения новой сборки обычная одобренная индексация или `grai sync` обновляет старый полнотекстовый индекс. Отдельный запуск CLI `sync` снимает разрешение на наблюдение. Для сохранения наблюдения используйте одобренную индексацию в MCP. Изменения распознавания Java проявятся при следующем полном анализе исходников.
+The build creates the packages `dist/grai-codex.zip` and `dist/grai.mcpb`. A live session shows the new build through `grai_tasks.group_by` and `get_hierarchy`. After the new build is connected, an ordinary approved analysis or `grai sync` refreshes the old full-text index. A separate CLI `sync` run revokes the watch permission. To keep watching, use an approved analysis in MCP. Changes in Java recognition take effect at the next full analysis of the sources.
