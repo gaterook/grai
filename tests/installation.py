@@ -234,7 +234,7 @@ class CodexInstallation(Fixture):
         self.unrelated = '[plugins."example@other"]\nenabled = false\n'
         self.config.write_text(self.unrelated)
 
-    def previous(self, version="0.3.3"):
+    def previous(self, version="0.3.4"):
         # Simulate the old package metadata with a local test runtime. Never run
         # the prior executable or obtain a release from the network.
         self.prepare_profile()
@@ -322,19 +322,21 @@ class CodexInstallation(Fixture):
         self.assertEqual(result["previous_version"], old.name)
         self.assertEqual(self.state(), (self.root / "codex", prepare.VERSION))
 
-    def test_upgrade_from_031_preserves_the_original_server_path(self):
-        old = self.previous("0.3.1")
+    def check_upgrade_path(self, version):
+        old = self.previous(version)
         result = self.invoke("--install", "codex", "--upgrade")
         self.assertEqual(result["previous_version"], old.name)
         self.assertEqual(self.state(), (self.root / "codex", prepare.VERSION))
         self.assertEqual(json.loads((old / prepare.MCP).read_text()), prepare.codex_manifest(old))
 
+    def test_upgrade_from_031_preserves_the_original_server_path(self):
+        self.check_upgrade_path("0.3.1")
+
     def test_upgrade_from_032_preserves_the_original_server_path(self):
-        old = self.previous("0.3.2")
-        result = self.invoke("--install", "codex", "--upgrade")
-        self.assertEqual(result["previous_version"], old.name)
-        self.assertEqual(self.state(), (self.root / "codex", prepare.VERSION))
-        self.assertEqual(json.loads((old / prepare.MCP).read_text()), prepare.codex_manifest(old))
+        self.check_upgrade_path("0.3.2")
+
+    def test_upgrade_from_033_preserves_the_original_server_path(self):
+        self.check_upgrade_path("0.3.3")
 
     def test_upgrade_rejects_a_redirected_managed_manifest(self):
         old = self.previous()
