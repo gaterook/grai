@@ -86,11 +86,19 @@ final class QueryGraph {
         return ((long) site.endByte() << Integer.SIZE) | site.startByte();
     }
 
+    // Mirrors enrich::linkable: the operations a description can explain.
+    static boolean linkable(Site site) {
+        return switch (site.op()) {
+            case "CALL", "CONSTRUCT", "REFERENCE" -> true;
+            default -> false;
+        };
+    }
+
     private void attachRationales(List<Site> sites, Map<Long, String> links) {
         Map<Integer, Integer> starts = new HashMap<>();
         Map<Long, Site> unique = new HashMap<>();
         for (Site site : sites) {
-            if (!(site.op().equals("CALL") || site.op().equals("CONSTRUCT"))) continue;
+            if (!linkable(site)) continue;
             starts.merge(site.startByte(), 1, Integer::sum);
             long span = spanKey(site);
             unique.put(span, unique.containsKey(span) ? null : site);

@@ -337,7 +337,7 @@ impl Index {
             .analysis
             .sites
             .iter()
-            .filter(|p| matches!(p.op.as_str(), "CALL" | "CONSTRUCT"))
+            .filter(|p| crate::enrich::linkable(&p.op))
             .filter(|p| {
                 p.target
                     .as_ref()

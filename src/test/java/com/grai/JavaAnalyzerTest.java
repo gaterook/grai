@@ -133,8 +133,15 @@ final class JavaAnalyzerTest {
         assertEquals("if branch", iface.condition());
         assertEquals("interface", iface.dispatch());
         assertEquals(named(graph, "p.Job#pay()").id(), iface.target());
-        assertEquals(3, graph.sites().stream().filter(s -> s.op().equals("CALL")).count());
-        assertEquals(2, graph.sites().stream().filter(s -> s.op().equals("CALL")).map(Site::owner).distinct().count());
+        // A lambda cannot be described or called by name, so the enclosing
+        // method owns its calls. Their condition records the deferral.
+        var calls = graph.sites().stream().filter(s -> s.op().equals("CALL")).toList();
+        String run = named(graph, "p.Pay#run(p.Job)").id();
+        assertEquals(List.of(run, run, run), calls.stream().map(Site::owner).toList());
+        assertEquals(run, ref.owner());
+        var deferred = calls.stream().filter(s -> s.condition().equals("lambda body")).toList();
+        assertEquals(1, deferred.size());
+        assertEquals("pay()", slice(text, deferred.getFirst().startByte(), deferred.getFirst().endByte()));
         assertTrue(graph.relations().contains(new Model.Relation(named(graph,"p.Pay#pay()").id(),
                 named(graph,"p.Job#pay()").id(),"OVERRIDES")));
         assertTrue(graph.relations().contains(new Model.Relation(named(graph,"p.Pay").id(),

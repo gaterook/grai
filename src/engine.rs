@@ -279,6 +279,10 @@ impl Engine {
         }
         let (writes, drops) = markdown::plan(&self.root, &receipt, &cards)?;
         ensure!(
+            receipt.map_format == markdown::MAP_FORMAT,
+            "Older map format. Run grai sync to regenerate the shared maps"
+        );
+        ensure!(
             drops.is_empty()
                 && cards
                     .iter()
@@ -405,7 +409,7 @@ impl Engine {
                     "scip":state.current.scip,"would_write":update,"would_remove":remove,"enrichment":enrich::status(&state.current)}),
                 );
             }
-            if receipt.map_format == 2
+            if receipt.map_format == markdown::MAP_FORMAT
                 && !restored
                 && update.is_empty()
                 && remove.is_empty()
@@ -572,7 +576,7 @@ impl Engine {
         };
         outputs.extend(cards.iter().map(|(p, s)| (p.clone(), digest(s))));
         let next = Receipt {
-            map_format: 2,
+            map_format: markdown::MAP_FORMAT,
             status_cache: Some(json!({"checksum":checksum,"summary":summary})),
             backup: Some(digest(&backup)),
             pending: None,
@@ -684,7 +688,7 @@ impl Engine {
             "Source changed. Refresh before requesting new tasks"
         );
         ensure!(
-            !write || receipt.map_format == 2,
+            !write || receipt.map_format == markdown::MAP_FORMAT,
             "Run grai sync before submitting to older maps"
         );
         let mut active = self.take_store(&receipt)?;

@@ -103,7 +103,7 @@ class Updates(unittest.TestCase):
         self.assertIn("source_changed", self.run_cli("query", "outline", fail=True))
         change = self.run_cli("sync")
         self.assertEqual(change["previous"], initial["snapshot"])
-        self.assertIn("## `pay(shop.Order)`", self.card.read_text())
+        self.assertIn("- `pay(Order)`", self.card.read_text())
         # Git can reuse its cached stat for the deliberately identical size and
         # mtime above. Give the separate checkout test a normal saved edit.
         os.utime(self.source, None)
@@ -113,7 +113,7 @@ class Updates(unittest.TestCase):
         self.assertTrue(self.run_cli("sync")["unchanged"])
         self.git("switch", "-q", "initial")
         self.assertEqual(self.run_cli("sync")["snapshot"], initial["snapshot"])
-        self.assertIn("## `buy(shop.Order)`", self.card.read_text())
+        self.assertIn("- `buy(Order)`", self.card.read_text())
         new_path = self.project / "module # [1] /Basket.java"
         new_path.parent.mkdir()
         self.source.rename(new_path)
@@ -142,9 +142,9 @@ class Updates(unittest.TestCase):
         self.assertTrue(call("grai_index", confirm=True)["watching"])
         self.source.write_bytes(self.source.read_bytes().replace(b"void buy", b"void pay"))
         deadline = time.monotonic() + 20
-        while "## `pay(shop.Order)`" not in self.card.read_text() and time.monotonic() < deadline:
+        while "- `pay(Order)`" not in self.card.read_text() and time.monotonic() < deadline:
             time.sleep(0.2)
-        self.assertIn("## `pay(shop.Order)`", self.card.read_text())
+        self.assertIn("- `pay(Order)`", self.card.read_text())
         self.assertFalse(call("index_status")["stale"])
         (self.project / ".graiignore").write_text(FILE + "\n")
         time.sleep(5.7)
@@ -251,7 +251,7 @@ class Updates(unittest.TestCase):
         self.run_cli("sync")
         self.assertFalse(self.run_cli("check")["stale"])
 
-    def test_compact_map_keeps_explicit_overloads_and_only_three_distinct_project_calls(self):
+    def test_compact_map_keeps_explicit_overloads_and_leaves_unexplained_calls_to_the_graph(self):
         (self.project / "Inventory.java").write_text("""class Inventory {
     static final int LIMIT = 4;
     Inventory() {}
@@ -267,15 +267,14 @@ class Updates(unittest.TestCase):
 """)
         self.run_cli("index")
         card = (self.maps / "src/Inventory.java.grai").read_text()
-        headings = [line for line in card.splitlines() if line.startswith("#")]
-        self.assertEqual(headings, [
-            "# `Inventory`", "## `Inventory()`", "## `load()`", "## `load(int)`", "## `sync()`",
-            "## `flush()`", "## `close()`", "## `size()`", "# `Inventory.Entry`", "## `read()`",
+        # Types are separated by blank lines. A card lists no unexplained call:
+        # the source shows it and get_calls returns every one.
+        self.assertEqual(card.split("\n<!-- grai-md/3 ")[0].split("\n\n"), [
+            "# `Inventory` class\n- `Inventory()`\n- `load()`\n"
+            "- `load(int)`\n- `sync()`\n- `flush()`\n- `close()`\n- `size()`",
+            "# `Inventory.Entry` record\n- `read()`\n",
         ])
-        hint, = [line for line in card.splitlines() if line.startswith("Calls ")]
-        for target in ("load(int)", "sync()", "flush()"):
-            self.assertEqual(hint.count(target), 1)
-        self.assertNotIn("close()", hint)
+        self.assertNotIn(" -> ", card)
         for detail in ("LIMIT", "lambda", "callback", "System", "gc()", "value()",
                        "Referenced by", "Candidate", "Field and type dependencies", "resolved", "[static]"):
             self.assertNotIn(detail, card)
@@ -285,16 +284,38 @@ class Updates(unittest.TestCase):
                          ["Inventory#load(int)", "Inventory#load(int)", "Inventory#sync()",
                           "Inventory#flush()", "Inventory#close()"])
 
+    def test_compact_map_keeps_a_type_name_qualified_when_the_card_declares_another(self):
+        (self.project / "Calendar.java").write_text("""class Calendar {
+    record Date(int day) {}
+    void plan(java.util.Date when) {}
+}
+""")
+        self.run_cli("index")
+        card = (self.maps / "src/Calendar.java.grai").read_text()
+        self.assertEqual(card.split("\n<!-- grai-md/3 ")[0],
+                         "# `Calendar` class\n- `plan(java.util.Date)`\n\n# `Calendar.Date` record\n")
+
+    def test_compact_map_keeps_unqualified_type_names_apart(self):
+        # A default-package type has no dot, yet it clashes with java.util.Date.
+        (self.project / "Date.java").write_text(
+            "class Date { void of(java.util.Date day) {} void of(Date day) {} }\n")
+        self.run_cli("index")
+        card = (self.maps / "src/Date.java.grai").read_text()
+        self.assertEqual(card.split("\n<!-- grai-md/3 ")[0],
+                         "# `Date` class\n- `of(java.util.Date)`\n- `of(Date)`\n")
+
     def test_profile_export_and_markdown_links(self):
         self.assertEqual(self.run_cli("init", "--dry-run")["files"], 5)
         self.assertFalse(self.maps.exists() or self.state.exists())
         first = self.run_cli("index", "--structure")
         card = self.card.read_text().splitlines()
-        self.assertEqual([line for line in card if line.startswith("#")],
-                         ["# `shop.Basket`", "## `Basket(shop.OrderManager)`", "## `buy(shop.Order)`"])
-        hint, = [line for line in card if line.startswith("Calls ")]
-        self.assertIn("OrderManager.addOrder(", hint)
+        self.assertEqual(card[:3], ["# `shop.Basket` class", "- `Basket(OrderManager)`", "- `buy(Order)`"])
+        self.assertFalse([line for line in card if " -> " in line])
         ref = self.card.with_name("OrderManager.java.grai").read_text()
+        self.assertTrue(ref.startswith("# `shop.OrderManager` interface\n"))
+        self.assertTrue(self.card.with_name("Checkout.java.grai").read_text().startswith(
+            "# `shop.Checkout` class implements [`shop.OrderManager`](OrderManager.java.grai)\n"))
+        self.assertTrue(self.card.with_name("Order.java.grai").read_text().startswith("# `shop.Order` record\n"))
         self.assertNotIn("Referenced by", ref)
         self.assertNotIn("shop.Basket#buy(shop.Order)", ref)
         self.assertNotIn("inferred", self.card.with_name("Checkout.java.grai").read_text())

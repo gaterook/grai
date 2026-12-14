@@ -82,7 +82,7 @@ class Staged(unittest.TestCase):
         self.assertEqual((tree / SOURCE).read_bytes(), INDEXED)
         self.assertFalse((tree / "Untracked.java").exists())
         self.assertTrue((tree / "Api.java").is_file())
-        self.assertIn("## `staged()`", (tree / f".grai/src/{SOURCE}.grai").read_text().splitlines())
+        self.assertIn("- `staged()`", (tree / f".grai/src/{SOURCE}.grai").read_text().splitlines())
         self.assertNotEqual(report["snapshot"], live["snapshot"])
         checked = self.cli("check", root=tree)
         self.assertEqual(checked["snapshot"], report["snapshot"])

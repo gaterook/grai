@@ -65,7 +65,7 @@ python3 packaging/check.py --codex
 ## Compact maps and edit locations in 0.3.4
 
 - The storage checks verify that a previous-format card imports on a new machine, that the second sync does not rewrite it and that missing, changed and incorrectly cited verification files are rejected. They recheck digests on manual edits and rebuild the local search index from a fresh clone.
-- The Markdown checks cover nested classes, overloaded methods, constructors, record accessors, repeated calls, a bounded list of direct calls and replacement of that list with explained edges. The full graph remains available through queries.
+- The Markdown checks cover nested classes, overloaded methods, constructors, record accessors, repeated calls and explained edges only. Unexplained calls stay in the graph queries. Explained calls in lambdas and method references keep their reasons in the caller's card, `get_calls`, `impact`, a fresh clone and a branch round trip. A search for a callee as its card names it lists each explained call to it.
 - The navigation check starts with the shop example's error message. It verifies the selected declaration, its outgoing call and its current source bytes using the returned source identifiers. Additional Java and CLI tests exercise paths, low-confidence matches, test filtering, related callers, pagination and stale source handling.
 - The Spring check also requests the fully qualified signature of a known method through `locate` and compares its result with the independently selected file and declaration.
 

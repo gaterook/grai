@@ -86,6 +86,12 @@ pub(crate) fn link_key(start: usize, end: Option<usize>) -> usize {
     start | (end.unwrap_or_default() << u32::BITS)
 }
 
+/// Calls, constructions and method references are the sites a description can
+/// explain. QueryGraph.linkable selects the same operations for the same keys.
+pub(crate) fn linkable(op: &str) -> bool {
+    matches!(op, "CALL" | "CONSTRUCT" | "REFERENCE")
+}
+
 pub(crate) struct ResolvedCall<'a> {
     pub site: &'a Site,
     pub target: &'a Symbol,
@@ -114,7 +120,7 @@ impl ResolvedCall<'_> {
     }
 }
 
-// JavaFacts orders CALL/CONSTRUCT sites by start and end. Count collisions
+// JavaFacts orders sites by start and end. Count collisions
 // before filtering resolution: an unresolved sibling still shares the start.
 pub(crate) fn resolved_calls<'a>(
     owner: &Symbol,
@@ -160,7 +166,7 @@ impl<'a> Catalog<'a> {
         );
         let mut calls: HashMap<&str, Vec<&Site>> = HashMap::new();
         for p in &graph.analysis.sites {
-            if matches!(p.op.as_str(), "CALL" | "CONSTRUCT") {
+            if linkable(&p.op) {
                 calls.entry(&p.owner).or_default().push(p);
             }
         }
@@ -524,7 +530,8 @@ static UNSAFE_TEXT: LazyLock<regex::Regex> = LazyLock::new(|| {
 });
 
 fn summary(value: &Value, limit: usize) -> Result<String> {
-    let s = text(value)?;
+    // Leading spaces could turn a card line into a heading, list or code block.
+    let s = text(value)?.trim();
     ensure!(
         s.chars().count() <= limit && !SENSITIVE.is_match(s) && !UNSAFE_TEXT.is_match(s),
         "Use plain single-line text up to {limit} characters without secrets or markup"

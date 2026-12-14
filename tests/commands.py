@@ -13,13 +13,14 @@ BIN = Path(__file__).resolve().parents[1] / "target/grai"
 API = "src/main/java/acme/Api.java"
 CLIENT = "src/main/java/acme/Client.java"
 CARD = f".grai/src/{CLIENT}.grai"
+API_CARD = f".grai/src/{API}.grai"
 CONFIG = ".grai/config.yaml"
 PROFILE = """version: 1
 languages: [java]
 include: ["**/src/main/java/**"]
 exclude: ["**/Internal.java"]
 analysis: {default: syntax, build_execution: false, annotation_processors: false, semantic_import: verified_only}
-markdown: {format: grai-md/1, naming: full, tracking: local, notes: .grai/notes}
+markdown: {format: grai-md/3, naming: full, tracking: local, notes: .grai/notes}
 descriptions: {language: en, generator: off_by_default, call_policy: evidence_first, max_spend_usd: 0}
 search: {lexical: true, vectors: false, max_results: 10}
 mcp: {transport: stdio, refresh_on_read: false, max_tokens_default: 1500, max_tokens_cap: 8000}
@@ -114,7 +115,7 @@ class Commands(unittest.TestCase):
         self.assertEqual(changed["changes"]["removed"], 1)
         self.assertIsNone(changed["estimate"]["pending_batches_min_at_five"])
 
-    def test_sync_hint_updates_an_unchanged_caller_and_handles_deleted_paths(self):
+    def test_sync_hint_reanalyzes_an_unchanged_caller_and_handles_deleted_paths(self):
         query = ("query", "get_calls", '{"symbol":"acme.Client#quote()","direction":"out"}')
         first = self.cli("index")
         edge, = self.cli(*query)["results"]
@@ -122,7 +123,9 @@ class Commands(unittest.TestCase):
         self.put(API, "package acme; class Api { static int rate(Object x) { return 1; } "
                       "static int rate(String x) { return 2; } }")
         plan = self.preview("sync", API)
-        self.assertIn(CARD, plan["would_write"])
+        # The caller's card lists no unexplained call, so only its graph changes.
+        self.assertIn(API_CARD, plan["would_write"])
+        self.assertNotIn(CARD, plan["would_write"])
         synced = self.cli("sync", API)
         self.assertEqual(synced["scope"], "working_tree_with_dependencies")
         self.assertEqual(synced["requested_paths"], 1)
@@ -148,7 +151,7 @@ class Commands(unittest.TestCase):
         cards = {p.relative_to(self.project / ".grai/src").as_posix()
                  for p in (self.project / ".grai/src").rglob("*.java.grai")}
         self.assertEqual(cards, {API + ".grai", CLIENT + ".grai"})
-        self.put(CONFIG, PROFILE.replace("grai-md/1", "grai-md/2"))
+        self.put(CONFIG, PROFILE.replace("format: grai-md/3, ", ""))
         self.assertEqual(self.cli("check")["snapshot"], result["snapshot"])
         self.put(CONFIG, json.dumps(dict(version=1, include=["**/src/main/java/**"],
                                          exclude=["**/Internal.java"])))
@@ -194,7 +197,7 @@ class Commands(unittest.TestCase):
     def test_unsafe_and_ambiguous_configuration_never_grants_permissions(self):
         for setting in ("analysis: {build_execution: true}", "analysis: {annotation_processors: true}",
                         "privacy: {remote_requests: true}", "privacy: {secret_scan: false}",
-                        "markdown: {notes: ../outside}", "markdown: {format: grai-md/3}",
+                        "markdown: {notes: ../outside}", "markdown: {format: grai-md/2}",
                         "descriptions: {max_spend_usd: 2}",
                         "mcp: {transport: http}", "include: ['!**']", "exclude: ['!Ignored.java']",
                         "version: 1", "privacy: {secret_scan: false, secret_scan: true}", "exec: run"):

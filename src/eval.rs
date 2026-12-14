@@ -373,23 +373,52 @@ impl Trial {
                 &format!("Mirrored path and source hash for {file}"),
                 fs::read_to_string(card).is_ok_and(|s| {
                     s.lines().last().is_some_and(|footer| {
-                        footer.starts_with("<!-- grai-md/2 ") && footer.contains(&digest(text))
+                        footer.starts_with("<!-- grai-md/3 ")
+                            && footer.contains(&digest(text)[..12])
                     })
                 }) && !self.root.join(format!("{file}.grai")).exists(),
             );
         }
         let basket = fs::read_to_string(self.root.join(CARD))?;
         self.check(
-            "Pending card keeps type and method headings with one compact call hint",
-            basket.lines().filter(|line| line.starts_with('#')).eq([
-                "# `shop.Basket`",
-                "## `Basket(shop.OrderManager)`",
-                "## `buy(shop.Order)`",
-            ]) && basket
+            "Pending card keeps one line per declaration and no unexplained call",
+            basket
                 .lines()
-                .any(|line| line.starts_with("Calls ") && line.contains("OrderManager.addOrder("))
+                .filter(|line| line.starts_with('#'))
+                .eq(["# `shop.Basket` class"])
+                && basket
+                    .lines()
+                    .filter(|line| line.starts_with("- "))
+                    .eq(["- `Basket(OrderManager)`", "- `buy(Order)`"])
+                && !basket.contains(" -> ")
                 && !basket.contains("[static]")
                 && !basket.contains("Referenced by"),
+        );
+        let card = |file: &str| {
+            fs::read_to_string(self.root.join(format!(".grai/src/src/shop/{file}.grai")))
+        };
+        let (checkout, contract, order, dates) = (
+            card("Checkout.java")?,
+            card("OrderManager.java")?,
+            card("Order.java")?,
+            card("Dates.java")?,
+        );
+        self.check(
+            "Type headings show the kind and project supertypes",
+            checkout.starts_with(
+                "# `shop.Checkout` class implements [`shop.OrderManager`](OrderManager.java.grai)\n",
+            ) && contract.starts_with("# `shop.OrderManager` interface\n")
+                && order.starts_with("# `shop.Order` record\n"),
+        );
+        self.check(
+            "Clashing simple type names stay qualified within a card",
+            [
+                "- `f(java.sql.Date)`",
+                "- `f(java.util.Date)`",
+                "- `route(java.sql.Date,java.util.Date)`",
+            ]
+            .iter()
+            .all(|wanted| dates.lines().any(|line| line == *wanted)),
         );
         let calls = self.rows("get_calls", json!({"symbol":BUY,"direction":"out"}))?;
         self.check(
@@ -455,12 +484,29 @@ impl Trial {
                 && card.matches(rationale).count() == 1
                 && !card.contains("[static]")
                 && !card.contains("AI evidence")
-                && !card.contains("\nCalls ")
+                && !card
+                    .lines()
+                    .any(|line| line.contains(" -> ") && !line.contains(" — "))
+                && card
+                    .lines()
+                    .any(|line| line == format!("- `buy(Order)` — {summary}"))
                 && card.lines().any(|line| {
-                    line.starts_with("- ")
+                    line.starts_with("  - `buy` -> ")
                         && line.contains("OrderManager.addOrder(")
                         && line.contains(rationale)
                 }),
+        );
+        // A callee is named as its own card names it, so one text search over
+        // the shared maps lists each explained call to it with the reason.
+        let hits = map_lines(&self.root.join(".grai/src"), "OrderManager.addOrder(Order)")?;
+        let contract =
+            fs::read_to_string(self.root.join(".grai/src/src/shop/OrderManager.java.grai"))?;
+        self.check(
+            "Searching the maps for a method finds each explained call to it",
+            hits.len() == 1
+                && hits[0].starts_with("  - `buy` -> ")
+                && hits[0].ends_with(&format!(" — {rationale}"))
+                && contract.lines().any(|line| line == "- `addOrder(Order)`"),
         );
         fs::write(
             self.root.join("src/shop/Basket.java"),
@@ -608,6 +654,28 @@ impl Trial {
         self.metrics = json!({"negative_controls":self.checks.len()-2});
         Ok(())
     }
+}
+
+/// The lines of the cards under `dir` that contain `needle`, as a text search lists them.
+fn map_lines(dir: &Path, needle: &str) -> Result<Vec<String>> {
+    let mut lines = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            if item.file_type()?.is_dir() {
+                dirs.push(item.path());
+            } else if item.path().extension().is_some_and(|e| e == "grai") {
+                let text = fs::read_to_string(item.path())?;
+                lines.extend(
+                    text.lines()
+                        .filter(|l| l.contains(needle))
+                        .map(str::to_owned),
+                );
+            }
+        }
+    }
+    Ok(lines)
 }
 
 fn source_args(row: &Value) -> Value {

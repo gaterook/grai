@@ -7,6 +7,8 @@ use unicode_normalization::UnicodeNormalization;
 
 const ROOT_INDEX: &str = ".grai/_index.grai";
 pub(crate) const MAX_CARD: usize = 32 * 1024 * 1024;
+/// Receipt version of the published card layout (`compact::FORMAT`).
+pub(crate) const MAP_FORMAT: u8 = 3;
 type Cards = BTreeMap<String, String>;
 
 pub(crate) fn code(s: &str) -> String {
@@ -90,11 +92,55 @@ fn render_cards(scan: &Scan, graph: &Snapshot, batch: Option<&[&str]>) -> Result
     let mut sites: HashMap<&str, Vec<&Site>> = HashMap::new();
     for p in &graph.analysis.sites {
         if (batch.is_none() || affected.contains(p.owner.as_str()))
-            && matches!(p.op.as_str(), "CALL" | "CONSTRUCT")
+            && crate::enrich::linkable(&p.op)
         {
             sites.entry(&p.owner).or_default().push(p);
         }
     }
+    // A card names each declaration as its declaring card does. Only the
+    // rendered files and the files of their call targets need names.
+    let mut declared: HashMap<&str, Vec<&Symbol>> = HashMap::new();
+    for s in &graph.analysis.symbols {
+        declared.entry(&s.file).or_default().push(s);
+    }
+    let mut named: HashSet<&str> = per_file.keys().copied().collect();
+    named.extend(
+        sites
+            .values()
+            .flatten()
+            .filter_map(|p| all.get(p.target.as_deref()?))
+            .map(|t| t.file.as_str()),
+    );
+    let naming: HashMap<&str, compact::Names> = named
+        .into_iter()
+        .map(|file| {
+            let symbols = declared.get(file).map_or(&[][..], Vec::as_slice);
+            (file, compact::Names::of(symbols))
+        })
+        .collect();
+    // Project supertypes for type headings, in a stable order.
+    let mut supers: HashMap<&str, Vec<(&str, &Symbol)>> = HashMap::new();
+    for r in &graph.analysis.relations {
+        if matches!(r.kind.as_str(), "EXTENDS" | "IMPLEMENTS")
+            && (batch.is_none() || affected.contains(r.from.as_str()))
+            && let Some(target) = all.get(r.to.as_str())
+        {
+            supers
+                .entry(r.from.as_str())
+                .or_default()
+                .push((r.kind.as_str(), target));
+        }
+    }
+    for list in supers.values_mut() {
+        list.sort_by(|a, b| (a.0, &a.1.signature).cmp(&(b.0, &b.1.signature)));
+        list.dedup_by(|a, b| a.0 == b.0 && a.1.id == b.1.id);
+    }
+    let project = compact::Project {
+        all: &all,
+        sites: &sites,
+        supers: &supers,
+        naming: &naming,
+    };
     let mut cards = Cards::new();
     let mut children: BTreeMap<&str, BTreeSet<(&str, String)>> = BTreeMap::new();
     children.entry("").or_default();
@@ -104,7 +150,7 @@ fn render_cards(scan: &Scan, graph: &Snapshot, batch: Option<&[&str]>) -> Result
             let names = per_file
                 .get(file.path.as_str())
                 .map_or(&[][..], Vec::as_slice);
-            let (body, proof) = compact::render(file, names, &all, &sites, graph, &scan.language)?;
+            let (body, proof) = compact::render(file, names, &project, graph, &scan.language)?;
             cards.insert(out.clone(), body);
             if let Some(content) = proof {
                 cards.insert(compact::evidence_path(&file.path), content);
@@ -295,8 +341,8 @@ pub fn verify_layout(root: &Root, scan: &Scan, graph: &Snapshot, receipt: &Recei
 
 pub fn check(root: &Root, receipt: &Receipt) -> Result<()> {
     ensure!(
-        receipt.map_format == 2,
-        "Older map format. Run grai sync to migrate the shared maps"
+        receipt.map_format == MAP_FORMAT,
+        "Older map format. Run grai sync to regenerate the shared maps"
     );
     for (path, expected) in &receipt.outputs {
         let data = root

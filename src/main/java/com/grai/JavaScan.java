@@ -51,6 +51,8 @@ final class JavaScan extends TreePathScanner<Void, Symbol> {
     private final String packageName;
     private final Map<String, Integer> occurrences = new HashMap<>();
     private final Map<String, Integer> syntheticOrdinals = new HashMap<>();
+    /** The declaration that owns the sites of each lambda: its nearest enclosing non-lambda. */
+    private final Map<String, Symbol> lambdaOwners = new HashMap<>();
     private final Map<Tree, Map<String, VariableTree>> variables = new IdentityHashMap<>();
     private final MessageDigest sha;
 
@@ -295,6 +297,9 @@ final class JavaScan extends TreePathScanner<Void, Symbol> {
         if (owner == null || !explicit(node)) return null;
         var lambda = declare(node, owner, "method", "<lambda>", owner.signature() + "#" + syntheticName(owner, "<lambda>"),
                 "Lambda body. Its execution depends on the caller of the functional interface.", false, false);
+        // A lambda cannot be described or called by name. Its calls belong to the
+        // enclosing declaration, so descriptions, callers and impact include them.
+        lambdaOwners.put(lambda.id(), lambdaOwners.getOrDefault(owner.id(), owner));
         return super.visitLambdaExpression(node, lambda);
     }
 
@@ -410,8 +415,8 @@ final class JavaScan extends TreePathScanner<Void, Symbol> {
         boolean error = problems.at(source.path(), start, end)
                 || types != null && problems.hasUnlocatedError() && invalidExpression(node)
                 || target instanceof ExecutableElement method && !validParameters(method);
-        facts.pending.add(new JavaFacts.Pending(owner, name, receiver, arity, op, line(start),
-                offsets.at(start), offsets.at(end), dispatch, condition(), target, error));
+        facts.pending.add(new JavaFacts.Pending(lambdaOwners.getOrDefault(owner.id(), owner), name, receiver, arity, op,
+                line(start), offsets.at(start), offsets.at(end), dispatch, condition(), target, error));
     }
 
     // A source-less compiler error cannot be assigned to every declaration.
@@ -466,7 +471,10 @@ final class JavaScan extends TreePathScanner<Void, Symbol> {
         for (TreePath path = getCurrentPath(); path.getParentPath() != null; path = path.getParentPath()) {
             Tree current = path.getLeaf();
             Tree outer = path.getParentPath().getLeaf();
-            if (outer instanceof MethodTree || outer instanceof ClassTree || outer instanceof LambdaExpressionTree) break;
+            // The enclosing method owns a lambda's sites. Their condition keeps
+            // that the call runs only when the lambda does.
+            if (outer instanceof LambdaExpressionTree) return "lambda body";
+            if (outer instanceof MethodTree || outer instanceof ClassTree) break;
             if (outer instanceof IfTree branch && current != branch.getCondition()) {
                 return current == branch.getThenStatement() ? "if branch" : "else branch";
             }

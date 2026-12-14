@@ -376,29 +376,48 @@ class Enrichment(unittest.TestCase):
         with self.server() as call:
             self.assertFalse(self.evidence.exists())
             pending = self.card.read_text()
-            self.assertIn("\nCalls ", pending)
+            self.assertIn("\n- `total()`\n- `rate()`\n", pending)
+            self.assertNotIn(" -> ", pending)
             packet = self.batch(call, "demo.Invoice", TOTAL)
             overview = "Calculates the invoice amount and payment deadline."
             packet["items"][0]["facts"][0]["text"] = overview
             call("grai_submit", **packet)
             card = self.card.read_text()
             body, footer = card.rstrip().rsplit("\n", 1)
-            self.assertTrue(footer.startswith("<!-- grai-md/2 ") and footer.endswith(" -->"))
-            self.assertIn(sha256(self.source.read_bytes()).hexdigest(), footer)
-            self.assertIn(sha256(self.evidence.read_bytes()).hexdigest(), footer)
-            self.assertTrue(body.startswith("# `demo.Invoice`\n\n" + overview))
-            self.assertIn("## `total()`\n\n" + SUMMARY, body)
-            self.assertIn("## `due()`", body)
+            self.assertTrue(footer.startswith("<!-- grai-md/3 ") and footer.endswith(" -->"))
+            self.assertIn(sha256(self.source.read_bytes()).hexdigest()[:12], footer)
+            self.assertIn(sha256(self.evidence.read_bytes()).hexdigest()[:12], footer)
+            self.assertEqual(body.splitlines(), [
+                "# `demo.Invoice` class", overview, "- `due()`", f"- `total()` — {SUMMARY}",
+                f"  - `total` -> `Invoice.rate()` — {REASON}", "- `rate()`"])
             for text in (overview, SUMMARY, REASON):
                 self.assertEqual(body.count(text), 1)
-            edge, = [line for line in body.splitlines() if REASON in line]
-            self.assertTrue(edge.startswith("- ") and "Invoice.rate()" in edge)
             for term in ("\nCalls ", "AI evidence", "Input fingerprint", "Referenced by", "[static]",
                          "Host", "Model", "resolved", "gpt-6-luna", "SHA-256", "<!--"):
                 self.assertNotIn(term, body)
             before = self.artifacts()
             self.assertEqual(call("grai_index", confirm=True)["maps_written"], 0)
             self.assertEqual(self.artifacts(), before)
+
+    def test_constructor_targets_keep_nested_types_apart_and_descriptions_stay_plain(self):
+        self.source.write_text("""package demo;
+class Invoice {
+    static class A { static class Key { Key(int n) {} } }
+    static class B { static class Key { Key(int n) {} } }
+    void run() { new A.Key(1); new B.Key(2); }
+}
+""")
+        with self.server() as call:
+            packet = self.batch(call, "demo.Invoice", "demo.Invoice#run()")
+            # Leading spaces never turn a description into Markdown structure.
+            packet["items"][0]["facts"][0]["text"] = "   # Issues invoices."
+            call("grai_submit", **packet)
+            lines = self.card.read_text().splitlines()
+            self.assertEqual(lines[:2], ["# `demo.Invoice` class", "\\# Issues invoices."])
+            # A constructor shows its type, so equal explanations of calls to
+            # same-named nested types stay two lines.
+            for target in ("demo.Invoice.A.Key(int)", "demo.Invoice.B.Key(int)"):
+                self.assertIn(f"  - `run` -> `{target}` — {REASON}", lines)
 
     def test_chain_links_bind_to_spans_after_relocation_recovery_and_rebuild(self):
         chain = SOURCE.replace("return rate();", "return prepare().rate();").replace(

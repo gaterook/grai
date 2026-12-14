@@ -207,7 +207,9 @@ pub fn restore(
         let hash = digest(&bytes);
         let proof_path = markdown::compact::evidence_path(&source.path);
         let known_proof = receipt.outputs.get(&proof_path).cloned();
-        let trusted_card = !rebuild && receipt.outputs.get(&path) == Some(&hash);
+        let own = receipt.outputs.get(&path) == Some(&hash);
+        // A card from a later GRAI is never skipped, so it fails closed below.
+        let trusted_card = !rebuild && own && !markdown::compact::newer(&bytes);
         if trusted_card && known_proof.is_none() {
             continue;
         }
@@ -221,34 +223,46 @@ pub fn restore(
                 let body = card(&bytes, &source.path)?;
                 return read_file(body, symbols, &mut catalog).map(Some);
             }
+            let proof = root.read(&proof_path, MAX_CARD)?;
+            // A pair this checkout published itself needs no parsing, whatever
+            // its layout: the writer regenerates it from the verified graph.
+            // Only that graph can regenerate a missing companion. Never accept
+            // an incomplete pair from a new clone.
+            if trusted_card
+                && proof
+                    .as_ref()
+                    .is_none_or(|p| known_proof.as_deref() == Some(digest(p).as_str()))
+            {
+                return Ok(None);
+            }
             let (body, expected) = markdown::compact::open(&source.path, &bytes)?;
             let Some(expected) = expected else {
                 return Ok(Some(BTreeMap::new()));
             };
-            let proof = root.read(&proof_path, MAX_CARD)?;
-            // Only an already verified local graph can regenerate a missing
-            // companion. Never accept an incomplete pair from a new clone.
-            if trusted_card && proof.is_none() {
-                return Ok(None);
-            }
             let proof = proof
                 .context("Missing verification data. Check out .grai/evidence with .grai/src")?;
             let proof_hash = digest(&proof);
             ensure!(
-                proof_hash == expected,
+                markdown::compact::short(&proof_hash) == expected,
                 "Shared verification data does not match the map"
             );
-            if trusted_card && known_proof.as_ref() == Some(&proof_hash) {
-                return Ok(None);
-            }
             let data = read_compact(body, &proof, symbols, &mut catalog)?;
             receipt.outputs.insert(proof_path, proof_hash);
             Ok(Some(data))
         })()
-        .with_context(|| {
-            format!(
-                "Map conflict in {path}. Review shared evidence or preserve edits before retrying"
-            )
+        .map_err(|e| {
+            // Only the outermost message reaches the user, so it names the cause.
+            let remedy = if e.is::<markdown::compact::NewerLayout>() {
+                "A newer GRAI wrote the card. Upgrade GRAI before syncing"
+            } else if e.is::<markdown::compact::UnsupportedLayout>() && own {
+                // Only the unchanged index can regenerate this checkout's cards.
+                "This checkout published the card in an earlier layout. Run grai sync with the previous exclusions before rebuilding or changing them"
+            } else if e.is::<markdown::compact::UnsupportedLayout>() {
+                "The card layout is unsupported. Remove the card and its evidence, then run grai sync"
+            } else {
+                "Review shared evidence or preserve edits before retrying"
+            };
+            e.context(format!("Map conflict in {path}. {remedy}"))
         })?;
         let Some(imported) = imported else {
             continue;

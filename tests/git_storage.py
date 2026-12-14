@@ -28,6 +28,30 @@ SOURCE = """class Alpha {
 """
 
 
+LEDGER = """package shop;
+class Ledger {
+    void record(Order order) {}
+    void stamp(java.util.Date day) {}
+    void stamp(java.sql.Date day) {}
+}
+"""
+BASKET = """package shop;
+import java.util.List;
+class Basket {
+    private final Ledger ledger = new Ledger();
+    void checkout(List<Order> orders, java.util.Date day) {
+        orders.forEach(order -> ledger.record(order));
+        orders.forEach(ledger::record);
+        ledger.stamp(day);
+    }
+    void close() { checkout(List.of(), null); }
+}
+"""
+CHECKOUT = "shop.Basket#checkout(java.util.List,java.util.Date)"
+RECORD = "shop.Ledger#record(shop.Order)"
+STAMP = "shop.Ledger#stamp(java.util.Date)"
+
+
 def write_type(project, name, method):
     source = project / f"src/{name}.java"
     source.parent.mkdir(parents=True, exist_ok=True)
@@ -82,7 +106,7 @@ class GitStorage(unittest.TestCase):
                                 capture_output=True, text=True, input=json.dumps(packet) if packet else "", timeout=45)
         if fail:
             self.assertIn(result.returncode, (3, 5), (args, result.stdout, result.stderr))
-            return
+            return result.stderr
         self.assertEqual(result.returncode, 0, (args, result.stdout, result.stderr))
         return json.loads(result.stdout)
 
@@ -202,7 +226,7 @@ class GitStorage(unittest.TestCase):
         self.assertEqual(merged["changes"], {"added": 0, "removed": 0, "modified": 1})
         for name in ("Alpha", "Beta"):
             card = left / f".grai/src/src/{name}.java.grai"
-            self.assertIn(f"## `changed{name}()`", card.read_text())
+            self.assertIn(f"\n- `changed{name}()`\n", card.read_text())
         self.assertEqual(self.cli(left, "check", home=homes[left])["snapshot"], merged["snapshot"])
         self.assertEqual(self.git(left, "status", "--porcelain"), "")
         self.assertEqual(fingerprint(databases[right]), before[right])
@@ -267,11 +291,12 @@ class GitStorage(unittest.TestCase):
         self.invoice()
         self.submit_description()
         card = (self.repo / CARD).read_text()
-        self.assertIn("# `Alpha`", card)
-        self.assertIn("## `invoice()`", card)
-        self.assertIn("## `rate()`", card)
-        self.assertIn("`Alpha.rate()` — " + REASON, card)
-        self.assertIn("<!-- grai-md/2 source=", card)
+        # One fact per line: the type, each method with its description, and
+        # each explained call under its caller. Only the trailer follows a blank line.
+        body, trailer = card.split("\n<!-- grai-md/3 ")
+        self.assertEqual(body, f"# `Alpha` class\n- `invoice()` — {SUMMARY}\n"
+                               f"  - `invoice` -> `Alpha.rate()` — {REASON}\n- `rate()`\n")
+        self.assertRegex(trailer, r"\A[0-9a-f]{12} [0-9a-f]{12} [0-9a-f]{12} -->\n\Z")
         for text in (SUMMARY, REASON):
             self.assertEqual(card.count(text), 1)
             self.assertNotIn(text, (self.repo / PROOF).read_text())
@@ -291,6 +316,23 @@ class GitStorage(unittest.TestCase):
             self.assertFalse(list(home.rglob("index.db")))
         proof.write_bytes(original)
         self.assertEqual(self.cli(root, "analyze", home=home)["enrichment"]["completed"], 1)
+
+    def test_shared_card_in_another_layout_names_the_remedy_and_stays_untouched(self):
+        self.invoice()
+        self.submit_description()
+        card = self.repo / CARD
+        body = card.read_text().split("\n<!-- grai-md/3 ")[0]
+        card.write_text(body + "\n<!-- grai-md/2 source=00 evidence=00 card=00 -->\n")
+        self.commit_maps("Share a card in an older layout")
+        root, home = self.fresh_clone()
+        shared = (root / CARD).read_bytes()
+        error = self.cli(root, "analyze", home=home, fail=True)
+        self.assertIn("The card layout is unsupported", error)
+        self.assertEqual((root / CARD).read_bytes(), shared)
+        self.assertFalse(list(home.rglob("index.db")))
+        (root / CARD).unlink()
+        (root / PROOF).unlink()
+        self.assertEqual(self.cli(root, "analyze", home=home)["enrichment"]["completed"], 0)
 
     def test_old_card_reuses_claims_on_a_clean_machine_and_migrates_once(self):
         self.invoice()
@@ -339,6 +381,89 @@ class GitStorage(unittest.TestCase):
             self.assertNotIn(text, (root / CARD).read_text())
         self.assertFalse(self.cli(root, "search", "payable", home=home)["results"])
 
+    def describe_symbol(self, root, symbol, summary, reasons=()):
+        page = self.cli(root, "describe", "--symbol", symbol)
+        task, = page["tasks"]
+        facts = [dict(text=summary, lines=[task["start_line"]])]
+        facts += [dict(text=reason, sites=[link["site_id"]])
+                  for reason, link in zip(reasons, task["links"], strict=True)]
+        packet = dict(snapshot=page["snapshot"], batch=page["batch"], language=page["language"],
+                      items=[dict(id=task["id"], fingerprint=task["fingerprint"], purpose=None, unknown=[],
+                                  facts=facts)], host="codex", model="gpt-6-luna", confirm=True)
+        return task, self.cli(root, "describe", "--submit", packet=packet)
+
+    def test_explained_calls_in_lambdas_and_method_references_survive_clones_and_branches(self):
+        self.git(self.repo, "init", "-q", "-b", "main")
+        shop = self.repo / "src/shop"
+        shop.mkdir(parents=True)
+        (shop / "Order.java").write_text("package shop;\nrecord Order(int value) {}\n")
+        (shop / "Ledger.java").write_text(LEDGER)
+        (shop / "Basket.java").write_text(BASKET)
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Shop sources")
+        self.cli(self.repo, "analyze")
+        reasons = ["Books each order from a callback.", "Books each order by reference.", "Dates the entry."]
+        task, response = self.describe_symbol(self.repo, CHECKOUT, SUMMARY, reasons)
+        # A lambda's calls belong to the enclosing method, and a method reference
+        # is a call that a description can explain.
+        self.assertEqual([(link["op"], link["target"]) for link in task["links"]],
+                         [("CALL", RECORD), ("REFERENCE", RECORD), ("CALL", STAMP)])
+        self.assertEqual(response["enrichment"]["links"], 3)
+        basket = self.repo / ".grai/src/src/shop/Basket.java.grai"
+        card = basket.read_text()
+        # A callee is named as its own card names it, whatever the caller's card declares.
+        self.assertEqual(card.split("\n<!-- grai-md/3 ")[0], (
+            f"# `shop.Basket` class\n- `checkout(List,Date)` — {SUMMARY}\n"
+            f"  - `checkout` -> [`Ledger.record(Order)`](Ledger.java.grai) — {reasons[0]}\n"
+            f"  - `checkout` -> [`Ledger.record(Order)`](Ledger.java.grai) — {reasons[1]}\n"
+            f"  - `checkout` -> [`Ledger.stamp(java.util.Date)`](Ledger.java.grai) — {reasons[2]}\n"
+            "- `close()`\n"))
+        # Describing the callee renders only its own card and keeps the caller's edges.
+        self.describe_symbol(self.repo, RECORD, "Books one order.")
+        self.assertEqual(basket.read_text(), card)
+        self.assertIn("\n- `record(Order)` — Books one order.\n- `stamp(java.util.Date)`\n"
+                      "- `stamp(java.sql.Date)`\n", (self.repo / ".grai/src/src/shop/Ledger.java.grai").read_text())
+
+        def verify(root, home=None):
+            # One text search over the shared maps lists each explained caller with its reason.
+            hits = [line for path in sorted((root / ".grai/src").rglob("*.grai"))
+                    for line in path.read_text().splitlines() if "`Ledger.record(Order)`" in line]
+            self.assertEqual([hit.rsplit(" — ", 1)[1] for hit in hits], reasons[:2])
+
+            def query(tool, **args):
+                return self.cli(root, "query", tool, json.dumps(dict(args, max_tokens=8000)), home=home)["results"]
+
+            callers = query("get_calls", symbol=RECORD, direction="in")
+            self.assertEqual([(c["caller"], c["operation"], c.get("condition"), c["derived_rationale"])
+                              for c in callers],
+                             [(CHECKOUT, "CALL", "lambda body", reasons[0]),
+                              (CHECKOUT, "REFERENCE", None, reasons[1])])
+            # The lambda is no dead end: impact reaches the method and its callers.
+            self.assertEqual({row["symbol"] for row in query("impact", symbol=RECORD)},
+                             {RECORD, CHECKOUT, "shop.Basket#close()"})
+
+        verify(self.repo)
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Share call explanations")
+        clone, home = self.base / "Team checkout", self.base / "Team home"
+        home.mkdir(mode=0o700)
+        self.git(self.base, "clone", "--no-hardlinks", "-q", self.repo, clone)
+        report = self.cli(clone, "analyze", home=home)
+        self.assertEqual((report["enrichment"]["completed"], report["enrichment"]["links"]), (2, 3))
+        self.assertEqual(self.git(clone, "status", "--porcelain"), "")
+        verify(clone, home)
+        # A branch that changes the method drops its explanations there.
+        # Switching back restores every explanation from the shared card.
+        self.git(self.repo, "checkout", "-q", "-b", "refactor")
+        (shop / "Basket.java").write_text(BASKET.replace("        orders.forEach(ledger::record);\n", ""))
+        self.assertEqual(self.cli(self.repo, "sync")["enrichment"]["links"], 0)
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Refactor checkout")
+        self.git(self.repo, "checkout", "-q", "main")
+        self.assertEqual(self.cli(self.repo, "sync")["enrichment"]["links"], 3)
+        self.assertEqual(basket.read_text(), card)
+        verify(self.repo)
+
     def test_pull_of_map_only_updates_description_and_search_without_source_changes(self):
         self.invoice()
         self.commit_maps("Share the initial maps")
@@ -376,12 +501,12 @@ class GitStorage(unittest.TestCase):
         data = json.loads(proof.read_bytes())
         data["entries"][0]["facts"][0]["lines"] = [99999]
         proof.write_text(json.dumps(data))
-        body, footer = card.read_text().rsplit("<!-- grai-md/2 ", 1)
-        source = footer.split()[0].split("=")[1]
-        evidence = sha256(proof.read_bytes()).hexdigest()
-        prefix = f"{body}<!-- grai-md/2 source={source} evidence={evidence}"
-        checksum = sha256(("src/Alpha.java" + chr(0) + prefix).encode()).hexdigest()
-        card.write_text(f"{prefix} card={checksum} -->\n")
+        body, footer = card.read_text().rsplit("<!-- grai-md/3 ", 1)
+        source = footer.split()[0]
+        evidence = sha256(proof.read_bytes()).hexdigest()[:12]
+        prefix = f"{body}<!-- grai-md/3 {source} {evidence}"
+        checksum = sha256(("src/Alpha.java" + chr(0) + prefix).encode()).hexdigest()[:12]
+        card.write_text(f"{prefix} {checksum} -->\n")
         before = fingerprint(card)
         self.cli(root, "analyze", home=home, fail=True)
         self.assertEqual(fingerprint(card), before)

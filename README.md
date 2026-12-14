@@ -192,11 +192,23 @@ Set the editor to Markdown for `*.grai`. Each source path follows `.grai/src/` i
 
 ### Compact source cards
 
-Read the class description, then the methods grouped under their declaring type. The argument types distinguish overloads. Pending declarations keep their headings without placeholder prose. Explained calls are grouped by purpose. When none have an explanation, one `Calls` line shows up to three distinct, unambiguous project calls in source order. Use `get_calls` and `impact` for all indexed sites, field accesses, callers and uncertainty.
+Each line of a card holds one fact, so a single search hit is self-contained:
 
-The last Markdown comment contains source, evidence and card checksums. An enriched file has a matching JSON file under `.grai/evidence/`. It points into the Markdown so the prose is stored once. Keep the files together when committing or resolving a merge. A checksum detects edits but does not establish authorship. GRAI validates the citations again against the local source and graph. See [recovery and invalidation](ENRICHMENT.md#recovery-and-invalidation).
+```markdown
+# `shop.Checkout` class implements [`shop.OrderManager`](OrderManager.java.grai)
+Accepts orders while stock remains.
+- `addOrder(Order)` — Rejects an empty or oversized order. Otherwise reserves its quantity.
+  - `addOrder` -> `Checkout.reserve(int)` — Holds the requested quantity.
+- `remaining()`
 
-Upgrade all writers before migrating a checkout. Run `grai sync` or approve analysis to convert older cards. This also updates unmodified Git defaults. Custom rules are preserved. Review them for both paths if your project uses custom exclusions.
+<!-- grai-md/3 3f2a9c1b7d04 a81c0e5f92b3 6d1e4b07c9a2 -->
+```
+
+A type heading names the type, its kind and its project supertypes. The type description follows on the next line. Each constructor and method is one list item with its description. Each explained call is a nested item that names the caller, the callee and the explanation. A call inside a lambda belongs to the enclosing method, and a method reference counts as a call. Cards contain no unexplained calls or caller lists, because the source already shows them. `get_calls` and `impact` return every indexed site, field access, caller and uncertainty. Type names are simple unless two declarations in the same file use different types with that name. A call names its callee exactly as the callee's own card does, so searching `.grai/src/` for `Checkout.reserve(int)` lists every explained call to it with the reason. Pending declarations keep their line without placeholder prose. Blank lines separate types only.
+
+The last Markdown comment holds the layout and the first 12 hex digits of the source, evidence and card SHA-256 digests. A card without descriptions has `-` in place of the evidence digest. An enriched file has a matching JSON file under `.grai/evidence/`. It points into the Markdown so the prose is stored once. Keep the files together when committing or resolving a merge. A checksum detects edits but does not establish authorship. GRAI validates the citations again against the local source and graph. See [recovery and invalidation](ENRICHMENT.md#recovery-and-invalidation).
+
+Upgrade all writers together. `grai sync` rewrites the cards this machine published in an earlier layout. Run it before changing exclusions or running `grai rebuild`, because only the unchanged index can regenerate them. An older GRAI refuses a card written by a newer one. A shared card in the earlier `grai-md/2` layout cannot be imported. Remove it with its evidence file, run `grai sync` and describe its declarations again. Sync also updates unmodified Git defaults. Custom rules are preserved. Review them for both paths if your project uses custom exclusions.
 
 ### Scope and privacy
 

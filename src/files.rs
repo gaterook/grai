@@ -174,8 +174,8 @@ pub(crate) fn profile(data: &[u8]) -> Result<Profile> {
             if section == "markdown" {
                 if let Some(format) = opts.remove("format") {
                     ensure!(
-                        matches!(format.as_str(), Some("grai-md/1" | "grai-md/2")),
-                        "Unsupported Markdown format"
+                        format.as_str() == Some(crate::markdown::compact::FORMAT),
+                        "Unsupported Markdown format. GRAI writes grai-md/3"
                     );
                 }
                 if let Some(tracking) = opts.remove("tracking") {
@@ -686,17 +686,19 @@ impl Root {
             .iter()
             .map(|s| (s.path.clone(), s.sha256.clone()))
             .collect();
-        // Preserve existing small-project IDs. A larger compiler budget can change
-        // bindings for the same bytes, invalidating cursors and outstanding batches.
+        // A larger compiler budget can change bindings for the same bytes,
+        // invalidating cursors and outstanding batches. A change to the analysis
+        // also needs new IDs: since 0.3.7 calls in a lambda belong to the
+        // enclosing declaration, so unchanged sources are analyzed again.
         let bytes = files.iter().map(|f| f.text.len()).sum::<usize>();
         let profile_id = if (bytes > 44_000_000 || files.len() > 6000)
             && crate::worker::heap_mib() >= 8192
         {
-            "0.3.1-xl"
+            "0.3.7-xl"
         } else if (bytes > 20_000_000 || files.len() > 3000) && crate::worker::heap_mib() >= 4096 {
-            "0.3.1-large"
+            "0.3.7-large"
         } else {
-            "0.2.1"
+            "0.3.7"
         };
         let id = digest(serde_json::to_vec(&(
             profile_id, &policy, skipped, &hashes,
