@@ -52,7 +52,7 @@ class Quick(unittest.TestCase):
         before = self.files()
         report = self.cli("doctor")
         self.assertTrue(report["ok"] and report["version"] and report["platform"])
-        self.assertEqual((report["java_worker"], report["query_tools"]), ("ready", 8))
+        self.assertEqual((report["java_worker"], report["query_tools"]), ("ready", 9))
         for field in ("selected", "indexed", "watching", "api_key_required", "remote_requests"):
             self.assertIs(report[field], False)
         self.assertEqual(report["model_spend_usd"], 0)

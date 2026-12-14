@@ -10,6 +10,7 @@ import com.grai.Model.Symbol;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -32,15 +33,23 @@ final class QueryGraph {
     final Map<String, Symbol> symbols = new LinkedHashMap<>();
     final Map<String, List<Symbol>> children = new HashMap<>();
     final Map<String, List<Relation>> relations = new HashMap<>();
+    private final Map<String, List<Symbol>> signatures = new HashMap<>();
+    private final Map<String, List<Symbol>> aliasTails = new HashMap<>();
     private final Map<String, List<Site>> incoming = new HashMap<>();
     private final Map<String, List<Site>> outgoing = new HashMap<>();
-    private final Map<Site, String> rationales = new IdentityHashMap<>();
+    private record Rationale(long key, String text) {}
+    private final Map<Site, Rationale> rationales = new IdentityHashMap<>();
 
     QueryGraph(Snapshot snapshot) {
         this.snapshot = snapshot;
         snapshot.analysis().symbols().stream().sorted(ORDER).forEach(s -> {
             symbols.put(s.id(), s);
             children.computeIfAbsent(s.parent(), k -> new ArrayList<>()).add(s);
+            signatures.computeIfAbsent(s.signature(), k -> new ArrayList<>(1)).add(s);
+            indexAlias(s, s.name());
+            indexAlias(s, s.signature());
+            int stop = s.signature().indexOf('(');
+            if (stop >= 0) indexAlias(s, s.signature().substring(0, stop));
         });
         for (Relation r : snapshot.analysis().relations()) {
             if (symbols.containsKey(r.from()) && symbols.containsKey(r.to())) {
@@ -72,19 +81,30 @@ final class QueryGraph {
         }
     }
 
-    private void attachRationales(List<Site> sites, Map<Integer, String> links) {
-        // Chained expressions can have multiple calls at the same byte. Only attach a
-        // rationale when its offset identifies a single call in the owning declaration.
-        Map<Integer, Site> unique = new HashMap<>();
+    // Mirrors enrich::link_key. Older single-offset links never identify a chained call.
+    static long spanKey(Site site) {
+        return ((long) site.endByte() << Integer.SIZE) | site.startByte();
+    }
+
+    private void attachRationales(List<Site> sites, Map<Long, String> links) {
+        Map<Integer, Integer> starts = new HashMap<>();
+        Map<Long, Site> unique = new HashMap<>();
         for (Site site : sites) {
-            if (!links.containsKey(site.startByte()) ||
-                    !(site.op().equals("CALL") || site.op().equals("CONSTRUCT"))) continue;
-            unique.put(site.startByte(), unique.containsKey(site.startByte()) ? null : site);
+            if (!(site.op().equals("CALL") || site.op().equals("CONSTRUCT"))) continue;
+            starts.merge(site.startByte(), 1, Integer::sum);
+            long span = spanKey(site);
+            unique.put(span, unique.containsKey(span) ? null : site);
         }
         for (Site site : unique.values()) {
-            if (site != null && site.resolution().equals("resolved") && symbols.containsKey(site.target())) {
-                rationales.put(site, links.get(site.startByte()));
-            }
+            if (site == null || !site.resolution().equals("resolved") || !symbols.containsKey(site.target())) continue;
+            Symbol owner = symbols.get(site.owner());
+            if (site.startByte() < owner.startByte() || site.startByte() >= site.endByte()
+                    || site.endByte() > owner.endByte()) continue;
+            if (site.candidates() != null && (site.candidates().size() > 1
+                    || !site.candidates().isEmpty() && !site.target().equals(site.candidates().getFirst()))) continue;
+            long key = starts.get(site.startByte()) == 1 ? site.startByte() : spanKey(site);
+            String text = links.get(key);
+            if (text != null) rationales.put(site, new Rationale(key, text));
         }
     }
 
@@ -104,12 +124,26 @@ final class QueryGraph {
                 || signature.replace('#', '.').endsWith("." + key);
     }
 
+    // All legal aliases end in the same final component as the name, signature,
+    // or signature without parameters. This avoids indexing every package suffix.
+    private static String tail(String text) {
+        return text.substring(Math.max(text.lastIndexOf('.'), text.lastIndexOf('#')) + 1);
+    }
+
+    private void indexAlias(Symbol s, String alias) {
+        var bucket = aliasTails.computeIfAbsent(tail(alias), k -> new ArrayList<>(1));
+        if (bucket.isEmpty() || bucket.getLast() != s) bucket.add(s);
+    }
+
     List<Symbol> resolve(String key) {
         Symbol id = symbols.get(key);
         if (id != null) return List.of(id);
-        List<Symbol> exact = symbols.values().stream().filter(s -> s.signature().equals(key)).limit(6).toList();
-        if (!exact.isEmpty()) return exact;
-        return symbols.values().stream().filter(s -> alias(s, key)).limit(6).toList();
+        List<Symbol> exact = signatures.get(key);
+        if (exact != null) return Collections.unmodifiableList(exact);
+        String suffix = tail(key);
+        List<Symbol> matches = aliasTails.getOrDefault(suffix, List.of());
+        if (suffix.equals(key)) return Collections.unmodifiableList(matches);
+        return matches.stream().filter(s -> alias(s, key)).toList();
     }
 
     JsonObject symbol(Symbol s) {
@@ -166,14 +200,17 @@ final class QueryGraph {
     }
 
     void forEachRationale(java.util.function.BiConsumer<Site, String> visitor) {
-        rationales.forEach(visitor);
+        rationales.forEach((site, reason) -> visitor.accept(site, reason.text()));
     }
 
-    Edge explainedCall(Symbol owner, int startByte) {
+    Edge explainedCall(Symbol owner, long key) {
         // The identity map only contains unique, resolved calls to indexed targets.
+        int startByte = (int) key;
+        if (startByte < owner.startByte() || startByte >= owner.endByte()) return null;
         for (Site site : outgoing.getOrDefault(owner.id(), List.of())) {
             if (site.startByte() > startByte) break;
-            if (site.startByte() == startByte && rationales.containsKey(site)) {
+            Rationale reason = rationales.get(site);
+            if (reason != null && reason.key() == key) {
                 return new Edge(owner, site, symbols.get(site.target()), false);
             }
         }
@@ -181,7 +218,8 @@ final class QueryGraph {
     }
 
     String rationale(Edge e) {
-        return e.possible() ? null : rationales.get(e.site());
+        Rationale reason = e.possible() ? null : rationales.get(e.site());
+        return reason == null ? null : reason.text();
     }
 
     JsonObject edge(Edge e) {

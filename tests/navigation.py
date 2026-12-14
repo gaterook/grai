@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Run the real CLI and read-only MCP against a disposable copy of examples/shop."""
+"""Run the real CLI and MCP against a disposable copy of examples/shop."""
 
 from contextlib import contextmanager
 from hashlib import sha256
+from itertools import groupby
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,7 @@ ADD = "shop.Checkout#addOrder(shop.Order)"
 INTERFACE = "shop.OrderManager#addOrder(shop.Order)"
 BUY = "shop.Basket#buy(shop.Order)"
 MAIN = "shop.BasketTest#main(java.lang.String[])"
-TOOLS = {"search", "locate", "get_symbol", "outline", "get_calls", "impact", "find_path", "get_source"}
+TOOLS = {"search", "locate", "get_symbol", "outline", "get_hierarchy", "get_calls", "impact", "find_path", "get_source"}
 
 # Fixed, hand-picked targets for a five-file regression fixture. Repeated
 # runs measure reproducibility and count only once toward each hit rate.
@@ -39,9 +40,10 @@ TARGETS = {
 
 
 @contextmanager
-def session(command, options):
+def session(command, options, *, watch=False):
     """Start a separate client session so repetitions include a fresh JVM and DB load."""
-    with subprocess.Popen([*command, "serve"], **options, start_new_session=True,
+    flags = ["--setup", "--watch"] if watch else []
+    with subprocess.Popen([*command, "serve", *flags], **options, start_new_session=True,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
         serial = 0
 
@@ -70,7 +72,7 @@ def session(command, options):
             value = reply["structuredContent"]
             assert value == json.loads(reply["content"][0]["text"]), tool
             assert reply["isError"] is reject and ("error" in value) is reject, (tool, args, value)
-            if not reject:
+            if not reject and tool != "grai_index":
                 assert value["freshness"]["graph"] == "current" and value["snapshot"]
                 assert "static_analysis_only" in value["limitations"]
             return value
@@ -82,8 +84,11 @@ def session(command, options):
             assert hello["protocolVersion"] == version
             rpc("notifications/initialized", {}, notify=True)
             tools = {t["name"]: t for t in rpc("tools/list", {})["tools"]}
-            assert "grai_index" not in tools and TOOLS <= tools.keys()
+            assert ("grai_index" in tools) == watch and TOOLS <= tools.keys()
             assert all(tools[t]["annotations"]["readOnlyHint"] for t in TOOLS)
+            batch = tools["get_source"]["inputSchema"]["properties"]["items"]
+            assert (batch["minItems"], batch["maxItems"]) == (1, 10)
+            assert set(batch["items"]["required"]) == {"source_id", "source_sha256"}
             yield call
         finally:
             child.stdin.close()
@@ -123,6 +128,20 @@ def source_args(row):
     return {k: row[k] for k in ("source_id", "source_sha256", "snapshot")}
 
 
+def source_batch(*rows, max_tokens=8000):
+    assert len({row["snapshot"] for row in rows}) == 1
+    items = [{k: row[k] for k in ("source_id", "source_sha256")} for row in rows]
+    return {"snapshot": rows[0]["snapshot"], "items": items, "max_tokens": max_tokens}
+
+
+def join_chunks(chunks):
+    body = bytearray()
+    for chunk in chunks:
+        assert chunk["chunk_offset_bytes"] == len(body) and chunk["source"]
+        body.extend(chunk["source"].encode("utf-8"))
+    return body.decode("utf-8")
+
+
 def evidence(project, row):
     path = (project / row["file"]).resolve(strict=True)
     assert project / "src" in path.parents and path.suffix == ".java"
@@ -131,6 +150,42 @@ def evidence(project, row):
     start, end = row["span"]
     assert 0 <= start < end <= len(raw) and row["line"] == raw[:start].count(b"\n") + 1
     return raw[start:end].decode("utf-8")
+
+
+def hierarchy(call, project):
+    for parent, child, kind in [("shop.OrderManager", "shop.Checkout", "IMPLEMENTS"),
+                                (INTERFACE, ADD, "OVERRIDES")]:
+        for start, target, direction in [(parent, child, "in"), (child, parent, "out")]:
+            result = call("get_hierarchy", {"symbol": start, "direction": direction, "kinds": [kind]})
+            row, = result["results"]
+            assert row["via_id"] == result["root_id"] and row["symbol"] == target
+            assert (row["relation"], row["direction"], row["depth"]) == (kind, direction, 1)
+            assert evidence(project, row)
+    assert not call("get_hierarchy", {"symbol": INTERFACE, "direction": "out"})["results"]
+    assert not call("get_hierarchy", {"symbol": "shop.OrderManager", "kinds": ["EXTENDS"]})["results"]
+
+
+def batch_sources(call, project, reserve, add):
+    buy, = call("get_symbol", {"symbol": BUY})["results"]
+    batch = source_batch(reserve, add, buy)
+    batch["items"][1]["context_lines"] = 1
+    first, second, third = call("get_source", batch)["results"]
+    assert [r["symbol"] for r in (first, second, third)] == [RESERVE, ADD, BUY]
+    assert first["file"] == second["file"] != third["file"]
+    assert first["source"] == evidence(project, reserve) and third["source"] == evidence(project, buy)
+    assert second["excerpt_start_line"] == add["start_line"] - 1
+    assert second["excerpt_end_line"] == add["end_line"] + 1
+    lines = (project / second["file"]).read_text(encoding="utf-8").splitlines()
+    assert second["source"] == "\n".join(lines[add["start_line"] - 2:add["end_line"] + 1])
+    for invalid, error in [({"source_sha256": "0" * 64}, "source_changed"),
+                           ({"source_id": "missing"}, "source_unavailable")]:
+        items = [*batch["items"][:-1], {**batch["items"][-1], **invalid}]
+        reply = call("get_source", {**batch, "items": items}, reject=True)
+        assert reply["error"] == error and reply["results"] == []
+    for bad in [{"context_lines": 0}, {"source_id": reserve["source_id"]},
+                {"items": []}, {"items": batch["items"] + [batch["items"][0]]}]:
+        reply = call("get_source", {**batch, **bad}, reject=True)
+        assert reply["error"] == "invalid_argument" and reply["field"] == "items"
 
 
 def navigate(call, project, cli_search):
@@ -158,7 +213,15 @@ def navigate(call, project, cli_search):
         "shop.Checkout#available", ADD, RESERVE, "shop.Checkout#remaining()"]
     ambiguous = call("get_symbol", {"symbol": "addOrder"}, reject=True)
     assert ambiguous["error"] == "ambiguous_symbol"
+    assert ambiguous["total_candidates"] == 2 and ambiguous["hint"]
     assert {r["symbol"] for r in ambiguous["candidates"]} == {INTERFACE, ADD}
+    compact = call("get_symbol", {"symbol": "addOrder", "max_tokens": 200}, reject=True)
+    assert compact["total_candidates"] == 2 and compact["hint"] and compact["candidates"]
+    invalid = call("get_calls", {"symbol": ADD, "depth": 6}, reject=True)
+    assert invalid == {"error": "invalid_argument", "field": "depth", "expected": "integer 1..5"}
+    unknown = call("get_symbol", {"symbol": ADD, "UNTRUSTED_KEY": "UNTRUSTED_VALUE"}, reject=True)
+    assert unknown["error"] == "invalid_argument" and "UNTRUSTED" not in json.dumps(unknown)
+    hierarchy(call, project)
     reserve, = call("get_symbol", {"symbol": hit["results"][0]["id"]})["results"]
     assert reserve["id"] == members[2]["id"] and reserve["file"] == CHECKOUT
     source = source_args(reserve)
@@ -166,6 +229,7 @@ def navigate(call, project, cli_search):
     assert body["source"] == evidence(project, reserve) and "available -= quantity;" in body["source"]
     bad = call("get_source", {**source, "source_sha256": "0" * 64}, reject=True)
     assert bad["error"] == "source_changed" and not bad["results"]
+    batch_sources(call, project, reserve, candidate)
 
     args = {"symbol": ADD, "direction": "out"}
     calls = call("get_calls", {**args, "max_tokens": 8000})["results"]
@@ -199,10 +263,22 @@ def navigate(call, project, cli_search):
 
 def revisions(call, project, cli, old_source, old_page):
     path = project / CHECKOUT
+    # Same-size edits with a restored mtime must still invalidate a warm graph.
+    original = path.read_bytes()
+    stamp = path.stat()
+    path.write_bytes(original.replace(b"available -=", b"available +="))
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    changed = call("get_calls", {"symbol": RESERVE}, reject=True)
+    assert changed["error"] == "source_changed" and changed["stale"] and changed["watching"] is False
+    assert changed["changes"] == {"added": 0, "modified": 1, "removed": 0}
     replacement = "available = available - quantity; // " + "\U0001f6d2" * 600
-    path.write_text(path.read_text(encoding="utf-8").replace("available -= quantity;", replacement),
-                    encoding="utf-8")
-    assert call("get_source", old_source, reject=True)["error"] == "source_changed"
+    path.write_text(original.decode("utf-8").replace("available -= quantity;", replacement), encoding="utf-8")
+    order = path.with_name("Order.java")
+    moved = order.rename(path.with_name("Moved.java"))
+    stale = call("get_source", old_source, reject=True)
+    assert stale["error"] == "source_changed" and stale["watching"] is False
+    assert stale["changes"] == {"added": 1, "modified": 1, "removed": 1}
+    moved.rename(order)
     indexed = cli("sync")
     assert indexed["previous"] == old_source["snapshot"] != indexed["snapshot"]
     call("get_calls", old_page, reject=True)
@@ -215,12 +291,21 @@ def revisions(call, project, cli, old_source, old_page):
         assert {s["snapshot"] for s in test[key]} == {comparison[version]}
     row, = call("get_symbol", {"symbol": RESERVE})["results"]
     chunks, _ = pages(call, "get_source", {**source_args(row), "max_tokens": 500})
-    result = bytearray()
-    for chunk in chunks:
-        assert chunk["chunk_offset_bytes"] == len(result) and chunk["source"]
-        result.extend(chunk["source"].encode("utf-8"))
-    text = result.decode("utf-8")
+    text = join_chunks(chunks)
     assert text == evidence(project, row) and replacement in text
+    buy, = call("get_symbol", {"symbol": BUY})["results"]
+    add, = call("get_symbol", {"symbol": ADD})["results"]
+    batch = source_batch(buy, row, add, max_tokens=200)
+    chunks, cursor = pages(call, "get_source", batch)
+    groups = [(key, list(group)) for key, group in groupby(chunks, lambda c: c["source_id"])]
+    assert [key for key, _ in groups] == [buy["id"], row["id"], add["id"]]
+    assert len(groups[1][1]) > 1
+    for (_, group), expected in zip(groups, (buy, row, add)):
+        assert join_chunks(group) == evidence(project, expected)
+    for wrong in [source_args(row), {**batch, "items": batch["items"][::-1]}]:
+        call("get_source", {**wrong, "cursor": cursor}, reject=True)
+    stale = call("get_source", {**batch, "snapshot": old_source["snapshot"]}, reject=True)
+    assert stale["error"] == "source_unavailable" and stale["results"] == []
     # An external rebuild can discard the base without changing the current snapshot.
     assert cli("rebuild")["snapshot"] == indexed["snapshot"]
     assert call("impact", {"base": "previous"}, reject=True)["error"] == "missing_base"
@@ -266,6 +351,13 @@ def main():
                 if threads == 5:
                     source, page = navigate(call, project, cli_search)
                     revisions(call, project, cli, source, page)
+        with session(command, options, watch=True) as call:
+            assert call("grai_index", {"confirm": True})["watching"]
+            with (project / CHECKOUT).open("a", encoding="utf-8") as f:
+                f.write("// Saved after indexing\n")
+            stale = call("get_symbol", {"symbol": RESERVE}, reject=True)
+            assert stale["error"] == "source_changed" and stale["watching"] is True
+            assert stale["changes"] == {"added": 0, "modified": 1, "removed": 0}
         first = sum(target in baseline[q][:1] for q, target in TARGETS.items())
         missed = {q: baseline[q] for q, target in TARGETS.items() if target not in baseline[q][:3]}
         print(f"Shop fixture, three builds (5/1/5 workers), {len(TARGETS)} fixed queries. "

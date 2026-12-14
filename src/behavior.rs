@@ -337,12 +337,20 @@ impl Index {
             .analysis
             .sites
             .iter()
+            .filter(|p| matches!(p.op.as_str(), "CALL" | "CONSTRUCT"))
             .filter(|p| {
                 p.target
                     .as_ref()
                     .is_some_and(|target| tests.contains(target))
             })
-            .map(|p| (&p.owner, p.start_byte))
+            // Match both storage forms without excluding a non-test sibling
+            // at the same start with a different end byte.
+            .flat_map(|p| {
+                [
+                    (&p.owner, p.start_byte),
+                    (&p.owner, enrich::link_key(p.start_byte, Some(p.end_byte))),
+                ]
+            })
             .collect();
         let mut interned = HashMap::new();
         for (owner, s) in graph.analysis.symbols.iter().enumerate() {

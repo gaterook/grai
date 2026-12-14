@@ -132,7 +132,7 @@ class QueriesTest {
                 .filter(s -> owner.id().equals(s.owner()) && s.op().equals("CALL")).findFirst().orElseThrow();
         String fingerprint = "f".repeat(64);
         var d = new Description(owner.id(), fingerprint, "Allocates inventory", "model", "host",
-                Map.of(call.startByte(), "Prevent overselling", 999999, "Phantom dependency"));
+                Map.of((long) call.startByte(), "Prevent overselling", 999999L, "Phantom dependency"));
         encoded.add("descriptions", json.toJsonTree(Map.of(owner.id(), d)));
         var q = new Queries(json.fromJson(encoded, Snapshot.class), null,
                 p -> CODE.getBytes(StandardCharsets.UTF_8), null);
@@ -192,13 +192,29 @@ class QueriesTest {
         assertEquals(2, sites.size());
         assertEquals(sites.getFirst().startByte(), sites.getLast().startByte());
         var description = new Description(owner.id(), "a".repeat(64), "Finishes the chain", "model", "host",
-                Map.of(sites.getFirst().startByte(), "Ambiguous explanation"));
+                Map.of((long) sites.getFirst().startByte(), "Ambiguous explanation"));
         var enriched = new Snapshot(snapshot.id(), snapshot.hashes(), snapshot.analysis(), Map.of(owner.id(), description));
         var q = new Queries(enriched, null, null, null);
         var calls = enrichedRows(q, "get_calls", "{'symbol':'start','direction':'out'}");
         assertEquals(2, calls.size());
         calls.forEach(c -> assertFalse(c.getAsJsonObject().has("derived_rationale")));
         assertTrue(enrichedRows(q, "search", "{'query':'ambiguous','kinds':['call']}").isEmpty());
+
+        var inner = sites.getFirst();
+        var outer = sites.getLast();
+        var precise = new Description(owner.id(), "b".repeat(64), "", "model", "host",
+                Map.of(QueryGraph.spanKey(inner), "Selects next", QueryGraph.spanKey(outer), "Finishes next"));
+        var notes = Map.of(owner.id(), precise);
+        var graph = new QueryGraph(new Snapshot(snapshot.id(), snapshot.hashes(), snapshot.analysis(), notes));
+        assertNull(graph.explainedCall(owner, inner.startByte()));
+        assertEquals(inner, graph.explainedCall(owner, QueryGraph.spanKey(inner)).site());
+        assertEquals(outer, graph.explainedCall(owner, QueryGraph.spanKey(outer)).site());
+        // A duplicate of the complete span also blocks the corresponding full key.
+        var duplicate = new Model.Analysis(snapshot.analysis().symbols(), List.of(inner, inner, outer),
+                List.of(), List.of());
+        var blocked = new QueryGraph(new Snapshot(snapshot.id(), snapshot.hashes(), duplicate, notes));
+        assertNull(blocked.explainedCall(owner, QueryGraph.spanKey(inner)));
+        assertEquals(outer, blocked.explainedCall(owner, QueryGraph.spanKey(outer)).site());
     }
 
     @Test void impactUsesOldGraphForDeletedMethodsAndReportsMissingBase() throws Exception {
@@ -239,22 +255,69 @@ class QueriesTest {
         neighbors.forEach(n -> assertEquals(BASKET, n.getAsJsonObject().get("file").getAsString()));
     }
 
-    @Test void sourceChecksSnapshotAndHashAndPreservesUtf8Positions() throws Exception {
-        JsonObject entry = rows("get_symbol", "{'symbol':'oldPath'}").get(0).getAsJsonObject();
-        JsonObject args = new JsonObject();
-        for (var key : List.of("snapshot", "source_id", "source_sha256")) args.add(key, entry.get(key));
-        assertEquals("void oldPath() { cycle(); }", queries.run("get_source", args).getAsJsonArray("results")
-                .get(0).getAsJsonObject().get("source").getAsString());
+    private static JsonObject sourceRef(String name) throws IOException {
+        JsonObject entry = rows("get_symbol", "{'symbol':'" + name + "'}").get(0).getAsJsonObject();
+        JsonObject ref = new JsonObject();
+        for (var key : List.of("source_id", "source_sha256")) ref.add(key, entry.get(key));
+        return ref;
+    }
+
+    @Test void sourceResolvesOnlyMetadataAndRetainsUtf8ByteSpans() throws Exception {
+        var args = sourceRef("oldPath");
+        args.addProperty("snapshot", "v1");
+        var noSource = new Queries(original, null, p -> { throw new AssertionError("unexpected read"); }, null);
+        var row = noSource.run("get_source", args).getAsJsonArray("results").get(0).getAsJsonObject();
+        assertFalse(row.has("source"));
+        assertEquals(0, row.get("context_lines").getAsInt());
+        var span = row.getAsJsonArray("span");
+        int lo = span.get(0).getAsInt(), hi = span.get(1).getAsInt();
+        assertEquals("void oldPath() { cycle(); }", new String(CODE.getBytes(StandardCharsets.UTF_8),
+                lo, hi - lo, StandardCharsets.UTF_8));
         args.addProperty("context_lines", 1);
-        String around = queries.run("get_source", args).getAsJsonArray("results")
-                .get(0).getAsJsonObject().get("source").getAsString();
-        assertTrue(around.contains("🍏") && around.contains("\r\n"), around);
-        Queries revoked = new Queries(original, null, p -> { throw new IOException("untrusted"); }, null);
-        assertEquals("source_unavailable", revoked.run("get_source", args).get("error").getAsString());
-        Queries changed = new Queries(original, null, p -> new byte[0], null);
-        assertEquals("source_changed", changed.run("get_source", args).get("error").getAsString());
+        assertEquals(1, queries.run("get_source", args).getAsJsonArray("results")
+                .get(0).getAsJsonObject().get("context_lines").getAsInt());
         args.addProperty("snapshot", "v0");
         assertEquals("source_unavailable", queries.run("get_source", args).get("error").getAsString());
+    }
+
+    @Test void batchResolvesInRequestOrderAndRejectsEveryReferenceOnOneFailure() throws Exception {
+        var args = new JsonObject();
+        args.addProperty("snapshot", "v1");
+        var items = new JsonArray();
+        var first = sourceRef("testStock");
+        first.addProperty("context_lines", 20);
+        items.add(first);
+        var second = sourceRef("oldPath");
+        items.add(second);
+        args.add("items", items);
+        var refs = queries.run("get_source", args).getAsJsonArray("results");
+        assertEquals(2, refs.size());
+        assertEquals(TEST, refs.get(0).getAsJsonObject().get("file").getAsString());
+        assertEquals(20, refs.get(0).getAsJsonObject().get("context_lines").getAsInt());
+        assertEquals(BASKET, refs.get(1).getAsJsonObject().get("file").getAsString());
+        assertEquals(0, refs.get(1).getAsJsonObject().get("context_lines").getAsInt());
+        second.addProperty("source_sha256", "stale");
+        var stale = queries.run("get_source", args);
+        assertEquals("source_changed", stale.get("error").getAsString());
+        assertTrue(stale.getAsJsonArray("results").isEmpty());
+        second.addProperty("source_id", "unknown");
+        var missing = queries.run("get_source", args);
+        assertEquals("source_unavailable", missing.get("error").getAsString());
+        assertTrue(missing.getAsJsonArray("results").isEmpty());
+    }
+
+    @Test void batchRequiresOneToTenDistinctReferencesAndPerItemContext() {
+        String item = "{'source_id':'s','source_sha256':'h'}";
+        for (String body : List.of("[]", "[1]", "[{}]", "[{'source_id':'s'}]",
+                "[" + item + ",{'source_id':' s ','source_sha256':'other'}]",
+                "[" + item + "],'context_lines':0", "[" + item + "],'source_id':'s'",
+                "[{'source_id':'s','source_sha256':'h','context_lines':21}]",
+                "[{'source_id':'s','source_sha256':'h','cursor':'x'}]",
+                "[" + (item + ",").repeat(10) + item + "]")) {
+            assertThrows(QueryInput.Invalid.class, () -> ask("get_source", "{'snapshot':'v1','items':" + body + "}"), body);
+        }
+        assertThrows(QueryInput.Invalid.class, () -> ask("get_source", "{'snapshot':'v1'}"));
+        assertThrows(QueryInput.Invalid.class, () -> ask("get_source", "{'items':[" + item + "]}"));
     }
 
     @Test void outlinesDrillDownAndRejectInvalidArguments() throws Exception {

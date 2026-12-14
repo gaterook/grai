@@ -19,7 +19,7 @@ final class Model {
     record Analysis(List<Symbol> symbols, List<Site> sites, List<Relation> relations,
                     List<String> limitations) {}
     record Description(String owner, String fingerprint, String summary, String model,
-                       String host, Map<Integer, String> links) {}
+                       String host, Map<Long, String> links) {}
     record Snapshot(String id, Map<String, String> hashes, Analysis analysis,
                     Map<String, Description> descriptions) {
         Snapshot {

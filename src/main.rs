@@ -11,6 +11,7 @@ mod progress;
 mod quick;
 mod scip;
 mod session;
+mod source;
 mod staged;
 mod store;
 mod worker;

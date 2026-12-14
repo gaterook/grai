@@ -26,6 +26,8 @@ CHAINS = (
      "JavaAnalyzer#scan(com.grai.JavaCompilerSession,java.util.List,boolean)",
      "JavaFacts#overrides(javax.lang.model.util.Elements,javax.lang.model.util.Types)"),
     ("Queries#source(com.grai.QueryInput,com.grai.Queries.Reply)",
+     "QueryInput#sources()"),
+    ("QueryLocate#verified(com.grai.QueryGraph,com.grai.Model.Reader,java.lang.String,com.grai.Queries.Reply)",
      "Queries#sha256(byte[])"),
 )
 

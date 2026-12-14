@@ -168,7 +168,7 @@ def exercise(repo, home, env):
         metrics["assigned_tasks"] = len(assigned)
         call("grai_tasks", project_id=handle, end_batch=grouped["batch"])
         # A larger run exposes only opaque initial assignments to the coordinator.
-        run = query("grai_tasks", generating=True, compact=True, direct=True,
+        run = query("grai_tasks", generating=True, compact=True, direct=True, group_by="declaration",
                     workers=5, run_limit=100, host="codex", model="gpt-6-luna")
         assert "tasks" not in run and "source" not in run
         assert run["assigned"] == 100 and len(run["assignments"]) == 5 and run["queued_groups"] >= 15

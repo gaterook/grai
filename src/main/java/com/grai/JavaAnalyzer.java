@@ -13,6 +13,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
@@ -135,10 +136,11 @@ final class JavaAnalyzer {
         var errors = new Problems();
         var task = compiler.task(inputs, errors);
         var units = task.parse();
-        if (errors.any) facts.limitations.add("java_parse_errors");
+        int parseErrors = errors.count;
+        if (parseErrors > 0) facts.limitations.add("java_parse_errors");
         if (semantic) {
             task.analyze();
-            if (errors.any) facts.limitations.add("java_attribution_errors");
+            if (errors.count > parseErrors) facts.limitations.add("java_attribution_errors");
         }
         var trees = Trees.instance(task);
         for (var unit : units) {
@@ -157,22 +159,28 @@ final class JavaAnalyzer {
     /** Keep positions only. Never store diagnostic messages or their embedded source lines. */
     static final class Problems implements DiagnosticListener<JavaFileObject> {
         private final Map<String, NavigableSet<Integer>> errors = new HashMap<>();
-        private boolean any;
-        private boolean unknown;
+        private final Set<String> fileErrors = new HashSet<>();
+        private int count;
+        private boolean unlocated;
 
         @Override public void report(Diagnostic<? extends JavaFileObject> diagnostic) {
             if (diagnostic.getKind() != Diagnostic.Kind.ERROR) return;
-            any = true;
-            if (diagnostic.getSource() == null || diagnostic.getPosition() < 0) {
-                unknown = true;
+            count++;
+            if (diagnostic.getSource() == null) {
+                // Retain the phase limitation and check individual attributed trees.
+                unlocated = true;
                 return;
             }
-            errors.computeIfAbsent(path(diagnostic.getSource()), ignored -> new TreeSet<>())
-                    .add((int) diagnostic.getPosition());
+            String file = path(diagnostic.getSource());
+            long position = diagnostic.getPosition();
+            if (position < 0 || position > Integer.MAX_VALUE) fileErrors.add(file);
+            else errors.computeIfAbsent(file, ignored -> new TreeSet<>()).add((int) position);
         }
 
+        boolean hasUnlocatedError() { return unlocated; }
+
         boolean at(String path, int start, int end) {
-            if (unknown) return true;
+            if (fileErrors.contains(path)) return true;
             var positions = errors.get(path);
             if (positions == null) return false;
             Integer next = positions.ceiling(start);

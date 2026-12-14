@@ -1,4 +1,5 @@
 //! Evidence and validation for optional, host-provided Java descriptions.
+mod file;
 pub mod shared;
 use crate::{
     files::{SENSITIVE, Scan, Source, digest},
@@ -74,8 +75,76 @@ struct Catalog<'a> {
 
 struct Evidence<'a> {
     fingerprint: String,
-    links: Vec<(&'a Site, &'a Symbol)>,
+    links: Vec<ResolvedCall<'a>>,
     links_truncated: bool,
+}
+
+// The private DB and backups use one integer per call. Keep the existing key
+// for unique starts. For chains, the high word carries the nonzero end byte.
+// Both offsets fit in a Java int (see MAX_FILE); QueryGraph uses the same key.
+pub(crate) fn link_key(start: usize, end: Option<usize>) -> usize {
+    start | (end.unwrap_or_default() << u32::BITS)
+}
+
+pub(crate) struct ResolvedCall<'a> {
+    pub site: &'a Site,
+    pub target: &'a Symbol,
+    shared_start: bool,
+}
+
+impl ResolvedCall<'_> {
+    fn key_at(&self, start: usize) -> usize {
+        let end = self
+            .shared_start
+            .then(|| start + (self.site.end_byte - self.site.start_byte));
+        link_key(start, end)
+    }
+
+    pub fn key(&self) -> usize {
+        self.key_at(self.site.start_byte)
+    }
+
+    pub fn site_id(&self, owner: &Symbol) -> String {
+        let start = self.site.start_byte - owner.start_byte;
+        if self.shared_start {
+            format!("s{start}_{}", self.site.end_byte - owner.start_byte)
+        } else {
+            format!("s{start}")
+        }
+    }
+}
+
+// JavaFacts orders CALL/CONSTRUCT sites by start and end. Count collisions
+// before filtering resolution: an unresolved sibling still shares the start.
+pub(crate) fn resolved_calls<'a>(
+    owner: &Symbol,
+    sites: &[&'a Site],
+    symbols: &HashMap<&str, &'a Symbol>,
+) -> impl Iterator<Item = ResolvedCall<'a>> {
+    sites
+        .chunk_by(|a, b| a.start_byte == b.start_byte)
+        .flat_map(move |group| {
+            group
+                .chunk_by(|a, b| a.end_byte == b.end_byte)
+                .filter_map(move |span| {
+                    let [site] = span else { return None };
+                    let target = *symbols.get(site.target.as_deref()?)?;
+                    if site.resolution != "resolved"
+                        || site.candidates.len() > 1
+                        || site.candidates.first().is_some_and(|id| id != &target.id)
+                        || site.start_byte < owner.start_byte
+                        || site.start_byte >= site.end_byte
+                        || site.end_byte > owner.end_byte
+                    {
+                        return None;
+                    }
+                    Some(ResolvedCall {
+                        site,
+                        target,
+                        shared_start: group.len() > 1,
+                    })
+                })
+        })
 }
 
 impl<'a> Catalog<'a> {
@@ -126,39 +195,25 @@ impl<'a> Catalog<'a> {
     }
 
     fn evidence(&mut self, s: &'a Symbol) -> Result<Evidence<'a>> {
-        // JavaFacts orders sites by source byte. A chain such as a().b() has
-        // two sites at one offset, so neither can safely carry a rationale.
         let sites = self.calls.get(s.id.as_str()).map_or(&[][..], Vec::as_slice);
         let mut links = Vec::new();
         let mut links_truncated = false;
         let mut bytes = 0;
-        for group in sites.chunk_by(|a, b| a.start_byte == b.start_byte) {
-            let [p] = group else { continue };
-            let Some(target) = p.target.as_deref().and_then(|id| self.symbols.get(id)) else {
-                continue;
-            };
-            if p.resolution != "resolved"
-                || p.candidates.len() > 1
-                || p.candidates.first().is_some_and(|id| id != &target.id)
-                || p.start_byte < s.start_byte
-                || p.start_byte >= p.end_byte
-                || p.end_byte > s.end_byte
-            {
-                continue;
-            }
-            bytes += target.signature.len();
+        for call in resolved_calls(s, sites, &self.symbols) {
+            bytes += call.target.signature.len();
             if links.len() == MAX_LINKS || bytes > 8192 {
                 links_truncated = true;
                 break;
             }
-            links.push((*p, *target));
+            links.push(call);
         }
         // Only relative offsets and direct target evidence matter. Hashing a
         // whole file here would discard unchanged work on every unrelated edit.
         let mut context = Vec::with_capacity(links.len());
-        for (p, t) in &links {
+        for call in &links {
+            let (p, t) = (call.site, call.target);
             context.push((
-                p.start_byte - s.start_byte,
+                call.key_at(p.start_byte - s.start_byte),
                 p.end_byte - s.start_byte,
                 &p.op,
                 &p.dispatch,
@@ -252,10 +307,10 @@ pub fn reconcile(
                 *line = s.start_line + (*line - before.start_line);
             }
         }
-        for (site, _) in evidence.links {
-            let offset = before.start_byte + (site.start_byte - s.start_byte);
-            if let Some(text) = d.links.get(&offset) {
-                relocated.links.insert(site.start_byte, text.clone());
+        for call in evidence.links {
+            let offset = before.start_byte + (call.site.start_byte - s.start_byte);
+            if let Some(text) = d.links.get(&call.key_at(offset)) {
+                relocated.links.insert(call.key(), text.clone());
             }
         }
         if relocated.links.len() == d.links.len() {
@@ -288,8 +343,14 @@ pub(crate) fn batch_id(scope: Option<&str>, snapshot: &str, mut ids: Vec<&str>) 
     Ok(digest(serde_json::to_vec(&(SCHEMA, scope, snapshot, ids))?))
 }
 
-fn site_id(s: &Symbol, p: &Site) -> String {
-    format!("s{}", p.start_byte - s.start_byte)
+// Only the session can request a file context or plan work. External task
+// arguments never authorize access to a source path or an arbitrary range.
+#[derive(Clone, Copy)]
+pub(crate) enum Tasks {
+    Page,
+    Plan(usize),
+    Files { workers: usize, cap: Option<usize> },
+    Context { part: u32, reuse: bool },
 }
 
 pub fn tasks(
@@ -297,7 +358,7 @@ pub fn tasks(
     graph: &Snapshot,
     args: &Value,
     scope: Option<&str>,
-    run_limit: Option<usize>,
+    mode: Tasks,
 ) -> Result<Value> {
     fields(args, &["limit", "file", "symbol", "after", "ids"])?;
     let limit = args
@@ -308,7 +369,15 @@ pub fn tasks(
         .context("Use a task limit from 1 to 25")? as usize;
     // Only session dispatch may reserve a larger run. Keep just validated
     // identities and costs. Source excerpts are delivered on worker read.
-    let limit = run_limit.unwrap_or(limit);
+    let limit = match mode {
+        Tasks::Plan(n) => n,
+        Tasks::Files { cap, .. } => cap.unwrap_or(usize::MAX),
+        _ => limit,
+    };
+    let file_mode = matches!(mode, Tasks::Files { .. } | Tasks::Context { .. });
+    let mut current_file: Option<&str> = None;
+    let mut parts = None;
+    let mut num_files = 0;
     let file = args.get("file").map(text).transpose()?;
     let symbol = args.get("symbol").map(text).transpose()?;
     let ids = args
@@ -352,13 +421,29 @@ pub fn tasks(
             truncated = true;
             break;
         }
+        if file_mode && current_file != Some(s.file.as_str()) {
+            if let Tasks::Files { workers, cap: None } = mode
+                && num_files == workers
+            {
+                truncated = true;
+                break;
+            }
+            ensure!(
+                num_files == 0 || !matches!(mode, Tasks::Context { .. }),
+                "Mixed worker files"
+            );
+            current_file = Some(&s.file);
+            parts = Some(file::Parts::new(catalog.files[s.file.as_str()]));
+            num_files += 1;
+        }
         let evidence = catalog.evidence(s)?;
         let links: Vec<_> = evidence
             .links
             .iter()
-            .map(|(p, t)| {
+            .map(|call| {
+                let (p, t) = (call.site, call.target);
                 json!({
-                    "site_id":site_id(s,p),"start_byte":p.start_byte,"end_byte":p.end_byte,"line":p.line,
+                    "site_id":call.site_id(s),"start_byte":p.start_byte,"end_byte":p.end_byte,"line":p.line,
                     "op":p.op,"dispatch":p.dispatch,"target":t.signature,"target_id":t.id
                 })
             })
@@ -373,26 +458,35 @@ pub fn tasks(
                 size <= 4096
             })
             .collect();
-        let body = catalog.source(s)?;
-        let mut source = &body[..body.floor_char_boundary(8192)];
-        while serde_json::to_vec(source)?.len() > 12 * 1024 {
-            source = &source[..source.floor_char_boundary(source.len() / 2)];
-        }
-        let row = json!({
+        let mut row = json!({
             "id":s.id,"fingerprint":evidence.fingerprint,"signature":s.signature,"kind":s.kind,
             "file":s.file,"source_sha256":catalog.files[s.file.as_str()].sha256,
             "start_line":s.start_line,"end_line":s.end_line,"start_byte":s.start_byte,"end_byte":s.end_byte,
-            "source":source,"source_truncated":source.len() < body.len(),
             "members":names,"members_truncated":names.len() < all.len(),
             "links":links,"links_truncated":evidence.links_truncated
         });
+        if !file_mode {
+            let body = catalog.source(s)?;
+            let mut source = &body[..body.floor_char_boundary(8192)];
+            while serde_json::to_vec(source)?.len() > 12 * 1024 {
+                source = &source[..source.floor_char_boundary(source.len() / 2)];
+            }
+            row["source"] = json!(source);
+            row["source_truncated"] = json!(source.len() < body.len());
+        }
         let cost = serde_json::to_vec(&row)?.len() + 1;
-        if run_limit.is_some() {
+        if matches!(mode, Tasks::Plan(_) | Tasks::Files { .. }) {
             ensure!(
                 cost <= TASK_BUDGET,
                 "Declaration metadata exceeds the response budget"
             );
-            rows.push(json!({"id":row["id"],"fingerprint":row["fingerprint"],"cost":cost}));
+            let mut plan = json!({"id":row["id"],"fingerprint":row["fingerprint"],"cost":cost});
+            if let Some(parts) = &parts {
+                plan["file"] = json!(s.file);
+                plan["part"] = json!(parts.part(s.end_byte));
+                plan["parts"] = json!(parts.count());
+            }
+            rows.push(plan);
             continue;
         }
         if cost > budget {
@@ -415,9 +509,11 @@ pub fn tasks(
         &graph.id,
         rows.iter().map(|t| text(&t["id"])).collect::<Result<_>>()?,
     )?;
-    Ok(
-        json!({"snapshot":graph.id,"batch":batch,"schema":SCHEMA,"language":scan.language,"tasks":rows,"truncated":truncated}),
-    )
+    let mut page = json!({"snapshot":graph.id,"batch":batch,"schema":SCHEMA,"language":scan.language,"tasks":rows,"truncated":truncated});
+    if let (Tasks::Context { part, reuse }, Some(parts)) = (mode, parts) {
+        page["file_context"] = parts.context(part, reuse)?;
+    }
+    Ok(page)
 }
 
 // Generated text is untrusted even when the host is local. Keep values on one
@@ -471,13 +567,13 @@ fn validate_claim(
     if let Some(values) = raw.get("sites") {
         for value in array(values, 1, MAX_LINKS)? {
             let id = text(value)?;
-            let (site, _) = evidence
+            let call = evidence
                 .links
                 .iter()
-                .find(|(p, _)| site_id(s, p) == id)
+                .find(|call| call.site_id(s) == id)
                 .context("Invalid site for this declaration")?;
             ensure!(
-                links.insert(site.start_byte, message.clone()).is_none(),
+                links.insert(call.key(), message.clone()).is_none(),
                 "Duplicate evidence site"
             );
             sites.push(id.to_owned());
@@ -674,6 +770,37 @@ pub fn submit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_starts_need_a_unique_complete_span() -> Result<()> {
+        let owner = serde_json::from_value::<Symbol>(json!({
+            "id":"m", "kind":"method", "name":"m", "signature":"T#m()", "file":"T.java",
+            "startLine":2, "endLine":2, "startByte":10, "endByte":64, "parent":"t",
+            "test":false, "entry":false, "summary":""
+        }))?;
+        let symbols = HashMap::from([("m", &owner)]);
+        let site = |end| {
+            serde_json::from_value::<Site>(json!({
+                "owner":"m", "target":"m", "name":"m", "op":"CALL", "resolution":"resolved",
+                "line":2, "startByte":20, "endByte":end, "dispatch":"virtual",
+                "condition":"", "candidates":["m"]
+            }))
+        };
+        let inner = site(23)?;
+        let outer = site(27)?;
+        let single = resolved_calls(&owner, &[&inner], &symbols).next().unwrap();
+        assert_eq!(single.site_id(&owner), "s10");
+        assert_eq!(single.key(), 20);
+        let spans = [&inner, &inner, &outer];
+        let mut calls = resolved_calls(&owner, &spans, &symbols);
+        let only = calls.next().unwrap();
+        assert_eq!(only.site_id(&owner), "s10_17");
+        assert_eq!(only.key(), link_key(20, Some(27)));
+        assert_eq!(only.key_at(30), link_key(30, Some(37)));
+        assert!(calls.next().is_none());
+        Ok(())
+    }
+
     #[test]
     fn worker_ids_are_scoped_to_a_small_model_family_and_generation() {
         for (host, model, valid) in [

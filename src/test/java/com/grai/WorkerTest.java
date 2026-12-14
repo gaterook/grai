@@ -1,5 +1,6 @@
 package com.grai;
 
+import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.io.IOException;
@@ -7,6 +8,7 @@ import java.io.PrintWriter;
 import java.io.StringReader;
 import java.io.StringWriter;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -59,9 +61,58 @@ final class WorkerTest {
         assertEquals("behavior", replies.get(1).get("strategy").getAsString());
         assertEquals(1, replies.get(1).getAsJsonArray("results").size());
         assertTrue(replies.get(2).getAsJsonArray("results").isEmpty());
-        assertTrue(replies.get(3).has("worker_error"));
+        assertEquals("invalid_argument", replies.get(3).get("error").getAsString());
+        assertEquals("arguments", replies.get(3).get("field").getAsString());
+        assertFalse(replies.get(3).toString().contains("behavior"));
         assertEquals("code", replies.get(4).get("strategy").getAsString());
         assertEquals(1, replies.get(4).getAsJsonArray("results").size());
+    }
+
+    @Test void codeLocateUsesLazySourcesUntilTheGraphIsReplaced() throws Exception {
+        var json = new Gson();
+        var files = List.of(QueriesTest.source("X.java", "class X { String run() { return \"cranberry\"; } }"));
+        var snapshot = QueriesTest.snapshot("v1", files);
+        String load = json.toJson(Map.of("op", "load", "current", snapshot)) + "\n";
+        String sources = json.toJson(Map.of("op", "sources", "files", files)) + "\n";
+        String query = """
+                {"op":"query","tool":"locate","args":{"mode":"code","query":"cranberry"}}
+                """;
+        var replies = exchange(load + query + sources + query + query + load + query, 32);
+        for (int i : List.of(1, 6)) {
+            assertTrue(replies.get(i).getAsJsonArray("results").isEmpty());
+            assertTrue(replies.get(i).getAsJsonArray("limitations").toString().contains("source_unavailable"));
+        }
+        for (int i : List.of(3, 4)) {
+            var row = replies.get(i).getAsJsonArray("results").get(0).getAsJsonObject();
+            assertEquals("X#run()", row.get("symbol").getAsString());
+            assertEquals("literal", row.get("basis").getAsString());
+        }
+    }
+
+    @Test void validationExplainsTheSchemaWithoutEchoingUnknownKeysOrValues() throws IOException {
+        String commands = """
+                {"op":"load","files":[],"current":{"id":"v1","hashes":{},"analysis":{"symbols":[],"sites":[],"relations":[],"limitations":[]}}}
+                {"op":"query","tool":"get_calls","args":{"symbol":"SECRET","depth":6}}
+                {"op":"query","tool":"get_calls","args":{"symbol":"SECRET","direction":"SECRET"}}
+                {"op":"query","tool":"get_calls","args":{"symbol":"SECRET","kinds":["SECRET"]}}
+                {"op":"query","tool":"get_symbol","args":{}}
+                {"op":"query","tool":"outline","args":{"SECRET":"SECRET"}}
+                {"op":"query","tool":"outline","args":{}}
+                """;
+        var replies = exchange(commands, 32);
+        assertEquals(7, replies.size());
+        assertFalse(replies.toString().contains("SECRET"));
+        var fields = List.of("depth", "direction", "kinds", "symbol", "arguments");
+        for (int i = 0; i < fields.size(); i++) {
+            var error = replies.get(i + 1);
+            assertEquals("invalid_argument", error.get("error").getAsString());
+            assertEquals(fields.get(i), error.get("field").getAsString());
+        }
+        assertEquals("integer 1..5", replies.get(1).get("expected").getAsString());
+        assertTrue(replies.get(2).get("expected").getAsString().contains("both"));
+        assertTrue(replies.get(3).get("expected").getAsString().contains("CONSTRUCT"));
+        assertTrue(replies.get(4).get("expected").getAsString().startsWith("required"));
+        assertEquals("v1", replies.getLast().get("snapshot").getAsString());
     }
 
     @Test void reloadReplacesBothSnapshotsAndFailedLoadCannotExposeOldGraph() throws IOException {

@@ -41,7 +41,7 @@ final class QueryBehaviorTest {
         site = original.analysis().sites().stream().filter(s -> s.owner().equals(owner.id())
                 && target.id().equals(s.target()) && s.op().equals("CALL")).findFirst().orElseThrow();
         var snapshot = new Snapshot(original.id(), original.hashes(), original.analysis(), Map.of(
-                owner.id(), new Description(owner.id(), "a", SUMMARY, "model", "host", Map.of(site.startByte(), REASON)),
+                owner.id(), new Description(owner.id(), "a", SUMMARY, "model", "host", Map.of((long) site.startByte(), REASON)),
                 target.id(), new Description(target.id(), "b", OTHER, "model", "host", Map.of()),
                 test.id(), new Description(test.id(), "c", TEST, "model", "host", Map.of())));
         queries = new Queries(snapshot, null, path -> fail("Behavior search read Java bytes"),

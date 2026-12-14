@@ -12,14 +12,16 @@ import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /** Private child protocol. The worker only sees source bytes supplied by the native host. */
 public final class Worker {
     private static final Gson JSON = new GsonBuilder().disableHtmlEscaping().create();
     private static final List<String> TOOLS = List.of(
-            "search", "locate", "get_symbol", "get_calls", "find_path", "impact", "outline", "get_source");
+            "search", "locate", "get_symbol", "get_calls", "get_hierarchy", "find_path", "impact", "outline", "get_source");
 
     private Queries queries;
+    private Map<String, byte[]> sources = Map.of();
     private List<String> hits = List.of();
 
     private record Request(String op, int threads, List<Source> files, Snapshot current,
@@ -40,14 +42,32 @@ public final class Worker {
                 request = JSON.fromJson(in, Request.class);
                 Object result = handle(request);
                 out.println(JSON.toJson(result));
+            } catch (QueryInput.Invalid invalid) {
+                var error = new JsonObject();
+                error.addProperty("error", "invalid_argument");
+                error.addProperty("field", invalid.field);
+                error.addProperty("expected", invalid.expected);
+                out.println(JSON.toJson(error));
             } catch (IOException | RuntimeException | StackOverflowError | AssertionError failure) {
                 // An undecodable frame could have been a snapshot replacement.
-                if (request == null) queries = null;
+                if (request == null) reset();
                 // Compiler exceptions and parse messages can contain excerpts of untrusted input.
                 out.println("{\"worker_error\":true}");
             }
             if (out.checkError()) break;
         }
+    }
+
+    private void reset() {
+        queries = null;
+        sources = Map.of();
+        hits = List.of();
+    }
+
+    private byte[] readSource(String file) throws IOException {
+        var bytes = sources.get(file);
+        if (bytes == null) throw new IOException("Source unavailable.");
+        return bytes;
     }
 
     private Object handle(Request request) throws IOException {
@@ -58,22 +78,24 @@ public final class Worker {
                 yield schemas;
             }
             case "analyze" -> {
-                queries = null;
+                reset();
                 yield JavaAnalyzer.analyze(request.files(), request.threads());
             }
             case "load" -> {
-                queries = null;
+                reset();
+                queries = new Queries(request.current(), request.previous(), this::readSource,
+                        (query, limit) -> hits.subList(0, Math.min(hits.size(), limit)));
+                yield new JsonObject();
+            }
+            case "sources" -> {
+                // Code-mode locate verifies these bytes against the active graph.
+                if (queries == null) throw new IllegalStateException();
+                sources = Map.of();
                 var files = new HashMap<String, byte[]>();
                 for (var source : request.files()) {
                     files.put(source.path(), source.text().getBytes(StandardCharsets.UTF_8));
                 }
-                queries = new Queries(request.current(), request.previous(),
-                        file -> {
-                            var bytes = files.get(file);
-                            if (bytes == null) throw new IOException("Source unavailable.");
-                            return bytes;
-                        },
-                        (query, limit) -> hits.subList(0, Math.min(hits.size(), limit)));
+                sources = files;
                 yield new JsonObject();
             }
             case "query" -> {

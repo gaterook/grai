@@ -200,9 +200,26 @@ impl Trust {
 
     pub fn database(&self) -> Result<Option<Vec<u8>>> {
         match self.area(false)? {
-            Some(area) => area.read("index.db", MAX_DB),
+            Some(area) => match area.query_database(None) {
+                Ok((_, bytes)) => Ok(bytes),
+                Err(e)
+                    if e.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) =>
+                {
+                    Ok(None)
+                }
+                Err(e) => Err(e),
+            },
             None => Ok(None),
         }
+    }
+
+    pub(crate) fn query_database(
+        &self,
+        cached: Option<crate::files::Stamp>,
+    ) -> Result<(crate::files::Stamp, Option<Vec<u8>>)> {
+        self.area(false)?
+            .context("Missing private database directory")?
+            .query_database(cached)
     }
 
     pub fn check_destinations(&self) -> Result<()> {
@@ -368,17 +385,51 @@ pub struct Store {
     packed: bool,
     pub(crate) conn: Connection,
 }
-fn split_identifiers(s: &str) -> String {
-    let mut out = String::new();
-    let mut lower = false;
-    for ch in s.chars() {
-        if lower && ch.is_uppercase() {
-            out.push(' ')
+
+// Match QuerySearch.SEPARATOR. FTS5 itself separates punctuation. Keep the
+// original lower→upper rule for contentless deletes on pre-upgrade indexes.
+fn split_identifiers(s: &str, legacy: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    let mut prev = ' ';
+    while let Some(ch) = chars.next() {
+        if (prev.is_lowercase() && ch.is_uppercase())
+            || (!legacy
+                && ((prev.is_numeric() && ch.is_alphabetic())
+                    || (prev.is_alphabetic() && ch.is_numeric())
+                    || (prev.is_uppercase()
+                        && ch.is_uppercase()
+                        && chars.peek().is_some_and(|next| next.is_lowercase()))))
+        {
+            out.push(' ');
         }
-        lower = ch.is_lowercase();
+        prev = ch;
         out.push(ch);
     }
     out
+}
+
+// Keep whole tokens (e.g. lowercase "httpclient") alongside their parts. Only
+// append split compounds, so unrelated words do not gain extra BM25 weight.
+fn indexed_text(text: &str) -> String {
+    let mut indexed = text.to_owned();
+    for word in text.split(|ch: char| !ch.is_alphanumeric()) {
+        if word.chars().any(|ch| ch.is_uppercase() || ch.is_numeric()) {
+            let parts = split_identifiers(word, false);
+            if parts != word {
+                indexed.push(' ');
+                indexed.push_str(&parts);
+            }
+        }
+    }
+    indexed
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DocumentMode {
+    Insert,
+    Replace,
+    LegacyReplace,
 }
 
 // Keep old JSON snapshots readable. Compress large graphs independently so
@@ -500,9 +551,10 @@ impl Store {
     ) -> Result<Vec<u8>> {
         let mut conn = Connection::open_in_memory()?;
         let tx = conn.transaction()?;
-        tx.execute_batch("CREATE TABLE snapshots(slot INTEGER PRIMARY KEY, id TEXT NOT NULL, graph BLOB NOT NULL);
+        tx.execute_batch("PRAGMA user_version=1;
+            CREATE TABLE snapshots(slot INTEGER PRIMARY KEY, id TEXT NOT NULL, graph BLOB NOT NULL);
             CREATE TABLE files(path TEXT PRIMARY KEY, sha256 TEXT NOT NULL);
-            CREATE TABLE symbols(id TEXT PRIMARY KEY, file TEXT NOT NULL, signature TEXT NOT NULL, kind TEXT NOT NULL, start_byte INTEGER, end_byte INTEGER);
+            CREATE TABLE symbols(id TEXT PRIMARY KEY, file TEXT NOT NULL, signature TEXT NOT NULL, kind TEXT NOT NULL, start_byte INTEGER, end_byte INTEGER, test INTEGER NOT NULL);
             CREATE TABLE sites(owner TEXT NOT NULL, target TEXT, op TEXT NOT NULL, status TEXT NOT NULL, start_byte INTEGER, end_byte INTEGER);
             CREATE TABLE candidates(site_row INTEGER NOT NULL, target TEXT NOT NULL, PRIMARY KEY(site_row,target));
             CREATE INDEX callers ON sites(target,op);
@@ -514,7 +566,7 @@ impl Store {
             CREATE TABLE description_jobs(owner TEXT PRIMARY KEY, snapshot TEXT NOT NULL, state TEXT NOT NULL);
             CREATE TABLE link_descriptions(owner TEXT NOT NULL, start_byte INTEGER NOT NULL,
                 summary TEXT NOT NULL, PRIMARY KEY(owner,start_byte));
-            CREATE VIRTUAL TABLE documents USING fts5(name,signature,path,summary,body,content='',tokenize='unicode61');")?;
+            CREATE VIRTUAL TABLE documents USING fts5(name,signature,path,summary,body,content='',contentless_delete=1,tokenize='porter unicode61');")?;
         for (slot, s) in std::iter::once(current).chain(previous).enumerate() {
             tx.execute(
                 "INSERT INTO snapshots VALUES(?,?,?)",
@@ -527,14 +579,15 @@ impl Store {
                 .execute(params![path, hash])?;
         }
         for s in &current.analysis.symbols {
-            tx.prepare_cached("INSERT INTO symbols VALUES(?,?,?,?,?,?)")?
+            tx.prepare_cached("INSERT INTO symbols VALUES(?,?,?,?,?,?,?)")?
                 .execute(params![
                     s.id,
                     s.file,
                     s.signature,
                     s.kind,
                     s.start_byte as i64,
-                    s.end_byte as i64
+                    s.end_byte as i64,
+                    s.test
                 ])?;
             let row = tx.last_insert_rowid();
             if crate::enrich::eligible(s) {
@@ -552,7 +605,7 @@ impl Store {
                 s,
                 files[&s.file],
                 current.descriptions.get(&s.id),
-                false,
+                DocumentMode::Insert,
             )?;
         }
         for p in &current.analysis.sites {
@@ -586,23 +639,38 @@ impl Store {
         s: &Symbol,
         source: &str,
         description: Option<&crate::enrich::Description>,
-        update: bool,
+        mode: DocumentMode,
     ) -> Result<()> {
         let body = source
             .get(s.start_byte..s.end_byte)
             .context("Invalid declaration span")?;
-        let body = split_identifiers(
-            &body
-                .chars()
-                .take(if s.kind == "type" { 180 } else { 1800 })
-                .collect::<String>(),
-        );
-        let name = format!("{} {}", s.name, split_identifiers(&s.name));
+        let legacy = mode == DocumentMode::LegacyReplace;
+        let window = match s.kind.as_str() {
+            "type" => 180, // avoid crediting classes for matches in every method
+            "method" if !legacy => 8192,
+            _ => 1800,
+        };
+        let prefix = body.chars().take(window).collect::<String>();
+        let body = if legacy {
+            split_identifiers(&prefix, true)
+        } else {
+            indexed_text(&prefix)
+        };
+        let name = if legacy {
+            format!("{} {}", s.name, split_identifiers(&s.name, true))
+        } else {
+            indexed_text(&s.name)
+        };
         let mut text = s.summary.clone();
-        if update {
-            // A contentless FTS5 index requires the exact old tokens to delete a row.
+        if legacy {
+            // These tables require the exact old tokens until the next sync.
             tx.prepare_cached("INSERT INTO documents(documents,rowid,name,signature,path,summary,body) VALUES('delete',?,?,?,?,?,?)")?
                 .execute(params![row, name, s.signature, s.file, text, body])?;
+        } else if mode == DocumentMode::Replace {
+            ensure!(
+                tx.execute("DELETE FROM documents WHERE rowid=?", [row])? == 1,
+                "Missing search document"
+            );
         }
         if let Some(d) = description {
             tx.prepare_cached("INSERT INTO descriptions VALUES(?,?,?,?,?,?,?)")?
@@ -624,10 +692,24 @@ impl Store {
                 text.push_str(reason);
             }
         }
+        let column = |value: &str| {
+            if legacy {
+                value.to_owned()
+            } else {
+                indexed_text(value)
+            }
+        };
         tx.prepare_cached(
             "INSERT INTO documents(rowid,name,signature,path,summary,body) VALUES(?,?,?,?,?,?)",
         )?
-        .execute(params![row, name, s.signature, s.file, text, body])?;
+        .execute(params![
+            row,
+            name,
+            column(&s.signature),
+            column(&s.file),
+            column(&text),
+            body
+        ])?;
         Ok(())
     }
 
@@ -640,6 +722,11 @@ impl Store {
     ) -> Result<Vec<u8>> {
         // This connection is an in-memory copy of the receipt-verified image.
         // No SQLite handle ever opens a path or mutates a reader's live store.
+        let mode = if self.current_search_format()? {
+            DocumentMode::Replace
+        } else {
+            DocumentMode::LegacyReplace
+        };
         self.conn.execute_batch("PRAGMA query_only=OFF;")?;
         let tx = self.conn.transaction()?;
         let ids: std::collections::BTreeSet<_> = ids.iter().copied().collect();
@@ -658,7 +745,7 @@ impl Store {
                 r.get(0)
             })?;
             ensure!(tx.execute("UPDATE description_jobs SET state='completed' WHERE owner=? AND state='pending'", [&s.id])?==1, "Description job changed");
-            Self::document(&tx, row, s, files[&s.file], Some(d), true)?;
+            Self::document(&tx, row, s, files[&s.file], Some(d), mode)?;
             count += 1;
         }
         ensure!(count == ids.len(), "Missing description jobs");
@@ -684,27 +771,205 @@ impl Store {
         Ok(bytes)
     }
 
-    pub fn search(&self, q: &str) -> Result<Vec<String>> {
-        let expr = split_identifiers(q)
+    pub fn current_search_format(&self) -> Result<bool> {
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!(matches!(version, 0 | 1), "Unknown search index format");
+        Ok(version == 1)
+    }
+
+    pub fn search(&self, q: &str, args: &serde_json::Value) -> Result<Vec<String>> {
+        let legacy = !self.current_search_format()?;
+        let mut seen = std::collections::HashSet::new();
+        let terms = split_identifiers(q, legacy)
             .split(|ch: char| !ch.is_alphanumeric())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && seen.insert(s.to_lowercase()))
             .take(24)
             .map(|s| format!("\"{s}\"*"))
-            .collect::<Vec<_>>()
-            .join(" OR ");
-        if expr.is_empty() {
+            .collect::<Vec<_>>();
+        if terms.is_empty() {
             return Ok(vec![]);
         }
-        let mut stmt=self.conn.prepare("SELECT s.id FROM documents JOIN symbols s ON s.rowid=documents.rowid WHERE documents MATCH ? ORDER BY bm25(documents,8,5,2,3,1),s.id LIMIT 5000")?;
-        Ok(stmt
-            .query_map([expr], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+        // Restrict BM25 candidates before LIMIT. Path components are literal and
+        // case-sensitive, including '%' and '_', as in QuerySearch.under.
+        let prefix = args["path_prefix"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('/');
+        let kinds = args["kinds"]
+            .as_array()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let mut sql = String::from(
+            "SELECT s.id FROM documents JOIN symbols s ON s.rowid=documents.rowid
+            WHERE documents MATCH ?1
+            AND (?2='' OR s.file=?2 OR instr(s.file, ?2 || '/')=1)
+            AND (?3 IS NULL OR s.kind IN (SELECT value FROM json_each(?3)))",
+        );
+        let mut excluded = None;
+        if args["include_tests"] == false {
+            if legacy {
+                // Old symbols tables lack the per-declaration test flag.
+                let tests: Vec<_> = self
+                    .current
+                    .analysis
+                    .symbols
+                    .iter()
+                    .filter(|s| s.test)
+                    .map(|s| &s.id)
+                    .collect();
+                excluded = Some(serde_json::to_string(&tests)?);
+                sql.push_str(" AND s.id NOT IN (SELECT value FROM json_each(?4))");
+            } else {
+                sql.push_str(" AND s.test=0");
+            }
+        }
+        sql.push_str(" ORDER BY bm25(documents,8,5,2,3,1),s.id LIMIT 5000");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut fetch = |expr: &str| -> Result<Vec<String>> {
+            let mut binds = vec![Some(expr), Some(prefix), kinds.as_deref()];
+            if excluded.is_some() {
+                binds.push(excluded.as_deref());
+            }
+            Ok(stmt
+                .query_map(rusqlite::params_from_iter(binds), |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        };
+        let all = terms.join(" AND ");
+        let mut hits = fetch(&all)?;
+        if terms.len() > 1 && hits.len() < 200 {
+            let any = terms.join(" OR ");
+            let partial = fetch(&format!("({any}) NOT ({all})"))?;
+            hits.extend(partial.into_iter().take(5000 - hits.len()));
+        }
+        Ok(hits)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn search_fixture() -> Result<(Store, String)> {
+        let source = format!("{}reserve HTTPClient sha256Hash", " ".repeat(2000));
+        let path = "src/%_/XMLParser.java";
+        let scan = Scan {
+            files: vec![crate::files::Source {
+                path: path.into(),
+                text: source.clone(),
+                test: false,
+                sha256: digest(&source),
+            }],
+            hashes: Default::default(),
+            id: "snapshot".into(),
+            skipped: 0,
+            skipped_by_reason: Default::default(),
+            policy: "test".into(),
+            language: "en".into(),
+            vectors: false,
+        };
+        let graph: Snapshot = serde_json::from_value(json!({
+            "id":scan.id,"hashes":{},"analysis":{"sites":[],"relations":[],"limitations":[],
+            "symbols":[{"id":"target","kind":"method","name":"readCSV","signature":"p.XMLParser#readCSV(HTTPResponse)",
+                "file":path,"startLine":1,"endLine":1,"startByte":0,"endByte":source.len(),
+                "parent":"","test":false,"entry":false,"summary":"Returns JSONValue."}]}
+        }))?;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+        let image = Store::image(&scan, &graph, None, None, &pool, None)?;
+        let receipt = Receipt {
+            db: digest(&image),
+            snapshot: graph.id,
+            ..Receipt::default()
+        };
+        let store = Store::decode(image, &receipt)?;
+        store.conn.execute_batch("PRAGMA query_only=OFF;")?;
+        Ok((store, source))
+    }
+
+    #[test]
+    fn ranks_all_terms_before_partials_and_filters_before_the_candidate_cap() -> Result<()> {
+        let (store, _) = search_fixture()?;
+        store.conn.execute_batch("WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<5001)
+            INSERT INTO symbols(id,file,signature,kind,test)
+            SELECT 'decoy'||n, CASE n%3 WHEN 0 THEN 'src/a/A.java' ELSE 'src/%_/A.java' END,'',
+                CASE n%3 WHEN 1 THEN 'field' ELSE 'method' END, n%3=2 FROM seq;
+            INSERT INTO documents(rowid,name) SELECT rowid,'reserve' FROM symbols WHERE id!='target';")?;
+        let all = store.search("reserve", &json!({}))?;
+        assert_eq!(all.len(), 5000);
+        assert!(!all.iter().any(|id| id == "target"));
+        let mixed = store.search("reserve sha", &json!({}))?;
+        assert_eq!(mixed.len(), 5000);
+        assert_eq!(mixed[0], "target");
+        assert_eq!(mixed.iter().filter(|&id| id == "target").count(), 1);
+        let mut filters = json!({"path_prefix":"src/%_/","kinds":["method"],"include_tests":false});
+        assert_eq!(store.search("reserve", &filters)?, ["target"]);
+        filters["path_prefix"] = json!("src/%_/XMLParser.java");
+        assert_eq!(store.search("reserving", &filters)?, ["target"]);
+        filters["path_prefix"] = json!("src/%_/XML");
+        assert!(store.search("reserve", &filters)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn indexes_acronyms_numbers_and_deep_method_text_across_replacements() -> Result<()> {
+        let (store, source) = search_fixture()?;
+        assert_eq!(
+            split_identifiers("HTTPClient_sha256Hash_v2Api", false),
+            "HTTP Client_sha 256 Hash_v 2 Api"
+        );
+        let sym = &store.current.analysis.symbols[0];
+        for term in [
+            "parser",
+            "response",
+            "value",
+            "client",
+            "httpclient",
+            "256",
+            "hash",
+            "reserving",
+            "readcsv",
+        ] {
+            assert_eq!(store.search(term, &json!({}))?, ["target"], "{term}");
+        }
+        Store::document(&store.conn, 1, sym, &source, None, DocumentMode::Replace)?;
+        assert_eq!(store.search("hash", &json!({}))?, ["target"]);
+        store
+            .conn
+            .execute_batch("INSERT INTO documents(documents) VALUES('integrity-check')")?;
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_search_and_contentless_deletes_work_before_the_next_sync() -> Result<()> {
+        let (store, source) = search_fixture()?;
+        store.conn.execute_batch("PRAGMA user_version=0; ALTER TABLE symbols DROP COLUMN test;
+            DROP TABLE documents;
+            CREATE VIRTUAL TABLE documents USING fts5(name,signature,path,summary,body,content='',tokenize='unicode61');
+            INSERT INTO documents(rowid,name,signature,path,summary,body) VALUES
+            (1,'readCSV read CSV','p.XMLParser#readCSV(HTTPResponse)','src/%_/XMLParser.java','Returns JSONValue.','');")?;
+        assert!(!store.current_search_format()?);
+        let sym = &store.current.analysis.symbols[0];
+        Store::document(
+            &store.conn,
+            1,
+            sym,
+            &source,
+            None,
+            DocumentMode::LegacyReplace,
+        )?;
+        store
+            .conn
+            .execute_batch("INSERT INTO documents(documents) VALUES('integrity-check')")?;
+        assert_eq!(
+            store.search("readCSV", &json!({"include_tests":false}))?,
+            ["target"]
+        );
+        assert!(store.search("reserve", &json!({}))?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn reads_legacy_snapshots_and_bounds_compressed_graphs() {

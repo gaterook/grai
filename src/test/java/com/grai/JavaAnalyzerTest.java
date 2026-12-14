@@ -4,9 +4,13 @@ import com.grai.Model.Analysis;
 import com.grai.Model.Site;
 import com.grai.Model.Source;
 import com.grai.Model.Symbol;
+import com.sun.source.util.Trees;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Locale;
+import javax.tools.Diagnostic;
+import javax.tools.JavaFileObject;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -53,6 +57,65 @@ final class JavaAnalyzerTest {
     private static Site call(Analysis graph, String name) {
         return graph.sites().stream().filter(s -> s.op().equals("CALL") && name.equals(s.name()))
                 .findFirst().orElseThrow(() -> new AssertionError("Missing call to " + name + " from " + graph));
+    }
+
+    private record Problem(JavaFileObject source, long position, Diagnostic.Kind kind) implements Diagnostic<JavaFileObject> {
+        public Kind getKind() { return kind; }
+        public JavaFileObject getSource() { return source; }
+        public long getPosition() { return position; }
+        public long getStartPosition() { return position; }
+        public long getEndPosition() { return position; }
+        public long getLineNumber() { return NOPOS; }
+        public long getColumnNumber() { return NOPOS; }
+        public String getCode() { return ""; }
+        public String getMessage(Locale locale) { throw new AssertionError("Do not retain diagnostic text"); }
+    }
+
+    @Test void diagnosticsRespectFileAndHalfOpenSiteBoundaries() {
+        var problems = new JavaAnalyzer.Problems();
+        var a = new JavaCompilerSession.Input("a/X.java", "class X {}");
+        var b = new JavaCompilerSession.Input("b/X.java", "class X {}");
+        problems.report(new Problem(null, Diagnostic.NOPOS, Diagnostic.Kind.WARNING));
+        assertFalse(problems.hasUnlocatedError());
+        problems.report(new Problem(a, Diagnostic.NOPOS, Diagnostic.Kind.ERROR));
+        assertTrue(problems.at("a/X.java", 0, 3));
+        assertFalse(problems.at("b/X.java", 0, 3));
+        problems.report(new Problem(b, 5, Diagnostic.Kind.ERROR));
+        assertFalse(problems.at("b/X.java", 0, 5));
+        assertTrue(problems.at("b/X.java", 5, 7));
+        assertFalse(problems.at("b/X.java", 6, 9));
+    }
+
+    @Test void aParseErrorAloneDoesNotReportAttributionFailure() throws IOException {
+        var graph = run(input("Bad.java", "class Bad {} }"),
+                input("Good.java", "class Good { void run() { ok(); } void ok() {} }"));
+        assertTrue(graph.limitations().contains("java_parse_errors"));
+        assertFalse(graph.limitations().contains("java_attribution_errors"));
+        assertEquals("resolved", call(graph, "ok").resolution());
+    }
+
+    @Test void unlocatedCompilerErrorPreservesHealthyCallsAndRejectsErroneousTypes() throws IOException {
+        var source = input("Use.java", """
+                class Use {
+                    void healthy() {}
+                    Missing broken() { return null; }
+                    void run() { healthy(); broken(); }
+                }
+                """);
+        var problems = new JavaAnalyzer.Problems();
+        try (var compiler = new JavaCompilerSession()) {
+            var task = compiler.task(List.of(new JavaCompilerSession.Input(source.path(), source.text())), problems);
+            var unit = task.parse().iterator().next();
+            task.analyze();
+            problems.report(new Problem(null, Diagnostic.NOPOS, Diagnostic.Kind.ERROR));
+            var facts = new JavaFacts();
+            new JavaScan(task, Trees.instance(task), unit, source, facts, true, problems).scan(unit, null);
+            var graph = facts.finish();
+            assertEquals("resolved", call(graph, "healthy").resolution());
+            assertEquals(named(graph, "Use#healthy()").id(), call(graph, "healthy").target());
+            assertEquals("unresolved", call(graph, "broken").resolution());
+            assertNull(call(graph, "broken").target());
+        }
     }
 
     @Test void unicodeRangesHierarchyAndDistinctUses() throws IOException {
@@ -115,6 +178,35 @@ final class JavaAnalyzerTest {
         assertEquals("constant",named(graph,"X#MAX").kind());
         assertEquals(2, graph.sites().stream().filter(s -> s.op().equals("CALL") && s.name().equals("init")).count());
         assertEquals(2, graph.sites().stream().filter(s -> s.name().equals("counter")).count());
+    }
+
+    @Test void frameworkMarkersDistinguishRestEndpointsFromClientCallsWithoutAClasspath() throws IOException {
+        var graph = run(input("Api.java", """
+                import jakarta.ws.rs.*;
+                import retrofit2.http.GET;
+                import javax.ws.rs.DELETE;
+                import net.jqwik.api.Property;
+                interface Api {
+                    @POST void create();
+                    @DELETE void remove();
+                    @jakarta.ws.rs.GET void read();
+                    @MessageMapping("NEVER_PRINT") void receive();
+                    @QueryMapping void query();
+                    @GET("NEVER_PRINT") void request();
+                    @retrofit2.http.POST("NEVER_PRINT") void send();
+                    @Property void check();
+                    @other.Property void property();
+                }
+                """));
+        for (String method : List.of("create", "remove", "read", "receive", "query", "check")) {
+            assertTrue(named(graph, "Api#" + method + "()").entry(), method);
+        }
+        for (String method : List.of("request", "send", "property")) {
+            assertFalse(named(graph, "Api#" + method + "()").entry(), method);
+        }
+        assertTrue(named(graph, "Api#check()").test());
+        assertFalse(named(graph, "Api#property()").test());
+        assertFalse(graph.toString().contains("NEVER_PRINT"));
     }
 
     @Test void noToolClasspathOrLiteralLeaks() throws IOException {

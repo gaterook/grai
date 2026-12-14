@@ -2,7 +2,7 @@
 //! exact text ranges in the card and carries source-relative citations only.
 use super::{code, link};
 use crate::{
-    enrich::{Description, eligible},
+    enrich::{Description, eligible, resolved_calls},
     files::{Source, digest},
     store::{Site, Snapshot, Symbol},
 };
@@ -173,26 +173,10 @@ impl Card<'_> {
         let mut calls = Vec::new();
         let mut explained = HashMap::new();
         let mut seen = HashSet::new();
-        for group in sites.chunk_by(|a, b| a.start_byte == b.start_byte) {
-            let [p] = group else { continue };
-            let Some(target) = p.target.as_deref().and_then(|id| self.all.get(id)) else {
-                continue;
-            };
-            if p.resolution != "resolved"
-                || p.candidates.len() > 1
-                || p.candidates.first().is_some_and(|id| id != &target.id)
-            {
-                continue;
-            }
-            if desc.is_some_and(|d| d.links.contains_key(&p.start_byte)) {
-                let offset = p
-                    .start_byte
-                    .checked_sub(s.start_byte)
-                    .context("Invalid call offset")?;
-                explained.insert(
-                    format!("s{offset}"),
-                    target_label(self.source, target, self.all),
-                );
+        for call in resolved_calls(s, sites, self.all) {
+            let target = call.target;
+            if desc.is_some_and(|d| d.links.contains_key(&call.key())) {
+                explained.insert(call.site_id(s), target_label(self.source, target, self.all));
             } else if calls.len() < 3
                 && target.id != s.id
                 && eligible(target)

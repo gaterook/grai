@@ -320,6 +320,7 @@ class Enrichment(unittest.TestCase):
             link, = task["links"]
             self.assertEqual((link["target"], link["line"], link["start_byte"]),
                              (RATE, 4, SOURCE.encode().index(b"rate()")))
+            self.assertEqual(link["site_id"], f's{link["start_byte"] - task["start_byte"]}')
 
     def test_rejected_batch_never_commits_a_valid_prefix(self):
         with self.server() as call:
@@ -348,6 +349,7 @@ class Enrichment(unittest.TestCase):
 
     def test_large_graph_bytes_survive_enrichment_and_restart(self):
         # Keep the graph large enough for compression without a large filesystem fixture.
+        self.source.write_text(SOURCE.replace("return rate();", "return new Invoice().rate();"))
         self.source.with_name("Work.java").write_text(
             "package demo; class Work { int v; void many() {\n" + "v++;\n" * 6500 + "} }\n")
 
@@ -364,8 +366,9 @@ class Enrichment(unittest.TestCase):
         with self.server(readonly=True) as call:
             symbol, = call("get_symbol", symbol=TOTAL)["results"]
             self.assertEqual(symbol["derived_summary"], SUMMARY)
-            edge, = call("get_calls", symbol=TOTAL, direction="out")["results"]
-            self.assertEqual(edge["derived_rationale"], REASON)
+            edges = call("get_calls", symbol=TOTAL, direction="out")["results"]
+            self.assertEqual([edge["derived_rationale"] for edge in edges], [REASON, REASON])
+            self.assertEqual([edge["operation"] for edge in edges], ["CONSTRUCT", "CALL"])
             self.assertFalse(call("grai_tasks", symbol=TOTAL)["tasks"])
             self.assertEqual(call("index_status")["enrichment"]["completed"], 1)
 
@@ -396,6 +399,58 @@ class Enrichment(unittest.TestCase):
             before = self.artifacts()
             self.assertEqual(call("grai_index", confirm=True)["maps_written"], 0)
             self.assertEqual(self.artifacts(), before)
+
+    def test_chain_links_bind_to_spans_after_relocation_recovery_and_rebuild(self):
+        chain = SOURCE.replace("return rate();", "return prepare().rate();").replace(
+            "int rate()", "Invoice prepare() { return this; }\n    @Test int rate()") + "@interface Test {}\n"
+        self.source.write_text(chain)
+        prepare = "demo.Invoice#prepare()"
+        reason = "Normalizes billing inputs."
+
+        def verify(call):
+            edges = call("get_calls", symbol=TOTAL, direction="out")["results"]
+            self.assertEqual([(e["target"], e["derived_rationale"]) for e in edges],
+                             [(prepare, reason), (RATE, REASON)])
+            start = self.source.read_bytes().index(b"prepare().rate()")
+            self.assertEqual([e["span"] for e in edges],
+                             [[start, start + len(code)] for code in (b"prepare()", b"prepare().rate()")])
+            for query, edge in zip(("normalizes", "statutory"), edges):
+                hit, = call("locate", mode="behavior", query=query)["results"]
+                self.assertEqual(hit["match_target"], edge["target"])
+                self.assertEqual([hit["match_site"], hit["match_site_end"]], edge["span"])
+            visible, = call("locate", mode="behavior", query="normalizes", include_tests=False)["results"]
+            self.assertEqual(visible["match_target"], prepare)
+            self.assertFalse(call("locate", mode="behavior", query="statutory", include_tests=False)["results"])
+            body = self.card.read_text()
+            self.assertIn(f"`Invoice.prepare()` — {reason}", body)
+            self.assertIn(f"`Invoice.rate()` — {REASON}", body)
+
+        with self.server() as call:
+            task, = call("grai_tasks", symbol=TOTAL)["tasks"]
+            inner, outer = task["links"]
+            self.assertEqual(inner["start_byte"], outer["start_byte"])
+            for link in (inner, outer):
+                self.assertEqual(link["site_id"],
+                                 f's{link["start_byte"] - task["start_byte"]}_{link["end_byte"] - task["start_byte"]}')
+            packet = self.batch(call, TOTAL)
+            facts = packet["items"][0]["facts"]
+            facts[1]["text"] = reason
+            for invalid in (inner["site_id"].split("_")[0], inner["site_id"] + "0", outer["site_id"]):
+                facts[1]["sites"] = [invalid]
+                call("grai_submit", reject=True, **packet)
+            facts[1]["sites"] = [inner["site_id"]]
+            self.assertEqual(call("grai_submit", **packet)["enrichment"]["links"], 2)
+            verify(call)
+            self.source.write_text("// €\n" + chain)
+            self.assertEqual(call("grai_index", confirm=True)["enrichment"]["links"], 2)
+            verify(call)
+        self.db.unlink()
+        with self.server() as recovered:
+            verify(recovered)
+        subprocess.run([BIN, "--repo", self.root, "rebuild"], env=self.env, capture_output=True,
+                       cwd=self.home, check=True, timeout=45)
+        with self.server(readonly=True) as rebuilt:
+            verify(rebuilt)
 
     def test_repeated_calls_share_one_explanation_and_restore_distinct_sites(self):
         self.source.write_text(SOURCE.replace("return rate();", "return rate() + rate();"))

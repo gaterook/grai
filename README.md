@@ -1,6 +1,6 @@
 # GRAI for Java
 
-GRAI 0.3.5 helps Codex and Claude find Java declarations, trace callers and identify tests worth running. The **Rust MCP server** handles selection, storage, local behavior and full-text search, description jobs and validation. A local Java worker parses sources, resolves references and answers graph queries. Keep a JDK installed for navigation as well as indexing. It stores a searchable graph under `~/.grai/db/` and Markdown maps in `.grai/src/`. Your signed-in assistant can add descriptions with source references. GRAI needs no separate account or model API key.
+GRAI 0.3.6 helps Codex and Claude find Java declarations, trace callers and identify tests worth running. The **Rust MCP server** handles selection, storage, local behavior and full-text search, description jobs and validation. A local Java worker parses sources, resolves references and answers graph queries. Keep a JDK installed for navigation as well as indexing. It stores a searchable graph under `~/.grai/db/` and Markdown maps in `.grai/src/`. Your signed-in assistant can add descriptions with source references. GRAI needs no separate account or model API key.
 
 ## Install
 
@@ -73,7 +73,9 @@ For a measured run on 9,238 indexed Java files from Spring Framework, see [large
 
 ### What uses your subscription
 
-Local indexing makes no remote model requests. The Codex analysis skill automatically continues with [enrichment](ENRICHMENT.md) unless you request structure only. On an interactive MCP session shared by native workers, the assistant can reserve up to 100 tasks. Up to five workers read just their own evidence and submit groups of up to five directly to GRAI. Each worker gets more work as soon as it finishes a group. The coordinator receives counts, without source excerpts or drafts. Rust verifies the evidence and serializes each group's publication. Completed groups survive an interruption. Use `$grai:enrich` to resume pending work. The original single-page protocol remains available for up to 25 tasks. Workers use the newest stable small model the host offers in the selected family, starting with Codex `gpt-6-luna` or Claude `claude-haiku-5-5`. When the host cannot confirm a suitable model, the queue stays pending. MCP checks the declared family and minimum generation. The host controls the actual model. The host's usage limits and data policies apply. Source excerpts may reach the host's model.
+Local indexing makes no remote model requests. The Codex analysis skill continues with [enrichment](ENRICHMENT.md) unless you request structure only. A direct run on a shared interactive MCP session assigns one pending Java file to each of up to five workers. The same worker reads the entire file in order, up to 3,000 lines at a time. It saves descriptions in groups of up to 25 declarations. The coordinator receives counts only. Completed groups survive interruptions. Use `$grai:enrich` to resume pending work.
+
+**Sharing source with the host.** A direct file assignment can send the whole eligible file to the host model, including comments and code outside a selected symbol. Exclude private files before indexing. The host's usage limits and data policies apply. Workers use the newest stable small model the host offers in the selected family, starting with Codex `gpt-6-luna` or Claude `claude-haiku-5-5`. When the host cannot confirm a suitable model, the queue stays pending. MCP checks the declared family and minimum generation. The host controls the actual model.
 
 Check `index_status.enrichment` for eligible, completed and pending declarations and saved link explanations. A watcher can invalidate descriptions when evidence changes. It cannot initiate another model turn. Resume in chat when ready. Use generated text as a search aid. Verify important claims against source, especially statements about runtime behavior.
 
@@ -217,7 +219,7 @@ Project settings cannot grant write access, enable build execution or authorize 
 
 ### Refresh and recovery
 
-* An approved watcher checks saved changes about every five seconds while connected. Content hashes detect edits, branch changes, renames and deletions even if timestamps stay the same. Unsaved buffers remain invisible. A commit with identical source inputs needs no graph rebuild.
+* An approved watcher checks saved changes about every five seconds while connected. Every graph read rechecks the policy, directory entries and file metadata. For up to 30 seconds, the server can reuse verified source and database contents when identity, size, modification and change timestamps still match. It falls back to hashing on changes or coarse change timestamps. Source excerpts, status and writes use fresh reads. Unsaved buffers remain invisible. A commit with identical source inputs needs no graph rebuild.
 * Changed inputs trigger a fresh Java analysis across the selected project. GRAI writes only changed maps, removes obsolete verified cards and reuses descriptions whose evidence remains valid. Run `query impact '{"base":"previous","max_tokens":8000}'` to compare the last two local graph snapshots. A rebuild, an exclusion change or skipped files can remove the previous snapshot.
 * A successful standalone `analyze`, `index`, working-tree `sync` or `rebuild` clears the stored watch approval. A policy change also pauses automatic refresh. Use a new approved `grai_analyze` selection to resume watching.
 * Keep personal notes outside generated cards, for example in `.grai/notes/`. A conflicting edit stops publication. An explicit `export --markdown` keeps the edited card and puts the generated alternative in `.grai/conflicts/`. Preserve the edited card separately and move it aside before retrying. Each file is replaced atomically, then the receipt is saved last. Readers of raw Markdown can briefly see mixed generations.
@@ -225,7 +227,7 @@ Project settings cannot grant write access, enable build execution or authorize 
 
 ## MCP contract
 
-The two desktop packages start `grai serve --interactive --multi --threads 5 --setup --watch`, equivalent to `grai mcp`. They expose **15 tools** plus the `grai_analyze` and `grai_enrich` prompts. The first connection starts with no project. Closing the client stops the server and its watchers.
+The two desktop packages start `grai serve --interactive --multi --threads 5 --setup --watch`, equivalent to `grai mcp`. They expose **16 tools** plus the `grai_analyze` and `grai_enrich` prompts. The first connection starts with no project. Closing the client stops the server and its watchers.
 
 Use `grai_projects` to see up to five approved projects. Each project has its own database, maps, queue, watch permission and random `project_id`. Verify the full `project_path` using `index_status` with that ID. Without arguments, status defaults to the most recently opened project. Include that project's ID with **every query, refresh, description batch and close request**. Reopening a project replaces its ID. Old cursors and draft batches expire. A failed selection leaves the other projects open. A sixth selection requires closing one first.
 
@@ -247,11 +249,16 @@ For automatic selection, pass the chat's physical working directory in `workspac
 | `outline` | `{"target":"shop.Checkout"}` | Packages, files, types and members |
 | `get_symbol` | `{"symbol":"reserve"}` | Declaration or disambiguation choices |
 | `get_calls` | `{"symbol":"reserve","direction":"in","depth":2}` | Callers and use sites |
+| `get_hierarchy` | `{"symbol":"shop.Checkout","direction":"out","depth":2}` | Ancestors (`out`), subtypes and overrides (`in`) or both. Filter `kinds` by `EXTENDS`, `IMPLEMENTS` or `OVERRIDES`. |
 | `find_path` | `{"from":"buy","to":"reserve","expand_dispatch":true}` | Bounded paths with possible dispatch marked |
 | `impact` | `{"symbol":"reserve","base":"previous"}` | Affected callers, entry points and candidate tests |
 | `get_source` | Copy `source_id`, `snapshot` and `source_sha256` from a result | Verified declaration with up to 20 optional context lines |
 
-A fixed, read-only `grai serve --repo /absolute/project` offers **ten tools**. It omits selection, close, index and submission. Add `--setup` to enable confirmed indexing and submissions, and `--watch` to allow refreshes. Fixed servers omit project IDs. For headless interactive use, the operator can supply repeated `--allow-root /absolute/project` options at launch. These replace the native dialog with an exclusive list of exact directory identities. A subdirectory or a replacement folder does not inherit the grant.
+For a batch of up to ten distinct declarations, call `get_source` with one `snapshot` and `items` such as `[{"source_id":"<first>","source_sha256":"<hash>"},{"source_id":"<second>","source_sha256":"<hash>","context_lines":2}]`. Rust reads and verifies each requested file once per call. A bad reference or changed file rejects the batch. Follow the cursor with the original request and use `chunk_offset_bytes` within each declaration to reassemble split text.
+
+`search` considers whole names, identifier parts, initials and full-text relevance. It applies file and test filters before limiting full-text hits. Run `grai sync` or approve a new analysis to upgrade an older lexical index. Reopening an unchanged graph preserves its prior Java analysis.
+
+A fixed, read-only `grai serve --repo /absolute/project` offers **eleven tools**. It omits selection, close, index and submission. Add `--setup` to enable confirmed indexing and submissions, and `--watch` to allow refreshes. Fixed servers omit project IDs. For headless interactive use, the operator can supply repeated `--allow-root /absolute/project` options at launch. These replace the native dialog with an exclusive list of exact directory identities. A subdirectory or a replacement folder does not inherit the grant.
 
 Read full schemas via `tools/list`. To continue graph results, repeat the original query with its returned `cursor` within 15 minutes. A changed answer or selection requires restarting the query. A `limit` caps candidates before pagination. If `truncated` is true without a cursor, narrow the query or raise its limit. The soft `max_tokens` range is 200–8,000 with a default of 4,000 for `locate` and 1,500 for the other graph queries. GRAI estimates three bytes per token with a minimum of 1,536 bytes for evidence. Exact counts depend on the host. Lines are one-based. UTF-8 byte ranges start at zero and exclude the end position.
 

@@ -11,7 +11,6 @@ import com.grai.QueryGraph.Budget;
 import com.grai.QueryGraph.Edge;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayDeque;
@@ -56,6 +55,7 @@ final class Queries {
             case "locate" -> QueryLocate.run(graph, in, out, reader, search, behavior);
             case "get_symbol" -> describe(in, out);
             case "get_calls" -> calls(in, out);
+            case "get_hierarchy" -> hierarchy(in, out);
             case "get_source" -> source(in, out);
             case "outline" -> QuerySearch.outline(graph, in, out);
             case "find_path" -> paths(in, out);
@@ -100,7 +100,9 @@ final class Queries {
             JsonArray options = new JsonArray();
             matches.stream().limit(5).forEach(symbol -> options.add(graph.staticSymbol(symbol)));
             value.add("candidates", options);
-            truncated = matches.size() > 5;
+            value.addProperty("total_candidates", matches.size());
+            value.addProperty("hint", "Retry with a candidate id or a unique full signature. Use search with path_prefix or kinds to narrow the candidates.");
+            truncated = matches.size() > options.size();
         }
 
         boolean add(JsonObject row, int limit) {
@@ -216,6 +218,46 @@ final class Queries {
         }
     }
 
+    private record Branch(String id, int depth, String direction) {}
+
+    private void hierarchy(QueryInput in, Reply out) {
+        Symbol root = out.resolve(graph, in.str("symbol", ""));
+        if (root == null) return;
+        String direction = in.str("direction", "both");
+        int depth = in.num("depth", 1);
+        int limit = in.num("limit", 30);
+        Set<String> kinds = in.kinds();
+        boolean tests = in.bool("include_tests", true);
+        out.value.addProperty("root_id", root.id());
+        out.value.addProperty("depth", depth);
+        out.value.addProperty("direction", direction);
+        // A diamond contributes one result for each declaration at its shortest distance.
+        // Only the root may follow both directions, so siblings are never descendants.
+        Set<String> seen = new HashSet<>();
+        ArrayDeque<Branch> queue = new ArrayDeque<>();
+        seen.add(root.id());
+        queue.add(new Branch(root.id(), 0, direction));
+        while (!queue.isEmpty()) {
+            Branch branch = queue.remove();
+            for (var relation : graph.relations.getOrDefault(branch.id(), List.of())) {
+                if (!out.budget.take()) return;
+                if (!kinds.isEmpty() && !kinds.contains(relation.kind())) continue;
+                boolean incoming = relation.to().equals(branch.id());
+                String way = incoming ? "in" : "out";
+                if (!branch.direction().equals("both") && !branch.direction().equals(way)) continue;
+                Symbol next = graph.symbols.get(incoming ? relation.from() : relation.to());
+                if ((!tests && next.test()) || !seen.add(next.id())) continue;
+                JsonObject row = graph.staticSymbol(next);
+                row.addProperty("relation", relation.kind());
+                row.addProperty("direction", way);
+                row.addProperty("via_id", branch.id());
+                row.addProperty("depth", branch.depth() + 1);
+                if (!out.add(row, limit)) return;
+                if (branch.depth() + 1 < depth) queue.add(new Branch(next.id(), branch.depth() + 1, way));
+            }
+        }
+    }
+
     private record Route(Symbol tip, List<Edge> edges) {}
 
     private void paths(QueryInput in, Reply out) {
@@ -267,57 +309,29 @@ final class Queries {
         }
     }
 
+    // Resolve all references before returning any metadata. Only the native host
+    // reads project files and verifies their current bytes for get_source.
     private void source(QueryInput in, Reply out) {
-        Symbol s = graph.symbols.get(in.str("source_id", ""));
-        if (s == null || !graph.snapshot.id().equals(in.str("snapshot", ""))) {
+        if (!graph.snapshot.id().equals(in.str("snapshot", ""))) {
             out.error("source_unavailable");
             return;
         }
-        String expected = graph.snapshot.hashes().get(s.file());
-        if (!in.str("source_sha256", "").equals(expected)) {
-            out.error("source_changed");
-            return;
-        }
-        byte[] bytes;
-        try {
-            bytes = reader.read(s.file());
-        } catch (IOException ex) {
-            out.error("source_unavailable");
-            return;
-        }
-        if (bytes == null || !sha256(bytes).equals(expected)) {
-            out.error("source_changed");
-            return;
-        }
-        int lo = s.startByte(), hi = s.endByte();
-        if (lo < 0 || hi <= lo || hi > bytes.length) {
-            out.error("source_unavailable");
-            return;
-        }
-        int context = in.num("context_lines", 0);
-        int first = s.startLine(), last = s.endLine();
-        if (context != 0) {
-            while (lo > 0 && bytes[lo - 1] != '\n' && bytes[lo - 1] != '\r') lo--;
-            while (hi < bytes.length && bytes[hi] != '\r' && bytes[hi] != '\n') hi++;
-            for (int i = 0; i < context; i++) {
-                if (lo > 0) {
-                    lo--;
-                    if (bytes[lo] == '\n' && lo > 0 && bytes[lo - 1] == '\r') lo--;
-                    while (lo > 0 && bytes[lo - 1] != '\n' && bytes[lo - 1] != '\r') lo--;
-                    first--;
-                }
-                if (hi < bytes.length) {
-                    if (bytes[hi++] == '\r' && hi < bytes.length && bytes[hi] == '\n') hi++;
-                    if (hi < bytes.length) last++;
-                    while (hi < bytes.length && bytes[hi] != '\r' && bytes[hi] != '\n') hi++;
-                }
+        var rows = new JsonArray();
+        for (var ref : in.sources()) {
+            Symbol s = graph.symbols.get(ref.id());
+            if (s == null) {
+                out.error("source_unavailable");
+                return;
             }
+            if (!ref.hash().equals(graph.snapshot.hashes().get(s.file()))) {
+                out.error("source_changed");
+                return;
+            }
+            JsonObject row = graph.staticSymbol(s);
+            row.addProperty("context_lines", ref.context());
+            rows.add(row);
         }
-        JsonObject item = graph.staticSymbol(s);
-        item.addProperty("excerpt_start_line", first);
-        item.addProperty("excerpt_end_line", last);
-        item.addProperty("source", new String(bytes, lo, hi - lo, StandardCharsets.UTF_8));
-        out.rows.add(item);
+        out.rows.addAll(rows);
     }
 
     static String sha256(byte[] bytes) {

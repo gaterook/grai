@@ -8,6 +8,7 @@ import com.google.gson.JsonPrimitive;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /** Shared argument contract for the CLI and both MCP bundles. */
@@ -18,18 +19,55 @@ final class QueryInput {
     private static final List<String> RESOLUTIONS = List.of("resolved", "inferred", "ambiguous", "unresolved");
     private final JsonObject args;
 
+    /** Public error fields must come from our schema or literals, never arbitrary input. */
+    static final class Invalid extends IllegalArgumentException {
+        final String field;
+        final String expected;
+
+        Invalid(String field, String expected) {
+            this.field = field;
+            this.expected = expected;
+        }
+    }
+
+    private static String expected(JsonObject rule) {
+        if (rule.has("enum")) return "one of " + rule.get("enum");
+        String type = rule.get("type").getAsString();
+        return switch (type) {
+            case "string" -> "nonblank string up to " + rule.get("maxLength") + " characters without NUL";
+            case "integer" -> "integer " + rule.get("minimum") + ".." + rule.get("maximum");
+            case "array" -> rule.get("minItems") + ".." + rule.get("maxItems")
+                    + " unique items, each " + expected(rule.getAsJsonObject("items"));
+            default -> type;
+        };
+    }
+
     QueryInput(String tool, JsonObject args) {
+        if (args == null) throw new Invalid("arguments", "object");
         this.args = args;
-        JsonObject schema = schema(tool);
+        validate(args, schema(tool), true);
+        if (tool.equals("get_source")) {
+            if (args.has("items")) {
+                if (args.has("source_id") || args.has("source_sha256") || args.has("context_lines")) {
+                    throw new Invalid("items", "put source_id, source_sha256 and any context_lines inside each item");
+                }
+            } else if (!args.has("source_id") || !args.has("source_sha256")) {
+                throw new Invalid("arguments", "source_id and source_sha256, or items");
+            }
+        }
+    }
+
+    private static void validate(JsonObject args, JsonObject schema, boolean topLevel) {
+        JsonObject properties = schema.getAsJsonObject("properties");
         for (JsonElement key : schema.getAsJsonArray("required")) {
-            if (!args.has(key.getAsString())) throw new IllegalArgumentException("Missing " + key.getAsString());
+            String name = key.getAsString();
+            if (!args.has(name)) throw new Invalid(name, "required " + expected(properties.getAsJsonObject(name)));
         }
         for (String key : args.keySet()) {
-            if (key.equals("max_tokens") || key.equals("cursor")) continue; // handled by the response pager
-            JsonObject rule = schema.getAsJsonObject("properties").getAsJsonObject(key);
-            if (rule == null || !accepts(rule, args.get(key))) {
-                throw new IllegalArgumentException("Invalid argument for " + tool + ". Check the tool schema.");
-            }
+            if (topLevel && (key.equals("max_tokens") || key.equals("cursor"))) continue; // handled by the response pager
+            JsonObject rule = properties.getAsJsonObject(key);
+            if (rule == null) throw new Invalid("arguments", "only fields in the tool schema");
+            if (!accepts(rule, args.get(key))) throw new Invalid(key, expected(rule));
         }
     }
 
@@ -41,7 +79,13 @@ final class QueryInput {
             if (array.size() < rule.get("minItems").getAsInt() || array.size() > rule.get("maxItems").getAsInt()) return false;
             Set<String> seen = new HashSet<>();
             for (var item : array) {
-                if (!accepts(items, item) || !seen.add(item.getAsString().strip())) return false;
+                if (items.has("properties")) {
+                    if (!item.isJsonObject()) return false;
+                    validate(item.getAsJsonObject(), items, false);
+                    if (!seen.add(item.getAsJsonObject().get("source_id").getAsString().strip())) {
+                        throw new Invalid("items", "distinct source_id values");
+                    }
+                } else if (!accepts(items, item) || !seen.add(item.getAsString().strip())) return false;
             }
             return true;
         }
@@ -61,6 +105,18 @@ final class QueryInput {
     String str(String key, String fallback) { return args.has(key) ? args.get(key).getAsString().strip() : fallback; }
     boolean bool(String key, boolean fallback) { return args.has(key) ? args.get(key).getAsBoolean() : fallback; }
     int num(String key, int fallback) { return args.has(key) ? args.get(key).getAsInt() : fallback; }
+    record SourceRef(String id, String hash, int context) {
+        private static SourceRef from(JsonObject item) {
+            return new SourceRef(item.get("source_id").getAsString().strip(), item.get("source_sha256").getAsString().strip(),
+                    item.has("context_lines") ? item.get("context_lines").getAsInt() : 0);
+        }
+    }
+
+    List<SourceRef> sources() {
+        if (!args.has("items")) return List.of(SourceRef.from(args));
+        return args.getAsJsonArray("items").asList().stream().map(item -> SourceRef.from(item.getAsJsonObject())).toList();
+    }
+
     Set<String> kinds() {
         Set<String> choices = new HashSet<>();
         if (args.has("kinds")) for (var value : args.getAsJsonArray("kinds")) choices.add(value.getAsString());
@@ -122,6 +178,18 @@ final class QueryInput {
                     p.add("limit", integer(1, 100, 30));
                 }
             }
+            case "get_hierarchy" -> {
+                required.add("symbol");
+                p.add("symbol", symbol);
+                var direction = enumeration(List.of("in", "out", "both"));
+                direction.addProperty("default", "both");
+                direction.addProperty("description", "Use in for subtypes, implementations and overriding methods, out for ancestors, or both for independent traversals.");
+                p.add("direction", direction);
+                p.add("kinds", choices(List.of("EXTENDS", "IMPLEMENTS", "OVERRIDES")));
+                p.add("include_tests", flag("Traverse and return test declarations. Enabled by default."));
+                p.add("depth", integer(1, 8, 1));
+                p.add("limit", integer(1, 100, 30));
+            }
             case "find_path" -> {
                 required.add("from");
                 required.add("to");
@@ -147,11 +215,33 @@ final class QueryInput {
                 p.add("limit", integer(1, 100, 30));
             }
             case "get_source" -> {
-                for (String key : List.of("source_id", "snapshot", "source_sha256")) {
-                    required.add(key);
-                    p.add(key, text("Use the " + key + " from a recent query result."));
-                }
-                p.add("context_lines", integer(0, 20, 0));
+                required.add("snapshot");
+                p.add("snapshot", text("Snapshot shared by all source references."));
+                var keys = List.of("source_id", "source_sha256");
+                var fields = new JsonObject();
+                for (String key : keys) fields.add(key, text("Use the " + key + " from a recent query result."));
+                var context = integer(0, 20, 0);
+                context.remove("default"); // Do not auto-fill a top-level value for batch requests.
+                context.addProperty("description", "Extra lines on each side. Defaults to zero.");
+                fields.add("context_lines", context);
+                fields.entrySet().forEach(e -> p.add(e.getKey(), e.getValue()));
+                var item = new JsonObject();
+                item.addProperty("type", "object");
+                item.addProperty("additionalProperties", false);
+                item.add("properties", fields);
+                item.add("required", JSON.toJsonTree(keys));
+                var batch = new JsonObject();
+                batch.addProperty("type", "array");
+                batch.addProperty("description", "Use distinct source IDs. One invalid reference rejects the whole batch.");
+                batch.addProperty("minItems", 1);
+                batch.addProperty("maxItems", 10);
+                batch.addProperty("uniqueItems", true);
+                batch.add("items", item);
+                p.add("items", batch);
+                schema.add("if", JSON.toJsonTree(Map.of("required", List.of("items"))));
+                schema.add("then", JSON.toJsonTree(Map.of("properties", Map.of(
+                        "source_id", false, "source_sha256", false, "context_lines", false))));
+                schema.add("else", JSON.toJsonTree(Map.of("required", keys)));
             }
             default -> throw new IllegalArgumentException("Unknown query tool.");
         }

@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""Exercise direct, file-scoped workers against real MCP sessions in disposable homes."""
+
+import unittest
+
+import direct
+import enrichment
+
+
+EXTRA = "src/Extra.java"
+FILE_RUN = dict(direct=True, generating=True, compact=True, workers=5, host="codex", model="gpt-6-luna")
+
+
+class FileWorkers(unittest.TestCase):
+    setUp = direct.Direct.setUp
+    server = direct.Direct.server
+    check_database = direct.Direct.check_database
+    artifacts = direct.Direct.artifacts
+
+    def dispatch(self, call, **options):
+        params = dict(FILE_RUN, **options)
+        page = call("grai_tasks", **params)
+        self.assertEqual(page["group_by"], "file")
+        self.assertFalse({"tasks", "file_context", "source", "refs"} & page.keys())
+        self.assertNotIn(b"return rate();", direct.payload(page))
+        groups = page["assignments"]
+        self.assertLessEqual(len(groups), params["workers"])
+        self.assertEqual(min(page["files_assigned"], params["workers"]), len(groups))
+        self.assertEqual(len({g["assignment"] for g in groups}), len(groups))
+        for group in groups:
+            self.assertEqual(set(group), {"assignment", "count"})
+            self.assertRegex(group["assignment"], r"^[a-f0-9]{32}$")
+            self.assertIn(group["count"], range(1, 26))
+        return page
+
+    def read(self, call, token, *, reuse=False, **options):
+        reply = call("grai_tasks", assignment=token, **options)
+        self.assertEqual(reply["language"], "en")
+        self.assertIn("grai_submit", reply["writing_rules"])
+        context = reply["file_context"]
+        path = context["file"]
+        self.assertIn(path, (EXTRA, enrichment.FILE))
+        # read_text() would normalize CRLF and mask broken byte boundaries.
+        lines = (self.root / path).read_bytes().decode("utf-8").splitlines(keepends=True)
+        part = context["part"]
+        self.assertEqual(context["parts"], (len(lines) + 2999) // 3000)
+        self.assertIn(part, range(1, context["parts"] + 1))
+        start = (part - 1) * 3000
+        end = min(len(lines), start + 3000)
+        self.assertEqual((context["start_line"], context["end_line"]), (start + 1, end))
+        if reuse:
+            self.assertTrue(context["reuse"])
+            self.assertNotIn("source", context)
+        else:
+            self.assertEqual(context["source"], "".join(lines[start:end]))
+        self.assertLessEqual(len(reply["tasks"]), 25)
+        for task in reply["tasks"]:
+            self.assertEqual(task["file"], path)
+            self.assertRegex(task["ref"], r"^[a-f0-9]{12}$")
+            self.assertFalse({"source", "id", "fingerprint", "source_sha256"} & task.keys())
+            self.assertIsInstance(task["links"], list)
+            self.assertLessEqual(task["start_line"], task["end_line"])
+            self.assertIn(task["end_line"], range(1, end + 1))
+        return reply
+
+    def save(self, call, token, reply):
+        self.assertTrue(reply["tasks"])
+        items = [direct.draft(task) for task in reply["tasks"]]
+        receipt = call("grai_submit", assignment=token, confirm=True, items=items)
+        self.assertEqual((receipt["accepted"], receipt["saved"]), (len(items), len(items)))
+        return receipt
+
+    def test_default_dispatch_assigns_each_complete_file_to_just_one_worker(self):
+        expected = {
+            enrichment.FILE: {"demo.Invoice", enrichment.DUE, enrichment.RATE, enrichment.TOTAL},
+            EXTRA: {"demo.Extra", "demo.Extra#run()"},
+        }
+        with self.server() as call:
+            page = self.dispatch(call)
+            self.assertEqual(page["assigned"], 6)
+            self.assertEqual(len(page["assignments"]), 2)
+            for group in reversed(page["assignments"]):
+                token = group["assignment"]
+                reply = self.read(call, token)
+                path = reply["file_context"]["file"]
+                signatures = expected.pop(path)
+                self.assertEqual(group["count"], len(signatures))
+                self.assertCountEqual([t["signature"] for t in reply["tasks"]], signatures)
+                saved = self.save(call, token, reply)
+                self.assertNotIn("next_assignment", saved)
+                self.assertEqual(saved["worker_saved"], len(signatures))
+                replay = call("grai_tasks", assignment=token)
+                self.assertTrue(replay["already_saved"])
+                self.assertEqual(replay["tasks"], [])
+                self.assertNotIn("file_context", replay)
+            self.assertFalse(expected)
+            status = call("index_status")["enrichment"]
+            self.assertEqual((status["pending"], status["links"]), (0, 1))
+            empty = self.dispatch(call)
+            self.assertEqual((empty["assigned"], empty["assignments"]), (0, []))
+
+    def methods(self, count):
+        body = "".join(f"    int amount{i}() {{ return {i}; }}\n" for i in range(count))
+        (self.root / EXTRA).write_text("package demo; class Extra {\n" + body + "}\n")
+        return {"demo.Extra"} | {f"demo.Extra#amount{i}()" for i in range(count)}
+
+    def test_explicit_budget_can_queue_another_whole_file_for_one_worker(self):
+        with self.server() as call:
+            page = self.dispatch(call, workers=1, run_limit=6)
+            self.assertEqual((page["files_assigned"], page["queued_groups"]), (2, 1))
+            token = page["assignments"][0]["assignment"]
+            first = self.read(call, token)
+            token = self.save(call, token, first)["next_assignment"]
+            second = self.read(call, token)
+            self.assertNotEqual(first["file_context"]["file"], second["file_context"]["file"])
+            saved = self.save(call, token, second)
+            self.assertEqual((saved["worker_saved"], saved["remaining_groups"]), (6, 0))
+
+    def test_one_worker_reserves_only_one_file_and_3000_lines_fit_one_part(self):
+        (self.root / EXTRA).write_text("package demo; class Extra {\n" + "// ñ\n" * 2998 + "}\n")
+        pending = {EXTRA: 1, enrichment.FILE: 4}
+        with self.server() as call:
+            for _ in range(2):
+                page = self.dispatch(call, workers=1)
+                group, = page["assignments"]
+                token = group["assignment"]
+                reply = self.read(call, token)
+                context = reply["file_context"]
+                self.assertEqual(context["parts"], 1)
+                count = pending.pop(context["file"])
+                self.assertEqual((page["assigned"], group["count"]), (count, count))
+                self.assertNotIn("next_assignment", self.save(call, token, reply))
+            self.assertEqual(call("index_status")["enrichment"]["pending"], 0)
+
+    def test_large_file_continues_on_its_own_worker_and_reuses_the_source(self):
+        expected = self.methods(109)
+        with self.server() as call:
+            page = self.dispatch(call, workers=2)
+            self.assertEqual(page["assigned"], len(expected) + 4)
+            self.assertEqual(len(page["assignments"]), 2)
+            packets = {}
+            for group in page["assignments"]:
+                token = group["assignment"]
+                reply = self.read(call, token)
+                self.assertEqual(len(reply["tasks"]), group["count"])
+                packets[reply["file_context"]["file"]] = token, reply
+            # The fast worker cannot take a continuation reserved for the large file.
+            fast = self.save(call, *packets[enrichment.FILE])
+            self.assertNotIn("next_assignment", fast)
+            self.assertEqual(fast["worker_saved"], 4)
+            token, reply = packets[EXTRA]
+            original = token
+            refs = set()
+            while True:
+                for task in reply["tasks"]:
+                    expected.remove(task["signature"])
+                    self.assertNotIn(task["ref"], refs)
+                    refs.add(task["ref"])
+                saved = self.save(call, token, reply)
+                self.assertEqual(saved["worker_saved"], len(refs))
+                recovered = call("grai_tasks", assignment=original)
+                self.assertTrue(recovered["already_saved"])
+                self.assertEqual(recovered["worker_saved"], len(refs))
+                self.assertEqual(recovered.get("next_assignment"), saved.get("next_assignment"))
+                self.assertEqual(recovered.get("worker_result"), saved.get("worker_result"))
+                if not expected:
+                    self.assertNotIn("next_assignment", saved)
+                    self.assertEqual(saved["remaining_groups"], 0)
+                    break
+                token = saved["next_assignment"]
+                reply = self.read(call, token, reuse=True)
+                recovered = self.read(call, token, part=1)
+                self.assertEqual(recovered["tasks"], reply["tasks"])
+                self.assertEqual(recovered["file_context"]["file"], EXTRA)
+            self.assertEqual(call("index_status")["enrichment"]["pending"], 0)
+
+    def test_cancel_and_redispatch_only_pending_declarations_with_full_context(self):
+        pending = self.methods(31)
+        with self.server() as call:
+            page = self.dispatch(call, group_by="file", file=EXTRA)
+            self.assertEqual(page["assigned"], len(pending))
+            group, = page["assignments"]
+            token = group["assignment"]
+            reply = self.read(call, token)
+            for task in reply["tasks"]:
+                pending.remove(task["signature"])
+            saved = self.save(call, token, reply)
+            call("grai_tasks", end_batch=page["batch"])
+            call("grai_tasks", assignment=saved["next_assignment"], reject=True)
+            renewed = self.dispatch(call, file=EXTRA)
+            self.assertEqual(renewed["assigned"], len(pending))
+            remaining, = renewed["assignments"]
+            rest = self.read(call, remaining["assignment"])
+            self.assertCountEqual([t["signature"] for t in rest["tasks"]], pending)
+            self.assertEqual(rest["file_context"]["source"], reply["file_context"]["source"])
+            self.save(call, remaining["assignment"], rest)
+            self.assertEqual(call("index_status")["enrichment"]["pending"], 4)
+
+    def test_interleaved_continuations_stay_on_the_same_file_after_replay(self):
+        self.methods(31)
+        methods = "".join(f"    int value{i}() {{ return {i}; }}\n" for i in range(30))
+        self.source.write_text("package demo; class Invoice {\n" + methods + "}\n")
+        counts = {EXTRA: 32, enrichment.FILE: 31}
+        with self.server() as call:
+            page = self.dispatch(call, workers=2)
+            self.assertEqual(page["queued_groups"], 2)
+            followups = {}
+            for group in reversed(page["assignments"]):
+                token = group["assignment"]
+                reply = self.read(call, token)
+                saved = self.save(call, token, reply)
+                replay = call("grai_tasks", assignment=token)
+                self.assertTrue(replay["already_saved"])
+                self.assertEqual(replay["next_assignment"], saved["next_assignment"])
+                followups[reply["file_context"]["file"]] = saved["next_assignment"]
+            self.assertEqual(followups.keys(), counts.keys())
+            for path, token in followups.items():
+                reply = self.read(call, token, reuse=True)
+                self.assertEqual(reply["file_context"]["file"], path)
+                saved = self.save(call, token, reply)
+                self.assertEqual(saved["worker_saved"], counts[path])
+                self.assertNotIn("next_assignment", saved)
+            self.assertEqual(call("index_status")["enrichment"]["pending"], 0)
+
+    def test_last_group_waits_for_trailing_source_after_the_last_declaration(self):
+        (self.root / EXTRA).write_text("package demo; class Extra {}\n" + "// €\n" * 3000)
+        with self.server() as call:
+            page = self.dispatch(call, file=EXTRA)
+            group, = page["assignments"]
+            token = group["assignment"]
+            first = self.read(call, token)
+            self.assertEqual((first["tasks"], first["next_part"]), ([], 2))
+            tail = self.read(call, token, part=2)
+            task, = tail["tasks"]
+            self.assertEqual((task["signature"], task["end_line"]), ("demo.Extra", 1))
+            self.assertNotIn("next_assignment", self.save(call, token, tail))
+
+    def test_file_over_6000_lines_preserves_crlf_unicode_and_empty_middle_part(self):
+        # The first method ends on line 3000. The second spans all of part 2
+        # and ends in part 3. The last line has no terminator.
+        lines = ["package demo;", "class Extra {", "    int first() {"]
+        lines += ["// €"] * 2996 + ["        return 1; }"]
+        lines += ["    String second() {"] + ["// ñ"] * 2998 + ["// 🍊"]
+        lines += ['        return "π"; }', "}"]
+        source = "\r\n".join(lines)
+        (self.root / EXTRA).write_bytes(source.encode())
+        with self.server() as call:
+            page = self.dispatch(call, file=EXTRA)
+            self.assertEqual(page["assigned"], 3)
+            group, = page["assignments"]
+            self.assertEqual(group["count"], 1)
+            token = group["assignment"]
+            first = self.read(call, token)
+            self.assertEqual(first["file_context"]["part"], 1)
+            task, = first["tasks"]
+            self.assertEqual((task["signature"], task["end_line"]), ("demo.Extra#first()", 3000))
+            token = self.save(call, token, first)["next_assignment"]
+            middle = self.read(call, token)
+            self.assertEqual(middle["file_context"]["part"], 2)
+            self.assertEqual(middle["tasks"], [])
+            self.assertEqual(middle["next_part"], 3)
+            last = self.read(call, token, part=middle["next_part"])
+            self.assertEqual(last["file_context"]["part"], 3)
+            self.assertEqual("".join(p["file_context"]["source"] for p in (first, middle, last)), source)
+            self.assertEqual({t["signature"]: (t["start_line"], t["end_line"]) for t in last["tasks"]},
+                             {"demo.Extra": (2, 6002), "demo.Extra#second()": (3001, 6001)})
+            saved = self.save(call, token, last)
+            self.assertEqual(saved["worker_saved"], 3)
+            self.assertNotIn("next_assignment", saved)
+            self.assertEqual(call("index_status")["enrichment"]["pending"], 4)
+
+    def test_empty_initial_parts_are_read_in_order_and_bound_to_the_snapshot(self):
+        path = self.root / EXTRA
+        path.write_text("package demo; class Extra {\n" + "\n" * 5999 + "}\n")
+        with self.server() as call:
+            page = self.dispatch(call, file=EXTRA)
+            group, = page["assignments"]
+            token = group["assignment"]
+            first = self.read(call, token)
+            self.assertEqual((first["tasks"], first["next_part"]), ([], 2))
+            for invalid in (0, 3, 4, -1, "2", True, None):
+                with self.subTest(part=invalid):
+                    call("grai_tasks", assignment=token, part=invalid, reject=True)
+            middle = self.read(call, token, part=2)
+            self.assertEqual((middle["tasks"], middle["next_part"]), ([], 3))
+            self.assertEqual(call("index_status")["worker_run"]["saved"], 0)
+            path.write_text("package demo; class Other {}\n")
+            call("grai_tasks", assignment=token, part=3, reject=True)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

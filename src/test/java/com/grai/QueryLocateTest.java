@@ -51,7 +51,7 @@ class QueryLocateTest {
         var call = base.analysis().sites().stream().filter(s -> s.owner().equals(payment.id()) && s.op().equals("CALL"))
                 .findFirst().orElseThrow();
         var description = new Description(payment.id(), "hash", "Collects outstanding invoices", "model", "host",
-                Map.of(call.startByte(), "Protect warehouse capacity", 999999, "Phantom evidence"));
+                Map.of((long) call.startByte(), "Protect warehouse capacity", 999999L, "Phantom evidence"));
         snapshot = new Snapshot(base.id(), base.hashes(), base.analysis(), Map.of(payment.id(), description));
         queries = new Queries(snapshot, null,
                 p -> (p.equals(FILE) ? CODE : TEST_CODE).getBytes(StandardCharsets.UTF_8), (q, n) -> List.of(payment.id()));
@@ -82,7 +82,9 @@ class QueryLocateTest {
         var input = new JsonObject();
         for (var key : List.of("source_id", "snapshot", "source_sha256")) input.add(key, row.get(key));
         var source = queries.run("get_source", input).getAsJsonArray("results").get(0).getAsJsonObject();
-        assertTrue(source.get("source").getAsString().contains("void pay()"));
+        assertEquals(payment.id(), source.get("source_id").getAsString());
+        assertEquals(payment.startByte(), source.getAsJsonArray("span").get(0).getAsInt());
+        assertEquals(payment.endByte(), source.getAsJsonArray("span").get(1).getAsInt());
     }
 
     @Test void distinguishesOverloadsAndReportsIndirectTest() throws Exception {

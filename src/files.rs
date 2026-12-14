@@ -12,9 +12,10 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     sync::{
-        LazyLock,
+        Arc, LazyLock,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 pub const MAX_GRAPH: usize = 768 * 1024 * 1024;
@@ -45,11 +46,56 @@ pub struct Source {
     pub text: String,
     pub test: bool,
 }
+// Only read-only graph queries may reuse a scan. Rewalk the directory and
+// re-evaluate the entire policy on every request. Never persist this cache.
+pub(crate) const RECHECK: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    device: u64,
+    inode: u64,
+    len: i64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    // rustix uses different widths for device and time fields on macOS and Linux.
+    #[allow(clippy::unnecessary_cast)]
+    fn of(m: &sys::Stat) -> Self {
+        Self {
+            device: m.st_dev as u64,
+            inode: m.st_ino as u64,
+            len: m.st_size as i64,
+            modified: (m.st_mtime as i64, m.st_mtime_nsec as i64),
+            changed: (m.st_ctime as i64, m.st_ctime_nsec as i64),
+        }
+    }
+    fn precise(self) -> bool {
+        self.changed.1 != 0
+    }
+}
+
+pub(crate) struct ScanCache {
+    checked: Instant,
+    paths: Vec<(String, Stamp)>,
+    skipped: usize,
+    scan: Arc<Scan>,
+}
+
+#[derive(Default, Serialize)]
+pub(crate) struct Skipped {
+    links_or_special: usize,
+    oversized: usize,
+    sensitive: usize,
+}
+
 pub struct Scan {
     pub files: Vec<Source>,
     pub hashes: BTreeMap<String, String>,
     pub id: String,
     pub skipped: usize,
+    pub(crate) skipped_by_reason: Skipped,
     pub policy: String,
     pub language: String,
     pub vectors: bool,
@@ -244,6 +290,10 @@ impl Root {
     }
 
     fn try_read(&self, path: &str, limit: usize) -> Result<Vec<u8>> {
+        self.read_file(path, limit, None)
+    }
+
+    fn read_file(&self, path: &str, limit: usize, expected: Option<Stamp>) -> Result<Vec<u8>> {
         let (dir, name) = self.parent(path, false)?;
         let file = File::from(sys::openat(
             dir,
@@ -256,9 +306,15 @@ impl Root {
             meta.is_file() && meta.len() <= limit as u64 && meta.nlink() == 1,
             "Expected a regular single-link file within size limits"
         );
-        let mut data = Vec::new();
-        file.take(limit as u64 + 1).read_to_end(&mut data)?;
+        let mut data = Vec::with_capacity(meta.len() as usize);
+        (&file).take(limit as u64 + 1).read_to_end(&mut data)?;
         ensure!(data.len() <= limit, "File exceeds size limit");
+        if let Some(stamp) = expected {
+            ensure!(
+                stamp == Stamp::of(&sys::fstat(&file)?) && data.len() == meta.len() as usize,
+                "Source changed during scan"
+            );
+        }
         Ok(data)
     }
 
@@ -370,17 +426,41 @@ impl Root {
         })
     }
 
-    fn check_database_file(file: &File) -> Result<()> {
-        let m = file.metadata()?;
+    fn check_database_file(file: &File) -> Result<Stamp> {
+        let m = sys::fstat(file)?;
         ensure!(
-            m.is_file()
-                && m.uid() == rustix::process::getuid().as_raw()
-                && m.nlink() == 1
-                && m.mode() & 0o7777 == 0o600
-                && m.len() <= MAX_DB as u64,
+            sys::FileType::from_raw_mode(m.st_mode) == sys::FileType::RegularFile
+                && m.st_uid == rustix::process::getuid().as_raw()
+                && m.st_nlink == 1
+                && m.st_mode & 0o7777 == 0o600
+                && (0..=MAX_DB as i64).contains(&m.st_size),
             "Expected a private single-link database (0600) within size limits"
         );
-        Ok(())
+        Ok(Stamp::of(&m))
+    }
+
+    /// Reopen via the verified private directory even when reusing an in-memory image.
+    pub(crate) fn query_database(&self, cached: Option<Stamp>) -> Result<(Stamp, Option<Vec<u8>>)> {
+        self.verify()?;
+        let file = File::from(sys::openat(
+            &self.dir,
+            "index.db",
+            OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::RDONLY,
+            Mode::empty(),
+        )?);
+        let stamp = Self::check_database_file(&file)?;
+        if stamp.precise() && Some(stamp) == cached {
+            return Ok((stamp, None));
+        }
+        let mut bytes = Vec::with_capacity(stamp.len as usize);
+        (&file).take(MAX_DB as u64 + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() <= MAX_DB
+                && bytes.len() == stamp.len as usize
+                && stamp == Stamp::of(&sys::fstat(&file)?),
+            "Database changed during read. Retry"
+        );
+        Ok((stamp, Some(bytes)))
     }
 
     /// Replace a complete SQLite image. Never patch the database visible to readers.
@@ -481,6 +561,40 @@ impl Root {
         pool: &rayon::ThreadPool,
         expected: Option<&str>,
     ) -> Result<Scan> {
+        let (listing, profile, policy) = self.discover(expected)?;
+        self.read_sources(pool, &listing, profile, policy)
+    }
+
+    pub(crate) fn query_scan(
+        &self,
+        pool: &rayon::ThreadPool,
+        expected: &str,
+        cache: &mut Option<ScanCache>,
+    ) -> Result<Arc<Scan>> {
+        let (listing, profile, policy) = self.discover(Some(expected))?;
+        if let Some(last) = cache
+            && last.checked.elapsed() < RECHECK
+            && last.scan.policy == policy
+            && last.scan.vectors != profile.disable_vectors
+            && last.skipped == listing.skipped
+            && last.paths == listing.paths
+        {
+            return Ok(last.scan.clone());
+        }
+        *cache = None;
+        let scan = Arc::new(self.read_sources(pool, &listing, profile, policy)?);
+        if listing.paths.iter().all(|(_, stamp)| stamp.precise()) {
+            *cache = Some(ScanCache {
+                checked: Instant::now(),
+                paths: listing.paths,
+                skipped: listing.skipped,
+                scan: scan.clone(),
+            });
+        }
+        Ok(scan)
+    }
+
+    fn discover(&self, expected: Option<&str>) -> Result<(Listing, Profile, String)> {
         self.verify()?;
         let mut listing = Listing::default();
         let config = self.read(CONFIG, 64 * 1024)?;
@@ -519,17 +633,27 @@ impl Root {
         if !profile.include.is_empty() {
             listing
                 .paths
-                .retain(|p| include.matched(self.path.join(p), false).is_ignore());
+                .retain(|(p, _)| include.matched(self.path.join(p), false).is_ignore());
         }
-        listing.paths.sort();
+        listing.paths.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Ok((listing, profile, policy))
+    }
+
+    fn read_sources(
+        &self,
+        pool: &rayon::ThreadPool,
+        listing: &Listing,
+        profile: Profile,
+        policy: String,
+    ) -> Result<Scan> {
         let total = AtomicU64::new(0);
         let mut files: Vec<Source> = pool.install(|| {
             listing
                 .paths
-                .into_par_iter()
-                .map(|path| -> Result<Source> {
+                .par_iter()
+                .map(|(path, stamp)| -> Result<Source> {
                     let bytes = self
-                        .read(&path, MAX_FILE)?
+                        .read_file(path, MAX_FILE, Some(*stamp))
                         .context("Source changed during scan")?;
                     let size = bytes.len() as u64;
                     ensure!(
@@ -546,7 +670,7 @@ impl Root {
                         || path.ends_with("Tests.java");
                     let text = String::from_utf8(bytes).context("Java sources must be UTF-8")?;
                     Ok(Source {
-                        path,
+                        path: path.clone(),
                         sha256,
                         text,
                         test,
@@ -556,7 +680,8 @@ impl Root {
         })?;
         let count = files.len();
         files.retain(|s| !SENSITIVE.is_match(&s.text));
-        listing.skipped += count - files.len();
+        let sensitive = count - files.len();
+        let skipped = listing.skipped + sensitive;
         let hashes: BTreeMap<_, _> = files
             .iter()
             .map(|s| (s.path.clone(), s.sha256.clone()))
@@ -574,16 +699,18 @@ impl Root {
             "0.2.1"
         };
         let id = digest(serde_json::to_vec(&(
-            profile_id,
-            &policy,
-            listing.skipped,
-            &hashes,
+            profile_id, &policy, skipped, &hashes,
         ))?);
         Ok(Scan {
             files,
             hashes,
             id,
-            skipped: listing.skipped,
+            skipped,
+            skipped_by_reason: Skipped {
+                sensitive,
+                oversized: listing.oversized,
+                links_or_special: listing.skipped - listing.oversized,
+            },
             vectors: !profile.disable_vectors,
             language: profile.language.unwrap_or_else(|| "en".into()),
             policy,
@@ -643,6 +770,12 @@ impl Root {
                     || m.st_nlink != 1
                 {
                     listing.skipped += 1;
+                    if kind == sys::FileType::RegularFile
+                        && m.st_nlink == 1
+                        && m.st_size > MAX_FILE as i64
+                    {
+                        listing.oversized += 1;
+                    }
                     continue;
                 }
                 listing.size += m.st_size as u64;
@@ -650,7 +783,7 @@ impl Root {
                     listing.size <= MAX_TOTAL && listing.paths.len() < 50_000,
                     "Project exceeds the local safety budget. Narrow .graiignore or select a module"
                 );
-                listing.paths.push(path);
+                listing.paths.push((path, Stamp::of(&m)));
             }
         }
         filters.truncate(base);
@@ -660,7 +793,8 @@ impl Root {
 
 #[derive(Default)]
 struct Listing {
-    paths: Vec<String>,
+    paths: Vec<(String, Stamp)>,
+    oversized: usize,
     size: u64,
     skipped: usize,
     policy: BTreeMap<String, String>,

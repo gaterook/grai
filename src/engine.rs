@@ -1,6 +1,6 @@
 use crate::{
     behavior, enrich,
-    files::{MAX_FILE, Root, Scan, Source, digest},
+    files::{Root, Scan, Source, digest},
     markdown,
     progress::Progress,
     store::{Analysis, Receipt, Snapshot, Store, Trust},
@@ -17,6 +17,10 @@ struct Load<'a> {
     op: &'a str,
     current: &'a Snapshot,
     previous: Option<&'a Snapshot>,
+}
+#[derive(Serialize)]
+struct LocateSources<'a> {
+    op: &'a str,
     files: &'a [Source],
 }
 #[derive(Serialize)]
@@ -43,7 +47,9 @@ enum Publication<'a> {
 // corresponding Java graph is deferred until a query actually needs it.
 struct ActiveStore {
     store: Store,
+    db_stamp: Option<(crate::files::Stamp, std::time::Instant)>,
     java_loaded: bool,
+    java_sources_loaded: bool,
     behavior: Option<behavior::Index>,
 }
 
@@ -64,7 +70,9 @@ impl ActiveStore {
         }
         Ok(Self {
             store: Store::decode(bytes, receipt)?,
+            db_stamp: None,
             java_loaded: false,
+            java_sources_loaded: false,
             behavior: None,
         })
     }
@@ -77,6 +85,7 @@ pub struct Engine {
     threads: usize,
     worker: Option<Worker>,
     active: Option<ActiveStore>,
+    scan_cache: Option<crate::files::ScanCache>,
     pub selection: Option<String>,
     approved_policy: Option<String>,
     pub setup: bool,
@@ -110,6 +119,7 @@ impl Engine {
             threads,
             worker: None,
             active: None,
+            scan_cache: None,
             selection: None,
             approved_policy: None,
             setup,
@@ -127,6 +137,7 @@ impl Engine {
     pub fn forget(&mut self) {
         self.worker = None;
         self.active = None;
+        self.scan_cache = None;
     }
 
     pub fn status(&self, verify_cards: bool) -> Result<Value> {
@@ -179,7 +190,7 @@ impl Engine {
             "legacy_database_present":self.root.path.join(".grai/index.db").symlink_metadata().is_ok(),"description_language":scan.language,"project":self.root.path.file_name().and_then(|s|s.to_str()),"indexed":indexed,"stale":stale,
             "version":env!("CARGO_PKG_VERSION"),"source_bytes":scan.files.iter().map(|s|s.text.len()).sum::<usize>(),
             "remote_requests":false, "model_spend_usd":0, "watch_approved":!policy_changed && receipt.as_ref().is_some_and(|r|r.watch),
-            "snapshot":receipt.as_ref().filter(|_|indexed).map(|r|&r.snapshot),"files":scan.files.len(),"skipped":scan.skipped,
+            "snapshot":receipt.as_ref().filter(|_|indexed).map(|r|&r.snapshot),"files":scan.files.len(),"skipped":scan.skipped,"skipped_by_reason":scan.skipped_by_reason,
             "threads":self.threads,"watching":watching,"watch_error":self.watch_error,"policy_changed":policy_changed,"next":action,
             "maps":".grai/src/","root_index":".grai/_index.grai"});
         if indexed {
@@ -235,7 +246,14 @@ impl Engine {
             && self.approved_policy.as_ref().is_none_or(|p| p == &r.policy)
         {
             let source_changed = !self.trust.database_path().try_exists()?
-                || self.root.scan_with_policy(&self.pool, Some(&r.policy))?.id != r.source();
+                || if self.scan_cache.is_some() {
+                    self.root
+                        .query_scan(&self.pool, &r.policy, &mut self.scan_cache)?
+                        .id
+                        != r.source()
+                } else {
+                    self.root.scan_with_policy(&self.pool, Some(&r.policy))?.id != r.source()
+                };
             // A pull can contain only descriptions. Bound full map verification
             // separately from the much more frequent Java source checks.
             let verify_maps = self.last_map_check.elapsed().as_secs() >= 60;
@@ -332,6 +350,7 @@ impl Engine {
             .scan_with_policy(&self.pool, (!approval).then_some(receipt.policy.as_str()))?;
         progress.scan(&scan);
         self.active = None;
+        self.scan_cache = None;
         if approval && self.selection.is_some() {
             self.approved_policy = Some(scan.policy.clone());
         }
@@ -390,6 +409,7 @@ impl Engine {
                 && !restored
                 && update.is_empty()
                 && remove.is_empty()
+                && state.current_search_format()?
                 && (state.current.descriptions.is_empty()
                     || behavior::compatible(&state.conn, &scan)?)
             {
@@ -624,21 +644,17 @@ impl Engine {
     }
 
     pub fn submit(&mut self, args: &Value, dry_run: bool) -> Result<Value> {
-        self.enrichment(args, true, dry_run, None)
+        self.enrichment(args, true, dry_run, enrich::Tasks::Page)
     }
-    pub fn plan_run(&mut self, args: &Value, limit: usize) -> Result<Value> {
-        ensure!(
-            (1..=100).contains(&limit) && args.get("limit").is_none(),
-            "Use run_limit from 1 to 100 instead of limit"
-        );
-        self.enrichment(args, false, false, Some(limit))
+    pub fn tasks(&mut self, args: &Value, mode: enrich::Tasks) -> Result<Value> {
+        self.enrichment(args, false, false, mode)
     }
     fn enrichment(
         &mut self,
         args: &Value,
         write: bool,
         dry_run: bool,
-        run_limit: Option<usize>,
+        mode: enrich::Tasks,
     ) -> Result<Value> {
         ensure!(!write || self.setup, "Server is read-only");
         ensure!(
@@ -675,7 +691,7 @@ impl Engine {
         let state = &mut active.store;
         let scope = self.scope()?;
         if !write {
-            let mut tasks = enrich::tasks(&scan, &state.current, args, Some(&scope), run_limit)?;
+            let mut tasks = enrich::tasks(&scan, &state.current, args, Some(&scope), mode)?;
             ensure!(
                 self.trust
                     .load()?
@@ -720,7 +736,9 @@ impl Engine {
             "enrichment":enrich::status(&state.current)}),
         );
         if accepted > 0 {
+            active.db_stamp = None;
             active.java_loaded = false;
+            active.java_sources_loaded = false;
             active.behavior = None;
         }
         self.active = Some(active);
@@ -738,12 +756,31 @@ impl Engine {
         ActiveStore::verified(previous, bytes, receipt)
     }
 
-    fn load(&mut self, store: &Store, scan: &Scan) -> Result<()> {
+    // Only immutable graph reads can reuse verified bytes. Enrichment, status
+    // and publication continue to authenticate the full on-disk image.
+    fn query_store(&mut self, receipt: &Receipt) -> Result<ActiveStore> {
+        let previous = self.active.take();
+        let cached = previous
+            .as_ref()
+            .filter(|a| a.store.digest == receipt.db && a.store.current.id == receipt.snapshot)
+            .and_then(|a| a.db_stamp)
+            .filter(|(_, checked)| checked.elapsed() < crate::files::RECHECK)
+            .map(|(stamp, _)| stamp);
+        let (stamp, image) = self.trust.query_database(cached)?;
+        if let Some(bytes) = image {
+            let mut active = ActiveStore::verified(previous, bytes, receipt)?;
+            active.db_stamp = Some((stamp, std::time::Instant::now()));
+            Ok(active)
+        } else {
+            previous.context("Missing cached index")
+        }
+    }
+
+    fn load(&mut self, store: &Store) -> Result<()> {
         let msg = Load {
             op: "load",
             current: &store.current,
             previous: store.previous.as_ref(),
-            files: &scan.files,
         };
         let _: Value = self.worker()?.request(&msg)?;
         Ok(())
@@ -751,7 +788,7 @@ impl Engine {
     pub fn call(&mut self, tool: &str, args: &Value) -> Result<Value> {
         ensure!(args.is_object(), "Expected an arguments object");
         match tool {
-            "grai_tasks" => return self.enrichment(args, false, false, None),
+            "grai_tasks" => return self.tasks(args, enrich::Tasks::Page),
             "grai_submit" => return self.submit(args, false),
             "index_status" => {
                 ensure!(args == &json!({}), "index_status takes no arguments");
@@ -779,17 +816,24 @@ impl Engine {
         );
         let scan = self
             .root
-            .scan_with_policy(&self.pool, Some(&receipt.policy))?;
+            .query_scan(&self.pool, &receipt.policy, &mut self.scan_cache)?;
+        let mut active = self.query_store(&receipt)?;
         if scan.id != receipt.source() {
+            let delta = changes(&active.store.current, &scan);
             self.forget();
+            let watching = self.watch && receipt.watch && !self.watch_error;
+            let next = if watching {
+                "Wait for the watcher and check index_status."
+            } else {
+                "Refresh the approved index before retrying."
+            };
             return Ok(
-                json!({"error":"source_changed","stale":true,"next":"Wait for watch or request an approved sync. Check index_status."}),
+                json!({"error":"source_changed","stale":true,"changes":delta,"watching":watching,"next":next}),
             );
         }
-        let mut active = self.take_store(&receipt)?;
         let store = &active.store;
         if !active.java_loaded {
-            self.load(store, &scan)?;
+            self.load(store)?;
             active.java_loaded = true;
         }
         let ranking = if tool == "locate" && args["mode"] != "code" {
@@ -801,10 +845,19 @@ impl Engine {
         let hits = if matches!(tool, "search" | "locate") && behavior.is_none() {
             let q = args["query"].as_str().context("Expected query string")?;
             ensure!(q.chars().count() <= 4096, "Query too long");
-            store.search(q)?
+            store.search(q, args)?
         } else {
             vec![]
         };
+        // Only code-mode locate scans literals. Cache its source image until the
+        // next graph load. All get_source reads go through Root in this process.
+        if tool == "locate" && behavior.is_none() && !active.java_sources_loaded {
+            let _: Value = self.worker()?.request(&LocateSources {
+                op: "sources",
+                files: &scan.files,
+            })?;
+            active.java_sources_loaded = true;
+        }
         let enriched = !store.current.descriptions.is_empty();
         let mut request = json!({"op":"query","tool":tool,"args":args,"hits":hits});
         // The worker decodes an optional JSON object. Omit the field on the code path.
@@ -812,20 +865,14 @@ impl Engine {
             request["behavior"] = value.clone();
         }
         let mut result: Value = self.worker()?.request(&request)?;
+        if tool == "get_source" && result.get("error").is_none() {
+            crate::source::attach(&self.root, &store.current, &mut result);
+        }
         ensure!(
             self.trust.load()?.is_some_and(|r| r.db == receipt.db),
             "Snapshot changed. Retry"
         );
         self.root.verify()?;
-        if tool == "get_source" && result.get("error").is_none() {
-            let row = &result["results"][0];
-            let path = row["file"].as_str().context("Missing source file")?;
-            let bytes = self.root.read(path, MAX_FILE)?.context("Source removed")?;
-            ensure!(
-                digest(bytes) == row["source_sha256"],
-                "Source changed during read. Refresh and retry"
-            );
-        }
         if enriched && result.get("error").is_none() {
             result["freshness"] = json!({"descriptions":"mixed"});
         }
@@ -919,6 +966,7 @@ mod tests {
             hashes: Default::default(),
             id: "same-source".into(),
             skipped: 0,
+            skipped_by_reason: Default::default(),
             policy: "test".into(),
             language: "en".into(),
             vectors: false,

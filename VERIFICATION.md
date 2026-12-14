@@ -6,11 +6,11 @@ Use this build to locate declarations, inspect references, follow small call cha
 
 ## Implementation choices
 
-1. **Local authority.** A native Rust process checks exclusions and the private receipt, publishes maps and exposes CLI and stdio MCP. Fixed read-only mode has ten tools. Each desktop package offers fifteen tools across up to five independently authorized projects. A new process starts idle. Desktop selection requires local approval. An operator can separately preauthorize specific directory identities for a headless launch. Graph calls are scoped to a fresh selection ID. Only the current query worker stays warm. Reselecting or closing a project invalidates its IDs, cursors and pending submissions.
+1. **Local authority.** A native Rust process checks exclusions and the private receipt, publishes maps and exposes CLI and stdio MCP. Fixed read-only mode has eleven tools. Each desktop package offers sixteen tools across up to five independently authorized projects. A new process starts idle. Desktop selection requires local approval. An operator can separately preauthorize specific directory identities for a headless launch. Graph calls are scoped to a fresh selection ID. Only the current query worker stays warm. Reselecting or closing a project invalidates its IDs, cursors and pending submissions.
 2. **Java analysis.** The process passes UTF-8 source bytes to a separate JVM. Up to five workers by default parse independent batches. One common javac task attributes declarations and references to keep cross-file types consistent. It uses only the supplied sources and JDK platform APIs. No target classpath, Maven or Gradle execution, code generation or annotation processing is required. The runtime does not execute indexed Java. External dependencies can be unresolved.
 3. **Evidence.** File-scoped IDs include declaration kind and signature. An ID can change on rename. Each site has its own position, operation and resolution. Field reads/writes, constructors, references and calls stay distinct. Inferred and ambiguous edges remain distinguishable. Method references and possible interface implementations are not evidence of observed runtime calls. An implicit record accessor points to the record component.
-4. **Persistence.** A private per-checkout SQLite image under `~/.grai/db/` contains normalized lookup tables, the current serialized graph, an optional prior graph and contentless FTS5 terms. Text search indexes names, paths, summaries and prefixes of the declaration bodies (180 characters for types, 1,800 otherwise). It cannot replace an unrestricted source-text search. Rust verifies the image before deserialization. The server caches by database digest, so an A → B → A sequence cannot reuse the wrong comparison graph.
-5. **Freshness.** Hashing the files themselves works with and without Git. It avoids invoking project hooks or trusting an unchanged timestamp. Changed snapshots pay for a fresh graph to catch downstream binding changes. Independent card writes run in the same bounded worker pool and only changed cards are written. A cooperative lock serializes writers. A source rescan precedes publication. The reader verifies the receipt after traversal and rechecks the requested file for source excerpts. New edits can always arrive after verification.
+4. **Persistence.** A private per-checkout SQLite image under `~/.grai/db/` contains normalized lookup tables, the current serialized graph, an optional prior graph and contentless FTS5 terms. Text search indexes names, paths, summaries and prefixes of the declaration bodies (180 characters for types, 8,192 for methods, 1,800 otherwise). It cannot replace an unrestricted source-text search. Rust verifies the image before deserialization. The server caches by database digest, so an A → B → A sequence cannot reuse the wrong comparison graph.
+5. **Freshness.** Graph queries and warm watcher polls rewalk inputs and policy, comparing device, inode, size, mtime and ctime at nanosecond precision. Reuse requires a precise ctime and lasts at most 30 seconds after verification. Database reuse also checks the private file mode, owner, link count, snapshot and receipt digest. Status, writes and enrichment use full verification. No project hooks run. Changed snapshots pay for a fresh graph to catch downstream binding changes. Independent card writes run in the same bounded worker pool and only changed cards are written. A cooperative lock serializes writers. A source rescan precedes publication. The reader verifies the receipt after traversal and rechecks the requested file for source excerpts. New edits can always arrive after verification.
 6. **Operating limits.** The desktop worker uses a memory-dependent heap limit, an isolated process environment and a five-minute request watchdog. Commands are serialized within a server. Long refreshes can delay other queries. Limits include 2 MiB per input file, 128 MiB total eligible bytes, 50,000 files, 32 MiB per card, a 768 MiB SQLite image and a 16 MiB integrity receipt. These are refusal thresholds. Memory use includes both the native process and the JVM and can exceed the size of the index several times. The Mac runtime uses a 2 GiB heap cap by default, 4 GiB with at least 24 GiB physical memory, and 8 GiB with at least 48 GiB. The corresponding javac budgets are 3,000/6,000/12,000 eligible files and 20/44/80 million UTF-16 units. Exceeding either budget enables syntax-only navigation. `grai doctor` reports the selected heap cap. Select a smaller module when attribution matters.
 
 ## Reproducing the checks
@@ -25,6 +25,8 @@ python3 tests/progress.py
 node --test tests/progress-widget.mjs
 python3 tests/git_storage.py
 python3 tests/enrichment.py
+python3 tests/file_workers.py
+python3 tests/query_cache.py
 python3 tests/direct.py
 python3 tests/pool.py
 python3 tests/worker_speed.py
@@ -46,6 +48,12 @@ python3 packaging/check.py --codex
 ```
 
 [INSTALL.md](INSTALL.md) gives the additional MCPB validator command. With rustfmt and Clippy installed, run `cargo fmt --check` and `cargo clippy --release --all-targets --locked -- -D warnings` from the repository root. The build already runs Maven tests and Cargo release tests. No target project compilation or cloud model request enters the measurements.
+
+## File assignments and cached reads in 0.3.6
+
+- `tests/file_workers.py` verifies one worker per file, explicit budgets, 3,000-line boundaries, CRLF and Unicode, a method spanning parts, empty parts, context reuse, saved receipts and resuming pending declarations after cancellation.
+- `tests/query_cache.py` changes files and the database while preserving size and mtime. It also exercises policy changes and file permissions. `tests/navigation.py` checks batched source verification, UTF-8 pagination, hierarchy traversal and argument errors.
+- `tests/direct.py`, `tests/pool.py` and `tests/worker_speed.py` explicitly exercise the compatible `group_by: "declaration"` mode. Their timing and payload results describe that mode.
 
 ## Direct workers and behavior retrieval in 0.3.5
 
@@ -123,7 +131,7 @@ The GRAI 0.3.0 check used Rust 1.100.1, Maven 3.8.1 on JDK 21, a JDK 26 runtime,
 
 The five-worker run on 12 implementation and two test files produced 14 Markdown source maps, 10 navigation indexes, 497 symbols and 3,569 reference sites. The first run took 0.980 s. An unchanged repeat took 0.036 s and wrote zero maps. The test verified source hashes, UTF-8 spans and line numbers, target and candidate membership, relation endpoints and counts in the status report.
 
-Two known paths were resolved and checked against their source text. The path from `JavaAnalyzer.analyze` through `JavaAnalyzer.scan` to `JavaFacts.overrides` uses lines 107 and 140 in [JavaAnalyzer.java](src/main/java/com/grai/JavaAnalyzer.java). The call from `Queries.source` to `Queries.sha256` is on line 283 in [Queries.java](src/main/java/com/grai/Queries.java).
+Two known paths were resolved and checked against their source text. The path from `JavaAnalyzer.analyze` through `JavaAnalyzer.scan` to `JavaFacts.overrides` uses lines 107 and 140 in [JavaAnalyzer.java](src/main/java/com/grai/JavaAnalyzer.java). The earlier `Queries.source` called `Queries.sha256` on line 283. In the current checkout, `Queries.source` validates references through `QueryInput.sources` and Rust verifies the source digest. The corpus check also verifies the call from `QueryLocate.verified` to `Queries.sha256`.
 
 | Resolution | All sites | Method calls |
 | --- | ---: | ---: |
@@ -149,7 +157,7 @@ Both edits wrote two maps, the modified source card and the root index. A change
 ## Remaining validation and risks
 
 - Before treating the graph as an IDE substitute, compare against independently verified Java bindings with pinned dependencies. The [SCIP importer](SCIP.md) checks an explicitly pinned manifest and artifact. Real project builds, project-specific classpaths, Spring runtime wiring and Lombok expansion require separate verification. Reflection, proxies, generated code, duplicate module declarations and callbacks can defeat static navigation.
-- The tool works on the saved working tree or an explicit [staged snapshot](STAGED.md). Arbitrary Git history queries are outside this scope. Rehashing sources and validating the database on each query trades latency for stale-result detection. Large repositories need a measured, invalidation-safe file cache and a dependency-aware incremental Java resolver.
+- The tool works on the saved working tree or an explicit [staged snapshot](STAGED.md). Arbitrary Git history queries are outside this scope. Warm reads still walk all paths. The cache depends on reliable filesystem metadata between full verifications. Editing one file still triggers a full Java analysis to check cross-file bindings.
 - Testers used isolated local client processes. GUI installation, organization policies, signing and notarization, human approval wording and end-to-end Claude model behavior remain unverified. The extension is an unsigned local development package. Keep it private.
 - No live agent productivity comparison was performed. Before claiming token or time savings, run matched tasks using ordinary source search, Markdown navigation and MCP with the same model and limits. Blindly score correctness, verified citations, missed callers, test selection, elapsed time and model tokens. Track model results separately from retrieval rankings.
 - This delivery covers the local Java pilot. The [assistant workflow](ENRICHMENT.md) uses host orchestration, subject to model context and session limits. Vector search, automated CI uploads, team services, deep history, arbitrary configuration, paid provider integrations and the two-million-line target remain outside the verified scope.

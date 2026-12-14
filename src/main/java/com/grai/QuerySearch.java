@@ -43,15 +43,43 @@ final class QuerySearch {
         return i < 0 ? "" : s.signature().substring(0, i);
     }
 
-    static final Pattern SEPARATOR = Pattern.compile("(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|[^\\p{L}\\p{N}]+");
+    // Keep these boundaries in sync with split_identifiers in store.rs.
+    static final Pattern SEPARATOR = Pattern.compile("(?<=\\p{Ll})(?=\\p{Lu})|(?<=\\p{Lu})(?=\\p{Lu}\\p{Ll})"
+            + "|(?<=\\p{L})(?=\\p{N})|(?<=\\p{N})(?=\\p{L})|[^\\p{L}\\p{N}]+");
 
     private static String fold(String text) { return text.toLowerCase(Locale.ROOT); }
 
     private record Hit(Symbol symbol, String kind, String label, Edge call, int priority,
-                       String basis, int ftsRank) {
-        double score(int lexicalRank) {
-            return (lexicalRank == 0 ? 0 : 1.0 / (60 + lexicalRank)) + (ftsRank == 0 ? 0 : 1.0 / (60 + ftsRank));
+                       String basis, int ftsRank) {}
+
+    private static boolean covered(List<String> terms, String... fields) {
+        outer: for (String term : terms) {
+            for (String field : fields) {
+                if (field.contains(term)) continue outer;
+            }
+            return false;
         }
+        return true;
+    }
+
+    private static boolean initials(String name, String raw) {
+        if (raw.length() < 2 || raw.length() > 8 || !Character.isUpperCase(raw.charAt(1))) return false;
+        int i = 0;
+        for (String part : SEPARATOR.split(name)) {
+            if (part.isEmpty()) continue;
+            if (i >= raw.length() || part.charAt(0) != raw.charAt(i++)) return false;
+        }
+        return i == raw.length();
+    }
+
+    private static boolean endsWithTerms(String label, List<String> terms) {
+        String[] parts = SEPARATOR.split(label);
+        int first = parts.length - terms.size();
+        if (first < 0) return false;
+        for (int i = 0; i < terms.size(); i++) {
+            if (!parts[first + i].equalsIgnoreCase(terms.get(i))) return false;
+        }
+        return true;
     }
 
     /** Names and tokens are matched locally even if no model or full text index is available. */
@@ -61,23 +89,36 @@ final class QuerySearch {
         String name = declaration ? symbol.name() : label;
         String lower = fold(name);
         if (label.equals(raw) || declaration && symbol.id().equals(raw)) {
-            return new Hit(symbol, kind, label, call, 5, "exact_signature", fts);
+            return new Hit(symbol, kind, label, call, 7, "exact_signature", fts);
         }
         if (lower.equals(query) || declaration && QueryGraph.alias(symbol, raw)) {
-            return new Hit(symbol, kind, label, call, 4, "identifier", fts);
+            return new Hit(symbol, kind, label, call, 6, "identifier", fts);
         }
-        if (lower.startsWith(query)) return new Hit(symbol, kind, label, call, 3, "prefix", fts);
-        if (lower.contains(query) || fold(label).contains(query)) {
-            return new Hit(symbol, kind, label, call, 2, "substring", fts);
+        if (lower.startsWith(query)) return new Hit(symbol, kind, label, call, 4, "prefix", fts);
+        String signature = declaration ? fold(label) : lower;
+        if (lower.contains(query) || signature.contains(query)) {
+            return new Hit(symbol, kind, label, call, 3, "substring", fts);
         }
-        if (!terms.isEmpty() && terms.stream().allMatch(lower::contains)) {
-            return new Hit(symbol, kind, label, call, 1, "identifier_parts", fts);
+        if (declaration && initials(name, raw)) {
+            return new Hit(symbol, kind, label, call, 5, "initials", fts);
         }
-        if (declaration && (fold(symbol.file()).contains(query) ||
-                symbol.summary() != null && fold(symbol.summary()).contains(query))) {
+        boolean compound = terms.size() > 1;
+        if (!terms.isEmpty() && covered(terms, lower)) {
+            return new Hit(symbol, kind, label, call, endsWithTerms(name, terms) ? 5 : 3, "identifier_parts", fts);
+        }
+        if (compound && declaration && covered(terms, signature)) {
+            int params = label.indexOf('(');
+            boolean qualified = endsWithTerms(params < 0 ? label : label.substring(0, params), terms);
+            return new Hit(symbol, kind, label, call, qualified ? 5 : 2, "signature_parts", fts);
+        }
+        String file = declaration ? fold(symbol.file()) : "";
+        String summary = declaration && symbol.summary() != null ? fold(symbol.summary()) : "";
+        if (file.contains(query) || summary.contains(query)
+                || compound && covered(terms, signature, file, summary)) {
             return new Hit(symbol, kind, label, call, 1, "path_or_summary", fts);
         }
-        if (derived != null && fold(derived).contains(query)) {
+        if (derived != null && (fold(derived).contains(query)
+                || compound && covered(terms, signature, file, summary, fold(derived)))) {
             String basis = call == null ? "derived_summary" : "derived_rationale";
             return new Hit(symbol, kind, label, call, 1, basis, fts);
         }
@@ -143,21 +184,19 @@ final class QuerySearch {
                 });
             }
         }
-        found.sort(Comparator.comparingInt(Hit::priority).reversed().thenComparing(Hit::symbol, QueryGraph.ORDER));
-        Map<Hit, Double> scores = new HashMap<>();
-        for (int i = 0; i < found.size(); i++) {
-            Hit h = found.get(i);
-            scores.put(h, h.score(h.priority() == 0 ? 0 : i + 1));
-        }
-        found.sort(Comparator.comparingInt((Hit h) -> Math.max(0, h.priority() - 3)).reversed()
-                .thenComparing(Comparator.comparingDouble((Hit h) -> scores.get(h)).reversed()));
+        // Lexical tiers are ties, not ordinal ranks. Break them with filtered
+        // BM25 relevance and use the file order only for deterministic ties.
+        found.sort(Comparator.comparingInt(Hit::priority).reversed()
+                .thenComparingInt(h -> h.ftsRank() == 0 ? Integer.MAX_VALUE : h.ftsRank())
+                .thenComparing(Hit::symbol, QueryGraph.ORDER));
         out.value.addProperty("matches", found.size());
         int rank = 0;
         for (Hit hit : found) {
             JsonObject row;
             if (hit.call() != null) {
                 row = graph.edge(hit.call());
-                row.addProperty("id", hit.symbol().id() + ":" + hit.call().site().startByte());
+                row.addProperty("id", hit.symbol().id() + ":" + hit.call().site().startByte()
+                        + ":" + hit.call().site().endByte());
                 row.addProperty("kind", "call");
                 row.addProperty("symbol", hit.label());
             } else if (hit.kind().equals("file") || hit.kind().equals("package")) {

@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT))
 import package
 
 TOOLS = {"grai_projects", "grai_tasks", "grai_submit", "grai_analyze", "grai_close", "grai_index", "index_status", "get_symbol",
-         "get_calls", "search", "locate", "find_path", "outline", "impact", "get_source"}
+         "get_hierarchy", "get_calls", "search", "locate", "find_path", "outline", "impact", "get_source"}
 ARGS = ["serve", "--interactive", "--multi", "--threads", "5", "--setup", "--watch"]
 PROJECT = "class Demo { void checkout() { reserve(); } void reserve() {} }\n"
 
@@ -91,7 +91,7 @@ def check_packaging(base, claude):
     config = json.loads((plugin / ".mcp.json").read_text(encoding="utf-8"))
     assert config["mcpServers"]["grai"]["args"] == ARGS
     assert str(base) not in json.dumps(config) and str(ROOT) not in json.dumps(config)
-    assert json.loads((plugin / ".codex-plugin/plugin.json").read_text())["version"] == "0.3.5"
+    assert json.loads((plugin / ".codex-plugin/plugin.json").read_text())["version"] == "0.3.6"
     assert {p.name for p in (plugin / "server").iterdir()} == {"grai", "grai.jar"}
     target = claude / "src/Demo.java"
     extra = plugin / "extra"
@@ -281,7 +281,7 @@ def check_claude(base, env, mcpb, project, other):
         run([mcpb, "unpack", bundle, root], base, env)
         run([mcpb, "validate", root / "manifest.json"], base, env)
     manifest = json.loads((root / "manifest.json").read_text())
-    assert manifest["version"] == "0.3.5" and not manifest.get("user_config")
+    assert manifest["version"] == "0.3.6" and not manifest.get("user_config")
     conf = manifest["server"]["mcp_config"]
     assert conf["command"] == "${__dirname}/server/grai"
     assert conf["args"] == ARGS

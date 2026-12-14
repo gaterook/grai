@@ -11,7 +11,7 @@ import enrichment
 
 
 COMPACT = dict(generating=True, compact=True, workers=5, limit=25)
-DIRECT = dict(COMPACT, direct=True, host="codex", model="gpt-6-luna")
+DIRECT = dict(COMPACT, direct=True, group_by="declaration", host="codex", model="gpt-6-luna")
 
 
 def payload(value):
@@ -70,7 +70,10 @@ class Direct(unittest.TestCase):
         self.assertEqual(result["saved"], len(packet["items"]))
         changed = [dict(packet["items"][0], unknown=["Condition is unspecified."]), *packet["items"][1:]]
         call("grai_submit", reject=True, **dict(packet, items=changed))
-        call("grai_tasks", assignment=packet["assignment"], reject=True)
+        replay = call("grai_tasks", assignment=packet["assignment"])
+        self.assertTrue(replay["already_saved"])
+        self.assertEqual(replay["tasks"], [])
+        self.assertEqual(replay["worker_result"], result["worker_result"])
         self.assertEqual(self.artifacts(), before)
         self.assertEqual({p: p.stat().st_mtime_ns for p in before}, times)
 
@@ -121,7 +124,8 @@ class Direct(unittest.TestCase):
                     self.assertNotIn(item["ref"].encode(), payload(page))
                 receipt = call("grai_submit", **packet)
                 remaining = len(groups) - i - 1
-                self.assertEqual(set(receipt), {"accepted", "remaining_groups", "saved", "completed", "pending"})
+                self.assertEqual(set(receipt), {"accepted", "remaining_groups", "saved", "completed", "pending",
+                                                "worker_accepted", "worker_saved", "worker_result"})
                 self.assertEqual(receipt["accepted"], group["count"])
                 self.assertEqual(receipt["saved"], group["count"])
                 self.assertEqual(receipt["remaining_groups"], remaining)
@@ -208,7 +212,11 @@ class Direct(unittest.TestCase):
 
     def test_replacement_cancellation_and_cross_session_tokens(self):
         with self.server() as first, self.server() as second:
-            old = self.packet(first, self.dispatch(first)["assignments"][0])
+            initial = self.dispatch(first)
+            old = self.packet(first, initial["assignments"][0])
+            blocked = first("grai_tasks", **DIRECT, reject=True)
+            self.assertEqual(blocked["error"], "run_in_progress")
+            first("grai_tasks", end_batch=initial["batch"])
             page = self.dispatch(first, workers=2)
             left, right = [self.packet(first, group) for group in page["assignments"]]
             self.dispatch(second, workers=2)

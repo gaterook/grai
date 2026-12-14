@@ -33,7 +33,11 @@ import javax.lang.model.util.Types;
 final class JavaScan extends TreePathScanner<Void, Symbol> {
     private static final Set<String> ENTRY = Set.of("RequestMapping", "GetMapping", "PostMapping",
             "DeleteMapping", "PutMapping", "PatchMapping", "Scheduled", "EventListener",
-            "KafkaListener", "JmsListener", "RabbitListener");
+            "KafkaListener", "JmsListener", "RabbitListener", "MessageMapping", "SubscribeMapping",
+            "QueryMapping", "MutationMapping", "SubscriptionMapping");
+    private static final Set<String> HTTP_VERBS = Set.of("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS");
+    private static final Set<String> JAX_RS = Set.of("javax.ws.rs", "jakarta.ws.rs");
+    private static final Set<String> JQWIK = Set.of("net.jqwik.api");
     private static final Set<String> TEST = Set.of("Test", "ParameterizedTest", "RepeatedTest",
             "TestFactory", "TestTemplate", "Testable");
     private final Trees trees;
@@ -171,14 +175,34 @@ final class JavaScan extends TreePathScanner<Void, Symbol> {
         for (AnnotationTree a : node.getModifiers().getAnnotations()) {
             String annotation = typeName(a.getAnnotationType());
             String simple = annotation.substring(annotation.lastIndexOf('.') + 1);
-            if (TEST.contains(simple)) test = true;
-            if (ENTRY.contains(simple) || TEST.contains(simple)) marker = "@" + simple;
+            boolean testMarker = TEST.contains(simple) || (simple.equals("Property") || simple.equals("Example"))
+                    && fromPackage(annotation, JQWIK);
+            if (testMarker) test = true;
+            if (testMarker || ENTRY.contains(simple) || HTTP_VERBS.contains(simple) && fromPackage(annotation, JAX_RS)) {
+                marker = "@" + simple;
+            }
         }
         String summary = summarize(node.getBody(), main, marker, constructor);
         var method = declare(node, owner, "method", name, signature, summary, test, main || !marker.isEmpty());
         facts.parameters.put(method.id(), node.getParameters().size());
         if (binding instanceof ExecutableElement executable && executable.isVarArgs()) facts.varargs.add(method.id());
         return super.visitMethod(node, method);
+    }
+
+    // A bare @GET can also describe a client call (e.g. Retrofit). Require a
+    // qualified name or import and give an explicit import priority over '*'.
+    private boolean fromPackage(String annotation, Set<String> packages) {
+        int dot = annotation.lastIndexOf('.');
+        if (dot >= 0) return packages.contains(annotation.substring(0, dot));
+        boolean wildcard = false;
+        for (var item : unit.getImports()) {
+            if (item.isStatic() || !(item.getQualifiedIdentifier() instanceof MemberSelectTree select)) continue;
+            if (select.getIdentifier().contentEquals(annotation)) return packages.contains(typeName(select.getExpression()));
+            if (select.getIdentifier().contentEquals("*") && packages.contains(typeName(select.getExpression()))) {
+                wildcard = true;
+            }
+        }
+        return wildcard;
     }
 
     /** Only describe syntax that is directly observable. Do not infer a business outcome. */
@@ -384,9 +408,33 @@ final class JavaScan extends TreePathScanner<Void, Symbol> {
         int start = lo(node);
         int end = hi(node);
         boolean error = problems.at(source.path(), start, end)
+                || types != null && problems.hasUnlocatedError() && invalidExpression(node)
                 || target instanceof ExecutableElement method && !validParameters(method);
         facts.pending.add(new JavaFacts.Pending(owner, name, receiver, arity, op, line(start),
                 offsets.at(start), offsets.at(end), dispatch, condition(), target, error));
+    }
+
+    // A source-less compiler error cannot be assigned to every declaration.
+    // Reject erroneous expressions and receivers even when javac recovered a target.
+    private boolean invalidExpression(Tree node) {
+        TreePath path = getCurrentPath();
+        if (errorType(path)) return true;
+        if (node instanceof MethodInvocationTree call) {
+            node = call.getMethodSelect();
+            path = new TreePath(path, node);
+        }
+        ExpressionTree receiver = switch (node) {
+            case MemberSelectTree select -> select.getExpression();
+            case MemberReferenceTree reference -> reference.getQualifierExpression();
+            case NewClassTree creation -> creation.getEnclosingExpression();
+            default -> null;
+        };
+        return receiver != null && errorType(new TreePath(path, receiver));
+    }
+
+    private boolean errorType(TreePath path) {
+        TypeMirror type = trees.getTypeMirror(path);
+        return type != null && type.getKind() == TypeKind.ERROR;
     }
 
     private static boolean validParameters(ExecutableElement method) {

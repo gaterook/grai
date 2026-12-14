@@ -28,7 +28,7 @@ final class QueryBehavior {
             for (var item : ranking.getAsJsonArray("limitations")) out.limitations.add(item.getAsString());
         }
         var results = ranking.getAsJsonArray("results");
-        int matches = Math.max(results.size(), number(ranking, "matches"));
+        long matches = Math.max(results.size(), number(ranking, "matches"));
         var seen = new HashSet<String>();
         for (var candidate : results) {
             if (out.rows.size() >= limit) break;
@@ -54,9 +54,7 @@ final class QueryBehavior {
         if (description == null || text.isBlank() || !Set.of("semantic", "lexical", "hybrid").contains(kind)) return false;
         Edge call = null;
         if ("derived_rationale".equals(basis)) {
-            int start = number(hit, "match_site");
-            if (start < symbol.startByte() || start >= symbol.endByte()) return false;
-            call = graph.explainedCall(symbol, start);
+            call = graph.explainedCall(symbol, number(hit, "match_site"));
             if (call == null || !tests && call.target().test() || !text.equals(graph.rationale(call))) return false;
         } else if (!"derived_summary".equals(basis) || !text.equals(description.summary())
                 || hit.has("match_site") && !hit.get("match_site").isJsonNull()) {
@@ -70,6 +68,7 @@ final class QueryBehavior {
         if (hit.has("signals") && hit.get("signals").isJsonArray()) row.add("signals", hit.get("signals"));
         if (call != null) {
             row.addProperty("match_site", call.site().startByte());
+            row.addProperty("match_site_end", call.site().endByte());
             row.addProperty("match_line", call.site().line());
             row.addProperty("match_target", call.target().signature());
             row.addProperty("match_file", call.target().file());
@@ -85,11 +84,11 @@ final class QueryBehavior {
                 ? value.getAsString() : "";
     }
 
-    private static int number(JsonObject item, String key) {
+    private static long number(JsonObject item, String key) {
         JsonElement value = item.get(key);
         if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) return -1;
         try {
-            return value.getAsBigDecimal().intValueExact();
+            return value.getAsBigDecimal().longValueExact();
         } catch (ArithmeticException | NumberFormatException invalid) {
             return -1;
         }

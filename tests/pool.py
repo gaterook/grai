@@ -108,7 +108,13 @@ class Pool(unittest.TestCase):
                     first = packet
                     retry = call("grai_submit", **packet)
                     self.assertEqual(retry, dict(receipt, accepted=0))
-                    call("grai_tasks", assignment=packet["assignment"], reject=True)
+                    recovered = call("grai_tasks", assignment=packet["assignment"])
+                    self.assertEqual(recovered["tasks"], [])
+                    self.assertTrue(recovered["already_saved"])
+                    self.assertEqual(recovered["next_assignment"], token)
+                    self.assertEqual(recovered["worker_saved"], count)
+                    reordered = dict(packet, items=packet["items"][::-1])
+                    self.assertEqual(call("grai_submit", **reordered), retry)
                     changed = [dict(packet["items"][0], unknown=["Unexpected value."]), *packet["items"][1:]]
                     call("grai_submit", **dict(packet, items=changed), reject=True)
                 pending.append(self.read(call, token))
@@ -134,6 +140,29 @@ class Pool(unittest.TestCase):
         owner, = call("grai_tasks", symbol="demo.Extra")["tasks"]
         next_task, = call("grai_tasks", file=FILE, after=owner["id"], limit=1)["tasks"]
         self.assertEqual(next_task["signature"], f"demo.Extra#amount{limit}()")
+
+    def test_worker_receipts_and_repair_after_rejected_fields(self):
+        with self.server() as call:
+            page = self.start(call, workers=1, limit=40)
+            token = page["assignments"][0]["assignment"]
+            for n in range(1, 9):
+                packet = self.read(call, token)
+                if n == 2:
+                    bad = call("grai_submit", **packet, snapshot="do-not-echo", reject=True)
+                    self.assertEqual((bad["error"], bad["field"]), ("invalid_submission", "arguments"))
+                    self.assertNotIn("do-not-echo", json.dumps(bad))
+                    items = [*packet["items"]]
+                    items[1] = dict(items[1], extra=True)
+                    invalid = call("grai_submit", **dict(packet, items=items), reject=True)
+                    self.assertEqual(invalid["field"], "items[1]")
+                    self.assertEqual(call("index_status")["worker_run"]["saved"], 5)
+                saved = call("grai_submit", **packet)
+                self.assertEqual(saved["saved"], 5)
+                self.assertEqual((saved["worker_saved"], saved["worker_accepted"]), (n * 5, n * 5))
+                token = saved.get("next_assignment")
+            self.assertIsNone(token)
+            self.assertEqual(saved["worker_result"], "worker_saved: 40, worker_accepted: 40")
+            self.assertEqual(call("index_status")["worker_run"]["saved"], 40)
 
     def test_fast_worker_can_drain_before_slow_worker(self):
         with self.server() as call:
@@ -172,6 +201,11 @@ class Pool(unittest.TestCase):
             token = page["assignments"][0]["assignment"]
             followup = call("grai_submit", **self.read(call, token))["next_assignment"]
             old = self.read(call, followup)
+            blocked = call("grai_tasks", **dict(RUN, workers=2, run_limit=55), reject=True)
+            self.assertEqual(blocked["error"], "run_in_progress")
+            call("grai_index", confirm=False, reject=True)
+            self.assertEqual(self.read(call, followup), old)
+            call("grai_tasks", end_batch=page["batch"])
             update = self.start(call, workers=2, limit=55)
             call("grai_tasks", assignment=followup, reject=True)
             call("grai_submit", **old, reject=True)
