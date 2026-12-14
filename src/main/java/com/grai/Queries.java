@@ -49,6 +49,7 @@ final class Queries {
         Reply out = new Reply(graph, name);
         switch (name) {
             case "search" -> QuerySearch.search(graph, in, out, search);
+            case "locate" -> QueryLocate.run(graph, in, out, reader, search);
             case "get_symbol" -> describe(in, out);
             case "get_calls" -> calls(in, out);
             case "get_source" -> source(in, out);
@@ -315,7 +316,7 @@ final class Queries {
         out.rows.add(item);
     }
 
-    private static String sha256(byte[] bytes) {
+    static String sha256(byte[] bytes) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
         } catch (NoSuchAlgorithmException e) {

@@ -13,7 +13,7 @@ import unittest
 
 TARGET = Path(__file__).resolve().parents[1] / "target"
 SCOPED = {"grai_submit", "grai_tasks", "grai_index", "grai_close", "search", "outline", "get_symbol", "get_source",
-          "get_calls", "find_path", "impact"}
+          "get_calls", "find_path", "impact", "locate"}
 CARD = ".grai/src/src/Demo.java.grai"
 
 

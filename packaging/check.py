@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT))
 import package
 
 TOOLS = {"grai_projects", "grai_tasks", "grai_submit", "grai_analyze", "grai_close", "grai_index", "index_status", "get_symbol",
-         "get_calls", "search", "find_path", "outline", "impact", "get_source"}
+         "get_calls", "search", "locate", "find_path", "outline", "impact", "get_source"}
 ARGS = ["serve", "--interactive", "--multi", "--threads", "5", "--setup", "--watch"]
 PROJECT = "class Demo { void checkout() { reserve(); } void reserve() {} }\n"
 
@@ -91,7 +91,7 @@ def check_packaging(base, claude):
     config = json.loads((plugin / ".mcp.json").read_text(encoding="utf-8"))
     assert config["mcpServers"]["grai"]["args"] == ARGS
     assert str(base) not in json.dumps(config) and str(ROOT) not in json.dumps(config)
-    assert json.loads((plugin / ".codex-plugin/plugin.json").read_text())["version"] == "0.3.3"
+    assert json.loads((plugin / ".codex-plugin/plugin.json").read_text())["version"] == "0.3.4"
     assert {p.name for p in (plugin / "server").iterdir()} == {"grai", "grai.jar"}
     target = claude / "src/Demo.java"
     extra = plugin / "extra"
@@ -114,6 +114,7 @@ def check_unbound(call, project):
     assert call("grai_analyze", {"confirm": False, "path": str(project)}).get("isError")
     assert call("grai_index", {"confirm": True}).get("isError")
     assert call("search", {"query": "reserve"}).get("isError")
+    assert call("locate", {"query": "reserve"}).get("isError")
     assert not (project / ".grai").exists(), "Unbound server changed a project"
 
 
@@ -170,6 +171,9 @@ def exercise(call, project, other, env, host):
     assert not list((project / "src").glob("*.grai"))
     result = answer(call("search", {"project_id": first_id, "query": "reserve"}))
     hit = next(row for row in result["results"] if row.get("symbol") == "Demo#reserve()")
+    candidate, = answer(call("locate", {"project_id": first_id, "query": "reserve", "limit": 1}))["results"]
+    assert candidate["symbol"] == hit["symbol"] and candidate["file"] == "src/Demo.java"
+    assert any(c["symbol"] == "Demo#checkout()" for c in candidate["callers"])
     evidence = {k: hit[k] for k in ["source_id", "snapshot", "source_sha256"]}
     evidence["project_id"] = first_id
     assert "void reserve()" in answer(call("get_source", evidence))["results"][0]["source"]
@@ -277,7 +281,7 @@ def check_claude(base, env, mcpb, project, other):
         run([mcpb, "unpack", bundle, root], base, env)
         run([mcpb, "validate", root / "manifest.json"], base, env)
     manifest = json.loads((root / "manifest.json").read_text())
-    assert manifest["version"] == "0.3.3" and not manifest.get("user_config")
+    assert manifest["version"] == "0.3.4" and not manifest.get("user_config")
     conf = manifest["server"]["mcp_config"]
     assert conf["command"] == "${__dirname}/server/grai"
     assert conf["args"] == ARGS
@@ -288,6 +292,7 @@ def check_claude(base, env, mcpb, project, other):
             rpc("notifications/initialized", {}, notify=True)
             tools = {t["name"]: t for t in rpc("tools/list", {})["tools"]}
             assert TOOLS <= tools.keys()
+            assert tools["locate"]["annotations"]["readOnlyHint"]
             for name in TOOLS - {"index_status", "grai_analyze", "grai_projects"}:
                 assert "project_id" in tools[name]["inputSchema"]["required"], name
             assert "path" not in tools["grai_analyze"]["inputSchema"]["required"]
@@ -328,7 +333,8 @@ def check_codex(base, env, market, project, other, headless):
             "marketplacePath": str(market / ".agents/plugins/marketplace.json"), "pluginName": "grai"
         })["plugin"]
         assert plugin["summary"]["enabled"] and plugin["onboardingSkill"]["name"] == "grai:setup"
-        assert {s["name"] for s in plugin["skills"]} == {"grai:setup", "grai:projects", "grai:analyze", "grai:enrich", "grai:explore"}
+        assert {s["name"] for s in plugin["skills"]} == {
+            "grai:setup", "grai:projects", "grai:analyze", "grai:enrich", "grai:explore", "grai:locate"}
         servers = rpc("mcpServerStatus/list", {"serverName": "grai"})["data"]
         assert len(servers) == 1 and TOOLS <= set(servers[0]["tools"]), servers
         thread = rpc("thread/start", {"ephemeral": True, "cwd": str(project / "src"), "sandbox": "read-only"})

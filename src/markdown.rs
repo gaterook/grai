@@ -43,175 +43,13 @@ fn index_path(dir: &str) -> String {
         format!(".grai/index/{dir}/_index.grai")
     }
 }
-fn render(
-    source: &crate::files::Source,
-    symbols: &[&Symbol],
-    all: &HashMap<&str, &Symbol>,
-    sites: &HashMap<&str, Vec<&Site>>,
-    incoming: &HashMap<&str, Vec<&Site>>,
-    graph: &Snapshot,
-) -> String {
-    let path = format!(".grai/src/{}.grai", source.path);
-    let map_link = |symbol: &Symbol| {
-        let target = format!(".grai/src/{}.grai", symbol.file);
-        format!("[{}]({})", code(&symbol.signature), link(&path, &target))
-    };
-    let label = symbols
+pub(crate) mod compact;
+
+pub(crate) fn map_count(paths: &[String]) -> usize {
+    paths
         .iter()
-        .find(|s| s.kind == "type")
-        .map_or(source.path.as_str(), |s| &s.signature);
-    let coverage = if symbols
-        .iter()
-        .any(|s| graph.descriptions.contains_key(&s.id))
-    {
-        "Static declarations with AI notes. Verify derived text against source."
-    } else {
-        "Static declarations only."
-    };
-    let mut data = format!(
-        "# {}\n\n- Format · `grai-md/1`\n- Source · [{}]({}) · L1–{}\n- SHA-256 · `{}`\n- Scope · Java · {}\n- Coverage · {coverage} Runtime targets unknown.\n",
-        code(label),
-        code(&source.path),
-        link(&path, &source.path),
-        source.text.lines().count().max(1),
-        source.sha256,
-        if source.test { "test" } else { "main" }
-    );
-    let limits = &graph.analysis.limitations;
-    if !limits.is_empty() {
-        data.push_str(&format!(
-            "- Analysis limits · {}\n",
-            code(&limits.join(", "))
-        ))
-    }
-    for s in symbols {
-        data.push_str(&format!(
-            "\n## {} · L{}–{}\n\n{} · {} [static]{}\n",
-            code(&s.signature),
-            s.start_line,
-            s.end_line,
-            s.kind,
-            code(&s.summary),
-            if s.entry { " · entry point" } else { "" }
-        ));
-        let description = graph.descriptions.get(&s.id).filter(|d| d.owner == s.id);
-        if let Some(d) = description {
-            let proof = &d.evidence;
-            data.push_str(&format!("\nAI evidence [derived] · {} · {}\n\n- Host · {} · Model · {} · Input fingerprint · {}\n",
-                code(&proof.schema), code(&proof.language),code(&d.host), code(&d.model), code(&d.fingerprint)));
-            for (label, claim) in proof
-                .facts
-                .iter()
-                .map(|c| ("Fact", c))
-                .chain(proof.purpose.iter().map(|c| ("Purpose", c)))
-            {
-                let refs = claim
-                    .lines
-                    .iter()
-                    .map(|n| format!("L{n}"))
-                    .chain(claim.sites.iter().map(|id| code(id)))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                data.push_str(&format!("- {label} · {} · {refs}\n", code(&claim.text)));
-            }
-            for gap in &proof.unknown {
-                data.push_str(&format!("- Unknown · {}\n", code(gap)));
-            }
-        }
-        if let Some(refs) = incoming.get(s.id.as_str()) {
-            data.push_str("\n### Referenced by\n\n");
-            for site in refs.iter().take(30) {
-                if let Some(owner) = all.get(site.owner.as_str()) {
-                    data.push_str(&format!(
-                        "- {} · L{} · {} · {}\n",
-                        map_link(owner),
-                        site.line,
-                        site.op,
-                        site.resolution
-                    ));
-                }
-            }
-            if refs.len() > 30 {
-                data.push_str(&format!(
-                    "\n{} additional sites omitted. Use `get_calls` to inspect callers.\n",
-                    refs.len() - 30
-                ));
-            }
-        }
-        let Some(uses) = sites.get(s.id.as_str()) else {
-            continue;
-        };
-        let mut sections: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-        let mut occurrence: HashMap<(&str, u32), usize> = HashMap::new();
-        // Multiple calls can begin at one byte in a chained expression.
-        let mut call_counts = HashMap::new();
-        if description.is_some_and(|d| !d.links.is_empty()) {
-            for site in uses
-                .iter()
-                .filter(|p| matches!(p.op.as_str(), "CALL" | "CONSTRUCT"))
-            {
-                *call_counts.entry(site.start_byte).or_insert(0usize) += 1;
-            }
-        }
-        for p in uses {
-            let section = match (p.resolution.as_str(), p.op.as_str()) {
-                ("ambiguous" | "unresolved", _) => "Uncertain sites",
-                (_, "REFERENCE") => "Method references",
-                (_, "CALL" | "CONSTRUCT") => "Calls",
-                _ => "Field and type dependencies",
-            };
-            let pos = occurrence.entry((section, p.line)).or_default();
-            *pos += 1;
-            let sig = p
-                .target
-                .as_deref()
-                .and_then(|id| all.get(id))
-                .map_or_else(|| code(&p.name), |t| map_link(t));
-            let mut line = format!(
-                "- L{}#{} · {} · {} · {} · {}",
-                p.line, pos, sig, p.op, p.dispatch, p.resolution
-            );
-            if !p.condition.is_empty() {
-                line.push_str(&format!(" · {}", code(&p.condition)));
-            }
-            if matches!(p.op.as_str(), "CALL" | "CONSTRUCT")
-                && p.resolution == "resolved"
-                && p.target.as_deref().is_some_and(|id| all.contains_key(id))
-                && call_counts.get(&p.start_byte) == Some(&1)
-                && let Some(why) = description.and_then(|d| d.links.get(&p.start_byte))
-            {
-                line.push_str(&format!(
-                    " · {} · AI rationale [derived] · {}",
-                    code(&format!("s{}", p.start_byte - s.start_byte)),
-                    code(why)
-                ));
-            }
-            for id in p
-                .candidates
-                .iter()
-                .filter(|id| Some(*id) != p.target.as_ref())
-                .take(10)
-            {
-                if let Some(c) = all.get(id.as_str()) {
-                    line.push_str(&format!(
-                        "\n  - Candidate · {} · {}",
-                        code(&c.signature),
-                        code(&c.file)
-                    ));
-                }
-            }
-            sections.entry(section).or_default().push(line);
-        }
-        for (section, lines) in sections {
-            data.push_str(&format!("\n### {section}\n\n{}\n", lines.join("\n")));
-        }
-    }
-    let rev = digest(&data);
-    data.replacen(
-        "- Scope ·",
-        &format!("- Card · `{}`\n- Scope ·", &rev[..16]),
-        1,
-    )
+        .filter(|p| !p.starts_with(".grai/evidence/"))
+        .count()
 }
 
 pub fn cards(scan: &Scan, graph: &Snapshot) -> Result<Cards> {
@@ -250,15 +88,11 @@ fn render_cards(scan: &Scan, graph: &Snapshot, batch: Option<&[&str]>) -> Result
         }
     }
     let mut sites: HashMap<&str, Vec<&Site>> = HashMap::new();
-    let mut incoming: HashMap<&str, Vec<&Site>> = HashMap::new();
     for p in &graph.analysis.sites {
-        if batch.is_none() || affected.contains(p.owner.as_str()) {
-            sites.entry(&p.owner).or_default().push(p);
-        }
-        if let Some(target) = &p.target
-            && (batch.is_none() || affected.contains(target.as_str()))
+        if (batch.is_none() || affected.contains(p.owner.as_str()))
+            && matches!(p.op.as_str(), "CALL" | "CONSTRUCT")
         {
-            incoming.entry(target).or_default().push(p);
+            sites.entry(&p.owner).or_default().push(p);
         }
     }
     let mut cards = Cards::new();
@@ -270,10 +104,11 @@ fn render_cards(scan: &Scan, graph: &Snapshot, batch: Option<&[&str]>) -> Result
             let names = per_file
                 .get(file.path.as_str())
                 .map_or(&[][..], Vec::as_slice);
-            cards.insert(
-                out.clone(),
-                render(file, names, &all, &sites, &incoming, graph),
-            );
+            let (body, proof) = compact::render(file, names, &all, &sites, graph, &scan.language)?;
+            cards.insert(out.clone(), body);
+            if let Some(content) = proof {
+                cards.insert(compact::evidence_path(&file.path), content);
+            }
         }
         let mut path = file.path.as_str();
         if batch.is_some()
@@ -293,7 +128,12 @@ fn render_cards(scan: &Scan, graph: &Snapshot, batch: Option<&[&str]>) -> Result
         }
     }
     ensure!(
-        batch.is_none() || cards.len() == files.len(),
+        batch.is_none()
+            || cards
+                .keys()
+                .filter(|path| path.starts_with(".grai/src/"))
+                .count()
+                == files.len(),
         "Missing declaration source"
     );
     for (directory, items) in children {
@@ -443,10 +283,10 @@ pub fn verify_layout(root: &Root, scan: &Scan, graph: &Snapshot, receipt: &Recei
                 "Root links integrity mismatch"
             );
         }
-        if path.starts_with(".grai/index/") {
+        if path != ROOT_INDEX {
             ensure!(
                 receipt.outputs.get(&path) == Some(&digest(body)),
-                "Directory link integrity mismatch"
+                "Generated map or evidence integrity mismatch"
             );
         }
     }
@@ -454,6 +294,10 @@ pub fn verify_layout(root: &Root, scan: &Scan, graph: &Snapshot, receipt: &Recei
 }
 
 pub fn check(root: &Root, receipt: &Receipt) -> Result<()> {
+    ensure!(
+        receipt.map_format == 2,
+        "Older map format. Run grai sync to migrate the shared maps"
+    );
     for (path, expected) in &receipt.outputs {
         let data = root
             .read(path, MAX_CARD)?

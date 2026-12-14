@@ -17,7 +17,7 @@ import java.util.List;
 public final class Worker {
     private static final Gson JSON = new GsonBuilder().disableHtmlEscaping().create();
     private static final List<String> TOOLS = List.of(
-            "search", "get_symbol", "get_calls", "find_path", "impact", "outline", "get_source");
+            "search", "locate", "get_symbol", "get_calls", "find_path", "impact", "outline", "get_source");
 
     private Queries queries;
     private List<String> hits = List.of();

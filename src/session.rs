@@ -23,7 +23,7 @@ pub fn checkout_choice(path: &Path, grants: &[Root]) -> Result<Option<Value>> {
         "selected":false, "indexed":false, "watching":false,
         "primary":{"path":linked.primary, "branch":linked.primary_branch},
         "current":{"path":path, "branch":linked.current_branch},
-        "next":"Ask which checkout to analyze. Recommend the primary checkout for shared maps. It excludes edits made only in this worktree. A null branch means detached HEAD. After the user chooses, pass that exact absolute path to grai_analyze with confirm=true, or to grai analyze. Review and commit .grai/src to share it."
+        "next":"Ask which checkout to analyze. Recommend the primary checkout for shared maps. It excludes edits made only in this worktree. A null branch means detached HEAD. After the user chooses, pass that exact absolute path to grai_analyze with confirm=true, or to grai analyze. Review and commit .grai/src with matching .grai/evidence files to share it."
     })))
 }
 

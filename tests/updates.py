@@ -103,7 +103,7 @@ class Updates(unittest.TestCase):
         self.assertIn("source_changed", self.run_cli("query", "outline", fail=True))
         change = self.run_cli("sync")
         self.assertEqual(change["previous"], initial["snapshot"])
-        self.assertIn("#pay(", self.card.read_text())
+        self.assertIn("## `pay(shop.Order)`", self.card.read_text())
         # Git can reuse its cached stat for the deliberately identical size and
         # mtime above. Give the separate checkout test a normal saved edit.
         os.utime(self.source, None)
@@ -113,7 +113,7 @@ class Updates(unittest.TestCase):
         self.assertTrue(self.run_cli("sync")["unchanged"])
         self.git("switch", "-q", "initial")
         self.assertEqual(self.run_cli("sync")["snapshot"], initial["snapshot"])
-        self.assertIn("#buy(", self.card.read_text())
+        self.assertIn("## `buy(shop.Order)`", self.card.read_text())
         new_path = self.project / "module # [1] /Basket.java"
         new_path.parent.mkdir()
         self.source.rename(new_path)
@@ -142,9 +142,9 @@ class Updates(unittest.TestCase):
         self.assertTrue(call("grai_index", confirm=True)["watching"])
         self.source.write_bytes(self.source.read_bytes().replace(b"void buy", b"void pay"))
         deadline = time.monotonic() + 20
-        while "#pay(" not in self.card.read_text() and time.monotonic() < deadline:
+        while "## `pay(shop.Order)`" not in self.card.read_text() and time.monotonic() < deadline:
             time.sleep(0.2)
-        self.assertIn("#pay(", self.card.read_text())
+        self.assertIn("## `pay(shop.Order)`", self.card.read_text())
         self.assertFalse(call("index_status")["stale"])
         (self.project / ".graiignore").write_text(FILE + "\n")
         time.sleep(5.7)
@@ -251,15 +251,61 @@ class Updates(unittest.TestCase):
         self.run_cli("sync")
         self.assertFalse(self.run_cli("check")["stale"])
 
+    def test_compact_map_keeps_explicit_overloads_and_only_three_distinct_project_calls(self):
+        (self.project / "Inventory.java").write_text("""class Inventory {
+    static final int LIMIT = 4;
+    Inventory() {}
+    void load() { load(1); load(2); sync(); flush(); close(); System.gc(); }
+    void load(int n) {}
+    void sync() {}
+    void flush() {}
+    void close() {}
+    Runnable callback = () -> {};
+    record Entry(int value) { int read() { return value; } }
+    int size() { return LIMIT; }
+}
+""")
+        self.run_cli("index")
+        card = (self.maps / "src/Inventory.java.grai").read_text()
+        headings = [line for line in card.splitlines() if line.startswith("#")]
+        self.assertEqual(headings, [
+            "# `Inventory`", "## `Inventory()`", "## `load()`", "## `load(int)`", "## `sync()`",
+            "## `flush()`", "## `close()`", "## `size()`", "# `Inventory.Entry`", "## `read()`",
+        ])
+        hint, = [line for line in card.splitlines() if line.startswith("Calls ")]
+        for target in ("load(int)", "sync()", "flush()"):
+            self.assertEqual(hint.count(target), 1)
+        self.assertNotIn("close()", hint)
+        for detail in ("LIMIT", "lambda", "callback", "System", "gc()", "value()",
+                       "Referenced by", "Candidate", "Field and type dependencies", "resolved", "[static]"):
+            self.assertNotIn(detail, card)
+        calls = self.run_cli("query", "get_calls", json.dumps(
+            {"symbol": "Inventory#load()", "direction": "out", "max_tokens": 8000}))["results"]
+        self.assertEqual([edge["target"] for edge in calls if edge["resolution"] == "resolved"],
+                         ["Inventory#load(int)", "Inventory#load(int)", "Inventory#sync()",
+                          "Inventory#flush()", "Inventory#close()"])
+
     def test_profile_export_and_markdown_links(self):
         self.assertEqual(self.run_cli("init", "--dry-run")["files"], 5)
         self.assertFalse(self.maps.exists() or self.state.exists())
         first = self.run_cli("index", "--structure")
-        self.assertIn("L12#1", self.card.read_text())
-        ref = self.project / ".grai/src/src/main/java/shop/OrderManager.java.grai"
-        self.assertIn("### Referenced by", ref.read_text())
-        self.assertIn("shop.Basket#buy(shop.Order)", ref.read_text())
-        self.assertIn("inferred", (self.card.parent / "Checkout.java.grai").read_text())
+        card = self.card.read_text().splitlines()
+        self.assertEqual([line for line in card if line.startswith("#")],
+                         ["# `shop.Basket`", "## `Basket(shop.OrderManager)`", "## `buy(shop.Order)`"])
+        hint, = [line for line in card if line.startswith("Calls ")]
+        self.assertIn("OrderManager.addOrder(", hint)
+        ref = self.card.with_name("OrderManager.java.grai").read_text()
+        self.assertNotIn("Referenced by", ref)
+        self.assertNotIn("shop.Basket#buy(shop.Order)", ref)
+        self.assertNotIn("inferred", self.card.with_name("Checkout.java.grai").read_text())
+        call, _ = self.server()
+        edge, = call("get_calls", symbol="shop.OrderManager#addOrder(shop.Order)", direction="in")["results"]
+        self.assertEqual((edge["caller"], edge["line"], edge["resolution"]),
+                         ("shop.Basket#buy(shop.Order)", 12, "resolved"))
+        edges = call("get_calls", symbol="shop.Checkout#addOrder(shop.Order)",
+                     direction="out", max_tokens=8000)["results"]
+        self.assertEqual([e["line"] for e in edges if e["target"] == "shop.Order#quantity()"
+                          and e["resolution"] == "inferred"], [8, 8, 11])
         for path in self.maps.rglob("*.grai"):
             for url in re.findall(r"\]\(([^)]+)\)", path.read_text()):
                 target = (path.parent / unquote(url)).resolve()

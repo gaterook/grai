@@ -52,7 +52,7 @@ class Quick(unittest.TestCase):
         before = self.files()
         report = self.cli("doctor")
         self.assertTrue(report["ok"] and report["version"] and report["platform"])
-        self.assertEqual((report["java_worker"], report["query_tools"]), ("ready", 7))
+        self.assertEqual((report["java_worker"], report["query_tools"]), ("ready", 8))
         for field in ("selected", "indexed", "watching", "api_key_required", "remote_requests"):
             self.assertIs(report[field], False)
         self.assertEqual(report["model_spend_usd"], 0)
@@ -74,6 +74,51 @@ class Quick(unittest.TestCase):
         self.assertTrue(live["available"])
         self.assertEqual(live["progress_path"],planned["progress_path"])
         self.assertEqual(live["progress_path"],report["progress_path"])
+
+    def test_locate_routes_edits_with_context_and_never_writes(self):
+        checkout(self.project)
+        self.source.write_text("class Inner {\n  void reserve() { save(); }\n  void save() {}\n"
+                               "  void loadInner() {}\n  void storeInner() {}\n}\n")
+        (self.project / "Outer.java").write_text("class Outer { void run() { new Inner().reserve(); } }\n")
+        (self.project / "OuterTest.java").write_text("class OuterTest { void check() { new Inner().reserve(); } }\n")
+        before = self.files()
+        self.cli("locate", "reserve", fail=True)
+        self.assertEqual(self.files(), before)
+        analyzed = self.cli("analyze")
+        before = self.files()
+        args = ["locate", "reserve", "--path-prefix", "module/", "--limit", "1"]
+        report = self.cli(*args)
+        self.assertEqual(report["project_path"], str(self.project))
+        self.assertEqual(report["snapshot"], analyzed["snapshot"])
+        hit, = report["results"]
+        self.assertEqual((hit["symbol"], hit["line"]), ("Inner#reserve()", 2))
+        self.assertEqual(hit["map"], ".grai/src/module/src/main/java/Inner.java.grai")
+        self.assertTrue(hit["signals"])
+        for group, name in (("callers", "Outer#run()"), ("dependencies", "Inner#save()"),
+                            ("tests", "OuterTest#check()")):
+            self.assertIn(name, [row["symbol"] for row in hit[group]])
+        filtered = self.cli("--repo", self.project, *args, "--no-tests", cwd=self.home)
+        self.assertFalse(filtered["results"][0].get("tests"))
+        text = subprocess.check_output([BIN, *args, "--text"], cwd=self.deep, env=self.env,
+                                       timeout=45, text=True)
+        for fragment in ("Inner.java:2", "Inner#reserve()", "Outer#run()", "Inner#save()",
+                         "OuterTest#check()", hit["basis"]):
+            self.assertIn(fragment, text)
+        self.cli("locate", " ", fail=True)
+        self.cli("locate", "reserve", "--limit", "11", fail=True)
+        self.cli(*args, "--cursor", "invalid", fail=True)
+        # Force multiple pages using actual name matches. A class name alone
+        # should never promote all methods from the same source file.
+        matches = self.cli("locate", "Inner")["results"]
+        self.assertEqual({row["symbol"] for row in matches}, {"Inner", "Inner#loadInner()", "Inner#storeInner()"})
+        page = self.cli("locate", "Inner", "--max-tokens", "200")
+        self.assertTrue(page["truncated"])
+        more = self.cli("locate", "Inner", "--cursor", page["cursor"])
+        self.assertEqual([row["id"] for row in page["results"] + more["results"]],
+                         [row["id"] for row in matches])
+        self.assertEqual(self.files(), before)
+        self.source.write_text("class Inner { void book() {} }\n")
+        self.assertEqual(self.cli("locate", "reserve", fail=True)["error"], "source_changed")
 
     def test_automatic_root_preview_index_and_read_only_search(self):
         checkout(self.project)

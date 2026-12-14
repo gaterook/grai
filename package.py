@@ -42,7 +42,8 @@ def write_codex(staging: Path, runtime: Path) -> None:
     shutil.copyfile(source / "marketplace.json", catalog / "marketplace.json")
     plugin = staging / "plugins/grai"
     for name in [".codex-plugin/plugin.json", "skills/setup/SKILL.md",
-                 "skills/analyze/SKILL.md", "skills/projects/SKILL.md", "skills/enrich/SKILL.md", "skills/explore/SKILL.md"]:
+                 "skills/analyze/SKILL.md", "skills/projects/SKILL.md", "skills/enrich/SKILL.md", "skills/explore/SKILL.md",
+                 "skills/locate/SKILL.md"]:
         (plugin / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / name, plugin / name)
     (plugin / "server").mkdir()

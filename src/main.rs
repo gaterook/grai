@@ -55,6 +55,26 @@ enum Action {
     },
     /// Search the current Java index using plain text.
     Search { query: String },
+    /// Find likely edit locations with callers, dependencies and related tests.
+    Locate {
+        /// Describe the change or name an indexed declaration.
+        query: String,
+        /// Restrict candidate files to this project-relative prefix.
+        #[arg(long)]
+        path_prefix: Option<String>,
+        /// Exclude test files from both candidates and related locations.
+        #[arg(long)]
+        no_tests: bool,
+        /// Return up to this many candidates (default 3).
+        #[arg(long, value_parser=clap::value_parser!(u8).range(1..=10))]
+        limit: Option<u8>,
+        /// Adjust the response budget (default 4000).
+        #[arg(long, value_parser=clap::value_parser!(u16).range(200..=8000))]
+        max_tokens: Option<u16>,
+        /// Continue the same query using a cursor from the previous page.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
     /// Locate the private, auto-refreshing progress dashboard. No project scan.
     Progress {
         #[arg(conflicts_with = "repo")]
@@ -187,7 +207,41 @@ fn run() -> Result<()> {
         }
         Action::Search { query } => {
             return report(
-                quick::search(cli.repo.as_deref(), cli.threads, query)?,
+                quick::lookup(
+                    cli.repo.as_deref(),
+                    cli.threads,
+                    "search",
+                    json!({"query":query}),
+                )?,
+                cli.text,
+            );
+        }
+        Action::Locate {
+            query,
+            path_prefix,
+            no_tests,
+            limit,
+            max_tokens,
+            cursor,
+        } => {
+            let mut args = json!({"query":query});
+            if let Some(prefix) = path_prefix {
+                args["path_prefix"] = json!(prefix);
+            }
+            if *no_tests {
+                args["include_tests"] = json!(false);
+            }
+            if let Some(limit) = limit {
+                args["limit"] = json!(limit);
+            }
+            if let Some(tokens) = max_tokens {
+                args["max_tokens"] = json!(tokens);
+            }
+            if let Some(cursor) = cursor {
+                args["cursor"] = json!(cursor);
+            }
+            return report(
+                quick::lookup(cli.repo.as_deref(), cli.threads, "locate", args)?,
                 cli.text,
             );
         }
@@ -326,6 +380,7 @@ fn run() -> Result<()> {
         | Action::Doctor
         | Action::Progress { .. }
         | Action::Search { .. }
+        | Action::Locate { .. }
         | Action::Mcp { .. } => unreachable!(),
         Action::Check => e.status(true)?,
         Action::Query { tool, arguments } => {
@@ -345,29 +400,81 @@ fn run() -> Result<()> {
     report(result, cli.text)
 }
 
-fn print_search(report: &Value) {
-    let plain = |value: &Value| {
-        value
-            .as_str()
-            .unwrap_or("")
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect::<String>()
-    };
-    println!(
-        "{} matches · snapshot {}",
-        report["matches"],
-        plain(&report["snapshot"])
-    );
+fn plain(value: &Value) -> String {
+    value.as_str().unwrap_or("").replace(
+        |c: char| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'),
+        " ",
+    )
+}
+
+fn print_context(hit: &Value) {
+    if let Some(signals) = hit["signals"].as_array().filter(|s| !s.is_empty()) {
+        let exact = matches!(
+            hit["basis"].as_str(),
+            Some("identifier" | "exact_signature")
+        );
+        println!(
+            "   Matched {}",
+            signals
+                .iter()
+                .filter(|v| !exact || *v != "identifier_parts")
+                .map(|v| plain(v).replace('_', " "))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    println!("   Map {}", plain(&hit["map"]));
+    for (field, label) in [
+        ("callers", "Caller"),
+        ("dependencies", "Calls"),
+        ("tests", "Test"),
+    ] {
+        if let Some(rows) = hit[field].as_array() {
+            for row in rows {
+                let via = if row["via"].is_string() {
+                    format!(" via {}", plain(&row["via"]))
+                } else {
+                    String::new()
+                };
+                println!(
+                    "   {label}  {}:{}  {}{via}  [{}]",
+                    plain(&row["file"]),
+                    row["line"],
+                    plain(&row["symbol"]),
+                    plain(&row["resolution"])
+                );
+                if row["derived_rationale"].is_string() {
+                    println!("      [derived] {}", plain(&row["derived_rationale"]));
+                }
+            }
+        }
+    }
+}
+
+fn print_matches(report: &Value) {
+    let locate = report["tool"] == "locate";
+    if locate {
+        println!("Potential edit locations · {}", report["matches"]);
+    } else {
+        println!(
+            "{} matches · snapshot {}",
+            report["matches"],
+            plain(&report["snapshot"])
+        );
+    }
     if let Some(rows) = report["results"].as_array() {
         for hit in rows {
+            let suffix = if locate {
+                String::new()
+            } else {
+                format!("  [{}]", plain(&hit["basis"]))
+            };
             println!(
-                "{}  {}  {}:{}  [{}]",
+                "{}  {}  {}:{}{suffix}",
                 hit["rank"],
                 plain(&hit["symbol"]),
                 plain(&hit["file"]),
-                hit["line"],
-                plain(&hit["basis"])
+                hit["line"]
             );
             if let Some(reason) = hit
                 .get("derived_rationale")
@@ -375,12 +482,22 @@ fn print_search(report: &Value) {
             {
                 println!("   [derived] {}", plain(reason))
             }
+            if locate {
+                print_context(hit);
+            }
         }
     }
-    println!(
-        "Coverage {} · freshness {} · limits {} · truncated {}",
-        report["coverage"], report["freshness"], report["limitations"], report["truncated"]
-    );
+    if locate {
+        if report["truncated"] == true {
+            println!("Partial results. Narrow the query or increase --limit or --max-tokens.");
+        }
+        println!("Static matches can be incomplete. Verify the source before editing.");
+    } else {
+        println!(
+            "Coverage {} · freshness {} · limits {} · truncated {}",
+            report["coverage"], report["freshness"], report["limitations"], report["truncated"]
+        );
+    }
     if let Some(cursor) = report["cursor"].as_str() {
         println!("Cursor {cursor}")
     }
@@ -390,8 +507,11 @@ fn report(mut result: Value, text: bool) -> Result<()> {
     if result.get("schema").is_none() {
         result["schema"] = json!(1);
     }
-    if text && result["tool"] == "search" && result.get("error").is_none() {
-        print_search(&result);
+    if text
+        && matches!(result["tool"].as_str(), Some("search" | "locate"))
+        && result.get("error").is_none()
+    {
+        print_matches(&result);
     } else if text {
         if let Some(obj) = result.as_object() {
             for (key, v) in obj {

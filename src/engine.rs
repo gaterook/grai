@@ -271,7 +271,7 @@ impl Engine {
             markdown::guard(&self.root, &receipt, p)?;
             self.root.write(p, cards[p].as_bytes())?;
         }
-        Ok(json!({"maps_written":writes.len(),"snapshot":state.current.id}))
+        Ok(json!({"maps_written":markdown::map_count(&writes),"snapshot":state.current.id}))
     }
     pub fn index(&mut self, force: bool, approval: bool) -> Result<Value> {
         self.index_with(force, approval, None, false)
@@ -383,7 +383,7 @@ impl Engine {
                     "scip":state.current.scip,"would_write":update,"would_remove":remove,"enrichment":enrich::status(&state.current)}),
                 );
             }
-            if !restored && update.is_empty() && remove.is_empty() {
+            if receipt.map_format == 2 && !restored && update.is_empty() && remove.is_empty() {
                 self.root.prepare_maps()?;
                 self.trust.refresh_backup(&receipt, &state.current)?;
                 if watch != receipt.watch {
@@ -536,6 +536,7 @@ impl Engine {
         };
         outputs.extend(cards.iter().map(|(p, s)| (p.clone(), digest(s))));
         let next = Receipt {
+            map_format: 2,
             status_cache: Some(json!({"checksum":checksum,"summary":summary})),
             backup: Some(digest(&backup)),
             pending: None,
@@ -603,7 +604,7 @@ impl Engine {
         self.trust.save(&next)?;
         self.active = None;
         self.watch_error = false;
-        Ok((update.len(), remove.len()))
+        Ok((markdown::map_count(&update), markdown::map_count(&remove)))
     }
 
     pub fn submit(&mut self, args: &Value, dry_run: bool) -> Result<Value> {
@@ -636,6 +637,10 @@ impl Engine {
         ensure!(
             scan.id == receipt.source(),
             "Source changed. Refresh before requesting new tasks"
+        );
+        ensure!(
+            !write || receipt.map_format == 2,
+            "Run grai sync before submitting to older maps"
         );
         let mut active = self.take_store(&receipt)?;
         let state = &mut active.store;
@@ -752,7 +757,7 @@ impl Engine {
             self.load(store, &scan)?;
             active.java_loaded = true;
         }
-        let hits = if tool == "search" {
+        let hits = if matches!(tool, "search" | "locate") {
             let q = args["query"].as_str().context("Expected query string")?;
             ensure!(q.len() <= 4096, "Query too long");
             store.search(q)?

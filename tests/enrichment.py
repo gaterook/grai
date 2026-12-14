@@ -51,6 +51,7 @@ class Enrichment(unittest.TestCase):
         self.source.with_name("Extra.java").write_text(
             "package demo; class Extra { void run() {} }\n", encoding="utf-8")
         self.card = self.root / f".grai/src/{FILE}.grai"
+        self.evidence = self.root / f".grai/evidence/{FILE}.json"
         self.db = None
 
     def check_database(self, report):
@@ -144,7 +145,9 @@ class Enrichment(unittest.TestCase):
                     items=[item(tasks[s]) for s in symbols])
 
     def artifacts(self):
-        paths = [self.db, self.backup, self.receipt, *(self.root / ".grai").rglob("*.grai")]
+        maps = self.root / ".grai"
+        paths = [self.db, self.backup, self.receipt, *maps.rglob("*.grai"),
+                 *(maps / "evidence").rglob("*.json")]
         return {p: p.read_bytes() for p in paths if p.is_file()}
 
     def test_compact_drafts_preserve_evidence_scope_and_atomicity(self):
@@ -366,6 +369,57 @@ class Enrichment(unittest.TestCase):
             self.assertFalse(call("grai_tasks", symbol=TOTAL)["tasks"])
             self.assertEqual(call("index_status")["enrichment"]["completed"], 1)
 
+    def test_compact_card_keeps_prose_and_explained_edges_separate_from_verification(self):
+        with self.server() as call:
+            self.assertFalse(self.evidence.exists())
+            pending = self.card.read_text()
+            self.assertIn("\nCalls ", pending)
+            packet = self.batch(call, "demo.Invoice", TOTAL)
+            overview = "Calculates the invoice amount and payment deadline."
+            packet["items"][0]["facts"][0]["text"] = overview
+            call("grai_submit", **packet)
+            card = self.card.read_text()
+            body, footer = card.rstrip().rsplit("\n", 1)
+            self.assertTrue(footer.startswith("<!-- grai-md/2 ") and footer.endswith(" -->"))
+            self.assertIn(sha256(self.source.read_bytes()).hexdigest(), footer)
+            self.assertIn(sha256(self.evidence.read_bytes()).hexdigest(), footer)
+            self.assertTrue(body.startswith("# `demo.Invoice`\n\n" + overview))
+            self.assertIn("## `total()`\n\n" + SUMMARY, body)
+            self.assertIn("## `due()`", body)
+            for text in (overview, SUMMARY, REASON):
+                self.assertEqual(body.count(text), 1)
+            edge, = [line for line in body.splitlines() if REASON in line]
+            self.assertTrue(edge.startswith("- ") and "Invoice.rate()" in edge)
+            for term in ("\nCalls ", "AI evidence", "Input fingerprint", "Referenced by", "[static]",
+                         "Host", "Model", "resolved", "gpt-6-luna", "SHA-256", "<!--"):
+                self.assertNotIn(term, body)
+            before = self.artifacts()
+            self.assertEqual(call("grai_index", confirm=True)["maps_written"], 0)
+            self.assertEqual(self.artifacts(), before)
+
+    def test_repeated_calls_share_one_explanation_and_restore_distinct_sites(self):
+        self.source.write_text(SOURCE.replace("return rate();", "return rate() + rate();"))
+        summary = "Adds two rate values to calculate total_cost in €."
+        with self.server() as call:
+            packet = self.batch(call, TOTAL)
+            packet["items"][0]["facts"][0]["text"] = summary
+            submitted = call("grai_submit", **packet)
+            self.assertEqual(submitted["enrichment"]["links"], 2)
+            body = self.card.read_text()
+            self.assertEqual(body.count(REASON), 1)
+            self.assertEqual(body.count("Invoice.rate()"), 1)
+            self.assertNotIn(REASON, self.evidence.read_text())
+            self.assertNotIn(summary, self.evidence.read_text())
+        subprocess.run([BIN, "--repo", self.root, "rebuild"], env=self.env, capture_output=True,
+                       cwd=self.home, check=True, timeout=45)
+        with self.server(readonly=True) as read:
+            row, = read("get_symbol", symbol=TOTAL)["results"]
+            self.assertEqual(row["derived_summary"], summary)
+            edges = read("get_calls", symbol=TOTAL, direction="out")["results"]
+            self.assertEqual([edge["derived_rationale"] for edge in edges], [REASON, REASON])
+            self.assertNotEqual(edges[0]["span"], edges[1]["span"])
+            self.assertEqual(self.card.read_text(), body)
+
     def test_submit_retry_restart_and_readonly_mode(self):
         with self.server(watch=True) as call:
             batch = self.batch(call, TOTAL)
@@ -379,8 +433,10 @@ class Enrichment(unittest.TestCase):
             conflict = dict(batch["items"][0], facts=[dict(text="Replacement.", lines=[4])])
             call("grai_submit", reject=True, **dict(batch, items=[conflict]))
             self.assertTrue(call("index_status")["watching"])
-            for text in ("[derived]", SUMMARY, REASON):
-                self.assertIn(text, self.card.read_text())
+            card = self.card.read_text()
+            for text in (SUMMARY, REASON):
+                self.assertEqual(card.count(text), 1)
+            self.assertNotIn("[derived]", card)
             with closing(sqlite3.connect(self.db)) as db:
                 self.assertEqual(db.execute("SELECT state,count(*) FROM description_jobs GROUP BY state ORDER BY state").fetchall(),
                                  [("completed", 1), ("pending", 5)])
@@ -577,8 +633,10 @@ class Enrichment(unittest.TestCase):
         self.assertEqual(self.artifacts(), before)
         self.assertEqual(cli("describe", "--submit", packet=packet)["accepted"], 4)
         self.assertEqual(cli("describe", "--submit", packet=packet)["accepted"], 0)
-        for term in ("A supported purpose.", "Unknown", "runtime_target"):
-            self.assertIn(term, self.card.read_text())
+        card = self.card.read_text()
+        self.assertIn("A supported purpose.", card)
+        self.assertNotIn("runtime_target", card)
+        self.assertIn("runtime_target", self.evidence.read_text())
         self.assertEqual(cli("describe", "--file", FILE)["tasks"], [])
 
     def test_batch_verifies_omitted_cards_and_keeps_directory_links(self):
@@ -604,10 +662,12 @@ class Enrichment(unittest.TestCase):
             submitted = call("grai_submit", **batch)
             self.assertEqual(submitted["maps_written"], 2)
             after = self.artifacts()
-            self.assertEqual(before.keys(), after.keys())
+            self.assertEqual(before.keys() | {self.evidence}, after.keys())
             changed = {p for p in before if p.suffix == ".grai" and before[p] != after[p]}
             self.assertEqual(changed, {self.card, mirror / "_index.grai"})
-            self.assertIn("demo.Top#price()", self.card.read_text())
+            self.assertNotIn("Top", self.card.read_text())
+            edge, = call("get_calls", symbol=TOTAL, direction="in")["results"]
+            self.assertEqual(edge["caller"], "demo.Top#price()")
             self.assertEqual(call("grai_index", confirm=True)["maps_written"], 0)
 
     def test_card_conflict_and_altered_database(self):

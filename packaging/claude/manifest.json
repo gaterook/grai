@@ -2,9 +2,9 @@
   "manifest_version": "0.3",
   "name": "grai",
   "display_name": "GRAI",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Analyze Java repositories from chat. Choose a folder when you start an analysis. Requires JDK 21 or newer.",
-  "long_description": "Ask Claude to run grai_analyze for the current repository. When no workspace is available, select a folder in macOS or provide an absolute path. From a linked worktree, choose the primary checkout or the current one. After approval, five workers build a private index and shareable Markdown under .grai/src/ and watch saved edits. Use the latest available Haiku workers (5.5 or newer) with grai_tasks and grai_submit for descriptions. No API key is needed. Keep up to five projects open. Use grai_projects and verify each path before querying that project_id. Ask Claude to run grai_close to disconnect. Tool results can include source code, so choose projects you can share with your assistant.",
+  "long_description": "Ask Claude to run grai_analyze for the current repository. When no workspace is available, select a folder in macOS or provide an absolute path. From a linked worktree, choose the primary checkout or the current one. After approval, five workers build a private index and shareable Markdown under .grai/src/ and watch saved edits. Use the latest available Haiku workers (5.5 or newer) with grai_tasks and grai_submit for descriptions. No API key is needed. Keep up to five projects open. Use grai_projects and verify each path before querying that project_id. For a requested Java change, use locate with short repository terms to find candidate methods and tests. Verify the source before editing. Ask Claude to run grai_close to disconnect. Tool results can include source code, so choose projects you can share with your assistant.",
   "author": { "name": "GRAI" },
   "compatibility": { "platforms": ["darwin"] },
   "server": {

@@ -146,6 +146,46 @@ fn read_file(
     Ok(imported)
 }
 
+/// Read only the verified prose ranges. A valid checksum is never authority
+/// to reuse a changed declaration or move its citations to another symbol.
+fn read_compact(
+    body: &str,
+    evidence: &[u8],
+    symbols: &[&Symbol],
+    catalog: &mut Catalog<'_>,
+) -> Result<BTreeMap<String, super::Description>> {
+    let record: markdown::compact::Record = serde_json::from_slice(evidence)?;
+    ensure!(
+        record.schema == SCHEMA,
+        "Unsupported shared evidence format"
+    );
+    let mut imported = BTreeMap::new();
+    if record.language != catalog.language {
+        return Ok(imported);
+    }
+    let mut candidates = HashMap::new();
+    for symbol in symbols.iter().filter(|s| eligible(s)) {
+        let s = catalog.symbols[symbol.id.as_str()];
+        let ev = catalog.evidence(s)?;
+        candidates.insert(ev.fingerprint.clone(), (s, ev));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for entry in record.entries {
+        ensure!(
+            seen.insert(entry.fingerprint.clone()),
+            "Duplicate shared fingerprint"
+        );
+        let Some((s, ev)) = candidates.remove(&entry.fingerprint) else {
+            continue;
+        };
+        let metadata = json!({"host":entry.host,"model":entry.model});
+        let (host, model) = provenance(&metadata)?;
+        let validated = describe(&entry.item(body, s)?, s, ev, host, &model, catalog.language)?;
+        imported.insert(s.id.clone(), validated);
+    }
+    Ok(imported)
+}
+
 pub fn restore(
     root: &Root,
     scan: &Scan,
@@ -165,15 +205,54 @@ pub fn restore(
             continue;
         };
         let hash = digest(&bytes);
-        if !rebuild && receipt.outputs.get(&path) == Some(&hash) {
+        let proof_path = markdown::compact::evidence_path(&source.path);
+        let known_proof = receipt.outputs.get(&proof_path).cloned();
+        let trusted_card = !rebuild && receipt.outputs.get(&path) == Some(&hash);
+        if trusted_card && known_proof.is_none() {
             continue;
         }
         let symbols = per_file
             .get(source.path.as_str())
             .map_or(&[][..], Vec::as_slice);
-        let imported = card(&bytes, &source.path)
-            .and_then(|body| read_file(body, symbols, &mut catalog))
-            .with_context(|| format!("Map conflict in {path}. Review shared evidence or preserve edits before retrying"))?;
+        let imported = (|| -> Result<_> {
+            if bytes.starts_with(b"# ")
+                && bytes.split(|&c| c == b'\n').nth(2) == Some("- Format · `grai-md/1`".as_bytes())
+            {
+                let body = card(&bytes, &source.path)?;
+                return read_file(body, symbols, &mut catalog).map(Some);
+            }
+            let (body, expected) = markdown::compact::open(&source.path, &bytes)?;
+            let Some(expected) = expected else {
+                return Ok(Some(BTreeMap::new()));
+            };
+            let proof = root.read(&proof_path, MAX_CARD)?;
+            // Only an already verified local graph can regenerate a missing
+            // companion. Never accept an incomplete pair from a new clone.
+            if trusted_card && proof.is_none() {
+                return Ok(None);
+            }
+            let proof = proof
+                .context("Missing verification data. Check out .grai/evidence with .grai/src")?;
+            let proof_hash = digest(&proof);
+            ensure!(
+                proof_hash == expected,
+                "Shared verification data does not match the map"
+            );
+            if trusted_card && known_proof.as_ref() == Some(&proof_hash) {
+                return Ok(None);
+            }
+            let data = read_compact(body, &proof, symbols, &mut catalog)?;
+            receipt.outputs.insert(proof_path, proof_hash);
+            Ok(Some(data))
+        })()
+        .with_context(|| {
+            format!(
+                "Map conflict in {path}. Review shared evidence or preserve edits before retrying"
+            )
+        })?;
+        let Some(imported) = imported else {
+            continue;
+        };
         changes.push((symbols, imported));
         // In memory only. The writer rechecks this hash under the project
         // lock before replacing any stale generated card.

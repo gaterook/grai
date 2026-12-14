@@ -6,23 +6,14 @@ use std::{env, path::Path};
 
 fn probe() -> Result<usize> {
     let schemas: Value = Worker::start()?.request(&json!({"op":"schemas"}))?;
-    let tools = [
-        "search",
-        "get_symbol",
-        "get_calls",
-        "find_path",
-        "impact",
-        "outline",
-        "get_source",
-    ];
     ensure!(
-        tools
+        mcp::QUERY
             .iter()
-            .all(|&name| schemas[name]["type"] == "object"
+            .all(|&(name, _)| schemas[name]["type"] == "object"
                 && schemas[name]["properties"].is_object()),
         "Incompatible Java worker schemas"
     );
-    Ok(tools.len())
+    Ok(mcp::QUERY.len())
 }
 
 // Report counts only. Never interrupt a client or inspect another user's sessions.
@@ -126,13 +117,17 @@ pub fn analyze(path: Option<&Path>, threads: usize, dry_run: bool) -> Result<Val
     result["next"] = json!(if dry_run {
         "Review project_path and planned changes. Repeat without --dry-run to publish the index."
     } else {
-        "Use grai search with --repo set to project_path. For descriptions, pass that path to $grai:analyze in Codex or grai_analyze in Claude. Host usage limits apply."
+        "Use grai locate for likely edit locations or grai search for general search. Set --repo to project_path. For descriptions, pass that path to $grai:analyze in Codex or grai_analyze in Claude. Host usage limits apply."
     });
     Ok(result)
 }
 
-pub fn search(root: Option<&Path>, threads: usize, query: &str) -> Result<Value> {
-    ensure!(!query.trim().is_empty(), "Invalid empty search query");
+pub fn lookup(root: Option<&Path>, threads: usize, tool: &str, args: Value) -> Result<Value> {
+    ensure!(matches!(tool, "search" | "locate"), "Invalid query tool");
+    ensure!(
+        args["query"].as_str().is_some_and(|q| !q.trim().is_empty()),
+        "Invalid empty {tool} query"
+    );
     let root = match root {
         Some(path) => Root::new(path)?,
         None => {
@@ -152,7 +147,7 @@ pub fn search(root: Option<&Path>, threads: usize, query: &str) -> Result<Value>
         }
     };
     let mut engine = Engine::from_root(root, threads, false, false)?;
-    let mut result = mcp::query(&mut engine, "search", json!({"query":query}))?;
+    let mut result = mcp::query(&mut engine, tool, args)?;
     result["project_path"] = json!(
         engine
             .path()

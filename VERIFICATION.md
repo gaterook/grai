@@ -6,7 +6,7 @@ Use this build to locate declarations, inspect references, follow small call cha
 
 ## Implementation choices
 
-1. **Local authority.** A native Rust process checks exclusions and the private receipt, publishes maps and exposes CLI and stdio MCP. Fixed read-only mode has nine tools. Each desktop package offers fourteen tools across up to five independently authorized projects. A new process starts idle. Desktop selection requires local approval. An operator can separately preauthorize specific directory identities for a headless launch. Graph calls are scoped to a fresh selection ID. Only the current query worker stays warm. Reselecting or closing a project invalidates its IDs, cursors and pending submissions.
+1. **Local authority.** A native Rust process checks exclusions and the private receipt, publishes maps and exposes CLI and stdio MCP. Fixed read-only mode has ten tools. Each desktop package offers fifteen tools across up to five independently authorized projects. A new process starts idle. Desktop selection requires local approval. An operator can separately preauthorize specific directory identities for a headless launch. Graph calls are scoped to a fresh selection ID. Only the current query worker stays warm. Reselecting or closing a project invalidates its IDs, cursors and pending submissions.
 2. **Java analysis.** The process passes UTF-8 source bytes to a separate JVM. Up to five workers by default parse independent batches. One common javac task attributes declarations and references to keep cross-file types consistent. It uses only the supplied sources and JDK platform APIs. No target classpath, Maven or Gradle execution, code generation or annotation processing is required. The runtime does not execute indexed Java. External dependencies can be unresolved.
 3. **Evidence.** File-scoped IDs include declaration kind and signature. An ID can change on rename. Each site has its own position, operation and resolution. Field reads/writes, constructors, references and calls stay distinct. Inferred and ambiguous edges remain distinguishable. Method references and possible interface implementations are not evidence of observed runtime calls. An implicit record accessor points to the record component.
 4. **Persistence.** A private per-checkout SQLite image under `~/.grai/db/` contains normalized lookup tables, the current serialized graph, an optional prior graph and contentless FTS5 terms. Text search indexes names, paths, summaries and prefixes of the declaration bodies (180 characters for types, 1,800 otherwise). It cannot replace an unrestricted source-text search. Rust verifies the image before deserialization. The server caches by database digest, so an A → B → A sequence cannot reuse the wrong comparison graph.
@@ -42,6 +42,13 @@ python3 packaging/check.py --codex
 ```
 
 [INSTALL.md](INSTALL.md) gives the additional MCPB validator command. With rustfmt and Clippy installed, run `cargo fmt --check` and `cargo clippy --release --all-targets --locked -- -D warnings` from the repository root. The build already runs Maven tests and Cargo release tests. No target project compilation or cloud model request enters the measurements.
+
+## Compact maps and edit locations in 0.3.4
+
+- The storage checks verify that a previous-format card imports on a new machine, that the second sync does not rewrite it and that missing, changed and incorrectly cited verification files are rejected. They recheck digests on manual edits and rebuild the local search index from a fresh clone.
+- The Markdown checks cover nested classes, overloaded methods, constructors, record accessors, repeated calls, a bounded list of direct calls and replacement of that list with explained edges. The full graph remains available through queries.
+- The navigation check starts with the shop example's error message. It verifies the selected declaration, its outgoing call and its current source bytes using the returned source identifiers. Additional Java and CLI tests exercise paths, low-confidence matches, test filtering, related callers, pagination and stale source handling.
+- The Spring check also requests the fully qualified signature of a known method through `locate` and compares its result with the independently selected file and declaration.
 
 ## Activity and worker handoff in 0.3.3
 

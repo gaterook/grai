@@ -371,17 +371,30 @@ impl Trial {
             let card = self.root.join(format!(".grai/src/{file}.grai"));
             self.check(
                 &format!("Mirrored path and source hash for {file}"),
-                fs::read_to_string(card)
-                    .is_ok_and(|s| s.contains(file) && s.contains(&digest(text)))
-                    && !self.root.join(format!("{file}.grai")).exists(),
+                fs::read_to_string(card).is_ok_and(|s| {
+                    s.lines().last().is_some_and(|footer| {
+                        footer.starts_with("<!-- grai-md/2 ") && footer.contains(&digest(text))
+                    })
+                }) && !self.root.join(format!("{file}.grai")).exists(),
             );
         }
         let basket = fs::read_to_string(self.root.join(CARD))?;
         self.check(
-            "Call target has its own searchable bullet",
-            basket.lines().any(|line| {
-                line.starts_with("- ") && line.contains("L12") && line.contains(CONTRACT)
-            }),
+            "Pending card keeps type and method headings with one compact call hint",
+            basket.lines().filter(|line| line.starts_with('#')).eq([
+                "# `shop.Basket`",
+                "## `Basket(shop.OrderManager)`",
+                "## `buy(shop.Order)`",
+            ]) && basket
+                .lines()
+                .any(|line| line.starts_with("Calls ") && line.contains("OrderManager.addOrder("))
+                && !basket.contains("[static]")
+                && !basket.contains("Referenced by"),
+        );
+        let calls = self.rows("get_calls", json!({"symbol":BUY,"direction":"out"}))?;
+        self.check(
+            "The graph retains full call evidence",
+            calls.len() == 1 && calls[0]["line"] == 12 && calls[0]["target"] == CONTRACT,
         );
         self.check(
             "All Markdown links resolve inside the control project",
@@ -437,12 +450,17 @@ impl Trial {
         );
         let card = fs::read_to_string(self.root.join(CARD))?;
         self.check(
-            "Derived prose is labeled and attached to the matching evidence",
-            card.contains("[derived]")
-                && card.contains(summary)
-                && card
-                    .lines()
-                    .any(|s| s.contains(CONTRACT) && s.contains(rationale)),
+            "The method and explained call each appear once without raw analysis",
+            card.matches(summary).count() == 1
+                && card.matches(rationale).count() == 1
+                && !card.contains("[static]")
+                && !card.contains("AI evidence")
+                && !card.contains("\nCalls ")
+                && card.lines().any(|line| {
+                    line.starts_with("- ")
+                        && line.contains("OrderManager.addOrder(")
+                        && line.contains(rationale)
+                }),
         );
         fs::write(
             self.root.join("src/shop/Basket.java"),

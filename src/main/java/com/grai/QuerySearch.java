@@ -43,7 +43,7 @@ final class QuerySearch {
         return i < 0 ? "" : s.signature().substring(0, i);
     }
 
-    private static final Pattern SEPARATOR = Pattern.compile("(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|[^\\p{L}\\p{N}]+");
+    static final Pattern SEPARATOR = Pattern.compile("(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|[^\\p{L}\\p{N}]+");
 
     private static String fold(String text) { return text.toLowerCase(Locale.ROOT); }
 

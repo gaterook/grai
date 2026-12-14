@@ -130,6 +130,10 @@ def exercise(repo, home, env):
             assert result["snapshot"] == status["snapshot"]
             return result
 
+        candidates = query("locate", query=OWNER + "#delete(java.lang.String,java.lang.String)",
+                           include_tests=False, limit=3)["results"]
+        assert candidates and candidates[0]["file"] == SOURCE
+        assert candidates[0]["symbol"].startswith(OWNER + "#delete(")
         hits = query("search", query="delete", path_prefix=SOURCE, kinds=["method"])["results"]
         hit, = [h for h in hits if h["symbol"].startswith(OWNER + "#delete(")]
         symbol, = query("get_symbol", symbol=hit["id"])["results"]

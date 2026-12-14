@@ -75,6 +75,15 @@ final class QueryInput {
         schema.add("required", required);
         JsonObject symbol = text("Indexed symbol ID, full signature or unique short name.");
         switch (tool) {
+            case "locate" -> {
+                required.add("query");
+                var query = text("Edit intent, Java identifier, route or distinctive words from a message.");
+                query.addProperty("maxLength", 4096);
+                p.add("query", query);
+                p.add("path_prefix", text("Restrict edit points to a relative file or directory. Context may cross this boundary."));
+                p.add("include_tests", flag("Include test locations and references. Enabled by default."));
+                p.add("limit", integer(1, 10, 3));
+            }
             case "search" -> {
                 required.add("query");
                 p.add("query", text("Text, identifier or fully qualified signature."));

@@ -148,6 +148,8 @@ class Commands(unittest.TestCase):
         cards = {p.relative_to(self.project / ".grai/src").as_posix()
                  for p in (self.project / ".grai/src").rglob("*.java.grai")}
         self.assertEqual(cards, {API + ".grai", CLIENT + ".grai"})
+        self.put(CONFIG, PROFILE.replace("grai-md/1", "grai-md/2"))
+        self.assertEqual(self.cli("check")["snapshot"], result["snapshot"])
         self.put(CONFIG, json.dumps(dict(version=1, include=["**/src/main/java/**"],
                                          exclude=["**/Internal.java"])))
         self.assertEqual(self.cli("check")["snapshot"], result["snapshot"])
@@ -156,10 +158,44 @@ class Commands(unittest.TestCase):
         self.assertTrue(status["policy_changed"])
         self.assertEqual(status["description_language"], "de")
 
+    def test_old_shared_rules_upgrade_only_exact_defaults(self):
+        def git(*args):
+            return subprocess.check_output(["git", "-C", self.project, *args], env=self.env, text=True)
+
+        git("init", "-q")
+        legacy = ("/*\n!/.gitignore\n!/.gitattributes\n!/config.yaml\n!/src/\n/src/**\n"
+                  "!/src/**/\n!/src/**/*.java.grai\n.grai-tmp-*\n")
+        attrs = "src/**/*.java.grai text eol=lf\n"
+        ignore = self.project / ".grai/.gitignore"
+        attributes = self.project / ".grai/.gitattributes"
+        ignore.parent.mkdir()
+        ignore.write_text(legacy)
+        attributes.write_text(attrs)
+        self.preview("init")
+        self.cli("init")
+        shared = [".grai/evidence/Top.java.json", f".grai/evidence/{CLIENT}.json"]
+        private = [".grai/evidence/index.db", ".grai/evidence/src/manual.json",
+                   ".grai/evidence/src/Hidden.java.json.bak", ".grai/src/Hidden.java.json"]
+        self.assertEqual(git("check-ignore", "--", *shared, *private).splitlines(), private)
+        self.assertEqual(git("check-attr", "eol", "--", *shared).splitlines(),
+                         [f"{path}: eol: lf" for path in shared])
+        comment = "# Local overrides\n"
+        ignore.write_text(legacy + comment)
+        attributes.write_text(attrs + comment)
+        self.cli("sync")
+        self.assertEqual(ignore.read_text(), legacy + comment)
+        self.assertEqual(attributes.read_text(), attrs + comment)
+        ignore.write_text(legacy)
+        self.put(CONFIG, "version: 1\nmarkdown: {tracking: local}")
+        self.cli("sync")
+        self.assertEqual(ignore.read_text(), "*\n")
+        self.assertEqual(attributes.read_text(), attrs + comment)
+
     def test_unsafe_and_ambiguous_configuration_never_grants_permissions(self):
         for setting in ("analysis: {build_execution: true}", "analysis: {annotation_processors: true}",
                         "privacy: {remote_requests: true}", "privacy: {secret_scan: false}",
-                        "markdown: {notes: ../outside}", "descriptions: {max_spend_usd: 2}",
+                        "markdown: {notes: ../outside}", "markdown: {format: grai-md/3}",
+                        "descriptions: {max_spend_usd: 2}",
                         "mcp: {transport: http}", "include: ['!**']", "exclude: ['!Ignored.java']",
                         "version: 1", "privacy: {secret_scan: false, secret_scan: true}", "exec: run"):
             with self.subTest(setting=setting):

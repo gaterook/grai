@@ -165,6 +165,10 @@ final class QueryGraph {
         }
     }
 
+    void forEachRationale(java.util.function.BiConsumer<Site, String> visitor) {
+        rationales.forEach(visitor);
+    }
+
     String rationale(Edge e) {
         return e.possible() ? null : rationales.get(e.site());
     }

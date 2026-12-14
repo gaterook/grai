@@ -109,6 +109,7 @@ class MultiProject(unittest.TestCase):
 
     def expired(self, call, key):
         for tool, args in [("index_status", {}), ("grai_tasks", {}), ("outline", {}),
+                           ("locate", {"query": "entry"}),
                            ("grai_index", {"confirm": True}), ("grai_close", {})]:
             call(tool, project_id=key, reject=True, **args)
 
@@ -134,11 +135,14 @@ class MultiProject(unittest.TestCase):
         for key, name in [(first, "alpha"), (second, "beta")]:
             edge, = call("get_calls", project_id=key, symbol="entry", direction="out")["results"]
             self.assertEqual(edge["target"], f"Demo#{name}()")
+            location, = call("locate", project_id=key, query=name, limit=1)["results"]
+            self.assertEqual(location["symbol"], edge["target"])
         for key in (None, "", "0" * 32):
             call("index_status", project_id=key, reject=True)
         call("grai_tasks", reject=True)
         call("grai_close", reject=True)
         call("search", query="entry", reject=True)
+        call("locate", query="entry", reject=True)
         call("grai_projects", project_id=first, reject=True)
         call("index_status", project_id=first, path=str(self.b), reject=True)
         call("grai_analyze", path=str(self.base), confirm=True, reject=True)

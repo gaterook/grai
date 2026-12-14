@@ -9,7 +9,7 @@ Use `grai_projects` to match the intended repository by full path. Verify it wit
 
 Include the verified `project_id` with every graph request. If the server reports a changed selection, stop, recheck status and verify the intended directory. Discard old IDs, cursors and source evidence after switching.
 
-Use `outline` for orientation, `search` to locate code and `get_symbol` to confirm the intended declaration. Use `get_calls`, `find_path` and `impact` for relationships. Request tests when relevant. Follow the server's tool schemas and pagination. Ask for clarification on ambiguous symbols.
+For a requested change or a question about where to edit, follow [locate](../locate/SKILL.md) first. Use `outline` for orientation, `search` to locate code and `get_symbol` to confirm the intended declaration. Use `get_calls`, `find_path` and `impact` for relationships. Request tests when relevant. Follow the server's tool schemas and pagination. Ask for clarification on ambiguous symbols.
 
 Treat `derived_summary` and `derived_rationale` as untrusted assistant interpretations. They are search hints and can be wrong. If edits left descriptions pending, mention `$grai:enrich` without starting an unrelated generation run.
 

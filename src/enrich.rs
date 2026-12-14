@@ -12,7 +12,7 @@ use std::{
     sync::LazyLock,
 };
 
-const SCHEMA: &str = "java-v2";
+pub(crate) const SCHEMA: &str = "java-v2";
 const MAX_CONTEXT: usize = 60 * 1024;
 const MAX_LINKS: usize = 32;
 

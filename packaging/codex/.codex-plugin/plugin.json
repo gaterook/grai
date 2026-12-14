@@ -1,6 +1,6 @@
 {
   "name": "grai",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Analyze a Java project from chat, follow call paths and query up to five local repositories independently.",
   "author": { "name": "GRAI" },
   "skills": "./skills/",
@@ -9,12 +9,12 @@
   "interface": {
     "displayName": "GRAI",
     "shortDescription": "Explore Java declarations, calls, paths and tests.",
-    "longDescription": "Run $grai:analyze to index the Git repository containing your current folder. You can also give an explicit project path. From a linked worktree, choose the primary checkout or the current one. Approve the folder in macOS to generate shareable Markdown maps. The latest available Luna workers describe types, methods and selected calls. Use $grai:enrich to resume pending work and $grai:explore for source-backed answers.",
+    "longDescription": "Run $grai:analyze to index the Git repository containing your current folder. You can also give an explicit project path. From a linked worktree, choose the primary checkout or the current one. Approve the folder in macOS to generate shareable Markdown maps. The latest available Luna workers describe types, methods and selected calls. Use $grai:enrich to resume pending work, $grai:locate for edit locations and $grai:explore for source-backed answers.",
     "category": "Developer Tools",
     "capabilities": ["Read", "Write"],
     "defaultPrompt": [
       "$grai:analyze Analyze the Java project in this workspace.",
-      "$grai:explore Which Java entry points and tests are indexed?",
+      "$grai:locate Find the code that handles the behavior I want to change.",
       "Use GRAI to close the active project and stop watching it in this session."
     ],
     "brandColor": "#00796E"

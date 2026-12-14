@@ -74,7 +74,9 @@ pub struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_snapshot: Option<String>,
     // Older writers must fail closed before dropping semantic state.
-    #[serde(rename = "watch_v2", alias = "watch")]
+    #[serde(default)]
+    pub map_format: u8,
+    #[serde(rename = "watch_v3", alias = "watch_v2", alias = "watch")]
     pub watch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<Box<Receipt>>,

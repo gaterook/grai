@@ -16,6 +16,7 @@ TARGET = Path(__file__).resolve().parents[1] / "target"
 DB = ".grai/index.db"
 SIDECARS = [DB + suffix for suffix in ("-wal", "-shm", "-journal")]
 CARD = ".grai/src/src/Alpha.java.grai"
+PROOF = ".grai/evidence/src/Alpha.java.json"
 SHARED = {".grai/.gitignore", ".grai/.gitattributes", ".grai/config.yaml", CARD, ".grai/src/src/Beta.java.grai"}
 METHOD = "Alpha#invoice()"
 SUMMARY = "Computes the payable sum."
@@ -153,7 +154,8 @@ class GitStorage(unittest.TestCase):
 
     def commit_maps(self, message):
         self.git(self.repo, "add", "-A")
-        self.assertEqual(set(self.git(self.repo, "ls-files", "--", ".grai").splitlines()), SHARED)
+        self.assertEqual(set(self.git(self.repo, "ls-files", "--", ".grai").splitlines()),
+                         SHARED | ({PROOF} if (self.repo / PROOF).exists() else set()))
         self.git(self.repo, "commit", "-qm", message)
 
     def test_two_developers_merge_sources_and_maps_then_refresh_private_indexes(self):
@@ -200,7 +202,7 @@ class GitStorage(unittest.TestCase):
         self.assertEqual(merged["changes"], {"added": 0, "removed": 0, "modified": 1})
         for name in ("Alpha", "Beta"):
             card = left / f".grai/src/src/{name}.java.grai"
-            self.assertIn(f"#changed{name}()", card.read_text())
+            self.assertIn(f"## `changed{name}()`", card.read_text())
         self.assertEqual(self.cli(left, "check", home=homes[left])["snapshot"], merged["snapshot"])
         self.assertEqual(self.git(left, "status", "--porcelain"), "")
         self.assertEqual(fingerprint(databases[right]), before[right])
@@ -239,7 +241,7 @@ class GitStorage(unittest.TestCase):
         self.git(self.base, "clone", "--no-hardlinks", "-q", self.repo, root)
         self.assertEqual(list(home.iterdir()), [])
         self.assertEqual({p.relative_to(root).as_posix() for p in (root / ".grai").rglob("*") if p.is_file()},
-                         SHARED)
+                         SHARED | ({PROOF} if (self.repo / PROOF).exists() else set()))
         return root, home
 
     def assert_restored(self, root, home, report, expected):
@@ -254,7 +256,66 @@ class GitStorage(unittest.TestCase):
         self.assertEqual((hit["symbol"], hit["basis"]), (METHOD, "derived_summary"))
         edge, = self.cli(root, "query", "search", '{"query":"statutory","kinds":["call"]}', home=home)["results"]
         self.assertEqual(edge["derived_rationale"], REASON)
+        for word, signal in (("payable", "derived_summary"), ("statutory", "derived_rationale")):
+            hit = self.cli(root, "locate", word, home=home)["results"][0]
+            self.assertEqual(hit["symbol"], METHOD)
+            self.assertIn(signal, hit["signals"])
+            self.assertEqual(hit["dependencies"][0]["derived_rationale"], REASON)
         self.assertEqual(self.git(root, "status", "--porcelain"), "")
+
+    def test_compact_source_keeps_prose_once_and_requires_matching_evidence(self):
+        self.invoice()
+        self.submit_description()
+        card = (self.repo / CARD).read_text()
+        self.assertIn("# `Alpha`", card)
+        self.assertIn("## `invoice()`", card)
+        self.assertIn("## `rate()`", card)
+        self.assertIn("`Alpha.rate()` — " + REASON, card)
+        self.assertIn("<!-- grai-md/2 source=", card)
+        for text in (SUMMARY, REASON):
+            self.assertEqual(card.count(text), 1)
+            self.assertNotIn(text, (self.repo / PROOF).read_text())
+        for noise in ("[static]", "AI evidence", "Referenced by", "Input fingerprint", "gpt-6", "Candidate", "Calls "):
+            self.assertNotIn(noise, card)
+        self.commit_maps("Share a verified description")
+        root, home = self.fresh_clone()
+        proof = root / PROOF
+        original = proof.read_bytes()
+        for damaged in (None, original + b" ", b"{}"):
+            if damaged is None:
+                proof.unlink()
+            else:
+                proof.write_bytes(damaged)
+            self.cli(root, "analyze", home=home, fail=True)
+            self.assertEqual((root / CARD).read_text(), card)
+            self.assertFalse(list(home.rglob("index.db")))
+        proof.write_bytes(original)
+        self.assertEqual(self.cli(root, "analyze", home=home)["enrichment"]["completed"], 1)
+
+    def test_old_card_reuses_claims_on_a_clean_machine_and_migrates_once(self):
+        self.invoice()
+        task, = self.cli(self.repo, "describe", "--symbol", METHOD)["tasks"]
+        site = task["links"][0]["site_id"]
+        head = ("# `Alpha`\n\n- Format · `grai-md/1`\n- Source · [`src/Alpha.java`](../../../src/Alpha.java) · L1–4\n"
+                f"- SHA-256 · `{sha256(SOURCE.encode()).hexdigest()}`\n")
+        body = ("- Scope · Java · main\n\n"
+                f"## `{METHOD}` · L2–2\n\nAI evidence [derived] · `java-v2` · `en`\n\n"
+                f"- Host · `codex` · Model · `gpt-6-luna` · Input fingerprint · `{task['fingerprint']}`\n"
+                f"- Fact · `{SUMMARY}` · L2\n- Fact · `{REASON}` · `{site}`\n")
+        checksum = sha256((head + body).encode()).hexdigest()[:16]
+        (self.repo / CARD).write_text(head + f"- Card · `{checksum}`\n" + body)
+        self.commit_maps("Share a legacy card")
+        root, home = self.fresh_clone()
+        first = self.cli(root, "analyze", home=home)
+        self.assertEqual(first["enrichment"]["completed"], 1)
+        self.assertEqual(first["enrichment"]["links"], 1)
+        self.assertTrue((root / PROOF).is_file())
+        compact = (root / CARD).read_text()
+        self.assertNotIn("AI evidence", compact)
+        self.assertIn(SUMMARY, compact)
+        self.assertIn(REASON, compact)
+        self.assertEqual(self.cli(root, "sync", home=home)["maps_written"], 0)
+        self.assertEqual(self.cli(root, "check", home=home)["enrichment"], first["enrichment"])
 
     def test_fresh_clone_reuses_descriptions_and_requeues_after_callee_change(self):
         initial = self.invoice()
@@ -286,7 +347,7 @@ class GitStorage(unittest.TestCase):
         self.assertEqual(initial["enrichment"]["completed"], 0)
         expected = self.submit_description()
         self.commit_maps("Describe the invoice without changing Java")
-        self.assertEqual(self.git(self.repo, "diff", "--name-only", "HEAD^", "HEAD"), CARD)
+        self.assertEqual(self.git(self.repo, "diff", "--name-only", "HEAD^", "HEAD").splitlines(), [PROOF, CARD])
         self.git(root, "pull", "-q", "--ff-only", "origin", "main")
         refreshed = self.cli(root, "sync", home=home)
         self.assertEqual(refreshed["snapshot"], initial["snapshot"])
@@ -303,7 +364,7 @@ class GitStorage(unittest.TestCase):
         self.assertEqual(report["enrichment"], initial["enrichment"])
         self.assertNotIn(SUMMARY, (root / CARD).read_text())
         self.assertNotIn(REASON, (root / CARD).read_text())
-        self.assertEqual(self.git(root, "diff", "--name-only").splitlines(), [CARD, "src/Alpha.java"])
+        self.assertEqual(self.git(root, "diff", "--name-only").splitlines(), [PROOF, CARD, "src/Alpha.java"])
 
     def test_recalculated_card_checksum_cannot_authorize_invalid_line_evidence(self):
         self.invoice()
@@ -311,15 +372,16 @@ class GitStorage(unittest.TestCase):
         self.commit_maps("Share the invoice map")
         root, home = self.fresh_clone()
         card = root / CARD
-        lines = card.read_text().splitlines(keepends=True)
-        index, = [i for i, line in enumerate(lines) if line.startswith("- Card · ")]
-        del lines[index]
-        claim, = [i for i, line in enumerate(lines) if SUMMARY in line and line.startswith("- Fact · ")]
-        self.assertTrue(lines[claim].endswith(" · L2\n"))
-        lines[claim] = lines[claim].replace(" · L2\n", " · L99999\n")
-        checksum = sha256("".join(lines).encode()).hexdigest()[:16]
-        lines.insert(index, f"- Card · `{checksum}`\n")
-        card.write_text("".join(lines))
+        proof = root / PROOF
+        data = json.loads(proof.read_bytes())
+        data["entries"][0]["facts"][0]["lines"] = [99999]
+        proof.write_text(json.dumps(data))
+        body, footer = card.read_text().rsplit("<!-- grai-md/2 ", 1)
+        source = footer.split()[0].split("=")[1]
+        evidence = sha256(proof.read_bytes()).hexdigest()
+        prefix = f"{body}<!-- grai-md/2 source={source} evidence={evidence}"
+        checksum = sha256(("src/Alpha.java" + chr(0) + prefix).encode()).hexdigest()
+        card.write_text(f"{prefix} card={checksum} -->\n")
         before = fingerprint(card)
         self.cli(root, "analyze", home=home, fail=True)
         self.assertEqual(fingerprint(card), before)

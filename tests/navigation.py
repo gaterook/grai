@@ -20,7 +20,7 @@ ADD = "shop.Checkout#addOrder(shop.Order)"
 INTERFACE = "shop.OrderManager#addOrder(shop.Order)"
 BUY = "shop.Basket#buy(shop.Order)"
 MAIN = "shop.BasketTest#main(java.lang.String[])"
-TOOLS = {"search", "get_symbol", "outline", "get_calls", "impact", "find_path", "get_source"}
+TOOLS = {"search", "locate", "get_symbol", "outline", "get_calls", "impact", "find_path", "get_source"}
 
 # Fixed, hand-picked targets for a five-file regression fixture. Repeated
 # runs measure reproducibility and count only once toward each hit rate.
@@ -134,6 +134,16 @@ def evidence(project, row):
 
 
 def navigate(call, project, cli_search):
+    # From the observed symptom to the implementation, with no file enumeration.
+    candidate = call("locate", {"query": "Insufficient stock"})["results"][0]
+    assert candidate["symbol"] == ADD and candidate["basis"] == "literal"
+    assert candidate["map"] == f".grai/src/{CHECKOUT}.grai"
+    assert any(link["symbol"] == RESERVE for link in candidate["dependencies"])
+    fragment, = call("get_source", source_args(candidate))["results"]
+    assert fragment["source"] == evidence(project, candidate)
+    assert "order.quantity() > available" in fragment["source"]
+    assert not call("locate", {"query": "ZzzNoSuchMethodOrMessage"})["results"]
+
     hit = call("search", {"query": "reserve", "limit": 1})
     assert hit == cli_search and hit["results"][0]["symbol"] == RESERVE
     assert not call("search", {"query": "AssertionError", "include_tests": False})["results"]
