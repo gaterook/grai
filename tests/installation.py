@@ -23,7 +23,7 @@ with patch.object(sys, "dont_write_bytecode", True):
     spec.loader.exec_module(prepare)
 
 
-class Installation(unittest.TestCase):
+class Fixture(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="installation-")
         self.addCleanup(scratch.cleanup)
@@ -31,8 +31,13 @@ class Installation(unittest.TestCase):
         self.home = self.base / "test home"
         self.home.mkdir(mode=0o700)
         self.root = self.home / ".local/share/grai" / prepare.VERSION
-        self.env = dict(PATH=os.environ["PATH"], HOME=str(self.home), TMPDIR=str(self.base),
-                        LANG="en_US.UTF-8", GIT_ALLOW_PROTOCOL="")
+        self.cli = self.home / ".local/bin/grai"
+        self.profile = self.home / ".codex"
+        self.cache = self.profile / "plugins/cache/grai-local/grai"
+        self.env = dict(PATH=str(self.cli.parent) + os.pathsep + os.environ["PATH"],
+                        HOME=str(self.home), TMPDIR=str(self.base), CODEX_HOME=str(self.profile),
+                        LANG="en_US.UTF-8", GIT_ALLOW_PROTOCOL="", OPENAI_BASE_URL="http://127.0.0.1:1/v1",
+                        HTTPS_PROXY="http://127.0.0.1:1", HTTP_PROXY="http://127.0.0.1:1")
 
     def offline_build(self, command, cwd):
         if command[0] == "git" and "clone" in command:
@@ -58,6 +63,8 @@ class Installation(unittest.TestCase):
             tools.assert_called_once_with(build=needs_build)
         return json.loads(output.getvalue())
 
+
+class Installation(Fixture):
     def test_install_and_reuse(self):
         expected = dict(version=prepare.VERSION, destination=str(self.root))
         self.assertEqual(self.invoke("--check"), dict(expected, prepared=False))
@@ -76,7 +83,7 @@ class Installation(unittest.TestCase):
         self.assertTrue(Path(result["bundle"]).is_file())
         server = result["mcpServers"]["grai"]
         self.assertEqual(server, dict(type="stdio", command=str(self.root / prepare.SERVER),
-                                      args=["serve", "--interactive", "--threads", "5", "--setup", "--watch"]))
+                                      args=["serve", "--interactive", "--multi", "--threads", "5", "--setup", "--watch"]))
         messages = [
             dict(id=1, method="initialize", params=dict(protocolVersion="2025-11-25",
                  capabilities={}, clientInfo=dict(name="installation-test", version="1"))),
@@ -136,6 +143,173 @@ class Installation(unittest.TestCase):
         self.reject()
         self.assertFalse((self.root / prepare.RECEIPT).exists())
         self.assertEqual(note.read_text(), "keep")
+
+    def test_cli_only_reuses_the_same_link_and_checks_idle_server(self):
+        report = self.invoke("--install", "cli", build=True)
+        self.assertEqual(report["cli"], str(self.cli))
+        self.assertTrue(report["cli_on_path"])
+        self.assertEqual(report["mcp_check"], dict(isolated=True, selected=False, tools=14, version=prepare.VERSION))
+        self.assertNotIn("plugin", report)
+        self.assertEqual(self.cli.readlink(), self.root / prepare.SERVER)
+        before = self.cli.lstat().st_ino
+        self.assertEqual(self.invoke("--install", "cli"), report)
+        self.assertEqual(self.cli.lstat().st_ino, before)
+        self.assertFalse(self.profile.exists())
+        self.assertFalse(any(self.home.rglob(".grai")))
+        doctor = subprocess.check_output(["grai", "doctor"], env=self.env, text=True, cwd=self.home, timeout=15)
+        status = json.loads(doctor)
+        self.assertEqual(status["version"], prepare.VERSION)
+        self.assertEqual(status["java_worker"], "ready")
+        self.assertFalse(status["selected"])
+
+    def test_cli_collision_and_redirects(self):
+        self.invoke(build=True)
+        self.cli.parent.mkdir()
+        self.cli.write_text("keep")
+        with self.assertRaises(ValueError):
+            self.invoke("--install", "cli", "--upgrade")
+        self.assertEqual(self.cli.read_text(), "keep")
+        self.cli.unlink()
+        self.cli.symlink_to(self.home / "unrelated")
+        with self.assertRaises(ValueError):
+            self.invoke("--install", "cli", "--upgrade")
+        self.assertEqual(self.cli.readlink(), self.home / "unrelated")
+        moved = self.cli.parent.rename(self.base / "bin")
+        self.cli.parent.symlink_to(moved)
+        with self.assertRaises(ValueError):
+            self.invoke("--install", "cli", "--upgrade")
+        self.assertEqual(self.cli.readlink(), self.home / "unrelated")
+
+    def test_failed_check_leaves_client_untouched(self):
+        self.invoke(build=True)
+        with patch.object(prepare, "probe", side_effect=ValueError("probe failed")):
+            with self.assertRaisesRegex(ValueError, "probe failed"):
+                self.invoke("--install", "cli")
+        self.assertFalse(os.path.lexists(self.cli))
+        self.assertFalse(self.profile.exists())
+
+
+@unittest.skipUnless(shutil.which("codex"), "Codex CLI unavailable")
+class CodexInstallation(Fixture):
+    def prepare_profile(self):
+        self.invoke(build=True)
+        self.profile.mkdir(mode=0o700)
+        self.config = self.profile / "config.toml"
+        self.unrelated = '[plugins."example@other"]\nenabled = false\n'
+        self.config.write_text(self.unrelated)
+
+    def previous(self):
+        # Simulate the old package metadata with a local test runtime. Never run
+        # the prior executable or obtain a release from the network.
+        self.prepare_profile()
+        old = self.root.parent / "0.2.1"
+        shutil.copytree(self.root, old)
+        descriptor = old / "codex/plugins/grai/.codex-plugin/plugin.json"
+        descriptor.write_text(json.dumps(dict(json.loads(descriptor.read_text()), version=old.name)))
+        (old / prepare.RECEIPT).write_text(json.dumps(prepare.inventory(old, prepare.PREVIOUS_PINS[old.name])))
+        self.cli.parent.mkdir()
+        self.cli.symlink_to(old / prepare.SERVER)
+        with patch.dict(os.environ, self.env, clear=True):
+            client = prepare.Codex(self.home)
+            client.run("marketplace", "add", old / "codex")
+            client.run("add", prepare.PLUGIN)
+        return old
+
+    def state(self):
+        with patch.dict(os.environ, self.env, clear=True):
+            return prepare.Codex(self.home).state()
+
+    def test_install_and_repeat_in_isolated_home(self):
+        self.prepare_profile()
+        args = ["--install", "codex"]
+        result = self.invoke(*args)
+        self.assertEqual(result["plugin"], dict(id=prepare.PLUGIN, enabled=True, version=prepare.VERSION,
+                                               marketplace=str(self.root / "codex")))
+        self.assertEqual(self.state(), (self.root / "codex", prepare.VERSION))
+        config = self.config.read_text()
+        self.assertIn(self.unrelated, config)
+        self.assertEqual(self.invoke(*args), result)
+        self.assertEqual(self.config.read_text(), config)
+        self.assertFalse(any(self.home.rglob(".grai")))
+
+    def test_only_explicit_upgrade_replaces_a_known_version(self):
+        old = self.previous()
+        with self.assertRaisesRegex(ValueError, "--upgrade"):
+            self.invoke("--install", "codex")
+        self.assertEqual(self.state(), (old / "codex", old.name))
+        self.invoke("--install", "codex", "--upgrade")
+        self.assertEqual(self.cli.readlink(), self.root / prepare.SERVER)
+        self.assertEqual(self.state(), (self.root / "codex", prepare.VERSION))
+        self.assertIn(self.unrelated, self.config.read_text())
+        self.assertTrue((old / prepare.SERVER).exists())
+
+    def test_modified_cache_and_previous_build_are_preserved(self):
+        old = self.previous()
+        entry = self.cache / old.name / "notes"
+        entry.write_text("local work")
+        before = self.config.read_bytes()
+        with self.assertRaisesRegex(ValueError, "Modified Codex cache"):
+            self.invoke("--install", "codex", "--upgrade")
+        self.assertEqual(entry.read_text(), "local work")
+        entry.unlink()
+        (old / prepare.SERVER).write_text("modified")
+        with self.assertRaisesRegex(ValueError, "modified installation"):
+            self.invoke("--install", "codex", "--upgrade")
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertEqual(self.cli.readlink(), old / prepare.SERVER)
+
+    def test_disabled_registration_remains_disabled(self):
+        self.previous()
+        self.config.write_text(self.config.read_text().replace("enabled = true", "enabled = false"))
+        before = self.config.read_bytes()
+        with self.assertRaisesRegex(ValueError, "disabled"):
+            self.invoke("--install", "codex", "--upgrade")
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_untrusted_marketplace_is_left_alone(self):
+        self.prepare_profile()
+        outside = self.base / "other"
+        shutil.copytree(self.root / "codex", outside)
+        with patch.dict(os.environ, self.env, clear=True):
+            prepare.Codex(self.home).run("marketplace", "add", outside)
+        saved = self.config.read_bytes()
+        with self.assertRaisesRegex(ValueError, "Unmanaged"):
+            self.invoke("--install", "codex", "--upgrade")
+        self.assertEqual(self.config.read_bytes(), saved)
+        self.assertFalse(os.path.lexists(self.cli))
+
+    def test_failure_after_registration_restores_previous_package_and_cache(self):
+        old = self.previous()
+        with patch.object(prepare, "link_cli", side_effect=OSError("link failed")):
+            with self.assertRaisesRegex(OSError, "link failed"):
+                self.invoke("--install", "codex", "--upgrade")
+        self.assertEqual(self.state(), (old / "codex", old.name))
+        self.assertEqual(self.cli.readlink(), old / prepare.SERVER)
+        self.assertIn(self.unrelated, self.config.read_text())
+
+    def test_standalone_helper_starts_with_empty_profile(self):
+        self.invoke(build=True)
+        result = subprocess.check_output([sys.executable, "-I", SCRIPT, "--install", "codex"],
+                                         env=self.env, cwd=self.home, text=True, timeout=60)
+        self.assertEqual(json.loads(result)["mcp_check"]["tools"], 14)
+        self.assertEqual(self.state(), (self.root / "codex", prepare.VERSION))
+        self.assertFalse(any(self.home.rglob(".grai")))
+
+    def test_upgrade_failure_restores_previous_registration(self):
+        old = self.previous()
+        original = prepare.Codex.run
+        for action in [("marketplace", "add", self.root / "codex"), ("add", prepare.PLUGIN)]:
+            def reject(client, *args):
+                if args == action:
+                    raise ValueError("simulated failure")
+                return original(client, *args)
+
+            with self.subTest(action=action), patch.object(prepare.Codex, "run", reject):
+                with self.assertRaisesRegex(ValueError, "simulated failure"):
+                    self.invoke("--install", "codex", "--upgrade")
+                self.assertEqual(self.state(), (old / "codex", old.name))
+                self.assertEqual(self.cli.readlink(), old / prepare.SERVER)
+                self.assertIn(self.unrelated, self.config.read_text())
 
 
 if __name__ == "__main__":

@@ -1,39 +1,52 @@
 ---
 name: grai-install
-description: Install or check the local GRAI Java code indexer on macOS for Codex, Claude Code, Claude Desktop, Cursor or another stdio MCP editor. Use for setup and connection checks.
+description: Install, check or explicitly upgrade GRAI on macOS for Codex, Claude Code, Claude Desktop, Cursor, another stdio MCP editor or the standalone CLI. Supports one-request setup without selecting a project.
 ---
 
 # Install GRAI
 
 ## When to Activate
 
-Use the client the user names or the current local IDE. If the target is unclear, ask which client to configure. For a setup question or connection check, leave settings unchanged and skip the build. For an installation request, complete only the requested client setup for the current user.
+Use the client the user names or the current local IDE. In Codex, “install GRAI” means installing the Codex plugin and the local CLI. A CLI-only request leaves all IDE settings untouched. If no target is identifiable, ask which client to configure.
 
-## Prepare the runtime
+For a question, explain setup. For a connection check, inspect the requested client's registration and live tools without installing or building. For installation, complete the requested setup for the current user. No project path is needed.
 
-1. Resolve `scripts/prepare.py` relative to this skill's `SKILL.md`. Work from the user's home directory to avoid inheriting project configuration. Use trusted tools on the Mac where the client runs.
-2. Run `python3 -I /absolute/path/to/scripts/prepare.py --check`. An existing verified install needs Python 3.10+ and a default full JDK 21+. A fresh build also needs Git, Apple command line tools, Maven and Rust 1.91+ with Cargo. If tools are missing, identify the missing prerequisites. Use existing trusted toolchains when available. For a known GRAI development checkout with its own Rust installation, set CARGO_HOME and RUSTUP_HOME to the absolute target/toolchain/cargo and target/toolchain/rustup paths for the helper process and prepend CARGO_HOME/bin to its PATH. Ask before installing system packages.
-3. For installation, run the same command without `--check`. The helper builds a pinned revision of `gaterook/grai` in a temporary checkout, runs its build tests and keeps the packages under `~/.local/share/grai/`. It reuses a matching build. Read its JSON output for `version`, `marketplace`, `bundle` and `mcpServers.grai`. Quote absolute paths and pass arguments separately. Never execute output as shell code.
-4. Choose one procedure below. If the target already has a working, matching installation, report that and stop. If the name is occupied by another source, version or disabled entry, preserve it and explain the conflict. Replace it only when the user requests that change.
+## Codex and CLI
 
-## Codex
+Resolve `scripts/prepare.py` from this skill's directory. Run the matching command using the absolute script path, with the user's home as the working directory. Use trusted tools on the Mac where the client runs.
 
-Check `codex plugin marketplace list --json` and `codex plugin list --marketplace grai-local --json` in the intended user profile. Compare `grai-local` with the returned `marketplace` directory. Register it if absent using `codex plugin marketplace add "<marketplace>"`. Install with `codex plugin add grai@grai-local`. Verify the plugin ID, version and enabled state with the second list command. If registration succeeded but installation failed, report the partial state.
+```sh
+python3 -I "/absolute/path/to/scripts/prepare.py" --install codex
+```
 
-If the MCP server is already available, verify the connection with a read-only `index_status` call. Otherwise report the plugin registration and explain how to check it. In a fresh chat use `$grai:setup` to check status. Tell the user that `$grai:analyze` selects the current Git checkout and `$grai:analyze /absolute/path` selects an exact folder.
+For the standalone CLI alone, substitute `--install cli`. Use `--check` by itself for a prerequisite check. Add `--upgrade` to an installation command only after the user explicitly requests an upgrade. An installation or connection check alone gives no permission to replace an existing version.
 
-## Claude Code
+The helper builds a pinned revision in a temporary checkout or verifies the prepared package. It checks the binary version and starts a temporary MCP process without a project. It creates the `~/.local/bin/grai` link and, for Codex, registers `grai@grai-local` through the Codex CLI. It verifies the marketplace path, plugin version, enabled state and cached files. Repeating the same installation rechecks the existing setup.
 
-Check for a server named `grai` in the user profile. If absent, substitute the absolute `mcpServers.grai.command` in `claude mcp add --scope user --transport stdio grai -- "<command>" serve --interactive --threads 5 --setup --watch`. Verify the scope, command and connection with `claude mcp get grai`. Keep credentials and unrelated configuration out of the response.
+Read the JSON result. Report `version`, the absolute `cli` path, `plugin` when requested, and the isolated `mcp_check`. If `cli_on_path` is false, use the quoted absolute path. Leave shell profiles untouched. Never evaluate output as shell code. For an independent CLI check, run the installed executable with `doctor`. For the live client follow [verification](#verification).
 
-## Claude Desktop
+## Prerequisites and upgrades
 
-Give the user the absolute `bundle` path. In Claude Desktop open Settings → Desktop app → Extensions → Manage → Advanced settings → Install Extension, then select `grai.mcpb`. The user reviews and enables the unsigned local extension. Report the bundle as ready until the host confirms installation.
+A prepared build needs Python 3.10+ and a default full JDK 21+. Codex installation requires a Codex CLI with plugin support in the app's profile. A fresh build also needs Git, Apple command line tools, Maven and Rust 1.91+ with Cargo. For a trusted GRAI development checkout with a local Rust toolchain, set `CARGO_HOME` and `RUSTUP_HOME` to the absolute `target/toolchain/cargo` and `target/toolchain/rustup` paths and prepend `CARGO_HOME/bin` to the helper's PATH. Identify missing prerequisites. Ask before installing system packages.
 
-## Cursor and other MCP editors
+Check that the helper targets the requested release. Older skills keep their own pins. Preserve old packages under `~/.local/share/grai/<version>/` for rollback. The helper upgrades only recognized versions and dedicated marketplaces. If it reports a conflict, preserve the current registration, disabled state, CLI files and local edits. Do not force replacement, delete caches or remove unrelated marketplaces. Inspect `codex plugin marketplace list --json` and `codex plugin list --marketplace grai-local --json` when diagnosing a partial installation. Report the latest verified state and any remaining conflict.
 
-For Cursor, merge only the returned `mcpServers.grai` entry into the user's `~/.cursor/mcp.json` when authorized. Preserve other servers, file permissions and settings. For another editor, use its documented user-level stdio format with the returned executable and argument array. When the schema is uncertain, provide that entry for manual setup. Verify with the host's MCP tools list or a read-only `index_status` call if available. Distinguish saved configuration from a confirmed connection.
+## Claude and other clients
+
+Check the requested client's existing GRAI registration first. Preserve unrelated servers, custom settings, permissions and project overrides. Only replace an existing GRAI entry on an explicit upgrade request after recording its known package, scope and arguments for rollback. Do not interrupt active analysis.
+
+For a request including the CLI, use `--install cli` and add `--upgrade` for an explicitly requested upgrade. Otherwise run the same helper with no options to prepare packages without changing the CLI or an IDE. Read `bundle` and `mcpServers.grai` from the returned JSON. Keep the executable and `grai.jar` together. Use the absolute executable path and individual arguments.
+
+- **Claude Code**. Check `claude mcp get grai`. For an approved upgrade of a verified user-scope entry, remove only that entry with `claude mcp remove --scope user grai`. Register the returned command with `claude mcp add --scope user --transport stdio grai -- "<command>" serve --interactive --multi --threads 5 --setup --watch`. Verify scope, command and connection with `claude mcp get grai`. On failure, restore the saved trusted entry if safe.
+- **Claude Desktop**. Provide the absolute `bundle` path. In Settings → Desktop app → Extensions → Manage → Advanced settings → Install Extension, select `grai.mcpb`. The user reviews and enables this unsigned local extension. Report it as ready until the host confirms installation.
+- **Cursor and other MCP editors**. For Cursor configurations using `~/.cursor/mcp.json`, merge only the returned `mcpServers.grai` entry. Otherwise use the editor's documented user-level stdio format. If that format is unclear, provide the entry for manual setup. Preserve malformed or conflicting configurations.
+
+## Verification
+
+The packaged server exposes 14 tools. Check live inventory when available. Only call the read-only `index_status` with `{}` for the connection check. A fresh server returns `selected: false`. Keep existing selections intact. Distinguish the helper's isolated test from a verified connection in the running app. If a reload is needed, suggest `$grai:setup` in a fresh Codex chat or ask Claude to run `index_status`.
+
+When relevant, explain how to start later. In Codex, `$grai:analyze` selects the current Git checkout and `$grai:analyze /absolute/path` selects an exact directory. The server can keep five approved projects open. Use `grai_projects` to identify the intended project before analysis. In Claude, request `grai_analyze` and ask for pending descriptions with `grai_tasks` and `grai_submit`. They use the current assistant session and can send excerpts to its model. In Codex, `$grai:enrich` resumes pending descriptions. For a local graph request structure only or use `grai analyze` in a Git checkout.
 
 ## Anti-Patterns
 
-Do not run project code, change repository settings, bypass desktop approval, or start indexing during installation. Do not copy the executable away from its adjacent `grai.jar`. For MCP clients, tell the user to request `grai_analyze` for the current Git repository when ready. If the host has no workspace, suggest an explicit path or the macOS folder picker.
+During installation and verification, never run project code, edit a project, bypass native approval, request model keys, start analysis, fetch description tasks or submit generated text. Keep credentials and unrelated configuration out of the response.

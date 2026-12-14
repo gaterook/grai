@@ -1,119 +1,204 @@
 # GRAI for Java
 
-GRAI maps Java declarations, callers and tests to the files and lines that define them. It stores Markdown maps under `.grai/src/` and a searchable graph in `.grai/index.db`. The Rust MCP server and Java analyzer run on your Mac. Answers can include source snippets shared with your assistant. Check inferred paths against the code.
+GRAI 0.3.0 helps Codex and Claude find Java declarations, trace callers and identify tests worth running. The **Rust MCP server** runs a local Java analyzer on your Mac. It stores a searchable graph under `~/.grai/db/` and Markdown maps in `.grai/src/`. Your signed-in assistant can add descriptions with source references. GRAI needs no separate account or model API key.
 
-## Install with your AI assistant
+## Install
 
-Install GRAI once, then choose a project in chat. The current build targets macOS and requires a full JDK 21+. The first installation builds from source with Git, Apple command line tools, Maven, Rust 1.91+ with Cargo and Python 3.10+. See [prerequisites and manual installation](INSTALL.md).
-
-**In Codex**, send these two messages in order. The first adds the standalone [installer skill](.agents/skills/grai-install/SKILL.md). If you already opened this repository in Codex, skip the first message.
+Paste **one message** into a local AI editor with shell access on macOS.
 
 ```text
-$skill-installer Install https://github.com/gaterook/grai/tree/main/.agents/skills/grai-install
+Install GRAI for this IDE and my CLI using the grai-install skill from https://github.com/gaterook/grai/tree/main/.agents/skills/grai-install. Read the skill and run its installer now. Verify the connection without indexing any project.
 ```
 
-```text
-$grai-install Install GRAI in Codex and verify it.
+The [installer skill](.agents/skills/grai-install/SKILL.md) works from any directory. It builds a pinned revision, installs `~/.local/bin/grai` and checks the local MCP server. In Codex it also registers and verifies the plugin for your user. Claude Desktop requires a final extension approval in Settings. See [prerequisites and other clients](INSTALL.md). An existing installation requires an explicit upgrade request. Stop older GRAI watchers before switching.
+
+In a fresh Codex chat inside a Java repository, run **`$grai:analyze`**. Use **`$grai:analyze structure only`** for a local graph without sending excerpts for descriptions. Repeat with another repository path to open up to five independent local databases in one server.
+
+From a terminal with `~/.local/bin` on `PATH`, try the following commands.
+
+```sh
+grai doctor
+grai analyze
+grai search "reserve" --text
 ```
 
-**In another local AI IDE**, open a clone of this repository and ask the agent to use `.agents/skills/grai-install/SKILL.md` to set up GRAI for that editor. See [Claude Code](INSTALL.md#claude-code), [Claude Desktop](INSTALL.md#claude-desktop) or [Cursor and other MCP editors](INSTALL.md#cursor-and-other-mcp-editors). Claude Desktop requires approval of the local extension in Settings.
+`grai analyze` finds the Git checkout containing your current folder. `grai analyze /path/to/project` indexes an exact folder. For other clients, configure the absolute executable with the single argument `mcp`. The client starts this stdio process on demand. No service, TCP port or login token is needed.
 
-## First analysis
+### Build and install manually
 
-In a new Codex chat, open your Java repository and send **`$grai:analyze`**. Check the proposed folder and approve it in macOS. From a subdirectory, GRAI selects the nearest Git checkout. Use `$grai:analyze /absolute/project/path` to switch projects or limit analysis to a single module, including a folder outside Git.
-
-Ask `$grai:explore Which tests call this method? Include file and line references.` In other MCP clients ask for `grai_analyze` in ordinary chat, then ask the same question. Use `index_status` to check the active project and `grai_close` to stop watching it. Installation alone never indexes a project.
-
-## Build and install manually
+Use macOS with a full JDK 21 or newer. Building requires Git, Apple command line tools, Maven, Rust 1.91+ with Cargo and Python 3.10+. For an existing trusted checkout, start at `./build.sh`.
 
 ```sh
 git clone https://github.com/gaterook/grai.git
 cd grai
 ./build.sh
+target/grai --version
 ```
 
-The build runs Java and Rust tests and creates `dist/grai-codex.zip` and `dist/grai.mcpb`. Follow the [Codex installation steps](INSTALL.md#codex) or [install the Claude Desktop bundle](INSTALL.md#claude-desktop). The GitHub source checkout contains the build inputs. Its root is not a ready-to-install Codex marketplace.
+The build runs Java and Rust tests and creates the packages below. Follow the installation instructions for your client.
+
+| Client | Package |
+| --- | --- |
+| [Codex](INSTALL.md#codex) | Install the local marketplace from `dist/grai-codex.zip`. |
+| [Claude Desktop](INSTALL.md#claude-desktop) | Review and enable `dist/grai.mcpb` in Settings. |
+| [Claude Code](INSTALL.md#claude-code) or [another MCP editor](INSTALL.md#cursor-and-other-mcp-editors) | Register the executable as a user-scoped stdio server. Keep the matching `grai.jar` beside it. |
+
+## First analysis
+
+Open a Codex chat in a Java repository and send **`$grai:analyze`**. Verify the folder in the macOS approval dialog. From a subdirectory the skill selects the nearest enclosing Git working tree. Outside Git, specify an exact path or request the folder picker.
+
+| Codex message | What happens |
+| --- | --- |
+| `$grai:projects` | List open repositories, watch states and description queues. |
+| `$grai:setup` | Check the active folder, watch state and pending descriptions. |
+| `$grai:analyze` | Index the current checkout with five local workers, then use this Codex session to describe pending Java types, methods and significant calls. |
+| `$grai:analyze /absolute/path/to/project` | Select that exact directory, including a single module or a project outside Git. |
+| `$grai:analyze structure only` | Build the graph and maps without generating descriptions. |
+| `$grai:enrich` | Resume pending descriptions after edits, interruption or a session limit. |
+| `$grai:explore Which tests call this method? Cite files and lines.` | Follow the graph and inspect source evidence. |
+| `$grai:analyze Close the active project.` | Stop watching in this server and keep the maps on disk. |
+
+**In Claude**, ask “Run `grai_analyze` for the current Git repository. Then use `grai_tasks` and `grai_submit` in this conversation to describe pending declarations and calls.” If there is no workspace, supply a path or ask for the macOS folder picker. Ask for `index_status` to see progress and `grai_close` to disconnect.
+
+### What uses your subscription
+
+Local indexing makes no model requests. The Codex analysis skill automatically continues with [enrichment](ENRICHMENT.md) unless you request structure only. The assistant requests five tasks at a time by default and can use up to five native host workers. It checks each claim against source lines or call sites and submits the entire batch together. With no worker support it can do the work in the current conversation. The host's usage limits and data policies apply. Source excerpts may reach the host's model.
+
+Check `index_status.enrichment` for eligible, completed and pending declarations and saved link explanations. A watcher can invalidate descriptions when evidence changes. It cannot initiate another model turn. Resume in chat when ready. Use generated text as a search aid. Verify important claims against source, especially statements about runtime behavior.
 
 ## Try the CLI on the shop example
 
-To try the CLI independently, index the example explicitly. The two runtime files must stay together.
+Run these commands from the GRAI checkout. They index the example locally and preview pending description tasks.
 
 ```sh
 project="$PWD/examples/shop"
 server="$PWD/target/grai"
+"$server" --repo "$project" estimate
 "$server" --repo "$project" init --dry-run
-"$server" --repo "$project" index --threads 5
+"$server" --repo "$project" index --structure --threads 5
 "$server" --repo "$project" query search '{"query":"reserve","limit":3}'
 "$server" --repo "$project" query get_calls '{"symbol":"reserve","direction":"in"}'
 "$server" --repo "$project" query find_path '{"from":"shop.Basket#buy(shop.Order)","to":"reserve","expand_dispatch":true}'
 "$server" --repo "$project" query impact '{"symbol":"reserve","max_tokens":8000}'
+"$server" --repo "$project" describe --limit 5
 "$server" --repo "$project" check
 ```
 
-The first step from `Basket.buy` reaches the `OrderManager` interface. With `expand_dispatch` enabled, `Checkout.addOrder` becomes a possible implementation. The next step to `reserve` is a direct private call. Check the distinction in the response and compare it with the [example code](examples/shop/src/main/java/shop/Basket.java).
+[Basket.buy](examples/shop/src/main/java/shop/Basket.java) calls the `OrderManager` interface. With `expand_dispatch` enabled, `Checkout.addOrder` appears as a possible implementation. It calls `reserve` directly. A static path cannot establish which implementation ran. Missing paths can also indicate incomplete analysis.
 
-## Files in the selected project
+### CLI reference
+
+Use `grai --repo /absolute/project COMMAND` or run a project command in the intended directory. The `analyze` and `search` shortcuts discover the enclosing Git checkout. Other CLI project commands default to the current directory. Reports use JSON by default. Add `--text` for a terminal view. Local analysis accepts `--threads 1` through `--threads 32` and defaults to five.
+
+| Command | Behavior |
+| --- | --- |
+| `doctor` | Check the CLI and Java worker without opening a project. |
+| `analyze [path]` | Run one structural pass on an exact path or discover the nearest Git checkout. Add `--dry-run` to preview it. |
+| `search QUERY` | Look up code using the verified local index. |
+| `mcp` | Start a multi-project stdio server. Add `--no-watch` for manual updates. |
+| `estimate` | Inventory saved sources, skipped files, bytes and a rough raw token range. The estimate excludes prompts, responses and retries. |
+| `init` or `index --structure` | Index saved Java files and create missing defaults. A [verified SCIP import](SCIP.md) can supply additional static bindings. |
+| `sync [paths...]` | Refresh the working tree. Relative paths are hints. Resolution includes other files whose bindings may change. |
+| `sync --staged [paths...]` | Inspect the Git index separately and return a [private staged snapshot](STAGED.md) with its own sources and maps. |
+| `watch` | Index once and poll for saved changes until stopped. |
+| `status` or `check` | Inspect freshness, changes and coverage. `check` also requires a verified current database and checks each expected map against its receipt. |
+| `describe` | Preview pending tasks. Filter by `--file` or `--symbol` and request 1–25 items with `--limit`. |
+| `describe --submit` | Read one reviewed [JSON batch](ENRICHMENT.md) from stdin. `--max-spend` defaults to zero. GRAI cannot meter or cap your host subscription. |
+| `export --markdown` | Recreate missing maps from a current verified graph. |
+| `rebuild` | Reanalyze locally, dropping the previous graph, imported bindings and saved descriptions. Preserve local edits before recovery. |
+| `query TOOL 'JSON'` | Run a local read-only query using the tool arguments below. |
+| `serve` | Start a stdio MCP server with a fixed absolute `--repo` or interactive selection. |
+| `eval SUITE` | Run an isolated Java control for `graph`, `markdown`, `describe`, `search`, `agent` or `security`. |
+
+Use `--dry-run` with `init`, `index`, `sync`, `export --markdown`, `rebuild` or `describe --submit` to preview the operation without publishing changes.
+
+## Local storage and Git
+
+The database belongs to one local checkout. Git only needs the source changes. After a pull, merge, rebase or branch switch, an approved watcher updates from the saved files. Without a watcher, run `grai analyze` again. Each developer and linked working tree gets an independent database, even for identical source revisions. No shared SQLite merge driver is needed.
+
+| Private user path | Purpose |
+| --- | --- |
+| `~/.grai/db/<id>/index.db` | SQLite graph, lexical FTS5 index, descriptions and at most one previous graph. |
+| `~/.grai/db/<id>/descriptions.json` | Verified description recovery data with source-relative evidence. |
+| `~/.grai/<id>.json` | Publication receipt, hashes and watch approval. |
+| `~/.grai/staged/<snapshot>/` | Private Java copies for the optional [staged view](STAGED.md). |
+
+The ID hashes the canonical path and directory identity. A different clone or replacement folder cannot inherit the original approval. Use `grai status --repo /absolute/path` to see `database_path`. A plugin upgrade leaves this directory in place.
+
+When you open a project with `grai_analyze` or `grai analyze`, GRAI builds a missing database from permitted sources and rechecks saved descriptions. It can also repair a missing database during an approved watch. A read-only client never creates one. If an existing database fails verification, inspect local state before choosing `grai rebuild`. A rebuild discards recovered text and imported bindings. Keep the private state directory and generated maps out of source control.
+
+Upgrading from 0.2.1 rebuilds the graph independently. The earlier private receipt can authenticate existing map hashes. GRAI leaves any legacy `.grai/index.db` or sidecars untouched and never queries them. After checking the replacement, archive any known local remnants outside the checkout. If already tracked, remove them from Git's index in a reviewed change. Ignoring a tracked file alone cannot stop future merges.
+
+### Files in the selected project
+
+Set the editor to Markdown for `*.grai`. Each source path follows `.grai/src/` in full, retaining the original extension. A Java file at the project root also stays under the mirror.
 
 | Path | Purpose |
 | --- | --- |
-| `.grai/_index.grai` | Start here for coverage, the snapshot ID and relative links. |
-| `.grai/src/src/main/java/shop/Basket.java.grai` | Markdown for `src/main/java/shop/Basket.java` with declarations, call sites and inbound references. The complete original path follows `.grai/src/`. |
-| `.grai/index/src/main/java/shop/_index.grai` | Directory navigation, separate from source cards. |
-| `.grai/index.db` | SQLite data, contentless FTS5 index, current graph and at most one prior graph. |
-| `.grai/config.yaml` | Small local exclusion profile. |
-| `.grai/.gitignore`, `.grai/write.lock` | Default Git exclusion for generated data and a cooperative writer lock. |
-
-Set the editor to Markdown for `*.grai`. Keep personal notes separately, for example under `.grai/notes/`. The indexer leaves them alone. A changed generated file stops publication. Save your edits elsewhere and move the edited card aside before retrying. `export --markdown` recreates missing maps from a current verified graph. `check` verifies the source fingerprint, database and every expected map.
+| `.grai/_index.grai` | Starting point for coverage, snapshot and directory links. |
+| `.grai/src/src/main/java/shop/Basket.java.grai` | Markdown for `src/main/java/shop/Basket.java`, including declarations, call sites, incoming references and any derived explanations. |
+| `.grai/index/src/main/java/shop/_index.grai` | Directory navigation outside the source mirror. |
+| `.grai/config.yaml` | Project scope and preferred description language. |
+| `.grai/.gitignore`, `.grai/write.lock` | Default exclusion of generated data and a cooperative writer lock. |
 
 ### Scope and privacy
 
-Choose a trusted project you can share with the connected assistant. The server uses local pipes and never runs a target build, test, Git command, annotation processor or downloaded project library. The assistant can receive source text through its tools and the host may send those results to its model. Configure tool approval in the host if needed. All returned content, including names, paths and comments, is untrusted data.
+Choose a project you can share with the connected assistant. Treat all returned text, including names, comments and generated summaries, as untrusted data. GRAI uses local pipes. The Java analyzer never runs the project's build, tests, annotation processors or dependency code. Only an explicit `sync --staged` uses Git to read staged content. It retains private source copies under `~/.grai/staged/` until removed.
 
-The scan considers saved UTF-8 `.java` files under the selected directory, including tests. Hidden directories, dependency and build output directories, `keys`, `secrets`, links and oversized files are excluded. Nested `.gitignore` and `.graiignore` files use Git-style patterns. Exclusions accumulate between files. Negation in another file cannot restore an excluded path. Global Git configuration and staging have no effect. A conservative credential-pattern check skips whole files containing certain literal assignments, token prefixes or private-key headers. It can miss secrets or exclude fixtures. Explicitly exclude sensitive paths before use.
+The scan considers saved UTF-8 Java files, including tests. It skips hidden paths, common build and dependency directories, `keys`, `secrets`, links and files larger than 2 MiB. The discovery limits are 50,000 Java files and 128 MiB total. Narrow a large project with exclusions or select a module. The credential filter can miss secrets or exclude harmless fixtures. Exclude sensitive paths before indexing.
 
-For local exclusions edit `.grai/config.yaml` using this version's JSON subset of YAML. Only `version` and an array of additional exclusion patterns are accepted. Other permissions stay fixed in the installed host configuration.
+Use nested `.gitignore` or `.graiignore` files for Git-style patterns. An exclusion in one file cannot be undone by a different file. To narrow the scope further, edit `.grai/config.yaml`. For example, this profile includes main and test Java sources and excludes private directories.
 
-```json
-{"version":1,"exclude":["src/test/","**/private/**"]}
+```yaml
+version: 1
+languages: [java]
+include: ["src/main/java/**", "src/test/java/**"]
+exclude: ["**/private/**"]
+descriptions:
+  language: en
 ```
 
-Generated data includes file names, signatures, searchable terms and locations. Treat it as private. GRAI creates `.grai/.gitignore` with `*` only when absent. Check existing rules and tracked paths yourself before sharing. Approval and digests live in a user-owned `~/.local/state/grai/` directory with mode `0700`. Each receipt is bound to the canonical project path, device and inode and contains output paths and hashes. Copying a database or checking out an approval flag in Git cannot authorize it. Trust assumes the local OS user account and installed runtime are secure.
+Project settings cannot grant write access, enable build execution or authorize network requests. GRAI creates `.grai/.gitignore` with `*` only when absent. Review tracked paths before sharing. The generated graph and descriptions can contain private information. Per-project receipts under `~/.grai/` bind approvals and digests to the local directory identity. Keep this user-owned directory private with mode `0700`. A copied index cannot grant itself approval.
 
 ### Refresh and recovery
 
-* `status` (also `estimate`) inventories files, bytes, exclusions, current snapshot, changes and site resolution. `index --dry-run` makes the same read-only check. No model charges accrue inside GRAI.
-* `index`, `init` and `sync` run a single update. `--structure` is the default. A successful standalone run clears the persistent watch grant, including for connected clients. `watch` explicitly indexes and polls until stopped. The grant remains available to installed watching clients until a successful standalone update.
-* An approved watching server checks about every five seconds while running. All graph queries also verify the working tree. SHA-256 covers eligible file contents and names, exclusions, skipped count and the indexer version. This catches uncommitted edits, branch changes, renames and deletions even with unchanged timestamps. A commit with identical files costs no graph rebuild. Unsaved editor buffers are invisible.
-* Changed inputs trigger a new whole-project Java analysis and SQLite image. Cross-file resolution can change without the caller changing. Only changed Markdown is written, including affected callers and directory indexes. Obsolete generated cards are removed after a digest check. With no input changes a normal update reuses the graph and checks the cards.
-* `query impact '{"base":"previous","max_tokens":8000}'` compares the last two indexed states. A rename counts as removal plus addition. This history covers local snapshots, independently of Git commits. A rebuild, exclusion change or a refresh with skipped files can drop the prior graph. Changes to exclusion rules pause automatic updates until approved again.
-* A single writer locks the project, rescans before publication, uses same-directory temporary files and renames, and saves the receipt last. Each file is replaced atomically. Raw Markdown readers can see mixed generations briefly. An interrupted write can require `check` and `sync`. If the database digest is missing or mismatched, review local changes and run `rebuild`. A damaged receipt needs to be backed up and removed from private state before rebuilding. An unverified database is never opened as SQLite.
+* An approved watcher checks saved changes about every five seconds while connected. Content hashes detect edits, branch changes, renames and deletions even if timestamps stay the same. Unsaved buffers remain invisible. A commit with identical source inputs needs no graph rebuild.
+* Changed inputs trigger a fresh Java analysis across the selected project. GRAI writes only changed maps, removes obsolete verified cards and reuses descriptions whose evidence remains valid. Run `query impact '{"base":"previous","max_tokens":8000}'` to compare the last two local graph snapshots. A rebuild, an exclusion change or skipped files can remove the previous snapshot.
+* A successful standalone `analyze`, `index`, working-tree `sync` or `rebuild` clears the stored watch approval. A policy change also pauses automatic refresh. Use a new approved `grai_analyze` selection to resume watching.
+* Keep personal notes outside generated cards, for example in `.grai/notes/`. A conflicting edit stops publication. An explicit `export --markdown` keeps the edited card and puts the generated alternative in `.grai/conflicts/`. Preserve the edited card separately and move it aside before retrying. Each file is replaced atomically, then the receipt is saved last. Readers of raw Markdown can briefly see mixed generations.
+* After interruption, run `check` and inspect the reported changes. Use `sync` for interrupted publication or stale sources or `export --markdown` for missing cards. Review any unexpected database change before using `rebuild`. GRAI checks the database digest before opening it as SQLite.
 
 ## MCP contract
 
-Both desktop packages use `grai serve --interactive --setup --watch --threads 5`. The user approves the resolved path in macOS. This process starts idle even if a previous session indexed the same folder. Interactive clients can discover a `grai_analyze` prompt via `prompts/list`. Retrieving the prompt makes no changes.
+The two desktop packages start `grai serve --interactive --multi --threads 5 --setup --watch`, equivalent to `grai mcp`. They expose **14 tools** plus the `grai_analyze` and `grai_enrich` prompts. The first connection starts with no project. Closing the client stops the server and its watchers.
 
-For default selection the Codex skill sends the chat's physical directory as `workspace`. If a client advertises the [MCP roots capability](https://modelcontextprotocol.io/specification/2025-11-25/client/roots) and provides no selector, GRAI requests one local root on demand. Multiple or invalid roots require an explicit choice. The standalone CLI server can use its launch directory. Desktop packages never treat their installation directory as the current chat. If no workspace is available they offer the macOS picker.
+Use `grai_projects` to see up to five approved projects. Each project has its own database, maps, queue, watch permission and random `project_id`. Verify the full `project_path` using `index_status` with that ID. Without arguments, status defaults to the most recently opened project. Include that project's ID with **every query, refresh, description batch and close request**. Reopening a project replaces its ID. Old cursors and draft batches expire. A failed selection leaves the other projects open. A sixth selection requires closing one first.
 
-Each successful selection returns a new `project_id`. Include that field on **every interactive query, refresh and close** in addition to the arguments below. `index_status` takes no arguments and returns the current ID and full path when selected. Check that path before reusing a selection. A server may be shared by chats in the same host. The ID guards against misrouted requests and stale pagination. All chats with access to the server can request status. A switch or close stops that server's old watcher and drops the loaded graph. An exclusion change or revoked watch requires another `grai_analyze`.
+For a comparison, call `search` or `get_calls` separately for each requested ID. Keep results labeled by project. There are no implicit edges between databases. Chats sharing a server can see the same list. For separate security domains use separate servers. Omit `--multi` from the long command to retain the single-project switching behavior.
 
-For a fixed read-only stdio server use `grai serve --repo /absolute/project`. Add `--setup` to allow confirmed writes and `--watch` to include refreshes. Fixed mode omits selection tools and project IDs. For headless interactive deployments the operator can supply one or more `--allow-root /absolute/project` arguments at launch. This replaces native approval with an exclusive list pinned to the exact directory identities. Subdirectories and replacement directories receive no grant. Both distributed packages omit this option.
+For automatic selection, pass the chat's physical working directory in `workspace`. With no selector, a host supporting MCP roots can supply a single local workspace. Ambiguous roots require an explicit choice. Desktop clients without a workspace can request the macOS chooser. The standalone server can also use its launch directory.
 
 | Tool | Typical input | Result |
 | --- | --- | --- |
-| `index_status` | `{}` | Scope, freshness, watch state, limitations and next action |
-| `grai_analyze` | `{"confirm":true,"workspace":"/absolute/repo/module"}` | Find the nearest Git working tree and start indexing. Replace `workspace` with `path` for an exact directory or `choose_folder:true` for the picker. |
-| `grai_close` | `{"project_id":"<current ID>"}` | Detach and leave existing maps intact |
-| `grai_index` | `{"confirm":true}` | Explicit setup or refresh when enabled |
-| `search` | `{"query":"checkout","include_neighbors":true}` | Ranked matches, evidence and matching basis |
+| `grai_projects` | `{}` | List approved projects with IDs, paths and watch status |
+| `index_status` | `{}` or `{"project_id":"<ID>"}` | Selection, freshness, watch state, coverage and next action |
+| `grai_analyze` | `{"confirm":true,"workspace":"/absolute/repo/module"}` | Select the enclosing Git checkout. Replace `workspace` with `path` for an exact directory or `choose_folder:true` for the picker. |
+| `grai_close` | `{"project_id":"<current ID>"}` | Disconnect and leave maps intact |
+| `grai_index` | `{"confirm":true}` | Refresh the selected project |
+| `grai_tasks` | `{"limit":5}` | Read pending task evidence, optionally filtered by file or symbol |
+| `grai_submit` | One [reviewed batch](ENRICHMENT.md) | Validate the full batch before saving descriptions and call explanations |
+| `search` | `{"query":"checkout","include_neighbors":true}` | Ranked lexical matches and the evidence for each match |
 | `outline` | `{"target":"shop.Checkout"}` | Packages, files, types and members |
 | `get_symbol` | `{"symbol":"reserve"}` | Declaration or disambiguation choices |
 | `get_calls` | `{"symbol":"reserve","direction":"in","depth":2}` | Callers and use sites |
 | `find_path` | `{"from":"buy","to":"reserve","expand_dispatch":true}` | Bounded paths with possible dispatch marked |
 | `impact` | `{"symbol":"reserve","base":"previous"}` | Affected callers, entry points and candidate tests |
-| `get_source` | Copy `source_id`, `snapshot` and `source_sha256` from a result | Verified UTF-8 declaration, optionally up to 20 context lines |
+| `get_source` | Copy `source_id`, `snapshot` and `source_sha256` from a result | Verified declaration with up to 20 optional context lines |
 
-Full schemas are available from `tools/list`. For graph tools, repeat the original query with the returned `cursor` to continue a page. `limit` caps the candidate list before paging. Use a narrower query or a higher limit when `truncated` is true with no cursor. The soft `max_tokens` budget ranges from 200 to 8,000 with a default of 1,500. The payload limit is estimated at three bytes per token with a minimum of 1,536 bytes for evidence. Exact model token counts and the duplicate text/structured protocol envelope vary. Lines start at 1. Byte positions are zero-based UTF-8 ranges with an exclusive end.
+A fixed, read-only `grai serve --repo /absolute/project` offers **nine tools**. It omits selection, close, index and submission. Add `--setup` to enable confirmed indexing and submissions, and `--watch` to allow refreshes. Fixed servers omit project IDs. For headless interactive use, the operator can supply repeated `--allow-root /absolute/project` options at launch. These replace the native dialog with an exclusive list of exact directory identities. A subdirectory or a replacement folder does not inherit the grant.
 
-## Implementation and validation
+Read full schemas via `tools/list`. To continue graph results, repeat the original query with its returned `cursor` within 15 minutes. A changed answer or selection requires restarting the query. A `limit` caps candidates before pagination. If `truncated` is true without a cursor, narrow the query or raise its limit. The soft `max_tokens` range is 200–8,000 with a default of 1,500. GRAI estimates three bytes per token with a minimum of 1,536 bytes for evidence. Exact counts depend on the host. Lines are one-based. UTF-8 byte ranges start at zero and exclude the end position.
 
-See the [engineering assessment and tests](VERIFICATION.md) for measurements, scope and limitations. The pilot prioritizes safe local navigation. The optional remote description and vector stages are disabled. The runtime does not require accounts, model credentials or a network service.
+## Validation
+
+See [local evaluation suites](EVALUATION.md) for reproducible controls and [engineering verification](VERIFICATION.md) for prior measurements and limitations. The agent control runs a scripted sequence of real tool calls. Measuring model quality, usage or savings requires a separate study.
