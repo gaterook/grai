@@ -49,6 +49,13 @@ python3 packaging/check.py --codex
 
 [INSTALL.md](INSTALL.md) gives the additional MCPB validator command. With rustfmt and Clippy installed, run `cargo fmt --check` and `cargo clippy --release --all-targets --locked -- -D warnings` from the repository root. The build already runs Maven tests and Cargo release tests. No target project compilation or cloud model request enters the measurements.
 
+## Merge-friendly cards in 0.3.7
+
+- The storage checks merge two branches that describe methods of one file separated by unchanged lines. Git merges the card and its evidence without conflicts, sync leaves the merged files unchanged and a fresh clone imports all three descriptions. Branches that describe adjacent methods conflict in both files. Sync resolves those conflicts with both descriptions and a clean status after commit. A conflict with hand-written prose or a missing closing marker is refused and left in place.
+- They check that the trailer names only the source digest, that the evidence keeps one sorted entry per line keyed by the declaration and that each claim hash matches the card's text. An edited description, an edited call explanation, a damaged claim hash, invalid line citations, missing evidence and a card in the first layout are rejected without changing the card or creating a database.
+- The Markdown checks cover type headings for every Java type kind with their project supertypes, nested classes, overloaded methods, constructors, record accessors, repeated calls and explained edges only. Unexplained calls stay in the graph queries. Explained calls in lambdas and method references keep their reasons in the caller's card, `get_calls`, `impact`, a fresh clone and a branch round trip. A search for a callee as callers' cards name it lists each explained call to it.
+- Unit tests split a description line into claims by their hashes, including a claim that is a prefix of another, and reject Markdown that the writer would have escaped.
+
 ## File assignments and cached reads in 0.3.6
 
 - `tests/file_workers.py` verifies one worker per file, explicit budgets, 3,000-line boundaries, CRLF and Unicode, a method spanning parts, empty parts, context reuse, saved receipts and resuming pending declarations after cancellation.
@@ -65,7 +72,7 @@ python3 packaging/check.py --codex
 ## Compact maps and edit locations in 0.3.4
 
 - The storage checks verify that a previous-format card imports on a new machine, that the second sync does not rewrite it and that missing, changed and incorrectly cited verification files are rejected. They recheck digests on manual edits and rebuild the local search index from a fresh clone.
-- The Markdown checks cover nested classes, overloaded methods, constructors, record accessors, repeated calls and explained edges only. Unexplained calls stay in the graph queries. Explained calls in lambdas and method references keep their reasons in the caller's card, `get_calls`, `impact`, a fresh clone and a branch round trip. A search for a callee as its card names it lists each explained call to it.
+- The Markdown checks cover nested classes, overloaded methods, constructors, record accessors, repeated calls, a bounded list of direct calls and replacement of that list with explained edges. The full graph remains available through queries.
 - The navigation check starts with the shop example's error message. It verifies the selected declaration, its outgoing call and its current source bytes using the returned source identifiers. Additional Java and CLI tests exercise paths, low-confidence matches, test filtering, related callers, pagination and stale source handling.
 - The Spring check also requests the fully qualified signature of a known method through `locate` and compares its result with the independently selected file and declaration.
 

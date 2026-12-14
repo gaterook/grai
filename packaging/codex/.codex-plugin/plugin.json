@@ -1,6 +1,6 @@
 {
   "name": "grai",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "description": "Analyze a Java project from chat, follow call paths and query up to five local repositories independently.",
   "author": { "name": "GRAI" },
   "skills": "./skills/",

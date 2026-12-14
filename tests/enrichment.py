@@ -384,9 +384,8 @@ class Enrichment(unittest.TestCase):
             call("grai_submit", **packet)
             card = self.card.read_text()
             body, footer = card.rstrip().rsplit("\n", 1)
-            self.assertTrue(footer.startswith("<!-- grai-md/3 ") and footer.endswith(" -->"))
-            self.assertIn(sha256(self.source.read_bytes()).hexdigest()[:12], footer)
-            self.assertIn(sha256(self.evidence.read_bytes()).hexdigest()[:12], footer)
+            # The trailer names only the source, so a description change touches its own lines.
+            self.assertEqual(footer, f"<!-- grai-md/3 {sha256(self.source.read_bytes()).hexdigest()[:12]} -->")
             self.assertEqual(body.splitlines(), [
                 "# `demo.Invoice` class", overview, "- `due()`", f"- `total()` — {SUMMARY}",
                 f"  - `total` -> `Invoice.rate()` — {REASON}", "- `rate()`"])

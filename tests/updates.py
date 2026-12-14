@@ -295,6 +295,29 @@ class Updates(unittest.TestCase):
         self.assertEqual(card.split("\n<!-- grai-md/3 ")[0],
                          "# `Calendar` class\n- `plan(java.util.Date)`\n\n# `Calendar.Date` record\n")
 
+    def test_compact_headings_name_every_kind_and_project_supertype(self):
+        (self.project / "src/main/java/shop/Kinds.java").write_text("""package shop;
+interface Named {}
+interface Priced extends Named, OrderManager {}
+abstract class Base implements Named {}
+final class Item extends Base implements Priced, Comparable<Item> {
+    public int compareTo(Item other) { return 0; }
+    public void addOrder(Order order) {}
+}
+enum Size implements Named { SMALL }
+@interface Audited {}
+""")
+        self.run_cli("index")
+        card = self.card.with_name("Kinds.java.grai").read_text()
+        # JDK supertypes stay out of headings. Supertypes in other files link to their cards.
+        self.assertEqual([line for line in card.splitlines() if line.startswith("#")], [
+            "# `shop.Named` interface",
+            "# `shop.Priced` interface extends `shop.Named`, [`shop.OrderManager`](OrderManager.java.grai)",
+            "# `shop.Base` class implements `shop.Named`",
+            "# `shop.Item` class extends `shop.Base` implements `shop.Priced`",
+            "# `shop.Size` enum implements `shop.Named`",
+            "# `shop.Audited` annotation"])
+
     def test_compact_map_keeps_unqualified_type_names_apart(self):
         # A default-package type has no dot, yet it clashes with java.util.Date.
         (self.project / "Date.java").write_text(

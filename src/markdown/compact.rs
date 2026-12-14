@@ -1,5 +1,5 @@
-//! Source cards contain the prose. The accompanying evidence identifies the
-//! exact text ranges in the card and carries source-relative citations only.
+//! Source cards contain the prose. The accompanying evidence names each claim
+//! by a short hash of its text and carries source-relative citations only.
 //!
 //! Layout `grai-md/3` puts one fact on each line, so a single search hit is
 //! self-contained. A type heading names the type, its kind and its project
@@ -9,46 +9,145 @@
 //! Cards list no unexplained calls: source and the graph queries answer that
 //! better. Every card names a declaration as its own card does, so searching
 //! for that name finds each explained call to it. Only types are separated by
-//! blank lines, and the trailer keeps 12 hex digits of each digest.
+//! blank lines, and the trailer keeps 12 hex digits of the source SHA-256.
+//!
+//! Both files merge line by line. Nothing depends on byte offsets or on the
+//! rest of the card, and the evidence keys each entry by its declaration and
+//! writes one entry per line in key order. Descriptions of declarations that
+//! are separated by an unchanged line merge without conflicts. Git reports a
+//! conflict for adjacent ones, and sync then verifies and keeps both sides.
 use super::{code, link};
 use crate::{
-    enrich::{Description, eligible, resolved_calls},
+    enrich::{Description, SCHEMA, eligible, resolved_calls},
     files::{Source, digest},
     store::{Site, Snapshot, Symbol},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::LazyLock;
 
 /// Layout tag in the trailer. Readers accept no other card layout.
 pub(crate) const FORMAT: &str = "grai-md/3";
-/// Hex digits kept from each SHA-256 in the trailer. They detect accidental
-/// edits, not authorship. Every citation is still validated against source.
+/// Hex digits kept from each SHA-256. They detect accidental edits, not
+/// authorship. Every citation is still validated against source.
 const SHORT: usize = 12;
+/// Longest claim, in escaped Markdown bytes.
+const MAX_CLAIM: usize = 4000;
 
 pub(crate) fn short(hash: &str) -> &str {
     hash.get(..SHORT).unwrap_or(hash)
+}
+
+/// Short hash of a claim's text, as the evidence records it.
+fn claim_hash(text: &str) -> String {
+    short(&digest(text)).to_owned()
 }
 
 pub(crate) fn evidence_path(file: &str) -> String {
     format!(".grai/evidence/{file}.json")
 }
 
+/// The closing line of an evidence file.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Record {
+pub(crate) struct Header {
     pub schema: String,
     pub language: String,
+}
+
+/// An evidence file is a JSON array. The opening bracket has a line of its
+/// own, each entry follows on one line in key order, and the header closes
+/// the array. Inserting an entry therefore never changes another line.
+pub(crate) struct Record {
+    pub header: Header,
     pub entries: Vec<Entry>,
+    /// Whether the entries come from both sides of a conflicted merge.
+    pub merged: bool,
+}
+
+impl Record {
+    pub(crate) fn read(bytes: &[u8]) -> Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Line {
+            Entry(Entry),
+            Header(Header),
+        }
+        let mut lines: Vec<Line> = serde_json::from_slice(bytes)?;
+        let Some(Line::Header(header)) = lines.pop() else {
+            bail!("Missing evidence schema");
+        };
+        let entries = lines
+            .into_iter()
+            .map(|line| match line {
+                Line::Entry(entry) => Ok(entry),
+                Line::Header(_) => bail!("Malformed evidence"),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            header,
+            entries,
+            merged: false,
+        })
+    }
+
+    /// The entries of both sides of a conflicted merge, in the order `unmerge`
+    /// leaves them: the current branch's first. Each distinct entry is kept,
+    /// because the card shows the prose of both sides until sync rewrites it.
+    pub(crate) fn merged(text: &str) -> Result<Self> {
+        let mut header = None;
+        let mut entries = Vec::new();
+        let mut seen = HashSet::new();
+        for line in text.lines().filter(|l| !l.is_empty() && *l != "[") {
+            if let Some(entry) = line.strip_suffix(',') {
+                if seen.insert(entry) {
+                    entries.push(serde_json::from_str(entry)?);
+                }
+            } else {
+                let last = line.strip_suffix(']').context("Malformed evidence")?;
+                ensure!(
+                    header.is_none_or(|h| h == last),
+                    "The merged evidence names two schemas or languages"
+                );
+                header = Some(last);
+            }
+        }
+        let header = serde_json::from_str(header.context("Missing evidence schema")?)?;
+        Ok(Self {
+            header,
+            entries,
+            merged: true,
+        })
+    }
+
+    fn write(language: &str, mut entries: Vec<Entry>) -> Result<String> {
+        entries.sort_by(|a, b| (&a.key, &a.fingerprint).cmp(&(&b.key, &b.fingerprint)));
+        let mut out = String::from("[\n");
+        for entry in &entries {
+            out.push_str(&serde_json::to_string(entry)?);
+            out.push_str(",\n");
+        }
+        let header = Header {
+            schema: SCHEMA.to_owned(),
+            language: language.to_owned(),
+        };
+        out.push_str(&serde_json::to_string(&header)?);
+        out.push_str("]\n");
+        Ok(out)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Entry {
+    /// Signature of the described declaration. The card's simple names
+    /// cannot identify it.
+    pub key: String,
     pub fingerprint: String,
     pub host: String,
     pub model: String,
@@ -60,8 +159,8 @@ pub(crate) struct Entry {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Citation {
-    // UTF-8 byte span in the Markdown, excluding any link or list marker.
-    text: [usize; 2],
+    /// Short hash of the claim's text. The card holds the text itself.
+    hash: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     lines: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -83,46 +182,257 @@ fn escape(text: &str) -> String {
     result
 }
 
-impl Citation {
-    fn claim(&self, body: &str, start: u32) -> Result<Value> {
-        let [a, b] = self.text;
-        let raw = body
-            .get(a..b)
-            .filter(|s| !s.is_empty() && s.len() <= 4000)
-            .context("Invalid Markdown citation")?;
-        let mut value = String::new();
-        let mut chars = raw.chars();
-        while let Some(c) = chars.next() {
-            value.push(if c == '\\' {
-                chars.next().context("Incomplete escape")?
-            } else {
-                c
-            });
-        }
-        ensure!(escape(&value) == raw, "Malformed Markdown citation");
-        let mut item = json!({"text":value});
-        if !self.lines.is_empty() {
-            let lines = self
-                .lines
-                .iter()
-                .map(|n| start.checked_add(*n).context("Invalid shared line"))
-                .collect::<Result<Vec<_>>>()?;
-            item["lines"] = json!(lines);
-        }
-        if !self.sites.is_empty() {
-            item["sites"] = json!(self.sites);
-        }
-        Ok(item)
+/// The text of escaped Markdown, if the escaping is exactly what the writer
+/// produces. Any other form could carry active Markdown.
+fn unescape(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > MAX_CLAIM {
+        return None;
     }
+    let mut text = String::new();
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        text.push(if c == '\\' { chars.next()? } else { c });
+    }
+    (escape(&text) == raw).then_some(text)
+}
+
+/// Each prefix of escaped Markdown that ends before a space or at the end,
+/// as its byte length and the short hash of its text.
+fn prefixes(raw: &str) -> Vec<(usize, String)> {
+    let finish = |hasher: Sha256| short(&format!("{:x}", hasher.finalize())).to_owned();
+    let mut hasher = Sha256::new();
+    let mut found = Vec::new();
+    let mut chars = raw.char_indices();
+    let mut buffer = [0; 4];
+    while let Some((at, c)) = chars.next() {
+        if c == ' ' {
+            found.push((at, finish(hasher.clone())));
+        }
+        let c = match c {
+            '\\' => match chars.next() {
+                Some((_, next)) => next,
+                None => return found,
+            },
+            c => c,
+        };
+        hasher.update(c.encode_utf8(&mut buffer).as_bytes());
+    }
+    found.push((raw.len(), finish(hasher)));
+    found
+}
+
+/// Split escaped Markdown into claims with these hashes, in order, joined by
+/// single spaces. Only one prefix can have a claim's hash, so the split is
+/// exact.
+fn split<'a>(raw: &'a str, hashes: &[&str]) -> Option<Vec<&'a str>> {
+    let (last, init) = hashes.split_last()?;
+    let mut rest = raw;
+    let mut claims = Vec::new();
+    for hash in init {
+        let (end, _) = prefixes(rest).into_iter().find(|(_, h)| h == hash)?;
+        claims.push(&rest[..end]);
+        rest = rest.get(end + 1..)?;
+    }
+    let (end, _) = prefixes(rest).into_iter().find(|(_, h)| h == last)?;
+    (end == rest.len()).then(|| {
+        claims.push(rest);
+        claims
+    })
+}
+
+/// A card line that holds prose, without its structure.
+enum Part<'a> {
+    /// A declaration's claims, joined by single spaces: the text after the
+    /// dash of a method line, or the line below a type heading.
+    Description(&'a str),
+    /// The explanation on a call line.
+    Call(&'a str),
+}
+
+/// Escaping keeps every prose line from looking like a heading or list item,
+/// and no signature, name or link contains a spaced dash. Prose cannot hold
+/// `<`, so a comment line is a trailer that a conflicted merge left behind.
+fn parts(body: &str) -> impl Iterator<Item = Part<'_>> {
+    body.lines().filter_map(|line| {
+        if line.is_empty() || line.starts_with('#') || line.starts_with("<!--") {
+            return None;
+        }
+        let Some(item) = line.strip_prefix("  ").unwrap_or(line).strip_prefix("- ") else {
+            return Some(Part::Description(line));
+        };
+        let (head, prose) = item.split_once(" — ")?;
+        Some(if head.contains(" -> ") {
+            Part::Call(prose)
+        } else {
+            Part::Description(prose)
+        })
+    })
+}
+
+/// Card prose matched to its evidence.
+pub(crate) struct Prose {
+    /// The text of each claim found in the card, by short hash.
+    texts: HashMap<String, String>,
+    /// Whether every claim of each entry appears in the card.
+    pub complete: Vec<bool>,
+}
+
+/// Both sides of every Git conflict in a card or its evidence, without the
+/// markers or the common ancestor's lines, or `None` without conflicts.
+/// Escaped prose never starts with `<`, `|`, `=` or `>`, and evidence lines
+/// start with a bracket, so a marker line is never content. Import still
+/// verifies every line, and sync then rewrites both files.
+pub(crate) fn unmerge(text: &str) -> Result<Option<String>> {
+    #[derive(PartialEq)]
+    enum Side {
+        Both,
+        Ours,
+        Base,
+        Theirs,
+    }
+    let marker = |line: &str, mark: &str| {
+        line.strip_prefix(mark)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    };
+    let mut side = Side::Both;
+    let mut found = false;
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let bare = line.strip_suffix('\n').unwrap_or(line);
+        let next = match side {
+            Side::Both if marker(bare, "<<<<<<<") => Some(Side::Ours),
+            Side::Ours if marker(bare, "|||||||") => Some(Side::Base),
+            Side::Ours | Side::Base if bare == "=======" => Some(Side::Theirs),
+            Side::Theirs if marker(bare, ">>>>>>>") => Some(Side::Both),
+            _ => None,
+        };
+        if let Some(next) = next {
+            side = next;
+            found = true;
+        } else if side != Side::Base {
+            out.push_str(line);
+        }
+    }
+    ensure!(side == Side::Both, "An unfinished merge conflict remains");
+    Ok(found.then_some(out))
+}
+
+/// Whether a card holds any description or call explanation.
+pub(crate) fn has_prose(body: &str) -> bool {
+    parts(body).next().is_some()
+}
+
+/// Find the claims of every evidence entry in the card. Each description and
+/// call explanation in the card must belong to an entry, so an edited line or
+/// a mismatched merge never passes for verified text.
+pub(crate) fn verify(body: &str, entries: &[Entry]) -> Result<Prose> {
+    // The writer renders each distinct description claim once, in order.
+    let lines = entries
+        .iter()
+        .map(|e| {
+            let mut hashes = Vec::new();
+            for c in e.claims().filter(|c| c.sites.is_empty()) {
+                if !hashes.contains(&c.hash.as_str()) {
+                    hashes.push(c.hash.as_str());
+                }
+            }
+            hashes
+        })
+        .collect::<Vec<_>>();
+    let mut first = HashMap::<&str, Vec<usize>>::new();
+    for (i, hashes) in lines.iter().enumerate() {
+        if let Some(hash) = hashes.first() {
+            first.entry(hash).or_default().push(i);
+        }
+    }
+    let edges = entries
+        .iter()
+        .flat_map(Entry::claims)
+        .filter(|c| !c.sites.is_empty())
+        .map(|c| c.hash.as_str())
+        .collect::<HashSet<_>>();
+    let mut texts = HashMap::new();
+    let mut described = vec![false; entries.len()];
+    let mut calls = HashSet::new();
+    for part in parts(body) {
+        match part {
+            Part::Call(raw) => {
+                let text = unescape(raw).context("A call explanation in the card is malformed")?;
+                let hash = claim_hash(&text);
+                ensure!(
+                    edges.contains(hash.as_str()),
+                    "A call explanation in the card has no matching evidence"
+                );
+                calls.insert(hash.clone());
+                texts.insert(hash, text);
+            }
+            Part::Description(raw) => {
+                // Entries whose first claim has the hash of some prefix.
+                let mut matched = false;
+                for (_, hash) in prefixes(raw) {
+                    for &i in first.get(hash.as_str()).map_or(&[][..], Vec::as_slice) {
+                        let Some(found) = split(raw, &lines[i]).and_then(|claims| {
+                            claims.into_iter().map(unescape).collect::<Option<Vec<_>>>()
+                        }) else {
+                            continue;
+                        };
+                        for (hash, text) in lines[i].iter().zip(found) {
+                            texts.insert((*hash).to_owned(), text);
+                        }
+                        described[i] = true;
+                        matched = true;
+                    }
+                }
+                ensure!(
+                    matched,
+                    "A description in the card has no matching evidence"
+                );
+            }
+        }
+    }
+    let complete = entries
+        .iter()
+        .zip(&lines)
+        .zip(&described)
+        .map(|((e, hashes), described)| {
+            (hashes.is_empty() || *described)
+                && e.claims()
+                    .filter(|c| !c.sites.is_empty())
+                    .all(|c| calls.contains(&c.hash))
+        })
+        .collect();
+    Ok(Prose { texts, complete })
 }
 
 impl Entry {
-    pub(crate) fn item(&self, body: &str, s: &Symbol) -> Result<Value> {
+    /// Facts, then the purpose.
+    fn claims(&self) -> impl Iterator<Item = &Citation> {
+        self.facts.iter().chain(&self.purpose)
+    }
+
+    /// The submission this entry records, with each claim's text from the
+    /// card. Lines are relative to the declaration's first line.
+    pub(crate) fn item(&self, prose: &Prose, s: &Symbol) -> Result<Value> {
         ensure!(
             self.facts.len() <= 40 && self.unknown.len() <= 8,
             "Too many shared claims"
         );
-        let claim = |c: &Citation| c.claim(body, s.start_line);
+        let claim = |c: &Citation| -> Result<Value> {
+            let text = prose.texts.get(&c.hash).context("Missing shared claim")?;
+            let mut item = json!({"text":text});
+            if !c.lines.is_empty() {
+                let lines = c
+                    .lines
+                    .iter()
+                    .map(|n| s.start_line.checked_add(*n).context("Invalid shared line"))
+                    .collect::<Result<Vec<_>>>()?;
+                item["lines"] = json!(lines);
+            }
+            if !c.sites.is_empty() {
+                item["sites"] = json!(c.sites);
+            }
+            Ok(item)
+        };
         let facts = self.facts.iter().map(claim).collect::<Result<Vec<_>>>()?;
         let purpose = self.purpose.as_ref().map(claim).transpose()?;
         Ok(json!({"facts":facts, "purpose":purpose, "unknown":self.unknown}))
@@ -174,34 +484,32 @@ pub(crate) fn newer(bytes: &[u8]) -> bool {
         .is_some_and(|n| n > u32::from(super::MAP_FORMAT))
 }
 
-/// Split a card into its body and the short evidence digest, if any.
-/// The trailer is `<!-- grai-md/3 SOURCE EVIDENCE CARD -->`, where EVIDENCE is
-/// `-` for a card without descriptions.
-pub(crate) fn open<'a>(file: &str, bytes: &'a [u8]) -> Result<(&'a str, Option<&'a str>)> {
+/// A card's body without its trailer `<!-- grai-md/3 SOURCE -->`, where
+/// SOURCE is the short SHA-256 of the source file. Prose is verified against
+/// the evidence, so nothing else in the trailer would survive a merge.
+pub(crate) fn open(bytes: &[u8]) -> Result<&str> {
     let data = std::str::from_utf8(bytes)?;
-    let tag = format!("<!-- {FORMAT} ");
     match layout(data) {
         Some(n) if n > u32::from(super::MAP_FORMAT) => return Err(NewerLayout.into()),
         Some(n) if n < u32::from(super::MAP_FORMAT) => return Err(UnsupportedLayout.into()),
+        // The first layout had no trailer and named itself in its header.
+        None if data.lines().nth(2) == Some("- Format · `grai-md/1`") => {
+            return Err(UnsupportedLayout.into());
+        }
         _ => {}
     }
-    let (prefix, checksum) = data
+    let (body, source) = data
         .strip_suffix(" -->\n")
-        .and_then(|s| s.rsplit_once(' '))
-        .context("Missing map checksum")?;
+        .and_then(|s| s.rsplit_once(&format!("<!-- {FORMAT} ")))
+        .context("Missing map footer")?;
     ensure!(
-        checksum == short(&digest(format!("{file}\0{prefix}"))),
-        "Map checksum mismatch"
+        source.len() == SHORT
+            && source
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "Invalid source digest"
     );
-    let (body, hashes) = prefix.rsplit_once(&tag).context("Missing map footer")?;
-    let (source, proof) = hashes.split_once(' ').context("Missing evidence digest")?;
-    let hex =
-        |s: &str| s.len() == SHORT && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    ensure!(
-        hex(source) && (proof == "-" || hex(proof)),
-        "Invalid map digests"
-    );
-    Ok((body, (proof != "-").then_some(proof)))
+    Ok(body)
 }
 
 fn member(s: &Symbol) -> &str {
@@ -451,7 +759,7 @@ impl Card<'_> {
     ) -> Result<()> {
         let proof = &d.evidence;
         let mut entries = vec![None; proof.facts.len() + usize::from(proof.purpose.is_some())];
-        let mut rendered = HashMap::new();
+        let mut rendered = HashSet::new();
         for edges in [false, true] {
             let mut first = true;
             for (i, claim) in proof.facts.iter().chain(&proof.purpose).enumerate() {
@@ -467,35 +775,29 @@ impl Card<'_> {
                         targets.push(label.clone());
                     }
                 }
-                let key = (targets, &claim.text);
-                let span = if let Some(span) = rendered.get(&key) {
-                    *span
-                } else {
+                let line = targets.join(", ");
+                if rendered.insert((targets, &claim.text)) {
                     if edges {
                         let indent = if method { "  " } else { "" };
-                        write!(self.body, "{indent}- {caller} -> {} — ", key.0.join(", "))?;
+                        write!(self.body, "{indent}- {caller} -> {line} — ")?;
                     } else if !first {
                         self.body.push(' ');
                     } else if method {
                         self.body.push_str(" — ");
                     }
                     first = false;
-                    let start = self.body.len();
                     self.body.push_str(&escape(&claim.text));
-                    let span = [start, self.body.len()];
                     if edges {
                         self.body.push('\n');
                     }
-                    rendered.insert(key, span);
-                    span
-                };
+                }
                 let lines = claim
                     .lines
                     .iter()
                     .map(|n| n.checked_sub(s.start_line).context("Invalid source line"))
                     .collect::<Result<Vec<_>>>()?;
                 entries[i] = Some(Citation {
-                    text: span,
+                    hash: claim_hash(&claim.text),
                     lines,
                     sites: claim.sites.clone(),
                 });
@@ -515,6 +817,7 @@ impl Card<'_> {
             None
         };
         self.entries.push(Entry {
+            key: s.signature.clone(),
             fingerprint: d.fingerprint.clone(),
             host: d.host.clone(),
             model: d.model.clone(),
@@ -612,23 +915,9 @@ pub(super) fn render(
     let proof = if card.entries.is_empty() {
         None
     } else {
-        let record = Record {
-            schema: crate::enrich::SCHEMA.to_owned(),
-            language: language.to_owned(),
-            entries: card.entries,
-        };
-        Some(serde_json::to_string_pretty(&record)? + "\n")
+        Some(Record::write(language, card.entries)?)
     };
-    let evidence = proof
-        .as_ref()
-        .map_or_else(|| "-".to_string(), |p| short(&digest(p)).to_owned());
-    write!(
-        card.body,
-        "\n<!-- {FORMAT} {} {evidence}",
-        short(&source.sha256)
-    )?;
-    let hash = digest(format!("{}\0{}", source.path, card.body));
-    writeln!(card.body, " {} -->", short(&hash))?;
+    writeln!(card.body, "\n<!-- {FORMAT} {} -->", short(&source.sha256))?;
     Ok((card.body, proof))
 }
 
@@ -636,7 +925,7 @@ pub(super) fn render(
 mod tests {
     use super::*;
     #[test]
-    fn untrusted_text_is_plain_and_reversible() -> Result<()> {
+    fn untrusted_text_is_plain_and_reversible() {
         for s in [
             "# Heading",
             "![x](file)",
@@ -647,12 +936,121 @@ mod tests {
         ] {
             let body = escape(s);
             assert_ne!(body.chars().next(), Some('#'));
-            let citation = Citation {
-                text: [0, body.len()],
-                lines: vec![0],
-                sites: vec![],
-            };
-            assert_eq!(citation.claim(&body, 1)?["text"], s);
+            assert_eq!(unescape(&body).as_deref(), Some(s));
+        }
+        // Only the writer's own escaping counts as plain text.
+        for raw in ["*b*", "a\\b", "x\\", ""] {
+            assert_eq!(unescape(raw), None, "{raw}");
+        }
+    }
+
+    fn entry(key: &str, claims: &[(&str, &[&str])]) -> Entry {
+        let facts = claims
+            .iter()
+            .map(|(text, sites)| json!({"hash":claim_hash(text),"sites":sites}))
+            .collect::<Vec<_>>();
+        serde_json::from_value(json!({
+            "key":key,"fingerprint":format!("f-{key}"),"host":"codex","model":"m",
+            "facts":facts,"purpose":null,"unknown":[]
+        }))
+        .expect("entry")
+    }
+
+    #[test]
+    fn card_prose_must_match_its_evidence() -> Result<()> {
+        let entries = [
+            entry("A", &[("Keeps orders.", &[]), ("Never empty.", &[])]),
+            entry(
+                "A#run()",
+                &[
+                    ("Runs.", &[]),
+                    ("Runs it again.", &[]),
+                    ("Calls B.", &["s1"]),
+                ],
+            ),
+            entry("A#x()", &[("Returns the total.", &[])]),
+            // The text of x() is a prefix of this one at a word boundary.
+            entry("A#y()", &[("Returns the total. Applies discounts.", &[])]),
+        ];
+        let body = "# `A` class\nKeeps orders. Never empty.\n- `run()` — Runs. Runs it again.\n  \
+                    - `run` -> `B.go()` — Calls B.\n- `stop()`\n- `x()` — Returns the total.\n\
+                    - `y()` — Returns the total. Applies discounts.\n\n";
+        let prose = verify(body, &entries)?;
+        assert_eq!(prose.complete, [true; 4]);
+        let item = entries[1].item(
+            &prose,
+            &serde_json::from_value(json!({
+                "id":"r","kind":"method","name":"run","signature":"A#run()","file":"A.java",
+                "startLine":3,"endLine":3,"startByte":0,"endByte":1,"parent":"","test":false,
+                "entry":false,"summary":""
+            }))?,
+        )?;
+        assert_eq!(item["facts"][1]["text"], "Runs it again.");
+        assert_eq!(item["facts"][2]["sites"], json!(["s1"]));
+        // An edited description or explanation has no evidence.
+        for (old, new) in [
+            ("Never empty.", "Never full."),
+            ("Calls B.", "Calls C."),
+            ("total.\n", "sum.\n"),
+        ] {
+            assert!(
+                verify(&body.replacen(old, new, 1), &entries).is_err(),
+                "{new}"
+            );
+        }
+        assert!(
+            verify(
+                &body.replace("Runs it again.", "Runs *it* again."),
+                &entries
+            )
+            .is_err()
+        );
+        // A missing line leaves its entry incomplete without failing the card.
+        let shorter = body.replace(" — Returns the total. Applies discounts.", "");
+        assert_eq!(
+            verify(&shorter, &entries)?.complete,
+            [true, true, true, false]
+        );
+        assert!(has_prose(body) && !has_prose("# `A` class\n- `stop()`\n\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_entries_are_sorted_lines_that_insert_without_changing_others() -> Result<()> {
+        let one = Record::write("java", vec![entry("A#b()", &[("B.", &[])])])?;
+        let two = Record::write(
+            "java",
+            vec![
+                entry("A#b()", &[("B.", &[])]),
+                entry("A#a()", &[("A.", &[])]),
+            ],
+        )?;
+        assert!(
+            one.starts_with("[\n{\"key\":\"A#b()\",")
+                && one.ends_with(",\n{\"schema\":\"java-v2\",\"language\":\"java\"}]\n")
+        );
+        let added = two
+            .lines()
+            .filter(|l| !one.lines().any(|o| o == *l))
+            .collect::<Vec<_>>();
+        assert_eq!(added.len(), 1);
+        assert!(added[0].starts_with("{\"key\":\"A#a()\","));
+        let record = Record::read(two.as_bytes())?;
+        assert_eq!(record.header.schema, SCHEMA);
+        assert_eq!(
+            record
+                .entries
+                .iter()
+                .map(|e| e.key.as_str())
+                .collect::<Vec<_>>(),
+            ["A#a()", "A#b()"]
+        );
+        for bad in [
+            "{}",
+            "[]",
+            "[\n{\"schema\":\"java-v2\",\"language\":\"java\"},\n{\"schema\":\"x\",\"language\":\"y\"}]",
+        ] {
+            assert!(Record::read(bad.as_bytes()).is_err(), "{bad}");
         }
         Ok(())
     }
@@ -706,22 +1104,62 @@ mod tests {
     }
 
     #[test]
-    fn trailer_detects_edits_and_names_unsupported_layouts() -> Result<()> {
-        let body = "# `A` class\n- `run()` — Runs.\n\n";
-        let prefix = format!("{body}<!-- {FORMAT} 0123456789ab -");
-        let card = format!(
-            "{prefix} {} -->\n",
-            short(&digest(format!("src/A.java\0{prefix}")))
+    fn conflicted_merges_keep_both_sides_without_the_ancestor() -> Result<()> {
+        assert_eq!(unmerge("# `A` class\n- `a()`\n")?, None);
+        let card = "# `A` class\n<<<<<<< HEAD\n- `a()` — Opens.\n- `b()`\n||||||| base\n- `a()`\n\
+                    - `b()`\n=======\n- `a()`\n- `b()` — Closes.\n>>>>>>> other\n";
+        let merged = unmerge(card)?.expect("conflict");
+        assert_eq!(
+            merged,
+            "# `A` class\n- `a()` — Opens.\n- `b()`\n- `a()`\n- `b()` — Closes.\n"
         );
-        assert_eq!(open("src/A.java", card.as_bytes())?, (body, None));
-        assert!(open("src/B.java", card.as_bytes()).is_err());
-        assert!(open("src/A.java", card.replace("Runs", "Stops").as_bytes()).is_err());
+        assert!(unmerge("<<<<<<< HEAD\n- `a()`\n=======\n").is_err());
+        // Escaped prose cannot look like a marker.
+        assert_eq!(unmerge(&escape("======= <<<<<<< x"))?, None);
+        let line = |key: &str, text: &str| -> Result<String> {
+            Ok(serde_json::to_string(&entry(key, &[(text, &[])]))? + ",")
+        };
+        let header = r#"{"schema":"java-v2","language":"en"}]"#;
+        // Lines both sides share appear once, and the current branch comes first.
+        let text = format!(
+            "[\n{}\n{}\n[\n{}\n{}\n{header}\n{header}\n",
+            line("A#b()", "Ours.")?,
+            line("A#a()", "Theirs.")?,
+            line("A#b()", "Theirs.")?,
+            line("A#a()", "Theirs.")?
+        );
+        let record = Record::merged(&text)?;
+        assert!(record.merged && !Record::read(Record::write("en", vec![])?.as_bytes())?.merged);
+        let keys = record
+            .entries
+            .iter()
+            .map(|e| e.key.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(keys, ["A#b()", "A#a()", "A#b()"]);
+        assert_eq!(record.entries[0].facts[0].hash, claim_hash("Ours."));
+        let other = r#"{"schema":"java-v2","language":"de"}]"#;
+        assert!(Record::merged(&format!("[\n{header}\n{other}\n")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn trailer_names_the_source_and_unsupported_layouts() -> Result<()> {
+        let body = "# `A` class\n- `run()` — Runs.\n\n";
+        let card = format!("{body}<!-- {FORMAT} 0123456789ab -->\n");
+        assert_eq!(open(card.as_bytes())?, body);
+        for bad in ["0123456789", "0123456789AB", "0123456789ab - 0123456789ab"] {
+            let card = format!("{body}<!-- {FORMAT} {bad} -->\n");
+            assert!(open(card.as_bytes()).is_err(), "{bad}");
+        }
+        let first = "# `A`\n\n- Format · `grai-md/1`\n- Card · `00`\n";
         let old = "# `A`\n\n<!-- grai-md/2 source=00 evidence=- card=00 -->\n";
-        let error = open("src/A.java", old.as_bytes()).unwrap_err();
-        assert!(error.is::<UnsupportedLayout>(), "{error}");
-        let later = "# `A`\n\n<!-- grai-md/10 00 - 00 -->\n";
+        for card in [first, old] {
+            let error = open(card.as_bytes()).unwrap_err();
+            assert!(error.is::<UnsupportedLayout>(), "{error}");
+        }
+        let later = "# `A`\n\n<!-- grai-md/10 00 -->\n";
         assert!(newer(later.as_bytes()) && !newer(card.as_bytes()) && !newer(old.as_bytes()));
-        let error = open("src/A.java", later.as_bytes()).unwrap_err();
+        let error = open(later.as_bytes()).unwrap_err();
         assert!(error.is::<NewerLayout>(), "{error}");
         assert_eq!(FORMAT, format!("grai-md/{}", super::super::MAP_FORMAT));
         Ok(())

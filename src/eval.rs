@@ -690,7 +690,7 @@ pub fn run(suite: &str) -> Result<Value> {
         ),
         "markdown" => (
             Trial::markdown,
-            "Generated paths, checksums, local links and a repeat index.",
+            "Generated paths, source hashes, local links and a repeat index.",
         ),
         "describe" => (
             Trial::describe,

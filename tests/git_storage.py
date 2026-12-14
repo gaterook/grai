@@ -52,6 +52,10 @@ RECORD = "shop.Ledger#record(shop.Order)"
 STAMP = "shop.Ledger#stamp(java.util.Date)"
 
 
+def short(text):
+    return sha256(text.encode()).hexdigest()[:12]
+
+
 def write_type(project, name, method):
     source = project / f"src/{name}.java"
     source.parent.mkdir(parents=True, exist_ok=True)
@@ -296,17 +300,24 @@ class GitStorage(unittest.TestCase):
         body, trailer = card.split("\n<!-- grai-md/3 ")
         self.assertEqual(body, f"# `Alpha` class\n- `invoice()` — {SUMMARY}\n"
                                f"  - `invoice` -> `Alpha.rate()` — {REASON}\n- `rate()`\n")
-        self.assertRegex(trailer, r"\A[0-9a-f]{12} [0-9a-f]{12} [0-9a-f]{12} -->\n\Z")
+        self.assertEqual(trailer, f"{short(SOURCE)} -->\n")
         for text in (SUMMARY, REASON):
             self.assertEqual(card.count(text), 1)
             self.assertNotIn(text, (self.repo / PROOF).read_text())
+        # Evidence keys each entry by its declaration, one entry per line, and
+        # names each claim by a short hash of the text the card holds.
+        lines = (self.repo / PROOF).read_text().splitlines()
+        self.assertEqual((len(lines), lines[0], lines[-1]), (3, "[", '{"schema":"java-v2","language":"en"}]'))
+        entry = json.loads(lines[1].removesuffix(","))
+        self.assertEqual(entry["key"], METHOD)
+        self.assertEqual([fact["hash"] for fact in entry["facts"]], [short(SUMMARY), short(REASON)])
         for noise in ("[static]", "AI evidence", "Referenced by", "Input fingerprint", "gpt-6", "Candidate", "Calls "):
             self.assertNotIn(noise, card)
         self.commit_maps("Share a verified description")
         root, home = self.fresh_clone()
         proof = root / PROOF
         original = proof.read_bytes()
-        for damaged in (None, original + b" ", b"{}"):
+        for damaged in (None, b"{}", original.replace(short(SUMMARY).encode(), b"0" * 12)):
             if damaged is None:
                 proof.unlink()
             else:
@@ -334,30 +345,17 @@ class GitStorage(unittest.TestCase):
         (root / PROOF).unlink()
         self.assertEqual(self.cli(root, "analyze", home=home)["enrichment"]["completed"], 0)
 
-    def test_old_card_reuses_claims_on_a_clean_machine_and_migrates_once(self):
+    def test_first_layout_card_names_the_remedy_and_stays_untouched(self):
         self.invoice()
-        task, = self.cli(self.repo, "describe", "--symbol", METHOD)["tasks"]
-        site = task["links"][0]["site_id"]
         head = ("# `Alpha`\n\n- Format · `grai-md/1`\n- Source · [`src/Alpha.java`](../../../src/Alpha.java) · L1–4\n"
-                f"- SHA-256 · `{sha256(SOURCE.encode()).hexdigest()}`\n")
-        body = ("- Scope · Java · main\n\n"
-                f"## `{METHOD}` · L2–2\n\nAI evidence [derived] · `java-v2` · `en`\n\n"
-                f"- Host · `codex` · Model · `gpt-6-luna` · Input fingerprint · `{task['fingerprint']}`\n"
-                f"- Fact · `{SUMMARY}` · L2\n- Fact · `{REASON}` · `{site}`\n")
-        checksum = sha256((head + body).encode()).hexdigest()[:16]
-        (self.repo / CARD).write_text(head + f"- Card · `{checksum}`\n" + body)
-        self.commit_maps("Share a legacy card")
+                f"- SHA-256 · `{sha256(SOURCE.encode()).hexdigest()}`\n- Card · `0123456789abcdef`\n")
+        (self.repo / CARD).write_text(head + f"- Scope · Java · main\n\n## `{METHOD}` · L2–2\n")
+        self.commit_maps("Share a card in the first layout")
         root, home = self.fresh_clone()
-        first = self.cli(root, "analyze", home=home)
-        self.assertEqual(first["enrichment"]["completed"], 1)
-        self.assertEqual(first["enrichment"]["links"], 1)
-        self.assertTrue((root / PROOF).is_file())
-        compact = (root / CARD).read_text()
-        self.assertNotIn("AI evidence", compact)
-        self.assertIn(SUMMARY, compact)
-        self.assertIn(REASON, compact)
-        self.assertEqual(self.cli(root, "sync", home=home)["maps_written"], 0)
-        self.assertEqual(self.cli(root, "check", home=home)["enrichment"], first["enrichment"])
+        shared = (root / CARD).read_bytes()
+        self.assertIn("The card layout is unsupported", self.cli(root, "analyze", home=home, fail=True))
+        self.assertEqual((root / CARD).read_bytes(), shared)
+        self.assertFalse(list(home.rglob("index.db")))
 
     def test_fresh_clone_reuses_descriptions_and_requeues_after_callee_change(self):
         initial = self.invoice()
@@ -491,7 +489,7 @@ class GitStorage(unittest.TestCase):
         self.assertNotIn(REASON, (root / CARD).read_text())
         self.assertEqual(self.git(root, "diff", "--name-only").splitlines(), [PROOF, CARD, "src/Alpha.java"])
 
-    def test_recalculated_card_checksum_cannot_authorize_invalid_line_evidence(self):
+    def test_shared_evidence_cannot_authorize_invalid_line_citations(self):
         self.invoice()
         self.submit_description()
         self.commit_maps("Share the invoice map")
@@ -499,18 +497,117 @@ class GitStorage(unittest.TestCase):
         card = root / CARD
         proof = root / PROOF
         data = json.loads(proof.read_bytes())
-        data["entries"][0]["facts"][0]["lines"] = [99999]
+        data[0]["facts"][0]["lines"] = [99999]
         proof.write_text(json.dumps(data))
-        body, footer = card.read_text().rsplit("<!-- grai-md/3 ", 1)
-        source = footer.split()[0]
-        evidence = sha256(proof.read_bytes()).hexdigest()[:12]
-        prefix = f"{body}<!-- grai-md/3 {source} {evidence}"
-        checksum = sha256(("src/Alpha.java" + chr(0) + prefix).encode()).hexdigest()[:12]
-        card.write_text(f"{prefix} {checksum} -->\n")
         before = fingerprint(card)
         self.cli(root, "analyze", home=home, fail=True)
         self.assertEqual(fingerprint(card), before)
         self.assertFalse(list(home.rglob("index.db")))
+
+    def test_branches_describing_different_methods_merge_without_conflicts(self):
+        self.git(self.repo, "init", "-q", "-b", "main")
+        source = self.repo / "src/Alpha.java"
+        source.parent.mkdir(parents=True)
+        names = ("alpha", "beta", "middle", "gamma", "omega")
+        source.write_text("class Alpha {\n" + "".join(f"    void {n}() {{}}\n" for n in names) + "}\n")
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Java sources")
+        self.cli(self.repo, "analyze")
+        texts = {"middle": "Sits between the others.", "alpha": "Opens the list.", "omega": "Closes the list."}
+        self.describe_symbol(self.repo, "Alpha#middle()", texts["middle"])
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Describe the middle method")
+        for branch in ("alpha", "omega"):
+            self.git(self.repo, "checkout", "-q", "-b", branch, "main")
+            self.cli(self.repo, "sync")
+            self.describe_symbol(self.repo, f"Alpha#{branch}()", texts[branch])
+            self.git(self.repo, "add", "-A")
+            self.git(self.repo, "commit", "-qm", f"Describe {branch}")
+        self.git(self.repo, "checkout", "-q", "alpha")
+        # Each branch changed one card line and inserted one evidence line.
+        self.git(self.repo, "merge", "-q", "--no-edit", "omega")
+        card = (self.repo / CARD).read_text()
+        for name in names:
+            line = f"- `{name}()` — {texts[name]}\n" if name in texts else f"- `{name}()`\n"
+            self.assertIn(line, card)
+        evidence = (self.repo / PROOF).read_text().splitlines()
+        self.assertEqual([json.loads(line.removesuffix(","))["key"] for line in evidence[1:-1]],
+                         ["Alpha#alpha()", "Alpha#middle()", "Alpha#omega()"])
+        merged = [(self.repo / p).read_bytes() for p in (CARD, PROOF)]
+        # Sync imports all three descriptions and leaves the merged files as they are.
+        self.assertEqual(self.cli(self.repo, "sync")["enrichment"]["completed"], 3)
+        self.assertEqual([(self.repo / p).read_bytes() for p in (CARD, PROOF)], merged)
+        self.assertEqual(self.git(self.repo, "status", "--porcelain"), "")
+        clone, home = self.base / "Team checkout", self.base / "Team home"
+        home.mkdir(mode=0o700)
+        self.git(self.base, "clone", "--no-hardlinks", "-q", self.repo, clone)
+        self.assertEqual(self.cli(clone, "analyze", home=home)["enrichment"]["completed"], 3)
+        self.assertEqual(self.git(clone, "status", "--porcelain"), "")
+
+    def test_sync_resolves_conflicts_between_adjacent_descriptions(self):
+        self.git(self.repo, "init", "-q", "-b", "main")
+        self.git(self.repo, "config", "merge.conflictStyle", "diff3")
+        source = self.repo / "src/Alpha.java"
+        source.parent.mkdir(parents=True)
+        names = ("alpha", "beta", "gamma")
+        source.write_text("class Alpha {\n" + "".join(f"    void {n}() {{}}\n" for n in names) + "}\n")
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Java sources")
+        self.cli(self.repo, "analyze")
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Share the map")
+        texts = {"alpha": "Opens the list.", "beta": "Follows the first."}
+        for branch in ("alpha", "beta"):
+            self.git(self.repo, "checkout", "-q", "-b", branch, "main")
+            self.cli(self.repo, "sync")
+            self.describe_symbol(self.repo, f"Alpha#{branch}()", texts[branch])
+            self.git(self.repo, "add", "-A")
+            self.git(self.repo, "commit", "-qm", f"Describe {branch}")
+        self.git(self.repo, "checkout", "-q", "alpha")
+        # Adjacent card lines and evidence inserted at one place conflict in Git.
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git(self.repo, "merge", "-q", "--no-edit", "beta")
+        conflicted = self.git(self.repo, "diff", "--name-only", "--diff-filter=U").split()
+        self.assertEqual(sorted(conflicted), sorted([CARD, PROOF]))
+        self.assertIn("<<<<<<<", (self.repo / CARD).read_text())
+        # Sync verifies the prose of both sides and rewrites both files.
+        self.assertEqual(self.cli(self.repo, "sync")["enrichment"]["completed"], 2)
+        card = (self.repo / CARD).read_text()
+        self.assertNotIn("<<<<<<<", card)
+        for name in names:
+            line = f"- `{name}()` — {texts[name]}\n" if name in texts else f"- `{name}()`\n"
+            self.assertEqual(card.count(f"- `{name}()`"), 1)
+            self.assertIn(line, card)
+        evidence = (self.repo / PROOF).read_text().splitlines()
+        self.assertEqual([json.loads(line.removesuffix(","))["key"] for line in evidence[1:-1]],
+                         ["Alpha#alpha()", "Alpha#beta()"])
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Merge the descriptions")
+        self.assertEqual(self.cli(self.repo, "sync")["enrichment"]["completed"], 2)
+        self.assertEqual(self.git(self.repo, "status", "--porcelain"), "")
+
+    def test_conflicted_edits_are_refused_and_left_in_place(self):
+        self.git(self.repo, "init", "-q", "-b", "main")
+        source = self.repo / "src/Alpha.java"
+        source.parent.mkdir(parents=True)
+        source.write_text("class Alpha {\n    void alpha() {}\n    void beta() {}\n}\n")
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Java sources")
+        self.cli(self.repo, "analyze")
+        card = self.repo / CARD
+        clean = card.read_text()
+        cases = {
+            "edited side": clean.replace("- `alpha()`\n", "<<<<<<< HEAD\n- `alpha()` — Typed by hand.\n"
+                                         "=======\n- `alpha()`\n>>>>>>> other\n"),
+            "unfinished": clean.replace("- `alpha()`\n", "<<<<<<< HEAD\n- `alpha()`\n=======\n"),
+        }
+        for case, text in cases.items():
+            with self.subTest(case=case):
+                card.write_text(text)
+                self.cli(self.repo, "sync", fail=True)
+                self.assertEqual(card.read_text(), text)
+        card.write_text(clean)
+        self.cli(self.repo, "sync")
 
     def test_modified_shared_description_is_never_overwritten_or_imported(self):
         original = self.invoice()

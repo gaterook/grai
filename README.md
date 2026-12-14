@@ -1,6 +1,6 @@
 # GRAI for Java
 
-GRAI 0.3.6 helps Codex and Claude find Java declarations, trace callers and identify tests worth running. The **Rust MCP server** handles selection, storage, local behavior and full-text search, description jobs and validation. A local Java worker parses sources, resolves references and answers graph queries. Keep a JDK installed for navigation as well as indexing. It stores a searchable graph under `~/.grai/db/` and Markdown maps in `.grai/src/`. Your signed-in assistant can add descriptions with source references. GRAI needs no separate account or model API key.
+GRAI 0.3.7 helps Codex and Claude find Java declarations, trace callers and identify tests worth running. The **Rust MCP server** handles selection, storage, local behavior and full-text search, description jobs and validation. A local Java worker parses sources, resolves references and answers graph queries. Keep a JDK installed for navigation as well as indexing. It stores a searchable graph under `~/.grai/db/` and Markdown maps in `.grai/src/`. Your signed-in assistant can add descriptions with source references. GRAI needs no separate account or model API key.
 
 ## Install
 
@@ -158,9 +158,9 @@ Share Markdown through Git. Each checkout keeps its own SQLite database.
 1. Run `$grai:analyze` on the intended branch. If an older GRAI generated exactly `*` in `.grai/.gitignore`, a successful index or sync replaces that default with rules for sharing source maps. Custom ignore rules stay intact.
 2. Review `git status --short -uall -- .grai` and the generated text for private content. The shareable paths are `.grai/src/**/*.java.grai`, `.grai/evidence/**/*.java.json`, `.grai/config.yaml`, `.grai/.gitignore` and `.grai/.gitattributes`. Review the matching source changes too. Check a missing map with `git check-ignore -v -- .grai/src/path/Type.java.grai`. A repository or global ignore rule can override discovery.
 3. Commit the reviewed paths with the corresponding sources and push the branch using your normal Git workflow. GRAI never stages, commits or pushes automatically. A teammate can read the Markdown immediately.
-4. After cloning, run `grai analyze` or approve `$grai:analyze`. Rust rebuilds the graph and search index locally, checks each map against allowed source files, and validates declaration fingerprints, line ranges and call sites. Valid descriptions and call explanations need no new model request. Stale entries return to the queue. A checksum detects accidental edits. It does not authenticate the author or establish factual accuracy.
+4. After cloning, run `grai analyze` or approve `$grai:analyze`. Rust rebuilds the graph and search index locally, checks each map against allowed source files, and validates declaration fingerprints, line ranges and call sites. Valid descriptions and call explanations need no new model request. Stale entries return to the queue. Claim hashes detect accidental edits. They do not authenticate the author or establish factual accuracy.
 
-After a merge or checkout, run `grai sync` to refresh immediately. An approved watcher also detects changes to the shared maps about once a minute. Changes to exclusions require renewed approval. If Git reports a conflict in one card, resolve the matching Java source first and preserve both drafts before choosing a complete generated card. Run sync and review pending work. Local coverage and navigation indexes are regenerated in each checkout, avoiding a shared counter conflict on every batch.
+After a merge or checkout, run `grai sync` to refresh immediately. An approved watcher also detects changes to the shared maps about once a minute. Changes to exclusions require renewed approval. If Git reports a conflict in a card or its evidence, resolve any Java source conflict first, then run `grai sync` without editing the markers. Sync verifies the prose of both sides against their evidence and rewrites both files with every description whose declaration still matches. Stage both files and finish the merge. When both branches described the same declaration, the current branch's description is kept. Sync refuses a conflict with prose that has no evidence and leaves the files untouched. Local coverage and navigation indexes are regenerated in each checkout, avoiding a shared counter conflict on every batch.
 
 | Private user path | Purpose |
 | --- | --- |
@@ -184,7 +184,7 @@ Set the editor to Markdown for `*.grai`. Each source path follows `.grai/src/` i
 | --- | --- |
 | `.grai/_index.grai` | Starting point for coverage, snapshot and directory links. |
 | `.grai/src/src/main/java/shop/Basket.java.grai` | Markdown for `src/main/java/shop/Basket.java`, including types, explicit methods, constructors and explained calls. |
-| `.grai/evidence/src/main/java/shop/Basket.java.json` | Citation ranges and provenance for the enriched card. Keep this file with its matching Markdown in Git. |
+| `.grai/evidence/src/main/java/shop/Basket.java.json` | Claim hashes, citations and provenance for the enriched card, one line per declaration. Keep this file with its matching Markdown in Git. |
 | `.grai/index/src/main/java/shop/_index.grai` | Directory navigation outside the source mirror. |
 | `.grai/config.yaml` | Project scope and preferred description language. |
 | `.grai/.gitignore`, `.grai/.gitattributes` | Share the project profile and per-source Markdown with LF line endings. Exclude local data, conflict copies, temporary files and navigation indexes. |
@@ -192,23 +192,24 @@ Set the editor to Markdown for `*.grai`. Each source path follows `.grai/src/` i
 
 ### Compact source cards
 
-Each line of a card holds one fact, so a single search hit is self-contained:
+Each line of a card holds one fact, so each search hit is one declaration or one explained call:
 
 ```markdown
 # `shop.Checkout` class implements [`shop.OrderManager`](OrderManager.java.grai)
 Accepts orders while stock remains.
 - `addOrder(Order)` — Rejects an empty or oversized order. Otherwise reserves its quantity.
   - `addOrder` -> `Checkout.reserve(int)` — Holds the requested quantity.
+- `reserve(int)` — Subtracts the quantity from the available stock.
 - `remaining()`
 
-<!-- grai-md/3 3f2a9c1b7d04 a81c0e5f92b3 6d1e4b07c9a2 -->
+<!-- grai-md/3 3f2a9c1b7d04 -->
 ```
 
-A type heading names the type, its kind and its project supertypes. The type description follows on the next line. Each constructor and method is one list item with its description. Each explained call is a nested item that names the caller, the callee and the explanation. A call inside a lambda belongs to the enclosing method, and a method reference counts as a call. Cards contain no unexplained calls or caller lists, because the source already shows them. `get_calls` and `impact` return every indexed site, field access, caller and uncertainty. Type names are simple unless two declarations in the same file use different types with that name. A call names its callee exactly as the callee's own card does, so searching `.grai/src/` for `Checkout.reserve(int)` lists every explained call to it with the reason. Pending declarations keep their line without placeholder prose. Blank lines separate types only.
+A type heading names the type, its kind and its project supertypes. The type description follows on the next line. Each constructor and method is one list item with its description. Each explained call is a nested item that names the caller, the callee and the explanation. A call inside a lambda belongs to the enclosing method, and a method reference counts as a call. Cards contain no unexplained calls or caller lists, because the source already shows them. `get_calls` and `impact` return every indexed site, field access, caller and uncertainty. Headings name types in full. Parameter and callee types use simple names unless two declarations in the same file use different types with that simple name. A call names its callee as its type, a dot and the method as the callee's own card lists it, so every card spells a callee the same way. Searching `.grai/src/` for `Checkout.reserve(int)` lists every explained call to it with the reason. Pending declarations keep their line without placeholder prose. Blank lines separate types only.
 
-The last Markdown comment holds the layout and the first 12 hex digits of the source, evidence and card SHA-256 digests. A card without descriptions has `-` in place of the evidence digest. An enriched file has a matching JSON file under `.grai/evidence/`. It points into the Markdown so the prose is stored once. Keep the files together when committing or resolving a merge. A checksum detects edits but does not establish authorship. GRAI validates the citations again against the local source and graph. See [recovery and invalidation](ENRICHMENT.md#recovery-and-invalidation).
+The last Markdown comment holds the layout and the first 12 hex digits of the source file's SHA-256. An enriched file has a matching JSON file under `.grai/evidence/`. It keys each entry by the declaration's signature and names each claim by the first 12 hex digits of the SHA-256 of its text, so the prose is stored once. Every description and call explanation in a card must match a claim of its evidence, and GRAI refuses to import an edited line. Both files merge line by line: the card has one line per declaration and the evidence one line per described declaration, sorted by signature. Descriptions of declarations separated by an unchanged line merge without conflicts. Adjacent ones conflict in Git, and `grai sync` resolves that conflict. Keep the files together when committing or resolving a merge. A text hash detects edits but does not establish authorship. GRAI validates the citations again against the local source and graph. See [recovery and invalidation](ENRICHMENT.md#recovery-and-invalidation).
 
-Upgrade all writers together. `grai sync` rewrites the cards this machine published in an earlier layout. Run it before changing exclusions or running `grai rebuild`, because only the unchanged index can regenerate them. An older GRAI refuses a card written by a newer one. A shared card in the earlier `grai-md/2` layout cannot be imported. Remove it with its evidence file, run `grai sync` and describe its declarations again. Sync also updates unmodified Git defaults. Custom rules are preserved. Review them for both paths if your project uses custom exclusions.
+Upgrade all writers together. `grai sync` rewrites the cards this machine published in the earlier `grai-md/2` layout. Run it before changing exclusions or running `grai rebuild`, because only the unchanged index can regenerate them. From 0.3.7, GRAI refuses a card written in a newer layout. A shared card in the earlier `grai-md/2` layout cannot be imported. Remove it with its evidence file, run `grai sync` and describe its declarations again. Sync also updates unmodified Git defaults. Custom rules are preserved. Review them for both paths if your project uses custom exclusions.
 
 ### Scope and privacy
 
