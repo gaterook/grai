@@ -13,11 +13,12 @@ import sys
 import tempfile
 
 REPOSITORY = "https://github.com/gaterook/grai.git"
-REVISION = "bf4d1693ec4e3f459da9e125eab1491d0b0947de"
-VERSION = "0.3.1"
+REVISION = "56a253695ab3e40d4c48e413a05ab4f204313add"
+VERSION = "0.3.2"
 PREVIOUS_PINS = {
     "0.2.1": "c6151a33785838323507b9130765270e23573f11",
     "0.3.0": "3bfb3fed2cd1be25d916a917bcdedc348b8ae339",
+    "0.3.1": "bf4d1693ec4e3f459da9e125eab1491d0b0947de",
 }
 MARKET = "grai-local"
 PLUGIN = "grai@grai-local"
@@ -90,8 +91,12 @@ def verify(root, revision=REVISION):
     error = f"Unrecognized or modified installation. Inspect and move it aside first: {root}"
     require(not receipt.is_symlink() and receipt.is_file(), error)
     require(json.loads(receipt.read_text()) == inventory(root, revision), error)
-    if root.name == VERSION:
-        require(json.loads((root / MCP).read_text()) == codex_manifest(root), "Unexpected Codex MCP configuration")
+    # Legacy releases ran from the cache. Since 0.3.1 the command and cwd
+    # must stay bound to the original package, including during rollback.
+    expected = codex_manifest(None if root.name in ("0.2.1", "0.3.0") else root)
+    if root.name == "0.2.1":
+        expected["mcpServers"]["grai"]["args"] = [arg for arg in ARGS if arg != "--multi"]
+    require(json.loads((root / MCP).read_text()) == expected, "Unexpected Codex MCP configuration")
 
 
 def run(command, cwd):
