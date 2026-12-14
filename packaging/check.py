@@ -91,7 +91,7 @@ def check_packaging(base, claude):
     config = json.loads((plugin / ".mcp.json").read_text(encoding="utf-8"))
     assert config["mcpServers"]["grai"]["args"] == ARGS
     assert str(base) not in json.dumps(config) and str(ROOT) not in json.dumps(config)
-    assert json.loads((plugin / ".codex-plugin/plugin.json").read_text())["version"] == "0.3.1"
+    assert json.loads((plugin / ".codex-plugin/plugin.json").read_text())["version"] == "0.3.2"
     assert {p.name for p in (plugin / "server").iterdir()} == {"grai", "grai.jar"}
     target = claude / "src/Demo.java"
     extra = plugin / "extra"
@@ -178,7 +178,8 @@ def exercise(call, project, other, env, host):
     task, = [t for t in page["tasks"] if t["signature"] == "Demo#checkout()"]
     note = "Delegates checkout to the reservation step."
     receipt = answer(call("grai_submit", {"project_id": first_id, "snapshot": page["snapshot"],
-        "confirm": True, "batch": page["batch"], "language": page["language"], "host": host, "model": "fixture", "items": [{
+        "confirm": True, "batch": page["batch"], "language": page["language"], "host": host,
+        "model": "gpt-6-luna" if host == "codex" else "claude-haiku-5-5", "items": [{
             "id": task["id"], "fingerprint": task["fingerprint"], "purpose": None, "unknown": [],
             "facts": [{"text": note, "lines": [task["start_line"]]},
                       {"sites": [task["links"][0]["site_id"]], "text": "Invokes the reservation hook."}]
@@ -276,7 +277,7 @@ def check_claude(base, env, mcpb, project, other):
         run([mcpb, "unpack", bundle, root], base, env)
         run([mcpb, "validate", root / "manifest.json"], base, env)
     manifest = json.loads((root / "manifest.json").read_text())
-    assert manifest["version"] == "0.3.1" and not manifest.get("user_config")
+    assert manifest["version"] == "0.3.2" and not manifest.get("user_config")
     conf = manifest["server"]["mcp_config"]
     assert conf["command"] == "${__dirname}/server/grai"
     assert conf["args"] == ARGS

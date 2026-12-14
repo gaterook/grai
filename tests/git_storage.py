@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Verify local database isolation across real Git staging, cloning and merges."""
+"""Check shared Markdown and private indexes across Git staging, cloning, pulls and merges."""
 
+from contextlib import closing
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -13,6 +15,16 @@ import unittest
 TARGET = Path(__file__).resolve().parents[1] / "target"
 DB = ".grai/index.db"
 SIDECARS = [DB + suffix for suffix in ("-wal", "-shm", "-journal")]
+CARD = ".grai/src/src/Alpha.java.grai"
+SHARED = {".grai/.gitignore", ".grai/.gitattributes", ".grai/config.yaml", CARD, ".grai/src/src/Beta.java.grai"}
+METHOD = "Alpha#invoice()"
+SUMMARY = "Computes the payable sum."
+REASON = "Uses the statutory rate."
+SOURCE = """class Alpha {
+    int invoice() { return rate(); }
+    int rate() { return 12; }
+}
+"""
 
 
 def write_type(project, name, method):
@@ -63,10 +75,10 @@ class GitStorage(unittest.TestCase):
         self.git(self.repo, "commit", "-qm", "Initial Java sources")
         return root
 
-    def cli(self, root, *args, home=None, fail=False):
+    def cli(self, root, *args, home=None, fail=False, packet=None):
         result = subprocess.run([TARGET / "grai", "--repo", root, *args],
                                 env=dict(self.env, HOME=str(home or self.home)), cwd=self.base,
-                                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=45)
+                                capture_output=True, text=True, input=json.dumps(packet) if packet else "", timeout=45)
         if fail:
             self.assertIn(result.returncode, (3, 5), (args, result.stdout, result.stderr))
             return
@@ -85,26 +97,69 @@ class GitStorage(unittest.TestCase):
         self.assertEqual(db.read_bytes()[:16], b"SQLite format 3\0")
         return db
 
-    def test_add_all_ignores_the_whole_local_directory(self):
+    def test_add_all_shares_only_source_maps_and_project_policy(self):
         root = self.initialize()
+        (root / "Top.java").write_text("class Top {}\n")
         db = self.database(self.cli(root, "index"))
         self.assertEqual(self.database(self.cli(root, "status")), db)
         self.assertEqual(self.database(self.cli(root, "sync")), db)
         self.assertFalse(list(root.rglob("index.db*")))
-        for name in [".grai/conflicts/proposed.md", ".grai/notes/README.md"]:
+        for name in [DB, *SIDECARS, ".grai/db/index.db", ".grai/other.sqlite", ".grai/descriptions.json",
+                     ".grai/progress.html", ".grai/conflicts/proposed.md", ".grai/notes/README.md",
+                     ".grai/.grai-tmp-1", ".grai/src/src/.grai-tmp-2", ".grai/src/src/Other.txt"]:
             file = root / name
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text("Local fixture\n")
         files = sorted(p.relative_to(root).as_posix() for p in (root / ".grai").rglob("*") if p.is_file())
-        self.assertIn(".grai/src/src/Alpha.java.grai", files)
-        self.assertEqual(self.git(root, "check-ignore", "--", *files).splitlines(), files)
+        shared = SHARED | {".grai/src/Top.java.grai"}
+        self.assertTrue(shared.issubset(files))
+        self.assertEqual(self.git(root, "check-ignore", "--", *files).splitlines(), sorted(set(files) - shared))
+        for card in (CARD, ".grai/src/Top.java.grai"):
+            self.assertEqual(self.git(root, "check-attr", "eol", "--", card), f"{card}: eol: lf")
         self.git(root, "add", "-A")
-        self.assertEqual(self.git(root, "ls-files", "--", ".grai"), "")
-        self.assertEqual(self.git(root, "status", "--porcelain"), "")
+        self.assertEqual(set(self.git(root, "ls-files", "--", ".grai").splitlines()), shared)
 
-    def test_two_developers_merge_only_sources_then_refresh_their_own_indexes(self):
+    def test_only_the_exact_legacy_ignore_file_is_migrated_by_a_successful_sync(self):
+        root = self.initialize()
+        self.cli(root, "index")
+        policy = root / ".grai/.gitignore"
+        attrs = root / ".grai/.gitattributes"
+        policy.write_bytes(b"*\n")
+        attrs.unlink()
+        self.cli(root, "analyze", "--dry-run")
+        self.assertEqual(policy.read_bytes(), b"*\n")
+        self.assertFalse(attrs.exists())
+        self.cli(root, "sync")
+        self.assertNotEqual(policy.read_bytes(), b"*\n")
+        self.git(root, "add", "-A")
+        self.assertEqual(set(self.git(root, "ls-files", "--", ".grai").splitlines()), SHARED)
+        policy.write_bytes(b"*\n# Private by local policy\n")
+        attrs.write_bytes(b"*.grai text\n")
+        before = fingerprint(policy), fingerprint(attrs)
+        self.cli(root, "index")
+        self.assertEqual((fingerprint(policy), fingerprint(attrs)), before)
+
+    def test_explicit_local_policy_and_git_default_are_reversible_before_commit(self):
+        root = self.initialize()
+        self.cli(root, "index")
+        config = root / ".grai/config.yaml"
+        config.write_text("version: 1\nmarkdown: {tracking: local}\n")
+        self.cli(root, "sync")
+        self.assertEqual(self.git(root, "status", "--porcelain"), "")
+        config.write_text("version: 1\nmarkdown: {tracking: git}\n")
+        self.cli(root, "sync")
+        self.git(root, "add", "-A")
+        self.assertEqual(set(self.git(root, "ls-files", "--", ".grai").splitlines()), SHARED)
+
+    def commit_maps(self, message):
+        self.git(self.repo, "add", "-A")
+        self.assertEqual(set(self.git(self.repo, "ls-files", "--", ".grai").splitlines()), SHARED)
+        self.git(self.repo, "commit", "-qm", message)
+
+    def test_two_developers_merge_sources_and_maps_then_refresh_private_indexes(self):
         self.initialize()
         self.cli(self.repo, "index")
+        self.commit_maps("Share the initial source maps")
         left, right = self.base / "Developer A", self.base / "Developer B"
         homes = {}
         snapshots = {}
@@ -114,9 +169,11 @@ class GitStorage(unittest.TestCase):
             home.mkdir(mode=0o700)
             homes[clone] = home
             self.git(self.base, "clone", "--no-hardlinks", "-q", self.repo, clone)
-            self.assertFalse((clone / ".grai").exists())
+            self.assertTrue((clone / CARD).is_file())
+            self.assertFalse((clone / ".grai/_index.grai").exists())
             self.git(clone, "switch", "-qc", f"update/{name}")
             previous = self.cli(clone, "index", home=home)
+            self.assertEqual(self.git(clone, "status", "--porcelain"), "")
             write_type(clone, name, f"changed{name}")
             report = self.cli(clone, "sync", home=home)
             self.assertEqual(report["previous"], previous["snapshot"])
@@ -125,7 +182,8 @@ class GitStorage(unittest.TestCase):
             self.assertFalse(list(clone.rglob("index.db*")))
             snapshots[clone] = report["snapshot"]
             self.git(clone, "add", "-A")
-            self.assertEqual(self.git(clone, "diff", "--cached", "--name-only"), f"src/{name}.java")
+            self.assertEqual(self.git(clone, "diff", "--cached", "--name-only").splitlines(),
+                             [f".grai/src/src/{name}.java.grai", f"src/{name}.java"])
             self.git(clone, "commit", "-qm", f"Change {name}")
         self.assertNotEqual(snapshots[left], snapshots[right])
         self.assertNotEqual(databases[left], databases[right])
@@ -134,7 +192,7 @@ class GitStorage(unittest.TestCase):
         self.git(left, "merge", "-q", "--no-ff", "-m", "Merge both Java changes", "FETCH_HEAD")
         self.assertEqual(len(self.git(left, "rev-list", "--parents", "-n1", "HEAD").split()), 3)
         self.assertEqual(self.git(left, "status", "--porcelain"), "")
-        self.assertEqual(self.git(left, "ls-files", "--", ".grai"), "")
+        self.assertEqual(set(self.git(left, "ls-files", "--", ".grai").splitlines()), SHARED)
         self.assertEqual(fingerprint(databases[left]), before[left])
         self.assertTrue(self.cli(left, "status", home=homes[left])["stale"])
         merged = self.cli(left, "sync", home=homes[left])
@@ -144,9 +202,145 @@ class GitStorage(unittest.TestCase):
             card = left / f".grai/src/src/{name}.java.grai"
             self.assertIn(f"#changed{name}()", card.read_text())
         self.assertEqual(self.cli(left, "check", home=homes[left])["snapshot"], merged["snapshot"])
+        self.assertEqual(self.git(left, "status", "--porcelain"), "")
         self.assertEqual(fingerprint(databases[right]), before[right])
         self.assertEqual(self.cli(right, "check", home=homes[right])["snapshot"], snapshots[right])
         self.assertFalse(list(left.rglob("index.db*")))
+
+    def invoice(self):
+        root = self.initialize()
+        (root / "src/Alpha.java").write_text(SOURCE)
+        return self.cli(root, "analyze")
+
+    def submit_description(self):
+        # Exercise the real CLI with a local host-shaped fixture, without calling a model.
+        page = self.cli(self.repo, "describe", "--symbol", METHOD)
+        task, = page["tasks"]
+        link, = task["links"]
+        self.assertEqual(link["target"], "Alpha#rate()")
+        item = dict(id=task["id"], fingerprint=task["fingerprint"], purpose=None, unknown=[],
+                    facts=[dict(text=SUMMARY, lines=[task["start_line"]]),
+                           dict(text=REASON, sites=[link["site_id"]])])
+        packet = dict(snapshot=page["snapshot"], batch=page["batch"], language=page["language"],
+                      items=[item], host="codex", model="gpt-6-luna", confirm=True)
+        response = self.cli(self.repo, "describe", "--submit", packet=packet)
+        self.assertEqual(response["accepted"], 1)
+        card = (self.repo / CARD).read_text()
+        for term in (SUMMARY, REASON):
+            self.assertIn(term, card)
+        for local in (str(self.home), str(self.repo), page["batch"]):
+            self.assertNotIn(local, card)
+        return response["enrichment"]
+
+    def fresh_clone(self):
+        root = self.base / "Team checkout"
+        home = self.base / "Team home"
+        home.mkdir(mode=0o700)
+        self.git(self.base, "clone", "--no-hardlinks", "-q", self.repo, root)
+        self.assertEqual(list(home.iterdir()), [])
+        self.assertEqual({p.relative_to(root).as_posix() for p in (root / ".grai").rglob("*") if p.is_file()},
+                         SHARED)
+        return root, home
+
+    def assert_restored(self, root, home, report, expected):
+        self.assertEqual(report["enrichment"], expected)
+        db = self.database(report, home)
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+            self.assertEqual(conn.execute("SELECT summary FROM descriptions").fetchall(), [(SUMMARY,)])
+            self.assertEqual(conn.execute("SELECT start_byte, summary FROM link_descriptions").fetchall(),
+                             [(SOURCE.encode().index(b"rate()"), REASON)])
+        self.assertEqual(self.cli(root, "describe", "--symbol", METHOD, home=home)["tasks"], [])
+        hit, = self.cli(root, "search", "payable", home=home)["results"]
+        self.assertEqual((hit["symbol"], hit["basis"]), (METHOD, "derived_summary"))
+        edge, = self.cli(root, "query", "search", '{"query":"statutory","kinds":["call"]}', home=home)["results"]
+        self.assertEqual(edge["derived_rationale"], REASON)
+        self.assertEqual(self.git(root, "status", "--porcelain"), "")
+
+    def test_fresh_clone_reuses_descriptions_and_requeues_after_callee_change(self):
+        initial = self.invoice()
+        expected = self.submit_description()
+        self.commit_maps("Share the reviewed invoice description and call explanation")
+        root, home = self.fresh_clone()
+        before = fingerprint(root / CARD)
+        report = self.cli(root, "analyze", home=home)
+        self.assertFalse(report["remote_requests"])
+        self.assertEqual(report["model_spend_usd"], 0)
+        self.assertNotEqual(initial["database_path"], report["database_path"])
+        self.assertEqual(fingerprint(root / CARD), before)
+        self.assert_restored(root, home, report, expected)
+        # The caller text is identical, but its evidence depends on the callee body.
+        (root / "src/Alpha.java").write_text(SOURCE.replace("return 12;", "return 15;"))
+        refreshed = self.cli(root, "sync", home=home)
+        self.assertEqual(refreshed["enrichment"], initial["enrichment"])
+        task, = self.cli(root, "describe", "--symbol", METHOD, home=home)["tasks"]
+        self.assertEqual(task["signature"], METHOD)
+        for text in (SUMMARY, REASON):
+            self.assertNotIn(text, (root / CARD).read_text())
+        self.assertFalse(self.cli(root, "search", "payable", home=home)["results"])
+
+    def test_pull_of_map_only_updates_description_and_search_without_source_changes(self):
+        self.invoice()
+        self.commit_maps("Share the initial maps")
+        root, home = self.fresh_clone()
+        initial = self.cli(root, "analyze", home=home)
+        self.assertEqual(initial["enrichment"]["completed"], 0)
+        expected = self.submit_description()
+        self.commit_maps("Describe the invoice without changing Java")
+        self.assertEqual(self.git(self.repo, "diff", "--name-only", "HEAD^", "HEAD"), CARD)
+        self.git(root, "pull", "-q", "--ff-only", "origin", "main")
+        refreshed = self.cli(root, "sync", home=home)
+        self.assertEqual(refreshed["snapshot"], initial["snapshot"])
+        self.assertEqual(refreshed["database_path"], initial["database_path"])
+        self.assert_restored(root, home, refreshed, expected)
+
+    def test_first_analysis_of_a_new_checkout_rejects_stale_callee_evidence(self):
+        initial = self.invoice()
+        self.submit_description()
+        self.commit_maps("Share the invoice map")
+        root, home = self.fresh_clone()
+        (root / "src/Alpha.java").write_text(SOURCE.replace("return 12;", "return 15;"))
+        report = self.cli(root, "analyze", home=home)
+        self.assertEqual(report["enrichment"], initial["enrichment"])
+        self.assertNotIn(SUMMARY, (root / CARD).read_text())
+        self.assertNotIn(REASON, (root / CARD).read_text())
+        self.assertEqual(self.git(root, "diff", "--name-only").splitlines(), [CARD, "src/Alpha.java"])
+
+    def test_recalculated_card_checksum_cannot_authorize_invalid_line_evidence(self):
+        self.invoice()
+        self.submit_description()
+        self.commit_maps("Share the invoice map")
+        root, home = self.fresh_clone()
+        card = root / CARD
+        lines = card.read_text().splitlines(keepends=True)
+        index, = [i for i, line in enumerate(lines) if line.startswith("- Card · ")]
+        del lines[index]
+        claim, = [i for i, line in enumerate(lines) if SUMMARY in line and line.startswith("- Fact · ")]
+        self.assertTrue(lines[claim].endswith(" · L2\n"))
+        lines[claim] = lines[claim].replace(" · L2\n", " · L99999\n")
+        checksum = sha256("".join(lines).encode()).hexdigest()[:16]
+        lines.insert(index, f"- Card · `{checksum}`\n")
+        card.write_text("".join(lines))
+        before = fingerprint(card)
+        self.cli(root, "analyze", home=home, fail=True)
+        self.assertEqual(fingerprint(card), before)
+        self.assertFalse(list(home.rglob("index.db")))
+
+    def test_modified_shared_description_is_never_overwritten_or_imported(self):
+        original = self.invoice()
+        self.submit_description()
+        self.commit_maps("Share the invoice map")
+        root, home = self.fresh_clone()
+        for project, profile, command in ((root, home, "analyze"), (self.repo, self.home, "sync")):
+            with self.subTest(command=command):
+                card = project / CARD
+                card.write_text(card.read_text().replace(SUMMARY, "Manual replacement.", 1))
+                before = fingerprint(card)
+                db = Path(original["database_path"])
+                previous = fingerprint(db)
+                self.cli(project, command, home=profile, fail=True)
+                self.assertEqual(fingerprint(card), before)
+                self.assertEqual(fingerprint(db), previous)
+                self.assertFalse(list(home.rglob("index.db")))
 
     def legacy_files(self, root, *, commit):
         # Neither old SQLite content nor its transaction files are authoritative.

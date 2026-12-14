@@ -1,6 +1,6 @@
 # GRAI for Java
 
-GRAI 0.3.1 helps Codex and Claude find Java declarations, trace callers and identify tests worth running. The **Rust MCP server** handles selection, storage, full-text search, description jobs and validation. A local Java worker parses sources, resolves references and answers graph queries. Keep a JDK installed for navigation as well as indexing. It stores a searchable graph under `~/.grai/db/` and Markdown maps in `.grai/src/`. Your signed-in assistant can add descriptions with source references. GRAI needs no separate account or model API key.
+GRAI 0.3.2 helps Codex and Claude find Java declarations, trace callers and identify tests worth running. The **Rust MCP server** handles selection, storage, full-text search, description jobs and validation. A local Java worker parses sources, resolves references and answers graph queries. Keep a JDK installed for navigation as well as indexing. It stores a searchable graph under `~/.grai/db/` and Markdown maps in `.grai/src/`. Your signed-in assistant can add descriptions with source references. GRAI needs no separate account or model API key.
 
 ## Install
 
@@ -47,11 +47,13 @@ The build runs Java and Rust tests and creates the packages below. Follow the in
 
 Open a Codex chat in a Java repository and send **`$grai:analyze`**. Verify the folder in the macOS approval dialog. From a subdirectory the skill selects the nearest enclosing Git working tree. Outside Git, specify an exact path or request the folder picker.
 
+**From a linked worktree**, GRAI offers the primary checkout first and shows both paths and branches before indexing. Choose the primary checkout to prepare shared maps for its branch. Choose the current worktree to include its local changes. A primary checkout may be on any branch. The CLI returns `selection_required: true` and both options. Repeat `grai analyze /absolute/chosen/path` to proceed. An explicit path always wins. A server restricted to one authorized checkout stays there.
+
 | Codex message | What happens |
 | --- | --- |
 | `$grai:projects` | List open repositories, watch states and description queues. |
 | `$grai:setup` | Check the active folder, watch state and pending descriptions. |
-| `$grai:analyze` | Index the current checkout with five local workers, then use this Codex session to describe pending Java types, methods and significant calls. |
+| `$grai:analyze` | Choose a checkout if needed, index it with five local workers, then use this Codex session to describe pending Java types, methods and significant calls. |
 | `$grai:analyze /absolute/path/to/project` | Select that exact directory, including a single module or a project outside Git. |
 | `$grai:analyze structure only` | Build the graph and maps without generating descriptions. |
 | `$grai:enrich` | Resume pending descriptions after edits, interruption or a session limit. |
@@ -62,7 +64,7 @@ Open a Codex chat in a Java repository and send **`$grai:analyze`**. Verify the 
 
 ### Follow progress
 
-The MCP app shows two indicators. Code analysis reports scanning, compiler work, SQLite preparation and publication. AI coverage counts only verified descriptions saved by the assistant, with pending tasks and explained calls shown separately. On clients that support [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview), request `index_status` for the selected project. Hosts that send a progress token also receive stage notifications during each write.
+The MCP app shows two indicators. Code analysis reports scanning, compiler work, SQLite preparation and publication. AI coverage counts only verified descriptions saved by the assistant, with pending tasks and explained calls shown separately. On [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) clients, analysis opens a progress view. Neither `index_status` nor `grai_submit` opens another one. If the host supports widget tool calls, the visible view checks the selected project every 12 seconds while descriptions remain pending. It pauses after 30 minutes without progress. Use **Refresh** to resume. Other clients can use the private page below. Hosts that send a progress token also receive stage notifications during each write.
 
 For a browser view, run `grai progress --text` in the repository or `grai progress /absolute/path --text` for an explicit directory. Open the printed HTML file after indexing starts. This private page refreshes from disk while work is pending. It requires no local port. Check the update time and use `index_status` to verify freshness. A waiting queue consumes no model time.
 
@@ -70,7 +72,7 @@ For a measured run on 9,238 indexed Java files from Spring Framework, see [large
 
 ### What uses your subscription
 
-Local indexing makes no model requests. The Codex analysis skill automatically continues with [enrichment](ENRICHMENT.md) unless you request structure only. The assistant can request up to 25 tasks per batch on large projects and split them among up to five native host workers. It checks each claim against source lines or call sites and submits the entire batch together. With no worker support it can do the work in the current conversation. The host's usage limits and data policies apply. Source excerpts may reach the host's model.
+Local indexing makes no model requests. The Codex analysis skill automatically continues with [enrichment](ENRICHMENT.md) unless you request structure only. The assistant can request up to 25 tasks per batch on large projects and split them among up to five native host workers. It checks each claim against source lines or call sites and submits the entire batch together. Workers use the newest stable small model the host offers in the selected family, starting with Codex `gpt-6-luna` or Claude `claude-haiku-5-5`. When the host cannot confirm a suitable model, the queue stays pending. MCP checks the declared family and minimum generation. The host controls the actual model. The host's usage limits and data policies apply. Source excerpts may reach the host's model.
 
 Check `index_status.enrichment` for eligible, completed and pending declarations and saved link explanations. A watcher can invalidate descriptions when evidence changes. It cannot initiate another model turn. Resume in chat when ready. Use generated text as a search aid. Verify important claims against source, especially statements about runtime behavior.
 
@@ -113,7 +115,7 @@ Use `grai --repo /absolute/project COMMAND` or run a project command in the inte
 | `describe` | Preview pending tasks. Filter by `--file` or `--symbol` and request 1–25 items with `--limit`. |
 | `describe --submit` | Read one reviewed [JSON batch](ENRICHMENT.md) from stdin. `--max-spend` defaults to zero. GRAI cannot meter or cap your host subscription. |
 | `export --markdown` | Recreate missing maps from a current verified graph. |
-| `rebuild` | Reanalyze locally, dropping the previous graph, imported bindings and saved descriptions. Preserve local edits before recovery. |
+| `rebuild` | Reanalyze locally, dropping the previous graph and imported bindings. Revalidate descriptions present in source maps. Preserve local edits before recovery. |
 | `query TOOL 'JSON'` | Run a local read-only query using the tool arguments below. |
 | `serve` | Start a stdio MCP server with a fixed absolute `--repo` or interactive selection. |
 | `eval SUITE` | Run an isolated Java control for `graph`, `markdown`, `describe`, `search`, `agent` or `security`. |
@@ -122,7 +124,14 @@ Use `--dry-run` with `init`, `index`, `sync`, `export --markdown`, `rebuild` or 
 
 ## Local storage and Git
 
-The database belongs to one local checkout. Git only needs the source changes. After a pull, merge, rebase or branch switch, an approved watcher updates from the saved files. Without a watcher, run `grai analyze` again. Each developer and linked working tree gets an independent database, even for identical source revisions. No shared SQLite merge driver is needed.
+Share Markdown through Git. Each checkout keeps its own SQLite database.
+
+1. Run `$grai:analyze` on the intended branch. If an older GRAI generated exactly `*` in `.grai/.gitignore`, a successful index or sync replaces that default with rules for sharing source maps. Custom ignore rules stay intact.
+2. Review `git status --short -uall -- .grai` and the generated text for private content. The shareable paths are `.grai/src/**/*.java.grai`, `.grai/config.yaml`, `.grai/.gitignore` and `.grai/.gitattributes`. Review the matching source changes too. Check a missing map with `git check-ignore -v -- .grai/src/path/Type.java.grai`. A repository or global ignore rule can override discovery.
+3. Commit the reviewed paths with the corresponding sources and push the branch using your normal Git workflow. GRAI never stages, commits or pushes automatically. A teammate can read the Markdown immediately.
+4. After cloning, run `grai analyze` or approve `$grai:analyze`. Rust rebuilds the graph and search index locally, checks each map against allowed source files, and validates declaration fingerprints, line ranges and call sites. Valid descriptions and call explanations need no new model request. Stale entries return to the queue. A checksum detects accidental edits. It does not authenticate the author or establish factual accuracy.
+
+After a merge or checkout, run `grai sync` to refresh immediately. An approved watcher also detects changes to the shared maps about once a minute. Changes to exclusions require renewed approval. If Git reports a conflict in one card, resolve the matching Java source first and preserve both drafts before choosing a complete generated card. Run sync and review pending work. Local coverage and navigation indexes are regenerated in each checkout, avoiding a shared counter conflict on every batch.
 
 | Private user path | Purpose |
 | --- | --- |
@@ -134,7 +143,7 @@ The database belongs to one local checkout. Git only needs the source changes. A
 
 The ID hashes the canonical path and directory identity. A different clone or replacement folder cannot inherit the original approval. Use `grai status --repo /absolute/path` to see `database_path`. A plugin upgrade leaves this directory in place.
 
-When you open a project with `grai_analyze` or `grai analyze`, GRAI builds a missing database from permitted sources and rechecks saved descriptions. It can also repair a missing database during an approved watch. A read-only client never creates one. If an existing database fails verification, inspect local state before choosing `grai rebuild`. A rebuild discards recovered text and imported bindings. Keep the private state directory and generated maps out of source control.
+When you open a project with `grai_analyze` or `grai analyze`, GRAI builds a missing database from permitted sources and rechecks saved descriptions. It can also repair a missing database during an approved watch. A read-only client never creates one. If an existing database fails verification, inspect local state before choosing `grai rebuild`. A rebuild revalidates the shared Markdown against a new graph and discards imported bindings. Keep the private state directory out of source control.
 
 Upgrading from 0.2.1 rebuilds the graph independently. The earlier private receipt can authenticate existing map hashes. GRAI leaves any legacy `.grai/index.db` or sidecars untouched and never queries them. After checking the replacement, archive any known local remnants outside the checkout. If already tracked, remove them from Git's index in a reviewed change. Ignoring a tracked file alone cannot stop future merges.
 
@@ -148,7 +157,8 @@ Set the editor to Markdown for `*.grai`. Each source path follows `.grai/src/` i
 | `.grai/src/src/main/java/shop/Basket.java.grai` | Markdown for `src/main/java/shop/Basket.java`, including declarations, call sites, incoming references and any derived explanations. |
 | `.grai/index/src/main/java/shop/_index.grai` | Directory navigation outside the source mirror. |
 | `.grai/config.yaml` | Project scope and preferred description language. |
-| `.grai/.gitignore`, `.grai/write.lock` | Default exclusion of generated data and a cooperative writer lock. |
+| `.grai/.gitignore`, `.grai/.gitattributes` | Share the project profile and per-source Markdown with LF line endings. Exclude local data, conflict copies, temporary files and navigation indexes. |
+| `.grai/write.lock` | Local writer lock. |
 
 ### Scope and privacy
 
@@ -167,7 +177,7 @@ descriptions:
   language: en
 ```
 
-Project settings cannot grant write access, enable build execution or authorize network requests. GRAI creates `.grai/.gitignore` with `*` only when absent. Review tracked paths before sharing. The generated graph and descriptions can contain private information. Per-project receipts under `~/.grai/` bind approvals and digests to the local directory identity. Keep this user-owned directory private with mode `0700`. A copied index cannot grant itself approval.
+Project settings cannot grant write access, enable build execution or authorize network requests. The default uses Git sharing. An explicit `markdown: {tracking: local}` preserves a private project setup. Existing tracked paths remain tracked until you change them in Git. Review tracked paths before sharing. The generated graph and descriptions can contain private information. Per-project receipts under `~/.grai/` bind approvals and digests to the local directory identity. Keep this user-owned directory private with mode `0700`. A copied index cannot grant itself approval.
 
 ### Refresh and recovery
 
@@ -191,7 +201,7 @@ For automatic selection, pass the chat's physical working directory in `workspac
 | --- | --- | --- |
 | `grai_projects` | `{}` | List approved projects with IDs, paths and watch status |
 | `index_status` | `{}` or `{"project_id":"<ID>"}` | Selection, freshness, watch state, coverage and next action |
-| `grai_analyze` | `{"confirm":true,"workspace":"/absolute/repo/module"}` | Select the enclosing Git checkout. Replace `workspace` with `path` for an exact directory or `choose_folder:true` for the picker. |
+| `grai_analyze` | `{"confirm":true,"workspace":"/absolute/repo/module"}` | Select the enclosing Git checkout or return both worktree choices before any writes. Replace `workspace` with `path` for an exact directory or `choose_folder:true` for the picker. |
 | `grai_close` | `{"project_id":"<current ID>"}` | Disconnect and leave maps intact |
 | `grai_index` | `{"confirm":true}` | Refresh the selected project |
 | `grai_tasks` | `{"limit":5}` | Read pending task evidence, optionally filtered by file or symbol |

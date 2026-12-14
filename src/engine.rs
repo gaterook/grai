@@ -50,6 +50,7 @@ pub struct Engine {
     pub setup: bool,
     pub watch: bool,
     pub watch_error: bool,
+    last_map_check: std::time::Instant,
 }
 impl Engine {
     pub fn new(path: &Path, threads: usize, setup: bool, watch: bool) -> Result<Self> {
@@ -82,6 +83,7 @@ impl Engine {
             setup,
             watch,
             watch_error: false,
+            last_map_check: std::time::Instant::now(),
         })
     }
     pub fn worker(&mut self) -> Result<&mut Worker> {
@@ -199,11 +201,19 @@ impl Engine {
         if let Some(r) = self.trust.load()?
             && r.watch
             && self.approved_policy.as_ref().is_none_or(|p| p == &r.policy)
-            && (!self.trust.database_path().try_exists()?
-                || self.root.scan_with_policy(&self.pool, Some(&r.policy))?.id != r.source())
         {
-            self.index(false, false)?;
-            self.forget();
+            let source_changed = !self.trust.database_path().try_exists()?
+                || self.root.scan_with_policy(&self.pool, Some(&r.policy))?.id != r.source();
+            // A pull can contain only descriptions. Bound full map verification
+            // separately from the much more frequent Java source checks.
+            let verify_maps = self.last_map_check.elapsed().as_secs() >= 60;
+            if source_changed || verify_maps {
+                self.last_map_check = std::time::Instant::now();
+                if source_changed || markdown::check(&self.root, &r).is_err() {
+                    self.index(false, false)?;
+                    self.forget();
+                }
+            }
         }
         Ok(())
     }
@@ -267,7 +277,7 @@ impl Engine {
     ) -> Result<Value> {
         let start = std::time::Instant::now();
         let _lock = (!dry_run).then(|| self.root.lock()).transpose()?;
-        let receipt = if dry_run || !approval {
+        let mut receipt = if dry_run || !approval {
             self.trust.load()?.unwrap_or_default()
         } else {
             self.trust.recover(&self.root, force)?
@@ -321,12 +331,20 @@ impl Engine {
             && before.as_ref().is_some_and(|_| receipt.source() == scan.id)
         {
             progress.stage(2., "Checking existing maps");
-            let state = before.context("Missing active snapshot")?;
+            let mut state = before.context("Missing active snapshot")?;
+            let mut restored = false;
             let (update, remove) = if receipt.status_cache.is_some()
                 && markdown::check(&self.root, &receipt).is_ok()
             {
                 (Vec::new(), Vec::new())
             } else {
+                restored = enrich::shared::restore(
+                    &self.root,
+                    &scan,
+                    &mut state.current,
+                    &mut receipt,
+                    false,
+                )?;
                 let cards = markdown::cards(&scan, &state.current)?;
                 markdown::plan(&self.root, &receipt, &cards)?
             };
@@ -336,8 +354,8 @@ impl Engine {
                     "scip":state.current.scip,"would_write":update,"would_remove":remove,"enrichment":enrich::status(&state.current)}),
                 );
             }
-            if update.is_empty() && remove.is_empty() {
-                self.root.ignore_outputs()?;
+            if !restored && update.is_empty() && remove.is_empty() {
+                self.root.prepare_maps()?;
                 self.trust.refresh_backup(&receipt, &state.current)?;
                 if watch != receipt.watch {
                     self.trust.save(&Receipt { watch, ..receipt })?;
@@ -395,6 +413,13 @@ impl Engine {
                 &mut current,
                 prior.as_ref().map(|s| &s.current),
                 backup.as_ref(),
+            )?;
+            enrich::shared::restore(
+                &self.root,
+                &scan,
+                &mut current,
+                &mut receipt,
+                force || (prior.is_none() && backup.is_none()),
             )?;
             let old = prior.filter(|_| scan.skipped == 0).and_then(|s| {
                 if s.current.id == current.id {
@@ -510,7 +535,7 @@ impl Engine {
         } else {
             markdown::plan(&self.root, receipt, &cards)?
         };
-        self.root.ignore_outputs()?;
+        self.root.prepare_maps()?;
         // Readers refuse a torn publication. An explicitly approved sync can
         // recover a crash on either side of the atomic database replacement.
         self.trust.save(&Receipt {

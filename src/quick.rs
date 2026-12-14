@@ -103,7 +103,13 @@ pub fn doctor() -> Result<Value> {
 pub fn analyze(path: Option<&Path>, threads: usize, dry_run: bool) -> Result<Value> {
     let path = match path {
         Some(path) => path.to_path_buf(),
-        None => workspace::discover(&env::current_dir()?, &[])?,
+        None => {
+            let root = workspace::discover(&env::current_dir()?, &[])?;
+            if let Some(choice) = crate::session::checkout_choice(&root, &[])? {
+                return Ok(choice);
+            }
+            root
+        }
     };
     let mut engine = Engine::new(&path, threads, true, false)?;
     let project = engine

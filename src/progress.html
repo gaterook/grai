@@ -63,7 +63,6 @@ function count(id, n, label) {
   suffix.textContent = ' ' + label;
   el(id).replaceChildren(num(n), suffix);
 }
-let handle, origin, waiting = false, serial = 1, canRefresh = false;
 function render(data) {
   const saved = data.enrichment;
   const syntax = data.syntax_only || (Array.isArray(data.limitations) &&
@@ -78,12 +77,15 @@ function render(data) {
   el('state').classList.toggle('warn', Boolean(syntax || failed || stale));
   count('count', data.files, 'Java files');
   el('analysis').value = ready && !stale ? 6 : data.step || 0;
-  text('details', failed ? 'Check index_status before resuming.' : stale ? 'The last snapshot is out of date.' :
+  text('details', data.policy_changed ? 'Review exclusions and select the project again in chat.' :
+    failed ? 'Check index_status before resuming.' : stale ? 'The last snapshot is out of date.' :
     pending ? data.message : ready ? num(data.skipped) + ' skipped' +
     (syntax ? ' · Limited references' : ' · Static analysis') +
     (data.watching === true ? ' · Watching' : data.watching === false ? ' · Watch off' : '') :
     'Waiting for an approved project.');
-  if (saved && Number.isSafeInteger(saved.eligible) && Number.isSafeInteger(saved.completed)) {
+  if (data.policy_changed && !saved) {
+    text('notes','Analysis paused. Last saved totals may be out of date.');
+  } else if (saved && Number.isSafeInteger(saved.eligible) && Number.isSafeInteger(saved.completed)) {
     const ratio = saved.eligible ? 100 * saved.completed / saved.eligible : 0;
     text('ratio', !saved.eligible ? 'No tasks' : ratio > 0 && ratio < .01 ? '<0.01%' :
       ratio > 99.99 && ratio < 100 ? '>99.99%' : Number(ratio.toFixed(2)) + '%');
@@ -106,28 +108,81 @@ function render(data) {
     setTimeout(() => { if (!document.hidden) location.reload(); }, pending ? 3000 : 10000);
   }
 }
+const interval = 12_000, idleLimit = 30 * 60_000;
+let handle, origin, timer, request, observer, viewport;
+let serial = 1, canRefresh = false, closed = false, visible = true, pending = false;
+let lastProgress, lastChange;
 function send(value) {
   parent.postMessage({jsonrpc:'2.0', ...value}, origin && origin !== 'null' ? origin : '*');
 }
 function notify(method, params) { send({method, params}); }
+function dispose() {
+  closed = true;
+  clearTimeout(timer);
+  clearTimeout(request?.timeout);
+  observer?.disconnect();
+  viewport?.disconnect();
+  el('refresh').hidden = true;
+}
+function unavailable() {
+  dispose();
+  text('message','Project unavailable. Check the selection in chat.');
+  text('state','Stopped');
+  el('analysis').value = 0;
+}
+function active() {
+  return !closed && canRefresh && handle && !request && visible && !document.hidden;
+}
+function idle() {
+  if (Date.now() - lastChange < idleLimit) return false;
+  text('message','Automatic refresh paused. Select Refresh to resume.');
+  return true;
+}
+function schedule() {
+  clearTimeout(timer);
+  if (!pending || !active() || idle()) return;
+  text('message','Checking for saved descriptions every 12 seconds');
+  timer = setTimeout(() => { if (pending && !idle()) refresh(); }, interval);
+}
+function refresh() {
+  if (!active()) return;
+  clearTimeout(timer);
+  el('refresh').disabled = true;
+  request = {id:++serial, timeout:setTimeout(unavailable, 45_000)};
+  send({id:request.id,method:'tools/call',params:{name:'index_status',arguments:{project_id:handle}}});
+}
 function result(reply) {
   const data = reply?.structuredContent;
-  if (reply?.isError || !data || (handle && handle !== data.project_id)) {
-    text('message','Project unavailable. Check the selection in chat.');
-    el('state').textContent = 'Stopped';
-    el('analysis').value = 0;
-    el('refresh').hidden = true;
+  if (reply?.isError || !data || (handle && handle !== data.project_id)) return unavailable();
+  if (data.selection_required === true) {
+    dispose();
+    render({});
+    text('state','Choose checkout in chat');
+    text('details','Review the primary checkout and the current worktree before analysis.');
     return;
   }
-  if (/^[0-9a-f]{32}$/.test(data.project_id)) handle = data.project_id;
+  if (data.project_id !== undefined) {
+    if (typeof data.project_id !== 'string' || !/^[0-9a-f]{32}$/.test(data.project_id)) return unavailable();
+    handle = data.project_id;
+  }
   render(data);
   el('refresh').hidden = !canRefresh || !handle;
+  const counts = data.enrichment;
+  pending = data.indexed === true && !data.stale && !data.policy_changed && !data.watch_error &&
+    !data.failed && !data.error && Number.isSafeInteger(counts?.pending) && counts.pending > 0;
+  const progress = [data.snapshot, counts?.eligible, counts?.completed, counts?.pending, counts?.links].join('/');
+  if (progress !== lastProgress) {
+    lastProgress = progress;
+    lastChange = Date.now();
+  }
+  if (pending && el('refresh').hidden) text('message','Snapshot only. Use the local progress page for updates.');
+  schedule();
 }
 el('refresh').onclick = () => {
   if (local) return location.reload();
-  if (!handle || !canRefresh || waiting) return;
-  waiting = el('refresh').disabled = true;
-  send({id:++serial,method:'tools/call',params:{name:'index_status',arguments:{project_id:handle}}});
+  if (!active()) return;
+  lastChange = Date.now();
+  refresh();
 };
 if (local) {
   document.body.classList.add('local');
@@ -135,31 +190,56 @@ if (local) {
   if (initial) render(initial);
   document.addEventListener('visibilitychange', () => { if (!document.hidden && initial) location.reload(); });
 } else {
+  window.addEventListener('pagehide', dispose);
+  document.addEventListener('visibilitychange', schedule);
   window.addEventListener('message', e => {
     const msg = e.data;
     if (e.source !== parent || msg?.jsonrpc !== '2.0' || (origin !== undefined && e.origin !== origin)) return;
+    if (origin !== undefined && msg.method === 'ui/resource-teardown') {
+      dispose();
+      send({id:msg.id,result:{}});
+      return;
+    }
+    if (closed) return;
     if (origin === undefined) {
       if (msg.id !== 1 || !msg.result?.protocolVersion) return;
       origin = e.origin;
       canRefresh = Boolean(msg.result.hostCapabilities?.serverTools);
       notify('ui/notifications/initialized',{});
-      new ResizeObserver(() => notify('ui/notifications/size-changed',{height:document.body.offsetHeight}))
-        .observe(document.body);
+      observer = new ResizeObserver(() => notify('ui/notifications/size-changed',{height:document.body.offsetHeight}));
+      observer.observe(document.body);
+      if (typeof IntersectionObserver === 'function') {
+        visible = false;
+        viewport = new IntersectionObserver(entries => {
+          visible = entries[entries.length - 1].isIntersecting;
+          schedule();
+        });
+        viewport.observe(document.body);
+      }
       return;
     }
-    if (msg.method === 'ui/notifications/tool-input') {
+    if (msg.method === 'ui/notifications/tool-input' || msg.method === 'ui/notifications/tool-result') {
+      // A fresh host update supersedes any outstanding read. Wait for that read
+      // to finish before allowing another one, and discard its older snapshot.
+      if (request) request.obsolete = true;
+      clearTimeout(timer);
+      pending = false;
+      if (msg.method === 'ui/notifications/tool-result') return result(msg.params);
+      el('refresh').hidden = true;
       el('analysis').removeAttribute('value');
       text('state','Working');
       text('details','Waiting for the local operation to finish.');
-    } else if (msg.method === 'ui/notifications/tool-result') result(msg.params);
-    else if (msg.method === 'ui/notifications/tool-cancelled') result(null);
-    else if (msg.method === 'ui/resource-teardown') send({id:msg.id,result:{}});
-    else if (waiting && msg.id === serial) {
-      waiting = el('refresh').disabled = false;
-      result(msg.result);
+    } else if (msg.method === 'ui/notifications/tool-cancelled') unavailable();
+    else if (request && msg.id === request.id && !msg.method) {
+      const obsolete = request.obsolete;
+      clearTimeout(request.timeout);
+      request = undefined;
+      el('refresh').disabled = false;
+      if (obsolete) schedule();
+      else result(msg.result);
     }
   });
   send({method:'ui/initialize',id:1,params:{protocolVersion:'2026-01-26',
-    appInfo:{name:'GRAI progress',version:'0.3.1'},appCapabilities:{}}});
+    appInfo:{name:'GRAI progress',version:'0.3.2'},appCapabilities:{}}});
 }
 </script></body></html>

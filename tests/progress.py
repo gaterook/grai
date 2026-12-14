@@ -23,7 +23,7 @@ def submission(page):
     item = dict(id=task["id"], fingerprint=task["fingerprint"], purpose=None, unknown=[],
                 facts=[dict(text=FACT, lines=[task["start_line"]])])
     return dict(confirm=True, snapshot=page["snapshot"], batch=page["batch"], language=page["language"],
-                host="codex", model="test-model", items=[item])
+                host="codex", model="gpt-6-luna", items=[item])
 
 
 class Progress(unittest.TestCase):
@@ -134,8 +134,10 @@ class Progress(unittest.TestCase):
     def test_widget_discovery_and_resource_boundary(self):
         self.assertIn("resources", self.hello["capabilities"])
         tools = {t["name"]: t for t in self.rpc("tools/list", {})["tools"]}
-        for name in ("index_status", "grai_analyze", "grai_index", "grai_submit"):
-            self.assertEqual(tools[name]["_meta"]["ui"]["resourceUri"], URI)
+        # Reading status or accepting a batch must never mount another widget.
+        self.assertEqual({name for name, tool in tools.items()
+                          if tool.get("_meta", {}).get("ui", {}).get("resourceUri") == URI},
+                         {"grai_analyze", "grai_index"})
         resources = self.rpc("resources/list", {})["resources"]
         self.assertEqual([(r["uri"], r["mimeType"]) for r in resources], [(URI, MIME)])
         content, = self.rpc("resources/read", {"uri": URI})["contents"]

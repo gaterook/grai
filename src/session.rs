@@ -10,6 +10,21 @@ use std::{
 
 const MAX_PROJECTS: usize = 5;
 
+/// Resolve automatic selection before opening a project, issuing an ID or
+/// starting a watcher. Explicit paths always keep their exact meaning.
+pub fn checkout_choice(path: &Path, grants: &[Root]) -> Result<Option<Value>> {
+    let Some(linked) = workspace::linked(path, grants)? else {
+        return Ok(None);
+    };
+    Ok(Some(json!({
+        "selection_required": true, "reason":"linked_worktree", "recommended":"primary",
+        "selected":false, "indexed":false, "watching":false,
+        "primary":{"path":linked.primary, "branch":linked.primary_branch},
+        "current":{"path":path, "branch":linked.current_branch},
+        "next":"Ask which checkout to analyze. Recommend the primary checkout for shared maps. It excludes edits made only in this worktree. A null branch means detached HEAD. After the user chooses, pass that exact absolute path to grai_analyze with confirm=true, or to grai analyze. Review and commit .grai/src to share it."
+    })))
+}
+
 struct Project {
     handle: String,
     engine: Engine,
@@ -197,6 +212,12 @@ impl Session {
                 .transpose()?;
             (discovered, start)
         };
+        if workspace.is_some()
+            && let Some(path) = requested.as_deref()
+            && let Some(choice) = checkout_choice(path, grants)?
+        {
+            return Ok(choice);
+        }
         let requested = requested.as_deref();
         let root = if grants.is_empty() {
             desktop_approval(requested, self.watch)?
@@ -268,7 +289,7 @@ impl Session {
                     return self.current();
                 }
                 ensure!(
-                    self.multi && args.as_object().is_some_and(|o| o.len() == 1),
+                    args.as_object().is_some_and(|o| o.len() == 1),
                     "Invalid status arguments"
                 );
                 let id = args["project_id"].as_str().context("Missing project_id")?;
@@ -302,6 +323,9 @@ impl Session {
         }
         let project = &mut self.projects[idx];
         let engine = &mut project.engine;
+        if name == "grai_submit" {
+            crate::enrich::worker_model(&args)?;
+        }
         let answer = if interactive && name == "grai_index" {
             ensure!(
                 args == json!({"confirm":true}),
@@ -390,9 +414,9 @@ fn dialog(candidate: Option<&Path>, watch: bool) -> Result<String> {
         time::{Duration, Instant},
     };
     let action = if watch {
-        "Read Java files, write .grai/ and watch saved changes. Java excerpts can be shared with your assistant to generate descriptions using your session allowance."
+        "Read Java files, write .grai/ and watch saved changes. Your assistant can use Java excerpts and your session allowance for descriptions. Review .grai/src before committing these maps to Git."
     } else {
-        "Read Java files and write .grai/. Java excerpts can be shared with your assistant to generate descriptions using your session allowance."
+        "Read Java files and write .grai/. Your assistant can use Java excerpts and your session allowance for descriptions. Review .grai/src before committing these maps to Git."
     };
     let mut command = Command::new("/usr/bin/osascript");
     command

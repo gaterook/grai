@@ -417,7 +417,7 @@ impl Trial {
                 && site["line"] == 12
                 && site["target"] == CONTRACT,
         );
-        let packet = json!({"snapshot":page["snapshot"],"host":"codex","model":"fixture","confirm":true,
+        let packet = json!({"snapshot":page["snapshot"],"host":"codex","model":"gpt-6-luna","confirm":true,
             "batch":page["batch"],"language":page["language"],
             "items":[{"id":task["id"],"fingerprint":task["fingerprint"],"purpose":null,"unknown":[],
             "facts":[{"text":summary,"lines":[11,12]},{"text":rationale,"sites":[site["site_id"]]}]}]});

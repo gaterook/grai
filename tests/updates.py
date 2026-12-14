@@ -86,6 +86,9 @@ class Updates(unittest.TestCase):
         self.git("add", ".")
         self.git("commit", "-qm", "Initial fixture")
         initial = self.run_cli("index")
+        self.assertEqual(self.git("status", "--porcelain"), "?? .grai/\n")
+        self.git("add", ".grai")
+        self.git("commit", "-qm", "Track source maps")
         self.assertEqual(self.git("status", "--porcelain"), "")
         before = self.card.stat().st_mtime_ns
         stable = self.run_cli("sync")
@@ -104,7 +107,7 @@ class Updates(unittest.TestCase):
         # Git can reuse its cached stat for the deliberately identical size and
         # mtime above. Give the separate checkout test a normal saved edit.
         os.utime(self.source, None)
-        self.git("add", FILE)
+        self.git("add", FILE, ".grai/src")
         self.assertIn("void pay", self.git("show", ":" + FILE))
         self.git("commit", "-qm", "Rename operation")
         self.assertTrue(self.run_cli("sync")["unchanged"])

@@ -9,7 +9,7 @@ const ROOT_INDEX: &str = ".grai/_index.grai";
 pub(crate) const MAX_CARD: usize = 32 * 1024 * 1024;
 type Cards = BTreeMap<String, String>;
 
-fn code(s: &str) -> String {
+pub(crate) fn code(s: &str) -> String {
     let text = s.replace(
         |c: char| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'),
         " ",

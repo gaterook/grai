@@ -82,7 +82,9 @@ class Commands(unittest.TestCase):
         self.assertEqual(initial["threads"], 5)
         self.assertFalse(initial["watching"])
         self.assertTrue((self.project / CONFIG).is_file())
-        self.assertEqual((self.project / ".grai/.gitignore").read_text(), "*\n")
+        rules = (self.project / ".grai/.gitignore").read_text().splitlines()
+        self.assertNotIn("*", rules)
+        self.assertIn("!/src/**/*.java.grai", rules)
         self.assertEqual(self.preview("index", "--structure")["would_write"], [])
         self.assertTrue(self.cli("init")["unchanged"])
         self.assertEqual(self.cli("check")["snapshot"], initial["snapshot"])
@@ -141,6 +143,7 @@ class Commands(unittest.TestCase):
         self.put(".graiignore", "Hidden.java")
         self.put(CONFIG, PROFILE)
         result = self.cli("index")
+        self.assertEqual((self.project / ".grai/.gitignore").read_text(), "*\n")
         self.assertEqual(result["files"], 2)
         cards = {p.relative_to(self.project / ".grai/src").as_posix()
                  for p in (self.project / ".grai/src").rglob("*.java.grai")}

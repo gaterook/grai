@@ -163,7 +163,7 @@ class MultiProject(unittest.TestCase):
         item = dict(id=task["id"], fingerprint=task["fingerprint"], purpose=None, unknown=[],
                     facts=[dict(text=summary, lines=[task["start_line"]])])
         return dict(snapshot=page["snapshot"], batch=page["batch"], language=page["language"],
-                    host="codex", model="test-model", confirm=True, items=[item])
+                    host="codex", model="gpt-6-luna", confirm=True, items=[item])
 
     def test_alias_binds_cursors_and_submissions_even_for_identical_checkouts(self):
         source = (self.a / "src/Demo.java").read_text().replace("alpha();", "alpha(); /*" + "x" * 2500 + "*/")

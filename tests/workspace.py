@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check repository discovery against real, disposable Git working trees over stdio."""
+"""Check MCP and CLI discovery on disposable repositories and synthetic worktree metadata."""
 
 import json
 import os
@@ -29,6 +29,33 @@ class Workspace(unittest.TestCase):
     def init(self, path, *args):
         subprocess.run(["git", "-C", path, "-c", "core.hooksPath=/dev/null", "init", "-q", *args],
                        env=self.env, check=True, timeout=10)
+
+    def linked_checkout(self, *, detached=False):
+        """Reproduce Git's reciprocal metadata without registering a worktree."""
+        self.primary = self.home / "Primary checkout"
+        common = self.primary / ".git"
+        (common / "objects").mkdir(parents=True)
+        (common / "refs/heads").mkdir(parents=True)
+        (common / "HEAD").write_text("ref: refs/heads/develop\n")
+        (self.primary / "Primary.java").write_text("class Primary {}\n")
+        admin = common / "worktrees/topic"
+        admin.mkdir(parents=True)
+        (admin / "HEAD").write_text(("a" * 40 if detached else "ref: refs/heads/update/x") + "\n")
+        (admin / "commondir").write_text("../..\n")
+        (admin / "gitdir").write_text(f"{self.project}/.git\n")
+        (self.project / ".git").write_text(f"gitdir: {admin}\n")
+        return [self.primary, self.project]
+
+    def assert_choice(self, report, *, branch="update/x"):
+        self.assertIs(report.get("selection_required"), True, report)
+        self.assertEqual(report["reason"], "linked_worktree")
+        self.assertEqual(report["recommended"], "primary")
+        self.assertIs(report["selected"], False)
+        self.assertIs(report["indexed"], False)
+        self.assertNotIn("project_id", report)
+        for key, root, name in (("primary", self.primary, "develop"), ("current", self.project, branch)):
+            self.assertEqual(report[key]["path"], str(root))
+            self.assertEqual(report[key]["branch"], name)
 
     def analyze(self, grants, *requests, cwd=None):
         """Unless testing launch-directory discovery, start in an unrelated folder."""
@@ -94,6 +121,66 @@ class Workspace(unittest.TestCase):
         self.assertEqual(analysis.get("project_path"), str(self.project), analysis)
         self.assertEqual(status["files"], 2)
         self.assertFalse((admin / ".grai").exists())
+
+    def test_linked_worktree_requires_choice_before_any_indexing(self):
+        grants = self.linked_checkout()
+        before = {p: p.stat().st_mtime_ns for p in self.home.rglob("*")}
+        answers, status = self.analyze(grants, dict(workspace=self.deep, confirm=True),
+                                       dict(confirm=True), cwd=self.deep)
+        for report in answers:
+            self.assert_choice(report)
+        self.assertFalse(status["selected"])
+        self.assertEqual({p: p.stat().st_mtime_ns for p in self.home.rglob("*")}, before)
+
+    def test_detached_worktree_choice_preserves_prior_selection(self):
+        grants = self.linked_checkout(detached=True)
+        (first, choice), status = self.analyze(grants, dict(path=self.primary, confirm=True),
+                                                dict(workspace=self.deep, confirm=True))
+        self.assert_choice(choice, branch=None)
+        self.assertEqual(first["project_id"], status["project_id"])
+        self.assertEqual((status["project_path"], status["files"]), (str(self.primary), 1))
+        self.assertTrue(status["watching"])
+        self.assertFalse((self.project / ".grai").exists())
+
+    def test_explicit_choice_targets_each_checkout_and_its_own_database(self):
+        grants = self.linked_checkout()
+        (choice, primary, current), status = self.analyze(
+            grants, dict(workspace=self.deep, confirm=True),
+            dict(path=self.primary, confirm=True), dict(path=self.project, confirm=True))
+        self.assert_choice(choice)
+        for report, root, count in ((primary, self.primary, 1), (current, self.project, 2)):
+            self.assertEqual((report["project_path"], report["files"]), (str(root), count))
+            self.assertTrue(report["indexed"])
+        self.assertNotEqual(primary["database_path"], current["database_path"])
+        self.assertEqual(current["project_id"], status["project_id"])
+        self.assertTrue((self.primary / ".grai/src/Primary.java.grai").is_file())
+        self.assertTrue((self.project / ".grai/src/Outer.java.grai").is_file())
+
+    def test_ungranted_primary_is_not_offered_or_disclosed(self):
+        self.linked_checkout()
+        (report,), status = self.analyze([self.project], dict(workspace=self.deep, confirm=True))
+        for result in (report, status):
+            self.assertEqual((result["project_path"], result["files"]), (str(self.project), 2))
+            self.assertNotIn(str(self.primary), json.dumps(result))
+            self.assertNotIn("primary", result)
+        self.assertFalse((self.primary / ".grai").exists())
+
+    def test_cli_linked_worktree_awaits_an_explicit_path(self):
+        self.linked_checkout()
+
+        def analyze(*args):
+            return json.loads(subprocess.check_output([TARGET / "grai", "analyze", *args],
+                                                      cwd=self.deep, env=self.env, timeout=45))
+
+        self.assert_choice(analyze())
+        self.assert_choice(analyze("--dry-run"))
+        self.assertFalse(list(self.home.rglob(".grai")))
+        primary = analyze(self.primary)
+        self.assertEqual((primary["project_path"], primary["files"]), (str(self.primary), 1))
+        self.assertFalse((self.project / ".grai").exists())
+        current = analyze(self.project)
+        self.assertEqual((current["project_path"], current["files"]), (str(self.project), 2))
+        self.assertNotEqual(primary["database_path"], current["database_path"])
 
     def test_nearest_nested_checkout_wins(self):
         self.init(self.project)

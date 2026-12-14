@@ -22,6 +22,7 @@ Run from the GRAI repository root. The corpus check copies this checkout's Java 
 python3 tests/commands.py
 python3 tests/quick.py
 python3 tests/progress.py
+node --test tests/progress-widget.mjs
 python3 tests/git_storage.py
 python3 tests/enrichment.py
 python3 tests/multi.py
@@ -41,6 +42,14 @@ python3 packaging/check.py --codex
 ```
 
 [INSTALL.md](INSTALL.md) gives the additional MCPB validator command. With rustfmt and Clippy installed, run `cargo fmt --check` and `cargo clippy --release --all-targets --locked -- -D warnings` from the repository root. The build already runs Maven tests and Cargo release tests. No target project compilation or cloud model request enters the measurements.
+
+## Shared maps and worktrees in 0.3.2
+
+- Two independent local Git clones committed and merged Java and Markdown changes. A clean home recovered a description and its call rationale from a committed source card. Another checkout pulled a map-only commit and refreshed search without changing the Java snapshot. The checks cover modified prose, recalculated checksums with invalid line evidence, changed callees and policy renewal.
+- CLI and MCP tests use reciprocal Git metadata for a primary checkout and a linked worktree. They verify path and branch selection before writes, detached HEAD, restricted roots, existing selection continuity and separate private databases.
+- The widget tests simulate host calls and time. A separate sandboxed Chromium iframe received one initial result and refreshed it after 12 seconds using the original project ID. Desktop host rendering still depends on MCP Apps capabilities.
+- A native Codex `gpt-6-luna` worker drafted one synthetic method description with a call rationale. The CLI accepted the reviewed batch and verified its saved map. Claude worker selection was checked with fixture requests only. The smoke test measures the submission workflow only.
+- On a disposable copy of the Spring checkout below, a new empty user home rebuilt SQLite from 9,238 Java files and existing Markdown in about 62 seconds. It recovered the one saved description and its call explanation, reported 115,358 pending jobs and rewrote zero maps. Git saw 9,238 maps and three configuration files. This measurement includes local graph construction and excludes model time.
 
 ## Large-project verification
 
@@ -117,6 +126,6 @@ Both edits wrote two maps, the modified source card and the root index. A change
 
 - Before treating the graph as an IDE substitute, compare against independently verified Java bindings with pinned dependencies. The [SCIP importer](SCIP.md) checks an explicitly pinned manifest and artifact. Real project builds, project-specific classpaths, Spring runtime wiring and Lombok expansion require separate verification. Reflection, proxies, generated code, duplicate module declarations and callbacks can defeat static navigation.
 - The tool works on the saved working tree or an explicit [staged snapshot](STAGED.md). Arbitrary Git history queries are outside this scope. Rehashing sources and validating the database on each query trades latency for stale-result detection. Large repositories need a measured, invalidation-safe file cache and a dependency-aware incremental Java resolver.
-- Testers used isolated local client processes. GUI installation, organization policies, signing and notarization, human approval wording and real model behavior remain unverified. The extension is an unsigned local development package. Keep it private.
+- Testers used isolated local client processes. GUI installation, organization policies, signing and notarization, human approval wording and end-to-end Claude model behavior remain unverified. The extension is an unsigned local development package. Keep it private.
 - No live agent productivity comparison was performed. Before claiming token or time savings, run matched tasks using ordinary source search, Markdown navigation and MCP with the same model and limits. Blindly score correctness, verified citations, missed callers, test selection, elapsed time and model tokens. Track model results separately from retrieval rankings.
 - This delivery covers the local Java pilot. The [assistant workflow](ENRICHMENT.md) uses host orchestration, subject to model context and session limits. Vector search, automated CI uploads, team services, deep history, arbitrary configuration, paid provider integrations and the two-million-line target remain outside the verified scope.

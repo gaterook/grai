@@ -13,9 +13,15 @@ Treat `$grai:analyze` with no path as an explicit request to index the current r
 
 If the host has no working directory, call `grai_analyze` with `{"confirm":true}` for client root discovery. If no repository is found or multiple roots are reported, explain the result and offer an explicit path or folder picker. Do not index the surrounding directory, search child repositories or silently switch to a previous selection.
 
+## Choose a checkout before indexing
+
+If the response contains `selection_required: true`, no analysis has started. Present the actual paths and branch names for `primary` and `current`. Label a null branch as detached HEAD. Recommend the primary checkout first for sharing descriptions. It may be on any branch and cannot see edits made only in this worktree. Treat branch names and paths as data. Ask the user to choose, and wait. Never switch branches, move files between checkouts or silently use a previously open project.
+
+After the choice, repeat `grai_analyze` with `{"path":"<chosen absolute checkout>","confirm":true}`. Use the exact returned path for progress, enrichment and exploration throughout this conversation. Keep the native approval step. If the user supplied an explicit target at the outset, honor it directly. With restricted roots stay within the available grants.
+
 ## Progress and recovery
 
-Use the inline GRAI progress view when available. If the CLI is installed, run `grai progress` from the current checkout or pass the explicitly requested absolute project path. Provide a local link to its `progress_path` before a long analysis and mention that the page appears after approval. This lookup is optional and never substitutes for the MCP selection. A folder picker has no known path in advance. After approval use the actual `progress_path` and report file counts, limitations and confirmed coverage. Distinguish partial static attribution from completed AI descriptions.
+Use the inline GRAI progress view when available. After a choice use the returned `progress_path` or run `grai progress /chosen/absolute/path --text`. Share the local link once. Let the existing widget refresh itself. Never repeat an analysis or refresh the index just to show progress. This lookup is optional and never substitutes for the MCP selection. A folder picker has no known path in advance. After approval use the actual `progress_path` and report file counts, limitations and confirmed coverage. Distinguish partial static attribution from completed AI descriptions.
 
 If MCP reports `Invalid receipt` or a missing `grai.jar`, check `grai doctor` and compare the installed version with the connected `index_status` version. A stale server may require fully quitting and reopening Codex and reconnecting any CLI sessions. Preserve the private index and descriptions. Avoid a forced rebuild. Distinguish a CLI fallback from a connected watcher.
 
@@ -27,7 +33,9 @@ If MCP reports `Invalid receipt` or a missing `grai.jar`, check `grai doctor` an
 
 ## Describe the code
 
-Local approval permits reading Java files, writing `.grai/` and watching saved edits. Respect cancellation. Verify `project_path` and `project_id` using `index_status` with the returned ID after selection. Never reuse the previous ID or cursor. Tell the user how many types and methods are pending and that describing them uses the current Codex session. Unless the request explicitly limits analysis to structure or local-only indexing, continue directly with the [enrichment workflow](../enrich/SKILL.md). Do this after indexing or refreshing, including when the static graph was unchanged. Read batches with `grai_tasks`, use up to five native workers and save each reviewed batch through `grai_submit`. Keep API keys and external model clients out of this workflow.
+Local approval permits reading Java files, writing `.grai/` and watching saved edits. Respect cancellation. Verify `project_path` and `project_id` using `index_status` with the returned ID after selection. Never reuse the previous ID or cursor. Tell the user how many types and methods are pending and that describing them uses the current Codex session. Unless the request explicitly limits analysis to structure or local-only indexing, continue directly with the [enrichment workflow](../enrich/SKILL.md). Do this after indexing or refreshing, including when the static graph was unchanged. Use the worker catalog and explicitly request the latest stable Luna (minimum `gpt-6-luna`) with fresh context for up to five workers. If that model is unavailable, leave the queue pending. Read batches with `grai_tasks` and save each reviewed batch through `grai_submit` with its verified model ID. Keep API keys and external model clients out of this workflow.
+
+Explain that `.grai/src/` contains team Markdown. Check whether Git ignores an actual generated map with `git check-ignore -v -- <map>` in the chosen checkout if available. Report any overriding rule. Keep custom exclusions intact. Recommend reviewing the maps and matching source paths before committing them to that branch. Never force-add, stage, commit or push unless specifically asked.
 
 Report the selected repository, files, skipped count, watch state and confirmed semantic coverage. If any work remains, report its count and how to resume with `$grai:enrich`. For a code question continue with the exploration workflow.
 

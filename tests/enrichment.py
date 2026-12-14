@@ -140,12 +140,24 @@ class Enrichment(unittest.TestCase):
     def batch(self, call, *symbols):
         snapshot, tasks = self.tasks(call)
         assigned = call("grai_tasks", ids=[tasks[s]["id"] for s in symbols])
-        return dict(snapshot=snapshot, batch=assigned["batch"], language=assigned["language"], host="codex", model="test-model", confirm=True,
+        return dict(snapshot=snapshot, batch=assigned["batch"], language=assigned["language"], host="codex", model="gpt-6-luna", confirm=True,
                     items=[item(tasks[s]) for s in symbols])
 
     def artifacts(self):
         paths = [self.db, self.backup, self.receipt, *(self.root / ".grai").rglob("*.grai")]
         return {p: p.read_bytes() for p in paths if p.is_file()}
+
+    def test_workers_require_current_small_family_and_declared_host(self):
+        with self.server() as call:
+            batch = self.batch(call, TOTAL)
+            before = self.artifacts()
+            for host, model in (("codex", "gpt-5.6-luna"), ("codex", "gpt-6-astra"),
+                                ("claude", "claude-haiku-4-5"), ("claude", "unknown"),
+                                ("claude", "gpt-6-luna")):
+                call("grai_submit", **dict(batch, host=host, model=model), reject=True)
+                self.assertEqual(before, self.artifacts())
+            accepted = call("grai_submit", **dict(batch, host="claude", model="claude-haiku-5-5"))
+            self.assertEqual(accepted["accepted"], 1)
 
     def test_pending_tasks_are_bounded_and_grounded_in_source(self):
         with self.server() as call:
@@ -224,7 +236,7 @@ class Enrichment(unittest.TestCase):
             self.assertEqual(reply["enrichment"], dict(eligible=6, pending=5, completed=1, links=1, parallelism=5))
             saved = self.artifacts()
             self.assertEqual(call("grai_submit", **batch)["accepted"], 0)
-            call("grai_submit", reject=True, **dict(batch, host="claude"))
+            call("grai_submit", reject=True, **dict(batch, host="claude", model="claude-haiku-5-5"))
             conflict = dict(batch["items"][0], facts=[dict(text="Replacement.", lines=[4])])
             call("grai_submit", reject=True, **dict(batch, items=[conflict]))
             self.assertTrue(call("index_status")["watching"])
@@ -244,7 +256,7 @@ class Enrichment(unittest.TestCase):
             self.assertFalse(read("grai_tasks", symbol=TOTAL)["tasks"])
             row, = read("get_symbol", symbol=TOTAL)["results"]
             self.assertEqual(row["derived_summary"], SUMMARY)
-            self.assertEqual(row["provenance"], dict(kind="derived", host="codex", model="test-model",
+            self.assertEqual(row["provenance"], dict(kind="derived", host="codex", model="gpt-6-luna",
                                                      fingerprint=batch["items"][0]["fingerprint"]))
             hit, = read("search", query="payable")["results"]
             self.assertEqual((hit["symbol"], hit["basis"]), (TOTAL, "derived_summary"))
@@ -311,7 +323,7 @@ class Enrichment(unittest.TestCase):
     def test_stale_snapshot_and_incremental_reuse(self):
         with self.server() as call:
             batch = self.batch(call, DUE, TOTAL)
-            call("grai_submit", **dict(batch, host="claude"))
+            call("grai_submit", **dict(batch, host="claude", model="claude-haiku-5-5"))
             old = self.batch(call, RATE)
             before = self.artifacts()
             shifted = SOURCE.replace("return 7;", "return 1000;\n    ")
@@ -349,6 +361,24 @@ class Enrichment(unittest.TestCase):
             call("grai_submit", reject=True, **batch)
             self.assertEqual(self.artifacts(), before)
 
+    def test_renewed_approval_preserves_valid_evidence_after_policy_change(self):
+        with self.server(watch=True) as first:
+            batch = self.batch(first, TOTAL, DUE)
+            first("grai_submit", **batch)
+            original = self.card.read_bytes()
+            (self.root / ".graiignore").write_text("Extra.java\n")
+            paused = first("index_status")
+            self.assertTrue(paused["policy_changed"] and not paused["watching"])
+            first("grai_index", confirm=True, reject=True)
+            self.assertEqual(self.card.read_bytes(), original)
+            with self.server(watch=True) as second:
+                status = second("index_status")
+                self.assertEqual(status["files"], 1)
+                self.assertEqual(status["enrichment"]["completed"], 2)
+                self.assertEqual(status["enrichment"]["links"], 1)
+                self.assertFalse(second("grai_tasks", symbol=TOTAL)["tasks"])
+                first("grai_submit", reject=True, **batch)
+
     def test_peer_approval_never_expands_an_existing_selection(self):
         ignore = self.root / ".graiignore"
         ignore.write_text("Extra.java\n")
@@ -375,7 +405,7 @@ class Enrichment(unittest.TestCase):
             first("grai_submit", **batch)
             hit, = second("search", query="payable")["results"]
             self.assertEqual(hit["symbol"], TOTAL)
-            second("grai_submit", **dict(other, host="claude"))
+            second("grai_submit", **dict(other, host="claude", model="claude-haiku-5-5"))
             hit, = first("search", query="deadline")["results"]
             self.assertEqual(hit["symbol"], DUE)
             page = first("grai_tasks")

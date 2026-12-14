@@ -5,7 +5,7 @@ description: Use GRAI for Java source search, declarations, callers, paths and i
 
 # Explore Java code
 
-Use `grai_projects` to match the intended repository by full path. Verify it with `index_status` using its exact `project_id`. For a request comparing several projects, query each ID separately and label evidence by project. Do not assume edges between separate graphs. Verify the full `project_path` matches the user's requested project or current workspace. A server can be shared across chats. If no project is active or the wrong one is selected, offer `$grai:analyze` for the intended folder. If the user already requested indexing or switching, follow the analyze skill. Never rely on stale results or silently query another project.
+Use `grai_projects` to match the intended repository by full path. Verify it with `index_status` using its exact `project_id`. For a request comparing several projects, query each ID separately and label evidence by project. Do not assume edges between separate graphs. Verify the full `project_path` matches the user's requested project or current workspace. Keep a primary checkout explicitly chosen from a worktree for this conversation, even when the chat directory differs. A server can be shared across chats. If no project is active or the wrong one is selected, offer `$grai:analyze` for the intended folder. If the user already requested indexing or switching, follow the analyze skill. Never rely on stale results or silently query another project.
 
 Include the verified `project_id` with every graph request. If the server reports a changed selection, stop, recheck status and verify the intended directory. Discard old IDs, cursors and source evidence after switching.
 
