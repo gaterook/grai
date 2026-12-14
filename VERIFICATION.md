@@ -1,0 +1,83 @@
+# GRAI Java pilot verification
+
+## Decision
+
+Use this build to locate declarations, inspect references, follow small call chains and identify tests to review. A matching path is a useful starting point when each hop has a file, line, source hash and resolution label. Absence of a path is weak evidence. The measured coverage below is insufficient to approve a change, select the only tests to run or claim all implementations have been found. Inspect the underlying source and run the project's normal checks.
+
+## Implementation choices
+
+1. **Local authority.** A native Rust process owns at most one active project, checks exclusions and the private receipt, publishes maps and exposes CLI and stdio MCP. Fixed read-only mode has eight tools. The two desktop packages expose eleven, including selection, refresh and close. A new process starts idle. Desktop selection requires local approval. An operator can separately preauthorize specific directory identities for a headless launch. Graph calls are scoped to a fresh selection ID. Switching drops the previous worker and prevents reuse of old IDs and cursors.
+2. **Java analysis.** The process passes UTF-8 source bytes to a separate JVM. Up to five workers by default parse independent batches. One common javac task attributes declarations and references to keep cross-file types consistent. It uses only the supplied sources and JDK platform APIs. No target classpath, Maven or Gradle execution, code generation or annotation processing is required. The runtime does not execute indexed Java. External dependencies can be unresolved.
+3. **Evidence.** File-scoped IDs include declaration kind and signature. An ID can change on rename. Each site has its own position, operation and resolution. Field reads/writes, constructors, references and calls stay distinct. Inferred and ambiguous edges remain distinguishable. Method references and possible interface implementations are not evidence of observed runtime calls. An implicit record accessor points to the record component.
+4. **Persistence.** A single SQLite image contains normalized lookup tables, the current serialized graph, an optional prior graph and contentless FTS5 terms. Text search indexes names, paths, summaries and prefixes of the declaration bodies (180 characters for types, 1,800 otherwise). It cannot replace an unrestricted source-text search. Rust verifies the image before deserialization. The server caches by database digest, so an A → B → A sequence cannot reuse the wrong comparison graph.
+5. **Freshness.** Hashing the files themselves works with and without Git. It avoids invoking project hooks or trusting an unchanged timestamp. Changed snapshots pay for a fresh graph to catch downstream binding changes. Independent card writes run in the same bounded worker pool and only changed cards are written. A cooperative lock serializes writers. A source rescan precedes publication. The reader verifies the receipt after traversal and rechecks the requested file for source excerpts. New edits can always arrive after verification.
+6. **Operating limits.** The desktop worker uses a 2 GiB heap limit, an isolated process environment and a five-minute request watchdog. Commands are serialized within a server. Long refreshes can delay other queries. Limits include 2 MiB per input file, 128 MiB total eligible bytes, 50,000 files, 32 MiB per card, a 768 MiB SQLite image and a 16 MiB integrity receipt. These are refusal thresholds. Memory use includes both the native process and the JVM and can exceed the size of the index several times. Projects over 3,000 eligible compilation units or 20 million Java characters can fall back to syntax-only navigation earlier than these thresholds. Select a module if attribution matters.
+
+## Reproducing the checks
+
+Run from the GRAI repository root. The corpus check copies this checkout's Java implementation and test sources into a disposable project. It needs no Git history or external source repository. The synthetic tests generate their own projects. All integration tests use isolated homes and workspaces under `target/`.
+
+```sh
+./build.sh
+python3 tests/navigation.py
+python3 tests/updates.py
+python3 tests/sessions.py
+python3 tests/workspace.py
+python3 tests/host_roots.py
+python3 tests/corpus.py
+python3 tests/scale.py
+python3 tests/scale.py --files 3001
+python3 packaging/check.py --codex
+```
+
+[INSTALL.md](INSTALL.md) gives the additional MCPB validator command. With rustfmt and Clippy installed, run `cargo fmt --check` and `cargo clippy --release --all-targets --locked -- -D warnings` from the repository root. The build already runs Maven tests and Cargo release tests. No target project compilation or cloud model request enters the measurements.
+
+## Observations on macOS arm64
+
+The GRAI 0.2.1 check used Rust 1.100.1, Maven 3.8.1 on JDK 21, a JDK 26 runtime, Codex CLI 0.173.0 and MCPB 2.1.2. Durations are individual local samples. Disk conditions, concurrent processes and JDK warm-up affect them.
+
+| Check | Observed result |
+| --- | --- |
+| Analyzer and graph queries | 21 JUnit tests passed. Coverage includes overloads, references, inheritance, generated accessors, invalid syntax, duplicate declarations, UTF-8 offsets, ambiguity and previous snapshots. |
+| Native checks | Four Rust unit tests passed, including simulated chooser results, cancellation, invalid paths and a directory replacement during approval. The macOS script compiled with osacompile. Formatting and strict Clippy checks passed. |
+| Selection lifecycle | Six stdio cases cover exact grants, fixed mode, swapped directories, stale selection IDs, cursors, simultaneous sessions, prompt discovery, failed switches, close and watcher shutdown. |
+| Current directory | Eight workspace cases cover selection from the root and a subdirectory, a nested checkout, a separate Git directory, explicit selection outside Git, standalone startup, exact grants, invalid inputs and preservation of the active project on failure. |
+| MCP workspace discovery | Three tests cover local roots, ambiguous or invalid responses, explicit overrides, cancellation, root changes and timeouts. |
+| Shop navigation | Seven query tools, evidence, CLI parity, expired cursors, verified source chunk assembly and identical ranking on fresh 5/1/5-worker builds. The expected result ranked first on 8 of 10 fixed questions and in the first three on all 10. |
+| Filesystem and Git | Seven integration cases cover changes with preserved timestamp and size, checkout, move/delete, stale reads, policy changes, renewed approval, writer contention, edited cards, invalid bytes, links, tampered database, directory replacement, profile restrictions, map export and A → B → A cache invalidation. |
+| Client packaging | Installed the portable marketplace in an isolated Codex profile. Verified onboarding and analysis skills and actual MCP calls via the app server. Validated and extracted the Claude MCPB archive and launched the bundled server. The original launch settings started idle and refused unconfirmed writes. Separate launches with two explicitly allowed test folders exercised discovery from a repository's source subdirectory, indexing, switching, evidence, automatic refresh, exclusion changes, watch opt-out and close. Native dialogs and model behavior were outside the automated run. |
+
+### GRAI Java corpus
+
+The five-worker run on 12 implementation and two test files produced 14 Markdown source maps, 10 navigation indexes, 467 symbols and 3,291 reference sites. The first run took 0.963 s. An unchanged repeat took 0.035 s and wrote zero maps. The test verified source hashes, UTF-8 spans and line numbers, target and candidate membership, relation endpoints and counts in the status report.
+
+Two known paths were resolved and checked against their source text. The path from `JavaAnalyzer.analyze` through `JavaAnalyzer.scan` to `JavaFacts.overrides` uses lines 107 and 140 in [JavaAnalyzer.java](src/main/java/com/grai/JavaAnalyzer.java). The call from `Queries.source` to `Queries.sha256` is on line 283 in [Queries.java](src/main/java/com/grai/Queries.java).
+
+| Resolution | All sites | Method calls |
+| --- | ---: | ---: |
+| Resolved to indexed declaration | 1,198 | 390 |
+| Inferred | 451 | 422 |
+| External | 1,098 | 1,001 |
+| Unresolved | 544 | 516 |
+| Total | 3,291 | 2,329 |
+
+Of the 516 unresolved calls, 261 occur in tests and 255 in implementation sources. The pass reported `java_attribution_errors` and `static_analysis_only`. Third-party dependencies were outside the analysis classpath. The two verified paths are positive controls. The counts alone cannot establish the correctness of inferred edges.
+
+### Synthetic scaling check
+
+Each file declares one class with one static method. Each class after the first calls its predecessor. The test changes only the first method body, queries while stale, synchronizes and rechecks a live MCP session. The unchanged repeat verifies the maps. Warm timings use 20 identical incoming-reference requests including working-tree verification. The 95th percentile uses nearest rank.
+
+| Files | First index | Unchanged | One edit | Warm p50 / p95 | Observed edges |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 1,000 | 5.502 s | 0.179 s | 0.924 s | 54.2 / 56.1 ms | 999 resolved |
+| 3,001 | 16.333 s | 1.122 s | 2.447 s | 248.1 / 306.8 ms | 3,000 inferred, syntax-only |
+
+Both edits wrote two maps, the modified source card and the root index. A change to an API or to a caller can legitimately update additional cards. The syntax-only run illustrates the cost of the current semantic cutoff. Large generated projects with many overloads or long methods may behave differently.
+
+## Remaining validation and risks
+
+- Before treating the graph as an IDE substitute, compare against independently verified Java bindings with pinned dependencies. The pilot has no trusted SCIP import, project-specific classpath integration, Spring runtime wiring or Lombok expansion. Reflection, proxies, generated code, duplicate module declarations and callbacks can defeat static navigation.
+- The tool works on the saved working tree. It has no separate staged view or arbitrary Git history query. Rehashing sources and validating the database on each query trades latency for stale-result detection. Large repositories need a measured, invalidation-safe file cache and a dependency-aware incremental Java resolver.
+- Testers used isolated local client processes. GUI installation, organization policies, signing and notarization, human approval wording and real model behavior remain unverified. The extension is an unsigned local development package. Keep it private.
+- No live agent productivity comparison was performed. Before claiming token or time savings, run matched tasks using ordinary source search, Markdown navigation and MCP with the same model and limits. Blindly score correctness, verified citations, missed callers, test selection, elapsed time and model tokens. Track model results separately from retrieval rankings.
+- This delivery covers the local Java pilot. Optional model-generated descriptions, vector search, automated CI uploads, team services, deep history, a full YAML configuration language, the extended CLI evaluation and billing commands and the two-million-line target are outside the verified scope.

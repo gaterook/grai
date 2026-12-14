@@ -1,0 +1,22 @@
+{
+  "name": "grai",
+  "version": "0.2.1",
+  "description": "Analyze a Java project from chat, follow call paths and switch repositories without reinstalling.",
+  "author": { "name": "GRAI" },
+  "skills": "./skills/",
+  "extensions": { "com.openai": { "onboardingSkill": "./skills/setup/SKILL.md" } },
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "GRAI",
+    "shortDescription": "Explore Java declarations, calls, paths and tests.",
+    "longDescription": "Run $grai:analyze to index the Git repository containing your current folder. You can also give an explicit project path. Approve the folder in macOS to build and maintain local Markdown maps. Use $grai:explore for source-backed answers.",
+    "category": "Developer Tools",
+    "capabilities": ["Read", "Write"],
+    "defaultPrompt": [
+      "$grai:analyze Analyze the Java project in this workspace.",
+      "$grai:explore Which Java entry points and tests are indexed?",
+      "Use GRAI to close the active project and stop watching it in this session."
+    ],
+    "brandColor": "#00796E"
+  }
+}

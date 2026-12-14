@@ -1,2 +1,7 @@
-ai/
+/ai/
 .idea
+.DS_Store
+/target/
+/dist/
+.grai/
+__pycache__/

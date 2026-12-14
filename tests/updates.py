@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Exercise publication, authorization, Git transitions and active MCP sessions on disk."""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from urllib.parse import unquote
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = ROOT / "target/grai"
+FILE = "src/main/java/shop/Basket.java"
+CARD = ".grai/src/" + FILE + ".grai"
+
+
+class Updates(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="updates-", dir=ROOT / "target")
+        self.addCleanup(scratch.cleanup)
+        self.base = Path(scratch.name)
+        self.project = self.base / "Java demo"
+        shutil.copytree(ROOT / "examples/shop/src", self.project / "src")
+        self.home = self.base / "home"
+        self.home.mkdir(mode=0o700)
+        self.env = dict(HOME=str(self.home), TMPDIR=str(self.base), PATH=os.environ["PATH"],
+                        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, LANG="en_US.UTF-8")
+        self.args = [BIN, "--repo", self.project]
+        self.source = self.project / FILE
+        self.card = self.project / CARD
+        self.db = self.project / ".grai/index.db"
+
+    def run_cli(self, *args, fail=False):
+        r = subprocess.run([*self.args, *args], env=self.env, capture_output=True, text=True, timeout=45)
+        if fail:
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            return r.stderr or r.stdout
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=Test",
+             "-c", "user.email=test@example.invalid", *args],
+            cwd=self.project, env=self.env, text=True, timeout=10)
+
+    def server(self, *flags):
+        p = subprocess.Popen([*self.args, "serve", *flags], env=self.env, text=True,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        def stop():
+            p.stdin.close()
+            try:
+                self.assertEqual(p.wait(timeout=10), 0)
+            finally:
+                p.stdout.close()
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+        self.addCleanup(stop)
+
+        def rpc(method, params, notify=False):
+            req = dict(jsonrpc="2.0", method=method, params=params)
+            if not notify:
+                req["id"] = 1
+            p.stdin.write(json.dumps(req) + "\n")
+            p.stdin.flush()
+            if notify:
+                return
+            self.assertTrue(select.select([p.stdout], [], [], 30)[0], "MCP timeout")
+            response = json.loads(p.stdout.readline())
+            return response.get("result", response.get("error"))
+
+        def call(tool, **args):
+            return rpc("tools/call", {"name": tool, "arguments": args})["structuredContent"]
+        return call, rpc
+
+    def test_git_checkout_dirty_file_and_rename(self):
+        self.git("init", "-q", "-b", "initial")
+        self.git("add", ".")
+        self.git("commit", "-qm", "Initial fixture")
+        initial = self.run_cli("index")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        before = self.card.stat().st_mtime_ns
+        stable = self.run_cli("sync")
+        self.assertEqual(stable["maps_written"], 0)
+        self.assertEqual(before, self.card.stat().st_mtime_ns)
+        self.git("switch", "-qc", "feature")
+        old = self.source.stat()
+        self.source.write_bytes(self.source.read_bytes().replace(b"void buy", b"void pay"))
+        os.utime(self.source, ns=(old.st_atime_ns, old.st_mtime_ns))
+        self.assertEqual(self.run_cli("status")["changes"]["modified"], 1)
+        self.run_cli("check", fail=True)
+        self.assertIn("source_changed", self.run_cli("query", "outline", fail=True))
+        change = self.run_cli("sync")
+        self.assertEqual(change["previous"], initial["snapshot"])
+        self.assertIn("#pay(", self.card.read_text())
+        # Git can reuse its cached stat for the deliberately identical size and
+        # mtime above. Give the separate checkout test a normal saved edit.
+        os.utime(self.source, None)
+        self.git("add", FILE)
+        self.assertIn("void pay", self.git("show", ":" + FILE))
+        self.git("commit", "-qm", "Rename operation")
+        self.assertTrue(self.run_cli("sync")["unchanged"])
+        self.git("switch", "-q", "initial")
+        self.assertEqual(self.run_cli("sync")["snapshot"], initial["snapshot"])
+        self.assertIn("#buy(", self.card.read_text())
+        new_path = self.project / "module # [1] /Basket.java"
+        new_path.parent.mkdir()
+        self.source.rename(new_path)
+        self.assertEqual(self.run_cli("sync")["changes"], {"added": 1, "modified": 0, "removed": 1})
+        changed = self.project / ".grai/src/module # [1] /Basket.java.grai"
+        self.assertFalse(self.card.exists())
+        self.assertTrue(changed.exists())
+        for index in (self.project / ".grai").rglob("_index.grai"):
+            for url in re.findall(r"\]\(([^)]+)\)", index.read_text()):
+                self.assertTrue((index.parent / unquote(url)).is_file(), url)
+        new_path.unlink()
+        self.assertGreater(self.run_cli("sync")["maps_removed"], 0)
+        self.assertFalse(changed.exists())
+        self.assertEqual(self.run_cli("check")["files"], 4)
+        self.assertFalse(list((self.project / "src").rglob("*.grai")))
+
+    def test_watch_approval_changes_and_revocation(self):
+        call, rpc = self.server("--setup", "--watch")
+        self.assertIn("2026-07-28", rpc("server/discover", {})["supportedVersions"])
+        self.assertEqual(rpc("tools/list", {"_meta": {"io.modelcontextprotocol/protocolVersion": "bad"}})["code"], -32022)
+        rpc("tools/call", {"name": "grai_index", "arguments": {"confirm": True}}, notify=True)
+        self.assertIn("error", call("grai_index", confirm=False))
+        self.assertIn("error", call("grai_index", confirm=True, repo="/"))
+        self.assertFalse(call("index_status")["indexed"])
+        self.assertFalse(self.db.parent.exists())
+        self.assertTrue(call("grai_index", confirm=True)["watching"])
+        self.source.write_bytes(self.source.read_bytes().replace(b"void buy", b"void pay"))
+        deadline = time.monotonic() + 20
+        while "#pay(" not in self.card.read_text() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertIn("#pay(", self.card.read_text())
+        self.assertFalse(call("index_status")["stale"])
+        (self.project / ".graiignore").write_text(FILE + "\n")
+        time.sleep(5.7)
+        status = call("index_status")
+        self.assertTrue(status["stale"] and status["policy_changed"] and not status["watching"])
+        self.assertTrue(self.card.exists())
+        self.assertIn("error", call("outline"))
+        self.assertIsNone(call("grai_index", confirm=True)["previous"])
+        self.assertFalse(self.card.exists())
+        self.assertFalse(self.run_cli("index")["watching"])
+        self.assertFalse(call("index_status")["watching"])
+
+    def test_exclusions_and_private_inputs(self):
+        (self.project / "src/.gitignore").write_text("Ignored.java\n")
+        (self.project / ".graiignore").write_text("Excluded.java\n")
+        for f in ["src/Ignored.java", "Excluded.java", "keys/Unsafe.java", "target/Generated.java"]:
+            path = self.project / f
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("class Omitted {}")
+        (self.project / "Secret.java").write_text('class Private { String password = "fixtureValue"; }')
+        (self.project / "Large.java").write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+        outside = self.base / "Outside.java"
+        outside.write_text("class CannotRead {}")
+        (self.project / "Linked.java").symlink_to(outside)
+        os.link(outside, self.project / "Hard.java")
+        result = self.run_cli("init")
+        self.assertEqual((result["files"], result["skipped"]), (5, 4))
+        self.assertIn("some_files_skipped", result["limitations"])
+        data = self.db.read_bytes()
+        for name in (b"fixtureValue", b"CannotRead", b"Omitted"):
+            self.assertNotIn(name, data)
+        self.assertEqual(len(list((self.project / ".grai/src").rglob("*.grai"))), 5)
+        self.assertEqual(self.db.stat().st_mode & 0o777, 0o600)
+        (self.project / "Large.java").unlink()
+        self.assertTrue(self.run_cli("status")["stale"])
+        self.assertIsNone(self.run_cli("sync")["previous"])
+
+    def test_conflict_lock_integrity_and_recovery(self):
+        self.run_cli("index")
+        with (self.project / ".grai/write.lock").open("r+b") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertIn("in progress", self.run_cli("index", fail=True))
+        self.card.write_text("Handwritten\n")
+        self.assertIn("conflict", self.run_cli("sync", fail=True))
+        self.run_cli("check", fail=True)
+        self.assertEqual(self.card.read_text(), "Handwritten\n")
+        self.card.rename(self.base / "keep.md")
+        self.assertEqual(self.run_cli("sync")["maps_written"], 1)
+        call, _ = self.server()
+        self.assertIn("results", call("outline"))
+        self.db.write_bytes(b"untrusted database")
+        self.assertIn("error", call("outline"))
+        self.assertIn("error", call("grai_index", confirm=True))
+        self.assertFalse(self.run_cli("status")["indexed"])
+        self.run_cli("index", fail=True)
+        self.run_cli("rebuild")
+        self.assertTrue(self.run_cli("check")["indexed"])
+        copy = self.base / "replacement"
+        shutil.copytree(self.project, copy)
+        self.project.rename(self.base / "old")
+        copy.rename(self.project)
+        self.assertIn("error", call("outline"))
+        self.assertFalse(self.run_cli("status")["indexed"])
+
+    def test_profile_export_and_markdown_links(self):
+        self.assertEqual(self.run_cli("init", "--dry-run")["files"], 5)
+        self.assertFalse(self.db.parent.exists())
+        first = self.run_cli("index", "--structure")
+        self.assertIn("L12#1", self.card.read_text())
+        ref = self.project / ".grai/src/src/main/java/shop/OrderManager.java.grai"
+        self.assertIn("### Referenced by", ref.read_text())
+        self.assertIn("shop.Basket#buy(shop.Order)", ref.read_text())
+        self.assertIn("inferred", (self.card.parent / "Checkout.java.grai").read_text())
+        for path in self.db.parent.rglob("*.grai"):
+            for url in re.findall(r"\]\(([^)]+)\)", path.read_text()):
+                target = (path.parent / unquote(url)).resolve()
+                self.assertTrue(target.is_relative_to(self.project) and target.is_file(), url)
+        self.card.unlink()
+        self.assertEqual(self.run_cli("export", "--markdown")["maps_written"], 1)
+        self.assertEqual(self.run_cli("check")["snapshot"], first["snapshot"])
+        profile = self.db.parent / "config.yaml"
+        profile.write_text(json.dumps({"version": 1, "exclude": ["src/test/"]}))
+        self.assertTrue(self.run_cli("status")["policy_changed"])
+        self.run_cli("export", "--markdown", fail=True)
+        renewed = self.run_cli("sync")
+        self.assertEqual(renewed["files"], 4)
+        self.assertIsNone(renewed["previous"])
+        profile.write_text(json.dumps({"version": 1, "exclude": [], "exec": "forbidden"}))
+        self.run_cli("index", fail=True)
+
+    def test_symlinked_mirror_and_invalid_input(self):
+        outside = self.base / "outside"
+        outside.mkdir()
+        (self.project / ".grai").symlink_to(outside)
+        self.run_cli("index", fail=True)
+        self.assertFalse(list(outside.iterdir()))
+        (self.project / ".grai").unlink()
+        self.run_cli("index", "--threads", "33", fail=True)
+        self.assertFalse(self.db.parent.exists())
+        self.source.write_bytes(b"\xff")
+        self.run_cli("index", fail=True)
+        self.assertFalse(self.db.exists())
+
+    def test_reload_previous_even_when_head_is_unchanged(self):
+        a = self.run_cli("index")
+        call, _ = self.server()
+        self.assertIn("results", call("outline"))
+        old = self.source.read_bytes()
+        self.source.write_bytes(old.replace(b"void buy", b"void pay"))
+        b = self.run_cli("sync")
+        self.source.write_bytes(old)
+        self.assertEqual(self.run_cli("sync")["snapshot"], a["snapshot"])
+        result = call("impact", base="previous", max_tokens=8000)
+        self.assertEqual(result["base"], b["snapshot"])
+        self.assertEqual(result["changed_file_count"], 1)
+        self.run_cli("rebuild")
+        self.assertEqual(call("impact", base="previous")["error"], "missing_base")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
