@@ -13,8 +13,8 @@ import sys
 import tempfile
 
 REPOSITORY = "https://github.com/gaterook/grai.git"
-REVISION = "5dd644bebd46e45d399e7f90c5d94cbbc927ceba"
-VERSION = "0.3.6"
+REVISION = "ed1c498d420cc9920a1bd3205fa67b59301c614b"
+VERSION = "0.3.7"
 PREVIOUS_PINS = {
     "0.2.1": "c6151a33785838323507b9130765270e23573f11",
     "0.3.0": "3bfb3fed2cd1be25d916a917bcdedc348b8ae339",
@@ -23,6 +23,7 @@ PREVIOUS_PINS = {
     "0.3.3": "49d299f70241a5a34864a84243b4d53bb6ad6451",
     "0.3.4": "621cf4df39b451dbb325ca0853e39f1ac6275a76",
     "0.3.5": "cfd4deec5d644c8e1c9ba3ac2365d7b6b1c0186d",
+    "0.3.6": "5dd644bebd46e45d399e7f90c5d94cbbc927ceba",
 }
 MARKET = "grai-local"
 PLUGIN = "grai@grai-local"

@@ -234,7 +234,7 @@ class CodexInstallation(Fixture):
         self.unrelated = '[plugins."example@other"]\nenabled = false\n'
         self.config.write_text(self.unrelated)
 
-    def previous(self, version="0.3.5"):
+    def previous(self, version="0.3.6"):
         # Simulate the old package metadata with a local test runtime. Never run
         # the prior executable or obtain a release from the network.
         self.prepare_profile()
@@ -340,6 +340,9 @@ class CodexInstallation(Fixture):
 
     def test_upgrade_from_034_preserves_the_original_server_path(self):
         self.check_upgrade_path("0.3.4")
+
+    def test_upgrade_from_035_preserves_the_original_server_path(self):
+        self.check_upgrade_path("0.3.5")
 
     def test_upgrade_rejects_a_redirected_managed_manifest(self):
         old = self.previous()
