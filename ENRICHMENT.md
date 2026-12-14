@@ -25,6 +25,18 @@ Use one confirmed model ID for all drafts and corrections in a batch. Keep the c
 
 The assistant follows this policy through its host's controls. For example, [Claude Code can show the running subagent's model](https://code.claude.com/docs/en/sub-agents). Claude Desktop capabilities can differ. An MCP server cannot choose a subscription model or independently verify what the host ran. The recorded model is client-reported provenance.
 
+## Activity in the progress view
+
+On an interactive server, request `grai_tasks` with `generating: true` when dispatching a real batch to workers. Omit this option for previews. The next `index_status` for that selection includes `ai_active_ms` while the batch is active. The signal lives in this server process and expires after 90 seconds of silence. If a worker missed the read window, the coordinator can request the same IDs again and distribute fresh tokens. This replaces all previous tokens for that selection. A matching submission clears it. If the coordinator pauses or cancels a batch, call `grai_tasks` with only `project_id` and `end_batch` set to the batch ID. This leaves saved descriptions and the queue unchanged.
+
+## Compact batches
+
+For an interactive run, send `{"project_id":"<ID>","generating":true,"compact":true,"workers":3,"limit":25}` to `grai_tasks`. Dispatch this page immediately to the available workers. Keep one batch in flight per selection. Submit it before requesting another page. Use the returned pending count to track the queue. Avoid listing every pending page or running Git diagnostics during generation.
+
+Set `workers` to the available capacity from one to five. Omit it to skip grouping. Each entry in `assignments` has an opaque token and its task refs. Pass each worker only its token, the project ID and writing rules in a native worker request. Its one permitted read is `grai_tasks` with exactly `{"project_id":"<ID>","assignment":"<token>"}`. Reads recheck the selection, policy, source, assigned identifiers and fingerprints. The server accepts these in-memory tokens for up to 90 seconds. Reads do not renew them. The coordinator verifies all drafts and performs the only submission. If workers lack the shared MCP session, supply just their assigned evidence inline. No temporary files or chat history access are required. These scoped reads do not sandbox other tools provided by a host.
+
+For each compact item, return its 12-character `ref` with `facts`, `purpose` and `unknown`. The server restores the original ID and fingerprint from the latest assignment in that selection, then validates the full batch against the current source. Never mix short references and full identifiers. A new assignment, a refresh, an explicit cancellation or a new selection invalidates earlier references. The timeout for the spinner does not discard a valid draft. Normal previews, fixed servers and CLI requests keep the full format below.
+
 ## Batch contract
 
 Call `grai_projects` and check the intended absolute path. Pass its `project_id` to `index_status` and then `grai_tasks`. For a small example, filter with `symbol: "shop.Basket#buy(shop.Order)"` on the included [shop project](examples/shop/src/main/java/shop/Basket.java).

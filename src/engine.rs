@@ -38,13 +38,42 @@ enum Publication<'a> {
     },
 }
 
+// Task reads and queries share one immutable decoded image. Loading the
+// corresponding Java graph is deferred until a query actually needs it.
+struct ActiveStore {
+    store: Store,
+    java_loaded: bool,
+}
+
+impl ActiveStore {
+    fn verified(previous: Option<Self>, bytes: Vec<u8>, receipt: &Receipt) -> Result<Self> {
+        if let Some(active) = previous
+            && active.store.digest == receipt.db
+        {
+            ensure!(
+                digest(&bytes) == receipt.db,
+                "Index changed. Check local state and rebuild"
+            );
+            ensure!(
+                active.store.current.id == receipt.snapshot,
+                "Wrong graph version"
+            );
+            return Ok(active);
+        }
+        Ok(Self {
+            store: Store::decode(bytes, receipt)?,
+            java_loaded: false,
+        })
+    }
+}
+
 pub struct Engine {
     root: Root,
     trust: Trust,
     pool: ThreadPool,
     threads: usize,
     worker: Option<Worker>,
-    active: Option<Store>,
+    active: Option<ActiveStore>,
     pub selection: Option<String>,
     approved_policy: Option<String>,
     pub setup: bool,
@@ -608,7 +637,8 @@ impl Engine {
             scan.id == receipt.source(),
             "Source changed. Refresh before requesting new tasks"
         );
-        let mut state = Store::read(&self.trust, &receipt)?;
+        let mut active = self.take_store(&receipt)?;
+        let state = &mut active.store;
         let scope = self.scope()?;
         if !write {
             let mut tasks = enrich::tasks(&scan, &state.current, args, Some(&scope))?;
@@ -620,6 +650,7 @@ impl Engine {
             );
             self.root.verify()?;
             tasks["enrichment"] = enrich::status(&state.current);
+            self.active = Some(active);
             return Ok(tasks);
         }
         let previous = enrich::status(&state.current);
@@ -642,10 +673,7 @@ impl Engine {
             self.publish(
                 &receipt,
                 &scan,
-                Publication::Batch {
-                    state: &mut state,
-                    ids: &ids,
-                },
+                Publication::Batch { state, ids: &ids },
                 &mut progress,
             )?
             .0
@@ -659,8 +687,18 @@ impl Engine {
         ))
     }
 
-    fn load(&mut self, receipt: &Receipt, scan: &Scan) -> Result<()> {
-        let store = Store::read(&self.trust, receipt)?;
+    // Reopen and authenticate the private image on every use. Only successful
+    // reads return it to the cache. Failed or unpublished writes cannot leak.
+    fn take_store(&mut self, receipt: &Receipt) -> Result<ActiveStore> {
+        let previous = self.active.take();
+        let bytes = self
+            .trust
+            .database()?
+            .context("Missing private index.db. Analyze the project to recreate it")?;
+        ActiveStore::verified(previous, bytes, receipt)
+    }
+
+    fn load(&mut self, store: &Store, scan: &Scan) -> Result<()> {
         let msg = Load {
             op: "load",
             current: &store.current,
@@ -668,7 +706,6 @@ impl Engine {
             files: &scan.files,
         };
         let _: Value = self.worker()?.request(&msg)?;
-        self.active = Some(store);
         Ok(())
     }
     pub fn call(&mut self, tool: &str, args: &Value) -> Result<Value> {
@@ -709,16 +746,12 @@ impl Engine {
                 json!({"error":"source_changed","stale":true,"next":"Wait for watch or request an approved sync. Check index_status."}),
             );
         }
-        if self.active.as_ref().is_none_or(|s| s.digest != receipt.db) {
-            self.load(&receipt, &scan)?;
-        } else {
-            let bytes = self.trust.database()?.context("Missing database")?;
-            ensure!(
-                digest(bytes) == receipt.db,
-                "Index changed. Check local state and rebuild"
-            );
+        let mut active = self.take_store(&receipt)?;
+        let store = &active.store;
+        if !active.java_loaded {
+            self.load(store, &scan)?;
+            active.java_loaded = true;
         }
-        let store = self.active.as_ref().context("Graph unavailable")?;
         let hits = if tool == "search" {
             let q = args["query"].as_str().context("Expected query string")?;
             ensure!(q.len() <= 4096, "Query too long");
@@ -747,6 +780,7 @@ impl Engine {
         if enriched && result.get("error").is_none() {
             result["freshness"] = json!({"descriptions":"mixed"});
         }
+        self.active = Some(active);
         Ok(result)
     }
 }
@@ -812,4 +846,51 @@ fn changes(base: &Snapshot, scan: &Scan) -> Value {
         .filter(|(p, h)| base.hashes.get(*p).is_some_and(|old| old != *h))
         .count();
     json!({"added":added,"modified":modified,"removed":removed})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_tasks_recheck_bytes_and_invalidate_java_on_a_new_image() -> Result<()> {
+        let scan = Scan {
+            files: vec![],
+            hashes: Default::default(),
+            id: "same-source".into(),
+            skipped: 0,
+            policy: "test".into(),
+            language: "en".into(),
+        };
+        let mut graph: Snapshot = serde_json::from_value(json!({
+            "id":scan.id, "hashes":{},
+            "analysis":{"symbols":[],"sites":[],"relations":[],"limitations":[]}
+        }))?;
+        let image = Store::image(&scan, &graph, None)?;
+        let mut receipt = Receipt {
+            db: digest(&image),
+            snapshot: graph.id.clone(),
+            ..Receipt::default()
+        };
+        let mut cached = ActiveStore::verified(None, image.clone(), &receipt)?;
+        assert!(!cached.java_loaded);
+        cached.java_loaded = true;
+        let warm = ActiveStore::verified(Some(cached), image.clone(), &receipt)?;
+        assert!(warm.java_loaded);
+        let mut changed = image.clone();
+        changed[0] ^= 1;
+        assert!(ActiveStore::verified(Some(warm), changed, &receipt).is_err());
+
+        let mut cached = ActiveStore::verified(None, image, &receipt)?;
+        cached.java_loaded = true;
+        graph.analysis.limitations.push("changed".into());
+        let replacement = Store::image(&scan, &graph, None)?;
+        receipt.db = digest(&replacement);
+        let fresh = ActiveStore::verified(Some(cached), replacement.clone(), &receipt)?;
+        assert!(!fresh.java_loaded);
+        assert_eq!(fresh.store.current.analysis.limitations, ["changed"]);
+        receipt.snapshot = "wrong-snapshot".into();
+        assert!(ActiveStore::verified(Some(fresh), replacement, &receipt).is_err());
+        Ok(())
+    }
 }

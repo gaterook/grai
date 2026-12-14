@@ -18,7 +18,11 @@ header span,footer,time,small,p{font-size:12px;color:var(--sub)}
 svg{color:var(--green)}
 section{margin-top:16px;padding:16px;border:1px solid var(--line);border-radius:13px;--accent:var(--green)}
 section+section{--accent:var(--blue);margin-top:10px}
-h2{font-size:15px;font-weight:600;margin:0}
+h2{display:flex;align-items:center;gap:9px;font-size:15px;font-weight:600;margin:0}
+.spinner{width:15px;height:15px;flex:none;border:2px solid var(--track);border-top-color:var(--accent);border-right-color:var(--accent);border-radius:50%;animation:spin .8s linear infinite}
+.spinner[hidden]{display:none}
+@keyframes spin{to{transform:rotate(1turn)}}
+@media(prefers-reduced-motion:reduce){.spinner{animation:none}}
 b{font-size:14px;color:var(--accent)}
 output{display:block;font-weight:650;letter-spacing:-.03em;font-size:clamp(21px,4.3vw,28px);line-height:1.2;margin:12px 0}
 output span{color:var(--sub);font-size:16px;font-weight:500;letter-spacing:0}
@@ -38,13 +42,13 @@ button:disabled{opacity:.6;cursor:default}
 <main>
 <header><strong><svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6v12m0-6h6l6-6m-6 6 6 6"/><g fill="currentColor"><circle cx="6" cy="5" r="2"/><circle cx="18" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="19" r="2"/></g></svg>GRAI <span>Java workspace</span></strong><time id="time"></time></header>
 <section>
-<div class="row"><h2>Code analysis</h2><b id="state">Waiting</b></div>
+<div class="row"><h2>Code analysis <span class="spinner" id="codeSpinner" role="img" aria-label="Analyzing code" hidden></span></h2><b id="state">Waiting</b></div>
 <output id="count">—</output>
 <progress id="analysis" aria-label="Index publication stages" max="6" value="0"></progress>
 <p id="details" aria-live="polite">Waiting for an approved project.</p>
 </section>
 <section>
-<div class="row"><h2>AI descriptions</h2><b id="ratio">—</b></div>
+<div class="row"><h2>AI descriptions <span class="spinner" id="aiSpinner" role="img" aria-label="Processing descriptions" hidden></span></h2><b id="ratio">—</b></div>
 <output id="saved">—</output>
 <progress id="coverage" aria-label="Confirmed descriptions" max="1" value="0"></progress>
 <p id="notes">Counts update after each verified batch.</p>
@@ -63,6 +67,13 @@ function count(id, n, label) {
   suffix.textContent = ' ' + label;
   el(id).replaceChildren(num(n), suffix);
 }
+let activityTimer;
+function activity(stage, lifetime) {
+  clearTimeout(activityTimer);
+  el('codeSpinner').hidden = stage !== 'code';
+  el('aiSpinner').hidden = stage !== 'ai';
+  if (stage && lifetime) activityTimer = setTimeout(() => activity(), lifetime);
+}
 function render(data) {
   const saved = data.enrichment;
   const syntax = data.syntax_only || (Array.isArray(data.limitations) &&
@@ -71,6 +82,17 @@ function render(data) {
   const ready = data.indexed === true || Number.isSafeInteger(data.accepted) || data.batch === true;
   const pending = data.step !== undefined && !data.indexed && !failed;
   const stale = data.stale || data.policy_changed;
+  // A pending queue, a watcher and a status poll are all idle states.
+  activity();
+  if (!failed && !stale) {
+    if (local && pending && Number.isSafeInteger(data.updated)) {
+      const age = Date.now() - data.updated * 1000;
+      if (age >= 0 && age < 90_000) activity(data.batch ? 'ai' : 'code', 90_000 - age);
+    } else if (!local && data.indexed === true && saved?.pending > 0 &&
+               Number.isSafeInteger(data.ai_active_ms) && data.ai_active_ms > 0 && data.ai_active_ms <= 90_000) {
+      activity('ai', data.ai_active_ms);
+    }
+  }
   const state = failed ? 'Stopped' : stale ? 'Refresh needed' : pending && !data.batch ? 'In progress' :
       syntax ? 'Syntax only' : ready ? 'Indexed' : 'Waiting';
   text('state', state);
@@ -117,6 +139,7 @@ function send(value) {
 }
 function notify(method, params) { send({method, params}); }
 function dispose() {
+  activity();
   closed = true;
   clearTimeout(timer);
   clearTimeout(request?.timeout);
@@ -227,6 +250,7 @@ if (local) {
       if (msg.method === 'ui/notifications/tool-result') return result(msg.params);
       el('refresh').hidden = true;
       el('analysis').removeAttribute('value');
+      activity(msg.params?.arguments?.confirm === false ? undefined : 'code');
       text('state','Working');
       text('details','Waiting for the local operation to finish.');
     } else if (msg.method === 'ui/notifications/tool-cancelled') unavailable();
@@ -240,6 +264,6 @@ if (local) {
     }
   });
   send({method:'ui/initialize',id:1,params:{protocolVersion:'2026-01-26',
-    appInfo:{name:'GRAI progress',version:'0.3.2'},appCapabilities:{}}});
+    appInfo:{name:'GRAI progress',version:'0.3.3'},appCapabilities:{}}});
 }
 </script></body></html>

@@ -153,6 +153,55 @@ class Progress(unittest.TestCase):
         self.assertFalse((self.home / ".grai").exists())
         self.assertFalse((self.first / ".grai").exists())
 
+    def test_activity_requires_explicit_live_work_in_the_selected_project(self):
+        one, two = [self.call("grai_analyze", path=str(root), confirm=True)["project_id"]
+                    for root in (self.first, self.second)]
+
+        def active(project=one):
+            status = self.call("index_status", project_id=project)
+            return status.get("ai_active_ms", 0)
+
+        self.assertFalse(active())
+        preview = self.call("grai_tasks", project_id=one, symbol=METHOD)
+        self.assertTrue(preview["tasks"])
+        self.assertFalse(active())
+        self.call("grai_tasks", project_id=one, generating="yes", reject=True)
+        self.call("grai_tasks", project_id=one, symbol="missing", generating=True)
+        self.assertFalse(active())
+        page = self.call("grai_tasks", project_id=one, symbol=METHOD, generating=True)
+        self.assertEqual(preview["batch"], page["batch"])
+        remaining = active()
+        self.assertTrue(0 < remaining <= 90_000)
+        self.assertFalse(active(two))
+        self.call("grai_tasks", project_id=one, end_batch="0" * 64)
+        self.call("grai_tasks", project_id=one, end_batch=page["batch"], limit=5, reject=True)
+        self.assertTrue(0 < active() <= remaining)
+        stopped = self.call("grai_tasks", project_id=one, end_batch=page["batch"])
+        self.assertEqual(stopped["tasks"], [])
+        self.assertFalse(active())
+        self.assertEqual(self.call("grai_tasks", project_id=one, symbol=METHOD)["tasks"], preview["tasks"])
+        page = self.call("grai_tasks", project_id=one, symbol=METHOD, generating=True)
+        self.assertTrue(active())
+        self.call("grai_submit", project_id=one, **submission(page))
+        self.assertFalse(active())
+        self.assertGreater(self.call("index_status", project_id=one)["enrichment"]["pending"], 0)
+        self.call("grai_tasks", project_id=one, generating=True)
+        self.assertTrue(active())
+        self.call("grai_index", project_id=one, confirm=True)
+        self.assertFalse(active())
+        self.call("grai_tasks", project_id=one, generating=True)
+        (self.first / "Extra.java").write_text("class Extra {}")
+        self.assertFalse(active())
+
+    def test_invalid_submission_clears_drafting_indicator(self):
+        project = self.call("grai_analyze", path=str(self.first), confirm=True)["project_id"]
+        page = self.call("grai_tasks", project_id=project, symbol=METHOD, generating=True)
+        self.assertGreater(self.call("index_status", project_id=project)["ai_active_ms"], 0)
+        batch = submission(page)
+        batch["items"][0]["fingerprint"] = "0" * 64
+        self.call("grai_submit", project_id=project, reject=True, **batch)
+        self.assertNotIn("ai_active_ms", self.call("index_status", project_id=project))
+
     def test_tokens_private_reports_and_enrichment(self):
         index = self.call("grai_analyze", path=str(self.first), confirm=True, token="analysis-one")
         path, html = self.report(index)

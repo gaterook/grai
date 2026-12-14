@@ -147,6 +147,145 @@ class Enrichment(unittest.TestCase):
         paths = [self.db, self.backup, self.receipt, *(self.root / ".grai").rglob("*.grai")]
         return {p: p.read_bytes() for p in paths if p.is_file()}
 
+    def test_compact_drafts_preserve_evidence_scope_and_atomicity(self):
+        with self.server() as call:
+            full = self.batch(call, TOTAL, DUE)
+            ids = [i["id"] for i in full["items"]]
+            call("grai_tasks", ids=ids, compact=True, reject=True)
+            page = call("grai_tasks", ids=ids, compact=True, generating=True)
+            self.assertEqual(page["batch"], full["batch"])
+            refs = {}
+            for t in page["tasks"]:
+                self.assertRegex(t["ref"], r"^[0-9a-f]{12}$")
+                self.assertNotIn("fingerprint", t)
+                self.assertIn("source", t)
+                refs[t["id"]] = t["ref"]
+            items = [dict(ref=refs[i["id"]], facts=i["facts"], purpose=None, unknown=[])
+                     for i in full["items"]]
+            self.assertLess(len(json.dumps(items)), len(json.dumps(full["items"])))
+            packet = dict(full, items=items)
+            before = self.artifacts()
+            for change in (dict(items=items[:1]), dict(items=items[:1]*2),
+                           dict(items=[dict(items[0], ref="0"*12), items[1]]),
+                           dict(items=[items[0], full["items"][1]]),
+                           dict(items=[dict(items[0], id=ids[0]), items[1]]),
+                           dict(items=[dict(items[0], facts=[dict(text="Invalid", lines=[9000])]), items[1]]),
+                           dict(snapshot="0"*64), dict(batch="0"*64)):
+                call("grai_submit", reject=True, **dict(packet, **change))
+                self.assertEqual(self.artifacts(), before)
+            call("grai_tasks", symbol=RATE)
+            accepted = call("grai_submit", **packet)
+            self.assertEqual(accepted["accepted"], 2)
+            self.assertEqual(accepted["enrichment"]["links"], 1)
+            self.assertEqual(call("grai_submit", **packet)["accepted"], 0)
+            self.assertIn(REASON, self.card.read_text())
+            call("grai_tasks", generating=True, compact=True)
+            call("grai_submit", reject=True, **packet)
+
+    def test_compact_drafts_expire_on_cancel_and_cannot_cross_sessions(self):
+        with self.server() as first, self.server() as second:
+            full = self.batch(first, TOTAL)
+            def assignment(call):
+                page = call("grai_tasks", symbol=TOTAL, generating=True, compact=True)
+                return dict(full, batch=page["batch"], items=[
+                    dict(ref=page["tasks"][0]["ref"], facts=full["items"][0]["facts"],
+                         purpose=None, unknown=[])])
+            left, right = assignment(first), assignment(second)
+            second("grai_submit", reject=True, **dict(left, batch=right["batch"]))
+            first("grai_tasks", end_batch=left["batch"])
+            first("grai_submit", reject=True, **left)
+            self.source.write_text(SOURCE.replace("return 12", "return 22"))
+            second("grai_submit", reject=True, **right)
+            self.assertNotIn(REASON, self.card.read_text())
+
+    def test_worker_assignments_partition_the_page_and_only_return_scoped_evidence(self):
+        with self.server() as call:
+            before = self.artifacts()
+            progress = self.db.with_name("progress.html")
+            saved = progress.read_bytes()
+            for workers in (1, 3, 5):
+                page = call("grai_tasks", generating=True, compact=True, workers=workers, limit=25)
+                tasks = {task["ref"]: task for task in page["tasks"]}
+                self.assertEqual(len(tasks), len(page["tasks"]))
+                self.assertEqual(len(tasks), 6)
+                groups = page["assignments"]
+                self.assertEqual(len(groups), workers)
+                self.assertEqual(len({group["assignment"] for group in groups}), workers)
+                self.assertCountEqual([ref for group in groups for ref in group["refs"]], tasks.keys())
+                for group in groups:
+                    self.assertRegex(group["assignment"], r"^[0-9a-f]{32}$")
+                    self.assertTrue(group["refs"])
+                    result = call("grai_tasks", assignment=group["assignment"])
+                    self.assertEqual(result["language"], page["language"])
+                    self.assertEqual(set(result), {"tasks", "language"})
+                    self.assertCountEqual([t["ref"] for t in result["tasks"]], group["refs"])
+                    for task in result["tasks"]:
+                        self.assertRegex(task["ref"], r"^[0-9a-f]{12}$")
+                        self.assertFalse({"id", "fingerprint", "source_sha256"} & task.keys())
+                        self.assertFalse(any("target_id" in link for link in task["links"]))
+                        original = tasks[task["ref"]]
+                        for key in ("signature", "source", "start_line", "end_line", "links"):
+                            self.assertEqual(task[key], original[key])
+            self.assertEqual(self.artifacts(), before)
+            self.assertEqual(progress.read_bytes(), saved)
+
+    def test_worker_assignment_rejects_extra_arguments_and_foreign_sessions(self):
+        with self.server() as first, self.server() as second:
+            before = self.artifacts()
+            for workers in (0, 6, True, 1.5, "2", None):
+                first("grai_tasks", generating=True, compact=True, workers=workers, reject=True)
+            for options in ({}, dict(generating=True), dict(compact=True), dict(generating=True, compact=False)):
+                first("grai_tasks", workers=2, reject=True, **options)
+            page = first("grai_tasks", generating=True, compact=True, workers=2, limit=25)
+            token = page["assignments"][0]["assignment"]
+            second("grai_tasks", generating=True, compact=True, workers=2, limit=25)
+            second("grai_tasks", assignment=token, reject=True)
+            first("grai_tasks", scoped=False, assignment=token, reject=True)
+            for assignment in ("", "0" * 32, token + "0", None):
+                first("grai_tasks", assignment=assignment, reject=True)
+            for key, value in dict(limit=25, file=FILE, symbol=TOTAL, ids=[page["tasks"][0]["id"]],
+                                   after=page["tasks"][0]["id"], generating=True, compact=True,
+                                   workers=1, end_batch=page["batch"], unexpected=True).items():
+                with self.subTest(key=key):
+                    first("grai_tasks", assignment=token, reject=True, **{key: value})
+            self.assertTrue(first("grai_tasks", assignment=token)["tasks"])
+            self.assertEqual(self.artifacts(), before)
+
+    def test_worker_assignments_expire_on_replacement_cancellation_and_source_changes(self):
+        with self.server() as call:
+            before = self.artifacts()
+            params = dict(generating=True, compact=True, workers=1, limit=25)
+            page = call("grai_tasks", symbol=TOTAL, **params)
+            replaced = page["assignments"][0]["assignment"]
+            next_page = call("grai_tasks", symbol=DUE, **params)
+            call("grai_tasks", assignment=replaced, reject=True)
+            cancelled = next_page["assignments"][0]["assignment"]
+            self.assertTrue(call("grai_tasks", assignment=cancelled)["tasks"])
+            call("grai_tasks", end_batch=next_page["batch"])
+            call("grai_tasks", assignment=cancelled, reject=True)
+            page = call("grai_tasks", symbol=TOTAL, **params)
+            stale = page["assignments"][0]["assignment"]
+            self.source.write_text(SOURCE.replace("return 12", "return 22"))
+            call("grai_tasks", assignment=stale, reject=True)
+            self.assertEqual(self.artifacts(), before)
+
+    def test_worker_reads_end_after_submit_while_the_coordinator_can_retry(self):
+        with self.server() as call:
+            page = call("grai_tasks", symbol=TOTAL, generating=True, compact=True, workers=5, limit=25)
+            group, = page["assignments"]
+            token = group["assignment"]
+            task, = call("grai_tasks", assignment=token)["tasks"]
+            draft = dict(ref=task["ref"], purpose=None, unknown=[],
+                         facts=[dict(text=SUMMARY, lines=[task["start_line"]]),
+                                dict(text=REASON, sites=[task["links"][0]["site_id"]])])
+            packet = dict(batch=page["batch"], snapshot=page["snapshot"], language=page["language"],
+                          items=[draft], host="codex", model="gpt-6-luna", confirm=True)
+            self.assertEqual(call("grai_submit", **packet)["accepted"], 1)
+            saved = self.artifacts()
+            call("grai_tasks", assignment=token, reject=True)
+            self.assertEqual(call("grai_submit", **packet)["accepted"], 0)
+            self.assertEqual(self.artifacts(), saved)
+
     def test_workers_require_current_small_family_and_declared_host(self):
         with self.server() as call:
             batch = self.batch(call, TOTAL)

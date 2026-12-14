@@ -148,6 +148,23 @@ def exercise(repo, home, env):
         assert task["id"] == hit["id"] and task["source_sha256"] == symbol["source_sha256"]
         assert task["fingerprint"] and task["source"] == source[slice(*symbol["span"])].decode()
         assert [link["target_id"] for link in task["links"]] == ([edge["target_id"]] if resolved else [])
+        # Exercise a full coordinator page and separate worker reads without
+        # submitting synthetic descriptions or changing the coverage.
+        start = perf_counter()
+        grouped = query("grai_tasks", generating=True, compact=True, workers=5, limit=25)
+        assert len(grouped["assignments"]) == min(5, len(grouped["tasks"]))
+        assigned = []
+        for group in grouped["assignments"]:
+            reply = call("grai_tasks", project_id=handle, assignment=group["assignment"])
+            assert set(reply) == {"language", "tasks"}
+            assert [t["ref"] for t in reply["tasks"]] == group["refs"]
+            assigned.extend((t["ref"], t["source"]) for t in reply["tasks"])
+        assert assigned == [(t["ref"], t["source"]) for t in grouped["tasks"]]
+        elapsed["dispatch_and_reads"] = round((perf_counter() - start) * 1000)
+        metrics["assigned_tasks"] = len(assigned)
+        call("grai_tasks", project_id=handle, end_batch=grouped["batch"])
+        idle = query("index_status")
+        assert "ai_active_ms" not in idle and idle["enrichment"] == status["enrichment"]
         metrics.update({k: status[k] for k in ("version", "snapshot", "source_bytes", "threads", "files",
                        "skipped", "symbols", "sites", "resolution", "limitations", "enrichment")})
         metrics.update(analysis="syntax_only" if syntax else "attributed", elapsed_ms=elapsed,

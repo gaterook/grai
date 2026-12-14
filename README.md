@@ -1,6 +1,6 @@
 # GRAI for Java
 
-GRAI 0.3.2 helps Codex and Claude find Java declarations, trace callers and identify tests worth running. The **Rust MCP server** handles selection, storage, full-text search, description jobs and validation. A local Java worker parses sources, resolves references and answers graph queries. Keep a JDK installed for navigation as well as indexing. It stores a searchable graph under `~/.grai/db/` and Markdown maps in `.grai/src/`. Your signed-in assistant can add descriptions with source references. GRAI needs no separate account or model API key.
+GRAI 0.3.3 helps Codex and Claude find Java declarations, trace callers and identify tests worth running. The **Rust MCP server** handles selection, storage, full-text search, description jobs and validation. A local Java worker parses sources, resolves references and answers graph queries. Keep a JDK installed for navigation as well as indexing. It stores a searchable graph under `~/.grai/db/` and Markdown maps in `.grai/src/`. Your signed-in assistant can add descriptions with source references. GRAI needs no separate account or model API key.
 
 ## Install
 
@@ -64,7 +64,7 @@ Open a Codex chat in a Java repository and send **`$grai:analyze`**. Verify the 
 
 ### Follow progress
 
-The MCP app shows two indicators. Code analysis reports scanning, compiler work, SQLite preparation and publication. AI coverage counts only verified descriptions saved by the assistant, with pending tasks and explained calls shown separately. On [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) clients, analysis opens a progress view. Neither `index_status` nor `grai_submit` opens another one. If the host supports widget tool calls, the visible view checks the selected project every 12 seconds while descriptions remain pending. It pauses after 30 minutes without progress. Use **Refresh** to resume. Other clients can use the private page below. Hosts that send a progress token also receive stage notifications during each write.
+The MCP app shows two indicators. Code analysis reports scanning, compiler work, SQLite preparation and publication. AI coverage counts only verified descriptions saved by the assistant, with pending tasks and explained calls shown separately. On [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) clients, analysis opens a progress view. A small spinner marks the active stage. An unfinished queue, a status refresh and a running file watcher do not indicate active analysis. Neither `index_status` nor `grai_submit` opens another view. If the host supports widget tool calls, the visible view checks the selected project every 12 seconds while descriptions remain pending. It pauses after 30 minutes without progress. Use **Refresh** to resume. Other clients can use the private page below. Hosts that send a progress token also receive stage notifications during each write.
 
 For a browser view, run `grai progress --text` in the repository or `grai progress /absolute/path --text` for an explicit directory. Open the printed HTML file after indexing starts. This private page refreshes from disk while work is pending. It requires no local port. Check the update time and use `index_status` to verify freshness. A waiting queue consumes no model time.
 

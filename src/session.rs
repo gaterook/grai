@@ -3,9 +3,11 @@ use crate::{engine::Engine, files::Root, mcp, worker::Worker, workspace};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::Read,
     path::{Component, Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 const MAX_PROJECTS: usize = 5;
@@ -25,9 +27,151 @@ pub fn checkout_choice(path: &Path, grants: &[Root]) -> Result<Option<Value>> {
     })))
 }
 
+// Keep the latest assignment per selection. Only opaque identifiers live
+// here, never source text or generated drafts. A retry uses the same binding.
+struct Draft {
+    batch: String,
+    snapshot: String,
+    until: Instant,
+    refs: BTreeMap<String, (String, String)>,
+    groups: BTreeMap<String, Vec<String>>,
+}
+
+impl Draft {
+    fn start(page: &mut Value, compact: bool, workers: usize) -> Result<Self> {
+        let batch = page["batch"].as_str().context("Missing batch")?.to_owned();
+        let snapshot = page["snapshot"]
+            .as_str()
+            .context("Missing snapshot")?
+            .to_owned();
+        let mut refs = BTreeMap::new();
+        if compact {
+            for task in page["tasks"].as_array_mut().context("Missing tasks")? {
+                let id = task["id"].as_str().context("Missing task ID")?.to_owned();
+                let fingerprint = task["fingerprint"]
+                    .as_str()
+                    .context("Missing fingerprint")?
+                    .to_owned();
+                let key =
+                    crate::files::digest(format!("{batch}/{id}/{fingerprint}"))[..12].to_owned();
+                ensure!(
+                    refs.insert(key.clone(), (id, fingerprint)).is_none(),
+                    "Duplicate task reference"
+                );
+                Self::compact(task, &key, false)?;
+            }
+        }
+        let mut groups = BTreeMap::new();
+        if workers > 0 {
+            let tasks = page["tasks"].as_array().context("Missing tasks")?;
+            let count = workers.min(tasks.len());
+            let mut assignments = Vec::with_capacity(count);
+            for i in 0..count {
+                let group = &tasks[i * tasks.len() / count..(i + 1) * tasks.len() / count];
+                let keys = group
+                    .iter()
+                    .map(|t| {
+                        t["ref"]
+                            .as_str()
+                            .map(String::from)
+                            .context("Missing task reference")
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let token = random_id()?;
+                assignments.push(json!({"assignment":token, "refs":keys}));
+                groups.insert(token, keys);
+            }
+            page["assignments"] = json!(assignments);
+        }
+        Ok(Self {
+            batch,
+            snapshot,
+            until: Instant::now() + Duration::from_secs(90),
+            refs,
+            groups,
+        })
+    }
+
+    fn compact(task: &mut Value, key: &str, worker: bool) -> Result<()> {
+        let row = task.as_object_mut().context("Invalid assigned task")?;
+        row.insert("ref".into(), json!(key));
+        if worker {
+            row.remove("id");
+            row.remove("source_sha256");
+        }
+        for field in ["fingerprint", "start_byte", "end_byte"] {
+            row.remove(field);
+        }
+        for link in row["links"].as_array_mut().context("Missing links")? {
+            let site = link.as_object_mut().context("Invalid link")?;
+            site.remove("target_id");
+            site.remove("start_byte");
+            site.remove("end_byte");
+        }
+        Ok(())
+    }
+
+    // Workers receive no filesystem paths outside their own evidence and
+    // cannot extend the signal by polling. Recheck the live graph and policy.
+    fn assigned(&self, engine: &mut Engine, token: &str) -> Result<Value> {
+        let keys = self
+            .groups
+            .get(token)
+            .filter(|_| Instant::now() < self.until)
+            .context("Unknown or expired assignment. Return to the coordinator")?;
+        let ids: Vec<_> = keys.iter().map(|k| &self.refs[k].0).collect();
+        let page = engine.call("grai_tasks", &json!({"ids":ids, "limit":keys.len()}))?;
+        let mut tasks = page["tasks"].as_array().context("Missing tasks")?.clone();
+        ensure!(
+            self.snapshot == page["snapshot"]
+                && tasks.len() == keys.len()
+                && Instant::now() < self.until,
+            "Assignment changed. Return to the coordinator"
+        );
+        for (task, key) in tasks.iter_mut().zip(keys) {
+            let (id, fingerprint) = &self.refs[key];
+            ensure!(
+                task["id"] == *id && task["fingerprint"] == *fingerprint,
+                "Assignment changed. Return to the coordinator"
+            );
+            Self::compact(task, key, true)?;
+        }
+        Ok(json!({"tasks":tasks,"language":page["language"]}))
+    }
+
+    // Restore the original evidence keys before the ordinary validator
+    // recomputes the complete batch, snapshot and declaration fingerprints.
+    fn expand(&self, args: &mut Value) -> Result<()> {
+        ensure!(
+            args["batch"] == self.batch && args["snapshot"] == self.snapshot,
+            "Stale assignment. Request tasks again"
+        );
+        let items = args["items"].as_array_mut().context("Missing items")?;
+        ensure!(
+            items.len() == self.refs.len(),
+            "Return the entire compact batch"
+        );
+        for item in items {
+            let row = item.as_object_mut().context("Invalid task item")?;
+            ensure!(
+                !row.contains_key("id") && !row.contains_key("fingerprint"),
+                "Use ref alone for compact assignments"
+            );
+            let (id, fingerprint) = row
+                .remove("ref")
+                .and_then(|key| self.refs.get(key.as_str()?))
+                .context("Unknown task reference. Request tasks again")?;
+            row.insert("id".into(), json!(id));
+            row.insert("fingerprint".into(), json!(fingerprint));
+        }
+        Ok(())
+    }
+}
+
 struct Project {
     handle: String,
     engine: Engine,
+    draft: Option<Draft>,
 }
 
 impl Project {
@@ -46,7 +190,27 @@ impl Project {
     }
 
     fn status(&self) -> Result<Value> {
-        Ok(self.identify(self.engine.status(false)?))
+        let mut status = self.identify(self.engine.status(false)?);
+        if let Some(draft) = &self.draft
+            && status["indexed"] == true
+            && status["snapshot"] == draft.snapshot
+            && status["stale"] == false
+            && status["watch_error"] == false
+            && status["policy_changed"] == false
+            && (!self.engine.watch || status["watch_approved"] == true)
+            && status["enrichment"]["pending"]
+                .as_u64()
+                .is_some_and(|n| n > 0)
+        {
+            let remaining = draft
+                .until
+                .saturating_duration_since(Instant::now())
+                .as_millis();
+            if remaining > 0 {
+                status["ai_active_ms"] = json!(remaining as u64);
+            }
+        }
+        Ok(status)
     }
 }
 
@@ -73,6 +237,7 @@ impl Session {
             projects: vec![Project {
                 handle: String::new(),
                 engine,
+                draft: None,
             }],
             schemas: None,
         }
@@ -249,14 +414,12 @@ impl Session {
             "Five projects already open. Use grai_close for a project before adding another"
         );
         // Always rotate the selection, including A -> B -> A and across processes.
-        let mut token = [0u8; 16];
-        File::open("/dev/urandom")?.read_exact(&mut token)?;
-        let handle = format!("{:032x}", u128::from_be_bytes(token));
+        let handle = random_id()?;
         let mut candidate = Engine::from_root(root, self.threads, true, self.watch)?;
         candidate.selection = Some(handle.clone());
         let mut indexed = candidate.index(false, true)?;
         indexed["next"] = json!(
-            "For semantic analysis use grai_tasks and submit grounded results with grai_submit in this session. No key required. Skip this step for structure only."
+            "For semantic analysis immediately dispatch one grai_tasks page with generating=true, compact=true and workers=1..5 and submit grounded results with grai_submit in this session. No key required. Skip this step for structure only."
         );
         // A rejected selection or failed analysis leaves the previous engine untouched.
         self.projects
@@ -268,6 +431,7 @@ impl Session {
         let project = Project {
             handle,
             engine: candidate,
+            draft: None,
         };
         let response = project.identify(indexed);
         self.projects.push(project);
@@ -322,10 +486,82 @@ impl Session {
             }
         }
         let project = &mut self.projects[idx];
-        let engine = &mut project.engine;
-        if name == "grai_submit" {
-            crate::enrich::worker_model(&args)?;
+        let mut generating = false;
+        let mut compact = false;
+        let mut workers = 0;
+        if interactive && name == "grai_tasks" {
+            let fields = args.as_object_mut().context("Expected task arguments")?;
+            if let Some(value) = fields.get("assignment") {
+                ensure!(
+                    fields.len() == 1,
+                    "Use only the assigned token and project_id"
+                );
+                let token = value.as_str().context("Invalid worker assignment")?;
+                let draft = project
+                    .draft
+                    .as_ref()
+                    .context("Missing worker assignment")?;
+                return draft.assigned(&mut project.engine, token);
+            }
+            if let Some(batch) = fields.get("end_batch") {
+                ensure!(
+                    fields.len() == 1
+                        && batch.as_str().is_some_and(
+                            |s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                        ),
+                    "Expected only an assigned end_batch ID"
+                );
+                if project
+                    .draft
+                    .as_ref()
+                    .is_some_and(|draft| batch == &draft.batch)
+                {
+                    project.draft = None;
+                }
+                return Ok(project.identify(json!({"tasks":[]})));
+            }
+            if let Some(value) = fields.remove("generating") {
+                generating = value
+                    .as_bool()
+                    .context("Expected a boolean generating flag")?;
+            }
+            if let Some(value) = fields.remove("compact") {
+                compact = value.as_bool().context("Expected a boolean compact flag")?;
+                ensure!(
+                    !compact || generating,
+                    "Compact assignments require generating=true"
+                );
+            }
+            if let Some(value) = fields.remove("workers") {
+                workers = value
+                    .as_u64()
+                    .filter(|n| compact && (1..=5).contains(n))
+                    .context("Use one to five workers with a compact assignment")?
+                    as usize;
+            }
         }
+        if name == "grai_index" {
+            project.draft = None;
+        }
+        if name == "grai_submit" {
+            if let Some(draft) = &mut project.draft
+                && args["batch"] == draft.batch
+            {
+                draft.until = Instant::now();
+            }
+            crate::enrich::worker_model(&args)?;
+            if args["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|i| i.get("ref").is_some()))
+            {
+                project
+                    .draft
+                    .as_ref()
+                    .context("Expired compact assignment. Request tasks again")?
+                    .expand(&mut args)?;
+            }
+        }
+        let engine = &mut project.engine;
         let answer = if interactive && name == "grai_index" {
             ensure!(
                 args == json!({"confirm":true}),
@@ -344,10 +580,24 @@ impl Session {
             engine.forget();
         }
         if interactive && matches!(name, "grai_index" | "grai_tasks" | "grai_submit") {
-            return Ok(project.identify(answer?));
+            let mut value = answer?;
+            if generating
+                && value["tasks"]
+                    .as_array()
+                    .is_some_and(|tasks| !tasks.is_empty())
+            {
+                project.draft = Some(Draft::start(&mut value, compact, workers)?);
+            }
+            return Ok(project.identify(value));
         }
         answer
     }
+}
+
+fn random_id() -> Result<String> {
+    let mut token = [0u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut token)?;
+    Ok(format!("{:032x}", u128::from_be_bytes(token)))
 }
 
 fn check_path(path: &Path) -> Result<()> {

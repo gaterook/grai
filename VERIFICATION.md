@@ -43,6 +43,12 @@ python3 packaging/check.py --codex
 
 [INSTALL.md](INSTALL.md) gives the additional MCPB validator command. With rustfmt and Clippy installed, run `cargo fmt --check` and `cargo clippy --release --all-targets --locked -- -D warnings` from the repository root. The build already runs Maven tests and Cargo release tests. No target project compilation or cloud model request enters the measurements.
 
+## Activity and worker handoff in 0.3.3
+
+- The MCP tests exercise compact batches, filtered evidence, cancellation, retries and stale input. They check partitions of up to five groups, invalid tokens, cross-session reads and the original full submission format. These tests drive the server directly. They do not measure model generation or require a subscription.
+- Widget tests use a controlled clock for activity expiration. A sandboxed Chrome iframe also exercised code analysis, an idle queue, active drafting, reduced motion, a narrow dark layout and cancellation. A desktop host must deliver the tool events and support widget refresh for live updates.
+- The Spring check requests a compact page, reads the groups through the worker interface, compares each reference and source excerpt with the coordinator page and ends the batch. It verifies that pending and completed counts are unchanged.
+
 ## Shared maps and worktrees in 0.3.2
 
 - Two independent local Git clones committed and merged Java and Markdown changes. A clean home recovered a description and its call rationale from a committed source card. Another checkout pulled a map-only commit and refreshed search without changing the Java snapshot. The checks cover modified prose, recalculated checksums with invalid line evidence, changed callees and policy renewal.

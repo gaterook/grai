@@ -18,8 +18,9 @@ const snapshot = (completed, changes = {}) => ({
 function widget(capabilities = {serverTools: {}}) {
   let now = 0, serial = 0, intersect;
   const timers = new Map(), listeners = {}, messages = [], calls = [];
-  const elements = Object.fromEntries([...html.matchAll(/id="(\w+)"/g)].map(([, id]) => [id, {
-    classList: {toggle() {}}, removeAttribute() {},
+  const elements = Object.fromEntries([...html.matchAll(/<[^>]*\bid="(\w+)"[^>]*>/g)].map(([tag, id]) => [id, {
+    hidden: /\shidden(?=[\s=>])/.test(tag),
+    classList: {toggle() {}}, removeAttribute() {}, setAttribute() {},
     replaceChildren(n, suffix) { this.textContent = n + suffix.textContent; }
   }]));
   const listen = (event, fn) => { listeners[event] = fn; };
@@ -67,20 +68,96 @@ function widget(capabilities = {serverTools: {}}) {
   return {
     tick, timers, calls, messages, send, elements, visible, listeners,
     hide(value) { document.hidden = value; listeners.visibilitychange(); },
+    start() { send({method:'ui/notifications/tool-input', params:{arguments:{path:'/example', confirm:true}}}); },
     update(data) { send({method:'ui/notifications/tool-result', params:{structuredContent:data}}); },
     reply(data, id = calls.at(-1)) { send({id, result:{structuredContent:data}}); }
   };
 }
 
+function expectSpinner(app, active = null) {
+  assert.equal(app.elements.codeSpinner.hidden, active !== 'code', 'Code analysis spinner visibility');
+  assert.equal(app.elements.aiSpinner.hidden, active !== 'ai', 'AI descriptions spinner visibility');
+}
+
+test('analysis spinner ends with the result, cancellation, error or checkout selection', () => {
+  for (const end of [
+    app => app.update(snapshot(0, {watching:true})),
+    app => app.update({selection_required:true, indexed:false}),
+    app => app.send({method:'ui/notifications/tool-cancelled'}),
+    app => app.send({method:'ui/notifications/tool-result', params:{isError:true}}),
+    app => app.send({method:'ui/resource-teardown', id:44})
+  ]) {
+    const app = widget();
+    expectSpinner(app);
+    app.start();
+    expectSpinner(app, 'code');
+    end(app);
+    expectSpinner(app);
+  }
+});
+
+test('only healthy, live description activity enables the AI spinner', () => {
+  for (const changes of [
+    {watching:true}, {batch:true, accepted:1},
+    ...[{indexed:false}, {policy_changed:true}, {watch_error:true}, {failed:true},
+        {error:'Interrupted'}, {stale:true}].map(flag => ({...flag, ai_active_ms:90_000})),
+    ...[0, -1, 5.5, '5000', 90_001].map(ai_active_ms => ({ai_active_ms}))
+  ]) {
+    const app = widget();
+    app.update(snapshot(2, {ai_active_ms:90_000}));
+    expectSpinner(app, 'ai');
+    app.update(snapshot(3, changes));
+    expectSpinner(app);
+  }
+  const app = widget();
+  app.update(snapshot(9, {ai_active_ms:60_000}));
+  expectSpinner(app, 'ai');
+  app.tick(interval);
+  app.reply(snapshot(10, {ai_active_ms:48_000}));
+  expectSpinner(app);
+  assert.equal(app.timers.size, 0);
+});
+
+test('a new analysis replaces AI activity and ignores the previous status request', () => {
+  const app = widget();
+  app.update(snapshot(3, {ai_active_ms:20_000}));
+  app.tick(interval);
+  expectSpinner(app, 'ai');
+  app.start();
+  expectSpinner(app, 'code');
+  app.reply(snapshot(4, {ai_active_ms:20_000}));
+  app.tick(9_000);
+  expectSpinner(app, 'code');
+  app.update(snapshot(4));
+  expectSpinner(app);
+});
+
+test('a renewed AI deadline replaces the prior one and expires even without another reply', () => {
+  const app = widget();
+  app.update(snapshot(2));
+  app.tick(interval);
+  app.reply(snapshot(2, {ai_active_ms:15_000}));
+  expectSpinner(app, 'ai');
+  app.tick(interval);
+  app.reply(snapshot(2, {ai_active_ms:16_000}));
+  app.tick(15_999);
+  expectSpinner(app, 'ai');
+  app.tick(1);
+  expectSpinner(app);
+  assert.equal(app.elements.saved.textContent, '2 of 10 saved');
+});
+
 test('poll only while pending, serialize automatic and manual refreshes', () => {
   const app = widget();
   app.update(snapshot(1));
+  expectSpinner(app);
   assert.equal(app.elements.refresh.hidden, false);
   app.tick(interval - 1);
   assert.equal(app.calls.length, 0);
   app.tick(1);
   assert.equal(app.calls.length, 1);
   assert.equal(app.elements.refresh.disabled, true);
+  expectSpinner(app);
   app.elements.refresh.onclick();
   app.tick(interval * 2);
   assert.equal(app.calls.length, 1);
@@ -89,6 +166,7 @@ test('poll only while pending, serialize automatic and manual refreshes', () => 
   assert.equal(app.elements.refresh.disabled, false);
   app.elements.refresh.onclick();
   assert.equal(app.calls.length, 2);
+  expectSpinner(app);
   app.reply(snapshot(10));
   app.tick(60_000);
   assert.equal(app.calls.length, 2);
@@ -148,8 +226,9 @@ test('ignore forged replies and obsolete reads, stop on mismatched project', () 
   app.tick(interval);
   app.reply(snapshot(2), id);
   assert.equal(app.elements.ratio.textContent, '70%');
-  app.reply(snapshot(10, {project_id:'0'.repeat(32)}));
+  app.reply(snapshot(8, {project_id:'0'.repeat(32), ai_active_ms:90_000}));
   assert.equal(app.elements.state.textContent, 'Stopped');
+  expectSpinner(app);
   assert.equal(app.elements.ratio.textContent, '70%');
   assert.equal(app.timers.size, 0);
 });
@@ -163,9 +242,11 @@ test('teardown, cancellation, timeout, page exit and RPC errors stop all reads',
     app => app.send({id:app.calls[0], error:{code:-32000, message:'Disconnected'}})
   ]) {
     const app = widget();
-    app.update(snapshot(2));
+    app.update(snapshot(2, {ai_active_ms:90_000}));
     app.tick(interval);
+    expectSpinner(app, 'ai');
     end(app);
+    expectSpinner(app);
     app.reply(snapshot(10));
     app.hide(false);
     app.tick(60_000);
