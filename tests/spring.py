@@ -167,6 +167,19 @@ def exercise(repo, home, env):
         elapsed["dispatch_and_reads"] = round((perf_counter() - start) * 1000)
         metrics["assigned_tasks"] = len(assigned)
         call("grai_tasks", project_id=handle, end_batch=grouped["batch"])
+        # A larger run exposes only opaque initial assignments to the coordinator.
+        run = query("grai_tasks", generating=True, compact=True, direct=True,
+                    workers=5, run_limit=100, host="codex", model="gpt-6-luna")
+        assert "tasks" not in run and "source" not in run
+        assert run["assigned"] == 100 and len(run["assignments"]) == 5 and run["queued_groups"] >= 15
+        assert all(set(g) == {"assignment", "count"} and 1 <= g["count"] <= 5 for g in run["assignments"])
+        group = run["assignments"][0]
+        first = call("grai_tasks", project_id=handle, assignment=group["assignment"])
+        assert first["writing_rules"] and len(first["tasks"]) == group["count"]
+        assert all("ref" in t and "source" in t for t in first["tasks"])
+        metrics["direct_run"] = dict(assigned=run["assigned"], queued=run["queued_groups"],
+                                     coordinator_bytes=len(json.dumps(run, separators=(",", ":")).encode()))
+        call("grai_tasks", project_id=handle, end_batch=run["batch"])
         idle = query("index_status")
         assert "ai_active_ms" not in idle and idle["enrichment"] == status["enrichment"]
         metrics.update({k: status[k] for k in ("version", "snapshot", "source_bytes", "threads", "files",

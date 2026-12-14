@@ -1,3 +1,5 @@
+mod behavior;
+mod embedding;
 mod engine;
 mod enrich;
 mod eval;
@@ -57,8 +59,14 @@ enum Action {
     Search { query: String },
     /// Find likely edit locations with callers, dependencies and related tests.
     Locate {
-        /// Describe the change or name an indexed declaration.
+        /// Describe the desired behavior or name an indexed declaration.
         query: String,
+        /// Search saved descriptions only, search code or choose automatically.
+        #[arg(long, value_parser = ["auto", "behavior", "code"], default_value = "auto")]
+        mode: String,
+        /// Add a short paraphrase in the description language. Repeat up to three times.
+        #[arg(long, value_name = "TEXT")]
+        alternative: Vec<String>,
         /// Restrict candidate files to this project-relative prefix.
         #[arg(long)]
         path_prefix: Option<String>,
@@ -218,13 +226,22 @@ fn run() -> Result<()> {
         }
         Action::Locate {
             query,
+            mode,
+            alternative,
             path_prefix,
             no_tests,
             limit,
             max_tokens,
             cursor,
         } => {
-            let mut args = json!({"query":query});
+            ensure!(
+                alternative.len() <= 3,
+                "Use at most three --alternative values"
+            );
+            let mut args = json!({"query":query, "mode":mode});
+            if !alternative.is_empty() {
+                args["alternatives"] = json!(alternative);
+            }
             if let Some(prefix) = path_prefix {
                 args["path_prefix"] = json!(prefix);
             }
@@ -408,7 +425,24 @@ fn plain(value: &Value) -> String {
 }
 
 fn print_context(hit: &Value) {
-    if let Some(signals) = hit["signals"].as_array().filter(|s| !s.is_empty()) {
+    if hit["match_text"].is_string() {
+        let kind = plain(&hit["match_kind"]);
+        let label = if hit["basis"] == "derived_rationale" {
+            "Call"
+        } else {
+            "Description"
+        };
+        println!("   {label} [{kind}] {}", plain(&hit["match_text"]));
+        if hit["match_target"].is_string() {
+            println!(
+                "   Line {} → {}  {}:{}",
+                hit["match_line"],
+                plain(&hit["match_target"]),
+                plain(&hit["match_file"]),
+                hit["match_target_line"]
+            );
+        }
+    } else if let Some(signals) = hit["signals"].as_array().filter(|s| !s.is_empty()) {
         let exact = matches!(
             hit["basis"].as_str(),
             Some("identifier" | "exact_signature")
@@ -431,6 +465,13 @@ fn print_context(hit: &Value) {
     ] {
         if let Some(rows) = hit[field].as_array() {
             for row in rows {
+                if field == "dependencies"
+                    && row["symbol"] == hit["match_target"]
+                    && row["file"] == hit["match_file"]
+                    && row["call_line"] == hit["match_line"]
+                {
+                    continue;
+                }
                 let via = if row["via"].is_string() {
                     format!(" via {}", plain(&row["via"]))
                 } else {
@@ -454,7 +495,36 @@ fn print_context(hit: &Value) {
 fn print_matches(report: &Value) {
     let locate = report["tool"] == "locate";
     if locate {
-        println!("Potential edit locations · {}", report["matches"]);
+        let fallback = report["strategy"] == "code"
+            && report["limitations"].as_array().is_some_and(|terms| {
+                terms.iter().any(|term| {
+                    matches!(
+                        term.as_str(),
+                        Some("no_behavior_match" | "behavior_unavailable")
+                    )
+                })
+            });
+        println!(
+            "Potential edit locations · {} · {}{}",
+            report["matches"],
+            plain(&report["strategy"]),
+            if fallback { " fallback" } else { "" }
+        );
+        let coverage = &report["coverage"];
+        if let (Some(done), Some(total)) = (
+            coverage["completed"].as_u64(),
+            coverage["eligible"].as_u64(),
+        ) {
+            println!(
+                "Descriptions {done}/{total} · {} explained calls{}",
+                coverage["links"],
+                if done < total {
+                    " · partial coverage"
+                } else {
+                    ""
+                }
+            );
+        }
     } else {
         println!(
             "{} matches · snapshot {}",
@@ -476,9 +546,10 @@ fn print_matches(report: &Value) {
                 plain(&hit["file"]),
                 hit["line"]
             );
-            if let Some(reason) = hit
-                .get("derived_rationale")
-                .or_else(|| hit.get("derived_summary"))
+            if !hit["match_text"].is_string()
+                && let Some(reason) = hit
+                    .get("derived_rationale")
+                    .or_else(|| hit.get("derived_summary"))
             {
                 println!("   [derived] {}", plain(reason))
             }
@@ -491,7 +562,17 @@ fn print_matches(report: &Value) {
         if report["truncated"] == true {
             println!("Partial results. Narrow the query or increase --limit or --max-tokens.");
         }
-        println!("Static matches can be incomplete. Verify the source before editing.");
+        if let Some(terms) = report["limitations"].as_array().filter(|s| !s.is_empty()) {
+            println!(
+                "Limits · {}",
+                terms
+                    .iter()
+                    .map(|v| plain(v).replace('_', " "))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            );
+        }
+        println!("Verify the source before editing.");
     } else {
         println!(
             "Coverage {} · freshness {} · limits {} · truncated {}",

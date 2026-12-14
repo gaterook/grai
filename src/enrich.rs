@@ -13,7 +13,7 @@ use std::{
 };
 
 pub(crate) const SCHEMA: &str = "java-v2";
-const MAX_CONTEXT: usize = 60 * 1024;
+pub(crate) const TASK_BUDGET: usize = 59 * 1024;
 const MAX_LINKS: usize = 32;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -283,7 +283,7 @@ fn text(value: &Value) -> Result<&str> {
         .context("Expected nonempty text")
 }
 
-fn batch_id(scope: Option<&str>, snapshot: &str, mut ids: Vec<&str>) -> Result<String> {
+pub(crate) fn batch_id(scope: Option<&str>, snapshot: &str, mut ids: Vec<&str>) -> Result<String> {
     ids.sort_unstable();
     Ok(digest(serde_json::to_vec(&(SCHEMA, scope, snapshot, ids))?))
 }
@@ -292,7 +292,13 @@ fn site_id(s: &Symbol, p: &Site) -> String {
     format!("s{}", p.start_byte - s.start_byte)
 }
 
-pub fn tasks(scan: &Scan, graph: &Snapshot, args: &Value, scope: Option<&str>) -> Result<Value> {
+pub fn tasks(
+    scan: &Scan,
+    graph: &Snapshot,
+    args: &Value,
+    scope: Option<&str>,
+    run_limit: Option<usize>,
+) -> Result<Value> {
     fields(args, &["limit", "file", "symbol", "after", "ids"])?;
     let limit = args
         .get("limit")
@@ -300,6 +306,9 @@ pub fn tasks(scan: &Scan, graph: &Snapshot, args: &Value, scope: Option<&str>) -
         .as_u64()
         .filter(|n| (1..=25).contains(n))
         .context("Use a task limit from 1 to 25")? as usize;
+    // Only session dispatch may reserve a larger run. Keep just validated
+    // identities and costs. Source excerpts are delivered on worker read.
+    let limit = run_limit.unwrap_or(limit);
     let file = args.get("file").map(text).transpose()?;
     let symbol = args.get("symbol").map(text).transpose()?;
     let ids = args
@@ -321,7 +330,7 @@ pub fn tasks(scan: &Scan, graph: &Snapshot, args: &Value, scope: Option<&str>) -
     let mut after = args.get("after").map(text).transpose()?;
     let mut rows = Vec::new();
     let mut truncated = false;
-    let mut budget = MAX_CONTEXT - 1024;
+    let mut budget = TASK_BUDGET;
     for s in &graph.analysis.symbols {
         if let Some(last) = after {
             if last == s.id {
@@ -378,6 +387,14 @@ pub fn tasks(scan: &Scan, graph: &Snapshot, args: &Value, scope: Option<&str>) -
             "links":links,"links_truncated":evidence.links_truncated
         });
         let cost = serde_json::to_vec(&row)?.len() + 1;
+        if run_limit.is_some() {
+            ensure!(
+                cost <= TASK_BUDGET,
+                "Declaration metadata exceeds the response budget"
+            );
+            rows.push(json!({"id":row["id"],"fingerprint":row["fingerprint"],"cost":cost}));
+            continue;
+        }
         if cost > budget {
             ensure!(
                 !rows.is_empty(),

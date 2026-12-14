@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Exercise direct worker submissions through isolated interactive MCP servers."""
+
+from contextlib import closing
+import json
+import sqlite3
+import subprocess
+import unittest
+
+import enrichment
+
+
+COMPACT = dict(generating=True, compact=True, workers=5, limit=25)
+DIRECT = dict(COMPACT, direct=True, host="codex", model="gpt-6-luna")
+
+
+def payload(value):
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def draft(task):
+    facts = [dict(text=enrichment.SUMMARY, lines=[task["start_line"]])]
+    facts.extend(dict(text=enrichment.REASON, sites=[link["site_id"]]) for link in task["links"])
+    return dict(ref=task["ref"], facts=facts, purpose=None, unknown=[])
+
+
+class Direct(unittest.TestCase):
+    # Reuse the real MCP transport, receipt checks and scratch project without
+    # inheriting or rerunning the legacy suite.
+    setUp = enrichment.Enrichment.setUp
+    server = enrichment.Enrichment.server
+    check_database = enrichment.Enrichment.check_database
+    artifacts = enrichment.Enrichment.artifacts
+
+    def dispatch(self, call, **options):
+        params = dict(DIRECT, **options)
+        page = call("grai_tasks", **params)
+        self.assertFalse({"tasks", "refs", "source", "items"} & page.keys())
+        self.assertNotIn(b"return rate();", payload(page))
+        self.assertNotIn(b"demo.Invoice", payload(page))
+        self.assertRegex(page["batch"], r"^[a-f0-9]{64}$")
+        assignments = page["assignments"]
+        self.assertEqual(len(assignments), min(params["workers"], page["assigned"]))
+        self.assertEqual(len({g["assignment"] for g in assignments}), len(assignments))
+        self.assertEqual(sum(g["count"] for g in assignments), page["assigned"])
+        for group in assignments:
+            self.assertEqual(set(group), {"assignment", "count"})
+            self.assertRegex(group["assignment"], r"^[a-f0-9]{32}$")
+            self.assertGreater(group["count"], 0)
+        return page
+
+    def packet(self, call, group):
+        token = group["assignment"]
+        evidence = call("grai_tasks", assignment=token)
+        self.assertEqual(set(evidence), {"tasks", "language", "writing_rules"})
+        self.assertIn("grai_submit", evidence["writing_rules"])
+        self.assertEqual(evidence["language"], "en")
+        self.assertEqual(len(evidence["tasks"]), group["count"])
+        for task in evidence["tasks"]:
+            self.assertTrue(task["source"])
+            self.assertRegex(task["ref"], r"^[a-f0-9]{12}$")
+            self.assertFalse({"id", "source_sha256", "fingerprint"} & task.keys())
+        return dict(assignment=token, confirm=True, items=[draft(task) for task in evidence["tasks"]])
+
+    def unchanged_retry(self, call, packet, remaining):
+        before = self.artifacts()
+        times = {p: p.stat().st_mtime_ns for p in before}
+        result = call("grai_submit", **packet)
+        self.assertEqual((result["accepted"], result["remaining_groups"]), (0, remaining))
+        self.assertEqual(result["saved"], len(packet["items"]))
+        changed = [dict(packet["items"][0], unknown=["Condition is unspecified."]), *packet["items"][1:]]
+        call("grai_submit", reject=True, **dict(packet, items=changed))
+        call("grai_tasks", assignment=packet["assignment"], reject=True)
+        self.assertEqual(self.artifacts(), before)
+        self.assertEqual({p: p.stat().st_mtime_ns for p in before}, times)
+
+    def test_interactive_tool_schemas_accept_direct_requests(self):
+        requests = [
+            dict(id=1, method="initialize", params=dict(protocolVersion="2025-11-25", capabilities={},
+                                                       clientInfo=dict(name="direct-test", version="1"))),
+            dict(method="notifications/initialized", params={}),
+            dict(id=2, method="tools/list", params={}),
+        ]
+        result = subprocess.run(
+            [enrichment.BIN, "serve", "--interactive", "--setup", "--allow-root", self.root],
+            input=b"".join(payload(dict(jsonrpc="2.0", **req)) + b"\n" for req in requests),
+            cwd=self.home, env=self.env, capture_output=True, check=True, timeout=45)
+        hello, listing = [json.loads(line)["result"] for line in result.stdout.splitlines()]
+        self.assertIn("direct", hello["instructions"])
+        schemas = {tool["name"]: tool["inputSchema"] for tool in listing["tools"]}
+        tasks = schemas["grai_tasks"]
+        self.assertTrue(DIRECT.keys() <= tasks["properties"].keys())
+        self.assertEqual(tasks["properties"]["direct"]["type"], "boolean")
+        submit = schemas["grai_submit"]
+        self.assertEqual(set(submit["required"]), {"project_id", "confirm", "items"})
+        self.assertEqual(submit["properties"]["assignment"]["pattern"],
+                         tasks["properties"]["assignment"]["pattern"])
+        self.assertIn("ref", submit["properties"]["items"]["items"]["properties"])
+
+    def test_coordinator_payload_and_immediate_group_commits(self):
+        extra = self.source.with_name("Extra.java")
+        methods = "".join(f"    int amount{i}() {{ return {i}; }}\n" for i in range(19))
+        extra.write_text("package demo; class Extra { void run() {}\n" + methods + "}\n")
+        with self.server() as call:
+            legacy = call("grai_tasks", **COMPACT)
+            self.assertEqual(len(legacy["tasks"]), 25)
+            page = self.dispatch(call)
+            self.assertEqual(page["assigned"], 25)
+            self.assertLess(len(payload(page)) * 4, len(payload(legacy)))
+            print(f"Coordinator bytes for 25 tasks: {len(payload(legacy))} compact, {len(payload(page))} direct")
+            self.assertGreater(call("index_status")["ai_active_ms"], 0)
+            seen = set()
+            groups = list(reversed(page["assignments"]))
+            # Workers can start out of order and can fetch their own evidence
+            # after another worker has already updated the same Java card.
+            for i, group in enumerate(groups):
+                packet = self.packet(call, group)
+                for item in packet["items"]:
+                    self.assertNotIn(item["ref"], seen)
+                    seen.add(item["ref"])
+                    self.assertNotIn(item["ref"].encode(), payload(page))
+                receipt = call("grai_submit", **packet)
+                remaining = len(groups) - i - 1
+                self.assertEqual(set(receipt), {"accepted", "remaining_groups", "saved", "completed", "pending"})
+                self.assertEqual(receipt["accepted"], group["count"])
+                self.assertEqual(receipt["saved"], group["count"])
+                self.assertEqual(receipt["remaining_groups"], remaining)
+                self.assertEqual((receipt["completed"], receipt["pending"]), (len(seen), 25 - len(seen)))
+                status = call("index_status")
+                self.assertEqual("ai_active_ms" in status, remaining > 0)
+                self.assertEqual(status["enrichment"]["completed"], len(seen))
+                self.assertEqual(len(json.loads(self.backup.read_bytes())["descriptions"]), len(seen))
+                with closing(sqlite3.connect(self.db.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM descriptions").fetchone()[0], len(seen))
+                self.unchanged_retry(call, packet, remaining)
+            self.assertEqual(len(seen), 25)
+            self.assertIn(enrichment.REASON, self.card.read_text())
+            self.assertEqual(status["enrichment"]["links"], 1)
+            self.assertEqual(self.dispatch(call)["assigned"], 0)
+            self.assertNotIn("ai_active_ms", call("index_status"))
+        with self.server(readonly=True) as read:
+            self.assertEqual(read("index_status")["enrichment"]["completed"], 25)
+            read("grai_tasks", **DIRECT, reject=True)
+
+    def test_reject_incomplete_mixed_or_tampered_group_without_a_partial_commit(self):
+        with self.server() as call:
+            page = self.dispatch(call, workers=2)
+            first, second = [self.packet(call, group) for group in page["assignments"]]
+            before = self.artifacts()
+            items = first["items"]
+            last = items[-1]
+            for change in (
+                dict(items=[]), dict(items=items[:-1]), dict(items=items[:-1] + [items[0]]),
+                dict(items=second["items"]), dict(items=items[:-1] + second["items"][:1]),
+                dict(assignment="0" * 32), dict(assignment=None), dict(confirm=False),
+                dict(host="claude"), dict(model="gpt-6-luna"), dict(batch=page["batch"]),
+                dict(project_id="0" * 32), dict(scoped=False),
+            ):
+                with self.subTest(field=list(change)):
+                    call("grai_submit", reject=True, **dict(first, **change))
+            call("grai_submit", assignment=first["assignment"], items=items, reject=True)
+            for change in (
+                dict(ref="0" * 12), dict(id="untrusted"), dict(fingerprint="0" * 64),
+                dict(facts=[dict(text="Invalid line", lines=[999])]),
+                dict(facts=[dict(text="Unassigned call", sites=["s999"])]),
+                dict(facts=[dict(text="<unsafe>", lines=last["facts"][0]["lines"])]),
+            ):
+                invalid = items[:-1] + [dict(last, **change)]
+                call("grai_submit", reject=True, **dict(first, items=invalid))
+            self.assertEqual(self.artifacts(), before)
+            self.assertEqual(call("grai_submit", **second)["accepted"], 3)
+            self.assertEqual(call("grai_submit", **first)["accepted"], 3)
+
+    def test_declared_worker_model_is_required_and_frozen_before_dispatch(self):
+        with self.server() as call:
+            before = self.artifacts()
+            for key in ("host", "model", "compact", "generating", "workers"):
+                params = DIRECT.copy()
+                params.pop(key)
+                call("grai_tasks", reject=True, **params)
+            for change in (dict(direct="true"), dict(workers=6), dict(workers=0), dict(workers=True),
+                           dict(generating=False), dict(compact=False), dict(model="gpt-5.6-luna"),
+                           dict(model="gpt-6-astra"), dict(host="claude"),
+                           dict(host="claude", model="claude-haiku-4-5")):
+                call("grai_tasks", reject=True, **dict(DIRECT, **change))
+            self.assertEqual(self.artifacts(), before)
+            page = self.dispatch(call, symbol=enrichment.TOTAL, host="claude", model="claude-haiku-5-5")
+            group, = page["assignments"]
+            packet = self.packet(call, group)
+            call("grai_submit", reject=True, **packet, host="codex", model="gpt-6-luna")
+            self.assertEqual(call("grai_submit", **packet)["remaining_groups"], 0)
+            saved, = json.loads(self.backup.read_bytes())["descriptions"].values()
+            self.assertEqual((saved["host"], saved["model"]), ("claude", "claude-haiku-5-5"))
+            self.assertEqual(call("index_status")["enrichment"]["pending"], 5)
+            self.assertNotIn("ai_active_ms", call("index_status"))
+
+    def test_legacy_read_tokens_cannot_publish_and_direct_refs_cannot_bypass_group_validation(self):
+        with self.server() as call:
+            legacy = call("grai_tasks", symbol=enrichment.TOTAL, **COMPACT)
+            token = legacy["assignments"][0]["assignment"]
+            old = call("grai_tasks", assignment=token)
+            call("grai_submit", assignment=token, items=[draft(old["tasks"][0])], confirm=True, reject=True)
+            page = self.dispatch(call, symbol=enrichment.TOTAL)
+            packet = self.packet(call, page["assignments"][0])
+            call("grai_submit", batch=page["batch"], language=legacy["language"], snapshot=legacy["snapshot"],
+                 confirm=True, host="codex", model="gpt-6-luna", items=packet["items"], reject=True)
+            self.assertEqual(call("grai_submit", **packet)["accepted"], 1)
+
+    def test_replacement_cancellation_and_cross_session_tokens(self):
+        with self.server() as first, self.server() as second:
+            old = self.packet(first, self.dispatch(first)["assignments"][0])
+            page = self.dispatch(first, workers=2)
+            left, right = [self.packet(first, group) for group in page["assignments"]]
+            self.dispatch(second, workers=2)
+            first("grai_submit", **old, reject=True)
+            first("grai_tasks", assignment=old["assignment"], reject=True)
+            second("grai_submit", **left, reject=True)
+            second("grai_tasks", assignment=left["assignment"], reject=True)
+            first("grai_submit", **left)
+            before = self.artifacts()
+            first("grai_tasks", end_batch=page["batch"])
+            self.assertNotIn("ai_active_ms", first("index_status"))
+            first("grai_tasks", assignment=right["assignment"], reject=True)
+            first("grai_submit", **right, reject=True)
+            self.assertEqual(before, self.artifacts())
+            pending = self.packet(first, self.dispatch(first)["assignments"][0])
+            first("grai_close")
+            first("grai_submit", **pending, reject=True)
+
+    def test_changed_source_card_and_database_reject_direct_writes(self):
+        with self.server() as call:
+            group, = self.dispatch(call, symbol=enrichment.TOTAL)["assignments"]
+            packet = self.packet(call, group)
+            self.source.write_text(enrichment.SOURCE.replace("return 12", "return 22"))
+            before = self.artifacts()
+            call("grai_tasks", assignment=group["assignment"], reject=True)
+            call("grai_submit", **packet, reject=True)
+            self.assertEqual(before, self.artifacts())
+            self.source.write_text(enrichment.SOURCE)
+            original = self.card.read_bytes()
+            self.card.write_text("Local changes\n")
+            before = self.artifacts()
+            call("grai_submit", **packet, reject=True)
+            self.assertEqual(before, self.artifacts())
+            self.card.write_bytes(original)
+            with closing(sqlite3.connect(self.db)) as db:
+                db.execute("CREATE TABLE unverified (id INTEGER)")
+                db.commit()
+            before = self.artifacts()
+            call("grai_submit", **packet, reject=True)
+            self.assertEqual(before, self.artifacts())
+
+    def test_watch_revocation_blocks_outstanding_direct_submission(self):
+        with self.server(watch=True) as call:
+            group, = self.dispatch(call, symbol=enrichment.TOTAL)["assignments"]
+            packet = self.packet(call, group)
+            subprocess.run([enrichment.BIN, "--repo", self.root, "index"], cwd=self.home, env=self.env,
+                           check=True, capture_output=True, timeout=45)
+            self.assertFalse(call("index_status")["watch_approved"])
+            before = self.artifacts()
+            call("grai_submit", **packet, reject=True)
+            self.assertEqual(self.artifacts(), before)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

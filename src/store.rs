@@ -366,7 +366,7 @@ pub struct Store {
     pub current: Snapshot,
     pub previous: Option<Snapshot>,
     packed: bool,
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 fn split_identifiers(s: &str) -> String {
     let mut out = String::new();
@@ -490,7 +490,14 @@ impl Store {
         })
     }
 
-    pub fn image(scan: &Scan, current: &Snapshot, previous: Option<&Snapshot>) -> Result<Vec<u8>> {
+    pub fn image(
+        scan: &Scan,
+        current: &Snapshot,
+        previous: Option<&Snapshot>,
+        prior: Option<&Connection>,
+        pool: &rayon::ThreadPool,
+        progress: Option<&mut crate::progress::Progress>,
+    ) -> Result<Vec<u8>> {
         let mut conn = Connection::open_in_memory()?;
         let tx = conn.transaction()?;
         tx.execute_batch("CREATE TABLE snapshots(slot INTEGER PRIMARY KEY, id TEXT NOT NULL, graph BLOB NOT NULL);
@@ -568,6 +575,7 @@ impl Store {
             tx.prepare_cached("INSERT INTO relations VALUES(?,?,?)")?
                 .execute(params![rel.from, rel.to, rel.kind])?;
         }
+        crate::behavior::publish(&tx, scan, current, None, prior, pool, progress)?;
         tx.commit()?;
         Self::serialize(&mut conn)
     }
@@ -623,7 +631,13 @@ impl Store {
         Ok(())
     }
 
-    pub fn batch_image(&mut self, scan: &Scan, ids: &[&str]) -> Result<Vec<u8>> {
+    pub fn batch_image(
+        &mut self,
+        scan: &Scan,
+        ids: &[&str],
+        pool: &rayon::ThreadPool,
+        progress: Option<&mut crate::progress::Progress>,
+    ) -> Result<Vec<u8>> {
         // This connection is an in-memory copy of the receipt-verified image.
         // No SQLite handle ever opens a path or mutates a reader's live store.
         self.conn.execute_batch("PRAGMA query_only=OFF;")?;
@@ -655,6 +669,7 @@ impl Store {
                 [pack_graph(serde_json::to_vec(&self.current)?)?],
             )?;
         }
+        crate::behavior::publish(&tx, scan, &self.current, Some(&ids), None, pool, progress)?;
         tx.commit()?;
         self.conn.execute_batch("PRAGMA query_only=ON;")?;
         Self::serialize(&mut self.conn)

@@ -52,6 +52,7 @@ pub struct Scan {
     pub skipped: usize,
     pub policy: String,
     pub language: String,
+    pub vectors: bool,
 }
 const CONFIG: &str = ".grai/config.yaml";
 // Migrate only byte-for-byte defaults. Repository-specific rules take priority.
@@ -76,6 +77,8 @@ pub(crate) struct Profile {
     // Output preference, independent of source eligibility and snapshot IDs.
     #[serde(skip)]
     local_maps: bool,
+    #[serde(skip)]
+    disable_vectors: bool,
 }
 
 // Project configuration can narrow the scan. All authority remains outside it.
@@ -96,11 +99,12 @@ pub(crate) fn profile(data: &[u8]) -> Result<Profile> {
         ensure!(languages == json!(["java"]), "Only Java is supported");
     }
     let mut local_maps = false;
+    let mut disable_vectors = false;
     let fixed = json!({
         "analysis":{"default":"syntax","build_execution":false,"annotation_processors":false,"semantic_import":"verified_only"},
         "markdown":{"naming":"full","notes":".grai/notes"},
         "descriptions":{"generator":"off_by_default","call_policy":"evidence_first","max_spend_usd":0},
-        "search":{"lexical":true,"vectors":false,"max_results":10},
+        "search":{"lexical":true,"max_results":10},
         "mcp":{"transport":"stdio","refresh_on_read":false,"max_tokens_default":1500,"max_tokens_cap":8000},
         "privacy":{"remote_requests":false,"query_log":false,"secret_scan":true}
     });
@@ -114,6 +118,13 @@ pub(crate) fn profile(data: &[u8]) -> Result<Profile> {
     ] {
         if let Some(mut group) = fields.remove(section) {
             let opts = group.as_object_mut().context("Invalid profile section")?;
+            if section == "search"
+                && let Some(value) = opts.remove("vectors")
+            {
+                disable_vectors = !value
+                    .as_bool()
+                    .context("Expected search.vectors to be boolean")?;
+            }
             if section == "markdown" {
                 if let Some(format) = opts.remove("format") {
                     ensure!(
@@ -152,6 +163,7 @@ pub(crate) fn profile(data: &[u8]) -> Result<Profile> {
         .map_err(|_| anyhow::anyhow!("Invalid or unsupported GRAI profile"))?;
     ensure!(profile.version == 1, "Unsupported GRAI profile");
     profile.local_maps = local_maps;
+    profile.disable_vectors = disable_vectors;
     Ok(profile)
 }
 
@@ -572,6 +584,7 @@ impl Root {
             hashes,
             id,
             skipped: listing.skipped,
+            vectors: !profile.disable_vectors,
             language: profile.language.unwrap_or_else(|| "en".into()),
             policy,
         })

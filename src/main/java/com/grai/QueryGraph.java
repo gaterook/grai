@@ -169,6 +169,17 @@ final class QueryGraph {
         rationales.forEach(visitor);
     }
 
+    Edge explainedCall(Symbol owner, int startByte) {
+        // The identity map only contains unique, resolved calls to indexed targets.
+        for (Site site : outgoing.getOrDefault(owner.id(), List.of())) {
+            if (site.startByte() > startByte) break;
+            if (site.startByte() == startByte && rationales.containsKey(site)) {
+                return new Edge(owner, site, symbols.get(site.target()), false);
+            }
+        }
+        return null;
+    }
+
     String rationale(Edge e) {
         return e.possible() ? null : rationales.get(e.site());
     }

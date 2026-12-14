@@ -45,11 +45,15 @@ final class Queries {
     }
 
     JsonObject run(String name, JsonObject args) throws IOException {
+        return run(name, args, null);
+    }
+
+    JsonObject run(String name, JsonObject args, JsonObject behavior) throws IOException {
         QueryInput in = new QueryInput(name, args);
         Reply out = new Reply(graph, name);
         switch (name) {
             case "search" -> QuerySearch.search(graph, in, out, search);
-            case "locate" -> QueryLocate.run(graph, in, out, reader, search);
+            case "locate" -> QueryLocate.run(graph, in, out, reader, search, behavior);
             case "get_symbol" -> describe(in, out);
             case "get_calls" -> calls(in, out);
             case "get_source" -> source(in, out);

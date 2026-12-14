@@ -1,5 +1,5 @@
 use crate::{
-    enrich,
+    behavior, enrich,
     files::{MAX_FILE, Root, Scan, Source, digest},
     markdown,
     progress::Progress,
@@ -30,6 +30,7 @@ enum Publication<'a> {
     Index {
         current: &'a Snapshot,
         old: Option<&'a Snapshot>,
+        prior: Option<&'a rusqlite::Connection>,
         watch: bool,
     },
     Batch {
@@ -43,6 +44,7 @@ enum Publication<'a> {
 struct ActiveStore {
     store: Store,
     java_loaded: bool,
+    behavior: Option<behavior::Index>,
 }
 
 impl ActiveStore {
@@ -63,6 +65,7 @@ impl ActiveStore {
         Ok(Self {
             store: Store::decode(bytes, receipt)?,
             java_loaded: false,
+            behavior: None,
         })
     }
 }
@@ -356,7 +359,7 @@ impl Engine {
             "No eligible Java source files in this project"
         );
         let changed = before.as_ref().map(|state| changes(&state.current, &scan));
-        let (current, old) = if import.is_none()
+        let (current, old, prior_db) = if import.is_none()
             && before.as_ref().is_some_and(|_| receipt.source() == scan.id)
         {
             progress.stage(2., "Checking existing maps");
@@ -383,7 +386,13 @@ impl Engine {
                     "scip":state.current.scip,"would_write":update,"would_remove":remove,"enrichment":enrich::status(&state.current)}),
                 );
             }
-            if receipt.map_format == 2 && !restored && update.is_empty() && remove.is_empty() {
+            if receipt.map_format == 2
+                && !restored
+                && update.is_empty()
+                && remove.is_empty()
+                && (state.current.descriptions.is_empty()
+                    || behavior::compatible(&state.conn, &scan)?)
+            {
                 self.root.prepare_maps()?;
                 self.trust.refresh_backup(&receipt, &state.current)?;
                 if watch != receipt.watch {
@@ -395,7 +404,7 @@ impl Engine {
                         "enrichment":enrich::status(&state.current),"symbols":state.current.analysis.symbols.len(),"sites":state.current.analysis.sites.len(),"limitations":state.current.analysis.limitations}),
                 ));
             }
-            (state.current, state.previous)
+            (state.current, state.previous, Some(state.conn))
         } else {
             let prior = before.filter(|_| receipt.policy == scan.policy);
             let msg = Analyze {
@@ -450,14 +459,17 @@ impl Engine {
                 &mut receipt,
                 force || (prior.is_none() && backup.is_none()),
             )?;
-            let old = prior.filter(|_| scan.skipped == 0).and_then(|s| {
-                if s.current.id == current.id {
+            let (old, prior_db) = prior.map_or((None, None), |s| {
+                let old = if scan.skipped != 0 {
+                    None
+                } else if s.current.id == current.id {
                     s.previous
                 } else {
                     Some(s.current)
-                }
+                };
+                (old, Some(s.conn))
             });
-            (current, old)
+            (current, old, prior_db)
         };
         if dry_run {
             let cards = markdown::cards(&scan, &current)?;
@@ -473,6 +485,7 @@ impl Engine {
             Publication::Index {
                 current: &current,
                 old: old.as_ref(),
+                prior: prior_db.as_ref(),
                 watch,
             },
             &mut progress,
@@ -500,6 +513,7 @@ impl Engine {
             Publication::Index {
                 current,
                 old,
+                prior,
                 watch,
             } => {
                 let cards = markdown::cards(scan, current)?;
@@ -509,13 +523,15 @@ impl Engine {
                     old,
                     watch,
                     cards,
-                    Store::image(scan, current, old)?,
+                    Store::image(scan, current, old, prior, &self.pool, Some(progress))?,
                 )
             }
             Publication::Batch { state, ids } => {
                 let cards = markdown::batch_cards(scan, &state.current, ids)?;
                 progress.stage(4., "Updating the description and search indexes");
-                let db = state.batch_image(scan, ids)?;
+                let db = state.batch_image(scan, ids, &self.pool, Some(progress))?;
+                // This private copy is reusable only after the entire publication succeeds.
+                state.digest = digest(&db);
                 (
                     &state.current,
                     state.previous.as_ref(),
@@ -608,9 +624,22 @@ impl Engine {
     }
 
     pub fn submit(&mut self, args: &Value, dry_run: bool) -> Result<Value> {
-        self.enrichment(args, true, dry_run)
+        self.enrichment(args, true, dry_run, None)
     }
-    fn enrichment(&mut self, args: &Value, write: bool, dry_run: bool) -> Result<Value> {
+    pub fn plan_run(&mut self, args: &Value, limit: usize) -> Result<Value> {
+        ensure!(
+            (1..=100).contains(&limit) && args.get("limit").is_none(),
+            "Use run_limit from 1 to 100 instead of limit"
+        );
+        self.enrichment(args, false, false, Some(limit))
+    }
+    fn enrichment(
+        &mut self,
+        args: &Value,
+        write: bool,
+        dry_run: bool,
+        run_limit: Option<usize>,
+    ) -> Result<Value> {
         ensure!(!write || self.setup, "Server is read-only");
         ensure!(
             !write || args["confirm"] == true,
@@ -646,7 +675,7 @@ impl Engine {
         let state = &mut active.store;
         let scope = self.scope()?;
         if !write {
-            let mut tasks = enrich::tasks(&scan, &state.current, args, Some(&scope))?;
+            let mut tasks = enrich::tasks(&scan, &state.current, args, Some(&scope), run_limit)?;
             ensure!(
                 self.trust
                     .load()?
@@ -685,11 +714,17 @@ impl Engine {
         } else {
             0
         };
-        Ok(progress.finish(
+        let result = progress.finish(
             json!({"snapshot":state.current.id, "accepted":accepted,"maps_written":written,
             "files":scan.files.len(),"skipped":scan.skipped,"limitations":state.current.analysis.limitations,
             "enrichment":enrich::status(&state.current)}),
-        ))
+        );
+        if accepted > 0 {
+            active.java_loaded = false;
+            active.behavior = None;
+        }
+        self.active = Some(active);
+        Ok(result)
     }
 
     // Reopen and authenticate the private image on every use. Only successful
@@ -716,7 +751,7 @@ impl Engine {
     pub fn call(&mut self, tool: &str, args: &Value) -> Result<Value> {
         ensure!(args.is_object(), "Expected an arguments object");
         match tool {
-            "grai_tasks" => return self.enrichment(args, false, false),
+            "grai_tasks" => return self.enrichment(args, false, false, None),
             "grai_submit" => return self.submit(args, false),
             "index_status" => {
                 ensure!(args == &json!({}), "index_status takes no arguments");
@@ -757,17 +792,26 @@ impl Engine {
             self.load(store, &scan)?;
             active.java_loaded = true;
         }
-        let hits = if matches!(tool, "search" | "locate") {
+        let ranking = if tool == "locate" && args["mode"] != "code" {
+            Some(behavior::query(&mut active.behavior, store, &scan, args)?)
+        } else {
+            None
+        };
+        let behavior = ranking.as_ref().and_then(|r| r.behavior.as_ref());
+        let hits = if matches!(tool, "search" | "locate") && behavior.is_none() {
             let q = args["query"].as_str().context("Expected query string")?;
-            ensure!(q.len() <= 4096, "Query too long");
+            ensure!(q.chars().count() <= 4096, "Query too long");
             store.search(q)?
         } else {
             vec![]
         };
         let enriched = !store.current.descriptions.is_empty();
-        let mut result: Value = self
-            .worker()?
-            .request(&json!({"op":"query","tool":tool,"args":args,"hits":hits}))?;
+        let mut request = json!({"op":"query","tool":tool,"args":args,"hits":hits});
+        // The worker decodes an optional JSON object. Omit the field on the code path.
+        if let Some(value) = behavior {
+            request["behavior"] = value.clone();
+        }
+        let mut result: Value = self.worker()?.request(&request)?;
         ensure!(
             self.trust.load()?.is_some_and(|r| r.db == receipt.db),
             "Snapshot changed. Retry"
@@ -784,6 +828,17 @@ impl Engine {
         }
         if enriched && result.get("error").is_none() {
             result["freshness"] = json!({"descriptions":"mixed"});
+        }
+        if let Some(ranking) = ranking
+            && result.get("error").is_none()
+        {
+            result["freshness"]["vectors"] = json!(ranking.freshness);
+            if let Some(fallback) = ranking.fallback {
+                result["limitations"]
+                    .as_array_mut()
+                    .context("Expected query limitations")?
+                    .push(json!(fallback));
+            }
         }
         self.active = Some(active);
         Ok(result)
@@ -866,12 +921,14 @@ mod tests {
             skipped: 0,
             policy: "test".into(),
             language: "en".into(),
+            vectors: false,
         };
         let mut graph: Snapshot = serde_json::from_value(json!({
             "id":scan.id, "hashes":{},
             "analysis":{"symbols":[],"sites":[],"relations":[],"limitations":[]}
         }))?;
-        let image = Store::image(&scan, &graph, None)?;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+        let image = Store::image(&scan, &graph, None, None, &pool, None)?;
         let mut receipt = Receipt {
             db: digest(&image),
             snapshot: graph.id.clone(),
@@ -889,7 +946,7 @@ mod tests {
         let mut cached = ActiveStore::verified(None, image, &receipt)?;
         cached.java_loaded = true;
         graph.analysis.limitations.push("changed".into());
-        let replacement = Store::image(&scan, &graph, None)?;
+        let replacement = Store::image(&scan, &graph, None, None, &pool, None)?;
         receipt.db = digest(&replacement);
         let fresh = ActiveStore::verified(Some(cached), replacement.clone(), &receipt)?;
         assert!(!fresh.java_loaded);

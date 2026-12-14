@@ -37,6 +37,33 @@ final class WorkerTest {
         }
     }
 
+    @Test void behaviorEvidenceBelongsOnlyToTheCurrentPrivateFrame() throws IOException {
+        String load = """
+                {"op":"load","files":[],"current":{"id":"v1","hashes":{"X.java":"hash"},
+                "analysis":{"symbols":[{"id":"s","name":"run","kind":"method","signature":"X#run()",
+                "file":"X.java","startLine":1,"endLine":1,"startByte":0,"endByte":8,"parent":""}],
+                "sites":[],"relations":[],"limitations":[]},
+                "descriptions":{"s":{"owner":"s","summary":"Sends receipts","links":{}}}}}
+                """.replace("\n", "");
+        String ranking = """
+                {"strategy":"behavior","matches":1,"results":[{"id":"s","basis":"derived_summary",
+                "match_kind":"lexical","match_text":"Sends receipts","signals":["derived_summary"]}]}
+                """.replace("\n", "");
+        String request = """
+                {"op":"query","tool":"locate","args":{"query":"run","mode":"%s"%s}%s}
+                """;
+        String ranked = ",\"behavior\":" + ranking;
+        var replies = exchange(load + "\n" + request.formatted("auto", "", ranked)
+                + request.formatted("behavior", "", "") + request.formatted("auto", ranked, "")
+                + request.formatted("code", "", ranked), 256);
+        assertEquals("behavior", replies.get(1).get("strategy").getAsString());
+        assertEquals(1, replies.get(1).getAsJsonArray("results").size());
+        assertTrue(replies.get(2).getAsJsonArray("results").isEmpty());
+        assertTrue(replies.get(3).has("worker_error"));
+        assertEquals("code", replies.get(4).get("strategy").getAsString());
+        assertEquals(1, replies.get(4).getAsJsonArray("results").size());
+    }
+
     @Test void reloadReplacesBothSnapshotsAndFailedLoadCannotExposeOldGraph() throws IOException {
         String snapshot = """
                 {"id":"%s","hashes":{},"analysis":{"symbols":[],"sites":[],"relations":[],"limitations":[]}}""";

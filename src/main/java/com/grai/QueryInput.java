@@ -36,18 +36,20 @@ final class QueryInput {
     private static boolean accepts(JsonObject rule, JsonElement value) {
         if (value.isJsonArray()) {
             if (!rule.has("items")) return false;
-            JsonArray choices = rule.getAsJsonObject("items").getAsJsonArray("enum");
+            JsonObject items = rule.getAsJsonObject("items");
             JsonArray array = value.getAsJsonArray();
-            if (array.isEmpty() || array.size() > choices.size()) return false;
-            Set<JsonElement> seen = new HashSet<>();
-            for (var item : array) if (!choices.contains(item) || !seen.add(item)) return false;
+            if (array.size() < rule.get("minItems").getAsInt() || array.size() > rule.get("maxItems").getAsInt()) return false;
+            Set<String> seen = new HashSet<>();
+            for (var item : array) {
+                if (!accepts(items, item) || !seen.add(item.getAsString().strip())) return false;
+            }
             return true;
         }
         if (!value.isJsonPrimitive()) return false;
         JsonPrimitive v = value.getAsJsonPrimitive();
         return switch (rule.get("type").getAsString()) {
             case "string" -> v.isString() && !v.getAsString().isBlank() && !v.getAsString().contains("\0")
-                    && v.getAsString().length() <= rule.get("maxLength").getAsInt()
+                    && v.getAsString().codePointCount(0, v.getAsString().length()) <= rule.get("maxLength").getAsInt()
                     && (!rule.has("enum") || rule.getAsJsonArray("enum").contains(value));
             case "boolean" -> v.isBoolean();
             case "integer" -> v.isNumber() && v.getAsDouble() == Math.rint(v.getAsDouble())
@@ -80,6 +82,20 @@ final class QueryInput {
                 var query = text("Edit intent, Java identifier, route or distinctive words from a message.");
                 query.addProperty("maxLength", 4096);
                 p.add("query", query);
+                var mode = enumeration(List.of("auto", "behavior", "code"));
+                mode.addProperty("default", "auto");
+                mode.addProperty("description", "Use behavior to search saved descriptions and explained calls only. Use code for identifiers or routes. Auto can fall back to code.");
+                p.add("mode", mode);
+                var alternatives = new JsonObject();
+                alternatives.addProperty("type", "array");
+                alternatives.addProperty("description", "Optional paraphrases of the requested behavior for searching descriptions.");
+                alternatives.addProperty("minItems", 1);
+                alternatives.addProperty("maxItems", 3);
+                alternatives.addProperty("uniqueItems", true);
+                var alternative = text("A short restatement of the intent.");
+                alternative.addProperty("maxLength", 512);
+                alternatives.add("items", alternative);
+                p.add("alternatives", alternatives);
                 p.add("path_prefix", text("Restrict edit points to a relative file or directory. Context may cross this boundary."));
                 p.add("include_tests", flag("Include test locations and references. Enabled by default."));
                 p.add("limit", integer(1, 10, 3));
@@ -168,6 +184,7 @@ final class QueryInput {
         JsonObject o = new JsonObject();
         o.addProperty("type", "array");
         o.addProperty("minItems", 1);
+        o.addProperty("maxItems", options.size());
         o.addProperty("uniqueItems", true);
         o.add("items", enumeration(options));
         return o;

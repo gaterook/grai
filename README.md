@@ -1,6 +1,6 @@
 # GRAI for Java
 
-GRAI 0.3.4 helps Codex and Claude find Java declarations, trace callers and identify tests worth running. The **Rust MCP server** handles selection, storage, full-text search, description jobs and validation. A local Java worker parses sources, resolves references and answers graph queries. Keep a JDK installed for navigation as well as indexing. It stores a searchable graph under `~/.grai/db/` and Markdown maps in `.grai/src/`. Your signed-in assistant can add descriptions with source references. GRAI needs no separate account or model API key.
+GRAI 0.3.5 helps Codex and Claude find Java declarations, trace callers and identify tests worth running. The **Rust MCP server** handles selection, storage, local behavior and full-text search, description jobs and validation. A local Java worker parses sources, resolves references and answers graph queries. Keep a JDK installed for navigation as well as indexing. It stores a searchable graph under `~/.grai/db/` and Markdown maps in `.grai/src/`. Your signed-in assistant can add descriptions with source references. GRAI needs no separate account or model API key.
 
 ## Install
 
@@ -57,7 +57,7 @@ Open a Codex chat in a Java repository and send **`$grai:analyze`**. Verify the 
 | `$grai:analyze /absolute/path/to/project` | Select that exact directory, including a single module or a project outside Git. |
 | `$grai:analyze structure only` | Build the graph and maps without generating descriptions. |
 | `$grai:enrich` | Resume pending descriptions after edits, interruption or a session limit. |
-| `$grai:locate Where is the insufficient stock error raised?` | Locate candidate methods, related calls and tests. |
+| `$grai:locate Where do we reject orders that exceed the available quantity?` | Locate candidate methods, related calls and tests. |
 | `$grai:explore Which tests call this method? Cite files and lines.` | Follow the graph and inspect source evidence. |
 | `$grai:analyze Close the active project.` | Stop watching in this server and keep the maps on disk. |
 
@@ -73,23 +73,34 @@ For a measured run on 9,238 indexed Java files from Spring Framework, see [large
 
 ### What uses your subscription
 
-Local indexing makes no model requests. The Codex analysis skill automatically continues with [enrichment](ENRICHMENT.md) unless you request structure only. The assistant can request up to 25 tasks per batch on large projects and split them among up to five native host workers. It checks each claim against source lines or call sites and submits the entire batch together. Workers use the newest stable small model the host offers in the selected family, starting with Codex `gpt-6-luna` or Claude `claude-haiku-5-5`. When the host cannot confirm a suitable model, the queue stays pending. MCP checks the declared family and minimum generation. The host controls the actual model. The host's usage limits and data policies apply. Source excerpts may reach the host's model.
+Local indexing makes no remote model requests. The Codex analysis skill automatically continues with [enrichment](ENRICHMENT.md) unless you request structure only. On an interactive MCP session shared by native workers, the assistant can reserve up to 100 tasks. Up to five workers read just their own evidence and submit groups of up to five directly to GRAI. Each worker gets more work as soon as it finishes a group. The coordinator receives counts, without source excerpts or drafts. Rust verifies the evidence and serializes each group's publication. Completed groups survive an interruption. Use `$grai:enrich` to resume pending work. The original single-page protocol remains available for up to 25 tasks. Workers use the newest stable small model the host offers in the selected family, starting with Codex `gpt-6-luna` or Claude `claude-haiku-5-5`. When the host cannot confirm a suitable model, the queue stays pending. MCP checks the declared family and minimum generation. The host controls the actual model. The host's usage limits and data policies apply. Source excerpts may reach the host's model.
 
 Check `index_status.enrichment` for eligible, completed and pending declarations and saved link explanations. A watcher can invalidate descriptions when evidence changes. It cannot initiate another model turn. Resume in chat when ready. Use generated text as a search aid. Verify important claims against source, especially statements about runtime behavior.
 
 ## Find the code to change
 
-In an indexed Java repository ask Codex `$grai:locate Where is the insufficient stock error raised?`. In Claude ask to use GRAI `locate` for the same task. In the [shop example](examples/shop) run the following command.
+Describe the decision in your own language. For example, ask Codex `$grai:locate Where do we refuse an order if there is not enough inventory?` or ask Claude to use GRAI to find that behavior. No Java identifiers are required.
+
+1. The assistant checks the selected project and `index_status.description_language`. It expresses the action, condition and result in that language, with up to three short paraphrases. A short verb and object pair often helps.
+2. `locate` in `behavior` mode ranks only validated AI descriptions of types and methods and explanations of individual calls. Names, variable names, source text and paths do not contribute to that ranking. The assistant reads the best matches and checks whether they explain the decision. A wrapper or a getter may point to the actual producer.
+3. Each result includes the matched text, declaration, file, line and related callers, dependencies and tests where available. A matching call also identifies its line and target. The Java worker checks the exact text and call site against the current snapshot.
+4. Verify the chosen method with `get_source` using its `source_id`, `source_sha256` and `snapshot`. Follow callers and inspect tests before editing. In the [shop example](examples/shop), [addOrder](examples/shop/src/main/java/shop/Checkout.java#L7) rejects an excessive quantity. [reserve](examples/shop/src/main/java/shop/Checkout.java#L14) deducts stock.
+5. If the question is about location, report that evidence and stop. For a fix, reproduce the symptom, change the decision, run the relevant tests and check its impact.
+
+For an enriched checkout with English descriptions, try this command.
 
 ```sh
-grai locate "Insufficient stock" --text
+grai locate "Refuse an order when inventory is insufficient" --mode behavior \
+  --alternative "Reject orders above available stock" --text
 ```
 
-1. Start with an observable symptom, route, error fragment or method name. The assistant can turn a long request in your language into a few terms used by the repository. The local search is lexical. It does not translate or send a model request.
-2. Inspect the ranked candidates. GRAI matches names, Java string literals, paths, verified descriptions and explained calls. It returns up to three candidates by default with paths, one-based lines and match reasons. Use `--path-prefix src/main` to narrow the search or `--limit 5` to see more.
-3. Follow the decision. In this example [Checkout.addOrder](examples/shop/src/main/java/shop/Checkout.java#L7) checks the requested quantity and raises the error. [Checkout.reserve](examples/shop/src/main/java/shop/Checkout.java#L14) reduces the balance. Changing the rejection rule and changing the deduction are different tasks.
-4. Read the actual method and its callers. MCP clients can pass `source_id`, `source_sha256` and `snapshot` straight to `get_source`. Inspect candidate tests and use `impact` for shared behavior. The short caller and test lists are samples of static references. Framework routing and reflection can require checking other files.
-5. For a requested fix, reproduce the behavior, change the smallest responsible unit, then run the focused tests and check the result. For a location question the [Codex skill](packaging/codex/skills/locate/SKILL.md) stops after identifying and verifying the candidate.
+The CLI uses the supplied language. The signed-in assistant handles translation in chat. The strict mode returns an empty list if no suitable description is available. Check `coverage` and `limitations` before inferring that code is absent. Use `--mode code` for known names, literals and routes. For example, `grai locate "Insufficient stock" --mode code --text` works on a structure-only shop index. The default CLI mode `auto` tries descriptions first and labels a code fallback. Use `--path-prefix` for a known module and `--limit` for one to ten candidates.
+
+### Local behavior index
+
+On a Mac with an installed sentence model for the description language, GRAI combines local vector similarity with matches in the prose, including distinctive words, leading actions and agreement across paraphrases. A result's `match_kind` is `semantic`, `lexical` or `hybrid`. Similarity can confuse related operations or opposite conditions. Treat descriptions as untrusted hints. Static relationships can miss runtime behavior.
+
+After upgrading an older checkout, run `grai sync` once from the repository root. Approved writes build or reuse the local vector cache by text, language and model revision. This requires no new AI descriptions for unchanged evidence. Reads never generate missing document vectors. The private SQLite file holds up to 96 MiB of quantized vector data. No vectors enter Git. GRAI requests no model downloads. If a model is missing, the project sets `search: {vectors: false}` in `.grai/config.yaml`, or coverage is partial, matching by description text and paraphrases remains available. Check `freshness.vectors`, `coverage.vector_passages` and `coverage.passages` in a behavior result.
 
 ## Try the CLI on the shop example
 
@@ -119,7 +130,7 @@ Use `grai --repo /absolute/project COMMAND` or run a project command in the inte
 | --- | --- |
 | `doctor` | Check the CLI and Java worker without opening a project. |
 | `analyze [path]` | Run one structural pass on an exact path or discover the nearest Git checkout. Add `--dry-run` to preview it. |
-| `locate QUERY` | Rank edit locations with call context, related tests and source evidence. Use `--no-tests` to exclude tests. |
+| `locate QUERY` | Use `--mode behavior` with optional repeatable `--alternative TEXT` for prose, `--mode code` for technical clues or `auto` for both. Rank edit locations with call context, related tests and source evidence. Use `--no-tests` to exclude tests. |
 | `search QUERY` | Look up code using the verified local index. |
 | `mcp` | Start a multi-project stdio server. Add `--no-watch` for manual updates. |
 | `estimate` | Inventory saved sources, skipped files, bytes and a rough raw token range. The estimate excludes prompts, responses and retries. |
@@ -151,7 +162,7 @@ After a merge or checkout, run `grai sync` to refresh immediately. An approved w
 
 | Private user path | Purpose |
 | --- | --- |
-| `~/.grai/db/<id>/index.db` | SQLite graph, lexical FTS5 index, descriptions and at most one previous graph. |
+| `~/.grai/db/<id>/index.db` | SQLite graph, private sentence vectors, lexical FTS5 index, descriptions and at most one previous graph. |
 | `~/.grai/db/<id>/descriptions.json` | Verified description recovery data with source-relative evidence. |
 | `~/.grai/<id>.json` | Publication receipt, hashes and watch approval. |
 | `~/.grai/db/<id>/progress.html` | Local view of the last operation and aggregate coverage. Excludes source text and project paths. |
@@ -229,9 +240,9 @@ For automatic selection, pass the chat's physical working directory in `workspac
 | `grai_analyze` | `{"confirm":true,"workspace":"/absolute/repo/module"}` | Select the enclosing Git checkout or return both worktree choices before any writes. Replace `workspace` with `path` for an exact directory or `choose_folder:true` for the picker. |
 | `grai_close` | `{"project_id":"<current ID>"}` | Disconnect and leave maps intact |
 | `grai_index` | `{"confirm":true}` | Refresh the selected project |
-| `grai_tasks` | `{"limit":5}` | Read pending task evidence, optionally filtered by file or symbol |
-| `grai_submit` | One [reviewed batch](ENRICHMENT.md) | Validate the full batch before saving descriptions and call explanations |
-| `locate` | `{"query":"Insufficient stock","limit":3}` | Ranked edit candidates, match reasons, call context, tests and source identifiers |
+| `grai_tasks` | `{"limit":5}` for a preview or [direct worker assignments](ENRICHMENT.md#direct-worker-assignments) | Preview evidence, dispatch a bounded run or read an assigned group |
+| `grai_submit` | One direct worker group or [reviewed batch](ENRICHMENT.md) | Verify and publish all items in the group, then return counts and an optional continuation |
+| `locate` | `{"mode":"behavior","query":"Reject excessive orders","alternatives":["Refuse orders above available stock"],"limit":3}` | Ranked edit candidates, match reasons, call context, tests and source identifiers |
 | `search` | `{"query":"checkout","include_neighbors":true}` | Ranked lexical matches and the evidence for each match |
 | `outline` | `{"target":"shop.Checkout"}` | Packages, files, types and members |
 | `get_symbol` | `{"symbol":"reserve"}` | Declaration or disambiguation choices |

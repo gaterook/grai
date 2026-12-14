@@ -25,6 +25,10 @@ python3 tests/progress.py
 node --test tests/progress-widget.mjs
 python3 tests/git_storage.py
 python3 tests/enrichment.py
+python3 tests/direct.py
+python3 tests/pool.py
+python3 tests/worker_speed.py
+python3 tests/behavior.py
 python3 tests/multi.py
 python3 tests/staged.py
 python3 tests/scip.py
@@ -42,6 +46,13 @@ python3 packaging/check.py --codex
 ```
 
 [INSTALL.md](INSTALL.md) gives the additional MCPB validator command. With rustfmt and Clippy installed, run `cargo fmt --check` and `cargo clippy --release --all-targets --locked -- -D warnings` from the repository root. The build already runs Maven tests and Cargo release tests. No target project compilation or cloud model request enters the measurements.
+
+## Direct workers and behavior retrieval in 0.3.5
+
+- The direct worker tests compare coordinator payload sizes for the same 25 tasks. These are serialized structured responses. They exclude the MCP envelope, host prompts and worker context. They cannot measure provider token billing.
+- The pool tests check that the first worker to finish can claim another group while a sibling remains active. They also cover run limits, assignment scope and retries. `tests/worker_speed.py` exercises a real local MCP session and disk writes for 100 synthetic declarations. It simulates uneven model latency, with one slow group in five. Compare the three runs on the same machine. Results do not predict provider throughput.
+- A native Luna worker used an isolated test adapter to read one synthetic assignment and submit it through MCP. The server verified and saved a declaration and an explained call. The worker returned only counts. Host tool permissions and shared sessions still need verification in the target desktop client.
+- Behavior checks include competing names and descriptions, explained sites, path and test filters, stale source, receipt checks, old cache migration, disabled vectors and a pair of disjoint-word queries for the installed English revision 1 model. These controls do not estimate general semantic accuracy.
 
 ## Compact maps and edit locations in 0.3.4
 

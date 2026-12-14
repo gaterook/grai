@@ -117,7 +117,7 @@ pub fn analyze(path: Option<&Path>, threads: usize, dry_run: bool) -> Result<Val
     result["next"] = json!(if dry_run {
         "Review project_path and planned changes. Repeat without --dry-run to publish the index."
     } else {
-        "Use grai locate for likely edit locations or grai search for general search. Set --repo to project_path. For descriptions, pass that path to $grai:analyze in Codex or grai_analyze in Claude. Host usage limits apply."
+        "Use grai locate --mode behavior for saved descriptions, --mode code for a technical lookup or grai search for general search. Set --repo to project_path. For descriptions, pass that path to $grai:analyze in Codex or grai_analyze in Claude. Host usage limits apply."
     });
     Ok(result)
 }

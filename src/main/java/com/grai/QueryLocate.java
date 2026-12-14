@@ -51,15 +51,24 @@ final class QueryLocate {
     private static final Comparator<Hit> BEST = Comparator.comparingInt(Hit::score).reversed()
             .thenComparingInt(Hit::ftsRank).thenComparing(Hit::symbol, QueryGraph.ORDER);
 
-    static void run(QueryGraph graph, QueryInput in, Reply out, Reader reader, Search search) {
-        new QueryLocate(in.str("query", "")).locate(graph, in, out, reader, search);
-    }
-
-    private void locate(QueryGraph graph, QueryInput in, Reply out, Reader reader, Search search) {
+    static void run(QueryGraph graph, QueryInput in, Reply out, Reader reader, Search search, JsonObject behavior) {
+        String mode = in.str("mode", "auto");
         boolean tests = in.bool("include_tests", true);
         int limit = in.num("limit", 3);
         String path = in.str("path_prefix", "");
         String prefix = path.isEmpty() ? "" : QuerySearch.path(path);
+        out.limitations.add("static_relationships_only");
+        if (mode.equals("behavior") || behavior != null && !mode.equals("code")) {
+            // No identifier, file content or lexical index can add candidates to this branch.
+            out.value.addProperty("strategy", "behavior");
+            QueryBehavior.locate(graph, out, behavior, prefix, tests, limit);
+            return;
+        }
+        out.value.addProperty("strategy", "code");
+        new QueryLocate(in.str("query", "")).locate(graph, out, reader, search, prefix, tests, limit);
+    }
+
+    private void locate(QueryGraph graph, Reply out, Reader reader, Search search, String prefix, boolean tests, int limit) {
         var ranks = new HashMap<String, Integer>();
         if (search != null) {
             try {
@@ -114,28 +123,31 @@ final class QueryLocate {
         if (!strong && matches > 0) out.limitations.add("partial_intent_match");
         out.value.addProperty("matches", matches);
         out.truncated = matches > limit;
-        out.limitations.add("static_relationships_only");
         int rank = 0;
         for (Hit hit : top.stream().sorted(BEST).toList()) {
-            Symbol s = hit.symbol();
-            JsonObject row = graph.staticSymbol(s);
-            row.remove("summary");
-            row.addProperty("map", ".grai/src/" + s.file() + ".grai");
-            row.addProperty("rank", ++rank);
+            var row = anchor(graph, hit.symbol(), ++rank);
             row.addProperty("basis", hit.signals().getFirst());
             JsonArray signals = new JsonArray();
             hit.signals().forEach(signals::add);
             row.add("signals", signals);
-            Description description = graph.snapshot.description(s.id());
-            if (description != null && !description.summary().isBlank()) {
-                row.addProperty("derived_summary", description.summary());
-            }
-            context(graph, s, out, tests, row);
+            context(graph, hit.symbol(), out, tests, row, null);
             out.add(row, limit);
         }
     }
 
-    private static boolean editable(Symbol s) {
+    static JsonObject anchor(QueryGraph graph, Symbol s, int rank) {
+        JsonObject row = graph.staticSymbol(s);
+        row.remove("summary");
+        row.addProperty("map", ".grai/src/" + s.file() + ".grai");
+        row.addProperty("rank", rank);
+        Description description = graph.snapshot.description(s.id());
+        if (description != null && !description.summary().isBlank()) {
+            row.addProperty("derived_summary", description.summary());
+        }
+        return row;
+    }
+
+    static boolean editable(Symbol s) {
         return !s.name().startsWith("<") && (s.summary() == null || !s.summary().startsWith("Synthetic record accessor."));
     }
 
@@ -250,10 +262,15 @@ final class QueryLocate {
         }
     }
 
-    private void context(QueryGraph graph, Symbol s, Reply out, boolean tests, JsonObject row) {
+    static void behaviorContext(QueryGraph graph, Symbol s, Reply out, boolean tests, JsonObject row, Edge match) {
+        new QueryLocate("").context(graph, s, out, tests, row, match);
+    }
+
+    private void context(QueryGraph graph, Symbol s, Reply out, boolean tests, JsonObject row, Edge match) {
         var callers = new ArrayList<Link>();
         var dependencies = new ArrayList<Link>();
         var references = new ArrayList<Link>();
+        if (match != null) dependencies.add(new Link(match.target(), match, null, Integer.MAX_VALUE));
         collect(graph, s, out, tests, true, callers, references, null);
         collect(graph, s, out, tests, false, dependencies, references, null);
         if (tests && references.size() < 2) {

@@ -23,7 +23,7 @@ public final class Worker {
     private List<String> hits = List.of();
 
     private record Request(String op, int threads, List<Source> files, Snapshot current,
-                           Snapshot previous, String tool, JsonObject args, List<String> hits) {}
+                           Snapshot previous, String tool, JsonObject args, List<String> hits, JsonObject behavior) {}
 
     public static void main(String[] args) throws IOException {
         new Worker().serve(new InputStreamReader(System.in, StandardCharsets.UTF_8),
@@ -77,8 +77,8 @@ public final class Worker {
                 yield new JsonObject();
             }
             case "query" -> {
-                hits = request.hits();
-                yield queries.run(request.tool(), request.args());
+                hits = request.hits() == null ? List.of() : request.hits();
+                yield queries.run(request.tool(), request.args(), request.behavior());
             }
             default -> throw new IllegalArgumentException("Invalid worker command.");
         };
