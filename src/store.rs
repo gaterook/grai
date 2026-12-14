@@ -70,6 +70,13 @@ pub struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<String>,
     pub policy: String,
+    /// Earlier policies approved for this checkout, the most recent first.
+    /// Returning to one of them needs no new approval.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approved: Vec<String>,
+    /// What Git had checked out at the last publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
     pub snapshot: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_snapshot: Option<String>,
@@ -83,9 +90,22 @@ pub struct Receipt {
     pub outputs: BTreeMap<String, String>,
 }
 const MAX_RECEIPT: usize = 16 * 1024 * 1024;
+/// Approved policies remembered per checkout, the current one included.
+pub const MAX_POLICIES: usize = 16;
 impl Receipt {
     pub fn source(&self) -> &str {
         self.source_snapshot.as_deref().unwrap_or(&self.snapshot)
+    }
+
+    /// Every policy approved for this checkout, the current one first.
+    pub fn policies(&self) -> Vec<String> {
+        let mut all: Vec<String> = Vec::new();
+        for policy in std::iter::once(&self.policy).chain(&self.approved) {
+            if !policy.is_empty() && !all.contains(policy) && all.len() < MAX_POLICIES {
+                all.push(policy.clone());
+            }
+        }
+        all
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -155,9 +175,22 @@ impl Trust {
     }
 
     fn area(&self, create: bool) -> Result<Option<Root>> {
+        self.private(&["db", self.key.as_str()], create)
+    }
+
+    /// The content-keyed analysis cache that this user's checkouts share.
+    /// Without `create`, a missing cache is `None`.
+    pub fn graphs(&self, create: bool) -> Result<Option<crate::cache::Graphs>> {
+        Ok(self
+            .private(&["cache", "graphs"], create)?
+            .map(|root| crate::cache::Graphs::new(root.path)))
+    }
+
+    /// A private directory below the state directory, verified at each level.
+    fn private(&self, parts: &[&str], create: bool) -> Result<Option<Root>> {
         use std::os::unix::fs::DirBuilderExt;
         let mut path = self.dir.clone();
-        for part in ["", "db", self.key.as_str()] {
+        for part in std::iter::once("").chain(parts.iter().copied()) {
             if !part.is_empty() {
                 path.push(part);
             }
@@ -190,8 +223,9 @@ impl Trust {
             .area(true)?
             .context("Missing private database directory")?;
         if let Some(bytes) = area.read("progress.html", 128 * 1024)? {
+            // The page is written without a flush, so a crash can empty it.
             ensure!(
-                bytes.starts_with(b"<!doctype html><!-- GRAI progress -->"),
+                bytes.is_empty() || bytes.starts_with(b"<!doctype html><!-- GRAI progress -->"),
                 "Unknown local progress file"
             );
         }
@@ -275,6 +309,24 @@ impl Trust {
         ))
     }
 
+    /// Descriptions kept for code that left the current snapshot. The pool is
+    /// a cache: a missing or unreadable one is empty.
+    pub fn pool(&self) -> crate::enrich::Pool {
+        self.area(false)
+            .ok()
+            .flatten()
+            .and_then(|area| area.read("pool.json", MAX_DB).ok().flatten())
+            .map(|bytes| crate::enrich::Pool::parse(&bytes))
+            .unwrap_or_default()
+    }
+
+    pub fn save_pool(&self, pool: &crate::enrich::Pool) -> Result<()> {
+        let area = self
+            .area(true)?
+            .context("Missing private database directory")?;
+        area.write("pool.json", &pool.bytes()?)
+    }
+
     pub fn refresh_backup(&self, receipt: &Receipt, current: &Snapshot) -> Result<()> {
         if let Some(expected) = &receipt.backup {
             let area = self
@@ -287,6 +339,12 @@ impl Trust {
             }
         }
         Ok(())
+    }
+
+    /// Whether an error interrupted the last publication after it saved its
+    /// pending receipt.
+    pub fn interrupted(&self) -> Result<bool> {
+        Ok(self.read_record()?.is_some_and(|r| r.pending.is_some()))
     }
 
     pub fn load(&self) -> Result<Option<Receipt>> {

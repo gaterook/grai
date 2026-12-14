@@ -597,11 +597,21 @@ pub fn serve(mut engine: Session) -> Result<()> {
             if n == 0 {
                 break;
             }
-            if n as u64 > MAX_REQUEST {
-                let _ = tx.send(vec![]);
-                break;
-            }
-            if tx.send(line).is_err() {
+            // Skip the rest of an oversized frame, refuse it and keep serving.
+            let frame = if n as u64 > MAX_REQUEST {
+                let mut complete = line.ends_with(b"\n");
+                while !complete {
+                    line.clear();
+                    match (&mut input).take(MAX_REQUEST).read_until(b'\n', &mut line) {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => complete = line.ends_with(b"\n"),
+                    }
+                }
+                None
+            } else {
+                Some(line)
+            };
+            if tx.send(frame).is_err() {
                 break;
             }
         }
@@ -612,19 +622,16 @@ pub fn serve(mut engine: Session) -> Result<()> {
     let mut next = Instant::now() + interval;
     loop {
         match rx.recv_timeout(roots.wait(next.saturating_duration_since(Instant::now()))) {
-            Ok(line) => {
-                let response = match parse(&line) {
-                    Ok(request) if engine.selectable() => match roots.route(request) {
+            Ok(frame) => {
+                let response = match frame.as_deref().map(parse) {
+                    None => Some(error(Value::Null, -32600, "Request exceeds 128 KiB")),
+                    Some(Ok(request)) if engine.selectable() => match roots.route(request) {
                         Route::Forward(message) => handle(&mut engine, message),
                         Route::Send(response) => Some(response),
                         Route::Ignore => None,
                     },
-                    Ok(request) => handle(&mut engine, request),
-                    Err(_) => Some(error(
-                        Value::Null,
-                        -32700,
-                        "Invalid JSON or oversized request",
-                    )),
+                    Some(Ok(request)) => handle(&mut engine, request),
+                    Some(Err(_)) => Some(error(Value::Null, -32700, "Invalid JSON")),
                 };
                 if let Some(reply) = response {
                     serde_json::to_writer(&mut out, &reply)?;

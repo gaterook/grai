@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     io::{BufRead, BufReader, BufWriter, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{OnceLock, mpsc},
     thread,
@@ -14,6 +14,8 @@ pub struct Worker {
     input: BufWriter<ChildStdin>,
     output: BufReader<ChildStdout>,
     _archive: Option<tempfile::NamedTempFile>,
+    /// The analyzer this process runs, or `None` for an unknown JDK.
+    pub identity: Option<String>,
 }
 
 fn java() -> Result<PathBuf> {
@@ -58,6 +60,30 @@ pub fn heap_mib() -> u32 {
         let bytes = 0;
         heap_for_memory(bytes)
     })
+}
+
+/// Identifies the analyzer that would run now: this build, its Java worker,
+/// the JDK and the heap. A cached analysis is reused only for the same one.
+pub fn identity() -> Result<String> {
+    identity_of(&java()?)
+}
+
+fn identity_of(java: &Path) -> Result<String> {
+    let jar = match SERVER_JAR.get() {
+        Some(bytes) => crate::files::digest(bytes),
+        None => crate::files::digest(std::fs::read(Worker::bundled_jar()?)?),
+    };
+    let home = java
+        .parent()
+        .and_then(Path::parent)
+        .context("Unknown JDK home")?;
+    let release = std::fs::read(home.join("release")).context("Missing JDK release file")?;
+    Ok(crate::files::digest(format!(
+        "{}\0{jar}\0{}\0{}",
+        env!("CARGO_PKG_VERSION"),
+        crate::files::digest(release),
+        heap_mib()
+    )))
 }
 
 // A plugin manager can evict or replace a package while stdio is still open.
@@ -110,7 +136,9 @@ impl Worker {
             Some(file) => file.path().to_path_buf(),
             None => Self::bundled_jar()?,
         };
-        let mut child = Command::new(java()?)
+        let java = java()?;
+        let identity = identity_of(&java).ok();
+        let mut child = Command::new(java)
             .current_dir("/")
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
@@ -133,9 +161,15 @@ impl Worker {
             output: BufReader::new(child.stdout.take().context("Missing worker output")?),
             child,
             _archive: archive,
+            identity,
         })
     }
     pub fn request<T: Serialize, R: DeserializeOwned>(&mut self, msg: &T) -> Result<R> {
+        serde_json::from_slice(&self.request_bytes(msg)?).context("Invalid Java worker response")
+    }
+
+    /// The worker's response line, without parsing it.
+    pub fn request_bytes<T: Serialize>(&mut self, msg: &T) -> Result<Vec<u8>> {
         let (mut buf, child) = (Vec::new(), &mut self.child);
         let (done, control) = mpsc::channel::<()>();
         // A broken compiler cannot keep the index lock forever. The OS child handle
@@ -165,7 +199,8 @@ impl Worker {
             !buf.starts_with(b"{\"worker_error\":"),
             "Java rejected this request. Verify the input parameters and project source"
         );
-        serde_json::from_slice(&buf).context("Invalid Java worker response")
+        buf.pop();
+        Ok(buf)
     }
 }
 impl Drop for Worker {

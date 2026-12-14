@@ -6,6 +6,33 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+/// An opaque token for what the repository holding `root` has checked out:
+/// its branch, or its commit when detached. None outside Git. Sync compares
+/// it with the last publication to tell a branch switch from a pull or edit.
+pub fn head(root: &Path) -> Option<String> {
+    let small = |path: &Path| -> Option<String> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > 4096 {
+            return None;
+        }
+        String::from_utf8(std::fs::read(path).ok()?).ok()
+    };
+    for dir in root.ancestors() {
+        let marker = dir.join(".git");
+        let Ok(meta) = std::fs::symlink_metadata(&marker) else {
+            continue;
+        };
+        let admin = if meta.is_dir() {
+            marker
+        } else {
+            dir.join(small(&marker)?.strip_prefix("gitdir: ")?.trim_end())
+        };
+        let head = small(&admin.join("HEAD"))?;
+        return Some(crate::files::digest(head.trim_end()));
+    }
+    None
+}
+
 pub struct Linked {
     pub primary: PathBuf,
     pub primary_branch: Option<String>,

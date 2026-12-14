@@ -113,5 +113,13 @@ class HostRoots(unittest.TestCase):
         self.assertFalse((self.repo / ".grai").exists())
 
 
+    def test_an_oversized_frame_is_refused_without_ending_the_session(self):
+        self.client.stdin.write(" " * (200 * 1024) + "\n")
+        self.client.stdin.flush()
+        self.assertTrue(select.select([self.client.stdout], [], [], 12)[0], "No reply")
+        refused = json.loads(self.client.stdout.readline())
+        self.assertEqual((refused["id"], refused["error"]["code"]), (None, -32600))
+        self.send(id=2, method="ping")
+        self.receive(2)
 if __name__ == "__main__":
     unittest.main(verbosity=2)

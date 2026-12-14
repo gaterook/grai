@@ -140,9 +140,10 @@ Use `grai --repo /absolute/project COMMAND` or run a project command in the inte
 | `sync [paths...]` | Refresh the working tree. Relative paths are hints. Resolution includes other files whose bindings may change. |
 | `sync --staged [paths...]` | Inspect the Git index separately and return a [private staged snapshot](STAGED.md) with its own sources and maps. |
 | `watch` | Index once and poll for saved changes until stopped. |
+| `progress [path]` | Print the location of the private, auto-refreshing progress page without scanning the project. |
 | `status` or `check` | Inspect freshness, changes and coverage. `check` also requires a verified current database and checks each expected map against its receipt. |
 | `describe` | Preview pending tasks. Filter by `--file` or `--symbol` and request 1–25 items with `--limit`. |
-| `describe --submit` | Read one reviewed [JSON batch](ENRICHMENT.md) from stdin. `--max-spend` defaults to zero. GRAI cannot meter or cap your host subscription. |
+| `describe --submit` | Read one reviewed [JSON batch](ENRICHMENT.md) from stdin. GRAI never makes a billable model call and cannot meter or cap your host subscription. |
 | `export --markdown` | Recreate missing maps from a current verified graph. |
 | `rebuild` | Reanalyze locally, dropping the previous graph and imported bindings. Revalidate descriptions present in source maps. Preserve local edits before recovery. |
 | `query TOOL 'JSON'` | Run a local read-only query using the tool arguments below. |
@@ -151,22 +152,26 @@ Use `grai --repo /absolute/project COMMAND` or run a project command in the inte
 
 Use `--dry-run` with `init`, `index`, `sync`, `export --markdown`, `rebuild` or `describe --submit` to preview the operation without publishing changes.
 
+The exit code is 0 on success, 2 for invalid arguments or input, 4 when a budget or size limit is exceeded, 5 for an integrity problem such as a digest mismatch, an unverified database or a conflicting edit, and 3 for any other failure, including a result that reports an error.
+
 ## Local storage and Git
 
 Share Markdown through Git. Each checkout keeps its own SQLite database.
 
-1. Run `$grai:analyze` on the intended branch. If an older GRAI generated exactly `*` in `.grai/.gitignore`, a successful index or sync replaces that default with rules for sharing source maps. Custom ignore rules stay intact.
+1. Run `$grai:analyze` on the intended branch. If `.grai/.gitignore` holds exactly `*`, an explicitly approved index or sync replaces it with rules for sharing source maps and reports `maps_sharing_enabled`. A watcher or session never does. Custom ignore rules stay intact.
 2. Review `git status --short -uall -- .grai` and the generated text for private content. The shareable paths are `.grai/src/**/*.java.grai`, `.grai/evidence/**/*.java.json`, `.grai/config.yaml`, `.grai/.gitignore` and `.grai/.gitattributes`. Review the matching source changes too. Check a missing map with `git check-ignore -v -- .grai/src/path/Type.java.grai`. A repository or global ignore rule can override discovery.
 3. Commit the reviewed paths with the corresponding sources and push the branch using your normal Git workflow. GRAI never stages, commits or pushes automatically. A teammate can read the Markdown immediately.
 4. After cloning, run `grai analyze` or approve `$grai:analyze`. Rust rebuilds the graph and search index locally, checks each map against allowed source files, and validates declaration fingerprints, line ranges and call sites. Valid descriptions and call explanations need no new model request. Stale entries return to the queue. Claim hashes detect accidental edits. They do not authenticate the author or establish factual accuracy.
 
-After a merge or checkout, run `grai sync` to refresh immediately. An approved watcher also detects changes to the shared maps about once a minute. Changes to exclusions require renewed approval. If Git reports a conflict in a card or its evidence, resolve any Java source conflict first, then run `grai sync` without editing the markers. Sync verifies the prose of both sides against their evidence and rewrites both files with every description whose declaration still matches. Stage both files and finish the merge. When both branches described the same declaration, the current branch's description is kept. Sync refuses a conflict with prose that has no evidence and leaves the files untouched. Local coverage and navigation indexes are regenerated in each checkout, avoiding a shared counter conflict on every batch.
+After a merge or checkout, run `grai sync` to refresh immediately. Descriptions follow identical code across branches. After a branch switch, sync keeps each description whose declaration and direct callees are unchanged and adds it to the new branch's card and evidence, so `git status` shows those files. Commit them to share the descriptions on that branch, or discard them. On the same branch a changed card is authoritative: a description removed from it by a pull or a discarded edit stays removed. A private pool keeps descriptions whose code changed and restores one when the same code returns on any branch. `grai rebuild` trusts only the cards and empties the pool. An approved watcher also detects changes to the shared maps about once a minute. New exclusions require renewed approval. Each checkout remembers up to 16 approved sets of exclusions, so a watcher or session follows a return to a branch whose exclusions were approved before. A session accepts only the sets this checkout remembered when it was selected and those approved in it, so another session's approval never widens it. A CLI command approves the exclusions it runs with. If Git reports a conflict in a card or its evidence, resolve any Java source conflict first, then run `grai sync` without editing the markers. Sync verifies the prose of both sides against their evidence and rewrites both files with every description whose declaration still matches. Stage both files and finish the merge. When both branches described the same declaration, the current branch's description is kept. Sync refuses a conflict with prose that has no evidence and leaves the files untouched. Local coverage and navigation indexes are regenerated in each checkout, avoiding a shared counter conflict on every batch.
 
 | Private user path | Purpose |
 | --- | --- |
 | `~/.grai/db/<id>/index.db` | SQLite graph, private sentence vectors, lexical FTS5 index, descriptions and at most one previous graph. |
 | `~/.grai/db/<id>/descriptions.json` | Verified description recovery data with source-relative evidence. |
-| `~/.grai/<id>.json` | Publication receipt, hashes and watch approval. |
+| `~/.grai/db/<id>/pool.json` | Up to 20,000 descriptions whose code left the current snapshot, keyed by that code's fingerprint. |
+| `~/.grai/<id>.json` | Publication receipt, hashes, watch approval, up to 16 approved sets of exclusions and a digest of the checked-out Git branch. |
+| `~/.grai/cache/graphs/` | Java analyses shared by all checkouts of this user, keyed by content. At most 10 GB. |
 | `~/.grai/db/<id>/progress.html` | Local view of the last operation and aggregate coverage. Excludes source text and project paths. |
 | `~/.grai/staged/<snapshot>/` | Private Java copies for the optional [staged view](STAGED.md). |
 
@@ -233,10 +238,10 @@ Project settings cannot grant write access, enable build execution or authorize 
 ### Refresh and recovery
 
 * An approved watcher checks saved changes about every five seconds while connected. Every graph read rechecks the policy, directory entries and file metadata. For up to 30 seconds, the server can reuse verified source and database contents when identity, size, modification and change timestamps still match. It falls back to hashing on changes or coarse change timestamps. Source excerpts, status and writes use fresh reads. Unsaved buffers remain invisible. A commit with identical source inputs needs no graph rebuild.
-* Changed inputs trigger a fresh Java analysis across the selected project. GRAI writes only changed maps, removes obsolete verified cards and reuses descriptions whose evidence remains valid. Run `query impact '{"base":"previous","max_tokens":8000}'` to compare the last two local graph snapshots. A rebuild, an exclusion change or skipped files can remove the previous snapshot.
+* Changed inputs trigger a fresh Java analysis across the selected project, unless this user has analyzed the same tree before. A private cache under `~/.grai/cache/graphs/` keeps each analysis by the digest of every indexed file, the exclusions, the GRAI build, the JDK and the heap. A return to a branch, or the same tree in another checkout, reuses it without Java and publishes the same maps. The cache holds code facts but no descriptions. It keeps at most 10 GB, removes the least recently used analyses first and can be deleted at any time. `grai doctor` reports its size, `grai rebuild` bypasses it and the sync report names the outcome in `graph_cache`. GRAI writes only changed maps, removes obsolete verified cards and reuses descriptions whose evidence remains valid, including those kept for identical code on other branches. Run `query impact '{"base":"previous","max_tokens":8000}'` to compare the last two local graph snapshots. A rebuild, an exclusion change or skipped files can remove the previous snapshot.
 * A successful standalone `analyze`, `index`, working-tree `sync` or `rebuild` clears the stored watch approval. A policy change also pauses automatic refresh. Use a new approved `grai_analyze` selection to resume watching.
 * Keep personal notes outside generated cards, for example in `.grai/notes/`. A conflicting edit stops publication. An explicit `export --markdown` keeps the edited card and puts the generated alternative in `.grai/conflicts/`. Preserve the edited card separately and move it aside before retrying. Each file is replaced atomically, then the receipt is saved last. Readers of raw Markdown can briefly see mixed generations.
-* After interruption, run `check` and inspect the reported changes. Use `sync` for interrupted publication or stale sources or `export --markdown` for missing cards. Review any unexpected database change before using `rebuild`. GRAI checks the database digest before opening it as SQLite.
+* After interruption, run `check` and inspect the reported changes. Use `sync` for interrupted publication or stale sources or `export --markdown` for missing cards. A session's next request, or a watcher, also finishes an interrupted publication. `check` and `status` only report it. Review any unexpected database change before using `rebuild`. GRAI checks the database digest before opening it as SQLite.
 
 ## MCP contract
 

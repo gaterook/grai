@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{
     cell::RefCell,
     io::Write,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const URI: &str = "ui://grai/progress.html";
@@ -40,6 +40,7 @@ pub struct Progress {
     dir: Option<Root>,
     live: bool,
     data: Value,
+    saved: Option<Instant>,
 }
 
 impl Progress {
@@ -50,6 +51,7 @@ impl Progress {
             dir,
             live: enabled,
             data: json!({"batch":batch,"enrichment":previous}),
+            saved: None,
         };
         state.stage(
             0.,
@@ -69,15 +71,31 @@ impl Progress {
     }
 
     pub fn stage(&mut self, step: f64, message: &str) {
+        self.show(step, message, false);
+    }
+
+    fn show(&mut self, step: f64, message: &str, last: bool) {
         if self.live {
             notify(step, message);
             self.data["step"] = json!(step);
             self.data["message"] = json!(message);
-            self.save();
+            self.save(last);
         }
     }
 
-    fn save(&mut self) {
+    /// Writes each stage at once and progress within a stage at most once a
+    /// second, without a flush to stable storage: the page is an optional
+    /// view, not a record.
+    fn save(&mut self, last: bool) {
+        let partial = self.data["step"].as_f64().is_some_and(|s| s.fract() != 0.);
+        if !last
+            && partial
+            && self
+                .saved
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
         if let Some(dir) = &self.dir {
             self.data["updated"] = json!(
                 SystemTime::now()
@@ -90,9 +108,10 @@ impl Progress {
                 &self.data.to_string().replace('<', "\\u003c"),
             );
             // Losing the optional view must never interrupt a verified publication.
-            if dir.write(FILE, html.as_bytes()).is_err() {
+            if dir.write_view(FILE, html.as_bytes()).is_err() {
                 self.dir = None;
             }
+            self.saved = Some(Instant::now());
         }
     }
 
@@ -113,7 +132,7 @@ impl Progress {
             "Index ready. {} of {} AI descriptions saved",
             coverage["completed"], coverage["eligible"]
         );
-        self.stage(6., &message);
+        self.show(6., &message, true);
         self.live = false;
         if let Some(dir) = &self.dir {
             result["progress_path"] = json!(dir.path.join(FILE));
@@ -127,7 +146,7 @@ impl Drop for Progress {
         if self.live {
             self.data["failed"] = json!(true);
             self.data["message"] = json!("Operation stopped. Check index_status before resuming.");
-            self.save();
+            self.save(true);
         }
     }
 }

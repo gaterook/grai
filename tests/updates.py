@@ -251,6 +251,28 @@ class Updates(unittest.TestCase):
         self.run_cli("sync")
         self.assertFalse(self.run_cli("check")["stale"])
 
+    def test_a_session_request_finishes_an_interrupted_publication(self):
+        database = Path(self.run_cli("index")["database_path"])
+        state = self.state / f"{database.parent.name}.json"
+        prior = json.loads(state.read_text())
+        root = self.project / ".grai/_index.grai"
+        old_index = root.read_bytes()
+        self.source.write_text(self.source.read_text().replace("order == null", "null == order"))
+        new = self.run_cli("sync")
+        pending = json.loads(state.read_text())
+        # Simulate a full disk after the SQLite rename and before the root index.
+        root.write_bytes(old_index)
+        state.write_text(json.dumps(dict(prior, pending=pending)))
+        # A check only reports the interrupted publication.
+        self.assertIn("interrupted", self.run_cli("check", fail=True))
+        self.assertIn("pending", json.loads(state.read_text()))
+        # The next request of a session finishes it without a manual sync.
+        status = self.run_cli("query", "index_status")
+        self.assertEqual((status["snapshot"], status["stale"]), (new["snapshot"], False))
+        self.assertNotIn("pending", json.loads(state.read_text()))
+        self.assertEqual(root.read_bytes(), old_index)
+        self.assertFalse(self.run_cli("check")["stale"])
+
     def test_compact_map_keeps_explicit_overloads_and_leaves_unexplained_calls_to_the_graph(self):
         (self.project / "Inventory.java").write_text("""class Inventory {
     static final int LIMIT = 4;

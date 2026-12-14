@@ -221,14 +221,13 @@ class Commands(unittest.TestCase):
                 self.cli("sync", path, code=2)
         self.assertEqual(self.inventory(), before)
 
-    def test_spending_limit_and_submission_size_guards(self):
+    def test_submission_size_guard_and_no_spending_option(self):
         self.cli("index")
         before = self.inventory()
-        for amount in ("NaN", "inf", "-inf", "-0.1"):
-            with self.subTest(amount=amount):
-                self.cli("describe", f"--max-spend={amount}", code=2)
-        self.cli("describe", "--submit", "--max-spend=0", stdin=" " * 131073, code=4)
-        self.cli("describe", "--max-spend=0", "--limit", "1")
+        # GRAI never makes a billable model call, so it offers no spending limit.
+        self.cli("describe", "--max-spend=0", code=2)
+        self.cli("describe", "--submit", stdin=" " * 131073, code=4)
+        self.cli("describe", "--limit", "1")
         status = self.cli("status")
         self.assertEqual(status["model_spend_usd"], 0)
         self.assertFalse(status["remote_requests"])

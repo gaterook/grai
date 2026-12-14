@@ -10,6 +10,7 @@ import select
 import sqlite3
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -646,6 +647,47 @@ class Invoice {
                 self.assertEqual(status["enrichment"]["links"], 1)
                 self.assertFalse(second("grai_tasks", symbol=TOTAL)["tasks"])
                 first("grai_submit", reject=True, **batch)
+
+    def test_a_session_returns_to_exclusions_approved_before_it_started(self):
+        ignore = self.root / ".graiignore"
+        ignore.write_text("Extra.java\n")
+        subprocess.run([BIN, "--repo", self.root, "analyze"], cwd=self.home, env=self.env,
+                       check=True, capture_output=True, timeout=45)
+        ignore.unlink()
+        with self.server(watch=True) as call:
+            self.assertEqual(call("index_status")["files"], 2)
+            # The checkout remembers the narrower exclusions, so the watcher
+            # follows a return to them without a new selection.
+            ignore.write_text("Extra.java\n")
+            self.assertFalse(call("index_status")["policy_changed"])
+            deadline = time.monotonic() + 20
+            while call("index_status")["stale"] and time.monotonic() < deadline:
+                time.sleep(0.3)
+            status = call("index_status")
+            self.assertFalse(status["stale"] or status["policy_changed"])
+            self.assertTrue(status["watching"])
+            self.assertEqual(status["files"], 1)
+            self.assertFalse(call("search", query="Extra")["results"])
+            # Exclusions never approved here still pause the session.
+            ignore.write_text("Other.java\n")
+            self.assertTrue(call("index_status")["policy_changed"])
+
+    def test_a_watcher_never_turns_a_private_policy_into_sharing(self):
+        policy = self.root / ".grai/.gitignore"
+        with self.server(watch=True) as call:
+            self.assertEqual(call("index_status")["files"], 2)
+            policy.write_text("*\n")
+            self.source.write_text(self.source.read_text() + "// saved\n")
+            deadline = time.monotonic() + 20
+            while call("index_status")["stale"] and time.monotonic() < deadline:
+                time.sleep(0.3)
+            self.assertFalse(call("index_status")["stale"])
+            self.assertEqual(policy.read_text(), "*\n")
+        # An explicitly approved sync may share the maps, and says so.
+        result = subprocess.run([BIN, "--repo", self.root, "sync"], cwd=self.home, env=self.env,
+                                check=True, capture_output=True, text=True, timeout=45)
+        self.assertTrue(json.loads(result.stdout)["maps_sharing_enabled"])
+        self.assertNotEqual(policy.read_text(), "*\n")
 
     def test_peer_approval_never_expands_an_existing_selection(self):
         ignore = self.root / ".graiignore"

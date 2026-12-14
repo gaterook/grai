@@ -1,4 +1,5 @@
 mod behavior;
+mod cache;
 mod embedding;
 mod engine;
 mod enrich;
@@ -161,9 +162,6 @@ enum Action {
         submit: bool,
         #[arg(long, requires = "submit")]
         dry_run: bool,
-        /// USD ceiling. GRAI never makes a billable model call.
-        #[arg(long, default_value_t = 0.0)]
-        max_spend: f64,
     },
     /// Run reproducible isolated Java controls.
     Eval {
@@ -370,12 +368,7 @@ fn run() -> Result<()> {
             symbol,
             submit,
             dry_run,
-            max_spend,
         } => {
-            ensure!(
-                max_spend.is_finite() && max_spend >= 0.0,
-                "Invalid spending limit"
-            );
             if submit {
                 let mut bytes = Vec::new();
                 std::io::stdin().take(131073).read_to_end(&mut bytes)?;

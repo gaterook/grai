@@ -1,5 +1,7 @@
 use crate::{
-    behavior, enrich,
+    behavior,
+    cache::{Graphs, Outcome},
+    enrich,
     files::{Root, Scan, Source, digest},
     markdown,
     progress::Progress,
@@ -36,6 +38,10 @@ enum Publication<'a> {
         old: Option<&'a Snapshot>,
         prior: Option<&'a rusqlite::Connection>,
         watch: bool,
+        head: Option<String>,
+        pool: &'a enrich::Pool,
+        /// An explicit approval may replace a private `*` ignore policy.
+        share: bool,
     },
     Batch {
         state: &'a mut Store,
@@ -87,7 +93,10 @@ pub struct Engine {
     active: Option<ActiveStore>,
     scan_cache: Option<crate::files::ScanCache>,
     pub selection: Option<String>,
-    approved_policy: Option<String>,
+    /// Policies approved in this session: the selection's own and those the
+    /// checkout remembered when it was approved. Without a session, every
+    /// policy the checkout remembers is approved.
+    approved: Option<Vec<String>>,
     pub setup: bool,
     pub watch: bool,
     pub watch_error: bool,
@@ -121,7 +130,7 @@ impl Engine {
             active: None,
             scan_cache: None,
             selection: None,
-            approved_policy: None,
+            approved: None,
             setup,
             watch,
             watch_error: false,
@@ -140,11 +149,26 @@ impl Engine {
         self.scan_cache = None;
     }
 
+    /// Whether this session's approval still covers the checkout's index.
+    fn covers(&self, receipt: &Receipt) -> bool {
+        self.approved
+            .as_ref()
+            .is_none_or(|set| set.contains(&receipt.policy))
+    }
+
+    /// Policies that can be indexed without a new approval.
+    fn allowed(&self, receipt: &Receipt) -> Vec<String> {
+        match &self.approved {
+            Some(set) => set.clone(),
+            None => receipt.policies(),
+        }
+    }
+
     pub fn status(&self, verify_cards: bool) -> Result<Value> {
         let receipt = self.trust.load()?;
         let scan = match self
             .root
-            .scan_with_policy(&self.pool, self.approved_policy.as_deref())
+            .scan_with_policy(&self.pool, self.approved.as_deref())
         {
             Err(e) if e.is::<crate::files::PolicyChanged>() => {
                 return Ok(
@@ -160,7 +184,9 @@ impl Engine {
             .as_ref()
             .is_some_and(|r| db.as_ref().is_some_and(|d| digest(d) == r.db));
         let stale = indexed && receipt.as_ref().is_some_and(|r| r.source() != scan.id);
-        let policy_changed = receipt.as_ref().is_some_and(|r| r.policy != scan.policy);
+        let policy_changed = receipt
+            .as_ref()
+            .is_some_and(|r| !self.allowed(r).contains(&scan.policy));
         let watching =
             indexed && !policy_changed && self.watch && receipt.as_ref().is_some_and(|r| r.watch);
         let action = if db.is_some() && !indexed {
@@ -237,22 +263,37 @@ impl Engine {
         }
         Ok(response)
     }
+    /// Finishes a publication that an error interrupted after it saved its
+    /// pending receipt, so a session never waits for a manual sync. Recovery
+    /// keeps only the two images this account prepared. It needs the writer
+    /// lock, so a publication still running elsewhere is left alone and the
+    /// next read reports it. CLI status and check only report the state.
+    pub fn resume(&self) -> Result<()> {
+        if self.trust.interrupted()?
+            && let Ok(_lock) = self.root.lock()
+        {
+            self.trust.recover(&self.root, false)?;
+        }
+        Ok(())
+    }
     pub fn poll(&mut self) -> Result<()> {
         if !self.watch || !self.setup {
             return Ok(());
         }
+        self.resume()?;
         if let Some(r) = self.trust.load()?
             && r.watch
-            && self.approved_policy.as_ref().is_none_or(|p| p == &r.policy)
+            && self.covers(&r)
         {
+            let allowed = self.allowed(&r);
             let source_changed = !self.trust.database_path().try_exists()?
                 || if self.scan_cache.is_some() {
                     self.root
-                        .query_scan(&self.pool, &r.policy, &mut self.scan_cache)?
+                        .query_scan(&self.pool, &allowed, &mut self.scan_cache)?
                         .id
                         != r.source()
                 } else {
-                    self.root.scan_with_policy(&self.pool, Some(&r.policy))?.id != r.source()
+                    self.root.scan_with_policy(&self.pool, Some(&allowed))?.id != r.source()
                 };
             // A pull can contain only descriptions. Bound full map verification
             // separately from the much more frequent Java source checks.
@@ -337,11 +378,7 @@ impl Engine {
             self.trust.recover(&self.root, force)?
         };
         ensure!(
-            approval
-                || self
-                    .approved_policy
-                    .as_ref()
-                    .is_none_or(|p| p == &receipt.policy),
+            approval || self.covers(&receipt),
             "Approval changed. Select the project again"
         );
         ensure!(
@@ -349,16 +386,28 @@ impl Engine {
             "Indexing or watch approval missing. Request a new project selection"
         );
         let mut progress = Progress::start(&self.trust, !dry_run, None);
+        let allowed = self.allowed(&receipt);
         let scan = self
             .root
-            .scan_with_policy(&self.pool, (!approval).then_some(receipt.policy.as_str()))?;
+            .scan_with_policy(&self.pool, (!approval).then_some(allowed.as_slice()))?;
         progress.scan(&scan);
         self.active = None;
         self.scan_cache = None;
         if approval && self.selection.is_some() {
-            self.approved_policy = Some(scan.policy.clone());
+            let earlier = receipt.policies().into_iter().filter(|p| p != &scan.policy);
+            let set = std::iter::once(scan.policy.clone()).chain(earlier);
+            self.approved = Some(set.take(crate::store::MAX_POLICIES).collect());
         }
         let watch = if approval { self.watch } else { receipt.watch };
+        // A branch switch carries descriptions of identical code to the new
+        // branch. On the same branch, a changed card is authoritative.
+        let head = crate::workspace::head(&self.root.path);
+        let switched = !force && head.is_some() && receipt.head.is_some() && head != receipt.head;
+        let mut pool = if force {
+            enrich::Pool::default()
+        } else {
+            self.trust.pool()
+        };
         let before = if force {
             None
         } else if let Some(bytes) = self.trust.database()? {
@@ -382,6 +431,7 @@ impl Engine {
             "No eligible Java source files in this project"
         );
         let changed = before.as_ref().map(|state| changes(&state.current, &scan));
+        let mut graph_cache = None;
         let (current, old, prior_db) = if import.is_none()
             && before.as_ref().is_some_and(|_| receipt.source() == scan.id)
         {
@@ -393,13 +443,17 @@ impl Engine {
             {
                 (Vec::new(), Vec::new())
             } else {
-                restored = enrich::shared::restore(
+                let removed;
+                (restored, removed) = enrich::shared::restore(
                     &self.root,
                     &scan,
                     &mut state.current,
                     &mut receipt,
                     false,
+                    switched,
                 )?;
+                pool.forget(&removed);
+                enrich::fill(&scan, &mut state.current, &pool)?;
                 let cards = markdown::cards(&scan, &state.current)?;
                 markdown::plan(&self.root, &receipt, &cards)?
             };
@@ -417,34 +471,28 @@ impl Engine {
                 && (state.current.descriptions.is_empty()
                     || behavior::compatible(&state.conn, &scan)?)
             {
-                self.root.prepare_maps()?;
+                let shared = self.root.prepare_maps(approval)?;
                 self.trust.refresh_backup(&receipt, &state.current)?;
-                if watch != receipt.watch {
-                    self.trust.save(&Receipt { watch, ..receipt })?;
+                if watch != receipt.watch || head != receipt.head {
+                    self.trust.save(&Receipt {
+                        watch,
+                        head,
+                        ..receipt
+                    })?;
                 }
                 self.watch_error = false;
-                return Ok(progress.finish(
-                    json!({"indexed":true,"snapshot":state.current.id,"scip":state.current.scip,"files":scan.files.len(),"unchanged":true,"maps_written":0,"watching":watch,"threads":self.threads,"changes":changed,"skipped":scan.skipped,
-                        "enrichment":enrich::status(&state.current),"symbols":state.current.analysis.symbols.len(),"sites":state.current.analysis.sites.len(),"limitations":state.current.analysis.limitations}),
-                ));
+                let mut result = json!({"indexed":true,"snapshot":state.current.id,"scip":state.current.scip,"files":scan.files.len(),"unchanged":true,"maps_written":0,"watching":watch,"threads":self.threads,"changes":changed,"skipped":scan.skipped,
+                    "enrichment":enrich::status(&state.current),"symbols":state.current.analysis.symbols.len(),"sites":state.current.analysis.sites.len(),"limitations":state.current.analysis.limitations});
+                if shared {
+                    result["maps_sharing_enabled"] = json!(true);
+                }
+                return Ok(progress.finish(result));
             }
             (state.current, state.previous, Some(state.conn))
         } else {
             let prior = before.filter(|_| receipt.policy == scan.policy);
-            let msg = Analyze {
-                op: "analyze",
-                threads: self.threads,
-                files: &scan.files,
-            };
-            progress.stage(
-                2.,
-                &format!(
-                    "Analyzing {} Java files with {} workers",
-                    scan.files.len(),
-                    self.threads
-                ),
-            );
-            let mut analysis: Analysis = self.worker()?.request(&msg)?;
+            let (mut analysis, outcome) = self.analysis(&scan, force, dry_run, &mut progress)?;
+            graph_cache = Some(outcome.name());
             if scan.skipped > 0 {
                 analysis.limitations.push("some_files_skipped".into());
             }
@@ -476,13 +524,21 @@ impl Engine {
                 prior.as_ref().map(|s| &s.current),
                 backup.as_ref(),
             )?;
-            enrich::shared::restore(
+            let (_, removed) = enrich::shared::restore(
                 &self.root,
                 &scan,
                 &mut current,
                 &mut receipt,
                 force || (prior.is_none() && backup.is_none()),
+                switched,
             )?;
+            pool.forget(&removed);
+            if !force {
+                enrich::fill(&scan, &mut current, &pool)?;
+            }
+            if let Some(previous) = &prior {
+                pool.retire(&previous.current, &current, &removed);
+            }
             let (old, prior_db) = prior.map_or((None, None), |s| {
                 let old = if scan.skipped != 0 {
                     None
@@ -500,10 +556,10 @@ impl Engine {
             let (writes, remove) = markdown::plan(&self.root, &receipt, &cards)?;
             return Ok(
                 json!({"dry_run":true,"files":scan.files.len(),"skipped":scan.skipped,"snapshot":current.id,
-                "scip":current.scip,"would_write":writes,"would_remove":remove,"enrichment":enrich::status(&current)}),
+                "scip":current.scip,"would_write":writes,"would_remove":remove,"enrichment":enrich::status(&current),"graph_cache":graph_cache}),
             );
         }
-        let (written, removed) = self.publish(
+        let (written, removed, shared) = self.publish(
             &receipt,
             &scan,
             Publication::Index {
@@ -511,15 +567,76 @@ impl Engine {
                 old: old.as_ref(),
                 prior: prior_db.as_ref(),
                 watch,
+                head,
+                pool: &pool,
+                share: approval,
             },
             &mut progress,
         )?;
-        Ok(progress.finish(
-            json!({"indexed":true,"snapshot":current.id,"scip":current.scip,"previous":old.map(|s|s.id),"files":scan.files.len(),"skipped":scan.skipped,"threads":self.threads,
+        let mut result = json!({"indexed":true,"snapshot":current.id,"scip":current.scip,"previous":old.map(|s|s.id),"files":scan.files.len(),"skipped":scan.skipped,"threads":self.threads,
             "maps_written":written,"maps_removed":removed,"enrichment":enrich::status(&current),"changes":changed,"watching":watch,"root_index":".grai/_index.grai",
             "symbols":current.analysis.symbols.len(),"sites":current.analysis.sites.len(),"limitations":current.analysis.limitations,
-            "elapsed_ms":start.elapsed().as_millis()}),
-        ))
+            "graph_cache":graph_cache,"elapsed_ms":start.elapsed().as_millis()});
+        if shared {
+            result["maps_sharing_enabled"] = json!(true);
+        }
+        Ok(progress.finish(result))
+    }
+
+    /// The Java analysis of a scan. A tree analyzed before, on any branch or
+    /// in any checkout, comes from the content-keyed cache without Java. A
+    /// rebuild always analyzes again, and a dry run keeps nothing.
+    fn analysis(
+        &mut self,
+        scan: &Scan,
+        force: bool,
+        dry_run: bool,
+        progress: &mut Progress,
+    ) -> Result<(Analysis, Outcome)> {
+        let graphs = self.trust.graphs(!dry_run).ok().flatten();
+        if !force && let Some(graphs) = &graphs {
+            let analyzer = match &self.worker {
+                Some(worker) => worker.identity.clone(),
+                None => crate::worker::identity().ok(),
+            };
+            let cached = analyzer
+                .and_then(|a| graphs.load(&Graphs::key(&a, &scan.id)))
+                .and_then(|raw| serde_json::from_slice(&raw).ok());
+            if let Some(analysis) = cached {
+                progress.stage(
+                    2.,
+                    &format!("Reusing the analysis of {} Java files", scan.files.len()),
+                );
+                return Ok((analysis, Outcome::Hit));
+            }
+        }
+        progress.stage(
+            2.,
+            &format!(
+                "Analyzing {} Java files with {} workers",
+                scan.files.len(),
+                self.threads
+            ),
+        );
+        let msg = Analyze {
+            op: "analyze",
+            threads: self.threads,
+            files: &scan.files,
+        };
+        let worker = self.worker()?;
+        let raw = worker.request_bytes(&msg)?;
+        let analysis = serde_json::from_slice(&raw).context("Invalid Java worker response")?;
+        let outcome = match (&graphs, &worker.identity) {
+            // A full disk or a concurrent writer costs only a later analysis.
+            (Some(graphs), Some(analyzer)) if !dry_run => {
+                match graphs.store(&Graphs::key(analyzer, &scan.id), &raw) {
+                    Ok(true) => Outcome::Stored,
+                    _ => Outcome::Missed,
+                }
+            }
+            _ => Outcome::Off,
+        };
+        Ok((analysis, outcome))
     }
 
     // Both analysis and host submissions go through the same guarded publication.
@@ -530,15 +647,19 @@ impl Engine {
         scan: &Scan,
         publication: Publication<'_>,
         progress: &mut Progress,
-    ) -> Result<(usize, usize)> {
+    ) -> Result<(usize, usize, bool)> {
         let batch = matches!(&publication, Publication::Batch { .. });
+        let share = matches!(&publication, Publication::Index { share: true, .. });
         progress.stage(3., "Rendering Markdown maps");
-        let (current, old, watch, cards, db) = match publication {
+        let (current, old, watch, cards, db, kept) = match publication {
             Publication::Index {
                 current,
                 old,
                 prior,
                 watch,
+                head,
+                pool,
+                share: _,
             } => {
                 let cards = markdown::cards(scan, current)?;
                 progress.stage(4., "Building the private SQLite index");
@@ -548,6 +669,7 @@ impl Engine {
                     watch,
                     cards,
                     Store::image(scan, current, old, prior, &self.pool, Some(progress))?,
+                    Some((head, pool)),
                 )
             }
             Publication::Batch { state, ids } => {
@@ -562,6 +684,7 @@ impl Engine {
                     receipt.watch,
                     cards,
                     db,
+                    None,
                 )
             }
         };
@@ -585,13 +708,24 @@ impl Engine {
             db: db_hash,
             watch,
             policy: scan.policy.clone(),
+            // A submission writes cards for the branch checked out now.
+            head: kept.as_ref().map_or_else(
+                || crate::workspace::head(&self.root.path),
+                |(head, _)| head.clone(),
+            ),
+            approved: receipt
+                .policies()
+                .into_iter()
+                .filter(|p| p != &scan.policy)
+                .take(crate::store::MAX_POLICIES - 1)
+                .collect(),
             outputs,
         };
         next.encode()?;
         self.trust.check_destinations()?;
         ensure!(
             self.root
-                .scan_with_policy(&self.pool, Some(&scan.policy))?
+                .scan_with_policy(&self.pool, Some(std::slice::from_ref(&scan.policy)))?
                 .id
                 == scan.id,
             "Sources changed during indexing. Retry after edits settle"
@@ -605,7 +739,7 @@ impl Engine {
         } else {
             markdown::plan(&self.root, receipt, &cards)?
         };
-        self.root.prepare_maps()?;
+        let shared = self.root.prepare_maps(share)?;
         // Readers refuse a torn publication. An explicitly approved sync can
         // recover a crash on either side of the atomic database replacement.
         self.trust.save(&Receipt {
@@ -636,6 +770,9 @@ impl Engine {
             self.root.remove_card(p)?;
         }
         self.trust.publish_data(&db, &backup, batch)?;
+        if let Some((_, pool)) = kept {
+            self.trust.save_pool(pool)?;
+        }
         if update.iter().any(|p| p == ".grai/_index.grai") {
             markdown::guard(&self.root, receipt, ".grai/_index.grai")?;
             self.root
@@ -644,7 +781,11 @@ impl Engine {
         self.trust.save(&next)?;
         self.active = None;
         self.watch_error = false;
-        Ok((markdown::map_count(&update), markdown::map_count(&remove)))
+        Ok((
+            markdown::map_count(&update),
+            markdown::map_count(&remove),
+            shared,
+        ))
     }
 
     pub fn submit(&mut self, args: &Value, dry_run: bool) -> Result<Value> {
@@ -671,9 +812,7 @@ impl Engine {
             .load()?
             .context("Select and index a project first")?;
         ensure!(
-            self.approved_policy
-                .as_ref()
-                .is_none_or(|p| p == &receipt.policy),
+            self.covers(&receipt),
             "Approval changed. Select the project again"
         );
         ensure!(
@@ -682,7 +821,7 @@ impl Engine {
         );
         let scan = self
             .root
-            .scan_with_policy(&self.pool, Some(&receipt.policy))?;
+            .scan_with_policy(&self.pool, Some(&self.allowed(&receipt)))?;
         ensure!(
             scan.id == receipt.source(),
             "Source changed. Refresh before requesting new tasks"
@@ -791,6 +930,7 @@ impl Engine {
     }
     pub fn call(&mut self, tool: &str, args: &Value) -> Result<Value> {
         ensure!(args.is_object(), "Expected an arguments object");
+        self.resume()?;
         match tool {
             "grai_tasks" => return self.tasks(args, enrich::Tasks::Page),
             "grai_submit" => return self.submit(args, false),
@@ -813,14 +953,13 @@ impl Engine {
             .load()?
             .context("Not indexed. Check index_status for setup instructions")?;
         ensure!(
-            self.approved_policy
-                .as_ref()
-                .is_none_or(|p| p == &receipt.policy),
+            self.covers(&receipt),
             "Approval changed. Select the project again"
         );
+        let allowed = self.allowed(&receipt);
         let scan = self
             .root
-            .query_scan(&self.pool, &receipt.policy, &mut self.scan_cache)?;
+            .query_scan(&self.pool, &allowed, &mut self.scan_cache)?;
         let mut active = self.query_store(&receipt)?;
         if scan.id != receipt.source() {
             let delta = changes(&active.store.current, &scan);

@@ -541,6 +541,7 @@ impl Project {
     }
 
     fn status(&self) -> Result<Value> {
+        self.engine.resume()?;
         let mut status = self.identify(self.engine.status(false)?);
         if let Some(draft) = &self.draft
             && status["indexed"] == true

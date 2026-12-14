@@ -504,6 +504,85 @@ class GitStorage(unittest.TestCase):
         self.assertEqual(fingerprint(card), before)
         self.assertFalse(list(home.rglob("index.db")))
 
+    def describe_on_branches(self, texts, branches):
+        # In one checkout a description follows identical code to the next
+        # branch, so the second branch is described in its own worktree.
+        first, second = branches
+        self.git(self.repo, "checkout", "-q", "-b", first, "main")
+        self.cli(self.repo, "sync")
+        self.describe_symbol(self.repo, f"Alpha#{first}()", texts[first])
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", f"Describe {first}")
+        tree = self.base / "Second worktree"
+        self.git(self.repo, "worktree", "add", "-q", "-b", second, str(tree), "main")
+        self.cli(tree, "analyze")
+        self.describe_symbol(tree, f"Alpha#{second}()", texts[second])
+        self.git(tree, "add", "-A")
+        self.git(tree, "commit", "-qm", f"Describe {second}")
+
+    def test_descriptions_follow_identical_code_across_branches(self):
+        self.git(self.repo, "init", "-q", "-b", "main")
+        source = self.repo / "src/Alpha.java"
+        source.parent.mkdir(parents=True)
+        original = "class Alpha {\n    int alpha() { return 1; }\n    void beta() {}\n}\n"
+        source.write_text(original)
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Java sources")
+        self.cli(self.repo, "analyze")
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Share the map")
+        plain = (self.repo / CARD).read_text()
+        line = "- `alpha()` — Returns one.\n"
+
+        def sync(branch=None):
+            if branch:
+                self.git(self.repo, "checkout", "-q", branch)
+            return self.cli(self.repo, "sync")["enrichment"]["completed"]
+
+        def changed():
+            status = self.git(self.repo, "status", "--porcelain", "--untracked-files=all")
+            return sorted(entry.split(maxsplit=1)[1] for entry in status.splitlines())
+
+        def discard():
+            # On the same branch a card is authoritative: discarding the change
+            # removes the description, and the pool forgets it.
+            self.git(self.repo, "checkout", "-q", "--", ".grai")
+            self.assertEqual(sync(), 0)
+            self.assertEqual(changed(), [])
+
+        self.git(self.repo, "checkout", "-q", "-b", "described")
+        self.describe_symbol(self.repo, "Alpha#alpha()", "Returns one.")
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Describe alpha")
+        # A switch keeps the description of identical code on the new branch.
+        self.assertEqual(sync("main"), 1)
+        self.assertIn(line, (self.repo / CARD).read_text())
+        self.assertEqual(changed(), sorted([CARD, PROOF]))
+        discard()
+        self.assertEqual((self.repo / CARD).read_text(), plain)
+        # Changed code drops the description, and the pool keeps it. It returns
+        # with the same code on a branch whose card lacks it.
+        self.assertEqual(sync("described"), 1)
+        self.git(self.repo, "checkout", "-q", "-b", "changed")
+        source.write_text(original.replace("return 1;", "return 2;"))
+        self.assertEqual(sync(), 0)
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Change alpha")
+        self.assertEqual(sync("main"), 1)
+        self.assertIn(line, (self.repo / CARD).read_text())
+        self.assertEqual(changed(), sorted([CARD, PROOF]))
+        discard()
+        # The forgotten description stays away after another round trip.
+        self.assertEqual(sync("changed"), 0)
+        self.assertEqual(sync("main"), 0)
+        self.assertEqual(changed(), [])
+        # A rebuild trusts only the cards and forgets the pool.
+        self.assertEqual(sync("described"), 1)
+        self.assertEqual(sync("changed"), 0)
+        self.assertEqual(self.cli(self.repo, "rebuild")["enrichment"]["completed"], 0)
+        self.assertEqual(sync("main"), 0)
+        self.assertEqual(changed(), [])
+
     def test_branches_describing_different_methods_merge_without_conflicts(self):
         self.git(self.repo, "init", "-q", "-b", "main")
         source = self.repo / "src/Alpha.java"
@@ -517,13 +596,7 @@ class GitStorage(unittest.TestCase):
         self.describe_symbol(self.repo, "Alpha#middle()", texts["middle"])
         self.git(self.repo, "add", "-A")
         self.git(self.repo, "commit", "-qm", "Describe the middle method")
-        for branch in ("alpha", "omega"):
-            self.git(self.repo, "checkout", "-q", "-b", branch, "main")
-            self.cli(self.repo, "sync")
-            self.describe_symbol(self.repo, f"Alpha#{branch}()", texts[branch])
-            self.git(self.repo, "add", "-A")
-            self.git(self.repo, "commit", "-qm", f"Describe {branch}")
-        self.git(self.repo, "checkout", "-q", "alpha")
+        self.describe_on_branches(texts, ("alpha", "omega"))
         # Each branch changed one card line and inserted one evidence line.
         self.git(self.repo, "merge", "-q", "--no-edit", "omega")
         card = (self.repo / CARD).read_text()
@@ -557,13 +630,7 @@ class GitStorage(unittest.TestCase):
         self.git(self.repo, "add", "-A")
         self.git(self.repo, "commit", "-qm", "Share the map")
         texts = {"alpha": "Opens the list.", "beta": "Follows the first."}
-        for branch in ("alpha", "beta"):
-            self.git(self.repo, "checkout", "-q", "-b", branch, "main")
-            self.cli(self.repo, "sync")
-            self.describe_symbol(self.repo, f"Alpha#{branch}()", texts[branch])
-            self.git(self.repo, "add", "-A")
-            self.git(self.repo, "commit", "-qm", f"Describe {branch}")
-        self.git(self.repo, "checkout", "-q", "alpha")
+        self.describe_on_branches(texts, ("alpha", "beta"))
         # Adjacent card lines and evidence inserted at one place conflict in Git.
         with self.assertRaises(subprocess.CalledProcessError):
             self.git(self.repo, "merge", "-q", "--no-edit", "beta")
@@ -585,6 +652,35 @@ class GitStorage(unittest.TestCase):
         self.git(self.repo, "commit", "-qm", "Merge the descriptions")
         self.assertEqual(self.cli(self.repo, "sync")["enrichment"]["completed"], 2)
         self.assertEqual(self.git(self.repo, "status", "--porcelain"), "")
+
+    def test_returning_to_approved_exclusions_needs_no_new_approval(self):
+        self.git(self.repo, "init", "-q", "-b", "main")
+        source = self.repo / "src/Alpha.java"
+        source.parent.mkdir(parents=True)
+        source.write_text("class Alpha { void alpha() {} }\n")
+        source.with_name("Hidden.java").write_text("class Hidden { void hidden() {} }\n")
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Java sources")
+        self.assertEqual(self.cli(self.repo, "analyze")["files"], 2)
+        self.git(self.repo, "checkout", "-q", "-b", "narrow")
+        ignore = self.repo / ".graiignore"
+        ignore.write_text("Hidden.java\n")
+        self.git(self.repo, "add", ".graiignore")
+        self.git(self.repo, "commit", "-qm", "Exclude a file")
+        # Exclusions never approved in this checkout need approval. A CLI sync
+        # is one; a watcher or a session needs it from the user.
+        self.assertTrue(self.cli(self.repo, "status")["policy_changed"])
+        self.assertEqual(self.cli(self.repo, "sync")["files"], 1)
+        for branch, files in (("main", 2), ("narrow", 1), ("main", 2)):
+            self.git(self.repo, "checkout", "-q", branch)
+            status = self.cli(self.repo, "status")
+            self.assertTrue(status["stale"] and not status["policy_changed"], branch)
+            self.assertEqual(self.cli(self.repo, "sync")["files"], files)
+        receipt = json.loads(next((self.home / ".grai").glob("*.json")).read_text())
+        self.assertEqual(len(receipt["approved"]), 1)
+        self.assertNotIn(receipt["policy"], receipt["approved"])
+        ignore.write_text("Alpha.java\n")
+        self.assertTrue(self.cli(self.repo, "status")["policy_changed"])
 
     def test_conflicted_edits_are_refused_and_left_in_place(self):
         self.git(self.repo, "init", "-q", "-b", "main")

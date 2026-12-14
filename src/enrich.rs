@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::LazyLock,
 };
 
@@ -270,6 +270,162 @@ pub fn backup(graph: &Snapshot) -> Result<Vec<u8>> {
     })?)
 }
 
+/// Descriptions whose code left the current snapshot, keyed by the
+/// fingerprint of that code. When the same code returns, on this branch or
+/// another, its description returns with it.
+#[derive(Serialize, Deserialize, Default)]
+pub struct Pool {
+    format: u32,
+    generation: u64,
+    entries: BTreeMap<String, Kept>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    line: u32,
+    byte: usize,
+    seen: u64,
+    description: Description,
+}
+
+const POOL_FORMAT: u32 = 1;
+/// The pool keeps the most recently retired descriptions up to this count.
+pub const MAX_POOL: usize = 20_000;
+
+impl Pool {
+    pub fn parse(bytes: &[u8]) -> Self {
+        serde_json::from_slice::<Self>(bytes)
+            .ok()
+            .filter(|p| p.format == POOL_FORMAT)
+            .unwrap_or_default()
+    }
+
+    pub fn bytes(&self) -> Result<Vec<u8>> {
+        #[derive(Serialize)]
+        struct Saved<'a> {
+            format: u32,
+            generation: u64,
+            entries: &'a BTreeMap<String, Kept>,
+        }
+        Ok(serde_json::to_vec(&Saved {
+            format: POOL_FORMAT,
+            generation: self.generation,
+            entries: &self.entries,
+        })?)
+    }
+
+    /// Drops descriptions a card on the same branch removed, so the pool never
+    /// brings them back.
+    pub fn forget(&mut self, fingerprints: &[String]) {
+        for f in fingerprints {
+            self.entries.remove(f);
+        }
+    }
+
+    /// Keeps the descriptions that `previous` had and `current` lost, apart
+    /// from those a card removed, then evicts the oldest entries.
+    pub fn retire(&mut self, previous: &Snapshot, current: &Snapshot, removed: &[String]) {
+        self.generation += 1;
+        let live: HashSet<&str> = current
+            .descriptions
+            .values()
+            .map(|d| d.fingerprint.as_str())
+            .collect();
+        self.entries.retain(|f, _| !live.contains(f.as_str()));
+        for s in &previous.analysis.symbols {
+            let Some(d) = previous.descriptions.get(&s.id) else {
+                continue;
+            };
+            if live.contains(d.fingerprint.as_str()) || removed.contains(&d.fingerprint) {
+                continue;
+            }
+            self.entries.insert(
+                d.fingerprint.clone(),
+                Kept {
+                    line: s.start_line,
+                    byte: s.start_byte,
+                    seen: self.generation,
+                    description: d.clone(),
+                },
+            );
+        }
+        let excess = self.entries.len().saturating_sub(MAX_POOL);
+        if excess > 0 {
+            let mut order: Vec<(u64, String)> = self
+                .entries
+                .iter()
+                .map(|(f, k)| (k.seen, f.clone()))
+                .collect();
+            order.sort_unstable();
+            for (_, f) in order.into_iter().take(excess) {
+                self.entries.remove(&f);
+            }
+        }
+    }
+}
+
+/// Moves a description to the same code at another position. None when the
+/// code differs or an explained call no longer matches.
+fn relocate(
+    d: &Description,
+    line: u32,
+    byte: usize,
+    s: &Symbol,
+    evidence: Evidence,
+) -> Option<Description> {
+    if d.owner != s.id || d.fingerprint != evidence.fingerprint {
+        return None;
+    }
+    let mut relocated = d.clone();
+    relocated.links.clear();
+    let proof = &mut relocated.evidence;
+    for claim in proof.facts.iter_mut().chain(proof.purpose.iter_mut()) {
+        for l in &mut claim.lines {
+            *l = s.start_line + (*l - line);
+        }
+    }
+    for call in evidence.links {
+        let offset = byte + (call.site.start_byte - s.start_byte);
+        if let Some(text) = d.links.get(&call.key_at(offset)) {
+            relocated.links.insert(call.key(), text.clone());
+        }
+    }
+    (relocated.links.len() == d.links.len()).then_some(relocated)
+}
+
+/// Describes declarations that have no description from the pool, when the
+/// pool kept one for exactly their code. Returns how many it described.
+pub fn fill(scan: &Scan, current: &mut Snapshot, pool: &Pool) -> Result<usize> {
+    if pool.entries.is_empty() {
+        return Ok(0);
+    }
+    let owners: HashSet<&str> = pool
+        .entries
+        .values()
+        .map(|k| k.description.owner.as_str())
+        .collect();
+    let mut catalog = Catalog::new(scan, current)?;
+    let mut found = Vec::new();
+    for s in &current.analysis.symbols {
+        if !owners.contains(s.id.as_str())
+            || current.descriptions.contains_key(&s.id)
+            || !eligible(s)
+        {
+            continue;
+        }
+        let evidence = catalog.evidence(s)?;
+        let Some(k) = pool.entries.get(&evidence.fingerprint) else {
+            continue;
+        };
+        if let Some(d) = relocate(&k.description, k.line, k.byte, s, evidence) {
+            found.push((s.id.clone(), d));
+        }
+    }
+    let count = found.len();
+    current.descriptions.extend(found);
+    Ok(count)
+}
+
 pub fn reconcile(
     scan: &Scan,
     current: &mut Snapshot,
@@ -302,24 +458,7 @@ pub fn reconcile(
             continue;
         };
         let evidence = catalog.evidence(s)?;
-        if d.owner != s.id || d.fingerprint != evidence.fingerprint {
-            continue;
-        }
-        let mut relocated = d.clone();
-        relocated.links.clear();
-        let proof = &mut relocated.evidence;
-        for claim in proof.facts.iter_mut().chain(proof.purpose.iter_mut()) {
-            for line in &mut claim.lines {
-                *line = s.start_line + (*line - before.start_line);
-            }
-        }
-        for call in evidence.links {
-            let offset = before.start_byte + (call.site.start_byte - s.start_byte);
-            if let Some(text) = d.links.get(&call.key_at(offset)) {
-                relocated.links.insert(call.key(), text.clone());
-            }
-        }
-        if relocated.links.len() == d.links.len() {
+        if let Some(relocated) = relocate(d, before.start_line, before.start_byte, s, evidence) {
             kept.insert(s.id.clone(), relocated);
         }
     }

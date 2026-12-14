@@ -65,13 +65,19 @@ fn read_compact(
     Ok(imported)
 }
 
+/// Imports cards that changed on disk. A card wins for each declaration it
+/// describes. After a branch switch (`keep`), descriptions a card lacks stay,
+/// so they follow identical code to the new branch. Otherwise the card is
+/// authoritative for its file, and the fingerprints of the descriptions it
+/// removed are returned so the pool forgets them too.
 pub fn restore(
     root: &Root,
     scan: &Scan,
     current: &mut Snapshot,
     receipt: &mut Receipt,
     rebuild: bool,
-) -> Result<bool> {
+    keep: bool,
+) -> Result<(bool, Vec<String>)> {
     let mut catalog = Catalog::new(scan, current)?;
     let mut per_file: HashMap<&str, Vec<&Symbol>> = HashMap::new();
     for s in &current.analysis.symbols {
@@ -149,11 +155,18 @@ pub fn restore(
         receipt.outputs.insert(path, hash);
     }
     let changed = !changes.is_empty();
+    let mut removed = Vec::new();
     for (symbols, imported) in changes {
-        for s in symbols {
-            current.descriptions.remove(&s.id);
+        if !keep {
+            for s in symbols {
+                if let Some(d) = current.descriptions.remove(&s.id)
+                    && !imported.contains_key(&s.id)
+                {
+                    removed.push(d.fingerprint);
+                }
+            }
         }
         current.descriptions.extend(imported);
     }
-    Ok(changed)
+    Ok((changed, removed))
 }
