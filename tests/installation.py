@@ -234,13 +234,13 @@ class CodexInstallation(Fixture):
         self.unrelated = '[plugins."example@other"]\nenabled = false\n'
         self.config.write_text(self.unrelated)
 
-    def previous(self, version="0.3.1"):
+    def previous(self, version="0.3.2"):
         # Simulate the old package metadata with a local test runtime. Never run
         # the prior executable or obtain a release from the network.
         self.prepare_profile()
         old = self.root.parent / version
         shutil.copytree(self.root, old)
-        manifest = prepare.codex_manifest(old if version == "0.3.1" else None)
+        manifest = prepare.codex_manifest(None if version in ("0.2.1", "0.3.0") else old)
         if version == "0.2.1":
             manifest["mcpServers"]["grai"]["args"] = [a for a in prepare.ARGS if a != "--multi"]
         (old / prepare.MCP).write_text(json.dumps(manifest))
@@ -321,6 +321,13 @@ class CodexInstallation(Fixture):
         result = self.invoke("--install", "codex", "--upgrade")
         self.assertEqual(result["previous_version"], old.name)
         self.assertEqual(self.state(), (self.root / "codex", prepare.VERSION))
+
+    def test_upgrade_from_031_preserves_the_original_server_path(self):
+        old = self.previous("0.3.1")
+        result = self.invoke("--install", "codex", "--upgrade")
+        self.assertEqual(result["previous_version"], old.name)
+        self.assertEqual(self.state(), (self.root / "codex", prepare.VERSION))
+        self.assertEqual(json.loads((old / prepare.MCP).read_text()), prepare.codex_manifest(old))
 
     def test_upgrade_rejects_a_redirected_managed_manifest(self):
         old = self.previous()
