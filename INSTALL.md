@@ -49,7 +49,7 @@ cd grai
 ./build.sh
 ```
 
-The script runs the Java and Rust tests, then creates both desktop packages. It accepts no target repository argument. Keep `target/grai` and `target/grai.jar` together. Run `python3 package.py` to repackage a current build.
+The script runs the Java and Rust tests, then creates both desktop packages. It accepts no target repository argument. It builds into `target/` and copies the binary Cargo built, whatever `CARGO_TARGET_DIR` or `build.target` say, then checks that the binary reports the version in `Cargo.toml`. Keep `target/grai` and `target/grai.jar` together. Run `python3 package.py` to repackage a current build.
 
 ## Java CLI
 

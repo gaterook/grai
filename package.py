@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import sys
@@ -15,6 +16,34 @@ import zipfile
 ROOT = Path(__file__).resolve().parent
 TEMPLATES = ROOT / "packaging"
 RUNTIME = ("grai", "grai.jar")
+# Package manifests under TEMPLATES and the JSON keys that hold their version.
+MANIFESTS = {
+    "claude/manifest.json": ("version",),
+    "codex/.codex-plugin/plugin.json": ("version",),
+}
+
+
+def version() -> str:
+    """The release version that Cargo.toml declares for the package."""
+    found = re.search(r'^version = "(.*)"$', (ROOT / "Cargo.toml").read_text(encoding="utf-8"), re.M)
+    if not found:
+        raise ValueError("Cargo.toml declares no package version")
+    return found[1]
+
+
+def check_manifests() -> None:
+    """Refuse a half-bumped release before packaging it."""
+    expected = version()
+    for name, keys in MANIFESTS.items():
+        path = TEMPLATES / name
+        value = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            for key in keys:
+                value = value[key]
+        except (KeyError, IndexError, TypeError):
+            value = None
+        if value != expected:
+            raise ValueError(f"{path} must declare version {expected}")
 
 
 def check_output(directory: Path, staged: Path) -> None:
@@ -75,6 +104,7 @@ def write_bundle(bundle: Path, files: dict[str, Path]) -> None:
 
 
 def package(runtime: Path, output: Path) -> None:
+    check_manifests()
     if runtime.is_symlink() or output.is_symlink():
         raise ValueError("Build and output folders must be local directories")
     for name in RUNTIME:
