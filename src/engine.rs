@@ -64,8 +64,17 @@ struct ActiveStore {
     behavior: Option<behavior::Index>,
 }
 
+/// The bytes a save verified and the stamp of their read, the base of the
+/// pages it writes.
+type SaveBase = (crate::files::Stamp, Vec<u8>);
+
 impl ActiveStore {
-    fn verified(previous: Option<Self>, bytes: &[u8], receipt: &Receipt) -> Result<Self> {
+    /// Reads pass the bytes by value, so decoding frees them early.
+    fn verified<D: AsRef<[u8]>>(
+        previous: Option<Self>,
+        bytes: D,
+        receipt: &Receipt,
+    ) -> Result<Self> {
         if let Some(active) = previous
             && active.store.digest == receipt.db
         {
@@ -380,7 +389,7 @@ impl Engine {
                 response["changes"] = json!({"added":0,"modified":0,"removed":0});
                 summary
             } else {
-                let state = Store::decode(db.as_deref().context("No database")?, receipt)?;
+                let state = Store::decode(db.context("No database")?, receipt)?;
                 if verify_cards {
                     markdown::verify_layout(&self.root, &scan, &state.current, receipt)?;
                 }
@@ -719,7 +728,7 @@ impl Engine {
                 !receipt.db.is_empty(),
                 "Found an unverified private index. Review and use the CLI rebuild command"
             );
-            Some(Store::decode(&bytes, &receipt)?)
+            Some(Store::decode(bytes, &receipt)?)
         } else {
             None
         };
@@ -1253,9 +1262,8 @@ impl Engine {
             !write || receipt.map_format == markdown::MAP_FORMAT,
             "Run grai sync before submitting to older maps"
         );
-        let (mut active, stamp, bytes) = self.take_store(&receipt)?;
         // Only a save keeps the verified bytes, to find the pages it changes.
-        let base = write.then_some(bytes);
+        let (mut active, base) = self.take_store(&receipt, write && !dry_run)?;
         let state = &mut active.store;
         let scope = self.scope()?;
         if !write {
@@ -1296,7 +1304,9 @@ impl Engine {
                 Publication::Batch {
                     state,
                     ids: &ids,
-                    base: base.as_deref().map(|bytes| (bytes, stamp)),
+                    base: base
+                        .as_ref()
+                        .map(|(stamp, bytes)| (bytes.as_slice(), *stamp)),
                 },
                 &mut progress,
             )?
@@ -1321,21 +1331,23 @@ impl Engine {
 
     // Reopen and authenticate the private image on every use. Only successful
     // reads return it to the cache. Failed or unpublished writes cannot leak.
-    // The verified bytes return with the stamp of their read.
+    // With `keep`, the verified bytes return with the stamp of their read.
+    // Otherwise decoding frees them.
     fn take_store(
         &mut self,
         receipt: &Receipt,
-    ) -> Result<(ActiveStore, crate::files::Stamp, Vec<u8>)> {
+        keep: bool,
+    ) -> Result<(ActiveStore, Option<SaveBase>)> {
         let previous = self.active.take();
         let (stamp, bytes) = self
             .trust
             .stamped_database()?
             .context("Missing private index.db. Analyze the project to recreate it")?;
-        Ok((
-            ActiveStore::verified(previous, &bytes, receipt)?,
-            stamp,
-            bytes,
-        ))
+        if keep {
+            let active = ActiveStore::verified(previous, &bytes, receipt)?;
+            return Ok((active, Some((stamp, bytes))));
+        }
+        Ok((ActiveStore::verified(previous, bytes, receipt)?, None))
     }
 
     // Only immutable graph reads can reuse verified bytes. Enrichment, status
@@ -1350,7 +1362,7 @@ impl Engine {
             .map(|(stamp, _)| stamp);
         let (stamp, image) = self.trust.query_database(cached)?;
         if let Some(bytes) = image {
-            let mut active = ActiveStore::verified(previous, &bytes, receipt)?;
+            let mut active = ActiveStore::verified(previous, bytes, receipt)?;
             active.db_stamp = Some((stamp, std::time::Instant::now()));
             Ok(active)
         } else {
@@ -1639,25 +1651,25 @@ mod tests {
             snapshot: graph.id.clone(),
             ..Receipt::default()
         };
-        let mut cached = ActiveStore::verified(None, &image, &receipt)?;
+        let mut cached = ActiveStore::verified(None, image.clone(), &receipt)?;
         assert!(!cached.java_loaded);
         cached.java_loaded = true;
-        let warm = ActiveStore::verified(Some(cached), &image, &receipt)?;
+        let warm = ActiveStore::verified(Some(cached), image.clone(), &receipt)?;
         assert!(warm.java_loaded);
         let mut changed = image.clone();
         changed[0] ^= 1;
-        assert!(ActiveStore::verified(Some(warm), &changed, &receipt).is_err());
+        assert!(ActiveStore::verified(Some(warm), changed, &receipt).is_err());
 
-        let mut cached = ActiveStore::verified(None, &image, &receipt)?;
+        let mut cached = ActiveStore::verified(None, image, &receipt)?;
         cached.java_loaded = true;
         graph.analysis.limitations.push("changed".into());
         let replacement = Store::image(&scan, &graph, None, None, &pool, None)?;
         receipt.db = digest(&replacement);
-        let fresh = ActiveStore::verified(Some(cached), &replacement, &receipt)?;
+        let fresh = ActiveStore::verified(Some(cached), replacement.clone(), &receipt)?;
         assert!(!fresh.java_loaded);
         assert_eq!(fresh.store.current.analysis.limitations, ["changed"]);
         receipt.snapshot = "wrong-snapshot".into();
-        assert!(ActiveStore::verified(Some(fresh), &replacement, &receipt).is_err());
+        assert!(ActiveStore::verified(Some(fresh), replacement, &receipt).is_err());
         Ok(())
     }
 
@@ -1819,6 +1831,52 @@ mod tests {
         assert_eq!(engine.pause(), POLL);
         let hint = engine.refresh_now().unwrap_err();
         assert!(Rejected::marks(&hint), "{hint}");
+        Ok(())
+    }
+
+    #[test]
+    fn reads_free_the_image_while_decoding_and_only_saves_keep_it() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let project = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        for dir in [&project, &home] {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        std::fs::write(project.path().join("A.java"), "class A {}")?;
+        let mut engine = Engine::new(project.path(), 1, false, false)?;
+        engine.trust = Trust::in_home(&engine.root, home.path())?;
+        let scan = engine.root.scan(&engine.pool)?;
+        let graph: Snapshot = serde_json::from_value(json!({
+            "id":scan.id, "hashes":{},
+            "analysis":{"symbols":[],"sites":[],"relations":[],"limitations":[]}
+        }))?;
+        let image = Store::image(&scan, &graph, None, None, &engine.pool, None)?;
+        let backup = crate::store::BackupWrite::Replace(b"{}".to_vec());
+        engine.trust.publish_data(&image, &backup, None)?;
+        let receipt = Receipt {
+            db: digest(&image),
+            snapshot: graph.id.clone(),
+            policy: scan.policy.clone(),
+            ..Receipt::default()
+        };
+        engine.trust.save(&receipt)?;
+        // Each decode records whether it freed the caller's bytes before it
+        // decoded the graphs, so a read never holds the image twice.
+        let decodes = || crate::store::DECODES.with(|freed| freed.take());
+        decodes();
+        Store::read(&engine.trust, &receipt)?;
+        assert_eq!(decodes(), [true]);
+        assert!(engine.status(false)?["indexed"] == true);
+        assert_eq!(decodes(), [true]);
+        engine.query_store(&receipt)?;
+        assert_eq!(decodes(), [true]);
+        let (_, kept) = engine.take_store(&receipt, false)?;
+        assert!(kept.is_none());
+        assert_eq!(decodes(), [true]);
+        // Only a save keeps the verified bytes, as the base of its page diff.
+        let (_, kept) = engine.take_store(&receipt, true)?;
+        assert_eq!(kept.map(|(_, bytes)| bytes), Some(image));
+        assert_eq!(decodes(), [false]);
         Ok(())
     }
 }

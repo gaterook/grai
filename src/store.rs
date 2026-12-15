@@ -704,6 +704,14 @@ const PACKED: &[u8] = b"GRAI-LZ4-1\0";
 /// lookup tables that nothing read. Format 1 and later share one search layout.
 const IMAGE_FORMAT: i64 = 2;
 
+#[cfg(test)]
+thread_local! {
+    /// Whether each decode on this thread freed the caller's image before it
+    /// decoded the graphs, for tests of peak memory.
+    pub(crate) static DECODES: std::cell::RefCell<Vec<bool>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn pack_graph(bytes: Vec<u8>) -> Result<Vec<u8>> {
     ensure!(
         bytes.len() <= crate::files::MAX_GRAPH,
@@ -733,16 +741,22 @@ impl Store {
         let data = trust
             .database()?
             .context("Missing private index.db. Analyze the project to recreate it")?;
-        Self::decode(&data, receipt)
+        Self::decode(data, receipt)
     }
-    pub fn decode(data: &[u8], receipt: &Receipt) -> Result<Self> {
+    /// Bytes passed by value are freed once SQLite holds its copy, before the
+    /// graphs are decoded. Only a save borrows them, to diff its pages later.
+    pub fn decode<D: AsRef<[u8]>>(data: D, receipt: &Receipt) -> Result<Self> {
+        let bytes = data.as_ref();
         ensure!(
-            digest(data) == receipt.db,
+            digest(bytes) == receipt.db,
             "Unverified index.db. Restore the local index or rebuild with the CLI"
         );
         let mut conn = Connection::open_in_memory()?;
         // A verified copy stays query-only except during a private batch transaction.
-        conn.deserialize_read_exact(MAIN_DB, data, data.len(), false)?;
+        conn.deserialize_read_exact(MAIN_DB, bytes, bytes.len(), false)?;
+        drop(data);
+        #[cfg(test)]
+        DECODES.with(|freed| freed.borrow_mut().push(std::mem::needs_drop::<D>()));
         conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
         let get = |slot: i64| -> Result<Option<(Snapshot, bool)>> {
             use rusqlite::OptionalExtension;
@@ -1153,7 +1167,7 @@ mod tests {
             snapshot: graph.id,
             ..Receipt::default()
         };
-        let store = Store::decode(&image, &receipt)?;
+        let store = Store::decode(image, &receipt)?;
         store.conn.execute_batch("PRAGMA query_only=OFF;")?;
         Ok((store, source))
     }
