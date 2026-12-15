@@ -30,6 +30,22 @@ SOURCE = """class Gate {
 """
 
 
+def platform_model(language="en"):
+    """The model ID GRAI derives from the system's sentence embedding for a
+    language, "" without one, or None when the probe fails."""
+    script = (f'ObjC.import("NaturalLanguage"); var m = $.NLEmbedding.sentenceEmbeddingForLanguage("{language}"); '
+              'm.isNil() ? "" : "r" + m.revision + ":d" + m.dimension')
+    try:
+        probe = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-e", script],
+                               capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = probe.stdout.strip()
+    if probe.returncode or not (found == "" or found.startswith("r")):
+        return None
+    return found and f"apple-sentence-v1:{language}:{found}"
+
+
 class Behavior(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(prefix="behavior-", dir=BIN.parent)
@@ -236,11 +252,15 @@ class Behavior(unittest.TestCase):
             return model, count
 
     def test_offline_sentence_matches_without_shared_words(self):
-        self.describe()
-        model, count = self.vectors()
-        if model != "apple-sentence-v1:en:r1:d512":
+        # Ask the system, not the index, so an index that lost its vectors fails.
+        expected = "apple-sentence-v1:en:r1:d512"
+        platform = platform_model()
+        if platform is None:
+            self.skipTest("The system sentence model could not be probed")
+        if platform != expected:
             self.skipTest("These two controls are calibrated for the local English revision 1 model")
-        self.assertEqual(count, 2)
+        self.describe()
+        self.assertEqual(self.vectors(), (expected, 2))
         for query, text, basis in [("Declines access requests after their due date.", SUMMARY, "derived_summary"),
                                    ("Tallies refusal metrics.", RATIONALE, "derived_rationale")]:
             with self.subTest(query=query):

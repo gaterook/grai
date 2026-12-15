@@ -64,7 +64,9 @@ MANUAL = {"tests/spring.py", "tests/fixtures/generate.py", "tests/run.py"}
 # Skips that a strict run accepts: they depend on the machine, or on a client
 # that the pinned test clients cannot provide. The Claude Code CLI is such a
 # client: its npm package installs its program through an install script,
-# which the pinned clients never run.
+# which the pinned clients never run. The behavior controls skip only when the
+# system itself reports another sentence model, not when an index lacks
+# vectors or the probe fails.
 ENVIRONMENT_SKIPS = {
     "These two controls are calibrated for the local English revision 1 model",
     "Claude Code CLI unavailable",
