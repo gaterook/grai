@@ -516,9 +516,13 @@ class Invoice {
             for text in (SUMMARY, REASON):
                 self.assertEqual(card.count(text), 1)
             self.assertNotIn("[derived]", card)
+            status = call("index_status")["enrichment"]
+            self.assertEqual((status["completed"], status["pending"]), (1, 5))
             with closing(sqlite3.connect(self.db)) as db:
-                self.assertEqual(db.execute("SELECT state,count(*) FROM description_jobs GROUP BY state ORDER BY state").fetchall(),
-                                 [("completed", 1), ("pending", 5)])
+                tables = {name for name, in db.execute("SELECT name FROM sqlite_master")}
+                self.assertFalse(tables & {"files", "sites", "candidates", "relations", "description_jobs",
+                                           "callers", "callees"})
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2,))
                 proof, key = db.execute("SELECT evidence,cache_key FROM descriptions").fetchone()
                 self.assertEqual(json.loads(proof)["facts"][0]["lines"], [4])
                 self.assertEqual(len(key), 64)

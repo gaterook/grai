@@ -533,6 +533,10 @@ enum DocumentMode {
 // carrying history does not require two uncompressed copies in SQLite.
 const PACKED: &[u8] = b"GRAI-LZ4-1\0";
 
+/// The image layout in `PRAGMA user_version`. Formats 0 and 1 also carried
+/// lookup tables that nothing read. Format 1 and later share one search layout.
+const IMAGE_FORMAT: i64 = 2;
+
 fn pack_graph(bytes: Vec<u8>) -> Result<Vec<u8>> {
     ensure!(
         bytes.len() <= crate::files::MAX_GRAPH,
@@ -648,19 +652,14 @@ impl Store {
     ) -> Result<Vec<u8>> {
         let mut conn = Connection::open_in_memory()?;
         let tx = conn.transaction()?;
-        tx.execute_batch("PRAGMA user_version=1;
-            CREATE TABLE snapshots(slot INTEGER PRIMARY KEY, id TEXT NOT NULL, graph BLOB NOT NULL);
-            CREATE TABLE files(path TEXT PRIMARY KEY, sha256 TEXT NOT NULL);
+        // Queries and the Java worker read the serialized graphs. Pending
+        // descriptions follow from the graph and the description rows.
+        tx.pragma_update(None, "user_version", IMAGE_FORMAT)?;
+        tx.execute_batch("CREATE TABLE snapshots(slot INTEGER PRIMARY KEY, id TEXT NOT NULL, graph BLOB NOT NULL);
             CREATE TABLE symbols(id TEXT PRIMARY KEY, file TEXT NOT NULL, signature TEXT NOT NULL, kind TEXT NOT NULL, start_byte INTEGER, end_byte INTEGER, test INTEGER NOT NULL);
-            CREATE TABLE sites(owner TEXT NOT NULL, target TEXT, op TEXT NOT NULL, status TEXT NOT NULL, start_byte INTEGER, end_byte INTEGER);
-            CREATE TABLE candidates(site_row INTEGER NOT NULL, target TEXT NOT NULL, PRIMARY KEY(site_row,target));
-            CREATE INDEX callers ON sites(target,op);
-            CREATE INDEX callees ON sites(owner);
-            CREATE TABLE relations(src TEXT, dst TEXT, kind TEXT);
             CREATE TABLE descriptions(owner TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
                 host TEXT NOT NULL, model TEXT NOT NULL, summary TEXT NOT NULL,
                 evidence TEXT NOT NULL, cache_key TEXT NOT NULL);
-            CREATE TABLE description_jobs(owner TEXT PRIMARY KEY, snapshot TEXT NOT NULL, state TEXT NOT NULL);
             CREATE TABLE link_descriptions(owner TEXT NOT NULL, start_byte INTEGER NOT NULL,
                 summary TEXT NOT NULL, PRIMARY KEY(owner,start_byte));
             CREATE VIRTUAL TABLE documents USING fts5(name,signature,path,summary,body,content='',contentless_delete=1,tokenize='porter unicode61');")?;
@@ -671,10 +670,6 @@ impl Store {
             )?;
         }
         let files: BTreeMap<_, _> = scan.files.iter().map(|s| (&s.path, &s.text)).collect();
-        for (path, hash) in &current.hashes {
-            tx.prepare_cached("INSERT INTO files VALUES(?,?)")?
-                .execute(params![path, hash])?;
-        }
         for s in &current.analysis.symbols {
             tx.prepare_cached("INSERT INTO symbols VALUES(?,?,?,?,?,?,?)")?
                 .execute(params![
@@ -687,15 +682,6 @@ impl Store {
                     s.test
                 ])?;
             let row = tx.last_insert_rowid();
-            if crate::enrich::eligible(s) {
-                let state = if current.descriptions.contains_key(&s.id) {
-                    "completed"
-                } else {
-                    "pending"
-                };
-                tx.prepare_cached("INSERT INTO description_jobs VALUES(?,?,?)")?
-                    .execute(params![s.id, current.id, state])?;
-            }
             Self::document(
                 &tx,
                 row,
@@ -704,26 +690,6 @@ impl Store {
                 current.descriptions.get(&s.id),
                 DocumentMode::Insert,
             )?;
-        }
-        for p in &current.analysis.sites {
-            tx.prepare_cached("INSERT INTO sites VALUES(?,?,?,?,?,?)")?
-                .execute(params![
-                    p.owner,
-                    p.target,
-                    p.op,
-                    p.resolution,
-                    p.start_byte as i64,
-                    p.end_byte as i64
-                ])?;
-            let site_row = tx.last_insert_rowid();
-            for candidate in &p.candidates {
-                tx.prepare_cached("INSERT INTO candidates VALUES(?,?)")?
-                    .execute(params![site_row, candidate])?;
-            }
-        }
-        for rel in &current.analysis.relations {
-            tx.prepare_cached("INSERT INTO relations VALUES(?,?,?)")?
-                .execute(params![rel.from, rel.to, rel.kind])?;
         }
         crate::behavior::publish(&tx, scan, current, None, prior, pool, progress)?;
         tx.commit()?;
@@ -841,7 +807,9 @@ impl Store {
             let row: i64 = tx.query_row("SELECT rowid FROM symbols WHERE id=?", [&s.id], |r| {
                 r.get(0)
             })?;
-            ensure!(tx.execute("UPDATE description_jobs SET state='completed' WHERE owner=? AND state='pending'", [&s.id])?==1, "Description job changed");
+            // Submission admits only new descriptions, and the description
+            // rows refuse a second one for the same declaration.
+            ensure!(crate::enrich::eligible(s), "Description job changed");
             Self::document(&tx, row, s, files[&s.file], Some(d), mode)?;
             count += 1;
         }
@@ -868,12 +836,25 @@ impl Store {
         Ok(bytes)
     }
 
-    pub fn current_search_format(&self) -> Result<bool> {
+    fn image_format(&self) -> Result<i64> {
         let version: i64 = self
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(matches!(version, 0 | 1), "Unknown search index format");
-        Ok(version == 1)
+        ensure!(
+            (0..=IMAGE_FORMAT).contains(&version),
+            "Unknown index format. Upgrade GRAI or run grai rebuild"
+        );
+        Ok(version)
+    }
+
+    pub fn current_search_format(&self) -> Result<bool> {
+        Ok(self.image_format()? >= 1)
+    }
+
+    /// Whether this image has the current layout. Sync republishes an older
+    /// one from its decoded graph, without a Java analysis.
+    pub fn current_image(&self) -> Result<bool> {
+        Ok(self.image_format()? == IMAGE_FORMAT)
     }
 
     pub fn search(&self, q: &str, args: &serde_json::Value) -> Result<Vec<String>> {
@@ -1101,6 +1082,175 @@ mod tests {
         );
         let again: Receipt = serde_json::from_slice(&receipt.encode()?)?;
         assert_eq!(again.held, receipt.held);
+        Ok(())
+    }
+
+    /// One file with a type, a field and a method, sites of every operation,
+    /// a relation and a description with a call explanation.
+    fn graph_fixture() -> Result<(Scan, Snapshot, crate::enrich::Description)> {
+        let source = "class A { int f; void m() { f = f + 1; m(); } }\n".to_owned();
+        let path = "src/A.java";
+        let scan = Scan {
+            files: vec![crate::files::Source {
+                path: path.into(),
+                text: source.clone(),
+                test: false,
+                sha256: digest(&source),
+            }],
+            hashes: Default::default(),
+            id: "graph".into(),
+            skipped: 0,
+            skipped_by_reason: Default::default(),
+            policy: "test".into(),
+            language: "en".into(),
+            vectors: false,
+            skipped_files: vec![],
+            drafting: Default::default(),
+        };
+        let at = |text: &str| source.find(text).context("Missing fixture text");
+        let (field, method, call) = (at("int f")?, at("void")?, at("m();")?);
+        let symbol = |id: &str, kind: &str, start: usize, end: usize| {
+            json!({"id":id,"kind":kind,"name":id,"signature":id,"file":path,"startLine":1,"endLine":1,
+                "startByte":start,"endByte":end,"parent":"","test":false,"entry":false,"summary":""})
+        };
+        let site = |op: &str, target: &str, start: usize| {
+            json!({"owner":"A#m()","target":target,"name":"x","op":op,"resolution":"resolved","line":1,
+                "startByte":start,"endByte":start + 1,"dispatch":"","condition":"","candidates":[]})
+        };
+        let graph = serde_json::from_value(json!({
+            "id":scan.id,"hashes":{path: digest(&source)},
+            "analysis":{"limitations":[],"relations":[{"from":"A#m()","to":"A","kind":"MEMBER"}],
+                "symbols":[symbol("A", "type", 0, source.len() - 1), symbol("A#f", "field", field, field + 6),
+                    symbol("A#m()", "method", method, source.len() - 3)],
+                "sites":[site("READ", "A#f", at("f +")?), site("WRITE", "A#f", at("f =")?),
+                    site("USES_TYPE", "A", 0), site("CALL", "A#m()", call)]}
+        }))?;
+        let description = serde_json::from_value(json!({
+            "owner":"A#m()","fingerprint":"f","summary":"Counts calls.","model":"m","host":"codex",
+            "links":{(call - method).to_string(): "Repeats itself."},"cache_key":"k",
+            "evidence":{"schema":"java-v2","language":"en","purpose":null,"unknown":[],
+                "facts":[{"text":"Counts calls.","lines":[1],"sites":[]}]}
+        }))?;
+        Ok((scan, graph, description))
+    }
+
+    #[test]
+    fn images_keep_every_graph_and_drop_unread_lookup_tables() -> Result<()> {
+        let (scan, mut graph, description) = graph_fixture()?;
+        let mut previous: Snapshot = serde_json::from_value(serde_json::to_value(&graph)?)?;
+        previous.id = "older".into();
+        graph
+            .descriptions
+            .insert(description.owner.clone(), description.clone());
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+        let image = Store::image(&scan, &graph, Some(&previous), None, &pool, None)?;
+        let receipt = Receipt {
+            db: digest(&image),
+            snapshot: graph.id.clone(),
+            ..Receipt::default()
+        };
+        let store = Store::decode(image, &receipt)?;
+        let names = store
+            .conn
+            .prepare("SELECT name FROM sqlite_master")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for dropped in [
+            "files",
+            "sites",
+            "candidates",
+            "relations",
+            "description_jobs",
+            "callers",
+            "callees",
+        ] {
+            assert!(!names.iter().any(|n| n == dropped), "{dropped}");
+        }
+        for kept in [
+            "snapshots",
+            "symbols",
+            "descriptions",
+            "link_descriptions",
+            "documents",
+        ] {
+            assert!(names.iter().any(|n| n == kept), "{kept}");
+        }
+        assert_eq!(store.image_format()?, 2);
+        assert!(store.current_image()? && store.current_search_format()?);
+        // The Java worker still receives both complete graphs.
+        let ops = |s: &Snapshot| {
+            s.analysis
+                .sites
+                .iter()
+                .map(|p| p.op.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ops(&store.current), ["READ", "WRITE", "USES_TYPE", "CALL"]);
+        assert_eq!(store.previous.as_ref().map(ops), Some(ops(&store.current)));
+        assert_eq!(store.current.analysis.relations.len(), 1);
+        assert_eq!(store.current.descriptions["A#m()"], description);
+        let links: i64 =
+            store
+                .conn
+                .query_row("SELECT count(*) FROM link_descriptions", [], |r| r.get(0))?;
+        assert_eq!(links, 1);
+        store
+            .conn
+            .execute_batch("PRAGMA query_only=OFF; PRAGMA user_version=3;")?;
+        assert_eq!(
+            store.current_image().unwrap_err().to_string(),
+            "Unknown index format. Upgrade GRAI or run grai rebuild"
+        );
+        assert!(store.search("calls", &json!({})).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn batch_saves_update_format_one_images_and_refuse_other_declarations() -> Result<()> {
+        let (scan, graph, description) = graph_fixture()?;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+        let image = Store::image(&scan, &graph, None, None, &pool, None)?;
+        let receipt = Receipt {
+            db: digest(&image),
+            snapshot: graph.id.clone(),
+            ..Receipt::default()
+        };
+        let mut store = Store::decode(image, &receipt)?;
+        let mut kind = description.clone();
+        kind.owner = "A".into();
+        kind.summary = "Holds a counter.".into();
+        kind.links.clear();
+        store.current.descriptions.insert("A".into(), kind);
+        store.batch_image(&scan, &["A"], &pool, None)?;
+        assert_eq!(store.search("counter", &json!({}))?, ["A"]);
+        // A format 1 image still lists its jobs. Saves no longer touch them.
+        store.conn.execute_batch(
+            "PRAGMA query_only=OFF; PRAGMA user_version=1;
+            CREATE TABLE description_jobs(owner TEXT PRIMARY KEY, snapshot TEXT NOT NULL, state TEXT NOT NULL);
+            INSERT INTO description_jobs VALUES('A','graph','completed'),('A#m()','graph','pending');
+            PRAGMA query_only=ON;",
+        )?;
+        assert!(!store.current_image()? && store.current_search_format()?);
+        store
+            .current
+            .descriptions
+            .insert(description.owner.clone(), description.clone());
+        store.batch_image(&scan, &["A#m()"], &pool, None)?;
+        let saved: String = store.conn.query_row(
+            "SELECT summary FROM descriptions WHERE owner='A#m()'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(saved, description.summary);
+        assert_eq!(store.search("calls", &json!({}))?, ["A#m()"]);
+        // A declaration without a job or outside the graph refuses the save.
+        let mut field = description;
+        field.owner = "A#f".into();
+        store.current.descriptions.insert("A#f".into(), field);
+        let error = store.batch_image(&scan, &["A#f"], &pool, None).unwrap_err();
+        assert_eq!(error.to_string(), "Description job changed");
+        let error = store.batch_image(&scan, &["B"], &pool, None).unwrap_err();
+        assert_eq!(error.to_string(), "Missing description jobs");
         Ok(())
     }
 }

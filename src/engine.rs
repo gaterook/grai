@@ -774,7 +774,7 @@ impl Engine {
                 && !restored
                 && update.is_empty()
                 && remove.is_empty()
-                && state.current_search_format()?
+                && state.current_image()?
                 && (state.current.descriptions.is_empty()
                     || behavior::compatible(&state.conn, &scan)?)
             {

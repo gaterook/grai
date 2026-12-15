@@ -2,16 +2,15 @@
 """Time reproducible Java indexing and warm MCP reads on a synthetic call chain."""
 
 import argparse
-from contextlib import closing
 import json
 import math
 import os
 from pathlib import Path
-import sqlite3
 import subprocess
 import tempfile
 from time import perf_counter
 
+from corpus import current_snapshot, site_counts
 from navigation import session, timeout, TARGET
 import signal
 
@@ -62,8 +61,7 @@ def measure(project, options, size):
     assert db.parent.parent == Path(options["env"]["HOME"]) / ".grai/db" and db.name == "index.db"
     assert db.resolve(strict=True) == db and not (project / ".grai/index.db").exists()
     assert update["database_path"] == unchanged["database_path"] == str(db)
-    with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
-        calls = dict(conn.execute("SELECT status,count(*) FROM sites WHERE op='CALL' GROUP BY status"))
+    calls = dict(site_counts(current_snapshot(db))["CALL"])
     assert calls == {("inferred" if size > file_limit else "resolved"): size - 1}, calls
     samples.sort()
     return dict(files=size, java_heap_mib=heap, five_worker_index_ms=cold, unchanged_ms=idle,
