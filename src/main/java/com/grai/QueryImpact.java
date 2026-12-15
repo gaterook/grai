@@ -2,6 +2,7 @@ package com.grai;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.grai.Model.Site;
 import com.grai.Model.Snapshot;
 import com.grai.Model.Symbol;
 import com.grai.Queries.Reply;
@@ -10,6 +11,7 @@ import com.grai.QueryGraph.Edge;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -24,6 +26,10 @@ final class QueryImpact {
         Key(Symbol s) { this(s.file(), s.signature(), s.kind()); }
     }
     private record Reason(Symbol symbol, List<Edge> steps) {}
+    /** A dependent the walk cannot follow: its sites name the declaration being expanded among the
+     *  overloads javac could not choose between. depth is the chain length it would have had. */
+    private record Uncertain(Symbol owner, int depth, Set<Site> sites) {}
+    private record Trace(Map<Key, Reason> visited, Map<Key, Uncertain> uncertain) {}
 
     static void compare(QueryGraph current, Snapshot previous, QueryInput in, Reply out) {
         String head = in.str("head", "current");
@@ -35,6 +41,7 @@ final class QueryImpact {
         boolean compare = !base.isEmpty();
         boolean available = compare && previous != null && (base.equals("previous") || base.equals(previous.id()));
         if (compare && !available) out.limitations.add("missing_base");
+        out.coverage.addProperty("uncertain_dependents", 0);
         QueryGraph old = available ? new QueryGraph(previous) : null;
         out.value.addProperty("mode", available ? "comparison" : "single_snapshot");
         out.value.addProperty("head", current.snapshot.id());
@@ -78,23 +85,24 @@ final class QueryImpact {
         }
         int depth = in.num("depth", 5);
         out.value.addProperty("depth", depth);
-        Map<Key, Reason> now = trace(current, newer, depth, out);
-        Map<Key, Reason> before = available ? trace(old, older, depth, out) : Map.of();
-        Set<Key> keys = new LinkedHashSet<>(now.keySet());
-        keys.addAll(before.keySet());
+        Trace now = trace(current, newer, depth, out);
+        Trace before = available ? trace(old, older, depth, out) : new Trace(Map.of(), Map.of());
+        Set<Key> keys = new LinkedHashSet<>(now.visited().keySet());
+        keys.addAll(before.visited().keySet());
         List<Key> ordered = new ArrayList<>(keys);
         Comparator<Reason> priority = Comparator
                 .comparingInt((Reason r) -> r.symbol().test() ? 0 : r.symbol().entry() ? 1 : 2)
                 .thenComparingInt(r -> r.steps().size()).thenComparing(Reason::symbol, QueryGraph.ORDER);
-        ordered.sort(Comparator.comparing(key -> now.getOrDefault(key, before.get(key)), priority));
+        ordered.sort(Comparator.comparing(key -> now.visited().getOrDefault(key, before.visited().get(key)), priority));
         out.value.addProperty("matched_symbols", ordered.size());
         int limit = in.num("limit", 20);
+        boolean full = false;
         for (Key key : ordered) {
-            Reason h = now.get(key), b = before.get(key);
+            Reason h = now.visited().get(key), b = before.visited().get(key);
             Reason selected = h != null ? h : b;
             QueryGraph graph = h != null ? current : old;
-            JsonObject row = graph.symbol(selected.symbol());
-            row.addProperty("version", h == null ? "base" : b == null ? "head" : "both");
+            JsonObject row = graph.row(selected.symbol());
+            if (available) row.addProperty("version", h == null ? "base" : b == null ? "head" : "both");
             row.addProperty("reason", selected.steps().isEmpty() ? "target" : "reverse_dependency");
             row.add("steps", chain(graph, selected));
             if (h != null && b != null) {
@@ -103,8 +111,68 @@ final class QueryImpact {
                 row.addProperty("base_file", b.symbol().file());
                 row.addProperty("base_line", b.symbol().startLine());
             }
-            if (!out.add(row, limit)) break;
+            if (!out.add(row, limit)) {
+                full = true;
+                break;
+            }
         }
+        uncertain(current, old, now, before, keys, full ? 0 : limit, out);
+    }
+
+    /** After every affected declaration, one row per dependent the walk could not follow. These rows
+     *  take the slots that remain under limit, are never expanded and are all counted in coverage. */
+    private static void uncertain(QueryGraph current, QueryGraph old, Trace now, Trace before, Set<Key> traversed,
+                                  int limit, Reply out) {
+        Set<Key> owners = new LinkedHashSet<>(now.uncertain().keySet());
+        owners.addAll(before.uncertain().keySet());
+        owners.removeAll(traversed);
+        List<Key> ordered = new ArrayList<>(owners);
+        Comparator<Uncertain> priority = Comparator
+                .comparingInt((Uncertain u) -> u.owner().test() ? 0 : u.owner().entry() ? 1 : 2)
+                .thenComparingInt(Uncertain::depth).thenComparing(Uncertain::owner, QueryGraph.ORDER);
+        ordered.sort(Comparator.comparing(key -> now.uncertain().getOrDefault(key, before.uncertain().get(key)),
+                priority));
+        out.coverage.addProperty("uncertain_dependents", ordered.size());
+        Set<String> reachedNow = ids(now), reachedBefore = ids(before);
+        int listed = 0;
+        for (Key key : ordered) {
+            Uncertain h = now.uncertain().get(key), b = before.uncertain().get(key);
+            Uncertain selected = h != null ? h : b;
+            QueryGraph graph = h != null ? current : old;
+            Set<String> reached = h != null ? reachedNow : reachedBefore;
+            JsonObject row = graph.row(selected.owner());
+            if (old != null) row.addProperty("version", h == null ? "base" : b == null ? "head" : "both");
+            row.addProperty("reason", "uncertain");
+            row.addProperty("traversed", false);
+            List<Site> sites = new ArrayList<>(selected.sites());
+            sites.sort(Comparator.comparingInt(Site::startByte).thenComparingInt(Site::endByte)
+                    .thenComparing(Site::op));
+            JsonArray shown = new JsonArray();
+            for (Site site : sites.subList(0, Math.min(3, sites.size()))) {
+                JsonObject entry = new JsonObject();
+                entry.addProperty("line", site.line());
+                entry.addProperty("operation", site.op());
+                entry.addProperty("resolution", site.resolution());
+                JsonArray candidates = new JsonArray();
+                for (String id : site.candidates()) {
+                    if (reached.contains(id)) candidates.add(graph.symbols.get(id).signature());
+                }
+                entry.add("candidates", candidates);
+                shown.add(entry);
+            }
+            row.add("sites", shown);
+            if (sites.size() > 3) row.addProperty("sites_more", sites.size() - 3);
+            if (limit == 0 || !out.add(row, limit)) break;
+            listed++;
+        }
+        // Keep the flag only when the rows leave an uncertain dependent out.
+        if (listed < ordered.size()) out.limitations.add("uncertain_dependency_skipped");
+    }
+
+    private static Set<String> ids(Trace trace) {
+        Set<String> ids = new HashSet<>();
+        for (Reason reason : trace.visited().values()) ids.add(reason.symbol().id());
+        return ids;
     }
 
     private static List<Symbol> targets(QueryGraph graph, String name, Set<String> files, int start, int end, Reply out) {
@@ -121,8 +189,9 @@ final class QueryImpact {
         return members.isEmpty() ? matches : members;
     }
 
-    private static Map<Key, Reason> trace(QueryGraph graph, List<Symbol> roots, int depth, Reply out) {
+    private static Trace trace(QueryGraph graph, List<Symbol> roots, int depth, Reply out) {
         Map<Key, Reason> visited = new LinkedHashMap<>();
+        Map<Key, Uncertain> uncertain = new LinkedHashMap<>();
         ArrayDeque<Reason> queue = new ArrayDeque<>();
         for (Symbol s : roots) {
             Reason initial = new Reason(s, List.of());
@@ -136,7 +205,14 @@ final class QueryImpact {
             }
             graph.dependents(current.symbol(), out.budget, edge -> {
                 if (!edge.traversable()) {
-                    out.limitations.add("uncertain_dependency_skipped");
+                    List<String> candidates = edge.site().candidates();
+                    if (candidates != null && candidates.contains(current.symbol().id())) {
+                        uncertain.computeIfAbsent(new Key(edge.owner()), key -> new Uncertain(edge.owner(),
+                                current.steps().size() + 1, new LinkedHashSet<>())).sites().add(edge.site());
+                    } else {
+                        // Possible dispatch through such a site names no declaration of this walk.
+                        out.limitations.add("uncertain_dependency_skipped");
+                    }
                     return true;
                 }
                 Key key = new Key(edge.owner());
@@ -150,12 +226,17 @@ final class QueryImpact {
                 return true;
             });
         }
-        return visited;
+        return new Trace(visited, uncertain);
     }
 
+    // Each step's caller is the row's declaration or the previous step's target.
     private static JsonArray chain(QueryGraph graph, Reason reason) {
         JsonArray steps = new JsonArray();
-        for (Edge link : reason.steps()) steps.add(graph.edge(link));
+        Symbol caller = reason.symbol();
+        for (Edge link : reason.steps()) {
+            steps.add(graph.step(link, caller));
+            caller = link.target();
+        }
         return steps;
     }
 }

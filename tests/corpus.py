@@ -113,27 +113,33 @@ def verify_graph(db, sources, status):
     return graph
 
 
-def verify_paths(cli, sources, status):
+def verify_paths(cli, sources, status, graph):
+    declared = {}
+    for symbol in graph["symbols"]:
+        declared.setdefault(symbol["signature"], []).append(symbol)
     checked = []
     for chain in CHAINS:
         names = ["com.grai." + name for name in chain]
         request = {"from": names[0], "to": names[-1], "k": 1}
         answer = cli("query", "find_path", json.dumps(request))
         assert answer["snapshot"] == status["snapshot"] and answer["freshness"]["source"] == "verified"
-        steps = answer["results"][0]["steps"]
-        assert [step["caller"] for step in steps] == names[:-1]
+        path = answer["results"][0]
+        steps = path["steps"]
+        # The path's from and each step's target name the callers.
+        assert path["from"] == names[0] and not any("caller" in step for step in steps)
         assert [step["target"] for step in steps] == names[1:]
-        for step in steps:
+        for caller, step in zip(names, steps):
             assert step["operation"] == "CALL" and step["resolution"] == "resolved"
-            path = step["file"]
-            data = sources[path]
-            assert sha256(data).hexdigest() == step["source_sha256"]
-            start, end = step["span"]
-            assert 0 <= start < end <= len(data)
-            assert len(re.findall(rb"\r\n?|\n", data[:start])) + 1 == step["line"]
+            owner, = declared[caller]
+            target, = declared[step["target"]]
+            # verify_graph checked each indexed site's bytes and line against the source.
+            sites = [site for site in graph["sites"] if site["owner"] == owner["id"] and site["op"] == "CALL"
+                     and site["target"] == target["id"] and site["line"] == step["line"]]
+            data = sources[owner["file"]]
             method = step["target"].split("#")[1].split("(")[0].encode()
-            assert re.search(rb"\b" + re.escape(method) + rb"\s*\(", data[start:end])
-            checked.append(f"{Path(path).name}:{step['line']}")
+            assert any(re.search(rb"\b" + re.escape(method) + rb"\s*\(", data[site["startByte"]:site["endByte"]])
+                       for site in sites), step
+            checked.append(f"{Path(owner['file']).name}:{step['line']}")
     return checked
 
 
@@ -172,7 +178,7 @@ def assess(scratch):
         name + ".grai" for name in sources}
     assert result["maps_written"] == len(list((project / ".grai").rglob("*.grai")))
     graph = verify_graph(db, sources, status)
-    checked = verify_paths(cli, sources, status)
+    checked = verify_paths(cli, sources, status, graph)
     calls = [s for s in graph["sites"] if s["op"] == "CALL"]
     test_ids = {s["id"] for s in graph["symbols"] if s["file"].startswith(SOURCE_ROOTS[1])}
     return {

@@ -19,6 +19,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
 /** One immutable snapshot. No untrusted tool argument is ever used to open a file. */
@@ -258,16 +259,37 @@ final class QueryGraph {
         return r;
     }
 
-    /** Count inspected adjacency entries, including rejected and repeated entries. */
+    /** Count inspected adjacency entries, including rejected and repeated entries. Only the count
+     *  ends a traversal, so identical requests on one snapshot give identical answers and the
+     *  pager's cursor key stays valid. */
     static final class Budget {
-        private int remaining = 30_000;
-        private final long start = System.nanoTime();
+        static final int ENTRIES = 30_000;
+        private static final long GUARD_NANOS = 2_000_000_000L;
+        private int remaining = ENTRIES;
+        private final LongSupplier clock;
+        private final long start;
         boolean exhausted;
+
+        Budget(LongSupplier clock) {
+            this.clock = clock;
+            start = clock.getAsLong();
+        }
+
         boolean take() {
-            if (--remaining < 0 || (remaining % 128 == 0 && System.nanoTime() - start > 2_000_000_000L)) {
+            if (--remaining < 0) {
                 exhausted = true;
+            } else if (remaining % 128 == 0 && clock.getAsLong() - start > GUARD_NANOS) {
+                // A page cut by time could differ between identical requests. End the call instead.
+                throw new Timeout();
             }
             return !exhausted;
+        }
+    }
+
+    /** A traversal still running after two seconds. The reply has no rows and no cursor. */
+    static final class Timeout extends RuntimeException {
+        Timeout() {
+            super("traversal_timeout", null, false, false);
         }
     }
 
@@ -368,5 +390,57 @@ final class QueryGraph {
             }
         }
         return visited;
+    }
+
+    /** One step of a chain. The caller is the row's declaration for the first step and the previous
+     *  step's target after that, so it appears only when it differs. Fields that repeat the row,
+     *  the envelope or a default are left out: get_calls and neighbors keep edge(). */
+    JsonObject step(Edge e, Symbol impliedCaller) {
+        Site s = e.site();
+        JsonObject r = new JsonObject();
+        if (impliedCaller == null || !impliedCaller.id().equals(e.owner().id())) {
+            r.addProperty("caller", e.owner().signature());
+        }
+        r.addProperty("target", e.target() == null ? s.name() : e.target().signature());
+        if (e.target() != null && signatures.getOrDefault(e.target().signature(), List.of()).size() > 1) {
+            r.addProperty("target_id", e.target().id());
+        }
+        r.addProperty("operation", s.op());
+        r.addProperty("resolution", s.resolution());
+        r.addProperty("line", s.line());
+        if (isVirtual(s)) r.addProperty("dispatch", s.dispatch());
+        if (e.possible()) {
+            r.addProperty("binding", "possible_dispatch");
+            Symbol declaration = symbols.get(s.target());
+            if (declaration != null) r.addProperty("declared_target", declaration.signature());
+        }
+        if (s.condition() != null && !s.condition().isBlank()) r.addProperty("condition", s.condition());
+        String rationale = rationale(e);
+        if (rationale != null) r.addProperty("derived_rationale", rationale);
+        return r;
+    }
+
+    /** A compact declaration row. The envelope names the snapshot, and source_id with source_sha256
+     *  feed get_source. Flags appear only when true. Only an entry point keeps the static summary,
+     *  which names its entry marker. */
+    JsonObject row(Symbol s) {
+        JsonObject r = new JsonObject();
+        r.addProperty("symbol", s.signature());
+        r.addProperty("kind", s.kind());
+        r.addProperty("file", s.file());
+        r.addProperty("start_line", s.startLine());
+        r.addProperty("end_line", s.endLine());
+        r.addProperty("source_id", s.id());
+        r.addProperty("source_sha256", snapshot.hashes().get(s.file()));
+        if (s.test()) r.addProperty("test", true);
+        if (s.entry()) {
+            r.addProperty("entry_point", true);
+            if (s.summary() != null && !s.summary().isBlank()) r.addProperty("summary", s.summary());
+        }
+        Description description = snapshot.description(s.id());
+        if (description != null && !description.summary().isEmpty()) {
+            r.addProperty("derived_summary", description.summary());
+        }
+        return r;
     }
 }
