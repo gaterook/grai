@@ -342,7 +342,8 @@ pub fn status() -> Value {
 
 /// The user file below a canonical home directory, or None when it does not
 /// exist. The directory must pass the private state check, and the file must
-/// be a regular file of this user that others cannot write.
+/// be a single-link regular file of this user that others cannot write.
+/// Neither may carry an access control entry that allows access.
 fn read_user(home: &Path) -> std::result::Result<Option<Vec<u8>>, String> {
     use rustix::fs::{Mode, OFlags};
     use std::os::unix::fs::MetadataExt;
@@ -363,8 +364,19 @@ fn read_user(home: &Path) -> std::result::Result<Option<Vec<u8>>, String> {
         }
         Ok(_) => {}
     }
-    crate::store::Trust::open_private(&dir)
+    let state = crate::store::Trust::open_private(&dir)
         .map_err(|_| "the ~/.grai directory must be yours and private (0700)".to_owned())?;
+    // An entry that allows others to add or delete files there can swap the file.
+    if state
+        .acl_allows()
+        .map_err(|_| "the ~/.grai directory cannot be read")?
+    {
+        return Err(
+            "the ~/.grai directory must have no access control entry that allows access. \
+             Run chmod -N on it"
+                .into(),
+        );
+    }
     let file = rustix::fs::open(
         &path,
         OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -387,6 +399,16 @@ fn read_user(home: &Path) -> std::result::Result<Option<Vec<u8>>, String> {
     }
     if meta.mode() & 0o022 != 0 {
         return Err("the file must not be writable by group or others".into());
+    }
+    // Another name of the same file may lie where others can write.
+    if meta.nlink() != 1 {
+        return Err("use a regular file, not a hard link".into());
+    }
+    if crate::files::acl_allows(&file).map_err(|_| "the file cannot be read")? {
+        return Err(
+            "the file must have no access control entry that allows access. Run chmod -N on it"
+                .into(),
+        );
     }
     let mut data = Vec::new();
     (&file)
@@ -591,6 +613,45 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
         assert!(refused(&home).contains("private (0700)"));
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        // A second name of the file may lie where others can write.
+        let other = home.join("other.json");
+        std::fs::hard_link(&path, &other)?;
+        assert!(refused(&home).contains("not a hard link"));
+        std::fs::remove_file(&other)?;
+        assert_eq!(read(&home)?.as_deref(), Some(&body[..]));
+        // Access control entries that allow access widen the private modes.
+        #[cfg(target_os = "macos")]
+        {
+            let chmod = |args: &[&str], target: &Path| -> Result<()> {
+                let status = std::process::Command::new("/bin/chmod")
+                    .args(args)
+                    .arg(target)
+                    .status()?;
+                anyhow::ensure!(status.success(), "chmod failed");
+                Ok(())
+            };
+            let cases = [
+                (&path, "everyone allow write,append", "the file"),
+                (
+                    &dir,
+                    "everyone allow add_file,delete_child",
+                    "the ~/.grai directory",
+                ),
+            ];
+            for (target, entry, subject) in cases {
+                // A deny entry only narrows the mode.
+                chmod(&["+a", "everyone deny delete"], target)?;
+                assert_eq!(read(&home)?.as_deref(), Some(&body[..]));
+                chmod(&["+a", entry], target)?;
+                let error = refused(&home);
+                assert!(
+                    error.starts_with(subject) && error.ends_with("Run chmod -N on it"),
+                    "{error}"
+                );
+                chmod(&["-N"], target)?;
+                assert_eq!(read(&home)?.as_deref(), Some(&body[..]));
+            }
+        }
         let target = home.join("elsewhere.json");
         std::fs::rename(&path, &target)?;
         std::os::unix::fs::symlink(&target, &path)?;

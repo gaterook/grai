@@ -326,23 +326,41 @@ class Enrichment(unittest.TestCase):
             valid = json.dumps(dict(version=1, families=[family]))
             target = self.home / "elsewhere.json"
             target.write_text(valid)
-            for broken in ("corrupt", "group-writable", "symlink"):
+            state = policy.parent
+            # Access control entries widen the modes that GRAI checks: another
+            # user could rewrite the file or swap it in the directory.
+            acl = dict(file=(policy, "everyone allow write,append"),
+                       directory=(state, "everyone allow add_file,delete_child"))
+            for broken in ("corrupt", "group-writable", "symlink", "hard link", "file ACL", "directory ACL"):
                 with self.subTest(broken=broken):
                     if broken == "symlink":
                         policy.symlink_to(target)
                     else:
                         policy.write_text("{" if broken == "corrupt" else valid)
                         policy.chmod(0o620 if broken == "group-writable" else 0o600)
-                    status = call("index_status")
-                    self.assertTrue(status["worker_policy"]["error"].startswith("Invalid ~/.grai/workers.json: "))
-                    self.assertTrue(call("grai_submit", reject=True, **other)["error"].startswith(
-                        "Invalid ~/.grai/workers.json: "))
-                    call("grai_tasks", reject=True, generating=True, compact=True, direct=True, workers=1,
-                         host="claude", model="claude-haiku-5-5")
-                    self.assertEqual(call("get_symbol", symbol=TOTAL)["results"][0]["derived_summary"], SUMMARY)
-                    self.assertTrue(call("outline")["results"])
-                    self.assertEqual(status["enrichment"]["completed"], 2)
-                    policy.unlink()
+                    if broken == "hard link":
+                        os.link(policy, self.home / "linked.json")
+                    elif broken.endswith(" ACL"):
+                        path, entry = acl[broken.removesuffix(" ACL")]
+                        subprocess.run(["/bin/chmod", "+a", entry, path], check=True, timeout=10)
+                        self.assertEqual(oct(path.stat().st_mode & 0o7777), "0o700" if path == state else "0o600")
+                    try:
+                        status = call("index_status")
+                        error = status["worker_policy"]["error"]
+                        self.assertTrue(error.startswith("Invalid ~/.grai/workers.json: "), error)
+                        if broken in ("hard link", "file ACL", "directory ACL"):
+                            self.assertIn("hard link" if broken == "hard link" else "access control entry", error)
+                        self.assertTrue(call("grai_submit", reject=True, **other)["error"].startswith(
+                            "Invalid ~/.grai/workers.json: "))
+                        call("grai_tasks", reject=True, generating=True, compact=True, direct=True, workers=1,
+                             host="claude", model="claude-haiku-5-5")
+                        self.assertEqual(call("get_symbol", symbol=TOTAL)["results"][0]["derived_summary"], SUMMARY)
+                        self.assertTrue(call("outline")["results"])
+                        self.assertEqual(status["enrichment"]["completed"], 2)
+                    finally:
+                        subprocess.run(["/bin/chmod", "-N", state], check=True, timeout=10)
+                        (self.home / "linked.json").unlink(missing_ok=True)
+                        policy.unlink()
             policy.write_text(valid)
             policy.chmod(0o600)
             families = call("index_status")["worker_policy"]["families"]

@@ -92,6 +92,58 @@ fn flush(file: &File, durability: Durability) -> Result<()> {
     Ok(())
 }
 
+/// Whether a macOS access control list on `file` has an entry that allows
+/// access. The mode already grants the owner's access, so an allow entry can
+/// only widen it. Deny entries pass.
+#[cfg(target_os = "macos")]
+pub(crate) fn acl_allows(file: &impl std::os::fd::AsRawFd) -> std::io::Result<bool> {
+    use std::ffi::{c_int, c_void};
+    // The values of <sys/acl.h>.
+    const ACL_TYPE_EXTENDED: c_int = 0x100;
+    const ACL_FIRST_ENTRY: c_int = 0;
+    const ACL_NEXT_ENTRY: c_int = -1;
+    const ACL_EXTENDED_DENY: c_int = 2;
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void;
+        fn acl_get_entry(acl: *mut c_void, id: c_int, entry: *mut *mut c_void) -> c_int;
+        fn acl_get_tag_type(entry: *mut c_void, tag: *mut c_int) -> c_int;
+        fn acl_free(object: *mut c_void) -> c_int;
+    }
+    // SAFETY: the descriptor stays open during the call, which returns a new
+    // list or null.
+    let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let error = std::io::Error::last_os_error();
+        // A file without an extended list reports ENOENT.
+        return match error.raw_os_error() {
+            Some(libc::ENOENT) => Ok(false),
+            _ => Err(error),
+        };
+    }
+    let mut allows = false;
+    let mut id = ACL_FIRST_ENTRY;
+    let mut entry = std::ptr::null_mut();
+    // SAFETY: the list stays valid until acl_free, and each entry belongs to
+    // it. An entry whose tag cannot be read counts as one that allows.
+    unsafe {
+        while acl_get_entry(acl, id, &mut entry) == 0 {
+            let mut tag = 0;
+            if acl_get_tag_type(entry, &mut tag) != 0 || tag != ACL_EXTENDED_DENY {
+                allows = true;
+                break;
+            }
+            id = ACL_NEXT_ENTRY;
+        }
+        acl_free(acl);
+    }
+    Ok(allows)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn acl_allows(_: &impl std::os::fd::AsRawFd) -> std::io::Result<bool> {
+    Ok(false)
+}
+
 // Only read-only graph queries may reuse a scan. Rewalk the directory and
 // re-evaluate the entire policy on every request. Never persist this cache.
 pub(crate) const RECHECK: Duration = Duration::from_secs(30);
@@ -623,6 +675,11 @@ impl Root {
         file.set_len(offset)?;
         file.write_all_at(bytes, offset)?;
         flush(&file, Durability::Ordered)
+    }
+
+    /// Whether a macOS access control list on this directory allows access.
+    pub(crate) fn acl_allows(&self) -> std::io::Result<bool> {
+        acl_allows(&self.dir)
     }
 
     /// Unlinks a file that no receipt pins any more, if present. A link is
