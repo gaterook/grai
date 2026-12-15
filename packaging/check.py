@@ -161,7 +161,8 @@ def frontmatter(path):
 def check_rendered(output):
     """Each plugin gets the shared skills in its own words and nothing of the other host."""
     foreign = {"codex": ["/grai:", "grai-worker", "CLAUDE_PLUGIN_ROOT"],
-               "claude-code": ["$grai:", "spawn_agent", "list_agent_models", "Luna"]}
+               "claude-code": ["$grai:", "spawn_agent", "list_agent_models", "send_message_to_thread", "Luna",
+                               "legacy run"]}
     for host, words in foreign.items():
         plugin = output / host / "plugins/grai"
         texts = [*(plugin / "skills").rglob("SKILL.md"), *(plugin / "agents").glob("*.md")]
