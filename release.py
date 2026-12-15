@@ -10,8 +10,10 @@ README state. Finish the release notes and commit the release on main. `pin`
 then points the guided installer at that commit: it builds the commit from a
 clean clone, checks the build, writes its card corpus to tests/fixtures/,
 commits the pin, runs every check and tags the release. A rerun on the pin
-commit resumes at the checks. `tags` adds the missing tags of earlier pins.
-Each command prints the push that publishes its result instead of running it.
+commit resumes at the checks. `tags` adds the missing tags of the pins that
+origin's main states, so a pin that was not pushed, such as one whose checks
+failed, stays untagged. Each command prints the push that publishes its
+result instead of running it.
 """
 
 import argparse
@@ -438,13 +440,36 @@ def pin(root, message=None, sign=False, checks=True):
     return f"v{version}"
 
 
+def published(root):
+    """The pins that the installer on origin's main states, by version. Empty
+    without that branch."""
+    text = show(root, "refs/remotes/origin/main", str(PREPARE)) or ""
+    states = dict(re.findall(r'^    "(\d+\.\d+\.\d+)": "([0-9a-f]{40})",$', text, re.M))
+    version = re.search(r'^VERSION = "(\d+\.\d+\.\d+)"$', text, re.M)
+    revision = re.search(r'^REVISION = "([0-9a-f]{40})"$', text, re.M)
+    if version and revision:
+        states[version[1]] = revision[1]
+    return states
+
+
 def tags(root, sign=False):
-    """Tag every pinned release that has no tag yet. Returns the new tags."""
+    """Tag every pinned release that origin's main also pins and that has no
+    tag yet. A pin that was not pushed, such as one whose checks failed,
+    stays untagged. Returns the new tags."""
     prepare = load_prepare(root)
     problems = pin_problems(root, prepare)
     if problems:
         raise Failure("Fix these first: " + "; ".join(problems))
-    return [f"v{version}" for version, sha in pins(prepare) if tag(root, version, sha, sign)]
+    states = published(root)
+    return [f"v{version}" for version, sha in pins(prepare)
+            if states.get(version) == sha and tag(root, version, sha, sign)]
+
+
+def untagged(root):
+    """The versions of pins without a tag that origin's main does not pin."""
+    states = published(root)
+    return [version for version, sha in pins(load_prepare(root))
+            if states.get(version) != sha and tag_target(root, version) != sha]
 
 
 def main():
@@ -468,11 +493,15 @@ def main():
             print(f"Nothing was pushed. Publish the release, its pin and the tag together: git push origin main {name}")
         else:
             created = tags(ROOT, options.sign)
+            waiting = untagged(ROOT)
             if created:
                 print(f"Created {', '.join(created)}. Nothing was pushed. Publish them with: "
                       f"git push origin {' '.join(created)}")
-            else:
+            elif not waiting:
                 print("Every pinned release has its tag.")
+            if waiting:
+                print(f"Left {', '.join(waiting)} untagged: origin/main does not pin it yet. "
+                      "release.py pin tags a release once its checks pass. Fetch origin if it was pushed.")
     except Failure as error:
         sys.exit(str(error))
 

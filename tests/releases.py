@@ -204,6 +204,9 @@ class ReleaseHistory(Scratch):
         for path in sorted(paths | {str(release.PREPARE), "VERIFICATION.md"}):
             shutil.copy2(ROOT / path, clone / path)
         self.commit("Current release files", clone)
+        # As after a push, origin's main pins what this checkout pins. Later
+        # commits of a test stay unpublished.
+        release.git(clone, "update-ref", "refs/remotes/origin/main", "HEAD")
         return clone
 
     def commit(self, message, clone=None):
@@ -213,9 +216,16 @@ class ReleaseHistory(Scratch):
             release.git(clone, "commit", "-q", "-m", message)
         return release.git(clone, "rev-parse", "HEAD")
 
-    def test_tags_mark_every_pin_and_refuse_a_moved_tag(self):
+    def test_tags_mark_every_published_pin_and_refuse_a_moved_tag(self):
         pinned = release.pins(prepare)
+        # Without origin's main no pin counts as published.
+        published = release.git(self.clone, "rev-parse", "refs/remotes/origin/main")
+        release.git(self.clone, "update-ref", "-d", "refs/remotes/origin/main")
+        self.assertEqual(release.tags(self.clone), [])
+        self.assertEqual(release.untagged(self.clone), [version for version, _ in pinned])
+        release.git(self.clone, "update-ref", "refs/remotes/origin/main", published)
         self.assertEqual(release.tags(self.clone), [f"v{version}" for version, _ in pinned])
+        self.assertEqual(release.untagged(self.clone), [])
         for version, sha in pinned:
             self.assertEqual(release.tag_target(self.clone, version), sha)
             self.assertEqual(release.git(self.clone, "cat-file", "-t", f"v{version}"), "tag")
@@ -287,6 +297,11 @@ class ReleaseHistory(Scratch):
         pin_commit = release.git(clone, "rev-parse", "HEAD")
         self.assertEqual(release.git(clone, "rev-parse", "HEAD^"), released)
         self.assertIsNone(release.tag_target(clone, version))
+        # The pin is not pushed, so tags leaves it untagged after its failed
+        # checks and tags only the published pins.
+        self.assertEqual(release.tags(clone), [f"v{v}" for v, _ in release.pins(prepare)])
+        self.assertIsNone(release.tag_target(clone, version))
+        self.assertEqual(release.untagged(clone), [version])
         self.assertEqual(release.git(clone, "log", "-1", "--format=%s"), f"Pin GRAI {version} for guided installation")
         self.assertEqual(set(release.git(clone, "diff", "--name-only", "HEAD^", "HEAD").splitlines()), {
             str(release.PREPARE), "INSTALL.md", str(release.SKILL), f"tests/fixtures/{version}/manifest.json"})
