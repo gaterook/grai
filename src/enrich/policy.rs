@@ -79,10 +79,22 @@ pub struct Policy {
     families: Vec<Family>,
 }
 
+/// Marks every worker-policy error. A refusal repeats the reported model ID
+/// and family names, so main.rs gives it exit code 2 before matching words.
+#[derive(Debug)]
+pub struct Refused;
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Worker policy refused the request")
+    }
+}
+
 /// A worker-policy error. It is raised before any state is read, so a
 /// session keeps its Java worker and verified image.
 fn rejected(message: String) -> anyhow::Error {
-    anyhow::Error::new(Rejected("Worker policy refused the request")).context(message)
+    anyhow::Error::new(Rejected("Worker policy refused the request"))
+        .context(Refused)
+        .context(message)
 }
 
 /// An error of the user file. `reason` never quotes a regex error.
@@ -248,9 +260,7 @@ impl Policy {
             for (i, declared) in file.families.into_iter().enumerate() {
                 let family = Family::compile(declared, true)
                     .map_err(|reason| invalid(&format!("family {} {reason}", i + 1)))?;
-                if !safe_example(&family.example)
-                    || !family.accepts(&policy.normalized(&family.example))
-                {
+                if !safe_example(&family.example) || !policy.admits(&family, &family.example) {
                     return Err(invalid(&format!(
                         "family {} needs an example model ID that its own pattern and minimum accept",
                         i + 1
@@ -285,11 +295,16 @@ impl Policy {
         id
     }
 
+    /// Whether a family accepts the reported ID or its normalized copy, so a
+    /// pattern may spell out a provider form or leave it out.
+    fn admits(&self, family: &Family, model: &str) -> bool {
+        family.accepts(model) || family.accepts(&self.normalized(model))
+    }
+
     /// Accepts a worker model ID that a family of `host` allows.
     pub fn check(&self, host: &str, model: &str) -> Result<()> {
-        let id = self.normalized(model);
         let own = || self.families.iter().filter(|f| f.host == host);
-        if own().any(|f| f.accepts(&id)) {
+        if own().any(|f| self.admits(f, model)) {
             return Ok(());
         }
         let allowed = own().map(Family::describe).collect::<Vec<_>>();
@@ -424,6 +439,8 @@ mod tests {
             "claude-haiku-5-5@20261001",
             "us.anthropic.claude-haiku-5-5-20261001-v1:0",
             "anthropic.claude-haiku-5-5-v1:0",
+            "global.anthropic.claude-haiku-5-5-20261001-v1:0",
+            "us-gov.anthropic.claude-haiku-5-5-20261001-v1:0",
         ] {
             policy.check("claude", model)?;
             // Provenance keeps the reported ID.
@@ -624,5 +641,66 @@ mod tests {
             assert!(!text.to_lowercase().contains(word));
         }
         Ok(())
+    }
+
+    #[test]
+    fn user_patterns_match_the_reported_or_the_normalized_id() -> Result<()> {
+        // A pattern may spell out a provider form that normalization strips.
+        let spelled = "meta.llama4-scout-17b-instruct-v1:0";
+        let file = user(vec![family(
+            "other",
+            "^meta\\.llama4-scout-17b-instruct-v1:0$",
+            None,
+            spelled,
+        )]);
+        let policy = Policy::parse(Some(&file))?;
+        policy.check("other", spelled)?;
+        assert!(
+            policy
+                .check("other", "meta.llama4-scout-17b-instruct")
+                .is_err()
+        );
+        // A pattern for the normalized ID still accepts provider forms.
+        let file = user(vec![family(
+            "other",
+            "^mini-(?P<major>[0-9]+)$",
+            Some("2"),
+            "mini-2-v1:0",
+        )]);
+        let policy = Policy::parse(Some(&file))?;
+        for model in ["mini-2", "mini-3@20261001", "mini-2-v1:0"] {
+            policy.check("other", model)?;
+        }
+        assert!(policy.check("other", "mini-1-v1:0").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn every_policy_error_keeps_exit_code_2_and_the_warm_state() {
+        let policy = Policy::parse(None).unwrap();
+        let file = user(vec![family(
+            "other",
+            "^budget-mini-(?P<major>[0-9]+)$",
+            Some("2"),
+            "budget-mini-2",
+        )]);
+        let errors = [
+            // The reported ID and family names can contain any word.
+            policy
+                .check("claude", "conflict-digest-budget")
+                .unwrap_err(),
+            Policy::parse(Some(&file))
+                .unwrap()
+                .check("other", "budget-mini-1")
+                .unwrap_err(),
+            Policy::parse(Some(b"{")).err().unwrap(),
+            Policy::parse(Some(&user(vec![family("cursor", "^m$", None, "m")])))
+                .err()
+                .unwrap(),
+        ];
+        for err in errors {
+            assert!(err.is::<Refused>(), "{err}");
+            assert!(Rejected::marks(&err), "{err}");
+        }
     }
 }

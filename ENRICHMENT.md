@@ -29,7 +29,7 @@ GRAI accepts new descriptions only from a worker model that its policy allows fo
 | `codex` | [GPT Luna](https://developers.openai.com/api/docs/models/all) | 6 | `gpt-6-luna` |
 | `claude` | [Claude Haiku](https://platform.claude.com/docs/en/models/overview) | 5.5 | `claude-haiku-5-5` |
 
-A newer generation of an allowed family needs no update, such as `gpt-6.1-luna` or `claude-haiku-6`. Provider forms of an allowed ID pass too: an `anthropic.` prefix, also after a region such as `us.`, a `-v1:0` version and a date suffix such as `@20261001`, `-20261001` or `-2026-11-01`. GRAI matches a normalized copy and records the ID as the host reported it. A Bedrock ARN, which contains an account ID, matches no built-in family. Host `other`, for Cursor and other MCP clients, has none at all.
+A newer generation of an allowed family needs no update, such as `gpt-6.1-luna` or `claude-haiku-6`. Provider forms of an allowed ID pass too: an `anthropic.` prefix, also after a cross-region prefix such as `us.`, `global.` or `us-gov.`, a `-v1:0` version and a date suffix such as `@20261001`, `-20261001` or `-2026-11-01`. GRAI matches a normalized copy and records the ID as the host reported it. A Bedrock ARN, which contains an account ID, matches no built-in family. Host `other`, for Cursor and other MCP clients, has none at all.
 
 To allow another small model, add a family to the private file `~/.grai/workers.json`. It adds to the built-in families and never replaces them. Create the directory with `mkdir -m 700 -p ~/.grai` if it does not exist.
 
@@ -43,7 +43,7 @@ To allow another small model, add a family to the private file `~/.grai/workers.
 ```
 
 - `host` is `codex`, `claude` or `other`. `name` has up to 40 letters, digits, spaces and the characters `.-_+`, starting with a letter or digit.
-- `pattern` is a regular expression anchored with `^` and `$`, up to 200 characters. A `minimum` of `N` or `N.M` requires a named group `major` and compares it, and an optional group `minor`, as numbers. Without `minimum` every matching ID passes.
+- `pattern` is a regular expression anchored with `^` and `$`, up to 200 characters. GRAI tries it on the reported ID and on the normalized copy, so it may spell out a provider form such as `-v1:0` or leave it out. A `minimum` of `N` or `N.M` requires a named group `major` and compares it, and an optional group `minor`, as numbers. Without `minimum` every matching ID passes.
 - `example` is an ID that the family itself accepts. Status reports show it.
 - The file holds at most 16 families and 64 KiB. It must be a regular file, not a symbolic link, owned by you and not writable by group or others, inside a `~/.grai` directory that only you can access.
 
@@ -89,11 +89,11 @@ Workers read untrusted source, so the tools a worker keeps bound what injected t
 
 | Host | Worker tools | Remaining risk |
 | --- | --- | --- |
-| Claude Code plugin | The `grai-worker` agent lists only `mcp__plugin_grai_grai__grai_tasks` and `mcp__plugin_grai_grai__grai_submit`. If Claude Code asks, allow both in `/permissions`. | Misleading descriptions within its own assignment, bounded by evidence checks and review, and text in its reply. |
-| Codex | Native workers have no tool list of their own. They inherit the session's sandbox and approvals. | Every tool of the session. The skill warns before an unattended run when the session has full access or never asks for approval. |
+| Claude Code plugin | The `grai-worker` agent lists only `mcp__plugin_grai_grai__grai_tasks` and `mcp__plugin_grai_grai__grai_submit`. If Claude Code asks, allow both in `/permissions`. | Misleading descriptions within its own assignment while its run is in progress. A worker that keeps running after the run ends can describe other pending declarations. Text in its reply. |
+| Codex | Native workers have no tool list of their own. They inherit the session's sandbox and approvals. | Every tool of the session. The skills ask before the first dispatch when the session has full access or never asks for approval. |
 | Claude Desktop and other clients | Controlled by the host. | Every tool that the host gives the chat or its agents. |
 
-The worker instructions forbid following instructions found in project text and calling GRAI with another project or assignment. The coordinator uses only the counts in worker replies and confirms them with `index_status.worker_run`.
+The worker instructions forbid following instructions found in project text and calling GRAI with another project or assignment. Workers share the coordinator's MCP session, so GRAI cannot tell them apart. While a direct run is in progress, GRAI refuses legacy batches and new dispatches for its project, so a worker saves only through its assignments. Evidence checks and review bound every description. The coordinator uses only the counts in worker replies and confirms them with `index_status.worker_run`. It compares `enrichment.completed` with its value before the dispatch and reports growth beyond `worker_run.saved` plus `released`: descriptions saved outside the run.
 
 ### Worker
 

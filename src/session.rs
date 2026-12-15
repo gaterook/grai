@@ -1333,6 +1333,19 @@ impl Session {
                     .context("No active assignment")?
                     .save(&mut project.engine, args);
             }
+            // Workers share this session. While their run is in progress they
+            // save only through assignments, so a legacy batch can reach
+            // neither other declarations nor work past the approved count.
+            ensure!(
+                !project.draft.as_ref().is_some_and(|draft| {
+                    draft.direct.as_ref().is_some_and(|active| {
+                        Instant::now() < active.expires && active.remaining(draft.groups.len()) > 0
+                    })
+                }),
+                Rejected(
+                    "A direct run is in progress. Until it ends or is cancelled with end_batch, save only through its assignments"
+                )
+            );
             if let Some(draft) = &mut project.draft
                 && draft.direct.is_none()
                 && args["batch"] == draft.batch

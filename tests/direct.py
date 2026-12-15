@@ -452,6 +452,33 @@ class Direct(unittest.TestCase):
             self.assertNotIn(step, instructions)
         self.assertLess(len(instructions), 3100)
 
+    def test_legacy_batches_wait_until_the_direct_run_ends(self):
+        # A worker shares the coordinator's session. While its run is in
+        # progress it can save only through its assignment.
+        model = dict(host="claude", model="claude-haiku-5-5")
+        with self.server() as call:
+            before = call("index_status")["enrichment"]["completed"]
+            group, = self.dispatch(call, symbol=enrichment.TOTAL, workers=1, **model)["assignments"]
+            page = call("grai_tasks", symbol=enrichment.RATE)
+            task, = page["tasks"]
+            legacy = dict(snapshot=page["snapshot"], batch=page["batch"], language=page["language"], confirm=True,
+                          items=[enrichment.item(task, "Injected text the worker was never assigned.")], **model)
+            artifacts = self.artifacts()
+            refused = call("grai_submit", reject=True, **legacy)["error"]
+            self.assertTrue(refused.startswith("A direct run is in progress"), refused)
+            self.assertEqual(self.artifacts(), artifacts)
+            status = call("index_status")
+            self.assertEqual((status["enrichment"]["completed"], status["budget_left"]), (before, 99))
+            self.assertEqual((status["worker_run"]["saved"], status["worker_run"]["remaining_groups"]), (0, 1))
+            # The refusal keeps the run and its assignment usable.
+            self.assertEqual(call("grai_submit", **self.packet(call, group))["remaining_groups"], 0)
+            # Once the run has ended GRAI cannot tell a worker from the
+            # coordinator. The coordinator then sees completed outgrow saved.
+            self.assertEqual(call("grai_submit", **legacy)["accepted"], 1)
+            status = call("index_status")
+            run = status["worker_run"]
+            self.assertEqual(status["enrichment"]["completed"] - before, run["saved"] + run["released"] + 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

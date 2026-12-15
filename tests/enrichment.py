@@ -1100,6 +1100,49 @@ class Invoice {
         stderr = cli("describe", "--submit", packet=packet, code=2)
         self.assertTrue(stderr.startswith("grai: Worker model local-mini-3 is not allowed for host other"), stderr)
 
+    def test_policy_refusals_exit_2_whatever_the_model_or_family_says(self):
+        def cli(*args, packet=None, code=0):
+            proc = subprocess.run([BIN, "--repo", self.root, *args], input=packet, text=True,
+                                  env=self.env, capture_output=True, cwd=self.home, timeout=45)
+            self.assertEqual(proc.returncode, code, proc.stderr)
+            return json.loads(proc.stdout) if code == 0 else proc.stderr
+
+        def packet(host, model):
+            return json.dumps(dict(snapshot=page["snapshot"], batch=page["batch"], language=page["language"],
+                                   items=[item(t) for t in page["tasks"]], host=host, model=model, confirm=True))
+        self.check_database(cli("index"))
+        page = cli("describe", "--file", FILE)
+        before = self.artifacts()
+        # Words that mean an integrity problem or a limit elsewhere change nothing here.
+        for model in ("conflict-1", "digest-mini", "budget-mini"):
+            stderr = cli("describe", "--submit", "--dry-run", packet=packet("claude", model), code=2)
+            self.assertTrue(stderr.startswith(f"grai: Worker model {model} is not allowed"), stderr)
+        state = self.home / ".grai"
+        state.chmod(0o700)
+        policy = state / "workers.json"
+        families = [dict(host="other", name="Budget Mini", pattern="^budget-mini-(?P<major>[0-9]+)$", minimum="2",
+                         example="budget-mini-2"),
+                    # A pattern may spell out a provider's version suffix.
+                    dict(host="other", name="Bedrock Llama", pattern="^meta\\.llama4-scout-17b-instruct-v1:0$",
+                         example="meta.llama4-scout-17b-instruct-v1:0")]
+        policy.write_text(json.dumps(dict(version=1, families=families)))
+        policy.chmod(0o600)
+        self.assertEqual([f["source"] for f in cli("doctor")["worker_policy"]["families"]],
+                         ["built-in", "built-in", "user", "user"])
+        stderr = cli("describe", "--submit", "--dry-run", packet=packet("other", "budget-mini-1"), code=2)
+        self.assertIn("Allowed: Budget Mini 2 or newer", stderr)
+        for model in ("budget-mini-2", "meta.llama4-scout-17b-instruct-v1:0"):
+            self.assertEqual(cli("describe", "--submit", "--dry-run", packet=packet("other", model))["would_accept"],
+                             len(page["tasks"]))
+        self.assertEqual(self.artifacts(), before)
+
+    def test_a_paused_selection_still_reports_the_worker_policy(self):
+        with self.server(watch=True) as call:
+            (self.root / ".graiignore").write_text("Extra.java\n")
+            paused = call("index_status")
+            self.assertTrue(paused["policy_changed"])
+            self.assertEqual([f["host"] for f in paused["worker_policy"]["families"]], ["codex", "claude"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

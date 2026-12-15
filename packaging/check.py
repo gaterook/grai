@@ -173,6 +173,17 @@ def check_rendered(output):
                 assert word not in text, (path, word)
             for name in re.findall(r"`(grai_[a-z_]+)`", text):
                 assert name in TOOLS, (path, name)
+    # Workers share the coordinator's session, so it checks project totals,
+    # and Codex asks before full-access workers read untrusted files.
+    compare = "Compare `enrichment.completed` with the status read before the dispatch"
+    required = {"codex": [compare, "ask before the first dispatch"], "claude-code": [compare]}
+    for host, phrases in required.items():
+        text = (output / host / "plugins/grai/skills/enrich/SKILL.md").read_text(encoding="utf-8")
+        for phrase in phrases:
+            assert phrase in text, (host, phrase)
+    # The analysis workflow can dispatch the first run itself.
+    analyze = (output / "codex/plugins/grai/skills/analyze/SKILL.md").read_text(encoding="utf-8")
+    assert "ask before the first dispatch" in analyze
 
 
 def check_renderer():
