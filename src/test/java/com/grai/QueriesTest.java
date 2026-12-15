@@ -629,6 +629,101 @@ class QueriesTest {
             assertTrue(answer.getAsJsonArray("results").isEmpty());
             assertFalse(answer.has("cursor") || answer.has("matched_symbols"), answer::toString);
             assertFalse(answer.getAsJsonArray("limitations").toString().contains("traversal_budget_exhausted"));
+            // Impact walks to its depth whatever its limit, so only get_calls is told to lower the limit.
+            assertEquals(tool.equals("get_calls"), answer.get("hint").getAsString().contains("limit"), answer::toString);
         }
+    }
+
+    /** The version and reason of each row about one declaration, in row order. */
+    private static List<String> versions(JsonObject answer, String symbol) {
+        return answer.getAsJsonArray("results").asList().stream().map(r -> r.getAsJsonObject())
+                .filter(row -> row.get("symbol").getAsString().equals(symbol))
+                .map(row -> row.get("version").getAsString() + " " + row.get("reason").getAsString()).toList();
+    }
+
+    @Test void aComparisonListsADependentThatOnlyOneVersionCanFollow() throws Exception {
+        String code = """
+                class Use {
+                    void f(String s) {}
+                    void f(Integer i) {}
+                    Known k;
+                    void run() { f(k.a()); }
+                }
+                class Known {
+                    String a() { return ""; }
+                }
+                """;
+        var followed = snapshot("followed", List.of(source("Use.java", code)));
+        // An edit in progress leaves the argument's type unknown, so run() may call either overload.
+        var editing = snapshot("editing", List.of(source("Use.java", code.replace("Known k;", "Missing k;"))));
+        String request = "{'symbol':'Use#f(java.lang.String)','base':'previous'}";
+        for (var pair : List.of(List.of(editing, followed), List.of(followed, editing))) {
+            var answer = new Queries(pair.get(0), pair.get(1), null, null).run("impact",
+                    JsonParser.parseString(request).getAsJsonObject());
+            String uncertain = pair.get(0) == editing ? "head" : "base";
+            String traversed = pair.get(0) == editing ? "base" : "head";
+            // The followed row keeps its own version, and the uncertain row names the version that cannot follow.
+            assertEquals(List.of(traversed + " reverse_dependency", uncertain + " uncertain"),
+                    versions(answer, "Use#run()"), answer::toString);
+            assertEquals(1, answer.getAsJsonObject("coverage").get("uncertain_dependents").getAsInt(), answer::toString);
+            assertFalse(answer.getAsJsonArray("limitations").toString().contains("uncertain_dependency_skipped"));
+        }
+    }
+
+    @Test void theTimeGuardStartsWithTheTraversal() throws Exception {
+        var now = new java.util.concurrent.atomic.AtomicLong();
+        var budget = new QueryGraph.Budget(now::get);
+        // Work before the first entry, such as building a base graph, does not count.
+        now.set(3_000_000_000L);
+        for (int i = 0; i < 1_000; i++) assertTrue(budget.take());
+        now.addAndGet(3_000_000_000L);
+        assertThrows(QueryGraph.Timeout.class, () -> {
+            for (int i = 0; i < 1_000; i++) budget.take();
+        });
+        // Building the base graph of a comparison takes three seconds and its walks take none.
+        var graph = wide(1_000);
+        var symbols = graph.analysis().symbols();
+        var slow = new java.util.AbstractList<Model.Symbol>() {
+            @Override public Model.Symbol get(int i) { return symbols.get(i); }
+            @Override public int size() { return symbols.size(); }
+            @Override public java.util.stream.Stream<Model.Symbol> stream() {
+                now.addAndGet(3_000_000_000L);
+                return symbols.stream();
+            }
+        };
+        var base = new Snapshot("base", graph.hashes(),
+                new Model.Analysis(slow, graph.analysis().sites(), List.of(), List.of()));
+        var compared = new Queries(graph, base, null, null, now::get).run("impact",
+                JsonParser.parseString("{'symbol':'demo.Wide#t()','base':'previous'}").getAsJsonObject());
+        assertFalse(compared.has("error"), compared::toString);
+        assertEquals(20, compared.getAsJsonArray("results").size());
+        // Reading the sources that locate matches takes three seconds per file.
+        var located = new Queries(graph, null, file -> {
+            now.addAndGet(3_000_000_000L);
+            return null;
+        }, null, now::get).run("locate", JsonParser.parseString("{'query':'demo.Wide#t()','mode':'code'}")
+                .getAsJsonObject());
+        assertFalse(located.has("error"), located::toString);
+        assertEquals("demo.Wide#t()", located.getAsJsonArray("results").get(0).getAsJsonObject().get("symbol")
+                .getAsString());
+    }
+
+    @Test void anUncertainSiteNamesAtMostThreeCandidates() throws Exception {
+        var code = new StringBuilder("class Out {\n");
+        for (int i = 0; i < 10; i++) code.append("    void print(V").append(i).append(" v) {}\n");
+        code.append("}\nclass User {\n    void run(Missing m) { new Out().print(m.a()); }\n}\n");
+        for (int i = 0; i < 10; i++) code.append("class V").append(i).append(" {}\n");
+        var overloads = snapshot("overloads", List.of(source("Out.java", code.toString())));
+        var rows = enrichedRows(new Queries(overloads, null, null, null), "impact",
+                "{'file':'Out.java','start_line':2,'end_line':11,'limit':100}");
+        var uncertain = rows.asList().stream().map(r -> r.getAsJsonObject())
+                .filter(r -> r.get("reason").getAsString().equals("uncertain")).toList();
+        assertEquals(List.of("User#run(Missing)"), uncertain.stream().map(r -> r.get("symbol").getAsString()).toList());
+        var site = uncertain.getFirst().getAsJsonArray("sites").get(0).getAsJsonObject();
+        assertEquals("ambiguous", site.get("resolution").getAsString(), site::toString);
+        // Ten overloads match the call. The row names three and counts the rest.
+        assertEquals("[\"Out#print(V0)\",\"Out#print(V1)\",\"Out#print(V2)\"]",
+                site.getAsJsonArray("candidates").toString(), site::toString);
+        assertEquals(7, site.get("candidates_more").getAsInt(), site::toString);
     }
 }

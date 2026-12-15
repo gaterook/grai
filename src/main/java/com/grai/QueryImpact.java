@@ -116,27 +116,27 @@ final class QueryImpact {
                 break;
             }
         }
-        uncertain(current, old, now, before, keys, full ? 0 : limit, out);
+        uncertain(current, old, now, before, full ? 0 : limit, out);
     }
 
     /** After every affected declaration, one row per dependent the walk could not follow. These rows
-     *  take the slots that remain under limit, are never expanded and are all counted in coverage. */
-    private static void uncertain(QueryGraph current, QueryGraph old, Trace now, Trace before, Set<Key> traversed,
-                                  int limit, Reply out) {
-        Set<Key> owners = new LinkedHashSet<>(now.uncertain().keySet());
-        owners.addAll(before.uncertain().keySet());
-        owners.removeAll(traversed);
+     *  take the slots that remain under limit, are never expanded and are all counted in coverage.
+     *  A version that follows a dependent drops it, so in a comparison a dependent that only one
+     *  version follows is both a followed row and an uncertain row of the other version. */
+    private static void uncertain(QueryGraph current, QueryGraph old, Trace now, Trace before, int limit, Reply out) {
+        Map<Key, Uncertain> head = unfollowed(now), base = unfollowed(before);
+        Set<Key> owners = new LinkedHashSet<>(head.keySet());
+        owners.addAll(base.keySet());
         List<Key> ordered = new ArrayList<>(owners);
         Comparator<Uncertain> priority = Comparator
                 .comparingInt((Uncertain u) -> u.owner().test() ? 0 : u.owner().entry() ? 1 : 2)
                 .thenComparingInt(Uncertain::depth).thenComparing(Uncertain::owner, QueryGraph.ORDER);
-        ordered.sort(Comparator.comparing(key -> now.uncertain().getOrDefault(key, before.uncertain().get(key)),
-                priority));
+        ordered.sort(Comparator.comparing(key -> head.getOrDefault(key, base.get(key)), priority));
         out.coverage.addProperty("uncertain_dependents", ordered.size());
         Set<String> reachedNow = ids(now), reachedBefore = ids(before);
         int listed = 0;
         for (Key key : ordered) {
-            Uncertain h = now.uncertain().get(key), b = before.uncertain().get(key);
+            Uncertain h = head.get(key), b = base.get(key);
             Uncertain selected = h != null ? h : b;
             QueryGraph graph = h != null ? current : old;
             Set<String> reached = h != null ? reachedNow : reachedBefore;
@@ -154,10 +154,15 @@ final class QueryImpact {
                 entry.addProperty("operation", site.op());
                 entry.addProperty("resolution", site.resolution());
                 JsonArray candidates = new JsonArray();
+                int more = 0;
                 for (String id : site.candidates()) {
-                    if (reached.contains(id)) candidates.add(graph.symbols.get(id).signature());
+                    if (!reached.contains(id)) continue;
+                    // Overloads that share a name could otherwise make one row larger than a page.
+                    if (candidates.size() < 3) candidates.add(graph.symbols.get(id).signature());
+                    else more++;
                 }
                 entry.add("candidates", candidates);
+                if (more > 0) entry.addProperty("candidates_more", more);
                 shown.add(entry);
             }
             row.add("sites", shown);
@@ -167,6 +172,13 @@ final class QueryImpact {
         }
         // Keep the flag only when the rows leave an uncertain dependent out.
         if (listed < ordered.size()) out.limitations.add("uncertain_dependency_skipped");
+    }
+
+    /** The uncertain dependents that the same walk never followed through another site. */
+    private static Map<Key, Uncertain> unfollowed(Trace trace) {
+        Map<Key, Uncertain> left = new LinkedHashMap<>(trace.uncertain());
+        left.keySet().removeAll(trace.visited().keySet());
+        return left;
     }
 
     private static Set<String> ids(Trace trace) {

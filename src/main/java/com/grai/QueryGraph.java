@@ -261,21 +261,22 @@ final class QueryGraph {
 
     /** Count inspected adjacency entries, including rejected and repeated entries. Only the count
      *  ends a traversal, so identical requests on one snapshot give identical answers and the
-     *  pager's cursor key stays valid. */
+     *  pager's cursor key stays valid. The time guard starts at the first entry: building a base
+     *  graph or reading the sources that locate matches happens before it and does not count. */
     static final class Budget {
         static final int ENTRIES = 30_000;
         private static final long GUARD_NANOS = 2_000_000_000L;
         private int remaining = ENTRIES;
         private final LongSupplier clock;
-        private final long start;
+        private long start;
         boolean exhausted;
 
         Budget(LongSupplier clock) {
             this.clock = clock;
-            start = clock.getAsLong();
         }
 
         boolean take() {
+            if (remaining == ENTRIES) start = clock.getAsLong();
             if (--remaining < 0) {
                 exhausted = true;
             } else if (remaining % 128 == 0 && clock.getAsLong() - start > GUARD_NANOS) {
@@ -286,7 +287,7 @@ final class QueryGraph {
         }
     }
 
-    /** A traversal still running after two seconds. The reply has no rows and no cursor. */
+    /** A traversal still running two seconds after its first entry. The reply has no rows and no cursor. */
     static final class Timeout extends RuntimeException {
         Timeout() {
             super("traversal_timeout", null, false, false);

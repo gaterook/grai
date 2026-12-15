@@ -75,7 +75,16 @@ final class Queries {
             // Never return a page cut by time: no rows and no cursor.
             Reply failed = new Reply(graph, name, new Budget(clock));
             failed.error("traversal_timeout");
-            failed.value.addProperty("hint", "The traversal ran longer than two seconds. Reduce depth or limit, or narrow the target.");
+            // Name only the arguments that shorten this tool's walk: impact walks to its depth whatever its limit.
+            String narrow = switch (name) {
+                case "impact" -> "Reduce depth or narrow the target. A base adds a second walk.";
+                case "find_path" -> "Reduce depth or k, or leave expand_dispatch off.";
+                case "get_calls", "get_hierarchy" -> "Reduce depth or limit, or narrow kinds.";
+                case "locate" -> "Narrow the query or path_prefix, or lower limit.";
+                case "search" -> "Narrow the query or path_prefix, or leave out the call kind.";
+                default -> "Narrow the target.";
+            };
+            failed.value.addProperty("hint", "The traversal ran longer than two seconds. " + narrow);
             return failed.finish();
         }
         return out.finish();

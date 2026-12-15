@@ -217,18 +217,25 @@ def wide(project, options, users):
             start = perf_counter()
             assert stable(request("impact", args)) == stable(response)
             samples.append((perf_counter() - start) * 1000)
-        pages, page = 1, response
+        def size(value):
+            return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+        pages, page, sizes = 1, response, [size(response)]
         while "cursor" in page:
             page = request("impact", {**args, "cursor": page["cursor"]})
             rows = rows + page["results"]
+            sizes.append(size(page))
             pages += 1
         assert len(rows) == 20, len(rows)
+        # The pager caps each page, so the whole default result is also read on one large page.
+        whole = request("impact", {**args, "max_tokens": 8000})
+        assert "cursor" not in whole and whole["results"] == rows, whole.get("cursor")
     samples.sort()
     return dict(users=users, tests=users, files=indexed["files"], five_worker_index_ms=cold,
                 first_impact_ms=first_query, warm_samples=len(samples), impact_p50_ms=round(samples[9], 1),
                 impact_p95_ms=round(samples[math.ceil(len(samples) * .95) - 1], 1),
-                matched_symbols=response["matched_symbols"],
-                first_page_bytes=len(json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode()),
+                matched_symbols=response["matched_symbols"], first_page_bytes=sizes[0],
+                default_pages_bytes=sum(sizes), whole_result_bytes=size(whole),
                 pages_for_default_limit=pages, limitations=response["limitations"])
 
 
