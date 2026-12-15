@@ -56,6 +56,7 @@ SCRIPTS = [
     Script("scale-3001", ("tests/scale.py", "--files", "3001"), extended=True),
     Script("branches-3000", ("tests/branches.py", "--files", "3000"), extended=True),
     Script("scale-saves", ("tests/scale.py", "--files", "3001", "--saves", "20"), extended=True),
+    Script("scale-wide", ("tests/scale.py", "--wide"), extended=True),
 ]
 # Not run by the runner: helpers that need another checkout or a released
 # build, and the runner itself.

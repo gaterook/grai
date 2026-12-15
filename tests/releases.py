@@ -148,9 +148,11 @@ class Releases(Scratch):
         self.assertIn("tests/fixtures/generate.py", runner.MANUAL)
         self.assertEqual({script.name: script.extended for script in runner.SCRIPTS}, {
             "navigation": False, "corpus": False, "branches": False, "worker-speed": True, "scale": True,
-            "scale-3001": True, "branches-3000": True, "scale-saves": True})
+            "scale-3001": True, "branches-3000": True, "scale-saves": True, "scale-wide": True})
         saves, = [script for script in runner.SCRIPTS if script.name == "scale-saves"]
         self.assertEqual(saves.arguments, ("tests/scale.py", "--files", "3001", "--saves", "20"))
+        wide, = [script for script in runner.SCRIPTS if script.name == "scale-wide"]
+        self.assertEqual(wide.arguments, ("tests/scale.py", "--wide"))
         # Strict runs accept one missing client: the pinned clients cannot provide the Claude Code CLI.
         clients = {reason for *_, reason in runner.CLIENTS}
         self.assertEqual(runner.ENVIRONMENT_SKIPS & clients, {"Claude Code CLI unavailable"})
