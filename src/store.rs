@@ -193,7 +193,7 @@ impl Trust {
         self.dir.join("db").join(&self.key).join("index.db")
     }
 
-    fn open_private(path: &std::path::Path) -> Result<Root> {
+    pub(crate) fn open_private(path: &std::path::Path) -> Result<Root> {
         use std::os::unix::fs::MetadataExt;
         let m = path.symlink_metadata()?;
         ensure!(

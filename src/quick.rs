@@ -73,6 +73,7 @@ pub fn doctor() -> Result<Value> {
         "remote_requests":false, "model_spend_usd":0, "api_key_required":false,
         "next":"In a Java Git checkout run grai analyze --dry-run, or pass an exact directory to grai analyze."
     });
+    report["worker_policy"] = crate::enrich::policy::status();
     #[cfg(target_os = "macos")]
     if let Some(count) = stale_servers() {
         report["stale_cache_servers"] = json!(count);

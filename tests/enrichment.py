@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -305,6 +306,50 @@ class Enrichment(unittest.TestCase):
                 self.assertEqual(before, self.artifacts())
             accepted = call("grai_submit", **dict(batch, host="claude", model="claude-haiku-5-5"))
             self.assertEqual(accepted["accepted"], 1)
+            # A provider form matches the family. Provenance keeps the reported ID.
+            provider = "us.anthropic.claude-haiku-5-5-20261001-v1:0"
+            due = call("grai_submit", **dict(self.batch(call, DUE), host="claude", model=provider))
+            self.assertEqual(due["accepted"], 1)
+            row, = call("get_symbol", symbol=DUE)["results"]
+            self.assertEqual((row["provenance"]["host"], row["provenance"]["model"]), ("claude", provider))
+            # Other clients need a family in the private worker policy.
+            other = dict(self.batch(call, RATE), host="other", model="local-mini-2")
+            refused = call("grai_submit", reject=True, **other)["error"]
+            self.assertTrue(refused.startswith("Worker model local-mini-2 is not allowed for host other. "
+                                               "Allowed: none configured for this host."), refused)
+            for text in ("locate with mode=code", "~/.grai/workers.json"):
+                self.assertIn(text, refused)
+            policy = self.home / ".grai/workers.json"
+            family = dict(host="other", name="Local Mini", pattern="^local-mini-(?P<major>[0-9]+)$",
+                          minimum="2", example="local-mini-2")
+            valid = json.dumps(dict(version=1, families=[family]))
+            target = self.home / "elsewhere.json"
+            target.write_text(valid)
+            for broken in ("corrupt", "group-writable", "symlink"):
+                with self.subTest(broken=broken):
+                    if broken == "symlink":
+                        policy.symlink_to(target)
+                    else:
+                        policy.write_text("{" if broken == "corrupt" else valid)
+                        policy.chmod(0o620 if broken == "group-writable" else 0o600)
+                    status = call("index_status")
+                    self.assertTrue(status["worker_policy"]["error"].startswith("Invalid ~/.grai/workers.json: "))
+                    self.assertTrue(call("grai_submit", reject=True, **other)["error"].startswith(
+                        "Invalid ~/.grai/workers.json: "))
+                    call("grai_tasks", reject=True, generating=True, compact=True, direct=True, workers=1,
+                         host="claude", model="claude-haiku-5-5")
+                    self.assertEqual(call("get_symbol", symbol=TOTAL)["results"][0]["derived_summary"], SUMMARY)
+                    self.assertTrue(call("outline")["results"])
+                    self.assertEqual(status["enrichment"]["completed"], 2)
+                    policy.unlink()
+            policy.write_text(valid)
+            policy.chmod(0o600)
+            families = call("index_status")["worker_policy"]["families"]
+            self.assertEqual([(f["host"], f["source"]) for f in families],
+                             [("codex", "built-in"), ("claude", "built-in"), ("other", "user")])
+            self.assertEqual(call("grai_submit", **other)["accepted"], 1)
+            row, = call("get_symbol", symbol=RATE)["results"]
+            self.assertEqual((row["provenance"]["host"], row["provenance"]["model"]), ("other", "local-mini-2"))
 
     def test_pending_tasks_are_bounded_and_grounded_in_source(self):
         with self.server() as call:
@@ -736,8 +781,7 @@ class Invoice {
             proc = subprocess.run([BIN, "--repo", self.root, *args], input=packet, text=True,
                                   env=self.env, capture_output=True, cwd=self.home, timeout=45)
             self.assertEqual(proc.returncode, code, proc.stderr)
-            if code == 0:
-                return json.loads(proc.stdout)
+            return json.loads(proc.stdout) if code == 0 else proc.stderr
         for command in ("index", "status", "sync"):
             self.check_database(cli(command))
         page = cli("describe", "--file", FILE)
@@ -746,9 +790,15 @@ class Invoice {
         items[0].update(facts=[], unknown=["runtime_target"])
         items[1].update(purpose=dict(text="A supported purpose.", lines=[page["tasks"][1]["start_line"]]))
         packet = json.dumps(dict(snapshot=page["snapshot"], batch=page["batch"], language=page["language"],
-                                 items=items, host="claude", model="unknown", confirm=True))
+                                 items=items, host="claude", model="claude-haiku-5-5", confirm=True))
         before = self.artifacts()
         cli("describe", "--submit", packet=packet.replace('"facts":', '"facts": [], "facts":', 1), code=2)
+        # The CLI enforces the worker policy too, previews included.
+        unknown = packet.replace('"claude-haiku-5-5"', '"unknown"')
+        for preview in ((), ("--dry-run",)):
+            stderr = cli("describe", "--submit", *preview, packet=unknown, code=2)
+            self.assertTrue(stderr.startswith("grai: Worker model unknown is not allowed for host claude"), stderr)
+        self.assertEqual(self.artifacts(), before)
         self.assertEqual(cli("describe", "--submit", "--dry-run", packet=packet)["would_accept"], 4)
         self.assertEqual(self.artifacts(), before)
         self.assertEqual(cli("describe", "--submit", packet=packet)["accepted"], 4)
@@ -1010,6 +1060,45 @@ class Invoice {
             self.assertEqual(default["enrichment"], counts)
             self.assertEqual(override["enrichment"], counts)
             self.assertEqual(counts["pending"], len(default["tasks"]))
+
+    def test_shared_descriptions_keep_provenance_without_the_writers_policy(self):
+        # Only the writer's private policy admits host other. A reader imports
+        # the shared cards with that provenance whatever its own policy is.
+        state = self.home / ".grai"
+        state.mkdir(mode=0o700)
+        policy = state / "workers.json"
+        policy.write_text(json.dumps(dict(version=1, families=[dict(
+            host="other", name="Local Mini", pattern="^local-mini-(?P<major>[0-9]+)$", minimum="2",
+            example="local-mini-2")])))
+        policy.chmod(0o600)
+        with self.server() as call:
+            saved = call("grai_submit", **dict(self.batch(call, TOTAL), host="other", model="local-mini-3"))
+            self.assertEqual(saved["accepted"], 1)
+        policy.unlink()
+        reader = self.home / "reader"
+        reader.mkdir(mode=0o700)
+        copy = reader / "Java project"
+        shutil.copytree(self.root, copy)
+
+        def cli(*args, packet=None, code=0):
+            proc = subprocess.run([BIN, "--repo", copy, *args], input=packet, text=True, capture_output=True,
+                                  env=dict(self.env, HOME=str(reader)), cwd=reader, timeout=45)
+            self.assertEqual(proc.returncode, code, proc.stderr)
+            return json.loads(proc.stdout) if code == 0 else proc.stderr
+        cli("index")
+        status = cli("status")
+        self.assertEqual(status["enrichment"]["completed"], 1)
+        self.assertEqual([f["source"] for f in status["worker_policy"]["families"]], ["built-in", "built-in"])
+        row, = cli("query", "get_symbol", json.dumps(dict(symbol=TOTAL)))["results"]
+        self.assertEqual(row["derived_summary"], SUMMARY)
+        self.assertEqual((row["provenance"]["host"], row["provenance"]["model"]), ("other", "local-mini-3"))
+        # The reader's own policy still refuses new descriptions from host other.
+        page = cli("describe", "--file", FILE)
+        packet = json.dumps(dict(snapshot=page["snapshot"], batch=page["batch"], language=page["language"],
+                                 items=[item(t) for t in page["tasks"]], host="other", model="local-mini-3",
+                                 confirm=True))
+        stderr = cli("describe", "--submit", packet=packet, code=2)
+        self.assertTrue(stderr.startswith("grai: Worker model local-mini-3 is not allowed for host other"), stderr)
 
 
 if __name__ == "__main__":

@@ -694,6 +694,7 @@ fn main() {
                 "submit 1 to",
                 "expected descriptions.",
                 "expected boolean ",
+                "worker model ",
             ]
             .iter()
             .any(|p| reason.starts_with(p))

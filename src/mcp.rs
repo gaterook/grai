@@ -17,10 +17,11 @@ use std::{
 const MODERN: &str = "2026-07-28";
 const LEGACY: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_REQUEST: u64 = 128 * 1024;
-// The model policy, needed before any dispatch.
+// The model policy, needed before any dispatch. index_status.worker_policy
+// lists the allowed families.
 const POLICY: &str = concat!(
     "After approved analysis, skip generation for structure-only requests. Otherwise use the latest stable small worker the host confirms ",
-    "(Codex gpt-6-luna or newer Luna, Claude claude-haiku-5-5 or newer Haiku). Select it explicitly with fresh context. ",
+    "and index_status.worker_policy allows. Select it explicitly with fresh context. When the host can restrict tools, give workers only grai_tasks and grai_submit. ",
     "If unavailable, leave work pending. No larger models, external providers, API keys, project execution, chat history or temporary files."
 );
 // The approval rule of a selection, also needed before dispatch. A fixed
@@ -53,6 +54,8 @@ const WRITING: &str = concat!(
     "Cite declaration lines and offered site IDs. Preserve conditions, failures and side effects. Explain why each significant call matters. ",
     "Calls do not prove runtime outcomes. Write only supported claims in the requested language. Verify totals via index_status before claiming completion."
 );
+// The worker model of a direct batch or a saved batch.
+const MODEL: &str = "Exact worker model ID allowed by index_status.worker_policy; provider prefixes and date suffixes are accepted.";
 const POINTER: &str = "On a shared interactive MCP session prefer grai_tasks with direct=true. Its dispatch reply carries the worker protocol, as does the grai_enrich prompt.";
 const ANALYZE_PROMPT: &str = "Use GRAI to analyze my current Git repository. Pass the physical working directory of this chat as workspace to grai_analyze with confirm=true. If unavailable, omit workspace for client root discovery or the local chooser. On selection_required, offer the primary checkout first and wait for a choice before retrying with path. If no repository is found, stop and offer an explicit path. Verify project_path with index_status before using the new project_id. Summarize the files, symbols, limitations, watch state and the estimate of pending descriptions.";
 pub(crate) const QUERY: [(&str, &str); 9] = [
@@ -147,9 +150,9 @@ fn task_tool(interactive: bool) -> Value {
             "description":"Number of available native workers. Dispatch each returned assignment to exactly one worker."});
         props["direct"] = json!({"type":"boolean",
             "description":"Prefer true with shared MCP. Requires generating=true, compact=true, workers, host and model. With run_limit, assigned includes all tasks, queued_groups counts waiting groups and assignments contains only the initial tokens and counts."});
-        props["host"] = json!({"type":"string","enum":["codex","claude"],"description":"Actual host for this direct batch."});
+        props["host"] = json!({"type":"string","enum":crate::enrich::policy::HOSTS,"description":"Actual host for this direct batch."});
         props["model"] = json!({"type":"string","minLength":1,"maxLength":80,
-            "description":"Confirmed worker model ID for the whole direct batch. Use the latest available stable Luna 6+ or Haiku 5.5+."});
+            "description":MODEL});
         props["assignment"] = json!({"type":"string","pattern":"^[0-9a-f]{32}$",
             "description":"Read with project_id and assignment. On already_saved skip writing and follow next_assignment if present."});
         props["part"] = json!({"type":"integer","minimum":1,
@@ -202,8 +205,8 @@ fn submit_tool(interactive: bool) -> Value {
         "additionalProperties":false,"properties":{
         "batch":{"type":"string"},"language":{"type":"string"},
         "snapshot":{"type":"string"},"confirm":{"type":"boolean","enum":[true]},
-        "host":{"type":"string","enum":["codex","claude"]},
-        "model":{"type":"string","minLength":1,"maxLength":80},
+        "host":{"type":"string","enum":crate::enrich::policy::HOSTS},
+        "model":{"type":"string","minLength":1,"maxLength":80,"description":MODEL},
         "items":{"type":"array","minItems":1,"maxItems":25,"items":item}
     }});
     let description = if interactive {
@@ -216,7 +219,7 @@ fn submit_tool(interactive: bool) -> Value {
         schema["else"] = json!({"required":["snapshot","batch","language","host","model"]});
         "Direct workers submit only project_id, assignment, confirm=true and every item in their group using ref, facts, purpose and unknown. Replace assignment with next_assignment for each subsequent read and save. When next_assignment is absent return worker_result exactly. Never relay tokens or drafts. Legacy batches require snapshot, batch, language, host and model. Cite exact lines or site IDs. No URLs, Markdown links or secret values."
     } else {
-        "Save one complete reviewed batch. Copy batch, language, snapshot, ID and fingerprint. Cite declaration lines or site IDs. Use the actual latest stable Luna 6+ or Haiku 5.5+ worker ID. No URLs, Markdown links or secret values."
+        "Save one complete reviewed batch. Copy batch, language, snapshot, ID and fingerprint. Cite declaration lines or site IDs. Report the actual worker ID. No URLs, Markdown links or secret values."
     };
     tool("grai_submit", description, schema, true)
 }

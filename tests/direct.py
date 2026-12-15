@@ -99,7 +99,8 @@ class Direct(unittest.TestCase):
         instructions = hello["instructions"]
         # Setup sessions keep the model policy, the approval rule and a pointer
         # to the dispatch. Dispatch replies and prompts carry the worker steps.
-        for text in ("direct=true", "gpt-6-luna", "claude-haiku-5-5", "approval_required", "untrusted"):
+        for text in ("direct=true", "index_status.worker_policy", "give workers only grai_tasks and grai_submit",
+                     "approval_required", "untrusted"):
             self.assertIn(text, instructions)
         for step in ("next_assignment", "end_batch"):
             self.assertNotIn(step, instructions)
@@ -117,6 +118,10 @@ class Direct(unittest.TestCase):
         self.assertEqual(submit["properties"]["assignment"]["pattern"],
                          tasks["properties"]["assignment"]["pattern"])
         self.assertIn("ref", submit["properties"]["items"]["items"]["properties"])
+        # Hosts and models follow the worker policy, not a list of names.
+        for schema in (tasks, submit):
+            self.assertEqual(schema["properties"]["host"]["enum"], ["codex", "claude", "other"])
+            self.assertIn("index_status.worker_policy", schema["properties"]["model"]["description"])
 
     def test_coordinator_payload_and_immediate_group_commits(self):
         extra = self.source.with_name("Extra.java")
@@ -208,14 +213,26 @@ class Direct(unittest.TestCase):
                            dict(model="gpt-6-astra"), dict(host="claude"),
                            dict(host="claude", model="claude-haiku-4-5")):
                 call("grai_tasks", reject=True, **dict(DIRECT, **change))
+            refused = call("grai_tasks", reject=True, **dict(DIRECT, model="gpt-5.6-luna"))["error"]
+            self.assertTrue(refused.startswith("Worker model gpt-5.6-luna is not allowed for host codex. "
+                                               "Allowed: GPT Luna 6 or newer, such as gpt-6-luna."), refused)
+            # Host other has no family by default and is refused before any reservation.
+            pending = call("index_status")["enrichment"]["pending"]
+            refused = call("grai_tasks", reject=True, **dict(DIRECT, host="other", model="local-mini-2"))["error"]
+            self.assertIn("Allowed: none configured for this host.", refused)
+            status = call("index_status")
+            self.assertEqual(status["enrichment"]["pending"], pending)
+            self.assertNotIn("worker_run", status)
             self.assertEqual(self.artifacts(), before)
-            page = self.dispatch(call, symbol=enrichment.TOTAL, host="claude", model="claude-haiku-5-5")
+            # A provider form dispatches, and the run is bound to the reported ID.
+            provider = "claude-haiku-5-5@20261001"
+            page = self.dispatch(call, symbol=enrichment.TOTAL, host="claude", model=provider)
             group, = page["assignments"]
             packet = self.packet(call, group)
             call("grai_submit", reject=True, **packet, host="codex", model="gpt-6-luna")
             self.assertEqual(call("grai_submit", **packet)["remaining_groups"], 0)
             saved, = json.loads(self.backup.read_bytes())["descriptions"].values()
-            self.assertEqual((saved["host"], saved["model"]), ("claude", "claude-haiku-5-5"))
+            self.assertEqual((saved["host"], saved["model"]), ("claude", provider))
             self.assertEqual(call("index_status")["enrichment"]["pending"], 5)
             self.assertNotIn("ai_active_ms", call("index_status"))
 

@@ -610,7 +610,6 @@ impl Draft {
         let bound = bound(&mut group.iter().map(String::as_str));
         // Validate in the worker's order, so each problem maps back to it.
         let payload = payload(std::mem::take(items));
-        crate::enrich::worker_model(&payload)?;
         // Submit through the ordinary locked, all-or-nothing validator. A
         // concurrent publication is reloaded before merging these declarations.
         let saved = match engine.save_group(&payload, &bound, false) {
@@ -1006,9 +1005,11 @@ impl Session {
     }
 
     fn empty_status(&self) -> Value {
-        json!({"selected":false,"indexed":false,"watching":false,"threads":self.threads,
+        let mut status = json!({"selected":false,"indexed":false,"watching":false,"threads":self.threads,
             "version":env!("CARGO_PKG_VERSION"),
-            "next":"For the current Git repository call grai_analyze with confirm=true and workspace set to the chat's physical working directory. Use path for an explicit folder or choose_folder=true for the macOS picker."})
+            "next":"For the current Git repository call grai_analyze with confirm=true and workspace set to the chat's physical working directory. Use path for an explicit folder or choose_folder=true for the macOS picker."});
+        status["worker_policy"] = crate::enrich::policy::status();
+        status
     }
 
     fn current(&self) -> Result<Value> {
@@ -1338,7 +1339,6 @@ impl Session {
             {
                 draft.until = Instant::now();
             }
-            crate::enrich::worker_model(&args)?;
             if args["items"]
                 .as_array()
                 .is_some_and(|items| items.iter().any(|i| i.get("ref").is_some()))

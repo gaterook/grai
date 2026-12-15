@@ -1,5 +1,6 @@
 //! Evidence and validation for optional, host-provided Java descriptions.
 mod file;
+pub mod policy;
 pub mod shared;
 use crate::{
     files::{SENSITIVE, Scan, Source, digest},
@@ -1444,47 +1445,32 @@ fn describe(
     })
 }
 
-/// The host chooses the newest available stable ID in the requested family.
-/// MCP can validate the declared family and floor, not attest the actual run.
-/// Historical evidence, local manual imports and rebuilds retain provenance.
+/// The host reports the worker's model ID, and the worker policy accepts the
+/// families it lists. MCP checks the declaration, not the actual run. Imports
+/// and rebuilds keep historical provenance and check only its form.
 pub fn worker_model(args: &Value) -> Result<()> {
-    static LUNA: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"^gpt-([1-9][0-9]?)(?:\.[0-9]{1,2})?-luna$").unwrap());
-    static HAIKU: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"^claude-haiku-([1-9][0-9]?)-([0-9]{1,2})(?:-[0-9]{8})?$").unwrap()
-    });
-    let model = args["model"].as_str().unwrap_or_default();
-    let supported = match args["host"].as_str() {
-        Some("codex") => LUNA
-            .captures(model)
-            .is_some_and(|c| c[1].parse::<u8>().is_ok_and(|major| major >= 6)),
-        Some("claude") => HAIKU.captures(model).is_some_and(|c| {
-            (
-                c[1].parse::<u8>().unwrap_or(0),
-                c[2].parse::<u8>().unwrap_or(0),
-            ) >= (5, 5)
-        }),
-        _ => false,
-    };
-    ensure!(
-        supported,
-        "Select the latest stable small model available in the host (Codex Luna 6+ or Claude Haiku 5.5+). Report the actual worker ID. Leave tasks pending if unavailable"
-    );
-    Ok(())
+    // Refused before any state is read, so the session keeps its warm state.
+    let (host, model) = provenance(args).map_err(|e| {
+        anyhow::Error::new(crate::engine::Rejected("Invalid worker declaration"))
+            .context(e.to_string())
+    })?;
+    policy::Policy::load()?.check(host, &model)
 }
 
 fn provenance(args: &Value) -> Result<(&str, String)> {
     let host = text(&args["host"])?;
     ensure!(
-        matches!(host, "codex" | "claude"),
-        "Expected host codex or claude"
+        policy::HOSTS.contains(&host),
+        "Expected host codex, claude or other"
     );
     let model = summary(&args["model"], 80)?;
+    // Provider forms such as claude-haiku-5-5@20261001 keep their @.
     ensure!(
         model.as_bytes()[0].is_ascii_alphanumeric()
             && model
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._:/+ -".contains(&b)),
+                .all(|b| b.is_ascii_alphanumeric() || b"._:/+ -@".contains(&b))
+            && !model.contains(" @"),
         "Invalid model name"
     );
     Ok((host, model))
@@ -1668,6 +1654,7 @@ pub fn submit(
         "Stale snapshot. Request tasks again"
     );
     let (host, model) = provenance(args)?;
+    policy::Policy::load()?.check(host, &model)?;
     let items = args["items"]
         .as_array()
         .filter(|a| (1..=25).contains(&a.len()))
@@ -1816,27 +1803,6 @@ mod tests {
         assert_eq!(only.key_at(30), link_key(30, Some(37)));
         assert!(calls.next().is_none());
         Ok(())
-    }
-
-    #[test]
-    fn worker_ids_are_scoped_to_a_small_model_family_and_generation() {
-        for (host, model, valid) in [
-            ("codex", "gpt-6-luna", true),
-            ("codex", "gpt-6.1-luna", true),
-            ("claude", "claude-haiku-5-5", true),
-            ("claude", "claude-haiku-6-0", true),
-            ("claude", "claude-haiku-5-4", false),
-            ("claude", "claude-opus-5-5", false),
-            ("codex", "claude-haiku-5-5", false),
-            ("codex", "gpt-5.6-luna", false),
-            ("codex", "gpt-6-astra", false),
-            ("codex", "unknown", false),
-        ] {
-            assert_eq!(
-                worker_model(&json!({"host":host, "model":model})).is_ok(),
-                valid
-            );
-        }
     }
 
     #[test]
