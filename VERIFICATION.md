@@ -28,7 +28,7 @@ The Maven tests include `BindingAccuracyTest`, which compiles GRAI's own sources
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs on every push to main, on every pull request, weekly and on request. It reads the repository without credentials, uses no secrets and pins every action by commit.
+`.github/workflows/ci.yml` runs on every push to main, on every pull request, weekly and on request. A newer push to a pull request cancels its older run, while every other run has a concurrency group of its own, so a push to main never cancels a waiting weekly or push run. It reads the repository without credentials, uses no secrets and pins every action by commit.
 
 - **Checks on macOS** (macos-15, arm64) install Temurin JDK 21 and register it with `java_home`, Rust 1.100.1 with rustfmt and Clippy, Python 3.10, the documented floor, Node.js 22 and the pinned test clients. They run `python3 -B tests/run.py --strict`, and the weekly run adds `--all`. The step points `CARGO_TARGET_DIR` elsewhere and sets `CARGO_BUILD_TARGET`, so every run also shows that `build.sh` builds into `target/` and packages the binary Cargo built. The job keeps `target/test-report.json` and uploads no package.
 - **Rust 1.91** runs `cargo check --locked --all-targets` with the `rust-version` floor.
