@@ -258,14 +258,25 @@ def navigate(call, project, cli_search):
     assert not call("find_path", route)["results"]
     path, = call("find_path", {**route, "expand_dispatch": True})["results"]
     first, second = path["steps"]
-    assert first["caller"] == BUY and first["declared_target"] == INTERFACE
-    assert first["binding"] == "possible_dispatch" and first["runtime_target"] == "unknown"
-    assert first["target"] == second["caller"] == ADD and second["target"] == RESERVE
+    # The path's from and each step's target name the callers.
+    assert path["from"] == BUY and not {"caller", "snapshot", "span"} & (first.keys() | second.keys())
+    assert first["declared_target"] == INTERFACE
+    assert first["binding"] == "possible_dispatch" and first["dispatch"] == "interface"
+    assert first["target"] == ADD and second["target"] == RESERVE
     assert call("impact", {"base": "previous"}, reject=True)["error"] == "missing_base"
     impact = call("impact", {"symbol": RESERVE, "max_tokens": 8000})
     assert {r["symbol"] for r in impact["results"]} == {RESERVE, ADD, BUY, MAIN}
-    test, = [r for r in impact["results"] if r["test"]]
+    test, = [r for r in impact["results"] if r.get("test")]
     assert test["entry_point"] and [r["target"] for r in test["steps"]] == [BUY, ADD, RESERVE]
+    size = len(json.dumps(impact, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    assert size < 4000, size
+    assert impact["coverage"]["uncertain_dependents"] == 0
+    # Small pages reassemble the same rows. At 500 tokens the test row alone
+    # exceeds a page, so the pager drops its static summary first.
+    paged, _ = pages(call, "impact", {"symbol": RESERVE, "max_tokens": 600})
+    assert paged == impact["results"]
+    paged, _ = pages(call, "impact", {"symbol": RESERVE, "max_tokens": 500})
+    assert [{**row, "summary": None} for row in paged] == [{**row, "summary": None} for row in impact["results"]]
     return source, {**small, "cursor": cursor}
 
 
@@ -294,9 +305,12 @@ def revisions(call, project, cli, old_source, old_page):
     comparison = call("impact", {"symbol": RESERVE, "base": "previous", "max_tokens": 8000})
     assert comparison["mode"] == "comparison" and comparison["base"] == indexed["previous"]
     assert comparison["head"] == indexed["snapshot"]
-    test, = [r for r in comparison["results"] if r["test"]]
-    for key, version in [("steps", "head"), ("base_steps", "base")]:
-        assert {s["snapshot"] for s in test[key]} == {comparison[version]}
+    test, = [r for r in comparison["results"] if r.get("test")]
+    # The envelope names both snapshots. Each chain belongs to its version.
+    assert test["version"] == "both" and test["base_file"] == test["file"]
+    for key in ("steps", "base_steps"):
+        assert [s["target"] for s in test[key]] == [BUY, ADD, RESERVE]
+        assert not any("snapshot" in s for s in test[key])
     row, = call("get_symbol", {"symbol": RESERVE})["results"]
     chunks, _ = pages(call, "get_source", {**source_args(row), "max_tokens": 500})
     text = join_chunks(chunks)

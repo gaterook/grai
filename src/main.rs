@@ -646,10 +646,19 @@ fn report(mut result: Value, text: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&result)?);
     }
 
-    if result.get("error").is_some() {
-        std::process::exit(3)
+    if let Some(code) = failure_code(&result) {
+        std::process::exit(code)
     }
     Ok(())
+}
+
+/// A result that reports an error exits with 3. A traversal that ran out of time exits with 4 like
+/// a result over the response budget, so a caller retries with a narrower query.
+fn failure_code(result: &Value) -> Option<i32> {
+    match result.get("error")?.as_str() {
+        Some("traversal_timeout") => Some(4),
+        _ => Some(3),
+    }
 }
 fn main() {
     if let Err(err) = run() {
@@ -707,5 +716,18 @@ fn main() {
             3
         };
         std::process::exit(code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_traversal_timeout_exits_like_other_limits() {
+        let timeout = json!({"error": "traversal_timeout"});
+        assert_eq!(failure_code(&timeout), Some(4));
+        assert_eq!(failure_code(&json!({"error": "symbol_not_found"})), Some(3));
+        assert_eq!(failure_code(&json!({"results": []})), None);
     }
 }

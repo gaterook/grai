@@ -22,6 +22,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
 /** Requests use a single graph generation, even if a writer publishes during a traversal. */
@@ -31,12 +32,19 @@ final class Queries {
     private final Snapshot previous;
     private final Reader reader;
     private final Search search;
+    private final LongSupplier clock;
 
     Queries(Snapshot current, Snapshot previous, Reader reader, Search search) {
+        this(current, previous, reader, search, System::nanoTime);
+    }
+
+    /** The clock only feeds the traversal guard. */
+    Queries(Snapshot current, Snapshot previous, Reader reader, Search search, LongSupplier clock) {
         this.graph = new QueryGraph(current);
         this.previous = previous;
         this.reader = reader;
         this.search = search;
+        this.clock = clock;
     }
 
     static JsonObject schema(String tool) {
@@ -49,18 +57,35 @@ final class Queries {
 
     JsonObject run(String name, JsonObject args, JsonObject behavior) throws IOException {
         QueryInput in = new QueryInput(name, args);
-        Reply out = new Reply(graph, name);
-        switch (name) {
-            case "search" -> QuerySearch.search(graph, in, out, search);
-            case "locate" -> QueryLocate.run(graph, in, out, reader, search, behavior);
-            case "get_symbol" -> describe(in, out);
-            case "get_calls" -> calls(in, out);
-            case "get_hierarchy" -> hierarchy(in, out);
-            case "get_source" -> source(in, out);
-            case "outline" -> QuerySearch.outline(graph, in, out);
-            case "find_path" -> paths(in, out);
-            case "impact" -> QueryImpact.compare(graph, previous, in, out);
-            default -> throw new IllegalArgumentException("Unknown query tool.");
+        Reply out = new Reply(graph, name, new Budget(clock));
+        try {
+            switch (name) {
+                case "search" -> QuerySearch.search(graph, in, out, search);
+                case "locate" -> QueryLocate.run(graph, in, out, reader, search, behavior);
+                case "get_symbol" -> describe(in, out);
+                case "get_calls" -> calls(in, out);
+                case "get_hierarchy" -> hierarchy(in, out);
+                case "get_source" -> source(in, out);
+                case "outline" -> QuerySearch.outline(graph, in, out);
+                case "find_path" -> paths(in, out);
+                case "impact" -> QueryImpact.compare(graph, previous, in, out);
+                default -> throw new IllegalArgumentException("Unknown query tool.");
+            }
+        } catch (QueryGraph.Timeout timeout) {
+            // Never return a page cut by time: no rows and no cursor.
+            Reply failed = new Reply(graph, name, new Budget(clock));
+            failed.error("traversal_timeout");
+            // Name only the arguments that shorten this tool's walk: impact walks to its depth whatever its limit.
+            String narrow = switch (name) {
+                case "impact" -> "Reduce depth or narrow the target. A base adds a second walk.";
+                case "find_path" -> "Reduce depth or k, or leave expand_dispatch off.";
+                case "get_calls", "get_hierarchy" -> "Reduce depth or limit, or narrow kinds.";
+                case "locate" -> "Narrow the query or path_prefix, or lower limit.";
+                case "search" -> "Narrow the query or path_prefix, or leave out the call kind.";
+                default -> "Narrow the target.";
+            };
+            failed.value.addProperty("hint", "The traversal ran longer than two seconds. " + narrow);
+            return failed.finish();
         }
         return out.finish();
     }
@@ -69,11 +94,12 @@ final class Queries {
         final JsonObject value = new JsonObject();
         final JsonArray rows = new JsonArray();
         final Set<String> limitations = new LinkedHashSet<>();
-        final Budget budget = new Budget();
+        final Budget budget;
         final JsonObject coverage = new JsonObject();
         boolean truncated;
 
-        Reply(QueryGraph graph, String tool) {
+        Reply(QueryGraph graph, String tool, Budget budget) {
+            this.budget = budget;
             value.addProperty("tool", tool);
             value.addProperty("snapshot", graph.snapshot.id());
             limitations.addAll(graph.snapshot.analysis().limitations());
@@ -285,7 +311,11 @@ final class Queries {
             if (route.tip().id().equals(to.id())) {
                 JsonObject path = new JsonObject();
                 JsonArray steps = new JsonArray();
-                route.edges().forEach(e -> steps.add(graph.edge(e)));
+                Symbol caller = from;
+                for (Edge e : route.edges()) {
+                    steps.add(graph.step(e, caller));
+                    caller = e.target();
+                }
                 path.add("steps", steps);
                 path.addProperty("length", steps.size());
                 path.addProperty("from", from.signature());

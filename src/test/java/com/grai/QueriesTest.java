@@ -226,7 +226,9 @@ class QueriesTest {
         JsonObject test = answer.getAsJsonArray("results").get(0).getAsJsonObject();
         assertEquals("base", test.get("version").getAsString());
         assertEquals("demo.BasketTest#testOldPath()", test.get("symbol").getAsString());
-        assertEquals("v1", test.get("snapshot").getAsString());
+        // The envelope names both snapshots, so a row repeats neither.
+        assertEquals("v1", answer.get("base").getAsString());
+        assertFalse(test.has("snapshot"), test::toString);
         assertTrue(queries.run("impact", JsonParser.parseString("{'symbol':'oldPath','base':'unknown'}")
                 .getAsJsonObject()).getAsJsonArray("limitations").toString().contains("missing_base"));
     }
@@ -398,5 +400,330 @@ class QueriesTest {
         var searched = enrichedRows(q, "search", "{'query':'Window#pass()','include_neighbors':true}");
         assertFalse(searched.toString().contains("possible_dispatch"), searched::toString);
         assertEquals("Window#pass()", searched.get(0).getAsJsonObject().get("symbol").getAsString());
+    }
+
+    @Test void impactStepsAreCompactAndImplyTheirCallers() throws Exception {
+        var keys = java.util.Set.of("caller", "target", "target_id", "operation", "resolution", "line", "dispatch",
+                "binding", "declared_target", "condition", "derived_rationale");
+        String impl = "demo.Warehouse#reserveItems()";
+        boolean possible = false;
+        for (var element : rows("impact", "{'symbol':'" + impl + "','limit':100}")) {
+            var row = element.getAsJsonObject();
+            String caller = row.get("symbol").getAsString();
+            for (var item : row.getAsJsonArray("steps")) {
+                var step = item.getAsJsonObject();
+                assertTrue(keys.containsAll(step.keySet()), step::toString);
+                for (var key : List.of("target", "operation", "resolution", "line")) {
+                    assertTrue(step.has(key), step::toString);
+                }
+                // The row names the first caller and each step's target the next one.
+                assertFalse(step.has("caller"), step::toString);
+                assertFalse(step.has("target_id"), step::toString);
+                if (step.has("dispatch")) {
+                    assertTrue(List.of("virtual", "interface").contains(step.get("dispatch").getAsString()), step::toString);
+                }
+                assertEquals(step.has("binding"), step.has("declared_target"), step::toString);
+                if (step.has("binding")) {
+                    assertEquals("possible_dispatch", step.get("binding").getAsString());
+                    assertEquals("demo.Stock#reserveItems()", step.get("declared_target").getAsString());
+                    possible = true;
+                }
+                caller = step.get("target").getAsString();
+            }
+            assertEquals(impl, caller, row::toString);
+        }
+        assertTrue(possible);
+        var steps = rows("find_path", "{'from':'repeat','to':'demo.Stock#reserveItems()'}")
+                .get(0).getAsJsonObject().getAsJsonArray("steps");
+        assertEquals("demo.Basket#checkOut(demo.Stock)", steps.get(0).getAsJsonObject().get("target").getAsString());
+        assertEquals("interface", steps.get(1).getAsJsonObject().get("dispatch").getAsString());
+        steps.forEach(step -> assertFalse(step.getAsJsonObject().has("caller"), step::toString));
+    }
+
+    @Test void impactRowsLeaveOutWhatTheEnvelopeOrAnotherFieldSays() throws Exception {
+        var plain = snapshot("boot", List.of(source("Boot.java", """
+                class Engine {
+                    void start() {}
+                }
+                class Boot {
+                    public static void main(String[] args) { new Engine().start(); }
+                    void again() { new Engine().start(); }
+                }
+                """)));
+        var start = new QueryGraph(plain).resolve("Engine#start()").getFirst();
+        var again = new QueryGraph(plain).resolve("Boot#again()").getFirst();
+        Site call = plain.analysis().sites().stream()
+                .filter(s -> again.id().equals(s.owner()) && s.op().equals("CALL")).findFirst().orElseThrow();
+        var described = new Snapshot(plain.id(), plain.hashes(), plain.analysis(), Map.of(
+                start.id(), new Description(start.id(), "c".repeat(64), "Starts the engine", "model", "host", Map.of()),
+                again.id(), new Description(again.id(), "d".repeat(64), "Restarts the engine", "model", "host",
+                        Map.of(QueryGraph.spanKey(call), "Starts it once more"))));
+        var rows = enrichedRows(new Queries(described, null, null, null), "impact", "{'symbol':'Engine#start()'}");
+        assertEquals(List.of("Boot#main(java.lang.String[])", "Engine#start()", "Boot#again()"),
+                rows.asList().stream().map(r -> r.getAsJsonObject().get("symbol").getAsString()).toList());
+        for (var element : rows) {
+            var row = element.getAsJsonObject();
+            for (var key : List.of("snapshot", "span", "id", "line", "version", "provenance", "description_status", "test")) {
+                assertFalse(row.has(key), row::toString);
+            }
+            for (var key : List.of("symbol", "kind", "file", "start_line", "end_line", "source_id", "source_sha256",
+                    "reason", "steps")) {
+                assertTrue(row.has(key), row::toString);
+            }
+            // Only an entry point keeps the static summary, which names its entry marker.
+            boolean entry = row.get("symbol").getAsString().startsWith("Boot#main");
+            assertEquals(entry, row.has("entry_point"), row::toString);
+            assertEquals(entry, row.has("summary"), row::toString);
+            assertEquals(!entry, row.has("derived_summary"), row::toString);
+        }
+        var main = rows.get(0).getAsJsonObject();
+        assertTrue(main.get("entry_point").getAsBoolean());
+        assertTrue(main.get("summary").getAsString().contains("Declares a Java main method."), main::toString);
+        assertEquals("Starts the engine", rows.get(1).getAsJsonObject().get("derived_summary").getAsString());
+        // An explained call keeps its reason on the step, without the provenance.
+        var step = rows.get(2).getAsJsonObject().getAsJsonArray("steps").get(0).getAsJsonObject();
+        assertEquals("Starts it once more", step.get("derived_rationale").getAsString(), step::toString);
+        assertFalse(step.has("provenance"));
+        var test = rows("impact", "{'symbol':'oldPath'}").asList().stream().map(r -> r.getAsJsonObject())
+                .filter(r -> r.has("test")).toList();
+        assertEquals(List.of("demo.BasketTest#testOldPath()"), test.stream().map(r -> r.get("symbol").getAsString()).toList());
+        assertTrue(test.getFirst().get("test").getAsBoolean());
+    }
+
+    @Test void stepsNameACallerOrTargetIdOnlyWhenTheChainCannot() throws Exception {
+        String a = "src/a/Twin.java", b = "src/b/Twin.java";
+        var symbols = List.of(
+                new Model.Symbol("a", "type", "Twin", "demo.Twin", a, 1, 2, 0, 40, "", false, false, null, null),
+                new Model.Symbol("a.go", "method", "go", "demo.Twin#go()", a, 2, 2, 10, 30, "a", false, false, null, null),
+                new Model.Symbol("b", "type", "Twin", "demo.Twin", b, 1, 4, 0, 90, "", false, false, null, null),
+                new Model.Symbol("b.go", "method", "go", "demo.Twin#go()", b, 2, 2, 10, 30, "b", false, false, null, null),
+                new Model.Symbol("b.run", "method", "run", "demo.Twin#run()", b, 3, 3, 31, 60, "b", false, false, null, null),
+                new Model.Symbol("b.start", "method", "start", "demo.Twin#start()", b, 4, 4, 61, 89, "b", false, false,
+                        null, null));
+        var sites = List.of(
+                new Site("b.run", "b.go", "go", "CALL", "resolved", 3, 40, 44, "virtual", "if branch", List.of("b.go")),
+                new Site("b.start", "b.run", "run", "CALL", "resolved", 4, 70, 75, "static", "", List.of("b.run")));
+        var twins = new Snapshot("twins", Map.of(a, "0".repeat(64), b, "1".repeat(64)),
+                new Model.Analysis(symbols, sites, List.of(), List.of()));
+        var start = enrichedRows(new Queries(twins, null, null, null), "impact", "{'symbol':'b.go'}").asList().stream()
+                .map(r -> r.getAsJsonObject()).filter(r -> r.get("symbol").getAsString().equals("demo.Twin#start()"))
+                .findFirst().orElseThrow();
+        var steps = start.getAsJsonArray("steps");
+        assertEquals(2, steps.size(), steps::toString);
+        var first = steps.get(0).getAsJsonObject();
+        var second = steps.get(1).getAsJsonObject();
+        assertEquals("demo.Twin#run()", first.get("target").getAsString());
+        assertFalse(first.has("target_id") || first.has("dispatch") || first.has("condition"), first::toString);
+        assertEquals("demo.Twin#go()", second.get("target").getAsString());
+        assertEquals("b.go", second.get("target_id").getAsString());
+        assertEquals("virtual", second.get("dispatch").getAsString());
+        assertEquals("if branch", second.get("condition").getAsString());
+        var graph = new QueryGraph(twins);
+        var run = graph.symbols.get("b.run");
+        var edge = new QueryGraph.Edge(run, sites.getFirst(), graph.symbols.get("b.go"), false);
+        assertFalse(graph.step(edge, run).has("caller"));
+        assertEquals("demo.Twin#run()", graph.step(edge, graph.symbols.get("b.start")).get("caller").getAsString());
+    }
+
+    @Test void impactListsTheDependentsItCannotFollowAfterTheOthers() throws Exception {
+        var overloads = snapshot("overloads", List.of(source("Use.java", """
+                class Use {
+                    void f(String s) {}
+                    void f(Integer i) {}
+                    void run(Missing m) {
+                        f(m.a());
+                        f(m.b());
+                        f(m.c());
+                        f(m.d());
+                        Util.parse(m.v());
+                    }
+                    void outer() { run(null); }
+                    void call() { f("x"); }
+                }
+                class Util {
+                    static void parse(Object o) {}
+                    static void parse(Object o, int radix) {}
+                }
+                """), source("test/UseTest.java", """
+                class UseTest {
+                    void testCall() { new Use().call(); }
+                }
+                """)));
+        var q = new Queries(overloads, null, null, null);
+        var outer = enrichedRows(q, "get_calls", "{'symbol':'Use#outer()','direction':'out'}").get(0).getAsJsonObject();
+        assertEquals("resolved", outer.get("resolution").getAsString(), outer::toString);
+        var answer = q.run("impact", JsonParser.parseString("{'symbol':'Use#f(java.lang.String)'}").getAsJsonObject());
+        var rows = answer.getAsJsonArray("results");
+        assertEquals(List.of("UseTest#testCall()", "Use#f(java.lang.String)", "Use#call()", "Use#run(Missing)"),
+                rows.asList().stream().map(r -> r.getAsJsonObject().get("symbol").getAsString()).toList());
+        var uncertain = rows.get(3).getAsJsonObject();
+        assertEquals("uncertain", uncertain.get("reason").getAsString());
+        assertFalse(uncertain.get("traversed").getAsBoolean());
+        assertFalse(uncertain.has("steps"));
+        var sites = uncertain.getAsJsonArray("sites");
+        assertEquals(3, sites.size());
+        assertEquals(1, uncertain.get("sites_more").getAsInt());
+        for (var element : sites) {
+            var site = element.getAsJsonObject();
+            assertEquals("CALL", site.get("operation").getAsString());
+            assertEquals("ambiguous", site.get("resolution").getAsString());
+            // Only the declarations this walk reached are named.
+            assertEquals("[\"Use#f(java.lang.String)\"]", site.getAsJsonArray("candidates").toString());
+        }
+        assertEquals(List.of(5, 6, 7), sites.asList().stream().map(s -> s.getAsJsonObject().get("line").getAsInt()).toList());
+        assertEquals(1, answer.getAsJsonObject("coverage").get("uncertain_dependents").getAsInt());
+        assertFalse(answer.getAsJsonArray("limitations").toString().contains("uncertain_dependency_skipped"));
+        assertFalse(answer.get("truncated").getAsBoolean());
+        // The limit cuts uncertain rows first. The count and the limitation keep them visible.
+        var cut = q.run("impact", JsonParser.parseString("{'symbol':'Use#f(java.lang.String)','limit':3}").getAsJsonObject());
+        assertEquals(3, cut.getAsJsonArray("results").size());
+        assertFalse(cut.getAsJsonArray("results").toString().contains("uncertain"));
+        assertEquals(1, cut.getAsJsonObject("coverage").get("uncertain_dependents").getAsInt());
+        assertTrue(cut.getAsJsonArray("limitations").toString().contains("uncertain_dependency_skipped"));
+        assertTrue(cut.get("truncated").getAsBoolean());
+    }
+
+    /** One method and many distinct callers. */
+    private static Snapshot wide(int callers) {
+        String file = "src/demo/Wide.java";
+        var symbols = new java.util.ArrayList<Model.Symbol>();
+        var sites = new java.util.ArrayList<Site>();
+        symbols.add(new Model.Symbol("wide", "type", "Wide", "demo.Wide", file, 1, callers + 2, 0, 100 * (callers + 2),
+                "", false, false, null, null));
+        symbols.add(new Model.Symbol("wide.t", "method", "t", "demo.Wide#t()", file, 2, 2, 100, 199, "wide", false, false,
+                null, null));
+        for (int i = 0; i < callers; i++) {
+            int start = 100 * (i + 2);
+            symbols.add(new Model.Symbol("wide.c" + i, "method", "c" + i, "demo.Wide#c" + i + "()", file, i + 3, i + 3,
+                    start, start + 99, "wide", false, false, null, null));
+            sites.add(new Site("wide.c" + i, "wide.t", "t", "CALL", "resolved", i + 3, start + 10, start + 13, "virtual",
+                    "", List.of("wide.t")));
+        }
+        return new Snapshot("wide", Map.of(file, "0".repeat(64)), new Model.Analysis(symbols, sites, List.of(), List.of()));
+    }
+
+    @Test void theTraversalBudgetCountsEntriesSoIdenticalRequestsAgree() throws Exception {
+        var graph = wide(40_000);
+        var args = JsonParser.parseString("{'symbol':'demo.Wide#t()'}").getAsJsonObject();
+        var first = new Queries(graph, null, null, null).run("impact", args);
+        assertTrue(first.getAsJsonArray("limitations").toString().contains("traversal_budget_exhausted"),
+                first.get("limitations")::toString);
+        assertTrue(first.get("truncated").getAsBoolean());
+        assertEquals(20, first.getAsJsonArray("results").size());
+        // A clock that never moves gives the same value: only the count ends a traversal.
+        assertEquals(first.toString(), new Queries(graph, null, null, null).run("impact", args).toString());
+        assertEquals(first.toString(), new Queries(graph, null, null, null, () -> 0L).run("impact", args).toString());
+    }
+
+    @Test void aTraversalPastTheTimeGuardEndsTheCallWithoutRows() throws Exception {
+        var reads = new java.util.concurrent.atomic.AtomicLong();
+        // Three seconds pass between the start and the first check.
+        var late = new Queries(wide(1_000), null, null, null, () -> reads.getAndIncrement() == 0 ? 0 : 3_000_000_000L);
+        for (String request : List.of("{'tool':'impact','symbol':'demo.Wide#t()'}",
+                "{'tool':'get_calls','symbol':'demo.Wide#t()','direction':'in','limit':100}")) {
+            reads.set(0);
+            var args = JsonParser.parseString(request).getAsJsonObject();
+            String tool = args.remove("tool").getAsString();
+            var answer = late.run(tool, args);
+            assertEquals("traversal_timeout", answer.get("error").getAsString(), answer::toString);
+            assertTrue(answer.getAsJsonArray("results").isEmpty());
+            assertFalse(answer.has("cursor") || answer.has("matched_symbols"), answer::toString);
+            assertFalse(answer.getAsJsonArray("limitations").toString().contains("traversal_budget_exhausted"));
+            // Impact walks to its depth whatever its limit, so only get_calls is told to lower the limit.
+            assertEquals(tool.equals("get_calls"), answer.get("hint").getAsString().contains("limit"), answer::toString);
+        }
+    }
+
+    /** The version and reason of each row about one declaration, in row order. */
+    private static List<String> versions(JsonObject answer, String symbol) {
+        return answer.getAsJsonArray("results").asList().stream().map(r -> r.getAsJsonObject())
+                .filter(row -> row.get("symbol").getAsString().equals(symbol))
+                .map(row -> row.get("version").getAsString() + " " + row.get("reason").getAsString()).toList();
+    }
+
+    @Test void aComparisonListsADependentThatOnlyOneVersionCanFollow() throws Exception {
+        String code = """
+                class Use {
+                    void f(String s) {}
+                    void f(Integer i) {}
+                    Known k;
+                    void run() { f(k.a()); }
+                }
+                class Known {
+                    String a() { return ""; }
+                }
+                """;
+        var followed = snapshot("followed", List.of(source("Use.java", code)));
+        // An edit in progress leaves the argument's type unknown, so run() may call either overload.
+        var editing = snapshot("editing", List.of(source("Use.java", code.replace("Known k;", "Missing k;"))));
+        String request = "{'symbol':'Use#f(java.lang.String)','base':'previous'}";
+        for (var pair : List.of(List.of(editing, followed), List.of(followed, editing))) {
+            var answer = new Queries(pair.get(0), pair.get(1), null, null).run("impact",
+                    JsonParser.parseString(request).getAsJsonObject());
+            String uncertain = pair.get(0) == editing ? "head" : "base";
+            String traversed = pair.get(0) == editing ? "base" : "head";
+            // The followed row keeps its own version, and the uncertain row names the version that cannot follow.
+            assertEquals(List.of(traversed + " reverse_dependency", uncertain + " uncertain"),
+                    versions(answer, "Use#run()"), answer::toString);
+            assertEquals(1, answer.getAsJsonObject("coverage").get("uncertain_dependents").getAsInt(), answer::toString);
+            assertFalse(answer.getAsJsonArray("limitations").toString().contains("uncertain_dependency_skipped"));
+        }
+    }
+
+    @Test void theTimeGuardStartsWithTheTraversal() throws Exception {
+        var now = new java.util.concurrent.atomic.AtomicLong();
+        var budget = new QueryGraph.Budget(now::get);
+        // Work before the first entry, such as building a base graph, does not count.
+        now.set(3_000_000_000L);
+        for (int i = 0; i < 1_000; i++) assertTrue(budget.take());
+        now.addAndGet(3_000_000_000L);
+        assertThrows(QueryGraph.Timeout.class, () -> {
+            for (int i = 0; i < 1_000; i++) budget.take();
+        });
+        // Building the base graph of a comparison takes three seconds and its walks take none.
+        var graph = wide(1_000);
+        var symbols = graph.analysis().symbols();
+        var slow = new java.util.AbstractList<Model.Symbol>() {
+            @Override public Model.Symbol get(int i) { return symbols.get(i); }
+            @Override public int size() { return symbols.size(); }
+            @Override public java.util.stream.Stream<Model.Symbol> stream() {
+                now.addAndGet(3_000_000_000L);
+                return symbols.stream();
+            }
+        };
+        var base = new Snapshot("base", graph.hashes(),
+                new Model.Analysis(slow, graph.analysis().sites(), List.of(), List.of()));
+        var compared = new Queries(graph, base, null, null, now::get).run("impact",
+                JsonParser.parseString("{'symbol':'demo.Wide#t()','base':'previous'}").getAsJsonObject());
+        assertFalse(compared.has("error"), compared::toString);
+        assertEquals(20, compared.getAsJsonArray("results").size());
+        // Reading the sources that locate matches takes three seconds per file.
+        var located = new Queries(graph, null, file -> {
+            now.addAndGet(3_000_000_000L);
+            return null;
+        }, null, now::get).run("locate", JsonParser.parseString("{'query':'demo.Wide#t()','mode':'code'}")
+                .getAsJsonObject());
+        assertFalse(located.has("error"), located::toString);
+        assertEquals("demo.Wide#t()", located.getAsJsonArray("results").get(0).getAsJsonObject().get("symbol")
+                .getAsString());
+    }
+
+    @Test void anUncertainSiteNamesAtMostThreeCandidates() throws Exception {
+        var code = new StringBuilder("class Out {\n");
+        for (int i = 0; i < 10; i++) code.append("    void print(V").append(i).append(" v) {}\n");
+        code.append("}\nclass User {\n    void run(Missing m) { new Out().print(m.a()); }\n}\n");
+        for (int i = 0; i < 10; i++) code.append("class V").append(i).append(" {}\n");
+        var overloads = snapshot("overloads", List.of(source("Out.java", code.toString())));
+        var rows = enrichedRows(new Queries(overloads, null, null, null), "impact",
+                "{'file':'Out.java','start_line':2,'end_line':11,'limit':100}");
+        var uncertain = rows.asList().stream().map(r -> r.getAsJsonObject())
+                .filter(r -> r.get("reason").getAsString().equals("uncertain")).toList();
+        assertEquals(List.of("User#run(Missing)"), uncertain.stream().map(r -> r.get("symbol").getAsString()).toList());
+        var site = uncertain.getFirst().getAsJsonArray("sites").get(0).getAsJsonObject();
+        assertEquals("ambiguous", site.get("resolution").getAsString(), site::toString);
+        // Ten overloads match the call. The row names three and counts the rest.
+        assertEquals("[\"Out#print(V0)\",\"Out#print(V1)\",\"Out#print(V2)\"]",
+                site.getAsJsonArray("candidates").toString(), site::toString);
+        assertEquals(7, site.get("candidates_more").getAsInt(), site::toString);
     }
 }

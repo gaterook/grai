@@ -3,6 +3,7 @@
 
 import json
 from pathlib import Path
+import re
 import signal
 import subprocess
 import tempfile
@@ -273,6 +274,38 @@ class Progress(unittest.TestCase):
         self.assertEqual(index["enrichment"]["opted_out"], 1)
         _, html = self.report(index)
         self.assertRegex(html, r'"opted_out"\s*:\s*1\b')
+
+    def check_isolation(self, html):
+        policies = re.findall(r'<meta http-equiv="Content-Security-Policy" content="([^"]*)">', html)
+        self.assertEqual(len(policies), 1, "Expected one Content-Security-Policy meta element")
+        # A meta policy covers only the markup after it.
+        lowered = html.lower()
+        meta = lowered.index("content-security-policy")
+        self.assertLess(meta, lowered.index("<style"))
+        self.assertLess(meta, lowered.index("<script"))
+        directives = {}
+        for part in filter(str.strip, policies[0].split(";")):
+            name, *values = part.split()
+            self.assertNotIn(name, directives)
+            directives[name] = values
+        for name in ("default-src", "base-uri", "form-action"):
+            self.assertEqual(directives.pop(name, None), ["'none'"], name)
+        for name in ("script-src", "style-src"):
+            self.assertEqual(directives.pop(name, ["'unsafe-inline'"]), ["'unsafe-inline'"], name)
+        for name, values in directives.items():
+            self.assertEqual(values, ["'none'"], name)
+        # Reloading itself is the widget's only navigation.
+        self.assertTrue(re.search(r"\blocation\.reload\(\)", html))
+        self.assertEqual(re.findall(r"\blocation\b(?!\.reload\(\))", html), [])
+        for pattern in (r"\bopen\s*\(", r"document\s*\.\s*location", r"\.href\s*=", r"(?i)<a\b[^>]*\bhref",
+                        r"(?i)http-equiv\s*=\s*[\"']?refresh", r"(?i)<form\b", r"createElement\(\s*['\"]a['\"]"):
+            self.assertNotRegex(html, pattern)
+
+    def test_widget_policy_and_navigation_are_pinned(self):
+        content, = self.rpc("resources/read", {"uri": URI})["contents"]
+        self.check_isolation(content["text"])
+        _, html = self.report(self.call("grai_analyze", path=str(self.first), confirm=True))
+        self.check_isolation(html)
 
 
 if __name__ == "__main__":
