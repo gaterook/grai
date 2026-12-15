@@ -480,6 +480,7 @@ impl Engine {
                 pool.forget(&r.removed);
                 imported = Some(r);
                 enrich::fill(&scan, &mut state.current, &pool)?;
+                pool.settle(&scan, &state.current)?;
                 let cards = markdown::cards(&scan, &state.current)?;
                 markdown::plan(&self.root, &receipt, &cards)?
             };
@@ -566,6 +567,7 @@ impl Engine {
             if let Some(previous) = &prior {
                 pool.retire(&previous.current, &current, &r.removed);
             }
+            pool.settle(&scan, &current)?;
             imported = Some(r);
             let (old, prior_db) = prior.map_or((None, None), |s| {
                 let old = if scan.skipped != 0 {
@@ -1142,7 +1144,7 @@ fn card_report(result: &mut Value, receipt: &Receipt, restored: Option<&enrich::
     }
     if let Some(r) = restored.filter(|r| r.cards > 0) {
         result["card_import"] =
-            json!({"cards":r.cards,"descriptions":r.descriptions,"removed":r.removed.len()});
+            json!({"cards":r.cards,"descriptions":r.descriptions,"removed":r.dropped});
     }
 }
 

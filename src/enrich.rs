@@ -320,6 +320,11 @@ struct Kept {
     byte: usize,
     seen: u64,
     description: Description,
+    /// Whether the code this description was kept for under the key and
+    /// fingerprint of a syntax-only analysis is described in an attributed
+    /// one. Only exactly that code brings it back then.
+    #[serde(default)]
+    carried: bool,
 }
 
 const POOL_FORMAT: u32 = 1;
@@ -380,6 +385,7 @@ impl Pool {
                     byte: s.start_byte,
                     seen: self.generation,
                     description: d.clone(),
+                    carried: false,
                 },
             );
         }
@@ -395,6 +401,50 @@ impl Pool {
                 self.entries.remove(&f);
             }
         }
+    }
+
+    /// Marks the descriptions kept under the key and fingerprint that a
+    /// syntax-only analysis gives code described now: written in such an
+    /// analysis, or before the calls of that code resolved. The current
+    /// description has the attributed fingerprint and invalidates normally,
+    /// so neither a removal nor a changed callee brings the earlier one back.
+    /// Only exactly its code still does.
+    pub fn settle(&mut self, scan: &Scan, current: &Snapshot) -> Result<()> {
+        let owners: HashSet<&str> = self
+            .entries
+            .values()
+            .filter(|k| !k.carried)
+            .map(|k| k.description.owner.as_str())
+            .collect();
+        if owners.is_empty() {
+            return Ok(());
+        }
+        let described: Vec<&str> = current
+            .analysis
+            .symbols
+            .iter()
+            .filter(|s| {
+                current.descriptions.contains_key(&s.id) && owners.contains(syntax_id(s).as_str())
+            })
+            .map(|s| s.id.as_str())
+            .collect();
+        if described.is_empty() {
+            return Ok(());
+        }
+        let mut catalog = Catalog::new(scan, current)?;
+        let mut settled = Vec::new();
+        for id in described {
+            let s = catalog.symbols[id];
+            if let Some((_, fingerprint)) = catalog.syntax(s)? {
+                settled.push(fingerprint);
+            }
+        }
+        for f in settled {
+            if let Some(k) = self.entries.get_mut(&f) {
+                k.carried = true;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -489,7 +539,7 @@ pub fn fill(scan: &Scan, current: &mut Snapshot, pool: &Pool) -> Result<usize> {
         // analysis's declaration ID and fingerprint.
         if owners.contains(syntax_id(s).as_str())
             && let Some((_, fingerprint)) = catalog.syntax(s)?
-            && let Some(k) = pool.entries.get(&fingerprint)
+            && let Some(k) = pool.entries.get(&fingerprint).filter(|k| !k.carried)
             && let Some(d) = carry(
                 &k.description,
                 k.line,
@@ -1199,6 +1249,7 @@ mod tests {
                     byte: 0,
                     seen: 0,
                     description: d.clone(),
+                    carried: false,
                 },
             );
             let mut current = attributed(&text)?;
@@ -1221,6 +1272,25 @@ mod tests {
             reconcile(&same, &mut current, Some(&before), None)?;
             assert_eq!(fill(&same, &mut current, &pool)?, 0);
             assert!(current.descriptions.is_empty());
+            // Once the attributed analysis describes the code, neither a
+            // removal nor a changed call brings the syntax description back.
+            // Exactly its code still does.
+            before.descriptions.insert(d.owner.clone(), d.clone());
+            let mut current = attributed(&text)?;
+            reconcile(&same, &mut current, Some(&before), None)?;
+            let mut pool = Pool::default();
+            pool.retire(&before, &current, &[]);
+            pool.settle(&same, &current)?;
+            assert_eq!(fill(&same, &mut attributed(&text)?, &pool)?, 0);
+            let callee = text.replace("void helper() {}", "void helper(){ }");
+            let changed = scan(&callee);
+            let mut next = attributed(&callee)?;
+            reconcile(&changed, &mut next, Some(&current), None)?;
+            assert_eq!(fill(&changed, &mut next, &pool)?, 0);
+            assert!(next.descriptions.is_empty());
+            let mut syntax_only = graph(&text, method(&text, spelled, None)?, false)?;
+            assert_eq!(fill(&same, &mut syntax_only, &pool)?, 1);
+            assert_eq!(syntax_only.descriptions.values().collect::<Vec<_>>(), [&d]);
         }
         Ok(())
     }

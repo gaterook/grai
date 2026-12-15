@@ -17,10 +17,13 @@ pub struct Restored {
     pub cards: usize,
     /// Imported descriptions that are new or differ from the local ones.
     pub descriptions: usize,
-    /// Fingerprints of the descriptions a card on the same branch removed.
+    /// Fingerprints the pool forgets: those of the descriptions a card on the
+    /// same branch removed, and those a syntax-only analysis gives their code.
     pub removed: Vec<String>,
     /// Whether a card was held, released or held for another reason.
     pub held_changed: bool,
+    /// How many descriptions a card on the same branch removed.
+    pub dropped: usize,
 }
 
 /// The longest import error kept for a held card, in bytes.
@@ -160,8 +163,14 @@ pub fn restore(
         let symbols = per_file
             .get(source.path.as_str())
             .map_or(&[][..], Vec::as_slice);
+        // A held card records the digest of the evidence it was judged with.
+        let proof = root.read(&proof_path, MAX_CARD);
+        let evidence = match &proof {
+            Ok(Some(bytes)) => digest(bytes),
+            _ => String::new(),
+        };
         let imported = (|| -> Result<_> {
-            let proof = root.read(&proof_path, MAX_CARD)?;
+            let proof = proof?;
             // A pair this checkout published itself needs no parsing, whatever
             // its layout: the writer regenerates it from the verified graph.
             // Only that graph can regenerate a missing companion. Never accept
@@ -180,8 +189,10 @@ pub fn restore(
             let merged = markdown::compact::unmerge(text)?;
             let body = markdown::compact::open(merged.as_deref().unwrap_or(text).as_bytes())?;
             let Some(proof) = proof else {
+                // A merge can keep the prose of a description whose side
+                // removed the evidence with it.
                 ensure!(
-                    !markdown::compact::has_prose(body),
+                    !markdown::compact::has_prose(body) || markdown::compact::combined(body),
                     "Missing verification data. Check out .grai/evidence with .grai/src"
                 );
                 return Ok(Some((BTreeMap::new(), None)));
@@ -212,7 +223,6 @@ pub fn restore(
                 // digests, so they leave the published outputs.
                 receipt.outputs.remove(&path);
                 receipt.outputs.remove(&proof_path);
-                let evidence = markdown::found(root, &proof_path);
                 receipt.held.insert(path, Held::of(&e, hash, evidence));
                 continue;
             }
@@ -229,6 +239,20 @@ pub fn restore(
         .flat_map(|(_, imported, _)| imported)
         .filter(|(id, d)| current.descriptions.get(*id) != Some(*d))
         .count();
+    // A removed description can have been carried from one kept under the
+    // key and fingerprint of a syntax-only analysis, so the pool forgets
+    // that fingerprint too.
+    let mut spelled = Vec::new();
+    for (symbols, imported, keep) in &changes {
+        for s in symbols.iter().filter(|s| {
+            !keep && !imported.contains_key(&s.id) && current.descriptions.contains_key(&s.id)
+        }) {
+            let s = catalog.symbols[s.id.as_str()];
+            if let Some((_, fingerprint)) = catalog.syntax(s)? {
+                spelled.push(fingerprint);
+            }
+        }
+    }
     let mut removed = Vec::new();
     for (symbols, imported, keep) in changes {
         if !keep {
@@ -242,11 +266,14 @@ pub fn restore(
         }
         current.descriptions.extend(imported);
     }
+    let dropped = removed.len();
+    removed.extend(spelled);
     Ok(Restored {
         cards,
         descriptions,
         removed,
         held_changed: receipt.held != before,
+        dropped,
     })
 }
 

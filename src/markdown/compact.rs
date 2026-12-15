@@ -13,14 +13,16 @@
 //!
 //! Both files merge line by line. Nothing depends on byte offsets or on the
 //! rest of the card, and the evidence keys each entry by its declaration and
-//! writes one entry per line in card order. Two changes to a card touch only
-//! when their declarations are adjacent, and then their evidence entries touch
-//! too. Git's union merge, which `.grai/.gitattributes` selects, keeps both
-//! sides of such a hunk in both files, so every prose line it keeps still has
-//! its entry. Readers accept a merged card with both sides' lines and two
-//! trailers, evidence with repeated lines or two headers, and the conflict
-//! markers of a merge without the union driver. Sync verifies every line
-//! and then rewrites both files.
+//! writes one entry per line in card order. Changes to adjacent described
+//! declarations touch in both files, and Git's union merge, which
+//! `.grai/.gitattributes` selects, keeps both sides of such a hunk in both,
+//! so each description it keeps still has its entry. A change to an
+//! undescribed line touches the card only: beside it, the union can keep a
+//! description that the other side dropped together with its entry. Readers
+//! accept a merged card with both sides' lines and two trailers, evidence
+//! with repeated lines or two headers, and the conflict markers of a merge
+//! without the union driver. Sync verifies every line, leaves a description
+//! without evidence in such a card pending, and then rewrites both files.
 use super::{code, link};
 use crate::{
     enrich::{Description, SCHEMA, eligible, resolved_calls},
@@ -322,10 +324,36 @@ pub(crate) fn has_prose(body: &str) -> bool {
     parts(body).next().is_some()
 }
 
+/// Whether a merge combined both sides of a card: its body keeps the other
+/// side's trailer, or lists one declaration twice under one heading. A change
+/// to an undescribed line has no evidence, so beside it the union, or
+/// `unmerge`, can keep a description that the other side dropped together
+/// with its evidence entry.
+pub(crate) fn combined(body: &str) -> bool {
+    let mut heading = "";
+    let mut seen = HashSet::new();
+    body.lines().any(|line| {
+        let key = if line.starts_with("<!--") {
+            return true;
+        } else if let Some(rest) = line.strip_prefix("# ") {
+            heading = rest.split(' ').next().unwrap_or(rest);
+            ""
+        } else if let Some(item) = line.strip_prefix("- ") {
+            item.split_once(" — ").map_or(item, |(head, _)| head)
+        } else {
+            return false;
+        };
+        !seen.insert((heading, key))
+    })
+}
+
 /// Find the claims of every evidence entry in the card. Each description and
 /// call explanation in the card must belong to an entry, so an edited line or
-/// a mismatched merge never passes for verified text.
+/// a mismatched merge never passes for verified text. In a card that a merge
+/// combined, a line without an entry is what one side dropped: it is never
+/// imported, and its declaration stays pending.
 pub(crate) fn verify(body: &str, entries: &[Entry]) -> Result<Prose> {
+    let merged = combined(body);
     // The writer renders each distinct description claim once, in order.
     let lines = entries
         .iter()
@@ -359,10 +387,13 @@ pub(crate) fn verify(body: &str, entries: &[Entry]) -> Result<Prose> {
             Part::Call(raw) => {
                 let text = unescape(raw).context("A call explanation in the card is malformed")?;
                 let hash = claim_hash(&text);
-                ensure!(
-                    edges.contains(hash.as_str()),
-                    "A call explanation in the card has no matching evidence"
-                );
+                if !edges.contains(hash.as_str()) {
+                    ensure!(
+                        merged,
+                        "A call explanation in the card has no matching evidence"
+                    );
+                    continue;
+                }
                 calls.insert(hash.clone());
                 texts.insert(hash, text);
             }
@@ -384,7 +415,7 @@ pub(crate) fn verify(body: &str, entries: &[Entry]) -> Result<Prose> {
                     }
                 }
                 ensure!(
-                    matched,
+                    matched || merged,
                     "A description in the card has no matching evidence"
                 );
             }
@@ -1216,6 +1247,34 @@ mod tests {
         assert!(Record::merged(&format!("[\n{a}\n{header}\n{spaced}\n")).is_ok());
         let other = r#"{"schema":"java-v2","language":"de"}]"#;
         assert!(Record::merged(&format!("[\n{a}\n{header}\n{other}\n")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn merged_cards_leave_lines_without_evidence_pending() -> Result<()> {
+        let entries = [entry("A#b()", &[("Closes.", &[])])];
+        // One side dropped the description of a() with its evidence, the other
+        // added c() beside it, and the union kept both versions of a().
+        let body = "# `A` class\n- `a()`\n- `a()` — Opens.\n  - `a` -> `B.go()` — Calls B.\n\
+                    - `c()`\n- `b()` — Closes.\n\n";
+        assert!(combined(body));
+        let prose = verify(body, &entries)?;
+        assert_eq!((prose.complete, prose.texts.len()), (vec![true], 1));
+        // Both trailers show the merge when one side removed the declaration.
+        let removed = format!(
+            "# `A` class\n- `a()` — Opens.\n- `b()` — Closes.\n\n<!-- {FORMAT} 0123456789ab -->\n"
+        );
+        assert!(combined(&removed));
+        assert_eq!(verify(&removed, &entries)?.complete, [true]);
+        // A card that shows no merge still fails closed.
+        let edited = "# `A` class\n- `a()` — Opens.\n- `b()` — Closes.\n\n";
+        assert!(!combined(edited));
+        assert!(verify(edited, &entries).is_err());
+        // Methods of two types can share a line, and only a merge repeats a heading.
+        assert!(!combined(
+            "# `A` class\n- `a()`\n\n# `A.B` class\n- `a()`\n"
+        ));
+        assert!(combined("# `A` class\n- `a()`\n# `A` class extends `C`\n"));
         Ok(())
     }
 }
