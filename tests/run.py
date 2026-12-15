@@ -8,10 +8,11 @@ failure stops the run), Clippy, every unittest module under tests/, the
 progress widget test, the assert scripts and the package check with every test
 client found. --all adds the long speed and scale scripts. --strict fails on
 any skip that ENVIRONMENT_SKIPS does not list and refuses --no-build.
---no-build reuses a build that is newer than every build input. --jobs runs the
-suites after the build and Clippy concurrently. Name suites to run only those
-after the build. Logs go to target/test-reports/ and the report to
-target/test-report.json. Clients installed with
+--no-build reuses a build that is newer than every change of a build input,
+including a copy that keeps its modification time, a deletion and a rename.
+--jobs runs the suites after the build and Clippy concurrently. Name suites to
+run only those after the build. Logs go to target/test-reports/ and the report
+to target/test-report.json. Clients installed with
 `npm ci --prefix tests/tools --ignore-scripts` come first on PATH.
 """
 
@@ -63,7 +64,9 @@ MANUAL = {"tests/spring.py", "tests/fixtures/generate.py", "tests/run.py"}
 # Skips that a strict run accepts: they depend on the machine, or on a client
 # that the pinned test clients cannot provide. The Claude Code CLI is such a
 # client: its npm package installs its program through an install script,
-# which the pinned clients never run.
+# which the pinned clients never run. The behavior controls skip only when the
+# system itself reports another sentence model, not when an index lacks
+# vectors or the probe fails.
 ENVIRONMENT_SKIPS = {
     "These two controls are calibrated for the local English revision 1 model",
     "Claude Code CLI unavailable",
@@ -76,7 +79,7 @@ CLIENTS = [
     ("--claude-code", "claude", False, "Claude Code CLI unavailable"),
 ]
 # Files a build reads and writes, for --no-build.
-INPUTS = ("src", "build.rs", "Cargo.toml", "Cargo.lock", "pom.xml", "package.py", "packaging", ".mvn")
+INPUTS = ("src", "build.rs", "build.sh", "Cargo.toml", "Cargo.lock", "pom.xml", "package.py", "packaging", ".mvn")
 NOT_INPUTS = {"packaging/check.py"}
 OUTPUTS = ("target/grai", "target/grai.jar", "dist/grai.mcpb", "dist/grai-codex.zip", "dist/grai-claude-code.zip")
 
@@ -142,17 +145,32 @@ def available(command, env):
 
 
 def stale_build():
-    """The first build output older than an input, or None."""
+    """The first build output older than a change of an input, or None.
+
+    A change counts by the later of its modification and status change times,
+    since a copy that keeps its modification time still changes its status.
+    Folders count too, since a deletion or a rename changes only its folder.
+    A folder that holds a file which is not an input does not count, so an
+    editor's safe write of that file asks for no build. A folder removed from
+    it goes unnoticed. Any other new entry, even Finder's .DS_Store, asks for
+    a build."""
     newest, source = 0.0, None
+    holders = {Path(name).parent.as_posix() for name in NOT_INPUTS}
     for name in INPUTS:
         path = ROOT / name
-        files = [path] if path.is_file() else [p for p in path.rglob("*") if p.is_file()] if path.is_dir() else []
-        for file in files:
-            relative = file.relative_to(ROOT).as_posix()
-            if relative in NOT_INPUTS or "__pycache__" in file.parts or file.name == ".DS_Store":
+        entries = [path, *path.rglob("*")] if path.is_dir() else [path] if path.is_file() else []
+        for entry in entries:
+            relative = entry.relative_to(ROOT).as_posix()
+            if (relative in NOT_INPUTS or relative in holders or "__pycache__" in entry.parts
+                    or entry.name == ".DS_Store"):
                 continue
-            if file.stat().st_mtime > newest:
-                newest, source = file.stat().st_mtime, relative
+            # A link counts by its own change and by its target's.
+            statuses = [entry.lstat()]
+            if entry.is_symlink() and entry.exists():
+                statuses.append(entry.stat())
+            changed = max(max(status.st_mtime, status.st_ctime) for status in statuses)
+            if changed > newest:
+                newest, source = changed, relative
     for name in OUTPUTS:
         output = ROOT / name
         if not output.is_file():

@@ -204,6 +204,9 @@ class ReleaseHistory(Scratch):
         for path in sorted(paths | {str(release.PREPARE), "VERIFICATION.md"}):
             shutil.copy2(ROOT / path, clone / path)
         self.commit("Current release files", clone)
+        # As after a push, origin's main pins what this checkout pins. Later
+        # commits of a test stay unpublished.
+        release.git(clone, "update-ref", "refs/remotes/origin/main", "HEAD")
         return clone
 
     def commit(self, message, clone=None):
@@ -213,9 +216,16 @@ class ReleaseHistory(Scratch):
             release.git(clone, "commit", "-q", "-m", message)
         return release.git(clone, "rev-parse", "HEAD")
 
-    def test_tags_mark_every_pin_and_refuse_a_moved_tag(self):
+    def test_tags_mark_every_published_pin_and_refuse_a_moved_tag(self):
         pinned = release.pins(prepare)
+        # Without origin's main no pin counts as published.
+        published = release.git(self.clone, "rev-parse", "refs/remotes/origin/main")
+        release.git(self.clone, "update-ref", "-d", "refs/remotes/origin/main")
+        self.assertEqual(release.tags(self.clone), [])
+        self.assertEqual(release.untagged(self.clone), [version for version, _ in pinned])
+        release.git(self.clone, "update-ref", "refs/remotes/origin/main", published)
         self.assertEqual(release.tags(self.clone), [f"v{version}" for version, _ in pinned])
+        self.assertEqual(release.untagged(self.clone), [])
         for version, sha in pinned:
             self.assertEqual(release.tag_target(self.clone, version), sha)
             self.assertEqual(release.git(self.clone, "cat-file", "-t", f"v{version}"), "tag")
@@ -267,6 +277,19 @@ class ReleaseHistory(Scratch):
                 release.pin(clone)
         self.assertEqual(release.git(clone, "status", "--porcelain"), "")
         self.assertEqual(release.git(clone, "rev-parse", "HEAD"), released)
+        # A commit hook that refuses the pin leaves nothing staged or written.
+        hooks = self.scratch / "hooks"
+        hooks.mkdir()
+        (hooks / "pre-commit").write_text("#!/bin/sh\necho 'The hook refused.' >&2\nexit 1\n", encoding="utf-8")
+        (hooks / "pre-commit").chmod(0o755)
+        release.git(clone, "config", "core.hooksPath", str(hooks))
+        with patch.object(release, "verify_release", verify), patch.object(release, "write_corpus", corpus):
+            with self.assertRaisesRegex(release.Failure, "The hook refused. The pin was undone. Nothing was"):
+                release.pin(clone)
+        release.git(clone, "config", "core.hooksPath", "/dev/null")
+        self.assertEqual(release.git(clone, "status", "--porcelain", "--untracked-files=all"), "")
+        self.assertEqual(release.git(clone, "rev-parse", "HEAD"), released)
+        self.assertIsNone(release.tag_target(clone, version))
         with patch.object(release, "verify_release", verify), patch.object(release, "write_corpus", corpus), \
                 patch.object(release, "run_checks", lambda root: checks.append(root) or False):
             with self.assertRaisesRegex(release.Failure, "Checks failed. Nothing was tagged. The pin commit"):
@@ -274,6 +297,11 @@ class ReleaseHistory(Scratch):
         pin_commit = release.git(clone, "rev-parse", "HEAD")
         self.assertEqual(release.git(clone, "rev-parse", "HEAD^"), released)
         self.assertIsNone(release.tag_target(clone, version))
+        # The pin is not pushed, so tags leaves it untagged after its failed
+        # checks and tags only the published pins.
+        self.assertEqual(release.tags(clone), [f"v{v}" for v, _ in release.pins(prepare)])
+        self.assertIsNone(release.tag_target(clone, version))
+        self.assertEqual(release.untagged(clone), [version])
         self.assertEqual(release.git(clone, "log", "-1", "--format=%s"), f"Pin GRAI {version} for guided installation")
         self.assertEqual(set(release.git(clone, "diff", "--name-only", "HEAD^", "HEAD").splitlines()), {
             str(release.PREPARE), "INSTALL.md", str(release.SKILL), f"tests/fixtures/{version}/manifest.json"})
@@ -283,7 +311,7 @@ class ReleaseHistory(Scratch):
         with patch.object(release, "verify_release", verify), \
                 patch.object(release, "run_checks", lambda root: checks.append(root) or True):
             self.assertEqual(release.pin(clone), f"v{version}")
-        self.assertEqual(built, [(version, released)] * 3)
+        self.assertEqual(built, [(version, released)] * 4)
         self.assertEqual(checks, [clone, clone])
         self.assertEqual(release.git(clone, "rev-parse", "HEAD"), pin_commit)
         self.assertEqual(release.tag_target(clone, version), released)
@@ -376,26 +404,56 @@ class RunnerVerdicts(Scratch):
 
     def test_no_build_refuses_outputs_older_than_an_input(self):
         root = self.scratch / "checkout"
-        now = time.time()
 
-        def touch(name, age):
+        def write(name, text="input"):
+            # Every change lands after the outputs of the last build.
+            time.sleep(0.02)
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.touch()
-            os.utime(path, (now - age, now - age))
+            path.write_text(text, encoding="utf-8")
+            return path
 
-        for name in self.runner.OUTPUTS:
-            touch(name, 60)
-        touch("src/main.rs", 120)
-        # The package check is not a build input.
-        touch("packaging/check.py", 0)
+        def build():
+            time.sleep(0.02)
+            for name in self.runner.OUTPUTS:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).touch()
+
+        for name in ("src/main.rs", "src/old.rs", "build.sh", "packaging/skills/setup/SKILL.md"):
+            write(name)
+        write("packaging/check.py")
+        build()
         with patch.object(self.runner, "ROOT", root):
-            self.assertIsNone(self.runner.stale_build())
-            touch("src/main.rs", 0)
-            self.assertEqual(self.runner.stale_build(), "target/grai is older than src/main.rs")
-            touch("src/main.rs", 120)
+            stale = self.runner.stale_build
+            self.assertIsNone(stale())
+            write("src/main.rs", "edited")
+            self.assertEqual(stale(), "target/grai is older than src/main.rs")
+            build()
+            write("build.sh", "edited")
+            self.assertEqual(stale(), "target/grai is older than build.sh")
+            build()
+            # A copy that keeps an old modification time, as cp -p does.
+            copied = write("src/copied.rs")
+            os.utime(copied, (0, 0))
+            self.assertEqual(stale(), "target/grai is older than src/copied.rs")
+            build()
+            time.sleep(0.02)
+            (root / "src/old.rs").unlink()
+            self.assertEqual(stale(), "target/grai is older than src")
+            build()
+            time.sleep(0.02)
+            (root / "src/copied.rs").rename(root / "src/renamed.rs")
+            self.assertIn(stale(), {"target/grai is older than src", "target/grai is older than src/renamed.rs"})
+            build()
+            # The package check is not a build input, even after a safe write
+            # that renames a temporary file over it.
+            os.replace(write("packaging/check.py.tmp", "edited"), root / "packaging/check.py")
+            self.assertIsNone(stale())
+            write("packaging/skills/setup/SKILL.md", "edited")
+            self.assertEqual(stale(), "target/grai is older than packaging/skills/setup/SKILL.md")
+            build()
             (root / "dist/grai.mcpb").unlink()
-            self.assertEqual(self.runner.stale_build(), "dist/grai.mcpb is missing")
+            self.assertEqual(stale(), "dist/grai.mcpb is missing")
 
     def test_report_lists_each_suite_and_a_run_without_suites_fails(self):
         root = self.scratch / "checkout"

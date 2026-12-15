@@ -61,14 +61,45 @@ pub(crate) enum Durability {
 
 #[cfg(test)]
 thread_local! {
-    /// The flushes of this thread, for tests that count them.
-    pub(crate) static FLUSHES: std::cell::RefCell<Vec<Durability>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    /// Whether each page diff on this thread trusted the verified bytes
+    /// instead of reading the file back.
+    static TRUSTED: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A file that a write flushed, with its class.
+#[cfg(test)]
+pub(crate) type Flushed = (PathBuf, Durability);
+
+/// The folders that tests watch, each with the flushed files below it in
+/// order. Pool threads write cards, so every thread records here.
+#[cfg(test)]
+static WATCHED: std::sync::Mutex<Vec<(PathBuf, Vec<Flushed>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Records each file below `dir` that a write flushes, with its class, until
+/// `flushed` returns them.
+#[cfg(test)]
+pub(crate) fn watch_flushes(dir: &Path) {
+    let mut watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    watched.push((dir.to_path_buf(), Vec::new()));
+}
+
+/// Stops watching `dir` and returns its flushed files, oldest first.
+#[cfg(test)]
+pub(crate) fn flushed(dir: &Path) -> Vec<Flushed> {
+    let mut watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    let at = watched.iter().position(|(watched, _)| watched == dir);
+    at.map(|at| watched.swap_remove(at).1).unwrap_or_default()
+}
+
+#[cfg(test)]
+fn record(path: PathBuf, durability: Durability) {
+    let mut watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, files)) = watched.iter_mut().find(|(dir, _)| path.starts_with(dir)) {
+        files.push((path, durability));
+    }
 }
 
 fn flush(file: &File, durability: Durability) -> Result<()> {
-    #[cfg(test)]
-    FLUSHES.with(|flushes| flushes.borrow_mut().push(durability));
     match durability {
         Durability::View => {}
         Durability::Ordered => {
@@ -87,6 +118,58 @@ fn flush(file: &File, durability: Durability) -> Result<()> {
         Durability::Commit => file.sync_all()?,
     }
     Ok(())
+}
+
+/// Whether a macOS access control list on `file` has an entry that allows
+/// access. The mode already grants the owner's access, so an allow entry can
+/// only widen it. Deny entries pass.
+#[cfg(target_os = "macos")]
+pub(crate) fn acl_allows(file: &impl std::os::fd::AsRawFd) -> std::io::Result<bool> {
+    use std::ffi::{c_int, c_void};
+    // The values of <sys/acl.h>.
+    const ACL_TYPE_EXTENDED: c_int = 0x100;
+    const ACL_FIRST_ENTRY: c_int = 0;
+    const ACL_NEXT_ENTRY: c_int = -1;
+    const ACL_EXTENDED_DENY: c_int = 2;
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void;
+        fn acl_get_entry(acl: *mut c_void, id: c_int, entry: *mut *mut c_void) -> c_int;
+        fn acl_get_tag_type(entry: *mut c_void, tag: *mut c_int) -> c_int;
+        fn acl_free(object: *mut c_void) -> c_int;
+    }
+    // SAFETY: the descriptor stays open during the call, which returns a new
+    // list or null.
+    let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let error = std::io::Error::last_os_error();
+        // A file without an extended list reports ENOENT.
+        return match error.raw_os_error() {
+            Some(libc::ENOENT) => Ok(false),
+            _ => Err(error),
+        };
+    }
+    let mut allows = false;
+    let mut id = ACL_FIRST_ENTRY;
+    let mut entry = std::ptr::null_mut();
+    // SAFETY: the list stays valid until acl_free, and each entry belongs to
+    // it. An entry whose tag cannot be read counts as one that allows.
+    unsafe {
+        while acl_get_entry(acl, id, &mut entry) == 0 {
+            let mut tag = 0;
+            if acl_get_tag_type(entry, &mut tag) != 0 || tag != ACL_EXTENDED_DENY {
+                allows = true;
+                break;
+            }
+            id = ACL_NEXT_ENTRY;
+        }
+        acl_free(acl);
+    }
+    Ok(allows)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn acl_allows(_: &impl std::os::fd::AsRawFd) -> std::io::Result<bool> {
+    Ok(false)
 }
 
 // Only read-only graph queries may reuse a scan. Rewalk the directory and
@@ -587,7 +670,10 @@ impl Root {
         self.publish_temp(&parent, &tmp, &name, durability, || {
             file.write_all(bytes)?;
             Ok(file)
-        })
+        })?;
+        #[cfg(test)]
+        record(self.path.join(path), durability);
+        Ok(())
     }
 
     /// Writes `bytes` at `offset` of a private log after dropping whatever
@@ -619,7 +705,26 @@ impl Root {
         );
         file.set_len(offset)?;
         file.write_all_at(bytes, offset)?;
-        flush(&file, Durability::Ordered)
+        flush(&file, Durability::Ordered)?;
+        #[cfg(test)]
+        record(self.path.join(path), Durability::Ordered);
+        Ok(())
+    }
+
+    /// Whether a macOS access control list on this directory allows access.
+    pub(crate) fn acl_allows(&self) -> std::io::Result<bool> {
+        acl_allows(&self.dir)
+    }
+
+    /// Unlinks a file that no receipt pins any more, if present. A link is
+    /// removed, never followed.
+    pub fn discard(&self, path: &str) -> Result<()> {
+        self.verify()?;
+        let (parent, name) = self.parent(path, false)?;
+        match sys::unlinkat(parent, name.as_str(), AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn check_database_file(file: &File) -> Result<Stamp> {
@@ -701,7 +806,7 @@ impl Root {
                         .filter(|(_, read)| stamp.precise() && *read == stamp)
                         .map(|(before, _)| before)
                         .filter(|_| sys::fstat(&source).is_ok_and(|m| Stamp::of(&m) == stamp));
-                    return self.publish_temp(&self.dir, &tmp, DB, Durability::Commit, || {
+                    self.publish_temp(&self.dir, &tmp, DB, Durability::Commit, || {
                         let clone = File::from(sys::openat(
                             &self.dir,
                             tmp.as_str(),
@@ -718,7 +823,10 @@ impl Root {
                             None => Self::update_pages(&clone, bytes)?,
                         };
                         Ok(clone)
-                    });
+                    })?;
+                    #[cfg(test)]
+                    record(self.path.join(DB), Durability::Commit);
+                    return Ok(());
                 }
                 Err(Errno::NOTSUP | Errno::OPNOTSUPP | Errno::NOSYS | Errno::XDEV) => {}
                 Err(e) => return Err(e.into()),
@@ -732,6 +840,8 @@ impl Root {
         use std::os::unix::fs::FileExt;
 
         const PAGE: usize = 16 * 1024;
+        #[cfg(test)]
+        TRUSTED.with(|trusted| trusted.borrow_mut().push(false));
         let mut buffer = [0; PAGE];
         let mut changed = 0;
         if file.metadata()?.len() != bytes.len() as u64 {
@@ -757,6 +867,8 @@ impl Root {
         use std::os::unix::fs::FileExt;
 
         const PAGE: usize = 16 * 1024;
+        #[cfg(test)]
+        TRUSTED.with(|trusted| trusted.borrow_mut().push(true));
         let mut changed = 0;
         if before.len() != after.len() {
             file.set_len(after.len() as u64)?;
@@ -1593,8 +1705,19 @@ mod tests {
         assert!(stamp.precise());
         let mut next = read.clone();
         next[40_000] = 2;
+        TRUSTED.take();
         root.write_database(&next, Some((&read, stamp)))?;
         assert_eq!(fs::read(&path)?, next);
+        // Without the record, a write that always read the clone back would
+        // pass the content checks too. Only macOS clones the file.
+        let path_taken = |trusted| {
+            if cfg!(target_os = "macos") {
+                vec![trusted]
+            } else {
+                vec![]
+            }
+        };
+        assert_eq!(TRUSTED.take(), path_taken(true));
         // An edit in place after the read changes the stamp. The clone is then
         // read back, so the stale page is replaced too.
         let (stamp, read) = root.query_database(None)?;
@@ -1605,6 +1728,11 @@ mod tests {
             .write_all_at(&[9], 20_000)?;
         root.write_database(&read, Some((&read, stamp)))?;
         assert_eq!(fs::read(&path)?, read);
+        assert_eq!(TRUSTED.take(), path_taken(false));
+        // A write without verified bytes reads the clone back.
+        root.write_database(&next, None)?;
+        assert_eq!(fs::read(&path)?, next);
+        assert_eq!(TRUSTED.take(), path_taken(false));
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         Ok(())
     }
@@ -1632,7 +1760,7 @@ mod tests {
         let root = Root::new(dir.path())?;
         let path = dir.path().join("state");
         root.write("state", b"first")?;
-        FLUSHES.with(|flushes| flushes.borrow_mut().clear());
+        watch_flushes(&root.path);
         let mut expected = b"first".to_vec();
         for durability in [Durability::View, Durability::Ordered, Durability::Commit] {
             let mut reader = File::open(&path)?;
@@ -1645,9 +1773,10 @@ mod tests {
             assert_eq!(path.metadata()?.mode() & 0o777, 0o600);
             expected = next;
         }
+        let state = root.path.join("state");
         assert_eq!(
-            FLUSHES.with(|flushes| flushes.take()),
-            [Durability::View, Durability::Ordered, Durability::Commit]
+            flushed(&root.path),
+            [Durability::View, Durability::Ordered, Durability::Commit].map(|d| (state.clone(), d))
         );
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         // Ordered writes use a barrier on this filesystem instead of a full flush.

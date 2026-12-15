@@ -1,0 +1,1 @@
+Without direct support use the [legacy protocol](#legacy-server) only for an explicitly requested legacy run. Never use `send_message_to_thread`, inspect other chats, write temporary files, run Git diagnostics or request permission to relay drafts.

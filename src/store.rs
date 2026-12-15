@@ -337,26 +337,37 @@ impl Trust {
             .query_database(cached)
     }
 
-    pub fn check_destinations(&self) -> Result<()> {
+    /// Refuses an unsafe destination of `backup` before the pending receipt.
+    /// Only a group save writes into the description log in place, so only an
+    /// append checks it. Every other publication unlinks it.
+    pub fn check_destinations(&self, backup: &BackupWrite) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
         let area = self
             .area(true)?
             .context("Missing private database directory")?;
-        for name in ["index.db", "descriptions.json", BACKUP_LOG] {
-            match area.path.join(name).symlink_metadata() {
-                Ok(m) => {
-                    use std::os::unix::fs::MetadataExt;
-                    ensure!(
-                        m.is_file()
-                            && m.nlink() == 1
-                            && m.uid() == rustix::process::getuid().as_raw()
-                            // Group saves write into the log in place, so
-                            // refuse it here, before the pending receipt.
-                            && (name != BACKUP_LOG || m.mode() & 0o7777 == 0o600),
-                        "Unsafe private database destination"
-                    );
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        let append = matches!(backup, BackupWrite::Append { .. });
+        let names: &[&str] = if append {
+            &["index.db", "descriptions.json", BACKUP_LOG]
+        } else {
+            &["index.db", "descriptions.json"]
+        };
+        for &name in names {
+            let m = match area.path.join(name).symlink_metadata() {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e.into()),
+            };
+            let private =
+                m.is_file() && m.nlink() == 1 && m.uid() == rustix::process::getuid().as_raw();
+            if name == BACKUP_LOG {
+                ensure!(
+                    private && m.mode() & 0o7777 == 0o600,
+                    "Expected a private single-link description log (0600) at \
+                     ~/.grai/db/{}/{BACKUP_LOG}. Run chmod 600 on it or remove it",
+                    self.key
+                );
+            } else {
+                ensure!(private, "Unsafe private database destination");
             }
         }
         Ok(())
@@ -383,7 +394,13 @@ impl Trust {
             area.commit("index.db", bytes)?;
         }
         match backup {
-            BackupWrite::Replace(full) => area.write("descriptions.json", full),
+            BackupWrite::Replace(full) => {
+                area.write("descriptions.json", full)?;
+                // The new receipt pins no log bytes. A log that cannot be
+                // unlinked stays unread, and a group save checks it first.
+                let _ = area.discard(BACKUP_LOG);
+                Ok(())
+            }
             BackupWrite::Append { .. } => Ok(()),
         }
     }
@@ -714,6 +731,16 @@ const PACKED: &[u8] = b"GRAI-LZ4-1\0";
 /// lookup tables that nothing read. Format 1 and later share one search layout.
 const IMAGE_FORMAT: i64 = 2;
 
+/// The layout of an image. A newer GRAI's format is refused, never read.
+fn format_of(conn: &Connection) -> Result<i64> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    ensure!(
+        (0..=IMAGE_FORMAT).contains(&version),
+        "Unknown index format. Upgrade GRAI or run grai rebuild"
+    );
+    Ok(version)
+}
+
 #[cfg(test)]
 thread_local! {
     /// Whether each decode on this thread freed the caller's image before it
@@ -768,6 +795,10 @@ impl Store {
         #[cfg(test)]
         DECODES.with(|freed| freed.borrow_mut().push(std::mem::needs_drop::<D>()));
         conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+        // Before its graphs: every read, sync and save that reuses an image
+        // refuses one a newer GRAI wrote, so none republishes it in this
+        // format. A rebuild never decodes the old image.
+        format_of(&conn)?;
         let get = |slot: i64| -> Result<Option<(Snapshot, bool)>> {
             use rusqlite::OptionalExtension;
             let bytes: Option<Vec<u8>> = conn
@@ -1050,14 +1081,7 @@ impl Store {
     }
 
     fn image_format(&self) -> Result<i64> {
-        let version: i64 = self
-            .conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(
-            (0..=IMAGE_FORMAT).contains(&version),
-            "Unknown index format. Upgrade GRAI or run grai rebuild"
-        );
-        Ok(version)
+        format_of(&self.conn)
     }
 
     pub fn current_search_format(&self) -> Result<bool> {
@@ -1415,6 +1439,21 @@ mod tests {
             "Unknown index format. Upgrade GRAI or run grai rebuild"
         );
         assert!(store.search("calls", &json!({})).is_err());
+        // An image that a newer GRAI wrote and pinned is refused before its
+        // graphs are read, so no sync or save reuses it.
+        let mut newer = image.clone();
+        newer[60..64].copy_from_slice(&3u32.to_be_bytes());
+        let pinned = Receipt {
+            db: digest(&newer),
+            ..receipt
+        };
+        let error = Store::decode(&newer, &pinned)
+            .err()
+            .context("Decoded a newer format")?;
+        assert_eq!(
+            error.to_string(),
+            "Unknown index format. Upgrade GRAI or run grai rebuild"
+        );
         Ok(())
     }
 
@@ -1504,39 +1543,6 @@ mod tests {
             },
         )?;
         assert_eq!(saved.current.descriptions["A#m()"], description);
-        Ok(())
-    }
-
-    #[test]
-    fn a_batch_publication_flushes_only_its_database_and_final_receipt() -> Result<()> {
-        use crate::files::{Durability, FLUSHES};
-        let project = tempfile::tempdir()?;
-        let home = tempfile::tempdir()?;
-        let root = Root::new(project.path())?;
-        let trust = Trust::in_home(&root, home.path())?;
-        trust.publish_data(&[1; 70_000], &BackupWrite::Replace(b"{}".to_vec()), None)?;
-        trust.save(&Receipt::default())?;
-        let (stamp, read) = trust.stamped_database()?.context("Missing image")?;
-        let mut next = read.clone();
-        next[40_000] = 2;
-        FLUSHES.with(|flushes| flushes.borrow_mut().clear());
-        trust.save_pending(&Receipt {
-            pending: Some(Box::default()),
-            ..Receipt::default()
-        })?;
-        for card in [".grai/src/A.java.grai", ".grai/_index.grai"] {
-            root.write(card, b"card")?;
-        }
-        let record = b"{}\n".to_vec();
-        let append = BackupWrite::Append { offset: 0, record };
-        trust.publish_data(&next, &append, Some((&read, stamp)))?;
-        trust.save(&Receipt::default())?;
-        use Durability::{Commit, Ordered};
-        assert_eq!(
-            FLUSHES.with(|flushes| flushes.take()),
-            [Ordered, Ordered, Ordered, Ordered, Commit, Commit]
-        );
-        assert_eq!(trust.database()?, Some(next));
         Ok(())
     }
 
@@ -1680,8 +1686,9 @@ mod tests {
         let root = Root::new(project.path())?;
         let trust = Trust::in_home(&root, home.path())?;
         let record = b"{}\n".to_vec();
-        trust.publish_data(b"db", &BackupWrite::Append { offset: 0, record }, None)?;
-        trust.check_destinations()?;
+        let append = BackupWrite::Append { offset: 0, record };
+        trust.publish_data(b"db", &append, None)?;
+        trust.check_destinations(&append)?;
         // Group saves append in place, so the publication check refuses the
         // modes that the append refuses, before the pending receipt.
         let log = home
@@ -1689,13 +1696,33 @@ mod tests {
             .join(".grai/db")
             .join(&trust.key)
             .join(BACKUP_LOG);
+        let full = BackupWrite::Replace(b"{}".to_vec());
         for mode in [0o640, 0o644, 0o400] {
             std::fs::set_permissions(&log, std::fs::Permissions::from_mode(mode))?;
-            let error = trust.check_destinations().err().context("Accepted")?;
-            assert_eq!(error.to_string(), "Unsafe private database destination");
+            let error = trust
+                .check_destinations(&append)
+                .err()
+                .context("Accepted")?;
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Expected a private single-link description log (0600) at \
+                     ~/.grai/db/{}/descriptions.log. Run chmod 600 on it or remove it",
+                    trust.key
+                )
+            );
+            // A full copy never writes the log.
+            trust.check_destinations(&full)?;
         }
         std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600))?;
-        trust.check_destinations()
+        trust.check_destinations(&append)?;
+        // A full publication unlinks the log that its receipt no longer pins,
+        // whatever its mode.
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644))?;
+        trust.publish_data(b"db", &full, None)?;
+        assert!(!log.exists());
+        trust.check_destinations(&append)?;
+        trust.publish_data(b"db", &full, None)
     }
 
     #[test]
