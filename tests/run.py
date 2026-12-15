@@ -205,6 +205,10 @@ class Runner:
             stop(process)
             for reader in readers:
                 reader.join(timeout=60)
+            # A reader that still waits keeps its pipe.
+            for reader, pipe in zip(readers, (process.stdout, process.stderr)):
+                if not reader.is_alive():
+                    pipe.close()
             with self.lock:
                 self.processes.discard(process)
         record["seconds"] = round(time.monotonic() - start, 1)
@@ -326,7 +330,8 @@ def plan(options, modules, env):
 
 
 def summary(results, strict):
-    width = max(len(record["name"]) for record in results)
+    # An interrupt or a selection can leave no result. That run fails, with its report.
+    width = max((len(record["name"]) for record in results), default=len("suite"))
     print("\n" + f"{'suite':<{width}}  {'status':<9}  {'tests':>5}  {'skipped':>7}  {'seconds':>8}")
     for record in results:
         tests = "-" if record["tests"] is None else record["tests"]
@@ -343,7 +348,9 @@ def summary(results, strict):
         print(f"\nFailed: {', '.join(failed)}. Logs are in {LOGS.relative_to(ROOT)}/.")
     if strict and unexpected:
         print("\nUnexpected skips in strict mode: " + "; ".join(unexpected))
-    return not failed and not (strict and unexpected)
+    if not results:
+        print("\nNo suite ran.")
+    return bool(results) and not failed and not (strict and unexpected)
 
 
 def main():

@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Check that every file states the release it belongs to, and the release commands on clones."""
 
+import contextlib
 import difflib
 import importlib.util
+import io
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import sys
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -147,6 +152,20 @@ class Releases(Scratch):
                 "tests/measure.py has no unittest cases and is not a registered script. "
                 "Add it to SCRIPTS or MANUAL in tests/run.py."]))
 
+    def test_installer_sites_cover_every_versioned_path(self):
+        # A path that names the pinned release keeps naming it after the next pin
+        # unless an installer site rewrites it. Prose may name a release as history.
+        for path in sorted({site.path for site in release.INSTALLER_SITES}):
+            text = (ROOT / path).read_text(encoding="utf-8")
+            spans = [match.span() for site in release.INSTALLER_SITES if site.path == path
+                     for match in release.compiled(site).finditer(text)]
+            for found in re.finditer(rf"/{re.escape(prepare.VERSION)}\b", text):
+                line = text.count("\n", 0, found.start()) + 1
+                with self.subTest(path=path, line=line):
+                    self.assertTrue(any(start <= found.start() and found.end() <= end for start, end in spans),
+                                    f"{path}:{line} names {prepare.VERSION} in a path that no INSTALLER_SITES "
+                                    "entry in release.py rewrites")
+
 
 class ReleaseHistory(Scratch):
     """Runs bump, pin and tags on a clone. Never on this checkout."""
@@ -157,24 +176,30 @@ class ReleaseHistory(Scratch):
             release.pin_problems(ROOT, prepare)
         except release.Unverifiable as error:
             self.skipTest(str(error))
-        self.clone = self.scratch / "clone"
-        # The clone borrows this checkout's objects and never writes to them.
-        release.git(self.scratch, "clone", "-q", "--shared", "--no-checkout", str(ROOT), str(self.clone))
+        self.clone = self.clone_of(ROOT, self.scratch / "clone")
+
+    def clone_of(self, source, clone):
+        """A clone of source without its tags, on main with this checkout's release files."""
+        # The clone borrows the source's objects and never writes to them. The
+        # release tags of the source stay behind, so every test starts untagged.
+        release.git(self.scratch, "clone", "-q", "--shared", "--no-tags", "--no-checkout", str(source), str(clone))
         for key, value in (("user.name", "GRAI test"), ("user.email", "test@example.invalid"),
                            ("commit.gpgSign", "false"), ("tag.gpgSign", "false"), ("core.hooksPath", "/dev/null")):
-            release.git(self.clone, "config", key, value)
-        release.git(self.clone, "checkout", "-q", "-B", "main", release.git(ROOT, "rev-parse", "HEAD"))
+            release.git(clone, "config", key, value)
+        release.git(clone, "checkout", "-q", "-B", "main", release.git(ROOT, "rev-parse", "HEAD"))
         # Include uncommitted changes of the files the commands read.
         paths = {site.path for site in release.VERSION_SITES + release.INSTALLER_SITES}
         for path in sorted(paths | {str(release.PREPARE), "VERIFICATION.md"}):
-            shutil.copy2(ROOT / path, self.clone / path)
-        self.commit("Current release files")
+            shutil.copy2(ROOT / path, clone / path)
+        self.commit("Current release files", clone)
+        return clone
 
-    def commit(self, message):
-        release.git(self.clone, "add", "-A")
-        if release.git(self.clone, "status", "--porcelain"):
-            release.git(self.clone, "commit", "-q", "-m", message)
-        return release.git(self.clone, "rev-parse", "HEAD")
+    def commit(self, message, clone=None):
+        clone = clone or self.clone
+        release.git(clone, "add", "-A")
+        if release.git(clone, "status", "--porcelain"):
+            release.git(clone, "commit", "-q", "-m", message)
+        return release.git(clone, "rev-parse", "HEAD")
 
     def test_tags_mark_every_pin_and_refuse_a_moved_tag(self):
         pinned = release.pins(prepare)
@@ -257,6 +282,144 @@ class ReleaseHistory(Scratch):
         self.commit("Change the README")
         with self.assertRaisesRegex(release.Failure, f"GRAI {re.escape(version)} is already pinned"):
             release.pin(clone)
+
+    def test_release_tags_of_the_source_stay_out_of_the_clone(self):
+        # After `release.py tags` or a fetch of the published tags, this checkout
+        # has every release tag. The tag test must still start untagged.
+        tagged = [f"v{version}" for version, _ in release.pins(prepare)]
+        self.assertEqual(release.tags(self.clone), tagged)
+        other = self.clone_of(self.clone, self.scratch / "other")
+        self.assertEqual(release.git(other, "tag", "--list"), "")
+        self.assertEqual(release.tags(other), tagged)
+
+    def test_pin_problems_name_each_wrong_pin(self):
+        (old, old_sha), (mid, mid_sha), _ = release.pins(prepare)[-3:]
+        earlier = dict(prepare.PREVIOUS_PINS)
+
+        def problems(previous=earlier, rust=prepare.RUST):
+            pinned = SimpleNamespace(PREVIOUS_PINS=previous, VERSION=prepare.VERSION, REVISION=prepare.REVISION,
+                                     RUST=rust)
+            return release.pin_problems(self.clone, pinned)
+
+        self.assertEqual(problems(), [])
+        # Every pinned site that the earlier release has states that release.
+        sites = [site.path for site in release.VERSION_SITES
+                 if site.pinned and release.show(self.clone, old_sha, site.path) is not None]
+        self.assertLessEqual({"Cargo.toml", "pom.xml", "packaging/claude/manifest.json",
+                              "packaging/codex/.codex-plugin/plugin.json", "src/progress.html"}, set(sites))
+        self.assertEqual(problems({**earlier, mid: old_sha}),
+                         [f"{mid}: {path} at {old_sha[:12]} declares {old}" for path in sites])
+        self.assertEqual(problems({**earlier, mid: mid_sha[:39]}), [f"{mid}: {mid_sha[:39]} is not a full commit ID"])
+        self.assertEqual(problems({**earlier, mid: "0" * 40}), [f"{mid}: commit {'0' * 12} is missing"])
+        # The release's files in a commit that main never reached.
+        side = release.git(self.clone, "commit-tree", f"{mid_sha}^{{tree}}", "-p", old_sha, "-m", "Side")
+        self.assertEqual(problems({**earlier, mid: side}), [
+            f"{mid}: {side[:12]} is not an ancestor of HEAD",
+            f"{prepare.VERSION}: {prepare.REVISION[:12]} does not descend from the {mid} pin"])
+        swapped = {version: sha for version, sha in earlier.items() if version not in (old, mid)}
+        swapped.update({mid: mid_sha, old: old_sha})
+        self.assertEqual(problems(swapped), [f"{old}: follows {mid}",
+                                             f"{old}: {old_sha[:12]} does not descend from the {mid} pin"])
+        rust = ".".join(map(str, prepare.RUST))
+        self.assertEqual(problems(rust=(9, 99)), [f"{prepare.VERSION}: Cargo.toml at {prepare.REVISION[:12]} "
+                                                  f"requires Rust {rust}, but prepare.RUST is 9.99"])
+
+
+def load_runner():
+    spec = importlib.util.spec_from_file_location("grai_test_runner", ROOT / "tests/run.py")
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    return runner
+
+
+class RunnerVerdicts(Scratch):
+    """The runner's verdicts, its build freshness check and its report, on scratch folders."""
+
+    def setUp(self):
+        super().setUp()
+        self.runner = load_runner()
+
+    def test_strict_runs_also_fail_on_skips_that_are_not_listed(self):
+        listed = sorted(self.runner.ENVIRONMENT_SKIPS)[0]
+
+        def suite(status, *reasons):
+            return dict(name="suite", status=status, seconds=1.0, tests=2, output=None,
+                        skipped=[dict(test=f"test_{index}", reason=reason) for index, reason in enumerate(reasons)])
+
+        for results, loose, strict in (([suite("passed")], True, True),
+                                       ([suite("passed", listed)], True, True),
+                                       ([suite("passed", listed, "Codex CLI unavailable")], True, False),
+                                       ([suite("skipped", "Node.js unavailable")], True, False),
+                                       ([suite("passed"), suite("failed")], False, False),
+                                       ([suite("timed out")], False, False),
+                                       ([], False, False)):
+            for mode, verdict in ((False, loose), (True, strict)):
+                with self.subTest(results=results, strict=mode), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(self.runner.summary(results, mode), verdict)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.runner.summary([suite("passed", listed, "Codex CLI unavailable")], True)
+        self.assertIn(f"suite: test_0: {listed}", output.getvalue())
+        self.assertIn("suite: test_1: Codex CLI unavailable", output.getvalue())
+        self.assertIn("Unexpected skips in strict mode: Codex CLI unavailable", output.getvalue())
+
+    def test_no_build_refuses_outputs_older_than_an_input(self):
+        root = self.scratch / "checkout"
+        now = time.time()
+
+        def touch(name, age):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+            os.utime(path, (now - age, now - age))
+
+        for name in self.runner.OUTPUTS:
+            touch(name, 60)
+        touch("src/main.rs", 120)
+        # The package check is not a build input.
+        touch("packaging/check.py", 0)
+        with patch.object(self.runner, "ROOT", root):
+            self.assertIsNone(self.runner.stale_build())
+            touch("src/main.rs", 0)
+            self.assertEqual(self.runner.stale_build(), "target/grai is older than src/main.rs")
+            touch("src/main.rs", 120)
+            (root / "dist/grai.mcpb").unlink()
+            self.assertEqual(self.runner.stale_build(), "dist/grai.mcpb is missing")
+
+    def test_report_lists_each_suite_and_a_run_without_suites_fails(self):
+        root = self.scratch / "checkout"
+        (root / "tests").mkdir(parents=True)
+        (root / "tests/echo.py").write_text("print('{\"files\": 3}')\n", encoding="utf-8")
+        (root / "Cargo.toml").write_text('[package]\nname = "grai"\nversion = "9.9.9"\n', encoding="utf-8")
+        for name in self.runner.OUTPUTS:
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).touch()
+        report = root / "target/test-report.json"
+
+        def run(*args):
+            with patch.multiple(self.runner, ROOT=root, TESTS=root / "tests", LOGS=root / "target/test-reports",
+                                REPORT=report, SCRIPTS=[self.runner.Script("echo", ("tests/echo.py",))]), \
+                    patch.object(sys, "argv", ["run.py", *args]), \
+                    contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as exit:
+                self.runner.main()
+            written = json.loads(report.read_text(encoding="utf-8"))
+            report.unlink()
+            return exit.exception.code, written, output.getvalue()
+
+        code, written, _ = run("--no-build", "echo")
+        self.assertEqual(code, 0)
+        self.assertEqual(set(written), {"schema", "commit", "dirty", "version", "strict", "suites", "passed"})
+        self.assertEqual((written["schema"], written["version"], written["strict"], written["passed"]),
+                         ("grai-test-report/1", "9.9.9", False, True))
+        suite, = written["suites"]
+        self.assertEqual({key: value for key, value in suite.items() if key != "seconds"},
+                         dict(name="echo", status="passed", tests=None, skipped=[], output={"files": 3}))
+        code, written, output = run("--no-build", "build")
+        self.assertEqual((code, written["suites"], written["passed"]), (1, [], False))
+        self.assertIn("No suite ran.", output)
+        with patch.object(self.runner.Runner, "run", side_effect=KeyboardInterrupt):
+            code, written, output = run("--no-build", "echo")
+        self.assertEqual((code, written["suites"], written["passed"]), (1, [], False))
+        self.assertIn("Interrupted. Running suites were stopped.", output)
 
 
 if __name__ == "__main__":

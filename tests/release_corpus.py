@@ -9,9 +9,11 @@ it as a committed Git checkout and analyzes it in an isolated home.
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,7 +43,7 @@ class ReleaseCorpus(unittest.TestCase):
 
     def checkout(self, fixture, name):
         """The release's files as one committed checkout, with a home of its own."""
-        project = self.base / name / "project"
+        project = self.base / fixture.name / name / "project"
         for path in sorted(fixture.rglob("*")):
             if not path.is_file() or path == fixture / "manifest.json":
                 continue
@@ -57,7 +59,7 @@ class ReleaseCorpus(unittest.TestCase):
         self.git(project, "init", "-q", "-b", "main")
         self.git(project, "add", "-A")
         self.git(project, "commit", "-qm", "Release corpus")
-        home = self.base / name / "home"
+        home = self.base / fixture.name / name / "home"
         home.mkdir(mode=0o700)
         return project, home
 
@@ -115,6 +117,20 @@ class ReleaseCorpus(unittest.TestCase):
                 for entry in kept:
                     hits = self.cli(project, home, "search", entry["summary"])["results"]
                     self.assertIn(entry["symbol"], [hit["symbol"] for hit in hits])
+
+    def test_two_releases_check_out_side_by_side(self):
+        # A pin adds the corpus of its release beside the earlier ones.
+        fixture = releases()[-1]
+        corpora = self.base / "corpora"
+        shutil.copytree(fixture, corpora / fixture.name)
+        shutil.copytree(fixture, corpora / "99.0.0")
+        manifest = corpora / "99.0.0/manifest.json"
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        manifest.write_text(json.dumps(dict(data, version="99.0.0"), indent=1) + "\n", encoding="utf-8")
+        with patch.dict(globals(), FIXTURES=corpora):
+            self.assertEqual([path.name for path in releases()], [fixture.name, "99.0.0"])
+            self.test_this_build_imports_every_release()
+            self.test_one_damaged_card_of_a_release_is_held_alone()
 
 
 if __name__ == "__main__":
