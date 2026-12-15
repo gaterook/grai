@@ -168,7 +168,7 @@ class Direct(unittest.TestCase):
                 dict(ref="0" * 12), dict(id="untrusted"), dict(fingerprint="0" * 64),
                 dict(facts=[dict(text="Invalid line", lines=[999])]),
                 dict(facts=[dict(text="Unassigned call", sites=["s999"])]),
-                dict(facts=[dict(text="<unsafe>", lines=last["facts"][0]["lines"])]),
+                dict(facts=[dict(text="See https://example.com", lines=last["facts"][0]["lines"])]),
             ):
                 invalid = items[:-1] + [dict(last, **change)]
                 call("grai_submit", reject=True, **dict(first, items=invalid))
@@ -334,6 +334,49 @@ class Direct(unittest.TestCase):
             self.assertNotIn("pending", json.loads(self.receipt.read_text()))
             self.assertEqual(call("grai_submit", **packet)["accepted"], 1)
             self.assertFalse(call("index_status")["stale"])
+
+    def test_invalid_group_lists_every_problem_once(self):
+        fees = "".join(f"    int fee{i}() {{ return {i}; }}\n" for i in range(3))
+        self.source.write_text(enrichment.SOURCE.replace("    int rate()", fees + "    int rate()"))
+        run = {key: value for key, value in DIRECT.items() if key != "limit"}
+        with self.server() as call:
+            page = call("grai_tasks", **dict(run, workers=1, run_limit=7, file=enrichment.FILE))
+            self.assertEqual((page["assigned"], page["queued_groups"]), (7, 1))
+            group, = page["assignments"]
+            packet = self.packet(call, group)
+            tasks = call("grai_tasks", assignment=group["assignment"])["tasks"]
+            self.assertEqual([t["signature"] for t in tasks], ["demo.Invoice", enrichment.DUE, enrichment.TOTAL])
+            total = tasks[2]
+            link, = total["links"]
+            before = self.artifacts()
+            items = [packet["items"][0], dict(packet["items"][1], extra=True),
+                     dict(packet["items"][2], unknown=["See https://example.com"], facts=[
+                         dict(text=enrichment.SUMMARY, lines=[total["end_line"] + 1]),
+                         dict(text="x" * 141, sites=[link["site_id"]]),
+                         dict(text=enrichment.REASON, sites=["s999"])])]
+            invalid = call("grai_submit", reject=True, **dict(packet, items=items))
+            self.assertEqual(invalid["error"], "invalid_submission")
+            self.assertIn("next", invalid)
+            problems = invalid["problems"]
+            due, own = items[1]["ref"], total["ref"]
+            self.assertEqual([(p["ref"], p["path"], p["reason"]) for p in problems], [
+                (due, "item", "unknown_field"),
+                (own, "facts[0].lines[0]", "line_outside_declaration"),
+                (own, "facts[1].text", "too_long"),
+                (own, "facts[2].sites[0]", "unknown_site"),
+                (own, "unknown[0]", "link"),
+            ])
+            self.assertEqual(problems[1]["allowed"], dict(lines=[total["start_line"], total["end_line"]]))
+            self.assertEqual(problems[2]["allowed"], dict(max_chars=140))
+            self.assertEqual(problems[3]["allowed"], dict(sites=[link["site_id"] for link in total["links"]]))
+            self.assertEqual(problems[4]["at"], 4)
+            self.assertTrue(all(p["message"] and "item" not in p for p in problems))
+            self.assertNotIn("example.com", json.dumps(invalid))
+            self.assertEqual(call("index_status")["worker_run"]["saved"], 0)
+            self.assertEqual(self.artifacts(), before)
+            saved = call("grai_submit", **packet)
+            self.assertEqual((saved["accepted"], saved["saved"]), (3, 3))
+            self.assertRegex(saved["next_assignment"], r"^[a-f0-9]{32}$")
 
 
 if __name__ == "__main__":

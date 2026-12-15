@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise direct, file-scoped workers against real MCP sessions in disposable homes."""
 
+import re
 import unittest
 
 import direct
@@ -9,6 +10,24 @@ import enrichment
 
 EXTRA = "src/Extra.java"
 FILE_RUN = dict(direct=True, generating=True, compact=True, workers=5, host="codex", model="gpt-6-luna")
+# Physical lines end with LF, a lone CR or CRLF, as GRAI counts them.
+LINE = re.compile(r"[^\r\n]*(?:\r\n?|\n)|[^\r\n]+\Z")
+PART_LINES = 3000
+PART_BYTES = 32 * 1024
+
+
+def windows(lines):
+    """Each part's first and last line: a part ends after 3,000 lines or before
+    the line that would take its JSON string, quotes included, over 32 KiB."""
+    parts, first, count, size = [], 1, 0, 2
+    for number, line in enumerate(lines, 1):
+        cost = len(direct.payload(line)) - 2
+        if count and (count == PART_LINES or size + cost > PART_BYTES):
+            parts.append((first, number - 1))
+            first, count, size = number, 0, 2
+        count += 1
+        size += cost
+    return [*parts, (first, len(lines))]
 
 
 class FileWorkers(unittest.TestCase):
@@ -37,22 +56,26 @@ class FileWorkers(unittest.TestCase):
         reply = call("grai_tasks", assignment=token, **options)
         self.assertEqual(reply["language"], "en")
         self.assertIn("grai_submit", reply["writing_rules"])
+        # A worker read stays under 60 KiB, within the default MCP output limits of hosts.
+        self.assertLess(len(direct.payload(reply)), 60 * 1024)
         context = reply["file_context"]
         path = context["file"]
         self.assertIn(path, (EXTRA, enrichment.FILE))
         # read_text() would normalize CRLF and mask broken byte boundaries.
-        lines = (self.root / path).read_bytes().decode("utf-8").splitlines(keepends=True)
+        lines = LINE.findall((self.root / path).read_bytes().decode("utf-8"))
+        parts = windows(lines)
         part = context["part"]
-        self.assertEqual(context["parts"], (len(lines) + 2999) // 3000)
+        self.assertEqual(context["parts"], len(parts))
         self.assertIn(part, range(1, context["parts"] + 1))
-        start = (part - 1) * 3000
-        end = min(len(lines), start + 3000)
-        self.assertEqual((context["start_line"], context["end_line"]), (start + 1, end))
+        start, end = context["start_line"], context["end_line"]
+        self.assertEqual((start, end), parts[part - 1])
+        self.assertLessEqual(end - start + 1, PART_LINES)
         if reuse:
             self.assertTrue(context["reuse"])
             self.assertNotIn("source", context)
         else:
-            self.assertEqual(context["source"], "".join(lines[start:end]))
+            self.assertEqual(context["source"], "".join(lines[start - 1:end]))
+            self.assertLessEqual(len(direct.payload(context["source"])), PART_BYTES)
         self.assertLessEqual(len(reply["tasks"]), 25)
         for task in reply["tasks"]:
             self.assertEqual(task["file"], path)
@@ -365,6 +388,57 @@ class FileWorkers(unittest.TestCase):
             again = self.read(call, token, part=1)
             self.assertEqual([t["ref"] for t in again["tasks"]], [t["ref"] for t in reply["tasks"]])
             self.save(call, token, again)
+
+    def test_a_window_is_read_in_parts_of_at_most_32_kib(self):
+        lines = ["package demo; class Extra {\n", "    int first() { return 1; }\n",
+                 *["// " + "x" * 56 + "\n"] * 2996, "    int last() { return 2; }\n", "}\n"]
+        self.assertEqual((len(lines), len(lines[2])), (3000, 60))
+        (self.root / EXTRA).write_text("".join(lines))
+        self.assertEqual(len(windows(lines)), 6)
+        with self.server() as call:
+            page = self.dispatch(call, workers=1, file=EXTRA)
+            self.assertEqual((page["assigned"], page["queued_groups"]), (3, 1))
+            group, = page["assignments"]
+            token = group["assignment"]
+            # The first window ends with part 1, where first() ends.
+            reply = self.read(call, token)
+            self.assertEqual([t["signature"] for t in reply["tasks"]], ["demo.Extra#first()"])
+            source = reply["file_context"]["source"]
+            token = self.save(call, token, reply)["next_assignment"]
+            reply = self.read(call, token)
+            for part in range(3, 7):
+                self.assertEqual((reply["tasks"], reply["next_part"]), ([], part))
+                source += reply["file_context"]["source"]
+                reply = self.read(call, token, part=part)
+            source += reply["file_context"]["source"]
+            self.assertEqual(source, "".join(lines))
+            self.assertEqual(reply["file_context"]["part"], 6)
+            self.assertNotIn("next_part", reply)
+            self.assertCountEqual([t["signature"] for t in reply["tasks"]], ["demo.Extra", "demo.Extra#last()"])
+            saved = self.save(call, token, reply)
+            self.assertEqual((saved["worker_saved"], saved["remaining_groups"]), (3, 0))
+
+    def test_a_file_with_a_line_over_32_kib_is_skipped_and_stays_pending(self):
+        long = '    String text() { return "' + "x" * 40 * 1024 + '"; }\n'
+        (self.root / EXTRA).write_text("package demo; class Extra {\n" + long + "}\n")
+        with self.server() as call:
+            before = call("index_status")["enrichment"]["pending"]
+            page = self.dispatch(call)
+            self.assertEqual(page["files_skipped"], [dict(file=EXTRA, line=2, reason="line_too_long")])
+            self.assertNotIn("files_skipped_total", page)
+            group, = page["assignments"]
+            reply = self.read(call, group["assignment"])
+            self.assertEqual(reply["file_context"]["file"], enrichment.FILE)
+            self.save(call, group["assignment"], reply)
+            self.assertEqual(call("index_status")["enrichment"]["pending"], before - 4)
+            again = self.dispatch(call)
+            self.assertEqual((again["assigned"], again["files_skipped"][0]["file"]), (0, EXTRA))
+            # Declaration groups carry each declaration's own source instead.
+            page = call("grai_tasks", **dict(direct.DIRECT, file=EXTRA))
+            for group in page["assignments"]:
+                packet = direct.Direct.packet(self, call, group)
+                self.assertEqual(call("grai_submit", **packet)["accepted"], group["count"])
+            self.assertEqual(call("index_status")["enrichment"]["pending"], 0)
 
 
 if __name__ == "__main__":

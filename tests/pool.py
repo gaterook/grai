@@ -149,12 +149,14 @@ class Pool(unittest.TestCase):
                 packet = self.read(call, token)
                 if n == 2:
                     bad = call("grai_submit", **packet, snapshot="do-not-echo", reject=True)
-                    self.assertEqual((bad["error"], bad["field"]), ("invalid_submission", "arguments"))
+                    self.assertEqual((bad["error"], bad["problems"][0]["path"]), ("invalid_submission", "arguments"))
                     self.assertNotIn("do-not-echo", json.dumps(bad))
                     items = [*packet["items"]]
                     items[1] = dict(items[1], extra=True)
                     invalid = call("grai_submit", **dict(packet, items=items), reject=True)
-                    self.assertEqual(invalid["field"], "items[1]")
+                    problem, = invalid["problems"]
+                    self.assertEqual((problem["ref"], problem["path"], problem["reason"]),
+                                     (items[1]["ref"], "item", "unknown_field"))
                     self.assertEqual(call("index_status")["worker_run"]["saved"], 5)
                 saved = call("grai_submit", **packet)
                 self.assertEqual(saved["saved"], 5)

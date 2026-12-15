@@ -823,6 +823,31 @@ class GitStorage(unittest.TestCase):
                 self.cli(root, operation, fail=True)
                 self.assertEqual(contents(), before)
 
+    def test_code_symbols_in_descriptions_survive_clones_exactly(self):
+        self.invoice()
+        summary = "Returns 0 when count <= 0 -> List<Order>"
+        reason = "Calls `rate()` for the factor."
+        self.assertEqual(self.describe_symbol(self.repo, METHOD, summary, [reason])[1]["accepted"], 1)
+        card = (self.repo / CARD).read_text()
+        self.assertIn(" — Returns 0 when count \\<= 0 -> List\\<Order>\n", card)
+        self.assertIn(" — Calls \\`rate()\\` for the factor.\n", card)
+        self.commit_maps("Share descriptions that cite code symbols")
+        root, home = self.fresh_clone()
+        db = self.database(self.cli(root, "analyze", home=home), home)
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+            self.assertEqual(conn.execute("SELECT summary FROM descriptions").fetchall(), [(summary,)])
+            self.assertEqual(conn.execute("SELECT summary FROM link_descriptions").fetchall(), [(reason,)])
+        hit, = self.cli(root, "search", "count", home=home)["results"]
+        self.assertEqual((hit["symbol"], hit["basis"]), (METHOD, "derived_summary"))
+        edge, = self.cli(root, "query", "search", '{"query":"factor","kinds":["call"]}', home=home)["results"]
+        self.assertEqual(edge["derived_rationale"], reason)
+        self.assertEqual(self.git(root, "status", "--porcelain"), "")
+        shared = root / CARD
+        shared.write_text(shared.read_text().replace("\\<= 0", "<= 0", 1))
+        before = fingerprint(shared)
+        self.cli(root, "sync", home=home, fail=True)
+        self.assertEqual(fingerprint(shared), before)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
