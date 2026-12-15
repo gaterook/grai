@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /** Find a small set of possible edit points. Only source-backed declarations can be anchors. */
 final class QueryLocate {
@@ -106,6 +107,10 @@ final class QueryLocate {
         int exact = out.rows.size();
         QueryBehavior.Grounded grounded = QueryBehavior.ground(graph, out, ranking, prefix, tests, limit, listed);
         long matches = code.exact() + grounded.matches();
+        // An exact match left off a full page counts once, even when a description names it too.
+        for (Hit hit : code.top()) {
+            if (hit.exact() && grounded.hidden().contains(hit.symbol().id())) matches--;
+        }
         // A page of exact matches leaves no room to check any description.
         if (grounded.valid() == 0 && exact < limit) {
             out.limitations.add("no_behavior_match");
@@ -119,13 +124,19 @@ final class QueryLocate {
             int repeated = 0;
             for (Hit hit : code.top()) {
                 if (hit.exact()) continue;
-                if (listed.contains(hit.symbol().id())) repeated++;
-                else extra.add(hit);
+                String id = hit.symbol().id();
+                // Count each edit point once, even when a description row lists it or a full page left it out.
+                if (listed.contains(id) || grounded.hidden().contains(id)) repeated++;
+                if (!listed.contains(id)) extra.add(hit);
             }
-            // Count each edit point once, even when a description row already lists it.
             matches += code.matches() - code.exact() - repeated;
+            // The last description row gives its slot to a strong code match unless the code pass found it too.
             if (!extra.isEmpty() && out.rows.size() >= limit && out.rows.size() - exact >= 2) {
-                listed.remove(out.rows.remove(out.rows.size() - 1).getAsJsonObject().get("id").getAsString());
+                String last = out.rows.get(out.rows.size() - 1).getAsJsonObject().get("id").getAsString();
+                if (code.top().stream().noneMatch(hit -> hit.symbol().id().equals(last))) {
+                    out.rows.remove(out.rows.size() - 1);
+                    listed.remove(last);
+                }
             }
             for (Hit hit : extra) {
                 if (out.rows.size() < limit) render(graph, out, hit, tests, limit, listed);
@@ -343,11 +354,15 @@ final class QueryLocate {
         return found;
     }
 
-    /** The whole query, at least three characters long, starts a word of the literal. */
+    /** The whole query, at least three characters long, starts a word of the literal. In a script
+     * written without spaces, any character can start a word, and a shorter query can be one. */
     private boolean phrase(String value) {
-        if (query.length() < QuerySearch.PARTIAL) return false;
+        if (query.length() < QuerySearch.PARTIAL && !QuerySearch.unspaced(query)) return false;
         for (int i = value.indexOf(query); i >= 0; i = value.indexOf(query, i + 1)) {
-            if (i == 0 || !Character.isLetterOrDigit(value.charAt(i - 1))) return true;
+            if (i == 0 || !Character.isLetterOrDigit(value.codePointBefore(i))
+                    || QuerySearch.unspaced(value.codePointAt(i)) || QuerySearch.unspaced(value.codePointBefore(i))) {
+                return true;
+            }
         }
         return false;
     }
@@ -387,9 +402,7 @@ final class QueryLocate {
     private void collect(QueryGraph graph, Symbol symbol, Reply out, boolean tests, boolean incoming,
                          List<Link> code, List<Link> references, Link via, boolean dispatch) {
         int[] visited = {0};
-        graph.walk(symbol, incoming, dispatch, out.budget, edge -> {
-            // The direct pass has already seen every edge that is not a possible dispatch.
-            if (dispatch && !edge.possible()) return true;
+        Predicate<Edge> visit = edge -> {
             if (++visited[0] > 256) {
                 out.limitations.add("locate_context_limit");
                 return false;
@@ -418,7 +431,11 @@ final class QueryLocate {
             group.sort(Comparator.comparingInt(Link::priority).reversed());
             if (group.size() > 2) group.removeLast();
             return true;
-        });
+        };
+        // The direct pass has already seen the callers of symbol itself. Walking them again would
+        // spend the reply's budget once more for every hot method, past the cap of 256 edges.
+        if (dispatch) graph.possibleCallers(symbol, out.budget, visit);
+        else graph.walk(symbol, incoming, false, out.budget, visit);
     }
 
     private static JsonArray links(QueryGraph graph, List<Link> group) {

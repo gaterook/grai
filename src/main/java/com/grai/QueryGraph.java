@@ -306,6 +306,18 @@ final class QueryGraph {
         return site.dispatch().equals("virtual") || site.dispatch().equals("interface");
     }
 
+    /** The possible dispatch edges of walk(start, true, true, ...) alone: callers of the declarations
+     * that start overrides. The direct callers of start are not visited and cost no budget. */
+    void possibleCallers(Symbol start, Budget budget, Predicate<Edge> visitor) {
+        for (String id : overrideFamily(start.id(), true, true, budget)) {
+            if (id.equals(start.id())) continue;
+            for (Site site : incoming.getOrDefault(id, List.of())) {
+                if (!budget.take()) return;
+                if (isVirtual(site) && !visitor.test(new Edge(symbols.get(site.owner()), site, start, true))) return;
+            }
+        }
+    }
+
     /** Type and override dependencies are static relationships, never execution steps.
      * Only the declaring symbol's span is available for these facts. */
     void dependents(Symbol dependency, Budget budget, Predicate<Edge> visitor) {

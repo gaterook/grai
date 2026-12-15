@@ -12,8 +12,9 @@ import java.util.Set;
 final class QueryBehavior {
     private QueryBehavior() {}
 
-    /** Valid counts hits that name a listed edit point; matches counts distinct candidates. */
-    record Grounded(int valid, long matches) {}
+    /** Valid counts hits that name a listed edit point; matches counts distinct candidates. Hidden holds
+     * the edit points of counted candidates that a full page left out. */
+    record Grounded(int valid, long matches, Set<String> hidden) {}
     private enum Outcome { LISTED, DUPLICATE, REJECTED }
 
     static void locate(QueryGraph graph, Reply out, JsonObject ranking, String prefix, boolean tests, int limit) {
@@ -35,7 +36,7 @@ final class QueryBehavior {
         if (ranking == null || !"behavior".equals(string(ranking, "strategy"))
                 || !ranking.has("results") || !ranking.get("results").isJsonArray()) {
             out.limitations.add("behavior_unavailable");
-            return new Grounded(0, 0);
+            return new Grounded(0, 0, Set.of());
         }
         if (ranking.has("coverage") && ranking.get("coverage").isJsonObject()) {
             ranking.getAsJsonObject("coverage").entrySet().forEach(entry -> {
@@ -48,8 +49,14 @@ final class QueryBehavior {
         var results = ranking.getAsJsonArray("results");
         long matches = Math.max(results.size(), number(ranking, "matches"));
         int valid = 0;
+        var hidden = new HashSet<String>();
         for (var candidate : results) {
-            if (out.rows.size() >= limit) break;
+            if (out.rows.size() >= limit) {
+                // A full page lists nothing more, but an edit point that is already counted is no new match.
+                String anchor = candidate.isJsonObject() ? anchor(graph, string(candidate.getAsJsonObject(), "id")) : null;
+                if (anchor != null && (listed.contains(anchor) || !hidden.add(anchor))) matches--;
+                continue;
+            }
             var outcome = candidate.isJsonObject()
                     ? add(graph, out, candidate.getAsJsonObject(), prefix, tests, limit, listed) : Outcome.REJECTED;
             if (outcome != Outcome.REJECTED) valid++;
@@ -58,7 +65,14 @@ final class QueryBehavior {
             if (outcome == Outcome.REJECTED) out.limitations.add("behavior_evidence_mismatch");
             matches--;
         }
-        return new Grounded(valid, matches);
+        return new Grounded(valid, matches, hidden);
+    }
+
+    /** The id of the edit point a ranked hit names: the described declaration or the one that creates it. */
+    private static String anchor(QueryGraph graph, String id) {
+        var described = graph.symbols.get(id);
+        var symbol = described == null ? null : QueryLocate.anchorOf(graph, described);
+        return symbol == null ? null : symbol.id();
     }
 
     private static Outcome add(QueryGraph graph, Reply out, JsonObject hit, String prefix, boolean tests,

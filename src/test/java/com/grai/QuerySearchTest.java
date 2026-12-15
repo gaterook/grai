@@ -105,4 +105,21 @@ class QuerySearchTest {
         return queries.run("search", args).getAsJsonArray("results").asList().stream()
                 .map(row -> row.getAsJsonObject().get("symbol").getAsString()).toList();
     }
+
+    @Test void wordsMatchInsideScriptsWrittenWithoutSpaces() throws Exception {
+        assertTrue(QuerySearch.Parts.of("订单库存不足").has("库存不足"));
+        assertTrue(QuerySearch.Parts.of("订单库存不足").has("库存"));
+        assertTrue(QuerySearch.Parts.of("在庫が足りません").has("足りません"));
+        assertTrue(QuerySearch.Parts.of("สินค้าหมด").has("หมด"));
+        assertTrue(QuerySearch.Parts.of("get订单Id").has("id"));
+        assertFalse(QuerySearch.Parts.of("validate订单").has("id"));
+        var stock = QueriesTest.snapshot("unspaced", List.of(
+                QueriesTest.source("src/Stock.java", "class Stock { void 检查库存() {} void validate() {} void refill() {} }")));
+        String id = stock.analysis().symbols().stream().filter(s -> s.signature().equals("Stock#validate()"))
+                .findFirst().orElseThrow().id();
+        var described = new Snapshot(stock.id(), stock.hashes(), stock.analysis(),
+                Map.of(id, new Description(id, "proof", "确认库存足够。", "local", "codex", Map.of())));
+        var queries = new Queries(described, null, null, (q, limit) -> List.of());
+        assertEquals(List.of("Stock#检查库存()", "Stock#validate()"), names(queries, "库存", "method"));
+    }
 }

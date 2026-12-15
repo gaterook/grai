@@ -531,4 +531,67 @@ final class JavaAnalyzerTest {
         assertBound(graph, "resolved", "Jobs#helper()", helper);
         assertEquals(named(graph, "Jobs#job().<anonymous>@1#run()").id(), helper.owner());
     }
+
+    @Test void argumentsWithMissingPartsOrSupertypesMakeOverloadsAmbiguous() throws IOException {
+        var file = input("Mixed.java", """
+                class Mixed {
+                    void f(Object[] a) {}
+                    void f(String[] a) {}
+                    void h(Object o) {}
+                    void h(java.util.List<String> l) {}
+                    void g(Object o) {}
+                    void g(Number n) {}
+                    void k(Object o) {}
+                    void k(Runnable r) {}
+                    void run(Missing[] m, java.util.List<Missing> l, Mine mine, Other other) {
+                        f(m);
+                        h(l);
+                        g(mine);
+                        k(other);
+                        g(1);
+                    }
+                }
+                class Mine extends MissingBase {}
+                class Other implements MissingIface {}
+                """);
+        var graph = run(file);
+        for (var expected : List.of(List.of("f(m)", "Mixed#f(java.lang.Object[])", "Mixed#f(java.lang.String[])"),
+                List.of("h(l)", "Mixed#h(java.lang.Object)", "Mixed#h(java.util.List)"),
+                List.of("g(mine)", "Mixed#g(java.lang.Object)", "Mixed#g(java.lang.Number)"),
+                List.of("k(other)", "Mixed#k(java.lang.Object)", "Mixed#k(java.lang.Runnable)"))) {
+            var call = site(graph, file, "CALL", expected.get(0));
+            assertEquals("ambiguous", call.resolution(), expected.get(0));
+            assertNull(call.target(), expected.get(0));
+            assertEquals(List.of(named(graph, expected.get(1)).id(), named(graph, expected.get(2)).id()), call.candidates());
+        }
+        assertBound(graph, "resolved", "Mixed#g(java.lang.Number)", site(graph, file, "CALL", "g(1)"));
+    }
+
+    @Test void classesWithMissingSupertypesBetweenCallAndOuterMethodOnlyInferIt() throws IOException {
+        var file = input("Host.java", """
+                class Host {
+                    void ping(Object o) {}
+                    class Inner extends MissingBase {
+                        void run(Missing m) { ping(m); }
+                    }
+                    class Listener implements MissingListener {
+                        void on(Missing m) { ping(m); }
+                    }
+                    Object make() {
+                        return new MissingTask() { public void go(Missing m) { ping(m); } };
+                    }
+                    class Plain {
+                        void run(Missing m) { ping(m); }
+                    }
+                }
+                """);
+        var graph = run(file);
+        for (var owner : List.of("Host.Inner#run(Missing)", "Host.Listener#on(Missing)",
+                "Host#make().<anonymous>@1#go(Missing)", "Host.Plain#run(Missing)")) {
+            String id = named(graph, owner).id();
+            var call = graph.sites().stream().filter(s -> s.owner().equals(id) && s.name().equals("ping")).findFirst()
+                    .orElseThrow(() -> new AssertionError("Missing ping in " + owner));
+            assertBound(graph, owner.startsWith("Host.Plain") ? "resolved" : "inferred", "Host#ping(java.lang.Object)", call);
+        }
+    }
 }

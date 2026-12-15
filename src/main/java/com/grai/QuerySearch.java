@@ -53,18 +53,48 @@ final class QuerySearch {
     /** Shorter terms must equal an identifier part, and shorter queries never match inside a word. */
     static final int PARTIAL = 3;
 
-    /** The folded identifier parts of a text, joined, with every offset where a part starts or ends. */
+    /** Scripts written without spaces between words. Their text shows no word starts, and one or two
+     * characters often make a whole word, so a term may match at any of their characters. */
+    private static final Set<Character.UnicodeScript> UNSPACED = Set.of(Character.UnicodeScript.HAN,
+            Character.UnicodeScript.HIRAGANA, Character.UnicodeScript.KATAKANA, Character.UnicodeScript.BOPOMOFO,
+            Character.UnicodeScript.THAI, Character.UnicodeScript.LAO, Character.UnicodeScript.KHMER,
+            Character.UnicodeScript.MYANMAR, Character.UnicodeScript.TIBETAN);
+
+    static boolean unspaced(int codePoint) {
+        // No character of these scripts lies below U+02EA, so Latin text skips the table lookup.
+        return codePoint >= 0x02EA && UNSPACED.contains(Character.UnicodeScript.of(codePoint));
+    }
+
+    static boolean unspaced(String text) {
+        return text.codePoints().anyMatch(QuerySearch::unspaced);
+    }
+
+    /** The folded identifier parts of a text, joined, with every offset where a part starts or ends.
+     * Each character of a script written without spaces is a part of its own. */
     record Parts(String joined, BitSet bounds) {
         static Parts of(String text) {
             var joined = new StringBuilder();
             var bounds = new BitSet();
             for (String part : SEPARATOR.split(text)) {
-                if (part.isEmpty()) continue;
-                bounds.set(joined.length());
-                joined.append(fold(part));
-                bounds.set(joined.length());
+                int from = 0;
+                for (int i = 0, next; i < part.length(); i = next) {
+                    int codePoint = part.codePointAt(i);
+                    next = i + Character.charCount(codePoint);
+                    if (!unspaced(codePoint)) continue;
+                    add(joined, bounds, part.substring(from, i));
+                    add(joined, bounds, part.substring(i, next));
+                    from = next;
+                }
+                add(joined, bounds, part.substring(from));
             }
             return new Parts(joined.toString(), bounds);
+        }
+
+        private static void add(StringBuilder joined, BitSet bounds, String part) {
+            if (part.isEmpty()) return;
+            bounds.set(joined.length());
+            joined.append(fold(part));
+            bounds.set(joined.length());
         }
 
         /** True when a part starts with term. A short term must also end the part or precede its final s. */
@@ -128,7 +158,8 @@ final class QuerySearch {
         }
         if (lower.startsWith(query)) return new Hit(symbol, kind, label, call, 4, "prefix", fts);
         String signature = declaration ? fold(label) : lower;
-        boolean words = query.length() >= PARTIAL;
+        // One or two characters can make a whole word in a script written without spaces.
+        boolean words = query.length() >= PARTIAL || unspaced(query);
         if (words && (lower.contains(query) || signature.contains(query))) {
             return new Hit(symbol, kind, label, call, 3, "substring", fts);
         }
