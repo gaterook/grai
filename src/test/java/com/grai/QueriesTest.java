@@ -451,8 +451,13 @@ class QueriesTest {
                 }
                 """)));
         var start = new QueryGraph(plain).resolve("Engine#start()").getFirst();
-        var described = new Snapshot(plain.id(), plain.hashes(), plain.analysis(), Map.of(start.id(),
-                new Description(start.id(), "c".repeat(64), "Starts the engine", "model", "host", Map.of())));
+        var again = new QueryGraph(plain).resolve("Boot#again()").getFirst();
+        Site call = plain.analysis().sites().stream()
+                .filter(s -> again.id().equals(s.owner()) && s.op().equals("CALL")).findFirst().orElseThrow();
+        var described = new Snapshot(plain.id(), plain.hashes(), plain.analysis(), Map.of(
+                start.id(), new Description(start.id(), "c".repeat(64), "Starts the engine", "model", "host", Map.of()),
+                again.id(), new Description(again.id(), "d".repeat(64), "Restarts the engine", "model", "host",
+                        Map.of(QueryGraph.spanKey(call), "Starts it once more"))));
         var rows = enrichedRows(new Queries(described, null, null, null), "impact", "{'symbol':'Engine#start()'}");
         assertEquals(List.of("Boot#main(java.lang.String[])", "Engine#start()", "Boot#again()"),
                 rows.asList().stream().map(r -> r.getAsJsonObject().get("symbol").getAsString()).toList());
@@ -469,12 +474,16 @@ class QueriesTest {
             boolean entry = row.get("symbol").getAsString().startsWith("Boot#main");
             assertEquals(entry, row.has("entry_point"), row::toString);
             assertEquals(entry, row.has("summary"), row::toString);
-            assertEquals(row.get("symbol").getAsString().equals("Engine#start()"), row.has("derived_summary"));
+            assertEquals(!entry, row.has("derived_summary"), row::toString);
         }
         var main = rows.get(0).getAsJsonObject();
         assertTrue(main.get("entry_point").getAsBoolean());
         assertTrue(main.get("summary").getAsString().contains("Declares a Java main method."), main::toString);
         assertEquals("Starts the engine", rows.get(1).getAsJsonObject().get("derived_summary").getAsString());
+        // An explained call keeps its reason on the step, without the provenance.
+        var step = rows.get(2).getAsJsonObject().getAsJsonArray("steps").get(0).getAsJsonObject();
+        assertEquals("Starts it once more", step.get("derived_rationale").getAsString(), step::toString);
+        assertFalse(step.has("provenance"));
         var test = rows("impact", "{'symbol':'oldPath'}").asList().stream().map(r -> r.getAsJsonObject())
                 .filter(r -> r.has("test")).toList();
         assertEquals(List.of("demo.BasketTest#testOldPath()"), test.stream().map(r -> r.get("symbol").getAsString()).toList());
