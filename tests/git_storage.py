@@ -148,7 +148,7 @@ class GitStorage(unittest.TestCase):
         self.assertFalse(list(root.rglob("index.db*")))
         for name in [DB, *SIDECARS, ".grai/db/index.db", ".grai/other.sqlite", ".grai/descriptions.json",
                      ".grai/progress.html", ".grai/conflicts/proposed.md", ".grai/notes/README.md",
-                     ".grai/.grai-tmp-1", ".grai/src/src/.grai-tmp-2", ".grai/src/src/Other.txt"]:
+                     ".grai/descriptions.log", ".grai/.grai-tmp-1", ".grai/src/src/.grai-tmp-2", ".grai/src/src/Other.txt"]:
             file = root / name
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text("Local fixture\n")

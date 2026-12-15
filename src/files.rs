@@ -46,6 +46,49 @@ pub struct Source {
     pub text: String,
     pub test: bool,
 }
+/// How far a replaced file reaches stable storage before its rename.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Durability {
+    /// No flush. A crash may lose it, as it may lose the progress page.
+    View,
+    /// Ordered before every later write, without a flush through the drive
+    /// cache: F_BARRIERFSYNC on macOS and fsync elsewhere.
+    Ordered,
+    /// Flushed through the drive cache: F_FULLFSYNC on macOS. Only the
+    /// database image and the final receipt of a publication need it.
+    Commit,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The flushes of this thread, for tests that count them.
+    pub(crate) static FLUSHES: std::cell::RefCell<Vec<Durability>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn flush(file: &File, durability: Durability) -> Result<()> {
+    #[cfg(test)]
+    FLUSHES.with(|flushes| flushes.borrow_mut().push(durability));
+    match durability {
+        Durability::View => {}
+        Durability::Ordered => {
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::fd::AsRawFd;
+                // SAFETY: the descriptor stays open during the call, and
+                // F_BARRIERFSYNC takes no argument.
+                if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } != -1 {
+                    return Ok(());
+                }
+            }
+            // Filesystems without barriers get a full flush.
+            file.sync_all()?;
+        }
+        Durability::Commit => file.sync_all()?,
+    }
+    Ok(())
+}
+
 // Only read-only graph queries may reuse a scan. Rewalk the directory and
 // re-evaluate the entire policy on every request. Never persist this cache.
 pub(crate) const RECHECK: Duration = Duration::from_secs(30);
@@ -499,14 +542,12 @@ impl Root {
         parent: &File,
         tmp: &str,
         name: &str,
-        durable: bool,
+        durability: Durability,
         prepare: impl FnOnce() -> Result<File>,
     ) -> Result<()> {
         let result = (|| -> Result<()> {
             let file = prepare()?;
-            if durable {
-                file.sync_all()?;
-            }
+            flush(&file, durability)?;
             self.verify()?;
             sys::renameat(parent, tmp, parent, name)?;
             Ok(())
@@ -517,17 +558,23 @@ impl Root {
         result
     }
 
+    /// Replaces a file atomically, ordered before every later write.
     pub fn write(&self, path: &str, bytes: &[u8]) -> Result<()> {
-        self.replace(path, bytes, true)
+        self.replace(path, bytes, Durability::Ordered)
     }
 
     /// Replaces a file atomically without flushing it to stable storage. Use
     /// it only for a view that a crash may lose, such as the progress page.
     pub fn write_view(&self, path: &str, bytes: &[u8]) -> Result<()> {
-        self.replace(path, bytes, false)
+        self.replace(path, bytes, Durability::View)
     }
 
-    fn replace(&self, path: &str, bytes: &[u8], durable: bool) -> Result<()> {
+    /// Replaces a file atomically and flushes it through the drive cache.
+    pub fn commit(&self, path: &str, bytes: &[u8]) -> Result<()> {
+        self.replace(path, bytes, Durability::Commit)
+    }
+
+    pub(crate) fn replace(&self, path: &str, bytes: &[u8], durability: Durability) -> Result<()> {
         self.verify()?;
         let (parent, name) = self.parent(path, true)?;
         let tmp = Self::temp_name();
@@ -537,10 +584,42 @@ impl Root {
             OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::from_raw_mode(0o600),
         )?);
-        self.publish_temp(&parent, &tmp, &name, durable, || {
+        self.publish_temp(&parent, &tmp, &name, durability, || {
             file.write_all(bytes)?;
             Ok(file)
         })
+    }
+
+    /// Writes `bytes` at `offset` of a private log after dropping whatever
+    /// follows `offset`, such as a record of a failed publication. The write
+    /// is ordered before every later one.
+    pub fn append(&self, path: &str, offset: u64, bytes: &[u8]) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        const UNSAFE: &str = "Expected a private single-link description log (0600)";
+        self.verify()?;
+        let (parent, name) = self.parent(path, true)?;
+        let file = match sys::openat(
+            &parent,
+            name.as_str(),
+            OFlags::CREATE | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(rustix::io::Errno::LOOP) => bail!(UNSAFE),
+            Err(e) => return Err(e.into()),
+        };
+        let m = sys::fstat(&file)?;
+        ensure!(
+            sys::FileType::from_raw_mode(m.st_mode) == sys::FileType::RegularFile
+                && m.st_uid == rustix::process::getuid().as_raw()
+                && m.st_nlink == 1
+                && m.st_mode & 0o7777 == 0o600
+                && u64::try_from(m.st_size).is_ok_and(|len| len >= offset),
+            UNSAFE
+        );
+        file.set_len(offset)?;
+        file.write_all_at(bytes, offset)?;
+        flush(&file, Durability::Ordered)
     }
 
     fn check_database_file(file: &File) -> Result<Stamp> {
@@ -581,7 +660,9 @@ impl Root {
     }
 
     /// Replace a complete SQLite image. Never patch the database visible to readers.
-    pub fn write_database(&self, bytes: &[u8]) -> Result<()> {
+    /// `base` holds the verified bytes of the current image and the stamp of
+    /// the read that returned them.
+    pub fn write_database(&self, bytes: &[u8], base: Option<(&[u8], Stamp)>) -> Result<()> {
         const DB: &str = "index.db";
         const FLAGS: OFlags = OFlags::NOFOLLOW
             .union(OFlags::NONBLOCK)
@@ -597,10 +678,12 @@ impl Root {
         );
         let source = match sys::openat(&self.dir, DB, FLAGS | OFlags::RDONLY, Mode::empty()) {
             Ok(fd) => File::from(fd),
-            Err(Errno::NOENT) => return self.write(DB, bytes),
+            Err(Errno::NOENT) => return self.commit(DB, bytes),
             Err(e) => return Err(e.into()),
         };
-        Self::check_database_file(&source)?;
+        let stamp = Self::check_database_file(&source)?;
+        #[cfg(not(target_os = "macos"))]
+        let _ = (stamp, base);
         #[cfg(target_os = "macos")]
         {
             let tmp = Self::temp_name();
@@ -611,7 +694,14 @@ impl Root {
                 sys::CloneFlags::NOOWNERCOPY,
             ) {
                 Ok(()) => {
-                    return self.publish_temp(&self.dir, &tmp, DB, true, || {
+                    // The verified bytes stand for the clone only while a
+                    // precise stamp shows the source unchanged since their
+                    // read, before and after cloning. Otherwise read it back.
+                    let verified = base
+                        .filter(|(_, read)| stamp.precise() && *read == stamp)
+                        .map(|(before, _)| before)
+                        .filter(|_| sys::fstat(&source).is_ok_and(|m| Stamp::of(&m) == stamp));
+                    return self.publish_temp(&self.dir, &tmp, DB, Durability::Commit, || {
                         let clone = File::from(sys::openat(
                             &self.dir,
                             tmp.as_str(),
@@ -623,7 +713,10 @@ impl Root {
                             clone.metadata()?.ino() != source.metadata()?.ino(),
                             "Invalid database clone"
                         );
-                        Self::update_pages(&clone, bytes)?;
+                        match verified {
+                            Some(before) => Self::update_pages_from(&clone, before, bytes)?,
+                            None => Self::update_pages(&clone, bytes)?,
+                        };
                         Ok(clone)
                     });
                 }
@@ -631,7 +724,7 @@ impl Root {
                 Err(e) => return Err(e.into()),
             }
         }
-        self.write(DB, bytes)
+        self.commit(DB, bytes)
     }
 
     #[cfg(any(target_os = "macos", test))]
@@ -651,6 +744,29 @@ impl Root {
             file.read_exact_at(before, offset)?;
             if before != page {
                 file.write_all_at(page, offset)?;
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Writes the pages of `after` that differ from `before`, the known
+    /// content of `file`, without reading the file back.
+    #[cfg(any(target_os = "macos", test))]
+    fn update_pages_from(file: &File, before: &[u8], after: &[u8]) -> Result<usize> {
+        use std::os::unix::fs::FileExt;
+
+        const PAGE: usize = 16 * 1024;
+        let mut changed = 0;
+        if before.len() != after.len() {
+            file.set_len(after.len() as u64)?;
+        }
+        for (i, page) in after.chunks(PAGE).enumerate() {
+            let offset = i * PAGE;
+            // Bytes past the old end, a grown last page included, always differ.
+            let old = before.get(offset..before.len().min(offset + page.len()));
+            if old != Some(page) {
+                file.write_all_at(page, offset as u64)?;
                 changed += 1;
             }
         }
@@ -1149,18 +1265,18 @@ mod tests {
         let dir = private_directory()?;
         let root = Root::new(dir.path())?;
         let original = vec![1; 70_000];
-        root.write_database(&original)?;
+        root.write_database(&original, None)?;
         let path = dir.path().join("index.db");
         let mut reader = File::open(&path)?;
         let mut next = original.clone();
         next[35_000] = 42;
         next.resize(91_003, 2);
-        root.write_database(&next)?;
+        root.write_database(&next, None)?;
         let mut old = Vec::new();
         reader.read_to_end(&mut old)?;
         assert_eq!(old, original);
         assert_eq!(fs::read(&path)?, next);
-        root.write_database(&next[..27_001])?;
+        root.write_database(&next[..27_001], None)?;
         assert_eq!(fs::read(&path)?, &next[..27_001]);
         assert_eq!(path.metadata()?.mode() & 0o777, 0o600);
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
@@ -1175,29 +1291,29 @@ mod tests {
         let original = dir.path().join("other");
         root.write("other", b"untouched")?;
         std::os::unix::fs::symlink(&original, &db)?;
-        assert!(root.write_database(b"x").is_err());
+        assert!(root.write_database(b"x", None).is_err());
         fs::remove_file(&db)?;
         fs::hard_link(&original, &db)?;
-        assert!(root.write_database(b"x").is_err());
+        assert!(root.write_database(b"x", None).is_err());
         assert_eq!(fs::read(&original)?, b"untouched");
         fs::remove_file(&db)?;
         fs::create_dir(&db)?;
-        assert!(root.write_database(b"x").is_err());
+        assert!(root.write_database(b"x", None).is_err());
         fs::remove_dir(&db)?;
-        root.write_database(b"private")?;
+        root.write_database(b"private", None)?;
         fs::set_permissions(&db, fs::Permissions::from_mode(0o644))?;
-        assert!(root.write_database(b"x").is_err());
+        assert!(root.write_database(b"x", None).is_err());
         assert_eq!(fs::read(&db)?, b"private");
         fs::remove_file(&db)?;
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755))?;
-        assert!(root.write_database(b"x").is_err());
+        assert!(root.write_database(b"x", None).is_err());
         let nested = dir.path().join("nested");
         fs::create_dir(&nested)?;
         fs::set_permissions(&nested, fs::Permissions::from_mode(0o700))?;
         let stale = Root::new(&nested)?;
         fs::rename(&nested, dir.path().join("moved"))?;
         fs::create_dir(&nested)?;
-        assert!(stale.write_database(b"x").is_err());
+        assert!(stale.write_database(b"x", None).is_err());
         Ok(())
     }
 
@@ -1205,12 +1321,14 @@ mod tests {
     fn failed_preparation_preserves_database_and_cleans_temporary_file() -> Result<()> {
         let dir = private_directory()?;
         let root = Root::new(dir.path())?;
-        root.write_database(b"original")?;
+        root.write_database(b"original", None)?;
         let temp = Root::temp_name();
         root.write(&temp, b"incomplete")?;
         assert!(
-            root.publish_temp(&root.dir, &temp, "index.db", true, || bail!("interrupted"))
-                .is_err()
+            root.publish_temp(&root.dir, &temp, "index.db", Durability::Commit, || {
+                bail!("interrupted")
+            })
+            .is_err()
         );
         assert_eq!(fs::read(dir.path().join("index.db"))?, b"original");
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
@@ -1429,6 +1547,154 @@ mod tests {
                 .context("Accepted an invalid switch")?;
             assert_eq!(error.to_string(), message);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn page_diffs_write_only_changed_pages_without_reading_the_file() -> Result<()> {
+        let dir = private_directory()?;
+        let path = dir.path().join("image");
+        let mut before = vec![1; 40_000];
+        fs::write(&path, &before)?;
+        // A write-only handle proves that the file is never read.
+        let file = fs::OpenOptions::new().write(true).open(&path)?;
+        let mut after = before.clone();
+        after[20_000] = 2;
+        assert_eq!(Root::update_pages_from(&file, &before, &after)?, 1);
+        assert_eq!(fs::read(&path)?, after);
+        // Growth rewrites the old partial page and adds the new pages.
+        before.clone_from(&after);
+        after.resize(70_000, 3);
+        assert_eq!(Root::update_pages_from(&file, &before, &after)?, 3);
+        assert_eq!(fs::read(&path)?, after);
+        // A shrink truncates and leaves an unchanged last partial page alone.
+        before.clone_from(&after);
+        after.truncate(50_000);
+        assert_eq!(Root::update_pages_from(&file, &before, &after)?, 0);
+        assert_eq!(fs::read(&path)?, after);
+        before.clone_from(&after);
+        after[49_999] = 4;
+        assert_eq!(Root::update_pages_from(&file, &before, &after)?, 1);
+        assert_eq!(fs::read(&path)?, after);
+        assert_eq!(Root::update_pages_from(&file, &after, &[])?, 0);
+        assert_eq!(file.metadata()?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn database_writes_trust_verified_bytes_only_under_their_stamp() -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let dir = private_directory()?;
+        let root = Root::new(dir.path())?;
+        let path = dir.path().join("index.db");
+        root.write_database(&[1; 70_000], None)?;
+        let (stamp, read) = root.query_database(None)?;
+        let read = read.context("Missing image")?;
+        assert!(stamp.precise());
+        let mut next = read.clone();
+        next[40_000] = 2;
+        root.write_database(&next, Some((&read, stamp)))?;
+        assert_eq!(fs::read(&path)?, next);
+        // An edit in place after the read changes the stamp. The clone is then
+        // read back, so the stale page is replaced too.
+        let (stamp, read) = root.query_database(None)?;
+        let read = read.context("Missing image")?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .write_all_at(&[9], 20_000)?;
+        root.write_database(&read, Some((&read, stamp)))?;
+        assert_eq!(fs::read(&path)?, read);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cloning_a_database_keeps_its_stamp() -> Result<()> {
+        let dir = private_directory()?;
+        let root = Root::new(dir.path())?;
+        root.write_database(&[1; 70_000], None)?;
+        let (stamp, _) = root.query_database(None)?;
+        let source = File::open(dir.path().join("index.db"))?;
+        match sys::fclonefileat(&source, &root.dir, "clone", sys::CloneFlags::NOOWNERCOPY) {
+            Err(rustix::io::Errno::NOTSUP | rustix::io::Errno::OPNOTSUPP) => return Ok(()),
+            result => result?,
+        }
+        // Saves rely on this to reuse the verified bytes.
+        assert_eq!(Stamp::of(&sys::fstat(&source)?), stamp);
+        Ok(())
+    }
+
+    #[test]
+    fn every_durability_replaces_a_file_atomically() -> Result<()> {
+        let dir = private_directory()?;
+        let root = Root::new(dir.path())?;
+        let path = dir.path().join("state");
+        root.write("state", b"first")?;
+        FLUSHES.with(|flushes| flushes.borrow_mut().clear());
+        let mut expected = b"first".to_vec();
+        for durability in [Durability::View, Durability::Ordered, Durability::Commit] {
+            let mut reader = File::open(&path)?;
+            let next = format!("{durability:?}").into_bytes();
+            root.replace("state", &next, durability)?;
+            let mut old = Vec::new();
+            reader.read_to_end(&mut old)?;
+            assert_eq!(old, expected);
+            assert_eq!(fs::read(&path)?, next);
+            assert_eq!(path.metadata()?.mode() & 0o777, 0o600);
+            expected = next;
+        }
+        assert_eq!(
+            FLUSHES.with(|flushes| flushes.take()),
+            [Durability::View, Durability::Ordered, Durability::Commit]
+        );
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        // Ordered writes use a barrier on this filesystem instead of a full flush.
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            let file = File::open(&path)?;
+            // SAFETY: the descriptor stays open during the call.
+            assert_ne!(
+                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) },
+                -1
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn appends_drop_a_torn_tail_and_refuse_unsafe_logs() -> Result<()> {
+        let dir = private_directory()?;
+        let root = Root::new(dir.path())?;
+        let log = dir.path().join("log");
+        root.append("log", 0, b"one\n")?;
+        assert_eq!(fs::read(&log)?, b"one\n");
+        assert_eq!(log.metadata()?.mode() & 0o777, 0o600);
+        // A record of a failed publication past the offset is dropped.
+        fs::write(&log, b"one\ntorn")?;
+        root.append("log", 4, b"two\n")?;
+        assert_eq!(fs::read(&log)?, b"one\ntwo\n");
+        let refused = |offset| {
+            let error = root.append("log", offset, b"x\n").err();
+            assert_eq!(
+                error.map(|e| e.to_string()).as_deref(),
+                Some("Expected a private single-link description log (0600)")
+            );
+        };
+        refused(9);
+        let other = dir.path().join("other");
+        fs::hard_link(&log, &other)?;
+        refused(8);
+        fs::remove_file(&other)?;
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o644))?;
+        refused(8);
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&log, &other)?;
+        std::os::unix::fs::symlink(&other, &log)?;
+        refused(8);
+        assert_eq!(fs::read(&other)?, b"one\ntwo\n");
         Ok(())
     }
 }

@@ -34,7 +34,7 @@ Each staged capture uses three locations under the current user's private `~/.gr
 | Path | Contents |
 | --- | --- |
 | `~/.grai/staged/<staged_id>/` | Eligible Java source copies and generated Markdown maps. This is the reported `staged_root`. |
-| `~/.grai/db/<root-id>/` | The reported `database_path` ends in `index.db`. The same directory holds the `descriptions.json` backup. |
+| `~/.grai/db/<root-id>/` | The reported `database_path` ends in `index.db`. The same directory holds the `descriptions.json` and `descriptions.log` backups. |
 | `~/.grai/<root-id>.json` | Integrity receipt for the staged project. |
 
 The staged ID covers the checkout identity, selected source paths and hashes. The root ID identifies the staged directory itself. Use the reported paths to locate each item. Changed source inputs create a new directory and database. Repeated captures with matching inputs reuse the existing snapshot after verification.

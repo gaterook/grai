@@ -187,6 +187,21 @@ def assess(scratch):
     }
 
 
+def current_snapshot(db):
+    """The current graph of a private image, as the Java worker receives it."""
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+        conn.execute("PRAGMA trusted_schema=OFF")
+        return decode_snapshot(conn.execute("SELECT graph FROM snapshots WHERE slot=0").fetchone()[0])
+
+
+def site_counts(snapshot):
+    """Count a snapshot's sites by operation, such as READ, WRITE and CALL, and then by resolution."""
+    counts = {}
+    for site in snapshot["analysis"]["sites"]:
+        counts.setdefault(site["op"], Counter())[site["resolution"]] += 1
+    return counts
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run without Python optimization so all assertions are checked.")

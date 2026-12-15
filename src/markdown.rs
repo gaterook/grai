@@ -2,6 +2,7 @@ use crate::files::{Root, Scan, digest};
 use crate::store::{Receipt, Site, Snapshot, Symbol};
 use anyhow::{Context, Result, ensure};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use unicode_normalization::UnicodeNormalization;
 
@@ -237,16 +238,36 @@ pub fn guard(root: &Root, receipt: &Receipt, path: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn plan(root: &Root, receipt: &Receipt, cards: &Cards) -> Result<(Vec<String>, Vec<String>)> {
-    plan_changes(root, receipt, cards, false)
+pub fn plan(
+    root: &Root,
+    receipt: &Receipt,
+    cards: &Cards,
+    pool: &rayon::ThreadPool,
+) -> Result<(Vec<String>, Vec<String>)> {
+    plan_changes(root, receipt, cards, false, pool)
 }
 
 pub fn batch_plan(
     root: &Root,
     receipt: &Receipt,
     cards: &Cards,
+    pool: &rayon::ThreadPool,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    plan_changes(root, receipt, cards, true)
+    plan_changes(root, receipt, cards, true, pool)
+}
+
+/// The digest of each file at `paths`, or `None` when it is missing, read in
+/// parallel and returned in order.
+fn digests(
+    root: &Root,
+    paths: &[&String],
+    pool: &rayon::ThreadPool,
+) -> Vec<Result<Option<String>>> {
+    pool.install(|| {
+        (paths.par_iter())
+            .map(|p| Ok(root.read(p, MAX_CARD)?.map(digest)))
+            .collect()
+    })
 }
 
 fn plan_changes(
@@ -254,6 +275,7 @@ fn plan_changes(
     receipt: &Receipt,
     cards: &Cards,
     partial: bool,
+    pool: &rayon::ThreadPool,
 ) -> Result<(Vec<String>, Vec<String>)> {
     let mut update = vec![];
     let mut remove = vec![];
@@ -261,17 +283,23 @@ fn plan_changes(
     let mut ordered = cards
         .keys()
         .chain(receipt.outputs.keys())
+        // A held card and its evidence are neither written nor removed.
+        .filter(|p| !held.contains(p.as_str()))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
     ordered.sort_by_key(|p| *p == ROOT_INDEX);
-    for p in ordered {
-        // A held card and its evidence are neither written nor removed.
-        if held.contains(p.as_str()) {
-            continue;
-        }
-        let old = root.read(p, MAX_CARD)?.map(digest);
-        let wanted = cards.get(p).map(digest);
+    // Read and hash in parallel, then decide in order, so the first problem
+    // in that order is the one reported.
+    let found = digests(root, &ordered, pool);
+    let wanted = pool.install(|| {
+        ordered
+            .par_iter()
+            .map(|p| cards.get(*p).map(digest))
+            .collect::<Vec<_>>()
+    });
+    for ((p, old), wanted) in ordered.into_iter().zip(found).zip(wanted) {
+        let old = old?;
         if partial && wanted.is_none() {
             ensure!(
                 old.is_some() && old.as_ref() == receipt.outputs.get(p),
@@ -366,26 +394,33 @@ pub fn stamps(root: &Root, receipt: &Receipt) -> Result<(String, bool)> {
     ))
 }
 
-pub fn check(root: &Root, receipt: &Receipt) -> Result<()> {
+pub fn check(root: &Root, receipt: &Receipt, pool: &rayon::ThreadPool) -> Result<()> {
     ensure!(
         receipt.map_format == MAP_FORMAT,
         "Older map format. Run grai sync to regenerate the shared maps"
     );
-    for (path, expected) in &receipt.outputs {
-        let data = root
-            .read(path, MAX_CARD)?
-            .context("A generated card is missing")?;
+    let paths = receipt.outputs.keys().collect::<Vec<_>>();
+    for ((_, expected), data) in receipt.outputs.iter().zip(digests(root, &paths, pool)) {
+        let data = data?.context("A generated card is missing")?;
         ensure!(
-            digest(&data) == *expected,
+            data == *expected,
             "Map digest mismatch. A generated card has local changes"
         );
     }
     // An unchanged held card passes, so the watcher stays quiet until the
     // card or its evidence changes.
-    for (path, held) in &receipt.held {
-        let evidence = compact::evidence_path(held_source(path));
+    let held = receipt.held.keys().collect::<Vec<_>>();
+    let held_files = pool.install(|| {
+        (held.par_iter())
+            .map(|path| {
+                let evidence = compact::evidence_path(held_source(path));
+                (found(root, path), found(root, &evidence))
+            })
+            .collect::<Vec<_>>()
+    });
+    for ((_, held), (card, evidence)) in receipt.held.iter().zip(held_files) {
         ensure!(
-            found(root, path) == held.card && found(root, &evidence) == held.evidence,
+            card == held.card && evidence == held.evidence,
             "Map digest mismatch. A held card or its evidence changed. Run grai sync"
         );
     }
@@ -570,7 +605,7 @@ mod tests {
         let (second, reliable) = stamps(&root, &receipt)?;
         assert!(reliable);
         assert_ne!(first, second);
-        check(&root, &receipt)?;
+        check(&root, &receipt, &pool())?;
         let other = Receipt {
             db: "other".into(),
             ..receipt.clone()
@@ -579,7 +614,7 @@ mod tests {
         std::fs::remove_file(dir.path().join(cards[1].0))?;
         let (_, reliable) = stamps(&root, &receipt)?;
         assert!(!reliable);
-        assert!(check(&root, &receipt).is_err());
+        assert!(check(&root, &receipt, &pool()).is_err());
         Ok(())
     }
 
@@ -608,9 +643,9 @@ mod tests {
             .map(|p| (p.to_owned(), format!("{p}\n")))
             .collect();
         let only_index = (vec![ROOT_INDEX.to_owned()], vec![]);
-        assert_eq!(plan(&root, &receipt, &cards)?, only_index);
-        assert_eq!(batch_plan(&root, &receipt, &cards)?, only_index);
-        check(&root, &receipt)?;
+        assert_eq!(plan(&root, &receipt, &cards, &pool())?, only_index);
+        assert_eq!(batch_plan(&root, &receipt, &cards, &pool())?, only_index);
+        check(&root, &receipt, &pool())?;
         let report = held_report(&receipt).context("held cards")?;
         assert_eq!(report["count"], 1);
         assert_eq!(report["cards"][0]["reason"], "unverified");
@@ -621,7 +656,7 @@ mod tests {
             format!("Map conflict in {card}: Missing map footer")
         );
         let changed = |root: &Root| {
-            check(root, &receipt)
+            check(root, &receipt, &pool())
                 .unwrap_err()
                 .to_string()
                 .contains("held card")
@@ -679,14 +714,101 @@ mod tests {
         assert!(reliable);
         assert_ne!(first, plain);
         assert_eq!(stamps(&root, &receipt)?.0, first);
-        check(&root, &receipt)?;
+        check(&root, &receipt, &pool())?;
         root.write(proof, b"[]\n")?;
         let (second, reliable) = stamps(&root, &receipt)?;
         assert!(reliable);
         assert_ne!(second, first);
         root.write(card, b"Edited\n")?;
         assert_ne!(stamps(&root, &receipt)?.0, second);
-        assert!(check(&root, &receipt).is_err());
+        assert!(check(&root, &receipt, &pool()).is_err());
+        Ok(())
+    }
+
+    fn pool() -> rayon::ThreadPool {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build();
+        pool.expect("Test thread pool")
+    }
+
+    #[test]
+    fn parallel_plans_keep_their_order_and_report_the_first_conflict() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Root::new(dir.path())?;
+        let paths = (0..40)
+            .map(|i| format!(".grai/src/C{i:02}.java.grai"))
+            .collect::<Vec<_>>();
+        let mut receipt = Receipt {
+            map_format: MAP_FORMAT,
+            ..Receipt::default()
+        };
+        for path in paths.iter().map(String::as_str).chain([ROOT_INDEX]) {
+            let body = format!("{path} old\n");
+            root.write(path, body.as_bytes())?;
+            receipt.outputs.insert(path.into(), digest(body));
+        }
+        // Every fifth card changes, every seventh leaves and one is new.
+        let mut cards = Cards::new();
+        let (mut update, mut remove) = (vec![], vec![]);
+        for (i, path) in paths.iter().enumerate() {
+            if i % 7 == 3 {
+                remove.push(path.clone());
+                continue;
+            }
+            let body = if i % 5 == 0 { "new" } else { "old" };
+            cards.insert(path.clone(), format!("{path} {body}\n"));
+            if i % 5 == 0 {
+                update.push(path.clone());
+            }
+        }
+        let added = ".grai/src/D.java.grai".to_owned();
+        cards.insert(added.clone(), "new\n".into());
+        cards.insert(ROOT_INDEX.into(), "root\n".into());
+        update.push(added);
+        update.push(ROOT_INDEX.into());
+        let pool = pool();
+        assert_eq!(plan(&root, &receipt, &cards, &pool)?, (update, remove));
+        check(&root, &receipt, &pool)?;
+        // A batch writes its own cards and verifies every other one.
+        let batch: Cards = [&paths[0], &paths[5], &ROOT_INDEX.to_owned()]
+            .into_iter()
+            .map(|p| (p.clone(), cards[p].clone()))
+            .collect();
+        let written = vec![paths[0].clone(), paths[5].clone(), ROOT_INDEX.to_owned()];
+        assert_eq!(
+            batch_plan(&root, &receipt, &batch, &pool)?,
+            (written, vec![])
+        );
+        let error = |result: Result<_>| {
+            result
+                .map(|_: (Vec<_>, Vec<_>)| ())
+                .unwrap_err()
+                .to_string()
+        };
+        let unchanged = "Map conflict. An unchanged card is missing or edited. Review local changes and run grai sync";
+        let manual =
+            "Map conflict. Preserve manual edits and move the changed card aside before retrying";
+        let changed = "Map digest mismatch. A generated card has local changes";
+        let unreadable = "Refused unsafe or unreadable project file";
+        let checked = |root: &Root| check(root, &receipt, &pool).unwrap_err().to_string();
+        root.write(&paths[11], b"edited\n")?;
+        std::fs::create_dir(dir.path().join(".grai/src/C20.java.grai.d"))?;
+        std::fs::remove_file(dir.path().join(&paths[20]))?;
+        std::fs::rename(
+            dir.path().join(".grai/src/C20.java.grai.d"),
+            dir.path().join(&paths[20]),
+        )?;
+        // The first problem in path order wins, whichever read ends first.
+        assert_eq!(error(batch_plan(&root, &receipt, &batch, &pool)), unchanged);
+        assert_eq!(error(plan(&root, &receipt, &cards, &pool)), manual);
+        assert_eq!(checked(&root), changed);
+        std::fs::remove_file(dir.path().join(&paths[11]))?;
+        assert_eq!(error(batch_plan(&root, &receipt, &batch, &pool)), unchanged);
+        assert_eq!(checked(&root), "A generated card is missing");
+        // A missing card is written again by a full plan.
+        assert_eq!(error(plan(&root, &receipt, &cards, &pool)), unreadable);
+        std::fs::remove_dir(dir.path().join(&paths[20]))?;
+        let (update, _) = plan(&root, &receipt, &cards, &pool)?;
+        assert!(update.contains(&paths[11]) && update.contains(&paths[20]));
         Ok(())
     }
 }

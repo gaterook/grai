@@ -5,7 +5,7 @@ use crate::{
     files::{Root, Scan, Source, digest},
     markdown,
     progress::Progress,
-    store::{Analysis, Receipt, Snapshot, Store, Trust},
+    store::{Analysis, Published, Receipt, Snapshot, Store, Trust},
     worker::Worker,
 };
 use anyhow::{Context, Result, ensure};
@@ -49,6 +49,8 @@ enum Publication<'a> {
     Batch {
         state: &'a mut Store,
         ids: &'a [&'a str],
+        /// The verified image that `state` decoded and the stamp of its read.
+        base: Option<(&'a [u8], crate::files::Stamp)>,
     },
 }
 
@@ -62,13 +64,22 @@ struct ActiveStore {
     behavior: Option<behavior::Index>,
 }
 
+/// The bytes a save verified and the stamp of their read, the base of the
+/// pages it writes.
+type SaveBase = (crate::files::Stamp, Vec<u8>);
+
 impl ActiveStore {
-    fn verified(previous: Option<Self>, bytes: Vec<u8>, receipt: &Receipt) -> Result<Self> {
+    /// Reads pass the bytes by value, so decoding frees them early.
+    fn verified<D: AsRef<[u8]>>(
+        previous: Option<Self>,
+        bytes: D,
+        receipt: &Receipt,
+    ) -> Result<Self> {
         if let Some(active) = previous
             && active.store.digest == receipt.db
         {
             ensure!(
-                digest(&bytes) == receipt.db,
+                digest(bytes) == receipt.db,
                 "Index changed. Check local state and rebuild"
             );
             ensure!(
@@ -323,7 +334,11 @@ impl Engine {
                 "Unverified database. Review local state and use grai rebuild"
             );
             ensure!(indexed && !stale, "Index missing or stale. Run grai sync");
-            markdown::check(&self.root, receipt.as_ref().context("No index")?)?;
+            markdown::check(
+                &self.root,
+                receipt.as_ref().context("No index")?,
+                &self.pool,
+            )?;
             // The layout check below expects every card published.
             markdown::refuse_held(receipt.as_ref().context("No index")?)?;
         }
@@ -564,7 +579,7 @@ impl Engine {
         }
         self.maps = Some(MapCheck {
             stamps: stamps.map(|(stamps, _)| stamps).unwrap_or_default(),
-            matched: markdown::check(&self.root, receipt).is_ok(),
+            matched: markdown::check(&self.root, receipt, &self.pool).is_ok(),
             at: now,
         });
     }
@@ -607,7 +622,7 @@ impl Engine {
         if !dry_run {
             markdown::preserve_conflicts(&self.root, &receipt, &cards)?;
         }
-        let (writes, drops) = markdown::plan(&self.root, &receipt, &cards)?;
+        let (writes, drops) = markdown::plan(&self.root, &receipt, &cards, &self.pool)?;
         ensure!(
             receipt.map_format == markdown::MAP_FORMAT,
             "Older map format. Run grai sync to regenerate the shared maps"
@@ -738,7 +753,7 @@ impl Engine {
             let mut state = before.context("Missing active snapshot")?;
             let mut restored = false;
             let (update, remove) = if receipt.status_cache.is_some()
-                && markdown::check(&self.root, &receipt).is_ok()
+                && markdown::check(&self.root, &receipt, &self.pool).is_ok()
                 // An explicit sync retries held cards, which covers an upgrade
                 // or a fix that left both files unchanged.
                 && !(approval && !receipt.held.is_empty())
@@ -760,7 +775,7 @@ impl Engine {
                 enrich::fill(&scan, &mut state.current, &pool)?;
                 pool.settle(&scan, &state.current)?;
                 let cards = markdown::cards(&scan, &state.current)?;
-                markdown::plan(&self.root, &receipt, &cards)?
+                markdown::plan(&self.root, &receipt, &cards, &self.pool)?
             };
             if dry_run {
                 let mut result = json!({"dry_run":true,"files":scan.files.len(),"skipped":scan.skipped,"snapshot":state.current.id,
@@ -774,12 +789,12 @@ impl Engine {
                 && !restored
                 && update.is_empty()
                 && remove.is_empty()
-                && state.current_search_format()?
+                && state.current_image()?
                 && (state.current.descriptions.is_empty()
                     || behavior::compatible(&state.conn, &scan)?)
             {
                 let shared = self.root.prepare_maps(approval)?;
-                self.trust.refresh_backup(&receipt, &state.current)?;
+                let backup = self.trust.refresh_backup(&receipt, &state.current)?;
                 // An edit of the description switches changes no source or
                 // map, only the status hint, which the refresh renews.
                 let checksum = |summary: &Value| {
@@ -805,11 +820,13 @@ impl Engine {
                 if watch != receipt.watch
                     || head != receipt.head
                     || status_cache != receipt.status_cache
+                    || backup.is_some()
                 {
                     self.trust.save(&Receipt {
                         watch,
                         head,
                         status_cache,
+                        backup: backup.or_else(|| receipt.backup.clone()),
                         ..receipt.clone()
                     })?;
                 }
@@ -896,7 +913,7 @@ impl Engine {
         };
         if dry_run {
             let cards = markdown::cards(&scan, &current)?;
-            let (writes, remove) = markdown::plan(&self.root, &receipt, &cards)?;
+            let (writes, remove) = markdown::plan(&self.root, &receipt, &cards, &self.pool)?;
             let mut result = json!({"dry_run":true,"files":scan.files.len(),"skipped":scan.skipped,"snapshot":current.id,
                 "scip":current.scip,"would_write":writes,"would_remove":remove,"enrichment":enrich::status(&current, scan.drafting),"graph_cache":graph_cache});
             name_skipped(&mut result, &scan);
@@ -999,9 +1016,17 @@ impl Engine {
         progress: &mut Progress,
     ) -> Result<(usize, usize, bool)> {
         let batch = matches!(&publication, Publication::Batch { .. });
+        let (ids, base) = match &publication {
+            Publication::Batch { ids, base, .. } => (Some(*ids), *base),
+            Publication::Index { .. } => (None, None),
+        };
         let share = matches!(&publication, Publication::Index { share: true, .. });
         progress.stage(3., "Rendering Markdown maps");
-        let (current, old, watch, cards, db, kept) = match publication {
+        // A new image is hashed once. A batch borrows its bytes from the
+        // in-memory database instead of copying them.
+        let owned;
+        let borrowed;
+        let (current, old, watch, cards, db, db_hash, kept) = match publication {
             Publication::Index {
                 current,
                 old,
@@ -1013,33 +1038,45 @@ impl Engine {
             } => {
                 let cards = markdown::cards(scan, current)?;
                 progress.stage(4., "Building the private SQLite index");
+                owned = Store::image(scan, current, old, prior, &self.pool, Some(progress))?;
+                let db_hash = digest(&owned);
                 (
                     current,
                     old,
                     watch,
                     cards,
-                    Store::image(scan, current, old, prior, &self.pool, Some(progress))?,
+                    owned.as_slice(),
+                    db_hash,
                     Some((head, pool)),
                 )
             }
-            Publication::Batch { state, ids } => {
+            Publication::Batch { state, ids, .. } => {
                 let cards = markdown::batch_cards(scan, &state.current, ids)?;
                 progress.stage(4., "Updating the description and search indexes");
-                let db = state.batch_image(scan, ids, &self.pool, Some(progress))?;
+                state.batch_image(scan, ids, &self.pool, Some(progress))?;
+                let Published {
+                    bytes,
+                    current,
+                    previous,
+                    digest: slot,
+                } = state.published()?;
+                let db_hash = digest(&*bytes);
                 // This private copy is reusable only after the entire publication succeeds.
-                state.digest = digest(&db);
+                slot.clone_from(&db_hash);
+                borrowed = bytes;
                 (
-                    &state.current,
-                    state.previous.as_ref(),
+                    current,
+                    previous,
                     receipt.watch,
                     cards,
-                    db,
+                    &*borrowed,
+                    db_hash,
                     None,
                 )
             }
         };
-        let backup = enrich::backup(current)?;
-        let db_hash = digest(&db);
+        // A group save appends its descriptions to the backup log.
+        let (backup, backup_state) = self.trust.plan_backup(receipt, current, ids)?;
         let summary = serde_json::to_value(GraphSummary::new(current, old, scan.drafting))?;
         let checksum = summary_checksum(&db_hash, &current.id, &scan.id, scan.drafting, &summary)?;
         let mut outputs = if batch {
@@ -1057,7 +1094,7 @@ impl Engine {
         let next = Receipt {
             map_format: markdown::MAP_FORMAT,
             status_cache: Some(json!({"checksum":checksum,"summary":summary})),
-            backup: Some(digest(&backup)),
+            backup: Some(backup_state),
             pending: None,
             snapshot: current.id.clone(),
             source_snapshot: (current.id != scan.id).then(|| scan.id.clone()),
@@ -1092,14 +1129,14 @@ impl Engine {
             "Concurrent publication detected. Retry"
         );
         let (update, remove) = if batch {
-            markdown::batch_plan(&self.root, receipt, &cards)?
+            markdown::batch_plan(&self.root, receipt, &cards, &self.pool)?
         } else {
-            markdown::plan(&self.root, receipt, &cards)?
+            markdown::plan(&self.root, receipt, &cards, &self.pool)?
         };
         let shared = self.root.prepare_maps(share)?;
         // Readers refuse a torn publication. An explicitly approved sync can
         // recover a crash on either side of the atomic database replacement.
-        self.trust.save(&Receipt {
+        self.trust.save_pending(&Receipt {
             pending: Some(Box::new(next.clone())),
             ..receipt.clone()
         })?;
@@ -1126,7 +1163,7 @@ impl Engine {
             markdown::guard(&self.root, receipt, p)?;
             self.root.remove_card(p)?;
         }
-        self.trust.publish_data(&db, &backup, batch)?;
+        self.trust.publish_data(db, &backup, base)?;
         if let Some((_, pool)) = kept {
             self.trust.save_pool(pool)?;
         }
@@ -1225,7 +1262,8 @@ impl Engine {
             !write || receipt.map_format == markdown::MAP_FORMAT,
             "Run grai sync before submitting to older maps"
         );
-        let mut active = self.take_store(&receipt)?;
+        // Only a save keeps the verified bytes, to find the pages it changes.
+        let (mut active, base) = self.take_store(&receipt, write && !dry_run)?;
         let state = &mut active.store;
         let scope = self.scope()?;
         if !write {
@@ -1263,7 +1301,13 @@ impl Engine {
             self.publish(
                 &receipt,
                 &scan,
-                Publication::Batch { state, ids: &ids },
+                Publication::Batch {
+                    state,
+                    ids: &ids,
+                    base: base
+                        .as_ref()
+                        .map(|(stamp, bytes)| (bytes.as_slice(), *stamp)),
+                },
                 &mut progress,
             )?
             .0
@@ -1287,13 +1331,23 @@ impl Engine {
 
     // Reopen and authenticate the private image on every use. Only successful
     // reads return it to the cache. Failed or unpublished writes cannot leak.
-    fn take_store(&mut self, receipt: &Receipt) -> Result<ActiveStore> {
+    // With `keep`, the verified bytes return with the stamp of their read.
+    // Otherwise decoding frees them.
+    fn take_store(
+        &mut self,
+        receipt: &Receipt,
+        keep: bool,
+    ) -> Result<(ActiveStore, Option<SaveBase>)> {
         let previous = self.active.take();
-        let bytes = self
+        let (stamp, bytes) = self
             .trust
-            .database()?
+            .stamped_database()?
             .context("Missing private index.db. Analyze the project to recreate it")?;
-        ActiveStore::verified(previous, bytes, receipt)
+        if keep {
+            let active = ActiveStore::verified(previous, &bytes, receipt)?;
+            return Ok((active, Some((stamp, bytes))));
+        }
+        Ok((ActiveStore::verified(previous, bytes, receipt)?, None))
     }
 
     // Only immutable graph reads can reuse verified bytes. Enrichment, status
@@ -1777,6 +1831,52 @@ mod tests {
         assert_eq!(engine.pause(), POLL);
         let hint = engine.refresh_now().unwrap_err();
         assert!(Rejected::marks(&hint), "{hint}");
+        Ok(())
+    }
+
+    #[test]
+    fn reads_free_the_image_while_decoding_and_only_saves_keep_it() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let project = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        for dir in [&project, &home] {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        std::fs::write(project.path().join("A.java"), "class A {}")?;
+        let mut engine = Engine::new(project.path(), 1, false, false)?;
+        engine.trust = Trust::in_home(&engine.root, home.path())?;
+        let scan = engine.root.scan(&engine.pool)?;
+        let graph: Snapshot = serde_json::from_value(json!({
+            "id":scan.id, "hashes":{},
+            "analysis":{"symbols":[],"sites":[],"relations":[],"limitations":[]}
+        }))?;
+        let image = Store::image(&scan, &graph, None, None, &engine.pool, None)?;
+        let backup = crate::store::BackupWrite::Replace(b"{}".to_vec());
+        engine.trust.publish_data(&image, &backup, None)?;
+        let receipt = Receipt {
+            db: digest(&image),
+            snapshot: graph.id.clone(),
+            policy: scan.policy.clone(),
+            ..Receipt::default()
+        };
+        engine.trust.save(&receipt)?;
+        // Each decode records whether it freed the caller's bytes before it
+        // decoded the graphs, so a read never holds the image twice.
+        let decodes = || crate::store::DECODES.with(|freed| freed.take());
+        decodes();
+        Store::read(&engine.trust, &receipt)?;
+        assert_eq!(decodes(), [true]);
+        assert!(engine.status(false)?["indexed"] == true);
+        assert_eq!(decodes(), [true]);
+        engine.query_store(&receipt)?;
+        assert_eq!(decodes(), [true]);
+        let (_, kept) = engine.take_store(&receipt, false)?;
+        assert!(kept.is_none());
+        assert_eq!(decodes(), [true]);
+        // Only a save keeps the verified bytes, as the base of its page diff.
+        let (_, kept) = engine.take_store(&receipt, true)?;
+        assert_eq!(kept.map(|(_, bytes)| bytes), Some(image));
+        assert_eq!(decodes(), [false]);
         Ok(())
     }
 }

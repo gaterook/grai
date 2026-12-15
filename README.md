@@ -172,6 +172,7 @@ After a merge or checkout, run `grai sync` to refresh immediately. It keeps the 
 | --- | --- |
 | `~/.grai/db/<id>/index.db` | SQLite graph, private sentence vectors, lexical FTS5 index, descriptions and at most one previous graph. |
 | `~/.grai/db/<id>/descriptions.json` | Verified description recovery data with source-relative evidence. |
+| `~/.grai/db/<id>/descriptions.log` | Hash-chained description records saved since the last full publication. |
 | `~/.grai/db/<id>/pool.json` | Up to 20,000 descriptions whose code left the current snapshot, keyed by that code's fingerprint. |
 | `~/.grai/<id>.json` | Publication receipt, hashes, watch approval, up to 16 approved sets of exclusions and a digest of the checked-out Git branch. |
 | `~/.grai/cache/graphs/` | Java analyses shared by all checkouts of this user, keyed by content. At most 10 GB. |

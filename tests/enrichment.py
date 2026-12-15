@@ -71,6 +71,7 @@ class Enrichment(unittest.TestCase):
             self.assertEqual(db, self.db)
         self.db = db
         self.backup = db.with_name("descriptions.json")
+        self.log = db.with_name("descriptions.log")
 
     @contextmanager
     def server(self, *, readonly=False, watch=False):
@@ -151,7 +152,7 @@ class Enrichment(unittest.TestCase):
 
     def artifacts(self):
         maps = self.root / ".grai"
-        paths = [self.db, self.backup, self.receipt, *maps.rglob("*.grai"),
+        paths = [self.db, self.backup, self.log, self.receipt, *maps.rglob("*.grai"),
                  *(maps / "evidence").rglob("*.json")]
         return {p: p.read_bytes() for p in paths if p.is_file()}
 
@@ -516,9 +517,13 @@ class Invoice {
             for text in (SUMMARY, REASON):
                 self.assertEqual(card.count(text), 1)
             self.assertNotIn("[derived]", card)
+            status = call("index_status")["enrichment"]
+            self.assertEqual((status["completed"], status["pending"]), (1, 5))
             with closing(sqlite3.connect(self.db)) as db:
-                self.assertEqual(db.execute("SELECT state,count(*) FROM description_jobs GROUP BY state ORDER BY state").fetchall(),
-                                 [("completed", 1), ("pending", 5)])
+                tables = {name for name, in db.execute("SELECT name FROM sqlite_master")}
+                self.assertFalse(tables & {"files", "sites", "candidates", "relations", "description_jobs",
+                                           "callers", "callees"})
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2,))
                 proof, key = db.execute("SELECT evidence,cache_key FROM descriptions").fetchone()
                 self.assertEqual(json.loads(proof)["facts"][0]["lines"], [4])
                 self.assertEqual(len(key), 64)
@@ -546,9 +551,13 @@ class Invoice {
             card = self.card.read_bytes()
             self.assertEqual(self.backup.stat().st_mode & 0o077, 0)
             receipt = json.loads(self.receipt.read_text())
-            self.assertEqual(receipt["backup"], sha256(self.backup.read_bytes()).hexdigest())
+            self.assertEqual(receipt["backup_v2"]["base"], sha256(self.backup.read_bytes()).hexdigest())
             self.assertEqual(receipt["db"], sha256(self.db.read_bytes()).hexdigest())
             self.assertFalse(list(self.root.rglob("descriptions.json")))
+            # The group save appended its description to the log only.
+            self.assertIn(SUMMARY.encode(), self.log.read_bytes())
+            self.assertNotIn(SUMMARY.encode(), self.backup.read_bytes())
+            self.assertFalse(list(self.root.rglob("descriptions.log")))
         self.db.unlink()
         with self.server(readonly=True) as read:
             self.assertFalse(read("index_status")["indexed"])
@@ -581,12 +590,17 @@ class Invoice {
     def test_repair_tampered_backup_only_from_verified_database(self):
         with self.server() as call:
             call("grai_submit", **self.batch(call, TOTAL))
+            record = self.log.read_bytes()
+            self.assertIn(SUMMARY.encode(), record)
+            self.log.write_bytes(record.replace(SUMMARY.encode(), b"Untrusted replacement."))
+        with self.server() as call:
+            # The restart compacts the backup from the verified database.
             saved = self.backup.read_bytes()
+            self.assertIn(SUMMARY.encode(), saved)
+            state = json.loads(self.receipt.read_text())["backup_v2"]
+            self.assertEqual(state, dict(base=sha256(saved).hexdigest()))
             changed = saved.replace(SUMMARY.encode(), b"Untrusted replacement.")
             self.assertNotEqual(changed, saved)
-            self.backup.write_bytes(changed)
-        with self.server() as call:
-            self.assertEqual(self.backup.read_bytes(), saved)
             self.backup.write_bytes(changed)
             self.db.unlink()
             before = self.artifacts()
@@ -782,7 +796,7 @@ class Invoice {
             submitted = call("grai_submit", **batch)
             self.assertEqual(submitted["maps_written"], 2)
             after = self.artifacts()
-            self.assertEqual(before.keys() | {self.evidence}, after.keys())
+            self.assertEqual(before.keys() | {self.evidence, self.log}, after.keys())
             changed = {p for p in before if p.suffix == ".grai" and before[p] != after[p]}
             self.assertEqual(changed, {self.card, mirror / "_index.grai"})
             self.assertNotIn("Top", self.card.read_text())
@@ -1010,6 +1024,42 @@ class Invoice {
             self.assertEqual(default["enrichment"], counts)
             self.assertEqual(override["enrichment"], counts)
             self.assertEqual(counts["pending"], len(default["tasks"]))
+
+    def test_group_saves_append_records_and_sync_compacts(self):
+        due = "Returns the due day."
+        with self.server() as call:
+            base = self.backup.read_bytes()
+            call("grai_submit", **self.batch(call, TOTAL))
+            batch = self.batch(call, DUE)
+            batch["items"][0]["facts"][0]["text"] = due
+            call("grai_submit", **batch)
+            self.assertEqual(self.backup.read_bytes(), base)
+            log = self.log.read_bytes()
+            first, second = log.splitlines(keepends=True)
+            state = json.loads(self.receipt.read_text())["backup_v2"]
+            self.assertEqual(json.loads(first)["prev"], state["base"])
+            self.assertEqual(json.loads(second)["prev"], sha256(first).hexdigest())
+            self.assertEqual((state["log_len"], state["head"]), (len(log), sha256(second).hexdigest()))
+            summaries = [d["summary"] for d in saved_descriptions(self.db, self.receipt).values()]
+            self.assertCountEqual(summaries, [SUMMARY, due])
+            # A full publication starts a new copy that holds both.
+            self.source.with_name("Extra.java").write_text(
+                "package demo; class Extra { void run() { } }\n", encoding="utf-8")
+            call("grai_analyze", path=str(self.root), confirm=True)
+            state = json.loads(self.receipt.read_text())["backup_v2"]
+            self.assertEqual(state, dict(base=sha256(self.backup.read_bytes()).hexdigest()))
+            saved = json.loads(self.backup.read_bytes())["descriptions"]
+            self.assertCountEqual([d["summary"] for d in saved.values()], summaries)
+
+
+def saved_descriptions(db, receipt):
+    """The private description copy, merged with the log records that the receipt pins."""
+    state = json.loads(receipt.read_text())["backup_v2"]
+    descriptions = json.loads(db.with_name("descriptions.json").read_bytes())["descriptions"]
+    log = db.with_name("descriptions.log").read_bytes()[:state["log_len"]] if state.get("log_len") else b""
+    for line in log.splitlines():
+        descriptions.update(json.loads(line)["descriptions"])
+    return descriptions
 
 
 if __name__ == "__main__":

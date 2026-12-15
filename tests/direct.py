@@ -154,7 +154,7 @@ class Direct(unittest.TestCase):
                 status = call("index_status")
                 self.assertEqual("ai_active_ms" in status, remaining > 0)
                 self.assertEqual(status["enrichment"]["completed"], len(seen))
-                self.assertEqual(len(json.loads(self.backup.read_bytes())["descriptions"]), len(seen))
+                self.assertEqual(len(enrichment.saved_descriptions(self.db, self.receipt)), len(seen))
                 with closing(sqlite3.connect(self.db.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
                     self.assertEqual(db.execute("SELECT COUNT(*) FROM descriptions").fetchone()[0], len(seen))
                 self.unchanged_retry(call, packet, remaining)
@@ -214,7 +214,7 @@ class Direct(unittest.TestCase):
             packet = self.packet(call, group)
             call("grai_submit", reject=True, **packet, host="codex", model="gpt-6-luna")
             self.assertEqual(call("grai_submit", **packet)["remaining_groups"], 0)
-            saved, = json.loads(self.backup.read_bytes())["descriptions"].values()
+            saved, = enrichment.saved_descriptions(self.db, self.receipt).values()
             self.assertEqual((saved["host"], saved["model"]), ("claude", "claude-haiku-5-5"))
             self.assertEqual(call("index_status")["enrichment"]["pending"], 5)
             self.assertNotIn("ai_active_ms", call("index_status"))

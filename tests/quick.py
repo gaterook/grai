@@ -150,7 +150,7 @@ class Quick(unittest.TestCase):
         hashes = json.loads(receipt.read_text())
         self.assertEqual(hashes["db"], sha256(db.read_bytes()).hexdigest())
         backup = db.with_name("descriptions.json")
-        self.assertEqual(hashes["backup"], sha256(backup.read_bytes()).hexdigest())
+        self.assertEqual(hashes["backup_v2"], dict(base=sha256(backup.read_bytes()).hexdigest()))
         self.assertFalse(any(self.project.rglob("index.db")))
         self.assertEqual(self.cli("status", cwd=self.project)["database_path"], str(db))
         before = self.files()

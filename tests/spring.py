@@ -7,6 +7,7 @@ to measure a subsequent run. Add --require-resolved for a strict attribution che
 """
 
 import argparse
+from collections import Counter
 from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
@@ -17,6 +18,8 @@ import sqlite3
 import subprocess
 import sys
 from time import perf_counter
+
+from corpus import current_snapshot, site_counts
 
 
 BINARY = Path(__file__).resolve().parents[1] / "target/grai"
@@ -94,11 +97,16 @@ def inspect_index(repo, home, status):
     db = Path(status["database_path"])
     assert db.resolve(strict=True) == db and db.parent.parent == home / ".grai/db" and db.name == "index.db"
     assert not (repo / ".grai/index.db").exists()
+    # The image keeps no lookup tables of sites or files. Count the graph that
+    # the Java worker receives.
+    snapshot = current_snapshot(db)
+    sites = site_counts(snapshot)
+    rows = dict(sum(sites.values(), Counter()))
+    calls = dict(sites.get("CALL", {}))
+    paths = set(snapshot["hashes"])
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
-        rows = dict(conn.execute("SELECT status,COUNT(*) FROM sites GROUP BY status"))
-        calls = dict(conn.execute("SELECT status,COUNT(*) FROM sites WHERE op='CALL' GROUP BY status"))
-        paths = {p for p, in conn.execute("SELECT path FROM files")}
         assert conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0] == status["symbols"]
+    assert snapshot["id"] == status["snapshot"] and len(snapshot["analysis"]["symbols"]) == status["symbols"]
     assert rows == status["resolution"] and sum(rows.values()) == status["sites"]
     assert len(paths) == status["files"] and calls
     maps = repo / ".grai/src"
@@ -111,6 +119,8 @@ def inspect_index(repo, home, status):
 
 def exercise(repo, home, env):
     elapsed = {}
+    # A reused home shows how the analysis changed an earlier private image.
+    earlier = {p: p.stat().st_size for p in home.glob(".grai/db/*/index.db")}
     with server(repo, home, env, elapsed) as (call, version):
         index = call("grai_analyze", confirm=True, path=str(repo))
         handle = index["project_id"]
@@ -122,6 +132,7 @@ def exercise(repo, home, env):
         for field in ("snapshot", "files", "symbols", "sites", "enrichment"):
             assert status[field] == index[field], field
         metrics = inspect_index(repo, home, status)
+        metrics["database_bytes_before"] = earlier.get(Path(status["database_path"]))
         syntax = any(s.startswith("syntax_only_") for s in status["limitations"])
         assert syntax == (status["resolution"].get("resolved", 0) == 0), status["limitations"]
 
