@@ -722,15 +722,17 @@ impl Root {
         // invalidating cursors and outstanding batches. A change to the analysis
         // also needs new IDs: since 0.3.7 calls in a lambda belong to the
         // enclosing declaration, so unchanged sources are analyzed again.
+        // Since 0.3.8 recovered bindings change analysis output; CONTAINS
+        // edges are derived when queried and need no new IDs.
         let bytes = files.iter().map(|f| f.text.len()).sum::<usize>();
         let profile_id = if (bytes > 44_000_000 || files.len() > 6000)
             && crate::worker::heap_mib() >= 8192
         {
-            "0.3.7-xl"
+            "0.3.8-xl"
         } else if (bytes > 20_000_000 || files.len() > 3000) && crate::worker::heap_mib() >= 4096 {
-            "0.3.7-large"
+            "0.3.8-large"
         } else {
-            "0.3.7"
+            "0.3.8"
         };
         let id = digest(serde_json::to_vec(&(
             profile_id, &policy, skipped, &hashes,

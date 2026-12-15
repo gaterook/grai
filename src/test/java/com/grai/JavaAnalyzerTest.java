@@ -283,6 +283,13 @@ final class JavaAnalyzerTest {
         assertTrue(sites.stream().allMatch(s -> s.resolution().equals("inferred")), graph.toString());
         assertEquals(List.of(shop,delivery,shop,delivery,shop,delivery,shop,delivery),
                 sites.stream().map(Site::target).toList());
+        // An implicit constructor refers to its class, as in attributed code, but stays a hint.
+        var created = graph.sites().stream().filter(s -> s.op().equals("CONSTRUCT")).toList();
+        assertEquals(2, created.size());
+        for (var site : created) {
+            assertEquals("inferred", site.resolution());
+            assertEquals(named(graph, "Delivery").id(), site.target());
+        }
     }
 
     @Test void syntheticRecordAccessorIsAnchoredAndDoesNotHideAnExplicitMethod() throws IOException {
@@ -351,5 +358,177 @@ final class JavaAnalyzerTest {
         assertTrue(named(graph,"SomeTest#sample()").test());
         assertTrue(named(graph,"More.Nested#method()").startByte()>0);
         assertEquals("inferred",call(graph,"f").resolution());
+    }
+
+    /** The site of an op in one input file whose bytes spell text. */
+    private static Site site(Analysis graph, Source file, String op, String text) {
+        var owners = graph.symbols().stream().filter(s -> s.file().equals(file.path())).map(Symbol::id).toList();
+        return graph.sites().stream().filter(s -> s.op().equals(op) && owners.contains(s.owner())
+                        && slice(file.text(), s.startByte(), s.endByte()).equals(text)).findFirst()
+                .orElseThrow(() -> new AssertionError("Missing " + op + " " + text + " from " + graph));
+    }
+
+    private static void assertBound(Analysis graph, String resolution, String signature, Site site) {
+        assertEquals(resolution, site.resolution(), graph::toString);
+        assertEquals(named(graph, signature).id(), site.target());
+        assertEquals(List.of(site.target()), site.candidates());
+    }
+
+    @Test void argumentDiagnosticsKeepJavacBinding() throws IOException {
+        var order = input("Order.java", """
+                class Order {
+                    void place(Object items) {}
+                    void each(Runnable action) {}
+                    void run(Request r) {
+                        place(r.getItems());
+                        each(() -> { Missing x = null; });
+                    }
+                }
+                class Request {}
+                """);
+        var service = input("Service.java", """
+                class Service {
+                    void save(String name) {}
+                    void store(Data d) { save(d.getName()); }
+                }
+                class Data { private String name; }
+                """);
+        var graph = run(order, service);
+        assertTrue(graph.limitations().contains("java_attribution_errors"));
+        assertBound(graph, "resolved", "Order#place(java.lang.Object)", site(graph, order, "CALL", "place(r.getItems())"));
+        assertBound(graph, "resolved", "Order#each(java.lang.Runnable)",
+                site(graph, order, "CALL", "each(() -> { Missing x = null; })"));
+        assertBound(graph, "resolved", "Service#save(java.lang.String)", site(graph, service, "CALL", "save(d.getName())"));
+        for (var inner : List.of(site(graph, order, "CALL", "r.getItems()"), site(graph, service, "CALL", "d.getName()"))) {
+            assertEquals("unresolved", inner.resolution());
+            assertNull(inner.target());
+        }
+    }
+
+    @Test void erroneousParameterTypesKeepAUniqueTarget() throws IOException {
+        var file = input("A.java", """
+                class A {
+                    A(Missing m, int n) {}
+                    A() { this(null, 1); }
+                    void handle(Missing m, int n) {}
+                    void log(String... parts) {}
+                    void run(Missing m) {
+                        handle(null, 1);
+                        new A(null, 1);
+                        log(m.v(), "x");
+                    }
+                }
+                """);
+        var graph = run(file);
+        assertBound(graph, "resolved", "A#handle(Missing,int)", site(graph, file, "CALL", "handle(null, 1)"));
+        assertBound(graph, "resolved", "A#A(Missing,int)", site(graph, file, "CONSTRUCT", "new A(null, 1)"));
+        assertBound(graph, "resolved", "A#A(Missing,int)", site(graph, file, "CONSTRUCT", "this(null, 1)"));
+        assertBound(graph, "resolved", "A#log(java.lang.String[])", site(graph, file, "CALL", "log(m.v(), \"x\")"));
+    }
+
+    @Test void erroneousArgumentsMakeOverloadsAmbiguous() throws IOException {
+        var file = input("Use.java", """
+                class Use {
+                    void f(String s) {}
+                    void f(Integer i) {}
+                    void run(Missing m) {
+                        f(m.value());
+                        Util.parse(m.v());
+                    }
+                }
+                class Util {
+                    static void parse(Object o) {}
+                    static void parse(Object o, int radix) {}
+                }
+                """);
+        var graph = run(file);
+        var call = site(graph, file, "CALL", "f(m.value())");
+        assertEquals("ambiguous", call.resolution(), graph::toString);
+        assertNull(call.target());
+        assertEquals(List.of(named(graph, "Use#f(java.lang.String)").id(), named(graph, "Use#f(java.lang.Integer)").id()),
+                call.candidates());
+        assertBound(graph, "resolved", "Util#parse(java.lang.Object)", site(graph, file, "CALL", "Util.parse(m.v())"));
+    }
+
+    @Test void incompleteSupertypeOnlyInfersAnUncertainBinding() throws IOException {
+        var file = input("Child.java", """
+                class Child extends MissingBase {
+                    void g(Object o) {}
+                    void run(Missing m) {
+                        g(m);
+                        g("x");
+                    }
+                }
+                """);
+        var graph = run(file);
+        assertBound(graph, "inferred", "Child#g(java.lang.Object)", site(graph, file, "CALL", "g(m)"));
+        assertBound(graph, "resolved", "Child#g(java.lang.Object)", site(graph, file, "CALL", "g(\"x\")"));
+    }
+
+    @Test void headDiagnosticsStillRejectTheBinding() throws IOException {
+        var file = input("Head.java", """
+                class Head {
+                    Head self(Object o) { return this; }
+                    void go() {}
+                    void run() {
+                        self(undefined).go();
+                        nothing(1);
+                        missing.run(1);
+                    }
+                }
+                """);
+        var graph = run(file);
+        assertBound(graph, "resolved", "Head#self(java.lang.Object)", site(graph, file, "CALL", "self(undefined)"));
+        for (var call : List.of("self(undefined).go()", "nothing(1)", "missing.run(1)")) {
+            var site = site(graph, file, "CALL", call);
+            assertEquals("unresolved", site.resolution(), call);
+            assertNull(site.target(), call);
+        }
+    }
+
+    @Test void unqualifiedCallsFollowTheEnclosingClassRule() throws IOException {
+        var single = input("Outer.java", """
+                class Outer {
+                    void ping(Object o) {}
+                    class Inner {
+                        void run(Missing m) { ping(m); }
+                    }
+                }
+                """);
+        var overloaded = input("Pair.java", """
+                class Pair {
+                    void ping(String s) {}
+                    void ping(Integer i) {}
+                    class Inner {
+                        void run(Missing m) { ping(m.v()); }
+                    }
+                }
+                """);
+        var graph = run(single, overloaded);
+        assertBound(graph, "resolved", "Outer#ping(java.lang.Object)", site(graph, single, "CALL", "ping(m)"));
+        var ambiguous = site(graph, overloaded, "CALL", "ping(m.v())");
+        assertEquals("ambiguous", ambiguous.resolution(), graph::toString);
+        assertNull(ambiguous.target());
+        assertEquals(List.of(named(graph, "Pair#ping(java.lang.String)").id(), named(graph, "Pair#ping(java.lang.Integer)").id()),
+                ambiguous.candidates());
+    }
+
+    @Test void anonymousClassBodyErrorsDoNotHideItsConstruction() throws IOException {
+        var file = input("Jobs.java", """
+                class Jobs {
+                    static void helper() {}
+                    Runnable job() {
+                        return new Runnable() { public void run() { Missing x = null; helper(); } };
+                    }
+                }
+                """);
+        var graph = run(file);
+        var created = graph.sites().stream().filter(s -> s.op().equals("CONSTRUCT")).findFirst().orElseThrow();
+        assertTrue(slice(file.text(), created.startByte(), created.endByte()).startsWith("new Runnable()"));
+        assertBound(graph, "resolved", "Jobs#job().<anonymous>@1", created);
+        assertEquals(named(graph, "Jobs#job()").id(), created.owner());
+        var helper = call(graph, "helper");
+        assertBound(graph, "resolved", "Jobs#helper()", helper);
+        assertEquals(named(graph, "Jobs#job().<anonymous>@1#run()").id(), helper.owner());
     }
 }
