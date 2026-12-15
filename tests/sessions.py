@@ -90,12 +90,22 @@ class Sessions(unittest.TestCase):
             self.assertNotIn("grai_analyze", tools)
             self.assertNotIn("grai_close", tools)
             self.assertNotIn("prompts", hello["capabilities"])
+            # A fixed server submits full batches. It has no direct runs or allowance.
+            self.assertIn("submit one reviewed full batch", hello["instructions"])
+            for text in ("next_assignment", "budget"):
+                self.assertNotIn(text, hello["instructions"])
         else:
             self.assertIn("grai_analyze", tools)
             self.assertIn("prompts", hello["capabilities"])
             self.assertEqual(["grai_analyze","grai_enrich"], [item["name"] for item in rpc("prompts/list", {})["prompts"]])
             prompt = rpc("prompts/get", {"name": "grai_analyze"})
             self.assertIn("grai_analyze", prompt["messages"][0]["content"]["text"])
+            # Both prompts carry the model policy, the approval rule and every worker step.
+            for name in ("grai_analyze", "grai_enrich"):
+                text = rpc("prompts/get", {"name": name})["messages"][0]["content"]["text"]
+                for step in ("claude-haiku-5-5", "approval_required", "next_assignment", "end_batch", "full batch"):
+                    self.assertIn(step, text, name)
+            self.assertNotIn("next_assignment", hello["instructions"])
             for key in SCOPED:
                 self.assertIn("project_id", tools[key]["inputSchema"]["required"], key)
             # A notification cannot bind a project or authorize a write.

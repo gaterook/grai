@@ -12,7 +12,7 @@ Install GRAI for this IDE and my CLI using the grai-install skill from https://g
 
 The [installer skill](.agents/skills/grai-install/SKILL.md) works from any directory. It builds a pinned revision, installs `~/.local/bin/grai` and checks the local MCP server. In Codex it also registers and verifies the plugin for your user. Claude Desktop requires a final extension approval in Settings. See [prerequisites and other clients](INSTALL.md). An existing installation requires an explicit upgrade request. Stop older GRAI watchers before switching.
 
-In a fresh Codex chat inside a Java repository, run **`$grai:analyze`**. Use **`$grai:analyze structure only`** for a local graph without sending excerpts for descriptions. Repeat with another repository path to open up to five independent local databases in one server.
+In a fresh Codex chat inside a Java repository, run **`$grai:analyze`**. Use **`$grai:analyze structure only`** for a local graph without sending source to the assistant's model. Repeat with another repository path to open up to five independent local databases in one server.
 
 From a terminal with `~/.local/bin` on `PATH`, try the following commands.
 
@@ -53,7 +53,7 @@ Open a Codex chat in a Java repository and send **`$grai:analyze`**. Verify the 
 | --- | --- |
 | `$grai:projects` | List open repositories, watch states and description queues. |
 | `$grai:setup` | Check the active folder, watch state and pending descriptions. |
-| `$grai:analyze` | Choose a checkout if needed, index it with five local workers, then use this Codex session to describe pending Java types, methods and significant calls. |
+| `$grai:analyze` | Choose a checkout if needed, index it with five local workers and report an estimate, then use this Codex session to describe up to 100 pending Java types, methods and significant calls before asking for more. |
 | `$grai:analyze /absolute/path/to/project` | Select that exact directory, including a single module or a project outside Git. |
 | `$grai:analyze structure only` | Build the graph and maps without generating descriptions. |
 | `$grai:enrich` | Resume pending descriptions after edits, interruption or a session limit. |
@@ -61,11 +61,11 @@ Open a Codex chat in a Java repository and send **`$grai:analyze`**. Verify the 
 | `$grai:explore Which tests call this method? Cite files and lines.` | Follow the graph and inspect source evidence. |
 | `$grai:analyze Close the active project.` | Stop watching in this server and keep the maps on disk. |
 
-**In Claude**, ask “Run `grai_analyze` for the current Git repository. Then use `grai_tasks` and `grai_submit` in this conversation to describe pending declarations and calls.” If there is no workspace, supply a path or ask for the macOS folder picker. Ask for `index_status` to see progress and `grai_close` to disconnect.
+**In Claude**, ask “Run `grai_analyze` for the current Git repository. Then use `grai_tasks` and `grai_submit` in this conversation to describe pending declarations and calls.” GRAI describes at most 100 declarations in the first run. The assistant then reports the estimate and asks you before describing more. If there is no workspace, supply a path or ask for the macOS folder picker. Ask for `index_status` to see progress and `grai_close` to disconnect.
 
 ### Follow progress
 
-The MCP app shows two indicators. Code analysis reports scanning, compiler work, SQLite preparation and publication. AI coverage counts only verified descriptions saved by the assistant, with pending tasks and explained calls shown separately. On [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) clients, analysis opens a progress view. A small spinner marks the active stage. An unfinished queue, a status refresh and a running file watcher do not indicate active analysis. Neither `index_status` nor `grai_submit` opens another view. If the host supports widget tool calls, the visible view checks the selected project every 12 seconds while descriptions remain pending. It pauses after 30 minutes without progress. Use **Refresh** to resume. Other clients can use the private page below. Hosts that send a progress token also receive stage notifications during each write.
+The MCP app shows two indicators. Code analysis reports scanning, compiler work, SQLite preparation and publication. AI coverage counts only verified descriptions saved by the assistant, with pending tasks, opted-out declarations and explained calls shown separately. On [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) clients, analysis opens a progress view. A small spinner marks the active stage. An unfinished queue, a status refresh and a running file watcher do not indicate active analysis. Neither `index_status` nor `grai_submit` opens another view. If the host supports widget tool calls, the visible view checks the selected project every 12 seconds while descriptions remain pending. It pauses after 30 minutes without progress. Use **Refresh** to resume. Other clients can use the private page below. Hosts that send a progress token also receive stage notifications during each write.
 
 For a browser view, run `grai progress --text` in the repository or `grai progress /absolute/path --text` for an explicit directory. Open the printed HTML file after indexing starts. This private page refreshes from disk while work is pending. It requires no local port. Check the update time and use `index_status` to verify freshness. A waiting queue consumes no model time.
 
@@ -73,11 +73,13 @@ For a measured run on 9,238 indexed Java files from Spring Framework, see [large
 
 ### What uses your subscription
 
-Local indexing makes no remote model requests. The Codex analysis skill continues with [enrichment](ENRICHMENT.md) unless you request structure only. A direct run on a shared interactive MCP session assigns one pending Java file to each of up to five workers. The same worker reads the entire file in order, in parts of up to 3,000 lines and 32 KiB. It saves descriptions in groups of up to 25 declarations. A file with a single line over 32 KiB is listed in `files_skipped` and stays pending. The coordinator receives counts only. Completed groups survive interruptions. Use `$grai:enrich` to resume pending work.
+Local indexing makes no remote model requests. The Codex analysis skill continues with a first [enrichment](ENRICHMENT.md) run of at most 100 declarations unless you request structure only. A direct run on a shared interactive MCP session assigns one pending Java file to each of up to five workers. The same worker reads the entire file in order, in parts of up to 3,000 lines and 32 KiB. It saves descriptions in groups of up to 25 declarations. A file with a single line over 32 KiB is listed in `files_skipped` and stays pending. The coordinator receives counts only. Completed groups survive interruptions. Use `$grai:enrich` to resume pending work.
 
-**Sharing source with the host.** A direct file assignment can send the whole eligible file to the host model, including comments and code outside a selected symbol. Exclude private files before indexing. The host's usage limits and data policies apply. Workers use the newest stable small model the host offers in the selected family, starting with Codex `gpt-6-luna` or Claude `claude-haiku-5-5`. When the host cannot confirm a suitable model, the queue stays pending. MCP checks the declared family and minimum generation. The host controls the actual model.
+**Sharing source with the host.** Direct file assignments send whole Java files, comments included, to the host model, together with code outside the pending declarations. Exclude private files before indexing. The host's usage limits and data policies apply. Workers use the newest stable small model the host offers in the selected family, starting with Codex `gpt-6-luna` or Claude `claude-haiku-5-5`. When the host cannot confirm a suitable model, the queue stays pending. MCP checks the declared family and minimum generation. The host controls the actual model.
 
-Check `index_status.enrichment` for eligible, completed and pending declarations and saved link explanations. A watcher can invalidate descriptions when evidence changes. It cannot initiate another model turn. Resume in chat when ready. Use generated text as a search aid. Verify important claims against source, especially statements about runtime behavior.
+**Estimate and approval.** Every analysis and refresh result reports `estimate` for the pending descriptions: `declarations`, `files`, `source_bytes` and `token_range`, a rough range of host tokens. The formula reads each file with pending declarations once. It adds 2,560 bytes per file for the worker rules and the read envelope and 1,536 bytes per declaration for task metadata and the written description, at 2 to 5 bytes per token. It excludes host prompts, tool definitions, reasoning and retries, so real usage can be several times higher. It is a formula, not a measurement. The first run of each approved selection assigns at most 100 declarations. Then `grai_tasks` returns `approval_required` with a fresh estimate, and the assistant asks you: all, a smaller count or stop. It repeats the request once with your count as `budget`. Assigned declarations count even when a run is cancelled or an edit releases them. A new approved selection starts again at 100. Previews and CLI `describe` are not limited.
+
+Check `index_status.enrichment` for completed and pending declarations, the `opted_out` declarations that the [description switches](#scope-and-privacy) leave undescribed, and saved link explanations. `eligible` is completed plus pending. A watcher can invalidate descriptions when evidence changes. It cannot initiate another model turn. Resume in chat when ready. Use generated text as a search aid. Verify important claims against source, especially statements about runtime behavior.
 
 ## Find the code to change
 
@@ -135,7 +137,7 @@ Use `grai --repo /absolute/project COMMAND` or run a project command in the inte
 | `locate QUERY` | Use `--mode behavior` with optional repeatable `--alternative TEXT` for prose, `--mode code` for technical clues or `auto` for both. Rank edit locations with call context, related tests and source evidence. Use `--no-tests` to exclude tests. |
 | `search QUERY` | Look up code using the verified local index. |
 | `mcp` | Start a multi-project stdio server. Add `--no-watch` for manual updates. |
-| `estimate` | Inventory saved sources, skipped files, bytes and a rough raw token range. The estimate excludes prompts, responses and retries. |
+| `estimate` | Inventory saved sources, skipped files, bytes, a rough raw token range and `descriptions`, the estimate for pending descriptions. Both exclude host prompts, tool definitions, reasoning and retries. |
 | `init` or `index --structure` | Index saved Java files and create missing defaults. A [verified SCIP import](SCIP.md) can supply additional static bindings. |
 | `sync [paths...]` | Refresh the working tree. Relative paths are hints. Resolution includes other files whose bindings may change. Keeps a stored watch approval. |
 | `sync --staged [paths...]` | Inspect the Git index separately and return a [private staged snapshot](STAGED.md) with its own sources and maps. |
@@ -143,7 +145,7 @@ Use `grai --repo /absolute/project COMMAND` or run a project command in the inte
 | `unwatch` | Revoke the stored watch approval. Connected servers stop automatic refreshes until a new approved selection. |
 | `progress [path]` | Print the location of the private, auto-refreshing progress page without scanning the project. |
 | `status` or `check` | Inspect freshness, changes and coverage. `check` also requires a verified current database and checks each expected map against its receipt. |
-| `describe` | Preview pending tasks. Filter by `--file` or `--symbol` and request 1–25 items with `--limit`. |
+| `describe` | Preview pending tasks. Filter by `--file` or `--symbol` and request 1–25 items with `--limit`. `--tests` and `--bodyless` with `true` or `false` override the description switches for one preview. |
 | `describe --submit` | Read one reviewed [JSON batch](ENRICHMENT.md) from stdin. GRAI never makes a billable model call and cannot meter or cap your host subscription. |
 | `export --markdown` | Recreate missing maps from a current verified graph. |
 | `rebuild` | Reanalyze locally, dropping the previous graph and imported bindings. Revalidate descriptions present in source maps. Preserve local edits before recovery. |
@@ -192,7 +194,7 @@ Set the editor to Markdown for `*.grai`. Each source path follows `.grai/src/` i
 | `.grai/src/src/main/java/shop/Basket.java.grai` | Markdown for `src/main/java/shop/Basket.java`, including types, explicit methods, constructors and explained calls. |
 | `.grai/evidence/src/main/java/shop/Basket.java.json` | Claim hashes, citations and provenance for the enriched card, one line per declaration. Keep this file with its matching Markdown in Git. |
 | `.grai/index/src/main/java/shop/_index.grai` | Directory navigation outside the source mirror. |
-| `.grai/config.yaml` | Project scope and preferred description language. |
+| `.grai/config.yaml` | Project scope, preferred description language and which declarations are offered for descriptions. |
 | `.grai/.gitignore`, `.grai/.gitattributes` | Share the project profile and per-source Markdown with LF line endings. Exclude local data, conflict copies, temporary files and navigation indexes. |
 | `.grai/write.lock` | Local writer lock. |
 
@@ -234,7 +236,11 @@ include: ["src/main/java/**", "src/test/java/**"]
 exclude: ["**/private/**"]
 descriptions:
   language: en
+  tests: true
+  bodyless: false
 ```
+
+The description switches choose which pending declarations are offered. `tests: false` stops offering test declarations. `bodyless: true` also offers interface, abstract and native methods and annotation elements, whose descriptions can cite only their signature. The switches need no new approval, keep the graph cache and leave saved descriptions and maps unchanged. `index_status.enrichment.opted_out` counts the declarations they leave undescribed. `grai_tasks` accepts `tests` and `bodyless` to override them for one request, and a request with `ids` or `symbol` ignores them. The root map's coverage line follows a change at the next publication.
 
 Project settings cannot grant write access, enable build execution or authorize network requests. The default uses Git sharing. An explicit `markdown: {tracking: local}` preserves a private project setup. Existing tracked paths remain tracked until you change them in Git. Review tracked paths before sharing. The generated graph and descriptions can contain private information. Per-project receipts under `~/.grai/` bind approvals and digests to the local directory identity. Keep this user-owned directory private with mode `0700`. A copied index cannot grant itself approval.
 
@@ -263,7 +269,7 @@ For automatic selection, pass the chat's physical working directory in `workspac
 | `grai_analyze` | `{"confirm":true,"workspace":"/absolute/repo/module"}` | Select the enclosing Git checkout or return both worktree choices before any writes. Replace `workspace` with `path` for an exact directory or `choose_folder:true` for the picker. |
 | `grai_close` | `{"project_id":"<current ID>"}` | Disconnect and leave maps intact |
 | `grai_index` | `{"confirm":true}` | Refresh the selected project |
-| `grai_tasks` | `{"limit":5}` for a preview or [direct worker assignments](ENRICHMENT.md#direct-worker-assignments) | Preview evidence, dispatch a bounded run or read an assigned group |
+| `grai_tasks` | `{"limit":5}` for a preview or [direct worker assignments](ENRICHMENT.md#direct-worker-assignments) | Preview evidence, dispatch a bounded run or read an assigned group. Once a selection's allowance is spent, a dispatch returns `approval_required` with an estimate. |
 | `grai_submit` | One direct worker group or [reviewed batch](ENRICHMENT.md) | Verify and publish all items in the group, then return counts and an optional continuation |
 | `locate` | `{"mode":"behavior","query":"Reject excessive orders","alternatives":["Refuse orders above available stock"],"limit":3}` | Ranked edit candidates, match reasons, call context, tests and source identifiers |
 | `search` | `{"query":"checkout","include_neighbors":true}` | Ranked lexical matches and the evidence for each match |

@@ -212,6 +212,7 @@ final class JavaScan extends TreePathScanner<Void, Symbol> {
         var facts = new LinkedHashSet<String>();
         if (!marker.isEmpty()) facts.add("Annotated with " + marker + ".");
         if (main) facts.add("Declares a Java main method.");
+        // The descriptions.bodyless switch in enrich.rs matches this fixed fact. Keep its wording.
         if (body == null) facts.add("Declares a method without a body.");
         else if (body.getStatements().isEmpty()) facts.add("Has an empty body.");
         else {

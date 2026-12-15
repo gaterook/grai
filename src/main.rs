@@ -158,10 +158,16 @@ enum Action {
         file: Option<String>,
         #[arg(long)]
         symbol: Option<String>,
-        #[arg(long, conflicts_with_all=["file","symbol","limit"])]
+        #[arg(long, conflicts_with_all=["file","symbol","limit","tests","bodyless"])]
         submit: bool,
         #[arg(long, requires = "submit")]
         dry_run: bool,
+        /// Offer test declarations. Defaults to descriptions.tests.
+        #[arg(long)]
+        tests: Option<bool>,
+        /// Offer body-less methods. Defaults to descriptions.bodyless.
+        #[arg(long)]
+        bodyless: Option<bool>,
     },
     /// Run reproducible isolated Java controls.
     Eval {
@@ -358,10 +364,19 @@ fn run() -> Result<()> {
             let bytes = report["source_bytes"].as_u64().unwrap_or_default();
             let total = report["files"].as_u64().unwrap_or_default()
                 + report["skipped"].as_u64().unwrap_or_default();
+            // Whole files with pending declarations, read once by direct workers.
+            let current = report["indexed"] == true
+                && report["stale"] == false
+                && report["policy_changed"] == false;
+            let descriptions = if current {
+                e.tasks(&json!({}), enrich::Tasks::Estimate)?["estimate"].take()
+            } else {
+                Value::Null
+            };
             report["estimate"] = json!({"skip_fraction":report["skipped"].as_f64().unwrap_or_default()/total.max(1) as f64,
                 "grai_spend_usd":[0,0],"host_usage":"unmetered_by_grai","raw_source_token_range":[bytes/5,bytes.div_ceil(2)],
-                "assumptions":"2 to 5 bytes per token for one raw pass. Excludes repeated excerpts, prompts, outputs and retries.",
-                "pending_batches_min_at_five":if report["stale"]==false {report["enrichment"]["pending"].as_u64().map(|n|n.div_ceil(5))}else{None}});
+                "assumptions":"2 to 5 bytes per token. raw_source_token_range reads every indexed file once. descriptions reads each file with pending declarations once and adds writing rules per file and metadata and output per declaration. Both exclude host prompts, tool definitions, reasoning and retries.",
+                "descriptions":descriptions});
             report
         }
         Action::Describe {
@@ -370,6 +385,8 @@ fn run() -> Result<()> {
             symbol,
             submit,
             dry_run,
+            tests,
+            bodyless,
         } => {
             if submit {
                 let mut bytes = Vec::new();
@@ -384,6 +401,12 @@ fn run() -> Result<()> {
                 }
                 if let Some(s) = symbol {
                     args["symbol"] = json!(s)
+                }
+                if let Some(t) = tests {
+                    args["tests"] = json!(t)
+                }
+                if let Some(b) = bodyless {
+                    args["bodyless"] = json!(b)
                 }
                 e.call("grai_tasks", &args)?
             }
@@ -649,6 +672,8 @@ fn main() {
                 "use plain ",
                 "expected host ",
                 "submit 1 to",
+                "expected descriptions.",
+                "expected boolean ",
             ]
             .iter()
             .any(|p| reason.starts_with(p))

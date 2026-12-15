@@ -120,7 +120,7 @@ impl Progress {
             return result;
         }
         let coverage = &result["enrichment"];
-        for key in ["completed", "eligible", "pending", "links"] {
+        for key in ["completed", "eligible", "pending", "links", "opted_out"] {
             self.data["enrichment"][key] = json!(coverage[key].as_u64());
         }
         self.data["syntax_only"] = json!(result["limitations"].as_array().is_some_and(|v| {

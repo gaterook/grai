@@ -114,7 +114,8 @@ function render(data) {
     count('saved', saved.completed, 'of ' + num(saved.eligible) + ' saved');
     el('coverage').max = Math.max(1, saved.eligible);
     el('coverage').value = saved.completed;
-    text('notes', num(saved.pending) + ' pending · ' + num(saved.links) + ' call explanations');
+    text('notes', num(saved.pending) + ' pending · ' +
+      (saved.opted_out > 0 ? num(saved.opted_out) + ' opted out · ' : '') + num(saved.links) + ' call explanations');
   } else {
     text('ratio', data.batch ? 'Saving' : '—');
     text('saved', '—');

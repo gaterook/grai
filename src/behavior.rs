@@ -206,6 +206,7 @@ pub(crate) struct Index {
     vectors: usize,
     unique: Vec<Vector>,
     enabled: bool,
+    drafting: enrich::Drafting,
 }
 
 fn opening(text: &str, language: &str) -> Option<String> {
@@ -301,10 +302,11 @@ impl Index {
             documents: Vec::new(),
             postings: HashMap::new(),
             openings: HashMap::new(),
-            coverage: enrich::status(graph),
+            coverage: enrich::status(graph, scan.drafting),
             vectors: 0,
             unique: Vec::new(),
             enabled: scan.vectors,
+            drafting: scan.drafting,
         };
         let mut lookup = if !graph.descriptions.is_empty()
             && model(scan).is_some()
@@ -640,7 +642,10 @@ pub(crate) fn query(
         }
     }
     phrases.insert(query.trim());
-    if cache.as_ref().is_none_or(|i| i.enabled != scan.vectors) {
+    if cache
+        .as_ref()
+        .is_none_or(|i| i.enabled != scan.vectors || i.drafting != scan.drafting)
+    {
         *cache = Some(Index::build(store, scan)?);
     }
     let index = cache.as_ref().context("Missing description index")?;

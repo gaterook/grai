@@ -99,6 +99,7 @@ pub struct Scan {
     pub policy: String,
     pub language: String,
     pub vectors: bool,
+    pub drafting: crate::enrich::Drafting,
 }
 const CONFIG: &str = ".grai/config.yaml";
 // Migrate only byte-for-byte defaults. Repository-specific rules take priority.
@@ -125,6 +126,10 @@ pub(crate) struct Profile {
     local_maps: bool,
     #[serde(skip)]
     disable_vectors: bool,
+    // Which pending declarations are offered. Outside the policy digest, so a
+    // change needs no new approval and keeps the graph cache.
+    #[serde(skip)]
+    drafting: crate::enrich::Drafting,
 }
 
 // Project configuration can narrow the scan. All authority remains outside it.
@@ -146,6 +151,7 @@ pub(crate) fn profile(data: &[u8]) -> Result<Profile> {
     }
     let mut local_maps = false;
     let mut disable_vectors = false;
+    let mut drafting = crate::enrich::Drafting::default();
     let fixed = json!({
         "analysis":{"default":"syntax","build_execution":false,"annotation_processors":false,"semantic_import":"verified_only"},
         "markdown":{"naming":"full","notes":".grai/notes"},
@@ -198,6 +204,18 @@ pub(crate) fn profile(data: &[u8]) -> Result<Profile> {
                     fields.insert("language".into(), Value::String(lang.to_owned()));
                 }
             }
+            if section == "descriptions" {
+                for (key, value) in [
+                    ("tests", &mut drafting.tests),
+                    ("bodyless", &mut drafting.bodyless),
+                ] {
+                    if let Some(switch) = opts.remove(key) {
+                        *value = switch.as_bool().with_context(|| {
+                            format!("Expected descriptions.{key} to be boolean")
+                        })?;
+                    }
+                }
+            }
             ensure!(
                 opts.iter()
                     .all(|(key, val)| fixed[section].get(key) == Some(val)),
@@ -210,6 +228,7 @@ pub(crate) fn profile(data: &[u8]) -> Result<Profile> {
     ensure!(profile.version == 1, "Unsupported GRAI profile");
     profile.local_maps = local_maps;
     profile.disable_vectors = disable_vectors;
+    profile.drafting = drafting;
     Ok(profile)
 }
 
@@ -605,6 +624,7 @@ impl Root {
             && last.checked.elapsed() < RECHECK
             && last.scan.policy == policy
             && last.scan.vectors != profile.disable_vectors
+            && last.scan.drafting == profile.drafting
             && last.skipped == listing.skipped
             && last.paths == listing.paths
         {
@@ -748,6 +768,7 @@ impl Root {
             vectors: !profile.disable_vectors,
             language: profile.language.unwrap_or_else(|| "en".into()),
             policy,
+            drafting: profile.drafting,
         })
     }
 
@@ -1007,6 +1028,52 @@ mod tests {
         }
         assert!(root.remove_card(".grai/evidence/../Top.java.json").is_err());
         assert_eq!(root.read(".grai/Top.java.json", 16)?.unwrap(), b"private");
+        Ok(())
+    }
+
+    #[test]
+    fn profile_reads_description_switches_outside_the_policy() -> Result<()> {
+        use crate::enrich::Drafting;
+        let plain = profile(b"version: 1\ndescriptions: {language: en}\n")?;
+        assert_eq!(plain.drafting, Drafting::default());
+        assert_eq!(
+            profile(DEFAULT_PROFILE)?.drafting,
+            Drafting {
+                tests: true,
+                bodyless: false
+            }
+        );
+        let switched =
+            profile(b"version: 1\ndescriptions: {language: en, tests: false, bodyless: true}\n")?;
+        assert_eq!(
+            switched.drafting,
+            Drafting {
+                tests: false,
+                bodyless: true
+            }
+        );
+        // The policy digest and the scan ID hash the serialized profile.
+        assert_eq!(serde_json::to_vec(&plain)?, serde_json::to_vec(&switched)?);
+        for (setting, message) in [
+            (
+                "{tests: \"no\"}",
+                "Expected descriptions.tests to be boolean",
+            ),
+            (
+                "{bodyless: 1}",
+                "Expected descriptions.bodyless to be boolean",
+            ),
+            (
+                "{drafts: true}",
+                "Unsupported or unsafe profile option in descriptions",
+            ),
+        ] {
+            let config = format!("version: 1\ndescriptions: {setting}\n");
+            let error = profile(config.as_bytes())
+                .err()
+                .context("Accepted an invalid switch")?;
+            assert_eq!(error.to_string(), message);
+        }
         Ok(())
     }
 }

@@ -106,14 +106,18 @@ class Commands(unittest.TestCase):
         self.assertEqual(cost["grai_spend_usd"], [0, 0])
         self.assertTrue(cost["assumptions"])
         self.assertFalse(status["remote_requests"])
-        self.assertIsNone(cost["pending_batches_min_at_five"])
-        self.cli("index", "--structure")
-        self.assertEqual(self.cli("estimate")["estimate"]["pending_batches_min_at_five"], 2)
+        self.assertIsNone(cost["descriptions"])
+        indexed = self.cli("index", "--structure")
+        # Each file with pending declarations is read once, with its rules and per-declaration work.
+        tokens = size + 3 * 2560 + 7 * 1536
+        descriptions = dict(declarations=7, files=3, source_bytes=size, token_range=[tokens // 5, (tokens + 1) // 2])
+        self.assertEqual(self.cli("estimate")["estimate"]["descriptions"], descriptions)
+        self.assertEqual(indexed["estimate"], descriptions)
         (self.project / CLIENT).unlink()
         changed = self.cli("estimate")
         self.assertTrue(changed["stale"])
         self.assertEqual(changed["changes"]["removed"], 1)
-        self.assertIsNone(changed["estimate"]["pending_batches_min_at_five"])
+        self.assertIsNone(changed["estimate"]["descriptions"])
 
     def test_sync_hint_reanalyzes_an_unchanged_caller_and_handles_deleted_paths(self):
         query = ("query", "get_calls", '{"symbol":"acme.Client#quote()","direction":"out"}')
