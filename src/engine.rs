@@ -5,7 +5,7 @@ use crate::{
     files::{Root, Scan, Source, digest},
     markdown,
     progress::Progress,
-    store::{Analysis, Receipt, Snapshot, Store, Trust},
+    store::{Analysis, Published, Receipt, Snapshot, Store, Trust},
     worker::Worker,
 };
 use anyhow::{Context, Result, ensure};
@@ -1001,7 +1001,11 @@ impl Engine {
         let batch = matches!(&publication, Publication::Batch { .. });
         let share = matches!(&publication, Publication::Index { share: true, .. });
         progress.stage(3., "Rendering Markdown maps");
-        let (current, old, watch, cards, db, kept) = match publication {
+        // A new image is hashed once. A batch borrows its bytes from the
+        // in-memory database instead of copying them.
+        let owned;
+        let shared;
+        let (current, old, watch, cards, db, db_hash, kept) = match publication {
             Publication::Index {
                 current,
                 old,
@@ -1013,33 +1017,44 @@ impl Engine {
             } => {
                 let cards = markdown::cards(scan, current)?;
                 progress.stage(4., "Building the private SQLite index");
+                owned = Store::image(scan, current, old, prior, &self.pool, Some(progress))?;
+                let db_hash = digest(&owned);
                 (
                     current,
                     old,
                     watch,
                     cards,
-                    Store::image(scan, current, old, prior, &self.pool, Some(progress))?,
+                    owned.as_slice(),
+                    db_hash,
                     Some((head, pool)),
                 )
             }
             Publication::Batch { state, ids } => {
                 let cards = markdown::batch_cards(scan, &state.current, ids)?;
                 progress.stage(4., "Updating the description and search indexes");
-                let db = state.batch_image(scan, ids, &self.pool, Some(progress))?;
+                state.batch_image(scan, ids, &self.pool, Some(progress))?;
+                let Published {
+                    bytes,
+                    current,
+                    previous,
+                    digest: slot,
+                } = state.published()?;
+                let db_hash = digest(&*bytes);
                 // This private copy is reusable only after the entire publication succeeds.
-                state.digest = digest(&db);
+                slot.clone_from(&db_hash);
+                shared = bytes;
                 (
-                    &state.current,
-                    state.previous.as_ref(),
+                    current,
+                    previous,
                     receipt.watch,
                     cards,
-                    db,
+                    &*shared,
+                    db_hash,
                     None,
                 )
             }
         };
         let backup = enrich::backup(current)?;
-        let db_hash = digest(&db);
         let summary = serde_json::to_value(GraphSummary::new(current, old, scan.drafting))?;
         let checksum = summary_checksum(&db_hash, &current.id, &scan.id, scan.drafting, &summary)?;
         let mut outputs = if batch {
@@ -1126,7 +1141,7 @@ impl Engine {
             markdown::guard(&self.root, receipt, p)?;
             self.root.remove_card(p)?;
         }
-        self.trust.publish_data(&db, &backup, batch)?;
+        self.trust.publish_data(db, &backup, batch)?;
         if let Some((_, pool)) = kept {
             self.trust.save_pool(pool)?;
         }

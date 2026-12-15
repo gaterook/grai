@@ -483,6 +483,15 @@ pub struct Store {
     pub(crate) conn: Connection,
 }
 
+/// A saved batch image, borrowed from the in-memory database without a copy.
+pub struct Published<'a> {
+    pub bytes: rusqlite::serialize::Data<'a>,
+    pub current: &'a Snapshot,
+    pub previous: Option<&'a Snapshot>,
+    /// The store's digest, for the caller to set once it hashed the bytes.
+    pub digest: &'a mut String,
+}
+
 // Match QuerySearch.SEPARATOR. FTS5 itself separates punctuation. Keep the
 // original lower→upper rule for contentless deletes on pre-upgrade indexes.
 fn split_identifiers(s: &str, legacy: bool) -> String {
@@ -782,7 +791,7 @@ impl Store {
         ids: &[&str],
         pool: &rayon::ThreadPool,
         progress: Option<&mut crate::progress::Progress>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<()> {
         // This connection is an in-memory copy of the receipt-verified image.
         // No SQLite handle ever opens a path or mutates a reader's live store.
         let mode = if self.current_search_format()? {
@@ -824,7 +833,30 @@ impl Store {
         crate::behavior::publish(&tx, scan, &self.current, Some(&ids), None, pool, progress)?;
         tx.commit()?;
         self.conn.execute_batch("PRAGMA query_only=ON;")?;
-        Self::serialize(&mut self.conn)
+        Ok(())
+    }
+
+    /// The image after `batch_image`. A deserialized database serializes
+    /// without a copy, so the bytes stay valid while nothing changes it.
+    pub fn published(&mut self) -> Result<Published<'_>> {
+        let Self {
+            conn,
+            current,
+            previous,
+            digest,
+            ..
+        } = self;
+        let bytes = conn.serialize(MAIN_DB)?;
+        ensure!(
+            bytes.len() <= MAX_DB,
+            "Index exceeds local limit, select one module"
+        );
+        Ok(Published {
+            bytes,
+            current,
+            previous: previous.as_ref(),
+            digest,
+        })
     }
 
     fn serialize(conn: &mut Connection) -> Result<Vec<u8>> {
@@ -1251,6 +1283,46 @@ mod tests {
         assert_eq!(error.to_string(), "Description job changed");
         let error = store.batch_image(&scan, &["B"], &pool, None).unwrap_err();
         assert_eq!(error.to_string(), "Missing description jobs");
+        Ok(())
+    }
+
+    #[test]
+    fn published_batches_borrow_the_saved_image_without_a_copy() -> Result<()> {
+        let (scan, graph, description) = graph_fixture()?;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+        let image = Store::image(&scan, &graph, None, None, &pool, None)?;
+        let receipt = Receipt {
+            db: digest(&image),
+            snapshot: graph.id.clone(),
+            ..Receipt::default()
+        };
+        let mut store = Store::decode(image, &receipt)?;
+        store
+            .current
+            .descriptions
+            .insert(description.owner.clone(), description.clone());
+        store.batch_image(&scan, &["A#m()"], &pool, None)?;
+        let Published {
+            bytes,
+            current,
+            previous,
+            digest: slot,
+        } = store.published()?;
+        assert!(matches!(bytes, rusqlite::serialize::Data::Shared(_)));
+        assert!(previous.is_none() && current.descriptions.contains_key("A#m()"));
+        let hash = digest(&*bytes);
+        let copy = bytes.to_vec();
+        slot.clone_from(&hash);
+        assert_eq!(store.digest, hash);
+        let saved = Store::decode(
+            copy,
+            &Receipt {
+                db: hash,
+                snapshot: graph.id,
+                ..Receipt::default()
+            },
+        )?;
+        assert_eq!(saved.current.descriptions["A#m()"], description);
         Ok(())
     }
 }
