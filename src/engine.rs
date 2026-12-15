@@ -211,6 +211,8 @@ impl Engine {
             );
             ensure!(indexed && !stale, "Index missing or stale. Run grai sync");
             markdown::check(&self.root, receipt.as_ref().context("No index")?)?;
+            // The layout check below expects every card published.
+            markdown::refuse_held(receipt.as_ref().context("No index")?)?;
         }
         let mut response = json!({"schema":1,"database_path":self.trust.database_path(),"storage":"user_private",
             "legacy_database_present":self.root.path.join(".grai/index.db").symlink_metadata().is_ok(),"description_language":scan.language,"project":self.root.path.file_name().and_then(|s|s.to_str()),"indexed":indexed,"stale":stale,
@@ -219,6 +221,15 @@ impl Engine {
             "snapshot":receipt.as_ref().filter(|_|indexed).map(|r|&r.snapshot),"files":scan.files.len(),"skipped":scan.skipped,"skipped_by_reason":scan.skipped_by_reason,
             "threads":self.threads,"watching":watching,"watch_error":self.watch_error,"policy_changed":policy_changed,"next":action,
             "maps":".grai/src/","root_index":".grai/_index.grai"});
+        if indexed
+            && let Some(receipt) = receipt.as_ref()
+            && let Some(held) = markdown::held_report(receipt)
+        {
+            if response["next"] == "Ready for local graph queries." {
+                response["next"] = json!(markdown::held_advice(receipt));
+            }
+            response["held_cards"] = held;
+        }
         if indexed {
             let receipt = receipt.as_ref().context("No receipt")?;
             // Only graph statistics are reusable. Always scan sources and verify
@@ -314,7 +325,10 @@ impl Engine {
         let scan = self.root.scan(&self.pool)?;
         ensure!(scan.id == receipt.source(), "Index is stale. Run grai sync");
         let state = Store::read(&self.trust, &receipt)?;
-        let cards = markdown::cards(&scan, &state.current)?;
+        let mut cards = markdown::cards(&scan, &state.current)?;
+        // Held cards and their evidence stay untouched, as in sync.
+        let held = markdown::held_paths(&receipt);
+        cards.retain(|p, _| !held.contains(p.as_str()));
         if !dry_run {
             markdown::preserve_conflicts(&self.root, &receipt, &cards)?;
         }
@@ -331,13 +345,19 @@ impl Engine {
             "Map format changed. Run grai rebuild"
         );
         if dry_run {
-            return Ok(json!({"dry_run":true,"would_write":writes,"snapshot":state.current.id}));
+            let mut result =
+                json!({"dry_run":true,"would_write":writes,"snapshot":state.current.id});
+            card_report(&mut result, &receipt, None);
+            return Ok(result);
         }
         for p in &writes {
             markdown::guard(&self.root, &receipt, p)?;
             self.root.write(p, cards[p].as_bytes())?;
         }
-        Ok(json!({"maps_written":markdown::map_count(&writes),"snapshot":state.current.id}))
+        let mut result =
+            json!({"maps_written":markdown::map_count(&writes),"snapshot":state.current.id});
+        card_report(&mut result, &receipt, None);
+        Ok(result)
     }
     pub fn index(&mut self, force: bool, approval: bool) -> Result<Value> {
         self.index_with(force, approval, None, false)
@@ -432,6 +452,7 @@ impl Engine {
         );
         let changed = before.as_ref().map(|state| changes(&state.current, &scan));
         let mut graph_cache = None;
+        let mut imported = None;
         let (current, old, prior_db) = if import.is_none()
             && before.as_ref().is_some_and(|_| receipt.source() == scan.id)
         {
@@ -440,11 +461,13 @@ impl Engine {
             let mut restored = false;
             let (update, remove) = if receipt.status_cache.is_some()
                 && markdown::check(&self.root, &receipt).is_ok()
+                // An explicit sync retries held cards, which covers an upgrade
+                // or a fix that left both files unchanged.
+                && !(approval && !receipt.held.is_empty())
             {
                 (Vec::new(), Vec::new())
             } else {
-                let removed;
-                (restored, removed) = enrich::shared::restore(
+                let r = enrich::shared::restore(
                     &self.root,
                     &scan,
                     &mut state.current,
@@ -452,16 +475,19 @@ impl Engine {
                     false,
                     switched,
                 )?;
-                pool.forget(&removed);
+                // A new, released or changed hold is published and saved.
+                restored = r.cards > 0 || r.held_changed;
+                pool.forget(&r.removed);
+                imported = Some(r);
                 enrich::fill(&scan, &mut state.current, &pool)?;
                 let cards = markdown::cards(&scan, &state.current)?;
                 markdown::plan(&self.root, &receipt, &cards)?
             };
             if dry_run {
-                return Ok(
-                    json!({"dry_run":true,"files":scan.files.len(),"skipped":scan.skipped,"snapshot":state.current.id,
-                    "scip":state.current.scip,"would_write":update,"would_remove":remove,"enrichment":enrich::status(&state.current)}),
-                );
+                let mut result = json!({"dry_run":true,"files":scan.files.len(),"skipped":scan.skipped,"snapshot":state.current.id,
+                    "scip":state.current.scip,"would_write":update,"would_remove":remove,"enrichment":enrich::status(&state.current)});
+                card_report(&mut result, &receipt, imported.as_ref());
+                return Ok(result);
             }
             if receipt.map_format == markdown::MAP_FORMAT
                 && !restored
@@ -477,7 +503,7 @@ impl Engine {
                     self.trust.save(&Receipt {
                         watch,
                         head,
-                        ..receipt
+                        ..receipt.clone()
                     })?;
                 }
                 self.watch_error = false;
@@ -486,6 +512,7 @@ impl Engine {
                 if shared {
                     result["maps_sharing_enabled"] = json!(true);
                 }
+                card_report(&mut result, &receipt, imported.as_ref());
                 return Ok(progress.finish(result));
             }
             (state.current, state.previous, Some(state.conn))
@@ -524,7 +551,7 @@ impl Engine {
                 prior.as_ref().map(|s| &s.current),
                 backup.as_ref(),
             )?;
-            let (_, removed) = enrich::shared::restore(
+            let r = enrich::shared::restore(
                 &self.root,
                 &scan,
                 &mut current,
@@ -532,13 +559,14 @@ impl Engine {
                 force || (prior.is_none() && backup.is_none()),
                 switched,
             )?;
-            pool.forget(&removed);
+            pool.forget(&r.removed);
             if !force {
                 enrich::fill(&scan, &mut current, &pool)?;
             }
             if let Some(previous) = &prior {
-                pool.retire(&previous.current, &current, &removed);
+                pool.retire(&previous.current, &current, &r.removed);
             }
+            imported = Some(r);
             let (old, prior_db) = prior.map_or((None, None), |s| {
                 let old = if scan.skipped != 0 {
                     None
@@ -554,10 +582,10 @@ impl Engine {
         if dry_run {
             let cards = markdown::cards(&scan, &current)?;
             let (writes, remove) = markdown::plan(&self.root, &receipt, &cards)?;
-            return Ok(
-                json!({"dry_run":true,"files":scan.files.len(),"skipped":scan.skipped,"snapshot":current.id,
-                "scip":current.scip,"would_write":writes,"would_remove":remove,"enrichment":enrich::status(&current),"graph_cache":graph_cache}),
-            );
+            let mut result = json!({"dry_run":true,"files":scan.files.len(),"skipped":scan.skipped,"snapshot":current.id,
+                "scip":current.scip,"would_write":writes,"would_remove":remove,"enrichment":enrich::status(&current),"graph_cache":graph_cache});
+            card_report(&mut result, &receipt, imported.as_ref());
+            return Ok(result);
         }
         let (written, removed, shared) = self.publish(
             &receipt,
@@ -580,6 +608,7 @@ impl Engine {
         if shared {
             result["maps_sharing_enabled"] = json!(true);
         }
+        card_report(&mut result, &receipt, imported.as_ref());
         Ok(progress.finish(result))
     }
 
@@ -697,7 +726,13 @@ impl Engine {
         } else {
             Default::default()
         };
-        outputs.extend(cards.iter().map(|(p, s)| (p.clone(), digest(s))));
+        let held = markdown::held_paths(receipt);
+        outputs.extend(
+            cards
+                .iter()
+                .filter(|(p, _)| !held.contains(p.as_str()))
+                .map(|(p, s)| (p.clone(), digest(s))),
+        );
         let next = Receipt {
             map_format: markdown::MAP_FORMAT,
             status_cache: Some(json!({"checksum":checksum,"summary":summary})),
@@ -720,6 +755,7 @@ impl Engine {
                 .take(crate::store::MAX_POLICIES - 1)
                 .collect(),
             outputs,
+            held: receipt.held.clone(),
         };
         next.encode()?;
         self.trust.check_destinations()?;
@@ -1096,6 +1132,18 @@ fn changes(base: &Snapshot, scan: &Scan) -> Value {
         .filter(|(p, h)| base.hashes.get(*p).is_some_and(|old| old != *h))
         .count();
     json!({"added":added,"modified":modified,"removed":removed})
+}
+
+/// Adds held cards and, when cards changed on disk, what their import did.
+/// `removed` counts descriptions a card on the same branch dropped.
+fn card_report(result: &mut Value, receipt: &Receipt, restored: Option<&enrich::shared::Restored>) {
+    if let Some(held) = markdown::held_report(receipt) {
+        result["held_cards"] = held;
+    }
+    if let Some(r) = restored.filter(|r| r.cards > 0) {
+        result["card_import"] =
+            json!({"cards":r.cards,"descriptions":r.descriptions,"removed":r.removed.len()});
+    }
 }
 
 #[cfg(test)]

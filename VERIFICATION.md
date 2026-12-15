@@ -24,6 +24,7 @@ python3 tests/quick.py
 python3 tests/progress.py
 node --test tests/progress-widget.mjs
 python3 tests/git_storage.py
+python3 tests/release_corpus.py
 python3 tests/enrichment.py
 python3 tests/file_workers.py
 python3 tests/query_cache.py
@@ -61,6 +62,10 @@ python3 packaging/check.py --codex
 - A watch session keeps a private `*` ignore policy while it reindexes a saved change. An explicitly approved `sync` then replaces it with the sharing rules and reports `maps_sharing_enabled`
 - The stdio checks send a 200 KiB frame. The server answers -32600 and keeps serving the next request. The CLI rejects the removed `--max-spend` option
 - The progress page is written without a flush. Each stage is written at once and progress within a stage at most once a second. The progress checks still read each final state
+- `.grai/.gitattributes` marks cards and evidence `merge=union`, and sync upgrades the exact 0.3.7 default. Evidence lists its entries in card order, so a conflicting card hunk carries its evidence. The storage checks merge branches that change one Java file, that describe a method next to another branch's callee change and that describe one method twice. Git never stops, and sync imports the current branch's text once and rewrites canonical files. With `merge=text` forced through `.git/info/attributes`, the card and its evidence conflict together and sync resolves both. Unit tests read a card with two trailers and evidence with repeated lines or two headers, and refuse headers in two languages. The command checks report `merge: union` for a card and an evidence file.
+- Sync holds a card it cannot verify instead of stopping: a hand-edited line, missing or mismatched evidence, conflict prose without evidence, or an earlier or a newer layout. The card and its evidence stay byte-identical, the rest is indexed, and results and `index_status` list `held_cards` with a reason and a sanitized detail. `check` exits 5 while a card is held, or 6 when only cards from a newer GRAI are held. The map check stays quiet until a held card or its evidence changes, and every explicit sync retries. Descriptions made while a card was held stay when it imports. Sync results count imported cards, descriptions and removals in `card_import`. The storage, update and unit checks cover these cases.
+- `tests/release_corpus.py` checks out `tests/fixtures/0.3.7/`, the shared maps that a build of the 0.3.7 release wrote for the shop example with five descriptions and two call explanations. This build imports all of them, and its first sync rewrites only the files the manifest lists: `.grai/.gitattributes` and the evidence whose order changes. A second sync changes nothing, and search finds every text. A damaged card of that corpus is held alone. To write the corpus of a release, build its pinned revision in a temporary clone under `target/` with `mvn -B -q package -DskipTests` and `cargo build --release --locked`, copy `target/release/grai` next to `target/grai.jar`, and run `python3 tests/fixtures/generate.py --grai <that target directory> --version <version>`.
+- An attributed analysis keeps descriptions written while the same code was analyzed syntax-only. Attributed symbols record the signature a syntax-only scan gives them, and reconcile, the pool and card import accept a description by that key and fingerprint when it explains no call. The storage checks describe a method while a duplicate type keeps its file syntax-only, remove the duplicate and find the description in the same checkout and a fresh clone under its attributed key. A JUnit test and a unit test cover the recorded signatures and the carry.
 
 ## Merge-friendly cards in 0.3.7
 

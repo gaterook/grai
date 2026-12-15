@@ -88,11 +88,18 @@ final class JavaScan extends TreePathScanner<Void, Symbol> {
     private Symbol declare(Tree node, Symbol parent, String kind, String name, String signature,
                            String summary, boolean test, boolean entry) {
         Element binding = node instanceof LambdaExpressionTree || node instanceof BlockTree ? null : element();
-        return declare(node, parent, kind, name, signature, summary, test, entry, binding);
+        return declare(node, parent, kind, name, signature, summary, test, entry, binding, null);
     }
 
+    // The signature a syntax-only scan gives a declaration. Attributed scans record it
+    // where it differs, so a description written in that mode is still recognised.
+    private String syntax(Symbol symbol) {
+        return symbol.syntax() == null ? symbol.signature() : symbol.syntax();
+    }
+
+    // Without a spelled signature, the declaration extends its parent's.
     private Symbol declare(Tree node, Symbol parent, String kind, String name, String signature,
-                           String summary, boolean test, boolean entry, Element binding) {
+                           String summary, boolean test, boolean entry, Element binding, String spelled) {
         int start = lo(node);
         int last = hi(node);
         String key = source.path() + '\0' + kind + '\0' + signature;
@@ -102,9 +109,14 @@ final class JavaScan extends TreePathScanner<Void, Symbol> {
             key += "\0" + version;
         }
         String id = HexFormat.of().formatHex(sha.digest(key.getBytes(StandardCharsets.UTF_8)), 0, 16);
+        if (spelled == null) {
+            spelled = parent != null && signature.startsWith(parent.signature())
+                    ? syntax(parent) + signature.substring(parent.signature().length()) : signature;
+        }
         Symbol result = new Symbol(id, kind, name, signature, source.path(), line(start), line(last - 1),
                 offsets.at(start), offsets.at(last), parent == null ? "" : parent.id(),
-                source.test() || test || parent != null && parent.test(), entry, summary);
+                source.test() || test || parent != null && parent.test(), entry, summary,
+                types != null && !spelled.equals(signature) ? spelled : null);
         facts.symbols.add(result);
         if (binding != null) facts.declarations.put(binding, result);
         return result;
@@ -151,7 +163,7 @@ final class JavaScan extends TreePathScanner<Void, Symbol> {
             if (explicitAccessors.contains(name) || types != null && binding == null) continue;
             var accessor = declare(component, owner, "method", name, owner.signature() + "#" + name + "()",
                     "Synthetic record accessor. The source range points to the record component.",
-                    false, false, binding);
+                    false, false, binding, null);
             facts.parameters.put(accessor.id(), 0);
             if (binding != null) facts.syntheticAccessors.add(binding);
         }
@@ -163,6 +175,7 @@ final class JavaScan extends TreePathScanner<Void, Symbol> {
         boolean constructor = node.getReturnType() == null;
         String name = constructor ? owner.name() : node.getName().toString();
         String parameters = node.getParameters().stream().map(p -> typeName(p.getType())).collect(Collectors.joining(","));
+        String spelled = syntax(owner) + "#" + name + "(" + parameters + ")";
         Element binding = element();
         if (binding instanceof ExecutableElement executable && validParameters(executable)) {
             parameters = executable.getParameters().stream().map(p -> canonicalType(types.erasure(p.asType())))
@@ -185,7 +198,8 @@ final class JavaScan extends TreePathScanner<Void, Symbol> {
             }
         }
         String summary = summarize(node.getBody(), main, marker, constructor);
-        var method = declare(node, owner, "method", name, signature, summary, test, main || !marker.isEmpty());
+        var method = declare(node, owner, "method", name, signature, summary, test, main || !marker.isEmpty(),
+                binding, spelled);
         facts.parameters.put(method.id(), node.getParameters().size());
         if (binding instanceof ExecutableElement executable && executable.isVarArgs()) facts.varargs.add(method.id());
         return super.visitMethod(node, method);

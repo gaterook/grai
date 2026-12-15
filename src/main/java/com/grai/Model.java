@@ -9,9 +9,11 @@ final class Model {
     private Model() {}
 
     record Source(String path, String text, String sha256, boolean test) {}
+    /** {@code syntax} is the signature a syntax-only scan gives the declaration, set only
+     *  by attributed scans and only where it differs from {@code signature}. */
     record Symbol(String id, String kind, String name, String signature, String file,
                   int startLine, int endLine, int startByte, int endByte, String parent,
-                  boolean test, boolean entry, String summary) {}
+                  boolean test, boolean entry, String summary, String syntax) {}
     record Site(String owner, String target, String name, String op, String resolution,
                 int line, int startByte, int endByte, String dispatch, String condition,
                 List<String> candidates) {}

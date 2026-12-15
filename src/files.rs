@@ -107,7 +107,16 @@ const LEGACY_ATTRIBUTES: &[u8] = b"src/**/*.java.grai text eol=lf\n";
 const MAP_RULES: &[u8] = b"/*\n!/.gitignore\n!/.gitattributes\n!/config.yaml\n\
     !/src/\n/src/**\n!/src/**/\n!/src/**/*.java.grai\n\
     !/evidence/\n/evidence/**\n!/evidence/**/\n!/evidence/**/*.java.json\n.grai-tmp-*\n";
-const MAP_ATTRIBUTES: &[u8] =
+/// Git's built-in union driver keeps both sides of a conflicting hunk without
+/// markers, the current branch's lines first, so merges, rebases,
+/// cherry-picks and stash pops never stop on a card or its evidence. Readers
+/// accept the result, and sync rewrites canonical files. A custom driver would
+/// need `.git/config` and `grai` on `PATH` and could not compute the merged
+/// source's trailer. `merge=binary` would still stop the merge.
+const MAP_ATTRIBUTES: &[u8] = b"src/**/*.java.grai text eol=lf merge=union\n\
+    evidence/**/*.java.json text eol=lf merge=union\n";
+/// The exact default of 0.3.7, which merged maps with conflict markers.
+const UNION_FREE_ATTRIBUTES: &[u8] =
     b"src/**/*.java.grai text eol=lf\nevidence/**/*.java.json text eol=lf\n";
 const DEFAULT_PROFILE: &[u8] = b"{\"version\":1,\"exclude\":[]}\n";
 #[derive(Serialize, Deserialize)]
@@ -367,7 +376,7 @@ impl Root {
         let attrs = ".grai/.gitattributes";
         match self.read(attrs, 256 * 1024)?.as_deref() {
             None => self.create_default(attrs, MAP_ATTRIBUTES)?,
-            Some(LEGACY_ATTRIBUTES) => self.write(attrs, MAP_ATTRIBUTES)?,
+            Some(LEGACY_ATTRIBUTES | UNION_FREE_ATTRIBUTES) => self.write(attrs, MAP_ATTRIBUTES)?,
             _ => {}
         }
         self.create_default(CONFIG, DEFAULT_PROFILE)?;

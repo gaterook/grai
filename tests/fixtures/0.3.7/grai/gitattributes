@@ -1,0 +1,2 @@
+src/**/*.java.grai text eol=lf
+evidence/**/*.java.json text eol=lf

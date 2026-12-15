@@ -352,4 +352,30 @@ final class JavaAnalyzerTest {
         assertTrue(named(graph,"More.Nested#method()").startByte()>0);
         assertEquals("inferred",call(graph,"f").resolution());
     }
+
+    @Test void attributedSymbolsCarryTheirSyntaxSignature() throws IOException {
+        String text = """
+                package p;
+                import java.util.List;
+                import java.util.Map;
+                class A {
+                    <K, V> void take(List<String> xs, Map.Entry<K, V> e) { Runnable r = () -> take(xs, e); }
+                    void plain(int x) {}
+                }
+                """;
+        var graph = run(input("A.java", text));
+        assertTrue(graph.limitations().stream().noneMatch(l -> l.startsWith("syntax_only_")));
+        var take = named(graph, "p.A#take(java.util.List,java.util.Map.Entry)");
+        assertEquals("p.A#take(List,Map.Entry)", take.syntax());
+        // Nested declarations extend the spelling of their parent.
+        var lambda = named(graph, take.signature() + "#<lambda>@1");
+        assertEquals("p.A#take(List,Map.Entry)#<lambda>@1", lambda.syntax());
+        assertNull(named(graph, "p.A#plain(int)").syntax());
+        assertNull(named(graph, "p.A").syntax());
+        // Files left to the syntax scan already use that spelling and record nothing.
+        var duplicate = run(input("a/A.java", text), input("b/A.java", text));
+        assertTrue(duplicate.limitations().contains("duplicate_type_declarations"));
+        assertTrue(duplicate.symbols().stream().allMatch(s -> s.syntax() == null));
+        named(duplicate, "p.A#take(List,Map.Entry)#<lambda>@1");
+    }
 }

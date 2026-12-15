@@ -67,6 +67,16 @@ def fingerprint(path):
     return stat.st_ino, stat.st_mtime_ns, sha256(path.read_bytes()).hexdigest()
 
 
+def held(report):
+    """The held cards a result reports, as (path, reason) pairs."""
+    return [(card["path"], card["reason"]) for card in report.get("held_cards", {}).get("cards", [])]
+
+
+def detail(report):
+    """The import error of the first held card."""
+    return report["held_cards"]["cards"][0]["detail"]
+
+
 class GitStorage(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(prefix="git-storage-", dir=TARGET)
@@ -104,10 +114,13 @@ class GitStorage(unittest.TestCase):
         self.git(self.repo, "commit", "-qm", "Initial Java sources")
         return root
 
-    def cli(self, root, *args, home=None, fail=False, packet=None):
+    def cli(self, root, *args, home=None, fail=False, packet=None, code=None):
         result = subprocess.run([TARGET / "grai", "--repo", root, *args],
                                 env=dict(self.env, HOME=str(home or self.home)), cwd=self.base,
                                 capture_output=True, text=True, input=json.dumps(packet) if packet else "", timeout=45)
+        if code:
+            self.assertEqual(result.returncode, code, (args, result.stdout, result.stderr))
+            return result.stderr
         if fail:
             self.assertIn(result.returncode, (3, 5), (args, result.stdout, result.stderr))
             return result.stderr
@@ -317,16 +330,27 @@ class GitStorage(unittest.TestCase):
         root, home = self.fresh_clone()
         proof = root / PROOF
         original = proof.read_bytes()
-        for damaged in (None, b"{}", original.replace(short(SUMMARY).encode(), b"0" * 12)):
+        cases = ((None, "Missing verification data"), (b"{}", "expected a sequence"),
+                 (original.replace(short(SUMMARY).encode(), b"0" * 12), "has no matching evidence"))
+        for damaged, cause in cases:
             if damaged is None:
                 proof.unlink()
             else:
                 proof.write_bytes(damaged)
-            self.cli(root, "analyze", home=home, fail=True)
+            # The card is held: neither imported nor rewritten, and the rest publishes.
+            report = self.cli(root, "analyze", home=home)
+            self.assertEqual(held(report), [(CARD, "unverified")])
+            self.assertIn(cause, detail(report))
             self.assertEqual((root / CARD).read_text(), card)
-            self.assertFalse(list(home.rglob("index.db")))
+            self.assertEqual(proof.read_bytes() if damaged else proof.exists(), damaged or False)
+            self.assertEqual(report["enrichment"]["completed"], 0)
+            self.database(report, home)
+            self.assertIn(CARD, self.cli(root, "check", home=home, code=5))
         proof.write_bytes(original)
-        self.assertEqual(self.cli(root, "analyze", home=home)["enrichment"]["completed"], 1)
+        report = self.cli(root, "analyze", home=home)
+        self.assertEqual(report["enrichment"]["completed"], 1)
+        self.assertNotIn("held_cards", report)
+        self.cli(root, "check", home=home)
 
     def test_shared_card_in_another_layout_names_the_remedy_and_stays_untouched(self):
         self.invoice()
@@ -337,13 +361,19 @@ class GitStorage(unittest.TestCase):
         self.commit_maps("Share a card in an older layout")
         root, home = self.fresh_clone()
         shared = (root / CARD).read_bytes()
-        error = self.cli(root, "analyze", home=home, fail=True)
-        self.assertIn("The card layout is unsupported", error)
+        beta = (root / ".grai/src/src/Beta.java.grai").read_bytes()
+        report = self.cli(root, "analyze", home=home)
+        self.assertEqual(held(report), [(CARD, "unsupported_layout")])
+        self.assertIn("Unsupported card layout", detail(report))
         self.assertEqual((root / CARD).read_bytes(), shared)
-        self.assertFalse(list(home.rglob("index.db")))
+        self.assertEqual((root / ".grai/src/src/Beta.java.grai").read_bytes(), beta)
+        self.database(report, home)
         (root / CARD).unlink()
         (root / PROOF).unlink()
-        self.assertEqual(self.cli(root, "analyze", home=home)["enrichment"]["completed"], 0)
+        report = self.cli(root, "analyze", home=home)
+        self.assertEqual(report["enrichment"]["completed"], 0)
+        self.assertNotIn("held_cards", report)
+        self.assertIn("\n<!-- grai-md/3 ", (root / CARD).read_text())
 
     def test_first_layout_card_names_the_remedy_and_stays_untouched(self):
         self.invoice()
@@ -353,9 +383,15 @@ class GitStorage(unittest.TestCase):
         self.commit_maps("Share a card in the first layout")
         root, home = self.fresh_clone()
         shared = (root / CARD).read_bytes()
-        self.assertIn("The card layout is unsupported", self.cli(root, "analyze", home=home, fail=True))
+        report = self.cli(root, "analyze", home=home)
+        self.assertEqual(held(report), [(CARD, "unsupported_layout")])
+        self.assertIn("Unsupported card layout", detail(report))
         self.assertEqual((root / CARD).read_bytes(), shared)
-        self.assertFalse(list(home.rglob("index.db")))
+        self.database(report, home)
+        (root / CARD).unlink()
+        report = self.cli(root, "analyze", home=home)
+        self.assertNotIn("held_cards", report)
+        self.assertIn("\n<!-- grai-md/3 ", (root / CARD).read_text())
 
     def test_fresh_clone_reuses_descriptions_and_requeues_after_callee_change(self):
         initial = self.invoice()
@@ -500,9 +536,10 @@ class GitStorage(unittest.TestCase):
         data[0]["facts"][0]["lines"] = [99999]
         proof.write_text(json.dumps(data))
         before = fingerprint(card)
-        self.cli(root, "analyze", home=home, fail=True)
+        report = self.cli(root, "analyze", home=home)
+        self.assertEqual(held(report), [(CARD, "unverified")])
+        self.assertEqual(report["enrichment"]["completed"], 0)
         self.assertEqual(fingerprint(card), before)
-        self.assertFalse(list(home.rglob("index.db")))
 
     def describe_on_branches(self, texts, branches):
         # In one checkout a description follows identical code to the next
@@ -533,11 +570,13 @@ class GitStorage(unittest.TestCase):
         self.git(self.repo, "commit", "-qm", "Share the map")
         plain = (self.repo / CARD).read_text()
         line = "- `alpha()` — Returns one.\n"
+        reports = []
 
         def sync(branch=None):
             if branch:
                 self.git(self.repo, "checkout", "-q", branch)
-            return self.cli(self.repo, "sync")["enrichment"]["completed"]
+            reports.append(self.cli(self.repo, "sync"))
+            return reports[-1]["enrichment"]["completed"]
 
         def changed():
             status = self.git(self.repo, "status", "--porcelain", "--untracked-files=all")
@@ -548,6 +587,7 @@ class GitStorage(unittest.TestCase):
             # removes the description, and the pool forgets it.
             self.git(self.repo, "checkout", "-q", "--", ".grai")
             self.assertEqual(sync(), 0)
+            self.assertEqual(reports[-1]["card_import"], {"cards": 1, "descriptions": 0, "removed": 1})
             self.assertEqual(changed(), [])
 
         self.git(self.repo, "checkout", "-q", "-b", "described")
@@ -556,6 +596,7 @@ class GitStorage(unittest.TestCase):
         self.git(self.repo, "commit", "-qm", "Describe alpha")
         # A switch keeps the description of identical code on the new branch.
         self.assertEqual(sync("main"), 1)
+        self.assertEqual(reports[-1]["card_import"]["removed"], 0)
         self.assertIn(line, (self.repo / CARD).read_text())
         self.assertEqual(changed(), sorted([CARD, PROOF]))
         discard()
@@ -631,27 +672,31 @@ class GitStorage(unittest.TestCase):
         self.git(self.repo, "commit", "-qm", "Share the map")
         texts = {"alpha": "Opens the list.", "beta": "Follows the first."}
         self.describe_on_branches(texts, ("alpha", "beta"))
-        # Adjacent card lines and evidence inserted at one place conflict in Git.
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.git(self.repo, "merge", "-q", "--no-edit", "beta")
-        conflicted = self.git(self.repo, "diff", "--name-only", "--diff-filter=U").split()
-        self.assertEqual(sorted(conflicted), sorted([CARD, PROOF]))
-        self.assertIn("<<<<<<<", (self.repo / CARD).read_text())
-        # Sync verifies the prose of both sides and rewrites both files.
-        self.assertEqual(self.cli(self.repo, "sync")["enrichment"]["completed"], 2)
-        card = (self.repo / CARD).read_text()
-        self.assertNotIn("<<<<<<<", card)
-        for name in names:
-            line = f"- `{name}()` — {texts[name]}\n" if name in texts else f"- `{name}()`\n"
-            self.assertEqual(card.count(f"- `{name}()`"), 1)
-            self.assertIn(line, card)
-        evidence = (self.repo / PROOF).read_text().splitlines()
-        self.assertEqual([json.loads(line.removesuffix(","))["key"] for line in evidence[1:-1]],
-                         ["Alpha#alpha()", "Alpha#beta()"])
-        self.git(self.repo, "add", "-A")
-        self.git(self.repo, "commit", "-qm", "Merge the descriptions")
-        self.assertEqual(self.cli(self.repo, "sync")["enrichment"]["completed"], 2)
-        self.assertEqual(self.git(self.repo, "status", "--porcelain"), "")
+        results = {}
+
+        def verify(driver):
+            # Union keeps both sides without markers. Without it, adjacent card
+            # lines and their adjacent evidence entries conflict in Git.
+            self.assertEqual("<<<<<<<" in (self.repo / CARD).read_text(), driver == "text")
+            # Sync verifies the prose of both sides and rewrites both files.
+            self.assertEqual(self.cli(self.repo, "sync")["enrichment"]["completed"], 2)
+            card = (self.repo / CARD).read_text()
+            self.assertNotIn("<<<<<<<", card)
+            for name in names:
+                line = f"- `{name}()` — {texts[name]}\n" if name in texts else f"- `{name}()`\n"
+                self.assertEqual(card.count(f"- `{name}()`"), 1)
+                self.assertIn(line, card)
+            evidence = (self.repo / PROOF).read_text().splitlines()
+            self.assertEqual([json.loads(line.removesuffix(","))["key"] for line in evidence[1:-1]],
+                             ["Alpha#alpha()", "Alpha#beta()"])
+            self.git(self.repo, "add", "-A")
+            self.git(self.repo, "commit", "-qm", "Merge the descriptions")
+            self.assertEqual(self.cli(self.repo, "sync")["enrichment"]["completed"], 2)
+            self.assertEqual(self.git(self.repo, "status", "--porcelain"), "")
+            results[driver] = [(self.repo / path).read_bytes() for path in (CARD, PROOF)]
+
+        self.merge_both_ways("beta", verify)
+        self.assertEqual(results["union"], results["text"])
 
     def test_returning_to_approved_exclusions_needs_no_new_approval(self):
         self.git(self.repo, "init", "-q", "-b", "main")
@@ -682,7 +727,7 @@ class GitStorage(unittest.TestCase):
         ignore.write_text("Alpha.java\n")
         self.assertTrue(self.cli(self.repo, "status")["policy_changed"])
 
-    def test_conflicted_edits_are_refused_and_left_in_place(self):
+    def test_conflicted_edits_are_held_and_left_in_place(self):
         self.git(self.repo, "init", "-q", "-b", "main")
         source = self.repo / "src/Alpha.java"
         source.parent.mkdir(parents=True)
@@ -697,16 +742,24 @@ class GitStorage(unittest.TestCase):
                                          "=======\n- `alpha()`\n>>>>>>> other\n"),
             "unfinished": clean.replace("- `alpha()`\n", "<<<<<<< HEAD\n- `alpha()`\n=======\n"),
         }
+        causes = {"edited side": "Missing verification data", "unfinished": "An unfinished merge conflict remains"}
         for case, text in cases.items():
             with self.subTest(case=case):
                 card.write_text(text)
-                self.cli(self.repo, "sync", fail=True)
+                report = self.cli(self.repo, "sync")
+                self.assertEqual(held(report), [(CARD, "unverified")])
+                self.assertIn(causes[case], detail(report))
                 self.assertEqual(card.read_text(), text)
+                # An unchanged held card keeps the map check quiet.
+                again = self.cli(self.repo, "sync")
+                self.assertEqual((again["unchanged"], again["maps_written"]), (True, 0))
+                self.assertEqual(held(again), [(CARD, "unverified")])
         card.write_text(clean)
-        self.cli(self.repo, "sync")
+        self.assertNotIn("held_cards", self.cli(self.repo, "sync"))
+        self.cli(self.repo, "check")
 
     def test_modified_shared_description_is_never_overwritten_or_imported(self):
-        original = self.invoice()
+        self.invoice()
         self.submit_description()
         self.commit_maps("Share the invoice map")
         root, home = self.fresh_clone()
@@ -715,12 +768,13 @@ class GitStorage(unittest.TestCase):
                 card = project / CARD
                 card.write_text(card.read_text().replace(SUMMARY, "Manual replacement.", 1))
                 before = fingerprint(card)
-                db = Path(original["database_path"])
-                previous = fingerprint(db)
-                self.cli(project, command, home=profile, fail=True)
+                report = self.cli(project, command, home=profile)
+                self.assertEqual(held(report), [(CARD, "unverified")])
                 self.assertEqual(fingerprint(card), before)
-                self.assertEqual(fingerprint(db), previous)
-                self.assertFalse(list(home.rglob("index.db")))
+                self.assertFalse(self.cli(project, "search", "Manual replacement", home=profile)["results"])
+        # The checkout that wrote the card keeps its own description of the file.
+        hit, = self.cli(self.repo, "search", "payable")["results"]
+        self.assertEqual(hit["symbol"], METHOD)
 
     def legacy_files(self, root, *, commit):
         # Neither old SQLite content nor its transaction files are authoritative.
@@ -822,6 +876,268 @@ class GitStorage(unittest.TestCase):
             with self.subTest(operation=operation):
                 self.cli(root, operation, fail=True)
                 self.assertEqual(contents(), before)
+
+    def merge_both_ways(self, other, verify):
+        """Merge with the managed union driver, then again with conflict markers."""
+        start = self.git(self.repo, "rev-parse", "HEAD")
+        self.git(self.repo, "merge", "-q", "--no-edit", other)
+        self.assertEqual(self.git(self.repo, "diff", "--name-only", "--diff-filter=U"), "")
+        verify("union")
+        # A customized rule or a web merge without the driver leaves markers.
+        self.git(self.repo, "reset", "-q", "--hard", start)
+        (self.repo / ".git/info/attributes").write_text("*.grai merge=text\n*.json merge=text\n")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git(self.repo, "merge", "-q", "--no-edit", other)
+        conflicted = self.git(self.repo, "diff", "--name-only", "--diff-filter=U").split()
+        self.assertEqual(sorted(conflicted), sorted([CARD, PROOF]))
+        verify("text")
+
+    def test_branches_changing_one_java_file_merge_cards_without_conflicts(self):
+        self.git(self.repo, "init", "-q", "-b", "main")
+        source = self.repo / "src/Alpha.java"
+        source.parent.mkdir(parents=True)
+        names = ("alpha", "beta", "gamma", "delta", "omega")
+        original = "class Alpha {\n" + "".join(f"    int {n}() {{ return {i}; }}\n"
+                                                for i, n in enumerate(names)) + "}\n"
+        source.write_text(original)
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Java sources")
+        self.cli(self.repo, "analyze")
+        texts = {"gamma": "Sits in the middle.", "beta": "Follows alpha.", "delta": "Precedes omega."}
+        self.describe_symbol(self.repo, "Alpha#gamma()", texts["gamma"])
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Describe gamma")
+        # Each branch changes one method body, so both change the card trailer.
+        # The second describes beta, next to the first branch's change.
+        self.git(self.repo, "checkout", "-q", "-b", "first")
+        source.write_text(original.replace("return 0;", "return 10;"))
+        self.cli(self.repo, "sync")
+        self.describe_symbol(self.repo, "Alpha#delta()", texts["delta"])
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Change alpha and describe delta")
+        tree = self.base / "Second worktree"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "second", str(tree), "main")
+        (tree / "src/Alpha.java").write_text(original.replace("return 4;", "return 40;"))
+        self.cli(tree, "analyze")
+        self.describe_symbol(tree, "Alpha#beta()", texts["beta"])
+        self.git(tree, "add", "-A")
+        self.git(tree, "commit", "-qm", "Change omega and describe beta")
+        self.git(self.repo, "merge", "-q", "--no-edit", "second")
+        self.assertEqual(self.git(self.repo, "diff", "--name-only", "--diff-filter=U"), "")
+        self.assertEqual((self.repo / CARD).read_text().count("<!-- grai-md/3 "), 2)
+        merged = source.read_text()
+        self.assertEqual(merged, original.replace("return 0;", "return 10;").replace("return 4;", "return 40;"))
+        report = self.cli(self.repo, "sync")
+        self.assertEqual(report["enrichment"]["completed"], 3)
+        self.assertNotIn("held_cards", report)
+        card = (self.repo / CARD).read_text()
+        body, trailer = card.split("\n<!-- grai-md/3 ")
+        self.assertEqual(trailer, f"{short(merged)} -->\n")
+        for name in names:
+            line = f"- `{name}()` — {texts[name]}\n" if name in texts else f"- `{name}()`\n"
+            self.assertEqual(body.count(f"- `{name}()`"), 1)
+            self.assertIn(line, body)
+        evidence = (self.repo / PROOF).read_text().splitlines()
+        self.assertEqual([json.loads(line.removesuffix(","))["key"] for line in evidence[1:-1]],
+                         ["Alpha#beta()", "Alpha#gamma()", "Alpha#delta()"])
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Rewrite the merged maps")
+        self.assertEqual(self.cli(self.repo, "sync")["enrichment"]["completed"], 3)
+        self.assertEqual(self.git(self.repo, "status", "--porcelain"), "")
+        clone, home = self.base / "Team checkout", self.base / "Team home"
+        home.mkdir(mode=0o700)
+        self.git(self.base, "clone", "--no-hardlinks", "-q", "-b", "first", self.repo, clone)
+        self.assertEqual(self.cli(clone, "analyze", home=home)["enrichment"]["completed"], 3)
+        self.assertEqual(self.git(clone, "status", "--porcelain"), "")
+
+    def test_neighbour_description_survives_a_callee_change_on_another_branch(self):
+        self.git(self.repo, "init", "-q", "-b", "main")
+        source = self.repo / "src/Alpha.java"
+        source.parent.mkdir(parents=True)
+        original = ("class Alpha {\n    int alpha() { return rate(); }\n    int beta() { return 2; }\n"
+                    "    int apple() { return 3; }\n    int rate() { return 1; }\n}\n")
+        source.write_text(original)
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Java sources")
+        self.cli(self.repo, "analyze")
+        self.describe_symbol(self.repo, "Alpha#alpha()", "Returns the rate.", ["Reads the rate."])
+        self.describe_symbol(self.repo, "Alpha#apple()", "Returns three.")
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Describe alpha and apple")
+        # A callee change drops alpha's description on one branch, while the
+        # other describes beta on the next card line.
+        self.git(self.repo, "checkout", "-q", "-b", "callee")
+        source.write_text(original.replace("return 1;", "return 5;"))
+        self.assertEqual(self.cli(self.repo, "sync")["enrichment"]["completed"], 1)
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Change the rate")
+        tree = self.base / "Second worktree"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "neighbour", str(tree), "main")
+        self.cli(tree, "analyze")
+        self.describe_symbol(tree, "Alpha#beta()", "Returns two.")
+        self.git(tree, "add", "-A")
+        self.git(tree, "commit", "-qm", "Describe beta")
+
+        def verify(driver):
+            report = self.cli(self.repo, "sync")
+            self.assertNotIn("held_cards", report)
+            self.assertEqual(report["enrichment"]["completed"], 2)
+            card = (self.repo / CARD).read_text()
+            self.assertIn("- `alpha()`\n- `beta()` — Returns two.\n- `apple()` — Returns three.\n", card)
+            self.assertNotIn("Returns the rate.", card)
+            evidence = (self.repo / PROOF).read_text().splitlines()
+            self.assertEqual([json.loads(line.removesuffix(","))["key"] for line in evidence[1:-1]],
+                             ["Alpha#beta()", "Alpha#apple()"])
+            self.assertEqual(self.cli(self.repo, "describe", "--symbol", "Alpha#alpha()")["tasks"][0]["signature"],
+                             "Alpha#alpha()")
+
+        self.merge_both_ways("neighbour", verify)
+
+    def test_both_branches_describing_one_method_keep_the_current_text(self):
+        self.git(self.repo, "init", "-q", "-b", "main")
+        source = self.repo / "src/Alpha.java"
+        source.parent.mkdir(parents=True)
+        source.write_text("class Alpha {\n    void alpha() {}\n    void beta() {}\n    void gamma() {}\n}\n")
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Java sources")
+        self.cli(self.repo, "analyze")
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Share the map")
+        texts = {"first": "Written on the first branch.", "second": "Written on the second branch."}
+        self.git(self.repo, "checkout", "-q", "-b", "first")
+        self.describe_symbol(self.repo, "Alpha#beta()", texts["first"])
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Describe beta")
+        tree = self.base / "Second worktree"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "second", str(tree), "main")
+        self.cli(tree, "analyze")
+        self.describe_symbol(tree, "Alpha#beta()", texts["second"])
+        self.git(tree, "add", "-A")
+        self.git(tree, "commit", "-qm", "Describe beta differently")
+        self.git(self.repo, "merge", "-q", "--no-edit", "second")
+        self.assertEqual(self.git(self.repo, "diff", "--name-only", "--diff-filter=U"), "")
+        merged = (self.repo / CARD).read_text()
+        self.assertTrue(all(text in merged for text in texts.values()))
+        report = self.cli(self.repo, "sync")
+        self.assertNotIn("held_cards", report)
+        self.assertEqual(report["enrichment"]["completed"], 1)
+        card = (self.repo / CARD).read_text()
+        self.assertIn(f"- `beta()` — {texts['first']}\n", card)
+        self.assertNotIn(texts["second"], card)
+        self.assertEqual(card.count("- `beta()`"), 1)
+        evidence = (self.repo / PROOF).read_text().splitlines()
+        self.assertEqual([json.loads(line.removesuffix(","))["key"] for line in evidence[1:-1]], ["Alpha#beta()"])
+
+    def test_one_damaged_card_never_blocks_other_cards(self):
+        self.invoice()
+        self.submit_description()
+        self.describe_symbol(self.repo, "Beta#originalBeta()", "Does nothing yet.")
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Describe both types")
+        root, home = self.base / "Team checkout", self.base / "Team home"
+        home.mkdir(mode=0o700)
+        self.git(self.base, "clone", "--no-hardlinks", "-q", self.repo, root)
+        card = root / CARD
+        card.write_text(card.read_text().replace(SUMMARY, "Damaged summary.", 1))
+        report = self.cli(root, "analyze", home=home)
+        self.assertEqual(report["enrichment"]["completed"], 1)
+        self.assertEqual(held(report), [(CARD, "unverified")])
+        self.assertEqual(report["held_cards"]["count"], 1)
+        self.assertEqual(self.git(root, "status", "--porcelain").split(), ["M", CARD])
+        status = self.cli(root, "status", home=home)
+        self.assertEqual(held(status), [(CARD, "unverified")])
+        self.assertEqual(status["next"], "Ready for local graph queries. 1 shared card could not be imported "
+                                         "and stays untouched. Report held_cards to the user.")
+        self.assertIn(f"Map conflict in {CARD}: ", self.cli(root, "check", home=home, code=5))
+        self.git(root, "checkout", "-q", "--", ".grai")
+        report = self.cli(root, "sync", home=home)
+        self.assertEqual(report["enrichment"]["completed"], 2)
+        self.assertNotIn("held_cards", report)
+        self.assertNotIn("held_cards", self.cli(root, "check", home=home))
+        self.assertEqual(self.git(root, "status", "--porcelain"), "")
+
+    def test_card_from_a_newer_grai_is_held_until_an_upgrade(self):
+        self.invoice()
+        self.submit_description()
+        card = self.repo / CARD
+        card.write_text(card.read_text().split("\n<!-- grai-md/3 ")[0] + "\n<!-- grai-md/9 0123456789ab -->\n")
+        self.commit_maps("Share a card from a newer GRAI")
+        root, home = self.fresh_clone()
+        shared = {path: (root / path).read_bytes() for path in (CARD, PROOF, ".grai/src/src/Beta.java.grai")}
+        report = self.cli(root, "analyze", home=home)
+        self.assertEqual(held(report), [(CARD, "newer_layout")])
+        self.assertIn("A newer GRAI wrote this card. Upgrade GRAI before syncing", detail(report))
+        self.assertTrue(report["held_cards"]["next"].startswith("Upgrade GRAI, then run grai sync."))
+        self.assertEqual({path: (root / path).read_bytes() for path in shared}, shared)
+        self.assertTrue((root / ".grai/_index.grai").is_file())
+        self.assertEqual(self.git(root, "status", "--porcelain"), "")
+        error = self.cli(root, "check", home=home, code=6)
+        self.assertIn(f"A newer GRAI wrote {CARD}. Upgrade GRAI, then run grai sync", error)
+        self.assertTrue(self.cli(root, "status", home=home)["next"].startswith("Upgrade GRAI."))
+
+    def test_descriptions_made_while_a_card_is_held_join_it_when_released(self):
+        self.invoice()
+        self.submit_description()
+        self.commit_maps("Share the invoice map")
+        card = self.repo / CARD
+        card.write_text(card.read_text().replace(SUMMARY, "Typed by hand.", 1))
+        edited = card.read_bytes()
+        self.assertEqual(held(self.cli(self.repo, "sync")), [(CARD, "unverified")])
+        # The private index accepts descriptions of a held file. Its card waits.
+        _, response = self.describe_symbol(self.repo, "Alpha#rate()", "Returns the statutory rate.")
+        self.assertEqual(response["accepted"], 1)
+        self.assertEqual(card.read_bytes(), edited)
+        # Once the card imports again, it keeps the descriptions it lacks.
+        self.git(self.repo, "checkout", "-q", "--", ".grai/src")
+        report = self.cli(self.repo, "sync")
+        self.assertNotIn("held_cards", report)
+        self.assertEqual(report["enrichment"]["completed"], 2)
+        text = card.read_text()
+        self.assertIn(f"- `invoice()` — {SUMMARY}\n", text)
+        self.assertIn("- `rate()` — Returns the statutory rate.\n", text)
+        self.cli(self.repo, "check")
+
+    def test_attributed_analysis_keeps_descriptions_written_in_syntax_mode(self):
+        self.git(self.repo, "init", "-q", "-b", "main")
+        source = self.repo / "src/p/Alpha.java"
+        source.parent.mkdir(parents=True)
+        source.write_text("package p;\nimport java.util.List;\nclass Alpha {\n"
+                          "    int take(List<String> xs) { return helper(xs.size()); }\n"
+                          "    int helper(int n) { return n; }\n}\n")
+        # A second declaration of p.Alpha leaves both files to the syntax scan.
+        duplicate = self.repo / "dup/p/Alpha.java"
+        duplicate.parent.mkdir(parents=True)
+        duplicate.write_text("package p;\nclass Alpha {}\n")
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Java sources")
+        self.assertIn("duplicate_type_declarations", self.cli(self.repo, "analyze")["limitations"])
+        card, proof = ".grai/src/src/p/Alpha.java.grai", ".grai/evidence/src/p/Alpha.java.json"
+
+        def keys(root):
+            return [json.loads(line.removesuffix(","))["key"] for line in (root / proof).read_text().splitlines()[1:-1]]
+
+        task, response = self.describe_symbol(self.repo, "p.Alpha#take(List)", "Takes the size of the list.")
+        self.assertEqual(task["links"], [])
+        self.assertEqual(keys(self.repo), ["p.Alpha#take(List)"])
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-qm", "Describe take in syntax mode")
+        # Without the duplicate the analysis is attributed and spells types canonically.
+        self.git(self.repo, "rm", "-q", "dup/p/Alpha.java", ".grai/src/dup/p/Alpha.java.grai")
+        self.git(self.repo, "commit", "-qm", "Remove the duplicate type")
+        clone, home = self.base / "Team checkout", self.base / "Team home"
+        home.mkdir(mode=0o700)
+        self.git(self.base, "clone", "--no-hardlinks", "-q", self.repo, clone)
+        for root, profile, command in ((self.repo, None, "sync"), (clone, home, "analyze")):
+            with self.subTest(command=command):
+                report = self.cli(root, command, home=profile)
+                self.assertNotIn("duplicate_type_declarations", report["limitations"])
+                self.assertNotIn("held_cards", report)
+                self.assertEqual(report["enrichment"]["completed"], 1)
+                self.assertLessEqual(report["enrichment"]["pending"], response["enrichment"]["pending"])
+                self.assertIn(" — Takes the size of the list.\n", (root / card).read_text())
+                self.assertEqual(keys(root), ["p.Alpha#take(java.util.List)"])
+                hit = self.cli(root, "search", "size of the list", home=profile)["results"][0]
+                self.assertEqual(hit["symbol"], "p.Alpha#take(java.util.List)")
 
 
 if __name__ == "__main__":

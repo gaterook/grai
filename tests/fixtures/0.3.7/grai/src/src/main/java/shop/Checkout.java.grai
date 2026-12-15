@@ -1,0 +1,8 @@
+# `shop.Checkout` class implements [`shop.OrderManager`](OrderManager.java.grai)
+Accepts orders while stock remains.
+- `addOrder(Order)` — Rejects an empty or oversized order. Otherwise reserves its quantity.
+  - `addOrder` -> `Checkout.reserve(int)` — Holds the requested quantity.
+- `reserve(int)` — Subtracts the quantity from the available stock.
+- `remaining()` — Reports the stock left for new orders.
+
+<!-- grai-md/3 86a6f34709f6 -->

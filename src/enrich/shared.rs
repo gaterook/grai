@@ -5,11 +5,52 @@ use super::{Catalog, SCHEMA, describe, eligible, provenance};
 use crate::{
     files::{Root, Scan, digest},
     markdown::{self, MAX_CARD, compact::Record},
-    store::{Receipt, Snapshot, Symbol},
+    store::{Held, Receipt, Snapshot, Symbol},
 };
 use anyhow::{Result, ensure};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// What `restore` changed.
+pub struct Restored {
+    /// Changed cards whose descriptions were imported.
+    pub cards: usize,
+    /// Imported descriptions that are new or differ from the local ones.
+    pub descriptions: usize,
+    /// Fingerprints of the descriptions a card on the same branch removed.
+    pub removed: Vec<String>,
+    /// Whether a card was held, released or held for another reason.
+    pub held_changed: bool,
+}
+
+/// The longest import error kept for a held card, in bytes.
+const MAX_DETAIL: usize = 200;
+
+impl Held {
+    /// Classifies an import error. The detail can quote untrusted text, so it
+    /// keeps one line without control or bidirectional characters.
+    pub(crate) fn of(e: &anyhow::Error, card: String, evidence: String) -> Self {
+        let reason = if e.is::<markdown::compact::NewerLayout>() {
+            "newer_layout"
+        } else if e.is::<markdown::compact::UnsupportedLayout>() {
+            "unsupported_layout"
+        } else {
+            "unverified"
+        };
+        let detail = format!("{e:#}").replace(
+            |c: char| {
+                c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            },
+            " ",
+        );
+        Self {
+            card,
+            evidence,
+            reason: reason.to_owned(),
+            detail: detail[..detail.floor_char_boundary(MAX_DETAIL)].to_owned(),
+        }
+    }
+}
 
 /// Every description in the card must come from its evidence. Import only
 /// entries whose declaration and fingerprint match the new analysis. A valid
@@ -33,23 +74,34 @@ fn read_compact(
     let mut candidates = HashMap::new();
     for symbol in symbols.iter().filter(|s| eligible(s)) {
         let s = catalog.symbols[symbol.id.as_str()];
+        // An entry a syntax-only analysis wrote names the declaration and
+        // its code as that analysis did. It is validated against this one.
+        if let Some(key) = catalog.syntax(s)? {
+            candidates.insert(key, (s, catalog.evidence(s)?));
+        }
         let ev = catalog.evidence(s)?;
         candidates.insert((s.signature.clone(), ev.fingerprint.clone()), (s, ev));
     }
     let mut seen = HashSet::new();
     for (entry, complete) in record.entries.iter().zip(&prose.complete) {
-        let key = (entry.key.clone(), entry.fingerprint.clone());
-        if !seen.insert(key.clone()) {
-            // Both sides of a merge described the declaration. The current
-            // branch's entry comes first. Elsewhere a copy is an error.
-            ensure!(record.merged, "Duplicate shared entry");
+        // A line the card no longer shows leaves the entry pending, and it
+        // never hides a later complete copy.
+        if !*complete {
             continue;
         }
-        // A changed declaration, target or site, or a line the card no
-        // longer shows, leaves the declaration pending.
-        let (true, Some((s, ev))) = (*complete, candidates.remove(&key)) else {
+        // Both sides of a merge can describe one declaration. The current
+        // branch's entry comes first, after a union merge as after `unmerge`.
+        let key = (entry.key.clone(), entry.fingerprint.clone());
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        // A changed declaration, target or site leaves the declaration pending.
+        let Some((s, ev)) = candidates.remove(&key) else {
             continue;
         };
+        if imported.contains_key(&s.id) {
+            continue;
+        }
         let metadata = json!({"host":entry.host,"model":entry.model});
         let (host, model) = provenance(&metadata)?;
         let validated = describe(
@@ -70,6 +122,12 @@ fn read_compact(
 /// so they follow identical code to the new branch. Otherwise the card is
 /// authoritative for its file, and the fingerprints of the descriptions it
 /// removed are returned so the pool forgets them too.
+///
+/// A card that fails to import is held instead of stopping the project: it
+/// is neither imported, rewritten nor removed, and this checkout keeps its
+/// own descriptions of that file. Held cards are retried whenever restore
+/// runs. One that imports later only adds descriptions, because it was never
+/// reconciled with the work done while it was held.
 pub fn restore(
     root: &Root,
     scan: &Scan,
@@ -77,12 +135,13 @@ pub fn restore(
     receipt: &mut Receipt,
     rebuild: bool,
     keep: bool,
-) -> Result<(bool, Vec<String>)> {
+) -> Result<Restored> {
     let mut catalog = Catalog::new(scan, current)?;
     let mut per_file: HashMap<&str, Vec<&Symbol>> = HashMap::new();
     for s in &current.analysis.symbols {
         per_file.entry(&s.file).or_default().push(s);
     }
+    let before = std::mem::take(&mut receipt.held);
     let mut changes = Vec::new();
     for source in &scan.files {
         let path = format!(".grai/src/{}.grai", source.path);
@@ -114,8 +173,9 @@ pub fn restore(
             {
                 return Ok(None);
             }
-            // After a conflicted merge, import the verified prose of both
-            // sides. The writer then replaces both files.
+            // After a merge, by the union driver or with conflict markers,
+            // import the verified prose of both sides. The writer then
+            // replaces both files.
             let text = std::str::from_utf8(&bytes)?;
             let merged = markdown::compact::unmerge(text)?;
             let body = markdown::compact::open(merged.as_deref().unwrap_or(text).as_bytes())?;
@@ -124,39 +184,53 @@ pub fn restore(
                     !markdown::compact::has_prose(body),
                     "Missing verification data. Check out .grai/evidence with .grai/src"
                 );
-                return Ok(Some(BTreeMap::new()));
+                return Ok(Some((BTreeMap::new(), None)));
             };
             let proof_hash = digest(&proof);
-            let record = match markdown::compact::unmerge(std::str::from_utf8(&proof)?)? {
+            let proof_text = std::str::from_utf8(&proof)?;
+            let record = match markdown::compact::unmerge(proof_text)? {
                 Some(text) => Record::merged(&text)?,
-                None => Record::read(&proof)?,
+                // A union merge can leave two headers, which only the line
+                // reader accepts. Other damage reports the JSON error.
+                None => {
+                    Record::read(&proof).or_else(|e| Record::merged(proof_text).map_err(|_| e))?
+                }
             };
             let data = read_compact(body, &record, symbols, &mut catalog)?;
-            receipt.outputs.insert(proof_path, proof_hash);
-            Ok(Some(data))
-        })()
-        .map_err(|e| {
-            // Only the outermost message reaches the user, so it names the cause.
-            let remedy = if e.is::<markdown::compact::NewerLayout>() {
-                "A newer GRAI wrote the card. Upgrade GRAI before syncing"
-            } else if e.is::<markdown::compact::UnsupportedLayout>() {
-                "The card layout is unsupported. Remove the card and its evidence, then run grai sync"
-            } else {
-                "Review shared evidence or preserve edits before retrying"
-            };
-            e.context(format!("Map conflict in {path}. {remedy}"))
-        })?;
-        let Some(imported) = imported else {
-            continue;
+            Ok(Some((data, Some(proof_hash))))
+        })();
+        let imported = match imported {
+            Ok(Some((imported, proof_hash))) => {
+                if let Some(proof_hash) = proof_hash {
+                    receipt.outputs.insert(proof_path, proof_hash);
+                }
+                imported
+            }
+            Ok(None) => continue,
+            Err(e) => {
+                // Neither file is rewritten or removed while both keep these
+                // digests, so they leave the published outputs.
+                receipt.outputs.remove(&path);
+                receipt.outputs.remove(&proof_path);
+                let evidence = markdown::found(root, &proof_path);
+                receipt.held.insert(path, Held::of(&e, hash, evidence));
+                continue;
+            }
         };
-        changes.push((symbols, imported));
+        let keep = keep || before.contains_key(&path);
+        changes.push((symbols, imported, keep));
         // In memory only. The writer rechecks this hash under the project
         // lock before replacing any stale generated card.
         receipt.outputs.insert(path, hash);
     }
-    let changed = !changes.is_empty();
+    let cards = changes.len();
+    let descriptions = changes
+        .iter()
+        .flat_map(|(_, imported, _)| imported)
+        .filter(|(id, d)| current.descriptions.get(*id) != Some(*d))
+        .count();
     let mut removed = Vec::new();
-    for (symbols, imported) in changes {
+    for (symbols, imported, keep) in changes {
         if !keep {
             for s in symbols {
                 if let Some(d) = current.descriptions.remove(&s.id)
@@ -168,5 +242,37 @@ pub fn restore(
         }
         current.descriptions.extend(imported);
     }
-    Ok((changed, removed))
+    Ok(Restored {
+        cards,
+        descriptions,
+        removed,
+        held_changed: receipt.held != before,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markdown::compact::{NewerLayout, UnsupportedLayout};
+
+    #[test]
+    fn held_reasons_follow_the_import_error() {
+        let held = |e: anyhow::Error| Held::of(&e, "c".into(), String::new());
+        assert_eq!(held(NewerLayout.into()).reason, "newer_layout");
+        let wrapped = anyhow::Error::new(NewerLayout).context("Reading a card");
+        assert_eq!(held(wrapped).reason, "newer_layout");
+        assert_eq!(held(UnsupportedLayout.into()).reason, "unsupported_layout");
+        let other = held(anyhow::anyhow!("Missing map footer"));
+        assert_eq!(
+            (other.reason.as_str(), other.detail.as_str()),
+            ("unverified", "Missing map footer")
+        );
+        // The detail keeps the whole chain on one plain line.
+        let chain = anyhow::anyhow!("Inner\u{202e}cause\n").context("Outer");
+        assert_eq!(held(chain).detail, "Outer: Inner cause ");
+        let long = held(anyhow::anyhow!("{}", "é".repeat(150))).detail;
+        assert_eq!((long.len(), long.chars().count()), (200, 100));
+        let odd = held(anyhow::anyhow!("x{}", "é".repeat(150))).detail;
+        assert_eq!(odd.len(), 199);
+    }
 }

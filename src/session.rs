@@ -685,6 +685,9 @@ impl Session {
                         ] {
                             info[k] = status[k].clone()
                         }
+                        if let Some(held) = status.get("held_cards") {
+                            info["held_cards"] = held.clone();
+                        }
                     }
                     Err(_) => info["unavailable"] = json!(true),
                 }
