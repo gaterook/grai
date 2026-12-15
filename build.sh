@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build both local desktop packages. All installation steps are deliberately separate.
+# Build the local Codex, Claude Code and Claude Desktop packages. All installation steps are deliberately separate.
 set -euo pipefail
 root="$(cd "$(dirname "$0")" && pwd -P)"
 if [[ $# != 0 ]]; then

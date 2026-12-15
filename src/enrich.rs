@@ -2539,7 +2539,7 @@ mod tests {
         ] {
             assert!(doc.contains(counts));
         }
-        let skill = include_str!("../packaging/codex/skills/enrich/SKILL.md");
+        let skill = include_str!("../packaging/skills/enrich/SKILL.md");
         for phrase in [
             "Pass `tests` or `bodyless` only when the user asks.",
             "When `opted_out` is above zero, report it",

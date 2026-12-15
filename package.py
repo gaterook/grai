@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Assemble local Codex and Claude Desktop packages that start with no project selected."""
+"""Assemble local Codex, Claude Code and Claude Desktop packages that start with no project selected."""
 
 import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import sys
@@ -15,12 +16,58 @@ import zipfile
 ROOT = Path(__file__).resolve().parent
 TEMPLATES = ROOT / "packaging"
 RUNTIME = ("grai", "grai.jar")
+SKILLS = ("setup", "analyze", "projects", "enrich", "explore", "locate")
+# Every plugin starts the same multi-project server.
+SERVER_ARGS = ["serve", "--interactive", "--multi", "--threads", "5", "--setup", "--watch"]
+# Host values for the shared skill templates. Longer host text lives in
+# packaging/<host>/fragments and the shared text in packaging/fragments.
+HOSTS = {
+    "codex": {"command": "$grai:", "client": "Codex", "restart": "fully quit and reopen Codex", "host": "codex"},
+    "claude-code": {"command": "/grai:", "client": "Claude Code", "restart": "fully quit and restart Claude Code",
+                    "host": "claude"},
+}
+PLACEHOLDER = re.compile(r"\{\{([a-z]+)\}\}")
 
 
-def check_output(directory: Path, staged: Path) -> None:
+class Renderer:
+    """Fill the shared templates for one host. Unknown placeholders, leftover
+    braces and unused values or fragments fail packaging."""
+
+    def __init__(self, host: str) -> None:
+        self.values = dict(HOSTS[host])
+        self.fragments: dict[str, str] = {}
+        for folder in (TEMPLATES / "fragments", TEMPLATES / host / "fragments"):
+            for path in sorted(folder.glob("*.md")):
+                if path.stem in self.values or path.stem in self.fragments:
+                    raise ValueError(f"Duplicate placeholder {path.stem} for {host}")
+                self.fragments[path.stem] = path.read_text(encoding="utf-8").rstrip("\n")
+        self.used: set[str] = set()
+
+    def render(self, text: str, depth: int = 0) -> str:
+        def replace(match: re.Match) -> str:
+            name = match.group(1)
+            self.used.add(name)
+            if name in self.values:
+                return self.values[name]
+            if name in self.fragments and depth < 2:
+                return self.render(self.fragments[name], depth + 1)
+            raise ValueError(f"Unknown or nested placeholder {name}")
+
+        result = PLACEHOLDER.sub(replace, text)
+        if "{{" in result or "}}" in result:
+            raise ValueError("A packaged file keeps unrendered braces")
+        return result
+
+    def finish(self) -> None:
+        unused = (set(self.values) | set(self.fragments)) - self.used
+        if unused:
+            raise ValueError(f"Unused template values or fragments: {', '.join(sorted(unused))}")
+
+
+def check_output(directory: Path, staged: Path, catalog: str) -> None:
     """Keep unrelated files out of the directory replaced during a rebuild."""
     if directory.is_symlink():
-        raise ValueError("Refusing to replace a symlinked Codex output folder")
+        raise ValueError(f"Refusing to replace a symlinked output folder: {directory.name}")
     if not directory.exists():
         return
     for path in directory.rglob("*"):
@@ -29,10 +76,28 @@ def check_output(directory: Path, staged: Path) -> None:
         known_folder = path.is_dir() and expected.is_dir()
         if path.is_symlink() or not (known_file or known_folder):
             raise ValueError(f"Unexpected file in the generated marketplace: {path}")
-    catalog = directory / ".agents/plugins/marketplace.json"
-    content = json.loads(catalog.read_text(encoding="utf-8")) if catalog.is_file() else None
+    manifest = directory / catalog
+    content = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else None
     if not isinstance(content, dict) or content.get("name") != "grai-local":
-        raise ValueError("Refusing to replace an unrecognized Codex output folder")
+        raise ValueError(f"Refusing to replace an unrecognized output folder: {directory.name}")
+
+
+def write_skills(renderer: Renderer, plugin: Path) -> None:
+    for name in SKILLS:
+        target = plugin / "skills" / name / "SKILL.md"
+        target.parent.mkdir(parents=True)
+        text = (TEMPLATES / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
+        target.write_text(renderer.render(text), encoding="utf-8")
+
+
+def write_runtime(plugin: Path, runtime: Path) -> None:
+    (plugin / "server").mkdir()
+    for name in RUNTIME:
+        shutil.copy(runtime / name, plugin / "server" / name)
+
+
+def write_json(path: Path, value: dict) -> None:
+    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
 
 
 def write_codex(staging: Path, runtime: Path) -> None:
@@ -41,25 +106,41 @@ def write_codex(staging: Path, runtime: Path) -> None:
     catalog.mkdir(parents=True)
     shutil.copyfile(source / "marketplace.json", catalog / "marketplace.json")
     plugin = staging / "plugins/grai"
-    for name in [".codex-plugin/plugin.json", "skills/setup/SKILL.md",
-                 "skills/analyze/SKILL.md", "skills/projects/SKILL.md", "skills/enrich/SKILL.md", "skills/explore/SKILL.md",
-                 "skills/locate/SKILL.md"]:
-        (plugin / name).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source / name, plugin / name)
-    (plugin / "server").mkdir()
-    for name in RUNTIME:
-        shutil.copy(runtime / name, plugin / "server" / name)
+    (plugin / ".codex-plugin").mkdir(parents=True)
+    shutil.copyfile(source / ".codex-plugin/plugin.json", plugin / ".codex-plugin/plugin.json")
+    renderer = Renderer("codex")
+    write_skills(renderer, plugin)
+    renderer.finish()
+    write_runtime(plugin, runtime)
     # Codex resolves the plugin server's relative cwd against the installed plugin.
     server = {
         "command": "./server/grai",
         "cwd": ".",
-        "args": ["serve", "--interactive", "--multi", "--threads", "5", "--setup", "--watch"],
+        "args": SERVER_ARGS,
         "startup_timeout_sec": 30,
         "tool_timeout_sec": 600,
     }
-    (plugin / ".mcp.json").write_text(
-        json.dumps({"mcpServers": {"grai": server}}, indent=2) + "\n", encoding="utf-8"
-    )
+    write_json(plugin / ".mcp.json", {"mcpServers": {"grai": server}})
+
+
+def write_claude_code(staging: Path, runtime: Path) -> None:
+    source = TEMPLATES / "claude-code"
+    (staging / ".claude-plugin").mkdir(parents=True)
+    shutil.copyfile(source / "marketplace.json", staging / ".claude-plugin/marketplace.json")
+    plugin = staging / "plugins/grai"
+    (plugin / ".claude-plugin").mkdir(parents=True)
+    shutil.copyfile(source / ".claude-plugin/plugin.json", plugin / ".claude-plugin/plugin.json")
+    renderer = Renderer("claude-code")
+    write_skills(renderer, plugin)
+    (plugin / "agents").mkdir()
+    agent = (source / "agents/grai-worker.md").read_text(encoding="utf-8")
+    (plugin / "agents/grai-worker.md").write_text(renderer.render(agent), encoding="utf-8")
+    renderer.finish()
+    write_runtime(plugin, runtime)
+    # Claude Code substitutes the installed plugin folder. It has no cwd or
+    # per-server timeout keys.
+    server = {"command": "${CLAUDE_PLUGIN_ROOT}/server/grai", "args": SERVER_ARGS}
+    write_json(plugin / ".mcp.json", {"mcpServers": {"grai": server}})
 
 
 def write_bundle(bundle: Path, files: dict[str, Path]) -> None:
@@ -74,6 +155,19 @@ def write_bundle(bundle: Path, files: dict[str, Path]) -> None:
             archive.writestr(info, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
 
 
+def replace_folder(stage: Path, name: str, target: Path) -> None:
+    """Swap a freshly staged marketplace into place, restoring the old one on failure."""
+    old = stage / f"old-{name}"
+    if target.exists():
+        target.rename(old)
+    try:
+        (stage / name).rename(target)
+    except OSError:
+        if old.exists():
+            old.rename(target)
+        raise
+
+
 def package(runtime: Path, output: Path) -> None:
     if runtime.is_symlink() or output.is_symlink():
         raise ValueError("Build and output folders must be local directories")
@@ -84,35 +178,35 @@ def package(runtime: Path, output: Path) -> None:
     if not os.access(runtime / "grai", os.X_OK):
         raise ValueError("The native grai server must be executable")
     output.mkdir(mode=0o700, exist_ok=True)
-    codex = output / "codex"
+    # Each marketplace folder, its catalog and its standalone archive.
+    markets = {
+        "codex": (".agents/plugins/marketplace.json", "grai-codex.zip", "grai-local", write_codex),
+        "claude-code": (".claude-plugin/marketplace.json", "grai-claude-code.zip", "grai-claude-code",
+                        write_claude_code),
+    }
     bundle = output / "grai.mcpb"
-    portable = output / "grai-codex.zip"
-    for archive in [bundle, portable]:
+    archives = [bundle] + [output / archive for _, archive, _, _ in markets.values()]
+    for archive in archives:
         if archive.is_symlink() or (archive.exists() and not archive.is_file()):
             raise ValueError("Refusing to replace an unsafe bundle destination")
     with tempfile.TemporaryDirectory(dir=output) as temp:
         stage = Path(temp)
-        write_codex(stage / "codex", runtime)
         files = {"manifest.json": TEMPLATES / "claude/manifest.json"}
         files.update({f"server/{name}": runtime / name for name in RUNTIME})
         write_bundle(stage / bundle.name, files)
-        # Archive only the clean, freshly assembled marketplace, including dotfiles.
-        market = stage / "codex"
-        write_bundle(stage / portable.name, {
-            "grai-local/" + p.relative_to(market).as_posix(): p
-            for p in market.rglob("*") if p.is_file()
-        })
-        check_output(codex, stage / "codex")
-        if codex.exists():
-            codex.rename(stage / "old-codex")
-        try:
-            (stage / "codex").rename(codex)
-        except OSError:
-            if (stage / "old-codex").exists():
-                (stage / "old-codex").rename(codex)
-            raise
-        (stage / "grai.mcpb").replace(bundle)
-        (stage / portable.name).replace(portable)
+        for name, (catalog, archive, prefix, write) in markets.items():
+            write(stage / name, runtime)
+            # Archive only the clean, freshly assembled marketplace, including dotfiles.
+            market = stage / name
+            write_bundle(stage / archive, {
+                f"{prefix}/" + p.relative_to(market).as_posix(): p
+                for p in market.rglob("*") if p.is_file()
+            })
+            check_output(output / name, market, catalog)
+        for name in markets:
+            replace_folder(stage, name, output / name)
+        for archive in archives:
+            (stage / archive.name).replace(archive)
 
 
 def main() -> None:
@@ -126,8 +220,11 @@ def main() -> None:
         parser.error(str(error))
     print(f"Codex marketplace: {ROOT / 'dist/codex'}")
     print(f"Standalone Codex archive: {ROOT / 'dist/grai-codex.zip'}")
+    print(f"Claude Code marketplace: {ROOT / 'dist/claude-code'}")
+    print(f"Standalone Claude Code archive: {ROOT / 'dist/grai-claude-code.zip'}")
     print(f"Claude Desktop extension: {ROOT / 'dist/grai.mcpb'}")
-    print("After installation, use $grai:analyze in Codex or ask Claude to run grai_analyze.")
+    print("After installation, use $grai:analyze in Codex, /grai:analyze in Claude Code, "
+          "or ask Claude Desktop to run grai_analyze.")
 
 
 if __name__ == "__main__":

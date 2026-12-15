@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Exercise both desktop packages using only throwaway projects and client profiles."""
+"""Exercise the desktop packages using only throwaway projects and client profiles."""
 
 import argparse
 from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -21,6 +22,8 @@ import package
 TOOLS = {"grai_projects", "grai_tasks", "grai_submit", "grai_analyze", "grai_close", "grai_index", "index_status", "get_symbol",
          "get_hierarchy", "get_calls", "search", "locate", "find_path", "outline", "impact", "get_source"}
 ARGS = ["serve", "--interactive", "--multi", "--threads", "5", "--setup", "--watch"]
+# The only tools of the Claude Code worker agent.
+WORKER_TOOLS = ["mcp__plugin_grai_grai__grai_tasks", "mcp__plugin_grai_grai__grai_submit"]
 PROJECT = "class Demo { void checkout() { reserve(); } void reserve() {} }\n"
 
 
@@ -80,9 +83,12 @@ def check_packaging(base, claude):
     first = bundle.read_bytes()
     portable = output / "grai-codex.zip"
     original_codex = portable.read_bytes()
+    claude_code = output / "grai-claude-code.zip"
+    original_claude_code = claude_code.read_bytes()
     package.package(ROOT / "target", output)
     assert first == bundle.read_bytes(), "Repeated packaging changed the Claude bundle"
     assert original_codex == portable.read_bytes(), "Repeated packaging changed the Codex archive"
+    assert original_claude_code == claude_code.read_bytes(), "Repeated packaging changed the Claude Code archive"
     with zipfile.ZipFile(portable) as archive:
         market = output / "codex"
         assert set(archive.namelist()) == {"grai-local/" + p.relative_to(market).as_posix()
@@ -93,16 +99,98 @@ def check_packaging(base, claude):
     assert str(base) not in json.dumps(config) and str(ROOT) not in json.dumps(config)
     assert json.loads((plugin / ".codex-plugin/plugin.json").read_text())["version"] == "0.3.7"
     assert {p.name for p in (plugin / "server").iterdir()} == {"grai", "grai.jar"}
+    check_claude_code_package(output)
+    check_rendered(output)
+    check_renderer()
     target = claude / "src/Demo.java"
-    extra = plugin / "extra"
-    extra.symlink_to(target)
+    for folder in (plugin, output / "claude-code/plugins/grai"):
+        extra = folder / "extra"
+        extra.symlink_to(target)
+        try:
+            package.package(ROOT / "target", output)
+        except ValueError:
+            assert target.read_text(encoding="utf-8") == PROJECT and extra.is_symlink()
+            extra.unlink()
+        else:
+            raise AssertionError("The builder replaced a modified output directory")
+
+
+def check_claude_code_package(output):
+    """The Claude Code marketplace, its plugin and the standalone archive."""
+    market = output / "claude-code"
+    plugin = market / "plugins/grai"
+    files = {p.relative_to(market).as_posix() for p in market.rglob("*") if p.is_file()}
+    expected = {".claude-plugin/marketplace.json"} | {"plugins/grai/" + name for name in [
+        ".claude-plugin/plugin.json", ".mcp.json", "agents/grai-worker.md", "server/grai", "server/grai.jar",
+        *[f"skills/{skill}/SKILL.md" for skill in package.SKILLS]]}
+    assert files == expected, files ^ expected
+    with zipfile.ZipFile(output / "grai-claude-code.zip") as archive:
+        assert set(archive.namelist()) == {"grai-claude-code/" + name for name in files}
+        assert archive.getinfo("grai-claude-code/plugins/grai/server/grai").external_attr >> 16 & 0o777 == 0o755
+    assert (plugin / "server/grai").stat().st_mode & 0o777 == 0o755
+    version = json.loads((output / "codex/plugins/grai/.codex-plugin/plugin.json").read_text())["version"]
+    manifest = json.loads((plugin / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
+    assert (manifest["name"], manifest["version"]) == ("grai", version), manifest
+    catalog = json.loads((market / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
+    entry, = catalog["plugins"]
+    assert catalog["name"] == "grai-local" and catalog["owner"]["name"] == "GRAI", catalog
+    assert (entry["name"], entry["source"], entry["version"]) == ("grai", "./plugins/grai", version), entry
+    # A portable server entry: the plugin root is substituted at launch.
+    config = json.loads((plugin / ".mcp.json").read_text(encoding="utf-8"))
+    assert config == {"mcpServers": {"grai": {"command": "${CLAUDE_PLUGIN_ROOT}/server/grai", "args": ARGS}}}
+    fields, body = frontmatter(plugin / "agents/grai-worker.md")
+    assert set(fields) == {"name", "description", "tools", "model"}, fields
+    assert (fields["name"], fields["model"]) == ("grai-worker", "haiku"), fields
+    assert [tool.strip() for tool in fields["tools"].split(",")] == WORKER_TOOLS, fields
+    assert "GRAI worker." in body and "exact model ID" in body
+
+
+def frontmatter(path):
+    """Read simple one-line `key: value` frontmatter without a YAML dependency."""
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith("---\n"), path
+    head, body = text[4:].split("\n---\n", 1)
+    fields = {}
+    for line in head.splitlines():
+        key, separator, value = line.partition(":")
+        assert separator and key == key.strip() and key not in fields, line
+        fields[key] = value.strip()
+    return fields, body
+
+
+def check_rendered(output):
+    """Each plugin gets the shared skills in its own words and nothing of the other host."""
+    foreign = {"codex": ["/grai:", "grai-worker", "CLAUDE_PLUGIN_ROOT"],
+               "claude-code": ["$grai:", "spawn_agent", "list_agent_models", "Luna"]}
+    for host, words in foreign.items():
+        plugin = output / host / "plugins/grai"
+        texts = [*(plugin / "skills").rglob("SKILL.md"), *(plugin / "agents").glob("*.md")]
+        assert len(texts) == len(package.SKILLS) + (host == "claude-code"), texts
+        for path in texts:
+            text = path.read_text(encoding="utf-8")
+            assert "{{" not in text and "}}" not in text, path
+            for word in words:
+                assert word not in text, (path, word)
+            for name in re.findall(r"`(grai_[a-z_]+)`", text):
+                assert name in TOOLS, (path, name)
+
+
+def check_renderer():
+    """Packaging refuses unknown placeholders, leftover braces and unused fragments."""
+    for text in ["{{unknown}}", "{{ command }}", "{{Command}}", "}} {{"]:
+        try:
+            package.Renderer("codex").render(text)
+        except ValueError:
+            continue
+        raise AssertionError(f"Rendered {text!r}")
+    renderer = package.Renderer("claude-code")
+    renderer.render("{{command}}")
     try:
-        package.package(ROOT / "target", output)
-    except ValueError:
-        assert target.read_text(encoding="utf-8") == PROJECT and extra.is_symlink()
-        extra.unlink()
+        renderer.finish()
+    except ValueError as error:
+        assert "select" in str(error) and "command" not in str(error), error
     else:
-        raise AssertionError("The builder replaced a modified output directory")
+        raise AssertionError("Packaging accepted unused fragments")
 
 
 def check_unbound(call, project):
@@ -310,6 +398,38 @@ def check_claude(base, env, mcpb, project, other):
     print("Claude bundle passed unbound startup and headless selection, switching, watch and close checks")
 
 
+def check_claude_code(base, env, project, other, validate):
+    """Start the server exactly as the Claude Code plugin declares it."""
+    plugin = base / "dist/claude-code/plugins/grai"
+    server = json.loads((plugin / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["grai"]
+    command = [part.replace("${CLAUDE_PLUGIN_ROOT}", str(plugin)) for part in [server["command"], *server["args"]]]
+    # Claude Code starts the server in the open project; it must not bind it.
+    with connection(command, project, env) as rpc:
+        rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                           "clientInfo": {"name": "grai-check", "version": "1"}})
+        rpc("notifications/initialized", {}, notify=True)
+        tools = {t["name"] for t in rpc("tools/list", {})["tools"]}
+        assert TOOLS <= tools, tools
+        # The worker agent names this plugin's server tools by suffix.
+        assert {name.removeprefix("mcp__plugin_grai_grai__") for name in WORKER_TOOLS} <= tools
+
+        def call(tool, arg):
+            return rpc("tools/call", {"name": tool, "arguments": arg})
+
+        check_unbound(call, project)
+        policy = answer(call("index_status", {}))["worker_policy"]
+        assert {(f["host"], f["source"]) for f in policy["families"]} == {("codex", "built-in"), ("claude", "built-in")}
+    assert not (other / ".grai").exists()
+    if not validate:
+        print("Claude Code plugin passed package and unbound startup checks")
+    elif shutil.which("claude"):
+        for target in [base / "dist/claude-code", plugin]:
+            run(["claude", "plugin", "validate", target, "--strict"], base, env)
+        print("Claude Code plugin passed package, unbound startup and claude plugin validate checks")
+    else:
+        print("Claude Code plugin passed package and unbound startup checks; claude plugin validate skipped: no claude CLI")
+
+
 def check_codex(base, env, market, project, other, headless):
     # Keep app-server's speculative model connection local, even with no turn/start.
     (Path(env["CODEX_HOME"]) / "config.toml").write_text(
@@ -390,6 +510,8 @@ def fixtures(base):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--codex", action="store_true", help="Install into a temporary Codex profile")
+    parser.add_argument("--claude-code", action="store_true",
+                        help="Also run claude plugin validate when the claude CLI is installed")
     parser.add_argument("--mcpb", type=Path, help="Use the official mcpb CLI for unpacking and validation")
     args = parser.parse_args()
     if not __debug__:
@@ -405,6 +527,7 @@ def main():
         claude, alternate = fixtures(base / "Claude project")
         check_packaging(base, claude)
         check_claude(base, env, args.mcpb.resolve() if args.mcpb else None, claude, alternate)
+        check_claude_code(base, env, *fixtures(base / "Claude Code project"), args.claude_code)
         if args.codex:
             check_codex_packages(base, env, *fixtures(base / "Codex project"))
 

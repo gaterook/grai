@@ -1,0 +1,1 @@
+Use the worker catalog and explicitly request the latest stable model that `index_status.worker_policy` allows for `codex` (by default Luna, minimum `gpt-6-luna`) with fresh context for up to five workers.

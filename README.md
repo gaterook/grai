@@ -40,8 +40,18 @@ The build runs Java and Rust tests and creates the packages below. Follow the in
 | Client | Package |
 | --- | --- |
 | [Codex](INSTALL.md#codex) | Install the local marketplace from `dist/grai-codex.zip`. |
+| [Claude Code](INSTALL.md#claude-code) | Install the local plugin marketplace from `dist/claude-code` or `dist/grai-claude-code.zip`. |
 | [Claude Desktop](INSTALL.md#claude-desktop) | Review and enable `dist/grai.mcpb` in Settings. |
-| [Claude Code](INSTALL.md#claude-code) or [another MCP editor](INSTALL.md#cursor-and-other-mcp-editors) | Register the executable as a user-scoped stdio server. Keep the matching `grai.jar` beside it. |
+| [Another MCP editor](INSTALL.md#cursor-and-other-mcp-editors) | Register the executable as a user-scoped stdio server. Keep the matching `grai.jar` beside it. |
+
+Each host gets the same graph tools. Descriptions depend on what the host lets GRAI's workers do.
+
+| Host | Install | Graph and locate | Descriptions | Verified |
+| --- | --- | --- | --- | --- |
+| Codex | Plugin | `$grai:analyze`, `$grai:locate` and the other `$grai:` skills | Native small-model workers through `$grai:enrich` | Isolated app-server checks and one Luna worker through a test adapter |
+| Claude Code | Plugin | `/grai:analyze`, `/grai:locate` and the other `/grai:` skills | `grai-worker` agents on Haiku, limited to `grai_tasks` and `grai_submit`, through `/grai:enrich` | Package checks only, not end to end |
+| Claude Desktop | MCPB extension | Ask for `grai_analyze`, `locate` and the graph tools | In the chat only when its model is allowed. No workers | Bundle checks only, not in the app |
+| Cursor and other MCP clients | Stdio entry | All 16 tools | Only after you add a family for host `other` | Unverified |
 
 ## First analysis
 
@@ -61,7 +71,7 @@ Open a Codex chat in a Java repository and send **`$grai:analyze`**. Verify the 
 | `$grai:explore Which tests call this method? Cite files and lines.` | Follow the graph and inspect source evidence. |
 | `$grai:analyze Close the active project.` | Stop watching in this server and keep the maps on disk. |
 
-**In Claude**, ask “Run `grai_analyze` for the current Git repository. Then use `grai_tasks` and `grai_submit` in this conversation to describe pending declarations and calls.” GRAI describes at most 100 declarations in the first run. The assistant then reports the estimate and asks you before describing more. If there is no workspace, supply a path or ask for the macOS folder picker. Ask for `index_status` to see progress and `grai_close` to disconnect.
+**In Claude Code** with the plugin, send `/grai:analyze` and use `/grai:enrich` to resume pending descriptions. The `/grai:` skills match the Codex messages above. **In Claude Desktop**, ask “Run `grai_analyze` for the current Git repository.” Its chat can describe pending declarations with `grai_tasks` and `grai_submit` only when its model is allowed by the [worker policy](ENRICHMENT.md#worker-policy). GRAI describes at most 100 declarations in the first run. The assistant then reports the estimate and asks you before describing more. If there is no workspace, supply a path or ask for the macOS folder picker. Ask for `index_status` to see progress and `grai_close` to disconnect.
 
 ### Follow progress
 
@@ -73,9 +83,9 @@ For a measured run on 9,238 indexed Java files from Spring Framework, see [large
 
 ### What uses your subscription
 
-Local indexing makes no remote model requests. The Codex analysis skill continues with a first [enrichment](ENRICHMENT.md) run of at most 100 declarations unless you request structure only. A direct run on a shared interactive MCP session assigns one pending Java file to each of up to five workers. The same worker reads the entire file in order, in parts of up to 3,000 lines and 32 KiB. It saves descriptions in groups of up to 25 declarations. A file with a single line over 32 KiB is listed in `files_skipped` and stays pending. The coordinator receives counts only. Completed groups survive interruptions. Use `$grai:enrich` to resume pending work.
+Local indexing makes no remote model requests. The Codex and Claude Code analysis skills continue with a first [enrichment](ENRICHMENT.md) run of at most 100 declarations unless you request structure only. A direct run on a shared interactive MCP session assigns one pending Java file to each of up to five workers. The same worker reads the entire file in order, in parts of up to 3,000 lines and 32 KiB. It saves descriptions in groups of up to 25 declarations. A file with a single line over 32 KiB is listed in `files_skipped` and stays pending. The coordinator receives counts only. Completed groups survive interruptions. Use `$grai:enrich` or `/grai:enrich` to resume pending work.
 
-**Sharing source with the host.** Direct file assignments send whole Java files, comments included, to the host model, together with code outside the pending declarations. Exclude private files before indexing. The host's usage limits and data policies apply. Workers use the newest stable small model the host offers in the selected family, starting with Codex `gpt-6-luna` or Claude `claude-haiku-5-5`. When the host cannot confirm a suitable model, the queue stays pending. MCP checks the declared family and minimum generation. The host controls the actual model.
+**Sharing source with the host.** Direct file assignments send whole Java files, comments included, to the host model, together with code outside the pending declarations. Exclude private files before indexing. The host's usage limits and data policies apply. Workers use the newest small model that the [worker policy](ENRICHMENT.md#worker-policy) allows: by default GPT Luna 6 or newer in Codex and Claude Haiku 5.5 or newer in Claude. `index_status.worker_policy` lists the allowed families, and only your private `~/.grai/workers.json` can add more. When the host cannot confirm an allowed model, the queue stays pending. GRAI checks the model ID that the host reports at dispatch and on every save and records it as provenance. The host controls the model that actually runs.
 
 **Estimate and approval.** Every analysis and refresh result reports `estimate` for the pending descriptions: `declarations`, `files`, `source_bytes` and `token_range`, a rough range of host tokens. The formula reads each file with pending declarations once. It adds 2,560 bytes per file for the worker rules and the read envelope and 1,536 bytes per declaration for task metadata and the written description, at 2 to 5 bytes per token. It excludes host prompts, tool definitions, reasoning and retries, so real usage can be several times higher. It is a formula, not a measurement. The first run of each approved selection assigns at most 100 declarations. Then `grai_tasks` returns `approval_required` with a fresh estimate, and the assistant asks you: all, a smaller count or stop. It repeats the request once with your count as `budget`. Assigned declarations count even when a run is cancelled or an edit releases them. A new approved selection starts again at 100. Previews and CLI `describe` are not limited.
 
@@ -146,7 +156,7 @@ Use `grai --repo /absolute/project COMMAND` or run a project command in the inte
 | `progress [path]` | Print the location of the private, auto-refreshing progress page without scanning the project. |
 | `status` or `check` | Inspect freshness, changes and coverage, and list held cards. `check` also requires a verified current database, checks each expected map against its receipt and fails while a card is held. |
 | `describe` | Preview pending tasks. Filter by `--file` or `--symbol` and request 1–25 items with `--limit`. `--tests` and `--bodyless` with `true` or `false` override the description switches for one preview. |
-| `describe --submit` | Read one reviewed [JSON batch](ENRICHMENT.md) from stdin. GRAI never makes a billable model call and cannot meter or cap your host subscription. |
+| `describe --submit` | Read one reviewed [JSON batch](ENRICHMENT.md) from stdin. Its `host` and `model` must pass the [worker policy](ENRICHMENT.md#worker-policy), also with `--dry-run`. GRAI never makes a billable model call and cannot meter or cap your host subscription. |
 | `export --markdown` | Recreate missing maps from a current verified graph. Held cards and their evidence stay untouched. |
 | `rebuild` | Reanalyze locally, dropping the previous graph and imported bindings. Revalidate descriptions present in source maps. Preserve local edits before recovery. |
 | `query TOOL 'JSON'` | Run a local read-only query using the tool arguments below. |
@@ -155,7 +165,7 @@ Use `grai --repo /absolute/project COMMAND` or run a project command in the inte
 
 Use `--dry-run` with `init`, `index`, `sync`, `export --markdown`, `rebuild` or `describe --submit` to preview the operation without publishing changes.
 
-The exit code is 0 on success, 2 for invalid arguments or input, 4 when a budget, size, time or memory limit is exceeded, such as the Java worker's five-minute limit, its 768 MiB response limit or heap exhaustion, 5 for an integrity problem such as a digest mismatch, an unverified database, a conflicting edit or a held card, 6 when the only held cards were written by a newer GRAI, which this build cannot read (upgrade GRAI), and 3 for any other failure, including a result that reports an error.
+The exit code is 0 on success, 2 for invalid arguments or input, including a worker model that the policy refuses and an invalid `~/.grai/workers.json`, 4 when a budget, size, time or memory limit is exceeded, such as the Java worker's five-minute limit, its 768 MiB response limit or heap exhaustion, 5 for an integrity problem such as a digest mismatch, an unverified database, a conflicting edit or a held card, 6 when the only held cards were written by a newer GRAI, which this build cannot read (upgrade GRAI), and 3 for any other failure, including a result that reports an error.
 
 ## Local storage and Git
 
@@ -254,7 +264,7 @@ Project settings cannot grant write access, enable build execution or authorize 
 
 ## MCP contract
 
-The two desktop packages start `grai serve --interactive --multi --threads 5 --setup --watch`, equivalent to `grai mcp`. They expose **16 tools** plus the `grai_analyze` and `grai_enrich` prompts. The first connection starts with no project. Closing the client stops the server and its watchers.
+The Codex and Claude Code plugins and the Claude Desktop extension start `grai serve --interactive --multi --threads 5 --setup --watch`, equivalent to `grai mcp`. They expose **16 tools** plus the `grai_analyze` and `grai_enrich` prompts. The first connection starts with no project. Closing the client stops the server and its watchers.
 
 Use `grai_projects` to see up to five approved projects. Each project has its own database, maps, queue, watch permission and random `project_id`. Verify the full `project_path` using `index_status` with that ID. Without arguments, status defaults to the most recently opened project. Include that project's ID with **every query, refresh, description batch and close request**. Reopening a project replaces its ID. Old cursors and draft batches expire. A failed selection leaves the other projects open. A sixth selection requires closing one first.
 

@@ -101,6 +101,12 @@ class Installation(Fixture):
         responses = [json.loads(line) for line in process.stdout.splitlines()]
         self.assertEqual([r["id"] for r in responses], [1, 2])
         self.assertIs(responses[1]["result"]["structuredContent"]["selected"], False)
+        # The Claude Code marketplace stays portable: Claude Code substitutes its plugin folder.
+        market = Path(result["claude_code_marketplace"])
+        self.assertEqual(market, self.root / "claude-code")
+        self.assertTrue((market / ".claude-plugin/marketplace.json").is_file())
+        plugin = json.loads((market / "plugins/grai/.mcp.json").read_text())["mcpServers"]["grai"]
+        self.assertEqual(plugin, dict(command="${CLAUDE_PLUGIN_ROOT}/server/grai", args=server["args"]))
 
     def reject(self):
         for args in (("--check",), ()):
@@ -223,6 +229,18 @@ class Installation(Fixture):
                 self.invoke("--install", "cli")
         self.assertFalse(os.path.lexists(self.cli))
         self.assertFalse(self.profile.exists())
+
+    def test_claude_code_manifest_stays_portable_even_with_a_new_inventory(self):
+        self.invoke(build=True)
+        config = self.root / "claude-code/plugins/grai/.mcp.json"
+        for command in [str(self.root / prepare.SERVER), "${CLAUDE_PLUGIN_ROOT}/../server/grai"]:
+            with self.subTest(command=command):
+                data = prepare.claude_code_manifest()
+                data["mcpServers"]["grai"]["command"] = command
+                config.write_text(json.dumps(data))
+                (self.root / prepare.RECEIPT).write_text(json.dumps(prepare.inventory(self.root)))
+                with self.assertRaisesRegex(ValueError, "Claude Code MCP"):
+                    self.invoke()
 
 
 @unittest.skipUnless(shutil.which("codex"), "Codex CLI unavailable")
