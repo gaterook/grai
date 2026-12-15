@@ -596,6 +596,41 @@ enum Size implements Named { SMALL }
         self.run_cli("sync")
         self.assertEqual(self.run_cli("status")["enrichment"]["completed"], 2)
 
+    def test_an_image_of_a_newer_format_is_refused_until_a_rebuild(self):
+        database = Path(self.run_cli("index")["database_path"])
+        state = self.state / f"{database.parent.name}.json"
+        self.describe_next()
+        # A newer GRAI writes another image format and pins it in the receipt.
+        image = bytearray(database.read_bytes())
+        image[60:64] = (3).to_bytes(4, "big")
+        database.write_bytes(image)
+        receipt = json.loads(state.read_text())
+        receipt["db"] = sha256(image).hexdigest()
+        state.write_text(json.dumps(receipt))
+        newer = {path: path.read_bytes() for path in (database, state)}
+        unknown = "grai: Unknown index format. Upgrade GRAI or run grai rebuild\n"
+
+        def refused(*args):
+            r = subprocess.run([*self.args, *args], env=self.env, capture_output=True, text=True, timeout=45)
+            self.assertEqual((r.returncode, r.stderr), (3, unknown), args)
+            self.assertEqual({path: path.read_bytes() for path in newer}, newer)
+
+        # Reads, task pages and a sync with a card to restore refuse it.
+        card = self.card.read_bytes()
+        self.card.unlink()
+        refused("sync")
+        self.card.write_bytes(card)
+        for args in (("check",), ("query", "outline"), ("describe", "--limit", "1")):
+            refused(*args)
+        # A source edit does not republish it in this format either.
+        self.source.write_text(self.source.read_text() + "\n// Edited.\n")
+        refused("sync")
+        # A rebuild never reads the old image. The description returns from its card.
+        rebuilt = self.run_cli("rebuild")
+        self.assertTrue(rebuilt["indexed"])
+        self.assertEqual(int.from_bytes(database.read_bytes()[60:64], "big"), 2)
+        self.assertEqual(self.run_cli("status")["enrichment"]["completed"], 1)
+
     def test_a_widened_description_log_stops_a_group_save_before_any_write(self):
         database = Path(self.run_cli("index")["database_path"])
         log = database.with_name("descriptions.log")

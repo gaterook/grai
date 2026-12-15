@@ -714,6 +714,16 @@ const PACKED: &[u8] = b"GRAI-LZ4-1\0";
 /// lookup tables that nothing read. Format 1 and later share one search layout.
 const IMAGE_FORMAT: i64 = 2;
 
+/// The layout of an image. A newer GRAI's format is refused, never read.
+fn format_of(conn: &Connection) -> Result<i64> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    ensure!(
+        (0..=IMAGE_FORMAT).contains(&version),
+        "Unknown index format. Upgrade GRAI or run grai rebuild"
+    );
+    Ok(version)
+}
+
 #[cfg(test)]
 thread_local! {
     /// Whether each decode on this thread freed the caller's image before it
@@ -768,6 +778,10 @@ impl Store {
         #[cfg(test)]
         DECODES.with(|freed| freed.borrow_mut().push(std::mem::needs_drop::<D>()));
         conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+        // Before its graphs: every read, sync and save that reuses an image
+        // refuses one a newer GRAI wrote, so none republishes it in this
+        // format. A rebuild never decodes the old image.
+        format_of(&conn)?;
         let get = |slot: i64| -> Result<Option<(Snapshot, bool)>> {
             use rusqlite::OptionalExtension;
             let bytes: Option<Vec<u8>> = conn
@@ -1050,14 +1064,7 @@ impl Store {
     }
 
     fn image_format(&self) -> Result<i64> {
-        let version: i64 = self
-            .conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(
-            (0..=IMAGE_FORMAT).contains(&version),
-            "Unknown index format. Upgrade GRAI or run grai rebuild"
-        );
-        Ok(version)
+        format_of(&self.conn)
     }
 
     pub fn current_search_format(&self) -> Result<bool> {
@@ -1415,6 +1422,21 @@ mod tests {
             "Unknown index format. Upgrade GRAI or run grai rebuild"
         );
         assert!(store.search("calls", &json!({})).is_err());
+        // An image that a newer GRAI wrote and pinned is refused before its
+        // graphs are read, so no sync or save reuses it.
+        let mut newer = image.clone();
+        newer[60..64].copy_from_slice(&3u32.to_be_bytes());
+        let pinned = Receipt {
+            db: digest(&newer),
+            ..receipt
+        };
+        let error = Store::decode(&newer, &pinned)
+            .err()
+            .context("Decoded a newer format")?;
+        assert_eq!(
+            error.to_string(),
+            "Unknown index format. Upgrade GRAI or run grai rebuild"
+        );
         Ok(())
     }
 
