@@ -64,6 +64,9 @@ thread_local! {
     /// The flushes of this thread, for tests that count them.
     pub(crate) static FLUSHES: std::cell::RefCell<Vec<Durability>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Whether each page diff on this thread trusted the verified bytes
+    /// instead of reading the file back.
+    static TRUSTED: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn flush(file: &File, durability: Durability) -> Result<()> {
@@ -743,6 +746,8 @@ impl Root {
         use std::os::unix::fs::FileExt;
 
         const PAGE: usize = 16 * 1024;
+        #[cfg(test)]
+        TRUSTED.with(|trusted| trusted.borrow_mut().push(false));
         let mut buffer = [0; PAGE];
         let mut changed = 0;
         if file.metadata()?.len() != bytes.len() as u64 {
@@ -768,6 +773,8 @@ impl Root {
         use std::os::unix::fs::FileExt;
 
         const PAGE: usize = 16 * 1024;
+        #[cfg(test)]
+        TRUSTED.with(|trusted| trusted.borrow_mut().push(true));
         let mut changed = 0;
         if before.len() != after.len() {
             file.set_len(after.len() as u64)?;
@@ -1604,8 +1611,19 @@ mod tests {
         assert!(stamp.precise());
         let mut next = read.clone();
         next[40_000] = 2;
+        TRUSTED.take();
         root.write_database(&next, Some((&read, stamp)))?;
         assert_eq!(fs::read(&path)?, next);
+        // Without the record, a write that always read the clone back would
+        // pass the content checks too. Only macOS clones the file.
+        let path_taken = |trusted| {
+            if cfg!(target_os = "macos") {
+                vec![trusted]
+            } else {
+                vec![]
+            }
+        };
+        assert_eq!(TRUSTED.take(), path_taken(true));
         // An edit in place after the read changes the stamp. The clone is then
         // read back, so the stale page is replaced too.
         let (stamp, read) = root.query_database(None)?;
@@ -1616,6 +1634,11 @@ mod tests {
             .write_all_at(&[9], 20_000)?;
         root.write_database(&read, Some((&read, stamp)))?;
         assert_eq!(fs::read(&path)?, read);
+        assert_eq!(TRUSTED.take(), path_taken(false));
+        // A write without verified bytes reads the clone back.
+        root.write_database(&next, None)?;
+        assert_eq!(fs::read(&path)?, next);
+        assert_eq!(TRUSTED.take(), path_taken(false));
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         Ok(())
     }
