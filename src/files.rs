@@ -46,6 +46,49 @@ pub struct Source {
     pub text: String,
     pub test: bool,
 }
+/// How far a replaced file reaches stable storage before its rename.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Durability {
+    /// No flush. A crash may lose it, as it may lose the progress page.
+    View,
+    /// Ordered before every later write, without a flush through the drive
+    /// cache: F_BARRIERFSYNC on macOS and fsync elsewhere.
+    Ordered,
+    /// Flushed through the drive cache: F_FULLFSYNC on macOS. Only the
+    /// database image and the final receipt of a publication need it.
+    Commit,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The flushes of this thread, for tests that count them.
+    pub(crate) static FLUSHES: std::cell::RefCell<Vec<Durability>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn flush(file: &File, durability: Durability) -> Result<()> {
+    #[cfg(test)]
+    FLUSHES.with(|flushes| flushes.borrow_mut().push(durability));
+    match durability {
+        Durability::View => {}
+        Durability::Ordered => {
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::fd::AsRawFd;
+                // SAFETY: the descriptor stays open during the call, and
+                // F_BARRIERFSYNC takes no argument.
+                if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } != -1 {
+                    return Ok(());
+                }
+            }
+            // Filesystems without barriers get a full flush.
+            file.sync_all()?;
+        }
+        Durability::Commit => file.sync_all()?,
+    }
+    Ok(())
+}
+
 // Only read-only graph queries may reuse a scan. Rewalk the directory and
 // re-evaluate the entire policy on every request. Never persist this cache.
 pub(crate) const RECHECK: Duration = Duration::from_secs(30);
@@ -499,14 +542,12 @@ impl Root {
         parent: &File,
         tmp: &str,
         name: &str,
-        durable: bool,
+        durability: Durability,
         prepare: impl FnOnce() -> Result<File>,
     ) -> Result<()> {
         let result = (|| -> Result<()> {
             let file = prepare()?;
-            if durable {
-                file.sync_all()?;
-            }
+            flush(&file, durability)?;
             self.verify()?;
             sys::renameat(parent, tmp, parent, name)?;
             Ok(())
@@ -517,17 +558,23 @@ impl Root {
         result
     }
 
+    /// Replaces a file atomically, ordered before every later write.
     pub fn write(&self, path: &str, bytes: &[u8]) -> Result<()> {
-        self.replace(path, bytes, true)
+        self.replace(path, bytes, Durability::Ordered)
     }
 
     /// Replaces a file atomically without flushing it to stable storage. Use
     /// it only for a view that a crash may lose, such as the progress page.
     pub fn write_view(&self, path: &str, bytes: &[u8]) -> Result<()> {
-        self.replace(path, bytes, false)
+        self.replace(path, bytes, Durability::View)
     }
 
-    fn replace(&self, path: &str, bytes: &[u8], durable: bool) -> Result<()> {
+    /// Replaces a file atomically and flushes it through the drive cache.
+    pub fn commit(&self, path: &str, bytes: &[u8]) -> Result<()> {
+        self.replace(path, bytes, Durability::Commit)
+    }
+
+    pub(crate) fn replace(&self, path: &str, bytes: &[u8], durability: Durability) -> Result<()> {
         self.verify()?;
         let (parent, name) = self.parent(path, true)?;
         let tmp = Self::temp_name();
@@ -537,7 +584,7 @@ impl Root {
             OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::from_raw_mode(0o600),
         )?);
-        self.publish_temp(&parent, &tmp, &name, durable, || {
+        self.publish_temp(&parent, &tmp, &name, durability, || {
             file.write_all(bytes)?;
             Ok(file)
         })
@@ -599,7 +646,7 @@ impl Root {
         );
         let source = match sys::openat(&self.dir, DB, FLAGS | OFlags::RDONLY, Mode::empty()) {
             Ok(fd) => File::from(fd),
-            Err(Errno::NOENT) => return self.write(DB, bytes),
+            Err(Errno::NOENT) => return self.commit(DB, bytes),
             Err(e) => return Err(e.into()),
         };
         let stamp = Self::check_database_file(&source)?;
@@ -622,7 +669,7 @@ impl Root {
                         .filter(|(_, read)| stamp.precise() && *read == stamp)
                         .map(|(before, _)| before)
                         .filter(|_| sys::fstat(&source).is_ok_and(|m| Stamp::of(&m) == stamp));
-                    return self.publish_temp(&self.dir, &tmp, DB, true, || {
+                    return self.publish_temp(&self.dir, &tmp, DB, Durability::Commit, || {
                         let clone = File::from(sys::openat(
                             &self.dir,
                             tmp.as_str(),
@@ -645,7 +692,7 @@ impl Root {
                 Err(e) => return Err(e.into()),
             }
         }
-        self.write(DB, bytes)
+        self.commit(DB, bytes)
     }
 
     #[cfg(any(target_os = "macos", test))]
@@ -1246,8 +1293,10 @@ mod tests {
         let temp = Root::temp_name();
         root.write(&temp, b"incomplete")?;
         assert!(
-            root.publish_temp(&root.dir, &temp, "index.db", true, || bail!("interrupted"))
-                .is_err()
+            root.publish_temp(&root.dir, &temp, "index.db", Durability::Commit, || {
+                bail!("interrupted")
+            })
+            .is_err()
         );
         assert_eq!(fs::read(dir.path().join("index.db"))?, b"original");
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
@@ -1542,6 +1591,44 @@ mod tests {
         }
         // Saves rely on this to reuse the verified bytes.
         assert_eq!(Stamp::of(&sys::fstat(&source)?), stamp);
+        Ok(())
+    }
+
+    #[test]
+    fn every_durability_replaces_a_file_atomically() -> Result<()> {
+        let dir = private_directory()?;
+        let root = Root::new(dir.path())?;
+        let path = dir.path().join("state");
+        root.write("state", b"first")?;
+        FLUSHES.with(|flushes| flushes.borrow_mut().clear());
+        let mut expected = b"first".to_vec();
+        for durability in [Durability::View, Durability::Ordered, Durability::Commit] {
+            let mut reader = File::open(&path)?;
+            let next = format!("{durability:?}").into_bytes();
+            root.replace("state", &next, durability)?;
+            let mut old = Vec::new();
+            reader.read_to_end(&mut old)?;
+            assert_eq!(old, expected);
+            assert_eq!(fs::read(&path)?, next);
+            assert_eq!(path.metadata()?.mode() & 0o777, 0o600);
+            expected = next;
+        }
+        assert_eq!(
+            FLUSHES.with(|flushes| flushes.take()),
+            [Durability::View, Durability::Ordered, Durability::Commit]
+        );
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        // Ordered writes use a barrier on this filesystem instead of a full flush.
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            let file = File::open(&path)?;
+            // SAFETY: the descriptor stays open during the call.
+            assert_ne!(
+                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) },
+                -1
+            );
+        }
         Ok(())
     }
 }

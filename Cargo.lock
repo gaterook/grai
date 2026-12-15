@@ -308,6 +308,7 @@ dependencies = [
  "cc",
  "clap",
  "ignore",
+ "libc",
  "lz4_flex",
  "percent-encoding",
  "prost",

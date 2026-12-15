@@ -332,7 +332,7 @@ impl Trust {
         if base.is_some() {
             area.write_database(bytes, base)?;
         } else {
-            area.write("index.db", bytes)?;
+            area.commit("index.db", bytes)?;
         }
         area.write("descriptions.json", backup)
     }
@@ -472,7 +472,18 @@ impl Trust {
         }
         self.open()
     }
+    /// Saves a receipt and flushes it through the drive cache.
     pub fn save(&self, r: &Receipt) -> Result<()> {
+        self.save_with(r, crate::files::Durability::Commit)
+    }
+
+    /// Saves the receipt of a publication in progress, ordered before its
+    /// writes. The final receipt, saved with `save`, is flushed.
+    pub fn save_pending(&self, r: &Receipt) -> Result<()> {
+        self.save_with(r, crate::files::Durability::Ordered)
+    }
+
+    fn save_with(&self, r: &Receipt, durability: crate::files::Durability) -> Result<()> {
         let area = self.prepare()?;
         if !self.dir.join(&self.name).try_exists()? && self.legacy.join(&self.name).try_exists()? {
             // Prevent an older watcher from republishing stale maps after migration.
@@ -483,7 +494,7 @@ impl Trust {
                 old.write(&self.name, &receipt.encode()?)?;
             }
         }
-        area.write(&self.name, &r.encode()?)
+        area.replace(&self.name, &r.encode()?, durability)
     }
 }
 
@@ -1334,6 +1345,37 @@ mod tests {
             },
         )?;
         assert_eq!(saved.current.descriptions["A#m()"], description);
+        Ok(())
+    }
+
+    #[test]
+    fn a_batch_publication_flushes_only_its_database_and_final_receipt() -> Result<()> {
+        use crate::files::{Durability, FLUSHES};
+        let project = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        let root = Root::new(project.path())?;
+        let trust = Trust::in_home(&root, home.path())?;
+        trust.publish_data(&[1; 70_000], b"{}", None)?;
+        trust.save(&Receipt::default())?;
+        let (stamp, read) = trust.stamped_database()?.context("Missing image")?;
+        let mut next = read.clone();
+        next[40_000] = 2;
+        FLUSHES.with(|flushes| flushes.borrow_mut().clear());
+        trust.save_pending(&Receipt {
+            pending: Some(Box::default()),
+            ..Receipt::default()
+        })?;
+        for card in [".grai/src/A.java.grai", ".grai/_index.grai"] {
+            root.write(card, b"card")?;
+        }
+        trust.publish_data(&next, b"{}", Some((&read, stamp)))?;
+        trust.save(&Receipt::default())?;
+        use Durability::{Commit, Ordered};
+        assert_eq!(
+            FLUSHES.with(|flushes| flushes.take()),
+            [Ordered, Ordered, Ordered, Commit, Ordered, Commit]
+        );
+        assert_eq!(trust.database()?, Some(next));
         Ok(())
     }
 }

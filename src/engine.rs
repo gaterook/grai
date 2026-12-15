@@ -1120,7 +1120,7 @@ impl Engine {
         let shared = self.root.prepare_maps(share)?;
         // Readers refuse a torn publication. An explicitly approved sync can
         // recover a crash on either side of the atomic database replacement.
-        self.trust.save(&Receipt {
+        self.trust.save_pending(&Receipt {
             pending: Some(Box::new(next.clone())),
             ..receipt.clone()
         })?;
