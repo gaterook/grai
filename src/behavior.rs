@@ -1,6 +1,7 @@
 //! Retrieval over validated host prose. Neither names nor source tokens enter this index.
 use crate::{
     embedding,
+    engine::Rejected,
     enrich::{self, Description},
     files::Scan,
     store::{Snapshot, Store},
@@ -608,38 +609,64 @@ pub(crate) struct Ranking {
     pub freshness: &'static str,
 }
 
-pub(crate) fn query(
-    cache: &mut Option<Index>,
-    store: &Store,
-    scan: &Scan,
-    args: &Value,
-) -> Result<Ranking> {
-    let query = args["query"].as_str().context("Expected query string")?;
+/// The checked phrases and result limit of a behavior query.
+pub(crate) struct Phrases<'a> {
+    set: BTreeSet<&'a str>,
+    limit: usize,
+}
+
+/// Checks a behavior query's arguments before any cached state is read.
+pub(crate) fn phrases(args: &Value) -> Result<Phrases<'_>> {
+    let query = args["query"]
+        .as_str()
+        .context(Rejected("Expected query string"))?;
     ensure!(
         !query.trim().is_empty() && query.chars().count() <= 4096 && !query.contains('\0'),
-        "Invalid query"
+        Rejected("Invalid query")
     );
     let limit = args["limit"].as_u64().unwrap_or(3);
-    ensure!((1..=10).contains(&limit), "Expected a limit from 1 to 10");
+    ensure!(
+        (1..=10).contains(&limit),
+        Rejected("Expected a limit from 1 to 10")
+    );
     let mut phrases = BTreeSet::new();
     if let Some(raw) = args.get("alternatives") {
-        let alternatives = raw.as_array().context("Expected alternative phrases")?;
+        let alternatives = raw
+            .as_array()
+            .context(Rejected("Expected alternative phrases"))?;
         ensure!(
             (1..=3).contains(&alternatives.len()),
-            "Expected one to three alternatives"
+            Rejected("Expected one to three alternatives")
         );
         for item in alternatives {
-            let phrase = item.as_str().context("Invalid alternative")?;
+            let phrase = item.as_str().context(Rejected("Invalid alternative"))?;
             ensure!(
                 phrase.chars().count() <= 512
                     && !phrase.trim().is_empty()
                     && !phrase.contains('\0')
                     && phrases.insert(phrase.trim()),
-                "Invalid or repeated alternative"
+                Rejected("Invalid or repeated alternative")
             );
         }
     }
     phrases.insert(query.trim());
+    Ok(Phrases {
+        set: phrases,
+        limit: limit as usize,
+    })
+}
+
+pub(crate) fn query(
+    cache: &mut Option<Index>,
+    store: &Store,
+    scan: &Scan,
+    args: &Value,
+    phrases: Phrases,
+) -> Result<Ranking> {
+    let Phrases {
+        set: phrases,
+        limit,
+    } = phrases;
     if cache.as_ref().is_none_or(|i| i.enabled != scan.vectors) {
         *cache = Some(Index::build(store, scan)?);
     }
@@ -650,7 +677,7 @@ pub(crate) fn query(
     for phrase in phrases {
         unavailable |= index.score(phrase, &scan.language, &mut scores, &mut seen);
     }
-    let (matches, results) = index.rank(&store.current, args, &scores, limit as usize);
+    let (matches, results) = index.rank(&store.current, args, &scores, limit);
     let mut limitations = Vec::new();
     if index.coverage["pending"].as_u64().is_some_and(|n| n > 0) {
         limitations.push("partial_description_coverage");
@@ -688,4 +715,27 @@ pub(crate) fn query(
         fallback: None,
         freshness,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phrases_reject_bad_arguments() {
+        for args in [
+            json!({}),
+            json!({"query":"pay","alternatives":[]}),
+            json!({"query":"pay","alternatives":["a","b","c","d"]}),
+            json!({"query":"pay","alternatives":["charge","charge"]}),
+            json!({"query":"pay","limit":11}),
+        ] {
+            let error = phrases(&args).err().expect("rejected arguments");
+            assert!(error.is::<Rejected>(), "{error}");
+        }
+        let args = json!({"query":" pay ","alternatives":["charge"]});
+        let checked = phrases(&args).unwrap();
+        assert_eq!(checked.set, BTreeSet::from(["charge", "pay"]));
+        assert_eq!(checked.limit, 3);
+    }
 }

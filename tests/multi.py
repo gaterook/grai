@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check multi-project MCP routing, approval boundaries and independent watchers."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -267,7 +268,8 @@ class MultiProject(unittest.TestCase):
         write_source(self.b, "secondChange")
         updated(self.a, "firstChange")
         updated(self.b, "secondChange")
-        (self.b / "src/Demo.java").write_bytes(b"\xff")
+        # An unsupported profile makes every scan of b fail until it changes.
+        (self.b / ".grai/config.yaml").write_text("version: 2\n")
         write_source(self.a, "stillWatching")
         updated(self.a, "stillWatching")
         call("outline", project_id=second, reject=True)
@@ -284,6 +286,40 @@ class MultiProject(unittest.TestCase):
         updated(self.a, "afterPeerClose")
         self.assertEqual((self.b / CARD).read_bytes(), saved)
         self.expired(call, second)
+
+    def test_rows_report_a_blocked_refresh_while_peers_keep_watching(self):
+        def updated(root, name):
+            deadline = time.monotonic() + 20
+            card = root / CARD
+            while name not in card.read_text() and time.monotonic() < deadline:
+                time.sleep(0.2)
+            self.assertIn(name, card.read_text())
+
+        def rows():
+            return {r["project_id"]: r for r in call("grai_projects")["projects"]}
+
+        call = self.server()
+        first = self.open(call, self.a)
+        second = self.open(call, self.b)
+        with (self.a / ".grai/write.lock").open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            write_source(self.a, "blockedChange")
+            deadline = time.monotonic() + 20
+            while not rows()[first]["watch_error"] and time.monotonic() < deadline:
+                time.sleep(0.2)
+            current = rows()
+            self.assertTrue(current[first]["watch_error"] and current[first]["watching"])
+            self.assertIn("in progress", current[first]["watch_failure"]["cause"])
+            self.assertFalse(current[second]["watch_error"])
+            self.assertNotIn("watch_failure", current[second])
+            write_source(self.b, "peerChange")
+            updated(self.b, "peerChange")
+            self.assertNotIn("blockedChange", (self.a / CARD).read_text())
+        write_source(self.a, "afterRelease")
+        updated(self.a, "afterRelease")
+        current = rows()
+        self.assertFalse(current[first]["watch_error"])
+        self.assertNotIn("watch_failure", current[first])
 
 
 if __name__ == "__main__":

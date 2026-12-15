@@ -398,9 +398,6 @@ enum Size implements Named { SMALL }
         (self.project / ".grai").unlink()
         self.run_cli("index", "--threads", "33", fail=True)
         self.assertFalse(self.maps.exists() or self.state.exists())
-        self.source.write_bytes(b"\xff")
-        self.run_cli("index", fail=True)
-        self.assertFalse(list(self.state.rglob("index.db")))
 
     def test_reload_previous_even_when_head_is_unchanged(self):
         a = self.run_cli("index")
@@ -416,6 +413,82 @@ enum Size implements Named { SMALL }
         self.assertEqual(result["changed_file_count"], 1)
         self.run_cli("rebuild")
         self.assertEqual(call("impact", base="previous")["error"], "missing_base")
+
+    def test_unusable_names_and_encodings_are_skipped_and_named(self):
+        original = self.source.read_bytes()
+        self.source.write_bytes(original + "// caf\u00e9\n".encode("latin-1"))
+        odd = self.project / "src/main/java/shop/Odd\\Name.java"
+        odd.write_text("package shop; class Odd {}\n")
+        (self.project / "src/.gitignore").write_text("Ignored?.java\n")
+        (self.project / "src/Ignored\r.java").write_text("class Ignored {}\n")
+        (self.project / "Icon\r").write_bytes(b"")
+        result = self.run_cli("index")
+        self.assertEqual((result["files"], result["skipped"]), (4, 2))
+        named = [dict(path=FILE, reason="encoding"),
+                 dict(path="src/main/java/shop/Odd\\\\Name.java", reason="unsafe_name")]
+        self.assertEqual(result["skipped_files"], named)
+        self.assertIn("some_files_skipped", result["limitations"])
+        self.assertFalse(self.card.exists())
+        self.assertTrue(self.card.with_name("Checkout.java.grai").exists())
+        status = self.run_cli("status")
+        self.assertEqual(status["skipped_by_reason"], dict(
+            links_or_special=0, oversized=0, sensitive=0, encoding=1, unsafe_name=1))
+        self.assertEqual(status["skipped_files"], named)
+        self.source.write_bytes(original)
+        odd.unlink()
+        restored = self.run_cli("sync")
+        self.assertEqual(restored["files"], 5)
+        self.assertNotIn("skipped_files", restored)
+        self.assertTrue(self.card.exists())
+        # Exclusions protect privacy: rules that cannot be read stop the scan.
+        (self.project / "src/main/.graiignore").write_bytes(b"\xff\n")
+        r = subprocess.run([*self.args, "index"], env=self.env, capture_output=True, text=True, timeout=45)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("src/main/.graiignore", r.stderr)
+
+    def test_watcher_settles_saves_and_backs_off_a_blocked_refresh(self):
+        call, _ = self.server("--setup", "--watch")
+        before = call("grai_index", confirm=True)["snapshot"]
+        text = self.source.read_text()
+
+        def published(name, seconds):
+            deadline = time.monotonic() + seconds
+            while f"- `{name}(Order)`" not in self.card.read_text() and time.monotonic() < deadline:
+                time.sleep(0.2)
+            self.assertIn(f"- `{name}(Order)`", self.card.read_text())
+
+        # Saves one second apart for longer than a poll interval are analyzed
+        # once, after they settle. Without settling a poll publishes one of
+        # the intermediate versions first.
+        for i in range(1, 8):
+            self.source.write_text(text.replace("void buy", f"void pay{i}"))
+            time.sleep(1)
+        published("pay7", 20)
+        self.assertEqual(call("index_status")["previous"], before)
+        with (self.project / ".grai/write.lock").open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.source.write_text(text.replace("void buy", "void blocked"))
+            deadline = time.monotonic() + 20
+            status = call("index_status")
+            while not status["watch_error"] and time.monotonic() < deadline:
+                time.sleep(0.2)
+                status = call("index_status")
+            self.assertTrue(status["watch_error"])
+            failure = status["watch_failure"]
+            self.assertIn("in progress", failure["cause"])
+            self.assertGreaterEqual(failure["failures"], 1)
+            self.assertTrue(0 <= failure["retry_in_s"] <= 600, failure)
+            self.assertLessEqual(failure["since"], time.time())
+            # Retries of the same input wait 5, then 10 seconds. A fixed
+            # five-second retry would fail a fourth time by now.
+            time.sleep(16)
+            failure = call("index_status")["watch_failure"]
+            self.assertTrue(2 <= failure["failures"] <= 3, failure)
+        self.source.write_text(text.replace("void buy", "void unblocked"))
+        published("unblocked", 30)
+        status = call("index_status")
+        self.assertFalse(status["watch_error"])
+        self.assertNotIn("watch_failure", status)
 
 
 if __name__ == "__main__":

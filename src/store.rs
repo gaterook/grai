@@ -928,6 +928,7 @@ mod tests {
             policy: "test".into(),
             language: "en".into(),
             vectors: false,
+            skipped_files: vec![],
         };
         let graph: Snapshot = serde_json::from_value(json!({
             "id":scan.id,"hashes":{},"analysis":{"sites":[],"relations":[],"limitations":[],

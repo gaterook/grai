@@ -209,6 +209,18 @@ class Staged(unittest.TestCase):
         self.sync(fail=True)
         self.assertFalse(any(self.home.iterdir()))
 
+    def test_unusable_staged_files_are_skipped_and_counted(self):
+        self.put("Latin.java", 'class Latin { String s = "caf\u00e9"; }'.encode("latin-1"))
+        self.put("Odd\\Name.java", b"class Odd {}")
+        self.put("Icon\r", b"")
+        self.git("--literal-pathspecs", "add", "--", "Latin.java", "Odd\\Name.java", "Icon\r")
+        preview = self.sync("--dry-run")
+        self.assertEqual((preview["files"], preview["skipped"]), (2, 2))
+        report = self.sync()
+        self.assertEqual((report["files"], report["skipped"]), (2, 2))
+        tree = Path(report["staged_root"])
+        self.assertEqual({p.relative_to(tree).as_posix() for p in tree.rglob("*.java")}, {SOURCE, "Api.java"})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

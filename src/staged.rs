@@ -80,6 +80,8 @@ struct Blobs {
     child: Child,
     output: BufReader<ChildStdout>,
     entries: BTreeMap<String, String>,
+    /// Staged Java files skipped for an unusable name.
+    unsafe_names: usize,
 }
 impl Drop for Blobs {
     fn drop(&mut self) {
@@ -168,9 +170,14 @@ impl Blobs {
             "Cannot enumerate the staged Git index"
         );
         let mut entries = BTreeMap::new();
-        let mut records = std::str::from_utf8(&listing)?.split_terminator('\0');
+        let mut unsafe_names = 0;
+        // Paths are raw bytes. Only an entry the analysis uses must be UTF-8.
+        let mut records = listing
+            .split_inclusive(|b| *b == 0)
+            .map(|r| r.strip_suffix(b"\0").unwrap_or(r));
         while let Some(info) = records.next() {
-            let path = records.next().context("Malformed Git entry")?;
+            let info = std::str::from_utf8(info)?;
+            let raw = records.next().context("Malformed Git entry")?;
             let mut fields = info.split(' ');
             let mode = fields.nth(1).context("Missing Git mode")?;
             let oid = fields.nth(1).context("Missing Git blob")?;
@@ -178,13 +185,24 @@ impl Blobs {
                 fields.next() == Some("A"),
                 "Resolve Git conflicts before staged analysis"
             );
-            files::validate(path)?;
-            if !path.ends_with(".java")
-                && path != CONFIG
-                && !matches!(path.rsplit('/').next(), Some(".gitignore" | ".graiignore"))
+            let name = String::from_utf8_lossy(raw);
+            if !name.ends_with(".java")
+                && name != CONFIG
+                && !matches!(name.rsplit('/').next(), Some(".gitignore" | ".graiignore"))
             {
                 continue;
             }
+            // Like the working-tree scan, skip and count a Java file with an
+            // unusable name unless an excluded directory holds it.
+            let path = match std::str::from_utf8(raw) {
+                Ok(path) if files::validate(path).is_ok() => path,
+                _ => {
+                    unsafe_names += usize::from(
+                        name.ends_with(".java") && !name.split('/').any(files::excluded),
+                    );
+                    continue;
+                }
+            };
             ensure!(
                 matches!(mode, "100644" | "100755"),
                 "Refusing staged links or special files"
@@ -208,6 +226,7 @@ impl Blobs {
             child,
             output,
             entries,
+            unsafe_names,
         })
     }
 
@@ -320,9 +339,17 @@ impl Rules {
                         format!("{dir}/{name}")
                     };
                     for data in self.versions(root, git, &file)? {
+                        // Exclusions protect privacy: unreadable rules stop the analysis.
+                        let rules = std::str::from_utf8(&data).map_err(|_| {
+                            anyhow::anyhow!(
+                                "Invalid ignore rules in {file}. Save the file as UTF-8"
+                            )
+                        })?;
                         let mut builder = GitignoreBuilder::new(&base);
-                        for line in std::str::from_utf8(&data)?.lines() {
-                            builder.add_line(None, line)?;
+                        for line in rules.lines() {
+                            builder
+                                .add_line(None, line)
+                                .with_context(|| format!("Invalid ignore pattern in {file}"))?;
                         }
                         filters.push(builder.build()?);
                     }
@@ -381,7 +408,7 @@ pub fn sync(root: &Path, threads: usize, paths: &[PathBuf], dry_run: bool) -> Re
     let mut git = Blobs::open(scratch.path(), &objects, &index)?;
     let mut rules = Rules::default();
     let mut total = 0u64;
-    let mut skipped = 0;
+    let mut skipped = git.unsafe_names;
     let mut sources = BTreeMap::new();
     let mut hashes = BTreeMap::new();
     let mut names = std::collections::HashSet::new();
@@ -407,7 +434,11 @@ pub fn sync(root: &Path, threads: usize, paths: &[PathBuf], dry_run: bool) -> Re
             total <= MAX_TOTAL && sources.len() < 50_000,
             "Staged source budget exceeded"
         );
-        if SENSITIVE.is_match(std::str::from_utf8(&data)?) {
+        let Ok(text) = std::str::from_utf8(&data) else {
+            skipped += 1;
+            continue;
+        };
+        if SENSITIVE.is_match(text) {
             skipped += 1;
             continue;
         }

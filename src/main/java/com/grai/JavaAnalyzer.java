@@ -82,6 +82,9 @@ final class JavaAnalyzer {
             Thread.currentThread().interrupt();
             throw new IOException("Java analysis interrupted.");
         } catch (ExecutionException e) {
+            // Keep the class of a runtime failure or an error such as heap exhaustion.
+            if (e.getCause() instanceof RuntimeException failure) throw failure;
+            if (e.getCause() instanceof Error failure) throw failure;
             throw new IOException("Could not start a Java syntax worker.");
         }
 

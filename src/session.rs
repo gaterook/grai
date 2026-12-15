@@ -1,6 +1,13 @@
 //! Each open project owns a separate verified directory, engine and selection ID.
 mod files;
-use crate::{engine::Engine, enrich::Tasks, files::Root, mcp, worker::Worker, workspace};
+use crate::{
+    engine::{Engine, Rejected},
+    enrich::Tasks,
+    files::Root,
+    mcp,
+    worker::Worker,
+    workspace,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -642,14 +649,15 @@ impl Session {
         Ok(schemas)
     }
 
-    pub fn poll(&mut self) {
+    /// Polls every project and returns the pause before the next poll. Each
+    /// engine keeps its own failure for index_status.
+    pub fn poll(&mut self) -> Duration {
+        let mut pause = crate::engine::POLL;
         for p in &mut self.projects {
-            let engine = &mut p.engine;
-            engine.watch_error = engine.poll().is_err();
-            if engine.watch_error {
-                engine.forget();
-            }
+            let _ = p.engine.poll();
+            pause = pause.min(p.engine.pause());
         }
+        pause
     }
 
     fn empty_status(&self) -> Value {
@@ -684,6 +692,9 @@ impl Session {
                             "watch_error",
                         ] {
                             info[k] = status[k].clone()
+                        }
+                        if status.get("watch_failure").is_some() {
+                            info["watch_failure"] = status["watch_failure"].clone();
                         }
                     }
                     Err(_) => info["unavailable"] = json!(true),
@@ -789,7 +800,7 @@ impl Session {
             .retain(|p| self.multi && p.engine.path() != candidate.path());
         // Never retain five JVM heaps or large graph images between operations.
         for p in &mut self.projects {
-            p.engine.forget();
+            p.engine.release();
         }
         let project = Project {
             handle,
@@ -844,7 +855,7 @@ impl Session {
         if self.multi {
             for (i, p) in self.projects.iter_mut().enumerate() {
                 if i != idx {
-                    p.engine.forget()
+                    p.engine.release()
                 }
             }
         }
@@ -988,7 +999,8 @@ impl Session {
                 interactive.then_some(project.handle.as_str()),
             )
         };
-        if answer.is_err() {
+        // A rejected argument, cursor or budget keeps the warm state.
+        if answer.as_ref().is_err_and(|e| !e.is::<Rejected>()) {
             engine.forget();
         }
         if interactive && matches!(name, "grai_index" | "grai_tasks" | "grai_submit") {

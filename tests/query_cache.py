@@ -16,7 +16,7 @@ class QueryCache(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(dir=TARGET, prefix="query-cache-")
         self.addCleanup(directory.cleanup)
-        base = Path(directory.name).resolve()
+        base = self.base = Path(directory.name).resolve()
         home = base / "home"
         home.mkdir(mode=0o700)
         self.root = base / "project"
@@ -110,7 +110,9 @@ class QueryCache(unittest.TestCase):
         self.cli("index")
         status = self.cli("status")
         self.assertEqual((status["files"], status["skipped"]), (1, 3))
-        self.assertEqual(status["skipped_by_reason"], dict(links_or_special=1, oversized=1, sensitive=1))
+        self.assertEqual(status["skipped_by_reason"], dict(
+            links_or_special=1, oversized=1, sensitive=1, encoding=0, unsafe_name=0))
+        self.assertNotIn("skipped_files", status)
         for value in ("skippedmarker", "PrivateFixture", "Link.java", "Large.java"):
             self.assertNotIn(value, json.dumps(status))
         with session(self.command, self.options) as call:
@@ -153,6 +155,45 @@ class QueryCache(unittest.TestCase):
             db.rename(other)
             db.symlink_to(other)
             call("search", {"query": "count"}, reject=True)
+
+    def workers(self):
+        # Each live worker of a server owns one private copy of the jar.
+        return sorted(self.base.glob("grai-worker-*.jar"))
+
+    def test_rejected_requests_and_stale_answers_keep_the_warm_worker(self):
+        # Queries accept symbols of up to 1024 characters. This one fits, but
+        # its answer does not fit the smallest response budget.
+        wide = "m" * 1000
+        (self.root / "src/Wide.java").write_text(f"class Wide {{ void {wide}() {{}} }}\n")
+        db = Path(self.cli("index")["database_path"])
+        with session(self.command, self.options) as call:
+            self.warm(call)
+            jar, = self.workers()
+            for tool, args in [("get_symbol", {"symbol": "Main#count()", "max_tokens": 100}),
+                               ("get_symbol", {"symbol": "Main#count()", "cursor": "broken"}),
+                               ("get_symbol", {"symbol": f"Wide#{wide}()", "max_tokens": 200}),
+                               ("search", {"query": "x" * 4097}),
+                               ("locate", {"query": "count", "alternatives": []}),
+                               ("locate", {"query": "count", "limit": 11}),
+                               ("index_status", {"extra": True})]:
+                call(tool, args, reject=True)
+                self.assertEqual(self.workers(), [jar], tool)
+            self.warm(call)
+            self.assertEqual(self.workers(), [jar])
+            self.rewrite(self.source, self.body.replace(b"7", b"8"))
+            self.stale(call, modified=1)
+            self.assertEqual(self.workers(), [jar])
+            self.source.write_bytes(self.body)
+            self.warm(call)
+            self.assertEqual(self.workers(), [jar])
+            image = db.read_bytes()
+            db.write_bytes(image[:-1] + bytes([image[-1] ^ 1]))
+            self.assertIn("Index changed", call("search", {"query": "count"}, reject=True)["error"])
+            self.assertEqual(self.workers(), [])
+            db.write_bytes(image)
+            self.warm(call)
+            fresh, = self.workers()
+            self.assertNotEqual(fresh, jar)
 
 
 if __name__ == "__main__":

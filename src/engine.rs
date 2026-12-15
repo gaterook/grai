@@ -12,7 +12,10 @@ use anyhow::{Context, Result, ensure};
 use rayon::{ThreadPool, prelude::*};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 #[derive(Serialize)]
 struct Load<'a> {
@@ -84,6 +87,78 @@ impl ActiveStore {
     }
 }
 
+/// A request refused before it read or changed cached state, or after that
+/// state was restored: an invalid argument, an invalid or expired cursor or a
+/// result over the caller's budget. A session keeps its Java worker, verified
+/// image and scan cache. Never raise it after a write mutated a store.
+#[derive(Debug)]
+pub(crate) struct Rejected(pub &'static str);
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Rejected {}
+
+/// The watcher's regular pause between polls.
+pub const POLL: Duration = Duration::from_secs(5);
+/// The pause before a second poll confirms a source change.
+const SETTLE: Duration = Duration::from_secs(2);
+/// How often the watcher compares shared maps with the receipt.
+const MAP_CHECK: Duration = Duration::from_secs(60);
+/// The longest unchanged card stamps stand in for reading the cards.
+const MAP_VERIFY: Duration = Duration::from_secs(600);
+/// The longest pause before a refresh that failed is retried on the same input.
+const MAX_PAUSE: Duration = Duration::from_secs(600);
+
+/// The last failed automatic refresh. `input` identifies what it saw: the
+/// listing and policy, the published database and the card stamps. `None`
+/// marks a failure before that was known.
+struct Failure {
+    input: Option<String>,
+    cause: String,
+    count: u32,
+    /// Unix seconds of the first failure in a row.
+    since: u64,
+    retry: Instant,
+}
+
+impl Failure {
+    /// Whether to try again: the input changed or the pause is over.
+    fn due(&self, key: &str, now: Instant) -> bool {
+        self.input.as_deref() != Some(key) || now >= self.retry
+    }
+}
+
+/// The verdict of the last full map check and the card stamps it saw.
+struct MapCheck {
+    stamps: String,
+    matched: bool,
+    at: Instant,
+}
+
+/// The pause after `count` failures on the same input: 5 seconds, doubling up
+/// to 10 minutes.
+fn backoff(count: u32) -> Duration {
+    POLL.saturating_mul(1 << count.saturating_sub(1).min(16))
+        .min(MAX_PAUSE)
+}
+
+/// One line of at most `limit` characters. Control and bidirectional
+/// characters become spaces.
+fn one_line(text: &str, limit: usize) -> String {
+    text.chars()
+        .take(limit)
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 pub struct Engine {
     root: Root,
     trust: Trust,
@@ -99,8 +174,13 @@ pub struct Engine {
     approved: Option<Vec<String>>,
     pub setup: bool,
     pub watch: bool,
-    pub watch_error: bool,
     last_map_check: std::time::Instant,
+    /// The last failed automatic refresh, until a poll or an index succeeds.
+    failure: Option<Failure>,
+    /// The input key of a source change waiting for a second poll.
+    settling: Option<String>,
+    /// The latest map verdict. `None` means none yet and counts as current.
+    maps: Option<MapCheck>,
 }
 impl Engine {
     pub fn new(path: &Path, threads: usize, setup: bool, watch: bool) -> Result<Self> {
@@ -133,8 +213,10 @@ impl Engine {
             approved: None,
             setup,
             watch,
-            watch_error: false,
             last_map_check: std::time::Instant::now(),
+            failure: None,
+            settling: None,
+            maps: None,
         })
     }
     pub fn worker(&mut self) -> Result<&mut Worker> {
@@ -147,6 +229,27 @@ impl Engine {
         self.worker = None;
         self.active = None;
         self.scan_cache = None;
+    }
+    /// Drops the worker and the verified image after a refresh or a failed
+    /// poll. Keeps the scan stamps and the source identity, not source text.
+    pub fn release(&mut self) {
+        self.worker = None;
+        self.active = None;
+        if let Some(cache) = &mut self.scan_cache {
+            cache.release();
+        }
+    }
+    /// The pause before the next poll: shorter while a change settles.
+    pub fn pause(&self) -> Duration {
+        if self.settling.is_some() {
+            SETTLE
+        } else {
+            POLL
+        }
+    }
+    /// Whether the last automatic refresh failed and waits for a retry.
+    pub fn failing(&self) -> bool {
+        self.failure.is_some()
     }
 
     /// Whether this session's approval still covers the checkout's index.
@@ -199,8 +302,8 @@ impl Engine {
             } else {
                 "Run grai index for this project."
             }
-        } else if self.watch_error {
-            "Auto-update failed. Run grai check and review local changes."
+        } else if self.failure.is_some() {
+            "Auto-update failed. Report watch_failure.cause. The watcher retries after sources, exclusions or maps change, or after retry_in_s seconds. Fix the cause or call grai_index with confirm=true to retry now."
         } else {
             "Ready for local graph queries."
         };
@@ -217,8 +320,14 @@ impl Engine {
             "version":env!("CARGO_PKG_VERSION"),"source_bytes":scan.files.iter().map(|s|s.text.len()).sum::<usize>(),
             "remote_requests":false, "model_spend_usd":0, "watch_approved":!policy_changed && receipt.as_ref().is_some_and(|r|r.watch),
             "snapshot":receipt.as_ref().filter(|_|indexed).map(|r|&r.snapshot),"files":scan.files.len(),"skipped":scan.skipped,"skipped_by_reason":scan.skipped_by_reason,
-            "threads":self.threads,"watching":watching,"watch_error":self.watch_error,"policy_changed":policy_changed,"next":action,
+            "threads":self.threads,"watching":watching,"watch_error":self.failure.is_some(),"policy_changed":policy_changed,"next":action,
             "maps":".grai/src/","root_index":".grai/_index.grai"});
+        if let Some(failure) = &self.failure {
+            let left = failure.retry.saturating_duration_since(Instant::now());
+            response["watch_failure"] = json!({"cause":failure.cause,"failures":failure.count,"since":failure.since,
+                "retry_in_s":left.as_secs() + u64::from(left.subsec_nanos() > 0)});
+        }
+        name_skipped(&mut response, &scan);
         if indexed {
             let receipt = receipt.as_ref().context("No receipt")?;
             // Only graph statistics are reusable. Always scan sources and verify
@@ -276,37 +385,117 @@ impl Engine {
         }
         Ok(())
     }
+    /// One watcher step. A failure is remembered with the input it saw and
+    /// retried when that input changes or after a growing pause. Exclusion
+    /// changes are not failures: status reports them as policy_changed.
     pub fn poll(&mut self) -> Result<()> {
         if !self.watch || !self.setup {
             return Ok(());
         }
-        self.resume()?;
-        if let Some(r) = self.trust.load()?
-            && r.watch
-            && self.covers(&r)
-        {
-            let allowed = self.allowed(&r);
-            let source_changed = !self.trust.database_path().try_exists()?
-                || if self.scan_cache.is_some() {
-                    self.root
-                        .query_scan(&self.pool, &allowed, &mut self.scan_cache)?
-                        .id
-                        != r.source()
-                } else {
-                    self.root.scan_with_policy(&self.pool, Some(&allowed))?.id != r.source()
-                };
-            // A pull can contain only descriptions. Bound full map verification
-            // separately from the much more frequent Java source checks.
-            let verify_maps = self.last_map_check.elapsed().as_secs() >= 60;
-            if source_changed || verify_maps {
-                self.last_map_check = std::time::Instant::now();
-                if source_changed || markdown::check(&self.root, &r).is_err() {
-                    self.index(false, false)?;
-                    self.forget();
-                }
+        let mut input = None;
+        let result = self.watch_step(&mut input);
+        if let Err(e) = &result {
+            if !e.is::<crate::files::PolicyChanged>() {
+                self.fail(input, e);
             }
+            self.settling = None;
+            self.release();
         }
+        result
+    }
+
+    fn watch_step(&mut self, input: &mut Option<String>) -> Result<()> {
+        self.resume()?;
+        let Some(r) = self.trust.load()? else {
+            return Ok(());
+        };
+        if !r.watch || !self.covers(&r) {
+            return Ok(());
+        }
+        let allowed = self.allowed(&r);
+        let inputs = self.root.inputs(&allowed)?;
+        // A pull can contain only descriptions. Bound map verification
+        // separately from the much more frequent Java source checks.
+        let now = Instant::now();
+        if now.duration_since(self.last_map_check) >= MAP_CHECK {
+            self.last_map_check = now;
+            self.check_maps(&r);
+        }
+        let key = digest(serde_json::to_vec(&(
+            inputs.digest()?,
+            &r.db,
+            self.maps.as_ref().map(|m| &m.stamps),
+        ))?);
+        if self.failure.as_ref().is_some_and(|f| !f.due(&key, now)) {
+            return Ok(());
+        }
+        let source = self
+            .root
+            .source_id(&self.pool, inputs, &mut self.scan_cache);
+        let stale = !self.trust.database_path().try_exists()?
+            || !source.as_ref().is_ok_and(|id| id == r.source());
+        if !stale && self.maps.as_ref().is_none_or(|m| m.matched) {
+            self.failure = None;
+            self.settling = None;
+            return Ok(());
+        }
+        // Act on a source change only when a second poll sees the same input,
+        // so a burst of saves or a checkout is analyzed once.
+        if stale && self.settling.replace(key.clone()).as_ref() != Some(&key) {
+            return Ok(());
+        }
+        self.settling = None;
+        *input = Some(key);
+        source?;
+        self.index(false, false)?;
+        self.last_map_check = Instant::now();
+        self.maps = None;
+        self.release();
         Ok(())
+    }
+
+    /// Compares shared maps with the receipt. Unchanged and reliable card
+    /// stamps keep a failed verdict, and a matching one for MAP_VERIFY.
+    /// Otherwise every card is read and hashed.
+    fn check_maps(&mut self, receipt: &Receipt) {
+        let now = Instant::now();
+        let stamps = markdown::stamps(&self.root, receipt);
+        if let (Ok((stamps, true)), Some(last)) = (&stamps, &self.maps)
+            && last.stamps == *stamps
+            && (!last.matched || now.duration_since(last.at) < MAP_VERIFY)
+        {
+            return;
+        }
+        self.maps = Some(MapCheck {
+            stamps: stamps.map(|(stamps, _)| stamps).unwrap_or_default(),
+            matched: markdown::check(&self.root, receipt).is_ok(),
+            at: now,
+        });
+    }
+
+    fn fail(&mut self, input: Option<String>, e: &anyhow::Error) {
+        let now = Instant::now();
+        let (count, since) = match &self.failure {
+            Some(last) => (last.count.saturating_add(1), last.since),
+            None => (
+                1,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
+            ),
+        };
+        let retry = if input.is_some() {
+            now + backoff(count)
+        } else {
+            now
+        };
+        self.failure = Some(Failure {
+            input,
+            cause: one_line(&e.to_string(), 300),
+            count,
+            since,
+            retry,
+        });
     }
     pub fn export(&self, dry_run: bool) -> Result<Value> {
         let _lock = (!dry_run).then(|| self.root.lock()).transpose()?;
@@ -458,10 +647,10 @@ impl Engine {
                 markdown::plan(&self.root, &receipt, &cards)?
             };
             if dry_run {
-                return Ok(
-                    json!({"dry_run":true,"files":scan.files.len(),"skipped":scan.skipped,"snapshot":state.current.id,
-                    "scip":state.current.scip,"would_write":update,"would_remove":remove,"enrichment":enrich::status(&state.current)}),
-                );
+                let mut result = json!({"dry_run":true,"files":scan.files.len(),"skipped":scan.skipped,"snapshot":state.current.id,
+                    "scip":state.current.scip,"would_write":update,"would_remove":remove,"enrichment":enrich::status(&state.current)});
+                name_skipped(&mut result, &scan);
+                return Ok(result);
             }
             if receipt.map_format == markdown::MAP_FORMAT
                 && !restored
@@ -480,12 +669,14 @@ impl Engine {
                         ..receipt
                     })?;
                 }
-                self.watch_error = false;
+                self.failure = None;
+                self.settling = None;
                 let mut result = json!({"indexed":true,"snapshot":state.current.id,"scip":state.current.scip,"files":scan.files.len(),"unchanged":true,"maps_written":0,"watching":watch,"threads":self.threads,"changes":changed,"skipped":scan.skipped,
                     "enrichment":enrich::status(&state.current),"symbols":state.current.analysis.symbols.len(),"sites":state.current.analysis.sites.len(),"limitations":state.current.analysis.limitations});
                 if shared {
                     result["maps_sharing_enabled"] = json!(true);
                 }
+                name_skipped(&mut result, &scan);
                 return Ok(progress.finish(result));
             }
             (state.current, state.previous, Some(state.conn))
@@ -554,10 +745,10 @@ impl Engine {
         if dry_run {
             let cards = markdown::cards(&scan, &current)?;
             let (writes, remove) = markdown::plan(&self.root, &receipt, &cards)?;
-            return Ok(
-                json!({"dry_run":true,"files":scan.files.len(),"skipped":scan.skipped,"snapshot":current.id,
-                "scip":current.scip,"would_write":writes,"would_remove":remove,"enrichment":enrich::status(&current),"graph_cache":graph_cache}),
-            );
+            let mut result = json!({"dry_run":true,"files":scan.files.len(),"skipped":scan.skipped,"snapshot":current.id,
+                "scip":current.scip,"would_write":writes,"would_remove":remove,"enrichment":enrich::status(&current),"graph_cache":graph_cache});
+            name_skipped(&mut result, &scan);
+            return Ok(result);
         }
         let (written, removed, shared) = self.publish(
             &receipt,
@@ -580,6 +771,7 @@ impl Engine {
         if shared {
             result["maps_sharing_enabled"] = json!(true);
         }
+        name_skipped(&mut result, &scan);
         Ok(progress.finish(result))
     }
 
@@ -780,7 +972,8 @@ impl Engine {
         }
         self.trust.save(&next)?;
         self.active = None;
-        self.watch_error = false;
+        self.failure = None;
+        self.settling = None;
         Ok((
             markdown::map_count(&update),
             markdown::map_count(&remove),
@@ -929,25 +1122,42 @@ impl Engine {
         Ok(())
     }
     pub fn call(&mut self, tool: &str, args: &Value) -> Result<Value> {
-        ensure!(args.is_object(), "Expected an arguments object");
+        ensure!(args.is_object(), Rejected("Expected an arguments object"));
         self.resume()?;
         match tool {
             "grai_tasks" => return self.tasks(args, enrich::Tasks::Page),
             "grai_submit" => return self.submit(args, false),
             "index_status" => {
-                ensure!(args == &json!({}), "index_status takes no arguments");
+                ensure!(
+                    args == &json!({}),
+                    Rejected("index_status takes no arguments")
+                );
                 return self.status(false);
             }
             "grai_index" => {
-                ensure!(self.setup, "Server is read-only");
+                ensure!(self.setup, Rejected("Server is read-only"));
                 ensure!(
                     args == &json!({"confirm":true}),
-                    "Explicit indexing approval required"
+                    Rejected("Explicit indexing approval required")
                 );
                 return self.index(false, true);
             }
             _ => (),
         }
+        // Check every argument before reading cached state, so a rejected
+        // request keeps the worker, the verified image and the scan cache.
+        let phrases = (tool == "locate" && args["mode"] != "code")
+            .then(|| behavior::phrases(args))
+            .transpose()?;
+        let query = if matches!(tool, "search" | "locate") {
+            let q = args["query"]
+                .as_str()
+                .context(Rejected("Expected query string"))?;
+            ensure!(q.chars().count() <= 4096, Rejected("Query too long"));
+            Some(q)
+        } else {
+            None
+        };
         let receipt = self
             .trust
             .load()?
@@ -963,8 +1173,9 @@ impl Engine {
         let mut active = self.query_store(&receipt)?;
         if scan.id != receipt.source() {
             let delta = changes(&active.store.current, &scan);
-            self.forget();
-            let watching = self.watch && receipt.watch && !self.watch_error;
+            // The image still matches the receipt. Keep it and the worker.
+            self.active = Some(active);
+            let watching = self.watch && receipt.watch && self.failure.is_none();
             let next = if watching {
                 "Wait for the watcher and check index_status."
             } else {
@@ -979,18 +1190,21 @@ impl Engine {
             self.load(store)?;
             active.java_loaded = true;
         }
-        let ranking = if tool == "locate" && args["mode"] != "code" {
-            Some(behavior::query(&mut active.behavior, store, &scan, args)?)
+        let ranking = if let Some(phrases) = phrases {
+            Some(behavior::query(
+                &mut active.behavior,
+                store,
+                &scan,
+                args,
+                phrases,
+            )?)
         } else {
             None
         };
         let behavior = ranking.as_ref().and_then(|r| r.behavior.as_ref());
-        let hits = if matches!(tool, "search" | "locate") && behavior.is_none() {
-            let q = args["query"].as_str().context("Expected query string")?;
-            ensure!(q.chars().count() <= 4096, "Query too long");
-            store.search(q, args)?
-        } else {
-            vec![]
+        let hits = match query {
+            Some(q) if behavior.is_none() => store.search(q, args)?,
+            _ => vec![],
         };
         // Only code-mode locate scans literals. Cache its source image until the
         // next graph load. All get_source reads go through Root in this process.
@@ -1079,6 +1293,13 @@ fn summary_checksum(db: &str, snapshot: &str, source: &str, summary: &Value) -> 
     ))?))
 }
 
+/// Names the skipped files a user can fix, when there are any.
+fn name_skipped(result: &mut Value, scan: &Scan) {
+    if !scan.skipped_files.is_empty() {
+        result["skipped_files"] = json!(scan.skipped_files);
+    }
+}
+
 fn changes(base: &Snapshot, scan: &Scan) -> Value {
     let added = scan
         .hashes
@@ -1113,6 +1334,7 @@ mod tests {
             policy: "test".into(),
             language: "en".into(),
             vectors: false,
+            skipped_files: vec![],
         };
         let mut graph: Snapshot = serde_json::from_value(json!({
             "id":scan.id, "hashes":{},
@@ -1145,5 +1367,46 @@ mod tests {
         receipt.snapshot = "wrong-snapshot".into();
         assert!(ActiveStore::verified(Some(fresh), replacement, &receipt).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn backoff_doubles_from_poll_to_ten_minutes() {
+        let seconds = |count| backoff(count).as_secs();
+        assert_eq!(
+            (1..=8).map(seconds).collect::<Vec<_>>(),
+            [5, 10, 20, 40, 80, 160, 320, 600]
+        );
+        assert_eq!(seconds(0), 5);
+        assert_eq!(seconds(u32::MAX), 600);
+    }
+
+    #[test]
+    fn failures_retry_on_new_input_or_after_the_pause() {
+        let now = Instant::now();
+        let failure = |input: Option<&str>| Failure {
+            input: input.map(str::to_owned),
+            cause: "Indexing already in progress".into(),
+            count: 2,
+            since: 0,
+            retry: now + Duration::from_secs(10),
+        };
+        let same = failure(Some("a"));
+        assert!(!same.due("a", now));
+        assert!(!same.due("a", now + Duration::from_secs(9)));
+        assert!(same.due("a", now + Duration::from_secs(10)));
+        assert!(same.due("b", now));
+        assert!(failure(None).due("a", now));
+    }
+
+    #[test]
+    fn failure_causes_stay_on_one_line() {
+        assert_eq!(
+            one_line("Map conflict\nin \u{202e}x\u{2066}y\r", 300),
+            "Map conflict in  x y "
+        );
+        let long = "ä".repeat(400);
+        let line = one_line(&long, 300);
+        assert_eq!(line.chars().count(), 300);
+        assert!(line.chars().all(|c| c == 'ä'));
     }
 }

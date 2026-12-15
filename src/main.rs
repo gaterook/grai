@@ -26,7 +26,6 @@ use std::io::Read;
 use std::{
     path::{Path, PathBuf},
     thread,
-    time::Duration,
 };
 
 #[derive(Parser)]
@@ -399,11 +398,20 @@ fn run() -> Result<()> {
         }
         Action::Watch => {
             println!("{}", e.index(false, true)?);
+            let mut shown = None;
             loop {
-                thread::sleep(Duration::from_secs(5));
-                if let Err(err) = e.poll() {
-                    e.forget();
-                    eprintln!("Auto-update paused: {err}");
+                thread::sleep(e.pause());
+                match e.poll() {
+                    // Report a failure once, until its cause changes or it clears.
+                    Err(err) => {
+                        let cause = err.to_string();
+                        if shown.as_ref() != Some(&cause) {
+                            eprintln!("Auto-update paused: {err}");
+                            shown = Some(cause);
+                        }
+                    }
+                    Ok(()) if !e.failing() => shown = None,
+                    Ok(()) => (),
                 }
             }
         }
@@ -629,6 +637,7 @@ fn main() {
         } else if reason.contains("budget") || reason.contains("exceeds") {
             4
         } else if err.is::<serde_json::Error>()
+            || err.is::<engine::Rejected>()
             || [
                 "invalid ",
                 "unsupported ",

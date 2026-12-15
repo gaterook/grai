@@ -9,7 +9,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{Read, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Component, Path, PathBuf},
     sync::{
         Arc, LazyLock,
@@ -50,7 +50,7 @@ pub struct Source {
 // re-evaluate the entire policy on every request. Never persist this cache.
 pub(crate) const RECHECK: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Stamp {
     device: u64,
     inode: u64,
@@ -71,16 +71,50 @@ impl Stamp {
             changed: (m.st_ctime as i64, m.st_ctime_nsec as i64),
         }
     }
-    fn precise(self) -> bool {
+    pub(crate) fn precise(self) -> bool {
         self.changed.1 != 0
     }
 }
 
+/// Stamps and the identity of the last verified read. Source text stays only
+/// after a query read it: a watcher's poll keeps the stamps and the id alone.
 pub(crate) struct ScanCache {
     checked: Instant,
     paths: Vec<(String, Stamp)>,
     skipped: usize,
-    scan: Arc<Scan>,
+    policy: String,
+    vectors: bool,
+    id: String,
+    scan: Option<Arc<Scan>>,
+}
+
+impl ScanCache {
+    /// Drops the source text and keeps the stamps and the source identity.
+    pub(crate) fn release(&mut self) {
+        self.scan = None;
+    }
+
+    fn reusable(&self, listing: &Listing, profile: &Profile, policy: &str) -> bool {
+        self.checked.elapsed() < RECHECK
+            && self.policy == policy
+            && self.vectors != profile.disable_vectors
+            && self.skipped == listing.skipped
+            && self.paths == listing.paths
+    }
+}
+
+/// The policy and listing of one walk, before any source is read.
+pub(crate) struct Inputs(Listing, Profile, String);
+
+impl Inputs {
+    /// Changes with every policy, skip count, path or file stamp.
+    pub(crate) fn digest(&self) -> Result<String> {
+        Ok(digest(serde_json::to_vec(&(
+            &self.2,
+            self.0.skipped,
+            &self.0.paths,
+        ))?))
+    }
 }
 
 #[derive(Default, Serialize)]
@@ -88,6 +122,25 @@ pub(crate) struct Skipped {
     links_or_special: usize,
     oversized: usize,
     sensitive: usize,
+    encoding: usize,
+    unsafe_name: usize,
+}
+
+/// A skipped file the user can fix. `reason` is its skipped_by_reason key.
+#[derive(Clone, Serialize)]
+pub(crate) struct SkippedFile {
+    path: String,
+    reason: &'static str,
+}
+
+/// Index results and status name at most this many skipped files.
+const MAX_NAMED: usize = 10;
+
+/// One source read by a scan.
+enum Loaded {
+    Source(Source),
+    Sensitive,
+    Encoding(String),
 }
 
 pub struct Scan {
@@ -99,6 +152,8 @@ pub struct Scan {
     pub policy: String,
     pub language: String,
     pub vectors: bool,
+    /// Java files skipped for their encoding or name, sorted and capped.
+    pub(crate) skipped_files: Vec<SkippedFile>,
 }
 const CONFIG: &str = ".grai/config.yaml";
 // Migrate only byte-for-byte defaults. Repository-specific rules take priority.
@@ -602,14 +657,49 @@ impl Root {
     ) -> Result<Arc<Scan>> {
         let (listing, profile, policy) = self.discover(Some(expected))?;
         if let Some(last) = cache
-            && last.checked.elapsed() < RECHECK
-            && last.scan.policy == policy
-            && last.scan.vectors != profile.disable_vectors
-            && last.skipped == listing.skipped
-            && last.paths == listing.paths
+            && last.reusable(&listing, &profile, &policy)
+            && let Some(scan) = &last.scan
         {
-            return Ok(last.scan.clone());
+            return Ok(scan.clone());
         }
+        self.cached_read(pool, listing, profile, policy, cache, true)
+    }
+
+    /// Walks the tree under the policies in `expected` without reading sources.
+    pub(crate) fn inputs(&self, expected: &[String]) -> Result<Inputs> {
+        let (listing, profile, policy) = self.discover(Some(expected))?;
+        Ok(Inputs(listing, profile, policy))
+    }
+
+    /// The scan ID of `inputs`. A cache with matching stamps answers without
+    /// reading, even after its text was released. A fresh read keeps text only
+    /// if the cache had it, so a watcher's poll never holds source text.
+    pub(crate) fn source_id(
+        &self,
+        pool: &rayon::ThreadPool,
+        inputs: Inputs,
+        cache: &mut Option<ScanCache>,
+    ) -> Result<String> {
+        let Inputs(listing, profile, policy) = inputs;
+        if let Some(last) = cache
+            && last.reusable(&listing, &profile, &policy)
+        {
+            return Ok(last.id.clone());
+        }
+        let keep_text = cache.as_ref().is_some_and(|c| c.scan.is_some());
+        let scan = self.cached_read(pool, listing, profile, policy, cache, keep_text)?;
+        Ok(scan.id.clone())
+    }
+
+    fn cached_read(
+        &self,
+        pool: &rayon::ThreadPool,
+        listing: Listing,
+        profile: Profile,
+        policy: String,
+        cache: &mut Option<ScanCache>,
+        keep_text: bool,
+    ) -> Result<Arc<Scan>> {
         *cache = None;
         let scan = Arc::new(self.read_sources(pool, &listing, profile, policy)?);
         if listing.paths.iter().all(|(_, stamp)| stamp.precise()) {
@@ -617,10 +707,46 @@ impl Root {
                 checked: Instant::now(),
                 paths: listing.paths,
                 skipped: listing.skipped,
-                scan: scan.clone(),
+                policy: scan.policy.clone(),
+                vectors: scan.vectors,
+                id: scan.id.clone(),
+                scan: keep_text.then(|| scan.clone()),
             });
         }
         Ok(scan)
+    }
+
+    /// Stamps of project files without reading them. Each parent directory is
+    /// opened once for consecutive paths in it. A missing file gives `None`.
+    pub(crate) fn stamps<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Vec<Option<Stamp>>> {
+        use rustix::io::Errno;
+        let mut stamps = Vec::new();
+        let mut open: Option<(&str, Option<File>)> = None;
+        for path in paths {
+            validate(path)?;
+            let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+            if open.as_ref().is_none_or(|(last, _)| *last != dir) {
+                let handle = match self.parent(path, false) {
+                    Ok((handle, _)) => Some(handle),
+                    Err(e) if e.downcast_ref::<Errno>() == Some(&Errno::NOENT) => None,
+                    Err(e) => return Err(e),
+                };
+                open = Some((dir, handle));
+            }
+            let stamp = match open.as_ref().and_then(|(_, handle)| handle.as_ref()) {
+                Some(handle) => match sys::statat(handle, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(m) => Some(Stamp::of(&m)),
+                    Err(Errno::NOENT) => None,
+                    Err(e) => return Err(e.into()),
+                },
+                None => None,
+            };
+            stamps.push(stamp);
+        }
+        Ok(stamps)
     }
 
     fn discover(&self, expected: Option<&[String]>) -> Result<(Listing, Profile, String)> {
@@ -679,11 +805,13 @@ impl Root {
         policy: String,
     ) -> Result<Scan> {
         let total = AtomicU64::new(0);
-        let mut files: Vec<Source> = pool.install(|| {
+        // Decode and screen each file inside the parallel read. Neither a
+        // credential nor content that is not UTF-8 stops the scan.
+        let reads: Vec<Loaded> = pool.install(|| {
             listing
                 .paths
                 .par_iter()
-                .map(|(path, stamp)| -> Result<Source> {
+                .map(|(path, stamp)| -> Result<Loaded> {
                     let bytes = self
                         .read_file(path, MAX_FILE, Some(*stamp))
                         .context("Source changed during scan")?;
@@ -692,7 +820,13 @@ impl Root {
                         total.fetch_add(size, Ordering::Relaxed) + size <= MAX_TOTAL,
                         "Source size budget exceeded"
                     );
-                    let sha256 = digest(&bytes);
+                    let Ok(text) = String::from_utf8(bytes) else {
+                        return Ok(Loaded::Encoding(path.clone()));
+                    };
+                    if SENSITIVE.is_match(&text) {
+                        return Ok(Loaded::Sensitive);
+                    }
+                    let sha256 = digest(text.as_bytes());
                     let test = path.split('/').any(|p| {
                         matches!(
                             p,
@@ -700,20 +834,26 @@ impl Root {
                         )
                     }) || path.ends_with("Test.java")
                         || path.ends_with("Tests.java");
-                    let text = String::from_utf8(bytes).context("Java sources must be UTF-8")?;
-                    Ok(Source {
+                    Ok(Loaded::Source(Source {
                         path: path.clone(),
                         sha256,
                         text,
                         test,
-                    })
+                    }))
                 })
                 .collect::<Result<Vec<_>>>()
         })?;
-        let count = files.len();
-        files.retain(|s| !SENSITIVE.is_match(&s.text));
-        let sensitive = count - files.len();
-        let skipped = listing.skipped + sensitive;
+        let mut files = Vec::with_capacity(reads.len());
+        let mut sensitive = 0;
+        let mut encoding = Vec::new();
+        for read in reads {
+            match read {
+                Loaded::Source(source) => files.push(source),
+                Loaded::Sensitive => sensitive += 1,
+                Loaded::Encoding(path) => encoding.push(path),
+            }
+        }
+        let skipped = listing.skipped + sensitive + encoding.len();
         let hashes: BTreeMap<_, _> = files
             .iter()
             .map(|s| (s.path.clone(), s.sha256.clone()))
@@ -743,11 +883,14 @@ impl Root {
             skipped_by_reason: Skipped {
                 sensitive,
                 oversized: listing.oversized,
-                links_or_special: listing.skipped - listing.oversized,
+                links_or_special: listing.skipped - listing.oversized - listing.unsafe_names.len(),
+                encoding: encoding.len(),
+                unsafe_name: listing.unsafe_names.len(),
             },
             vectors: !profile.disable_vectors,
             language: profile.language.unwrap_or_else(|| "en".into()),
             policy,
+            skipped_files: named(listing, encoding),
         })
     }
 
@@ -767,37 +910,61 @@ impl Root {
         for name in [".gitignore", ".graiignore"] {
             let file = join(name);
             if let Some(data) = self.read(&file, 256 * 1024)? {
-                listing.policy.insert(file, digest(&data));
+                listing.policy.insert(file.clone(), digest(&data));
                 let mut builder = GitignoreBuilder::new(self.path.join(dir));
-                for line in std::str::from_utf8(&data)?.lines() {
+                // Exclusions protect privacy: rules that cannot be read stop the scan.
+                let rules = std::str::from_utf8(&data).map_err(|_| {
+                    anyhow::anyhow!("Invalid ignore rules in {file}. Save the file as UTF-8")
+                })?;
+                for line in rules.lines() {
                     builder
                         .add_line(None, line)
-                        .context("Invalid ignore pattern")?;
+                        .with_context(|| format!("Invalid ignore pattern in {file}"))?;
                 }
                 filters.push(builder.build()?);
             }
         }
         let (dir_handle, _) = self.parent(&join("_"), false)?;
+        let parent = if dir.is_empty() {
+            self.path.clone()
+        } else {
+            self.path.join(dir)
+        };
         for entry in sys::Dir::read_from(&dir_handle)? {
             let entry = entry?;
-            let name = entry.file_name().to_str().context("Expected UTF-8 path")?;
-            if excluded(name) {
+            let raw = entry.file_name();
+            let name = raw.to_bytes();
+            // Check a name only for an entry the scan uses: after hidden and
+            // generated names, the type check and the ignore rules.
+            if excluded(&String::from_utf8_lossy(name)) {
                 continue;
             }
-            let path = join(name);
-            validate(&path)?;
-            let m = sys::statat(&dir_handle, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            let m = sys::statat(&dir_handle, raw, AtFlags::SYMLINK_NOFOLLOW)?;
             let kind = sys::FileType::from_raw_mode(m.st_mode);
             let is_dir = kind == sys::FileType::Directory;
-            if filters
-                .iter()
-                .any(|ig| ig.matched(self.path.join(&path), is_dir).is_ignore())
-            {
+            if !is_dir && !name.ends_with(b".java") {
                 continue;
             }
+            if filters.iter().any(|ig| {
+                ig.matched(parent.join(std::ffi::OsStr::from_bytes(name)), is_dir)
+                    .is_ignore()
+            }) {
+                continue;
+            }
+            let path = match entry_path(dir, name) {
+                Ok(path) => path,
+                Err(shown) => {
+                    // A directory counts once. Its contents stay unknown.
+                    listing.skipped += 1;
+                    listing
+                        .unsafe_names
+                        .push(if is_dir { shown + "/" } else { shown });
+                    continue;
+                }
+            };
             if is_dir {
                 self.walk(&path, filters, listing)?;
-            } else if name.ends_with(".java") {
+            } else {
                 if kind != sys::FileType::RegularFile
                     || m.st_size < 0
                     || m.st_size as usize > MAX_FILE
@@ -832,6 +999,67 @@ struct Listing {
     size: u64,
     skipped: usize,
     policy: BTreeMap<String, String>,
+    /// Escaped paths of Java files and directories with unusable names.
+    unsafe_names: Vec<String>,
+}
+
+/// The first skipped files a user can fix, by path: unusable names and Java
+/// sources that are not UTF-8. Sensitive, linked and oversized files stay counts.
+fn named(listing: &Listing, encoding: Vec<String>) -> Vec<SkippedFile> {
+    let unsafe_names = listing.unsafe_names.iter().map(|path| SkippedFile {
+        path: path.clone(),
+        reason: "unsafe_name",
+    });
+    let encodings = encoding.into_iter().map(|path| SkippedFile {
+        path,
+        reason: "encoding",
+    });
+    let mut files: Vec<_> = unsafe_names.chain(encodings).collect();
+    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    files.truncate(MAX_NAMED);
+    files
+}
+
+/// The project-relative path of a directory entry, or its escaped form when
+/// the name is not UTF-8 or the path is unsafe. `dir` is already validated.
+fn entry_path(dir: &str, name: &[u8]) -> Result<String, String> {
+    let join = |name: &str| {
+        if dir.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{dir}/{name}")
+        }
+    };
+    if let Ok(name) = std::str::from_utf8(name) {
+        let path = join(name);
+        if validate(&path).is_ok() {
+            return Ok(path);
+        }
+    }
+    Err(join(&printable(name)))
+}
+
+/// A name that cannot hide or fake text in a terminal: control characters,
+/// backslashes and bidirectional controls are escaped, and each byte that is
+/// not UTF-8 becomes `\xNN`.
+pub(crate) fn printable(name: &[u8]) -> String {
+    let mut shown = String::new();
+    for chunk in name.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if c.is_control()
+                || c == '\\'
+                || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            {
+                shown.extend(c.escape_default());
+            } else {
+                shown.push(c);
+            }
+        }
+        for byte in chunk.invalid() {
+            shown.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    shown
 }
 pub(crate) fn excluded(name: &str) -> bool {
     name.starts_with('.')
@@ -1007,6 +1235,115 @@ mod tests {
         }
         assert!(root.remove_card(".grai/evidence/../Top.java.json").is_err());
         assert_eq!(root.read(".grai/Top.java.json", 16)?.unwrap(), b"private");
+        Ok(())
+    }
+
+    #[test]
+    fn watcher_reuses_the_source_id_without_text() -> Result<()> {
+        let dir = private_directory()?;
+        let root = Root::new(dir.path())?;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+        root.write("src/A.java", b"class A {}")?;
+        root.write("src/B.java", b"class B { String password = \"hunter22\"; }")?;
+        let scan = root.scan(&pool)?;
+        assert_eq!(scan.files.len(), 1);
+        assert_eq!(scan.skipped, 1);
+        assert_eq!(scan.skipped_by_reason.sensitive, 1);
+        let policy = [scan.policy.clone()];
+        let mut cache = None;
+        assert_eq!(
+            root.source_id(&pool, root.inputs(&policy)?, &mut cache)?,
+            scan.id
+        );
+        assert!(cache.as_ref().is_some_and(|c| c.scan.is_none()));
+        cache.as_mut().context("cache")?.release();
+        assert_eq!(
+            root.source_id(&pool, root.inputs(&policy)?, &mut cache)?,
+            scan.id
+        );
+        let query = root.query_scan(&pool, &policy, &mut cache)?;
+        assert_eq!(
+            (query.id.as_str(), query.files.len()),
+            (scan.id.as_str(), 1)
+        );
+        assert!(cache.as_ref().is_some_and(|c| c.scan.is_some()));
+        root.write("src/A.java", b"class A { int a; }")?;
+        let changed = root.source_id(&pool, root.inputs(&policy)?, &mut cache)?;
+        assert_ne!(changed, scan.id);
+        let before = root.inputs(&policy)?.digest()?;
+        root.write("src/A.java", b"class A { int a; }")?;
+        assert_ne!(root.inputs(&policy)?.digest()?, before);
+        assert_eq!(
+            root.source_id(&pool, root.inputs(&policy)?, &mut cache)?,
+            changed
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn printable_and_entry_path_escape_unusable_names() {
+        assert_eq!(printable(b"Icon\r"), "Icon\\r");
+        assert_eq!(printable(b"a\\b.java"), "a\\\\b.java");
+        assert_eq!(printable(b"caf\xe9.java"), "caf\\xe9.java");
+        assert_eq!(printable("x\u{202e}y".as_bytes()), "x\\u{202e}y");
+        assert_eq!(printable("Größe.java".as_bytes()), "Größe.java");
+        assert_eq!(entry_path("", b"A.java"), Ok("A.java".into()));
+        assert_eq!(entry_path("src", b"A.java"), Ok("src/A.java".into()));
+        assert_eq!(
+            entry_path("src", b"a\\b.java"),
+            Err("src/a\\\\b.java".into())
+        );
+        assert_eq!(entry_path("", b"caf\xe9.java"), Err("caf\\xe9.java".into()));
+    }
+
+    #[test]
+    fn scan_skips_and_names_unusable_files() -> Result<()> {
+        let dir = private_directory()?;
+        let path = dir.path();
+        let root = Root::new(path)?;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+        fs::write(path.join("Icon\r"), b"")?;
+        fs::write(path.join(".gitignore"), "Ignored?.java\n")?;
+        fs::write(path.join("Ignored\r.java"), b"class Ignored {}")?;
+        fs::create_dir(path.join("Bad\rDir"))?;
+        fs::write(path.join("Bad\rDir/X.java"), b"class X {}")?;
+        fs::write(path.join("Back\\slash.java"), b"class Slash {}")?;
+        fs::write(
+            path.join("Latin.java"),
+            b"class Latin { String s = \"caf\xe9\"; }",
+        )?;
+        fs::write(path.join("Valid.java"), b"class Valid {}")?;
+        let scan = root.scan(&pool)?;
+        let paths: Vec<_> = scan.files.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(paths, ["Valid.java"]);
+        assert_eq!(scan.skipped, 3);
+        assert_eq!(
+            serde_json::to_value(&scan.skipped_by_reason)?,
+            serde_json::json!({"links_or_special":0,"oversized":0,"sensitive":0,"encoding":1,"unsafe_name":2})
+        );
+        assert_eq!(
+            serde_json::to_value(&scan.skipped_files)?,
+            serde_json::json!([
+                {"path":"Back\\\\slash.java","reason":"unsafe_name"},
+                {"path":"Bad\\rDir/","reason":"unsafe_name"},
+                {"path":"Latin.java","reason":"encoding"}
+            ])
+        );
+        let many = private_directory()?;
+        for i in 0..12 {
+            fs::write(
+                many.path().join(format!("L{i:02}.java")),
+                b"class L { char c = '\xe9'; }",
+            )?;
+        }
+        fs::write(many.path().join("Valid.java"), b"class Valid {}")?;
+        let scan = Root::new(many.path())?.scan(&pool)?;
+        assert_eq!((scan.files.len(), scan.skipped), (1, 12));
+        assert_eq!(scan.skipped_by_reason.encoding, 12);
+        let named: Vec<_> = scan.skipped_files.iter().map(|f| f.path.as_str()).collect();
+        let expected: Vec<_> = (0..10).map(|i| format!("L{i:02}.java")).collect();
+        assert_eq!(named, expected);
+        assert!(scan.skipped_files.iter().all(|f| f.reason == "encoding"));
         Ok(())
     }
 }

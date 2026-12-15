@@ -1,6 +1,6 @@
 //! Local stdio MCP. Only grai_analyze can request a change of project.
 use crate::{
-    engine::Engine,
+    engine::{Engine, Rejected},
     files::digest,
     host_roots::{HostRoots, Route},
     session::Session,
@@ -11,7 +11,7 @@ use std::{
     io::{self, BufRead, Read, Write},
     sync::mpsc,
     thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 const MODERN: &str = "2026-07-28";
@@ -270,14 +270,19 @@ pub fn scoped_query(
     ) {
         return engine.call(name, &args);
     }
-    ensure!(QUERY.iter().any(|(s, _)| *s == name), "Unknown tool");
-    let fields = args.as_object_mut().context("Expected a JSON object")?;
+    ensure!(
+        QUERY.iter().any(|(s, _)| *s == name),
+        Rejected("Unknown tool")
+    );
+    let fields = args
+        .as_object_mut()
+        .context(Rejected("Expected a JSON object"))?;
     let limit = fields
         .remove("max_tokens")
         .unwrap_or_else(|| json!(default_tokens(name)))
         .as_u64()
         .filter(|n| (200..=8000).contains(n))
-        .context("Use max_tokens from 200 to 8000")? as usize;
+        .context(Rejected("Use max_tokens from 200 to 8000"))? as usize;
     let cursor = fields.remove("cursor");
     // Leave room for the evidence envelope even at very small token settings.
     let budget = (limit * 3).max(1536);
@@ -315,14 +320,18 @@ pub fn scoped_query(
         let (prefix, pos) = c
             .as_str()
             .and_then(|s| s.split_once('.'))
-            .context("Invalid cursor")?;
-        let (expires, pos) = pos.split_once('.').context("Invalid cursor time")?;
-        let expires = expires.parse::<u64>().context("Invalid cursor time")?;
-        let offset = pos.parse::<usize>().context("Invalid offset")?;
+            .context(Rejected("Invalid cursor"))?;
+        let (expires, pos) = pos
+            .split_once('.')
+            .context(Rejected("Invalid cursor time"))?;
+        let expires = expires
+            .parse::<u64>()
+            .context(Rejected("Invalid cursor time"))?;
+        let offset = pos.parse::<usize>().context(Rejected("Invalid offset"))?;
         ensure!(
             (now..=now + 900).contains(&expires)
                 && prefix == digest(format!("{key}.{expires}.{offset}")),
-            "Invalid or expired cursor. Repeat the initial request"
+            Rejected("Invalid or expired cursor. Repeat the initial request")
         );
         offset
     } else {
@@ -345,7 +354,10 @@ pub fn scoped_query(
             budget.saturating_sub(value.to_string().len() + 104),
         )?;
     } else {
-        ensure!(offset == 0 || offset < rows.len(), "Expired cursor");
+        ensure!(
+            offset == 0 || offset < rows.len(),
+            Rejected("Expired cursor")
+        );
         let mut size = value.to_string().len() + 104;
         let mut page = Vec::new();
         for (i, mut row) in rows.into_iter().enumerate().skip(offset) {
@@ -417,7 +429,7 @@ pub fn scoped_query(
     value["results"] = Value::Array(rows);
     ensure!(
         serde_json::to_vec(&value)?.len() <= budget,
-        "Result exceeds the response budget. Increase max_tokens or reduce depth"
+        Rejected("Result exceeds the response budget. Increase max_tokens or reduce depth")
     );
     Ok(value)
 }
@@ -440,7 +452,10 @@ fn source_page(
             continue;
         }
         let start = offset.saturating_sub(base);
-        ensure!(text.is_char_boundary(start), "Expired source cursor");
+        ensure!(
+            text.is_char_boundary(start),
+            Rejected("Expired source cursor")
+        );
         row["chunk_offset_bytes"] = json!(start);
         let available = budget.saturating_sub(serde_json::to_vec(&row)?.len() + 1);
         let mut end = text.floor_char_boundary((start + available).min(text.len()));
@@ -462,7 +477,7 @@ fn source_page(
     }
     ensure!(
         !page.is_empty(),
-        "Source evidence exceeds the budget. Increase max_tokens"
+        Rejected("Source evidence exceeds the budget. Increase max_tokens")
     );
     Ok((page, next))
 }
@@ -618,8 +633,7 @@ pub fn serve(mut engine: Session) -> Result<()> {
     });
     let mut out = io::stdout().lock();
     let mut roots = HostRoots::default();
-    let interval = Duration::from_secs(5);
-    let mut next = Instant::now() + interval;
+    let mut next = Instant::now() + crate::engine::POLL;
     loop {
         match rx.recv_timeout(roots.wait(next.saturating_duration_since(Instant::now()))) {
             Ok(frame) => {
@@ -648,8 +662,9 @@ pub fn serve(mut engine: Session) -> Result<()> {
             out.flush()?;
         }
         if Instant::now() >= next {
-            engine.poll();
-            next = Instant::now() + interval;
+            // The pause starts when the poll ends. A retry is due after it.
+            let pause = engine.poll();
+            next = Instant::now() + pause;
         }
     }
     Ok(())

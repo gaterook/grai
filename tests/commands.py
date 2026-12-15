@@ -216,6 +216,13 @@ class Commands(unittest.TestCase):
                 error = self.cli("query", "search", payload, code=2)
                 self.assertIn("duplicate", error.lower())
         self.cli("query", "search", '{"query":"a"}{}', code=2)
+        # Argument, cursor and length errors are invalid input.
+        for tool, payload in [("search", {"query": "a", "max_tokens": 1}),
+                              ("search", {"query": "a", "cursor": "broken"}),
+                              ("search", {"query": "x" * 4097}),
+                              ("locate", {"query": "a", "alternatives": []})]:
+            with self.subTest(tool=tool, payload=sorted(payload)):
+                self.cli("query", tool, json.dumps(payload), code=2)
         for path in ("../escape", "/absolute", "src/../other", "src//file", ""):
             with self.subTest(path=path):
                 self.cli("sync", path, code=2)

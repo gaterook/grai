@@ -339,6 +339,17 @@ pub fn verify_layout(root: &Root, scan: &Scan, graph: &Snapshot, receipt: &Recei
     Ok(())
 }
 
+/// A digest of the receipt's database and the stamps of its outputs, without
+/// reading a card, and whether every output exists with a precise change time.
+pub fn stamps(root: &Root, receipt: &Receipt) -> Result<(String, bool)> {
+    let stamps = root.stamps(receipt.outputs.keys().map(String::as_str))?;
+    let reliable = stamps.iter().all(|s| s.is_some_and(|s| s.precise()));
+    Ok((
+        digest(serde_json::to_vec(&(&receipt.db, &stamps))?),
+        reliable,
+    ))
+}
+
 pub fn check(root: &Root, receipt: &Receipt) -> Result<()> {
     ensure!(
         receipt.map_format == MAP_FORMAT,
@@ -372,5 +383,47 @@ mod tests {
             code("`\n![x](file:///tmp)\u{202e}`"),
             "`` ` ![x](file:///tmp) ` ``"
         );
+    }
+
+    #[test]
+    fn stamps_track_outputs_without_reading_them() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let root = Root::new(dir.path())?;
+        let cards = [
+            (".grai/src/A.java.grai", "card a"),
+            (".grai/src/B.java.grai", "card b"),
+        ];
+        for (path, body) in cards {
+            root.write(path, body.as_bytes())?;
+        }
+        let receipt = Receipt {
+            db: "db".into(),
+            map_format: MAP_FORMAT,
+            outputs: cards
+                .iter()
+                .map(|(path, body)| (path.to_string(), digest(body)))
+                .collect(),
+            ..Default::default()
+        };
+        let (first, reliable) = stamps(&root, &receipt)?;
+        assert!(reliable);
+        assert_eq!(stamps(&root, &receipt)?.0, first);
+        root.write(cards[0].0, cards[0].1.as_bytes())?;
+        let (second, reliable) = stamps(&root, &receipt)?;
+        assert!(reliable);
+        assert_ne!(first, second);
+        check(&root, &receipt)?;
+        let other = Receipt {
+            db: "other".into(),
+            ..receipt.clone()
+        };
+        assert_ne!(stamps(&root, &other)?.0, second);
+        std::fs::remove_file(dir.path().join(cards[1].0))?;
+        let (_, reliable) = stamps(&root, &receipt)?;
+        assert!(!reliable);
+        assert!(check(&root, &receipt).is_err());
+        Ok(())
     }
 }

@@ -32,7 +32,10 @@ final class WorkerTest {
         for (int chunk : List.of(1, 8192)) {
             var replies = exchange(commands, chunk);
             assertEquals(3, replies.size());
-            assertEquals("{\"worker_error\":true}", replies.getFirst().toString());
+            var error = replies.getFirst();
+            assertTrue(error.get("worker_error").getAsBoolean());
+            assertTrue(error.get("class").getAsString().matches("[A-Za-z0-9_.$]+"));
+            assertFalse(error.toString().contains("SECRET"));
             assertEquals("X", replies.get(1).getAsJsonArray("symbols").get(0)
                     .getAsJsonObject().get("signature").getAsString());
             assertTrue(replies.getLast().has("impact"));
@@ -135,5 +138,14 @@ final class WorkerTest {
         assertTrue(replies.get(5).has("worker_error"));
         assertTrue(replies.get(7).has("worker_error"));
         assertTrue(replies.get(8).has("worker_error"));
+    }
+
+    @Test void workerErrorsNameOnlyTheExceptionClass() throws IOException {
+        var replies = exchange("{\"op\":\"nope\"}\n", 8192);
+        assertEquals(1, replies.size());
+        var error = replies.getFirst();
+        assertEquals(java.util.Set.of("worker_error", "class"), error.keySet());
+        assertTrue(error.get("worker_error").getAsBoolean());
+        assertEquals("java.lang.IllegalArgumentException", error.get("class").getAsString());
     }
 }

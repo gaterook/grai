@@ -48,11 +48,21 @@ public final class Worker {
                 error.addProperty("field", invalid.field);
                 error.addProperty("expected", invalid.expected);
                 out.println(JSON.toJson(error));
-            } catch (IOException | RuntimeException | StackOverflowError | AssertionError failure) {
-                // An undecodable frame could have been a snapshot replacement.
-                if (request == null) reset();
-                // Compiler exceptions and parse messages can contain excerpts of untrusted input.
-                out.println("{\"worker_error\":true}");
+            } catch (IOException | RuntimeException | StackOverflowError | AssertionError
+                     | OutOfMemoryError failure) {
+                boolean exhausted = failure instanceof OutOfMemoryError;
+                // An undecodable frame could have been a snapshot replacement. After heap
+                // exhaustion, free the graph and the request for the reply. The process
+                // then exits.
+                if (request == null || exhausted) reset();
+                request = null;
+                // Compiler exceptions and parse messages can contain excerpts of untrusted
+                // input. The reply names only the exception class.
+                var error = new JsonObject();
+                error.addProperty("worker_error", true);
+                error.addProperty("class", failure.getClass().getName());
+                out.println(JSON.toJson(error));
+                if (exhausted) break;
             }
             if (out.checkError()) break;
         }
