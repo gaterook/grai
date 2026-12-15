@@ -10,10 +10,9 @@ client found. --all adds the long speed and scale scripts. --strict fails on
 any skip that ENVIRONMENT_SKIPS does not list and refuses --no-build.
 --no-build reuses a build that is newer than every change of a build input,
 including a copy that keeps its modification time, a deletion and a rename.
---jobs runs the
-suites after the build and Clippy concurrently. Name suites to run only those
-after the build. Logs go to target/test-reports/ and the report to
-target/test-report.json. Clients installed with
+--jobs runs the suites after the build and Clippy concurrently. Name suites to
+run only those after the build. Logs go to target/test-reports/ and the report
+to target/test-report.json. Clients installed with
 `npm ci --prefix tests/tools --ignore-scripts` come first on PATH.
 """
 
