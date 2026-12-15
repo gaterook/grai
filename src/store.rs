@@ -268,9 +268,14 @@ impl Trust {
     }
 
     pub fn database(&self) -> Result<Option<Vec<u8>>> {
+        Ok(self.stamped_database()?.map(|(_, bytes)| bytes))
+    }
+
+    /// The whole image and the stamp of the read that returned it.
+    pub(crate) fn stamped_database(&self) -> Result<Option<(crate::files::Stamp, Vec<u8>)>> {
         match self.area(false)? {
             Some(area) => match area.query_database(None) {
-                Ok((_, bytes)) => Ok(bytes),
+                Ok((stamp, bytes)) => Ok(bytes.map(|bytes| (stamp, bytes))),
                 Err(e)
                     if e.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) =>
                 {
@@ -313,12 +318,19 @@ impl Trust {
         Ok(())
     }
 
-    pub fn publish_data(&self, bytes: &[u8], backup: &[u8], batch: bool) -> Result<()> {
+    /// A batch save passes the verified image it changed and the stamp of its
+    /// read as `base`. Other publications replace the whole file.
+    pub fn publish_data(
+        &self,
+        bytes: &[u8],
+        backup: &[u8],
+        base: Option<(&[u8], crate::files::Stamp)>,
+    ) -> Result<()> {
         let area = self
             .area(true)?
             .context("Missing private database directory")?;
-        if batch {
-            area.write_database(bytes)?;
+        if base.is_some() {
+            area.write_database(bytes, base)?;
         } else {
             area.write("index.db", bytes)?;
         }
@@ -575,17 +587,16 @@ impl Store {
         let data = trust
             .database()?
             .context("Missing private index.db. Analyze the project to recreate it")?;
-        Self::decode(data, receipt)
+        Self::decode(&data, receipt)
     }
-    pub fn decode(data: Vec<u8>, receipt: &Receipt) -> Result<Self> {
+    pub fn decode(data: &[u8], receipt: &Receipt) -> Result<Self> {
         ensure!(
-            digest(&data) == receipt.db,
+            digest(data) == receipt.db,
             "Unverified index.db. Restore the local index or rebuild with the CLI"
         );
         let mut conn = Connection::open_in_memory()?;
         // A verified copy stays query-only except during a private batch transaction.
-        conn.deserialize_read_exact(MAIN_DB, data.as_slice(), data.len(), false)?;
-        drop(data);
+        conn.deserialize_read_exact(MAIN_DB, data, data.len(), false)?;
         conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
         let get = |slot: i64| -> Result<Option<(Snapshot, bool)>> {
             use rusqlite::OptionalExtension;
@@ -996,7 +1007,7 @@ mod tests {
             snapshot: graph.id,
             ..Receipt::default()
         };
-        let store = Store::decode(image, &receipt)?;
+        let store = Store::decode(&image, &receipt)?;
         store.conn.execute_batch("PRAGMA query_only=OFF;")?;
         Ok((store, source))
     }
@@ -1181,7 +1192,7 @@ mod tests {
             snapshot: graph.id.clone(),
             ..Receipt::default()
         };
-        let store = Store::decode(image, &receipt)?;
+        let store = Store::decode(&image, &receipt)?;
         let names = store
             .conn
             .prepare("SELECT name FROM sqlite_master")?
@@ -1247,7 +1258,7 @@ mod tests {
             snapshot: graph.id.clone(),
             ..Receipt::default()
         };
-        let mut store = Store::decode(image, &receipt)?;
+        let mut store = Store::decode(&image, &receipt)?;
         let mut kind = description.clone();
         kind.owner = "A".into();
         kind.summary = "Holds a counter.".into();
@@ -1296,7 +1307,7 @@ mod tests {
             snapshot: graph.id.clone(),
             ..Receipt::default()
         };
-        let mut store = Store::decode(image, &receipt)?;
+        let mut store = Store::decode(&image, &receipt)?;
         store
             .current
             .descriptions
@@ -1315,7 +1326,7 @@ mod tests {
         slot.clone_from(&hash);
         assert_eq!(store.digest, hash);
         let saved = Store::decode(
-            copy,
+            &copy,
             &Receipt {
                 db: hash,
                 snapshot: graph.id,

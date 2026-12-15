@@ -49,6 +49,8 @@ enum Publication<'a> {
     Batch {
         state: &'a mut Store,
         ids: &'a [&'a str],
+        /// The verified image that `state` decoded and the stamp of its read.
+        base: Option<(&'a [u8], crate::files::Stamp)>,
     },
 }
 
@@ -63,12 +65,12 @@ struct ActiveStore {
 }
 
 impl ActiveStore {
-    fn verified(previous: Option<Self>, bytes: Vec<u8>, receipt: &Receipt) -> Result<Self> {
+    fn verified(previous: Option<Self>, bytes: &[u8], receipt: &Receipt) -> Result<Self> {
         if let Some(active) = previous
             && active.store.digest == receipt.db
         {
             ensure!(
-                digest(&bytes) == receipt.db,
+                digest(bytes) == receipt.db,
                 "Index changed. Check local state and rebuild"
             );
             ensure!(
@@ -374,7 +376,7 @@ impl Engine {
                 response["changes"] = json!({"added":0,"modified":0,"removed":0});
                 summary
             } else {
-                let state = Store::decode(db.context("No database")?, receipt)?;
+                let state = Store::decode(db.as_deref().context("No database")?, receipt)?;
                 if verify_cards {
                     markdown::verify_layout(&self.root, &scan, &state.current, receipt)?;
                 }
@@ -713,7 +715,7 @@ impl Engine {
                 !receipt.db.is_empty(),
                 "Found an unverified private index. Review and use the CLI rebuild command"
             );
-            Some(Store::decode(bytes, &receipt)?)
+            Some(Store::decode(&bytes, &receipt)?)
         } else {
             None
         };
@@ -999,6 +1001,10 @@ impl Engine {
         progress: &mut Progress,
     ) -> Result<(usize, usize, bool)> {
         let batch = matches!(&publication, Publication::Batch { .. });
+        let base = match &publication {
+            Publication::Batch { base, .. } => *base,
+            Publication::Index { .. } => None,
+        };
         let share = matches!(&publication, Publication::Index { share: true, .. });
         progress.stage(3., "Rendering Markdown maps");
         // A new image is hashed once. A batch borrows its bytes from the
@@ -1029,7 +1035,7 @@ impl Engine {
                     Some((head, pool)),
                 )
             }
-            Publication::Batch { state, ids } => {
+            Publication::Batch { state, ids, .. } => {
                 let cards = markdown::batch_cards(scan, &state.current, ids)?;
                 progress.stage(4., "Updating the description and search indexes");
                 state.batch_image(scan, ids, &self.pool, Some(progress))?;
@@ -1141,7 +1147,7 @@ impl Engine {
             markdown::guard(&self.root, receipt, p)?;
             self.root.remove_card(p)?;
         }
-        self.trust.publish_data(db, &backup, batch)?;
+        self.trust.publish_data(db, &backup, base)?;
         if let Some((_, pool)) = kept {
             self.trust.save_pool(pool)?;
         }
@@ -1240,7 +1246,9 @@ impl Engine {
             !write || receipt.map_format == markdown::MAP_FORMAT,
             "Run grai sync before submitting to older maps"
         );
-        let mut active = self.take_store(&receipt)?;
+        let (mut active, stamp, bytes) = self.take_store(&receipt)?;
+        // Only a save keeps the verified bytes, to find the pages it changes.
+        let base = write.then_some(bytes);
         let state = &mut active.store;
         let scope = self.scope()?;
         if !write {
@@ -1278,7 +1286,11 @@ impl Engine {
             self.publish(
                 &receipt,
                 &scan,
-                Publication::Batch { state, ids: &ids },
+                Publication::Batch {
+                    state,
+                    ids: &ids,
+                    base: base.as_deref().map(|bytes| (bytes, stamp)),
+                },
                 &mut progress,
             )?
             .0
@@ -1302,13 +1314,21 @@ impl Engine {
 
     // Reopen and authenticate the private image on every use. Only successful
     // reads return it to the cache. Failed or unpublished writes cannot leak.
-    fn take_store(&mut self, receipt: &Receipt) -> Result<ActiveStore> {
+    // The verified bytes return with the stamp of their read.
+    fn take_store(
+        &mut self,
+        receipt: &Receipt,
+    ) -> Result<(ActiveStore, crate::files::Stamp, Vec<u8>)> {
         let previous = self.active.take();
-        let bytes = self
+        let (stamp, bytes) = self
             .trust
-            .database()?
+            .stamped_database()?
             .context("Missing private index.db. Analyze the project to recreate it")?;
-        ActiveStore::verified(previous, bytes, receipt)
+        Ok((
+            ActiveStore::verified(previous, &bytes, receipt)?,
+            stamp,
+            bytes,
+        ))
     }
 
     // Only immutable graph reads can reuse verified bytes. Enrichment, status
@@ -1323,7 +1343,7 @@ impl Engine {
             .map(|(stamp, _)| stamp);
         let (stamp, image) = self.trust.query_database(cached)?;
         if let Some(bytes) = image {
-            let mut active = ActiveStore::verified(previous, bytes, receipt)?;
+            let mut active = ActiveStore::verified(previous, &bytes, receipt)?;
             active.db_stamp = Some((stamp, std::time::Instant::now()));
             Ok(active)
         } else {
@@ -1612,25 +1632,25 @@ mod tests {
             snapshot: graph.id.clone(),
             ..Receipt::default()
         };
-        let mut cached = ActiveStore::verified(None, image.clone(), &receipt)?;
+        let mut cached = ActiveStore::verified(None, &image, &receipt)?;
         assert!(!cached.java_loaded);
         cached.java_loaded = true;
-        let warm = ActiveStore::verified(Some(cached), image.clone(), &receipt)?;
+        let warm = ActiveStore::verified(Some(cached), &image, &receipt)?;
         assert!(warm.java_loaded);
         let mut changed = image.clone();
         changed[0] ^= 1;
-        assert!(ActiveStore::verified(Some(warm), changed, &receipt).is_err());
+        assert!(ActiveStore::verified(Some(warm), &changed, &receipt).is_err());
 
-        let mut cached = ActiveStore::verified(None, image, &receipt)?;
+        let mut cached = ActiveStore::verified(None, &image, &receipt)?;
         cached.java_loaded = true;
         graph.analysis.limitations.push("changed".into());
         let replacement = Store::image(&scan, &graph, None, None, &pool, None)?;
         receipt.db = digest(&replacement);
-        let fresh = ActiveStore::verified(Some(cached), replacement.clone(), &receipt)?;
+        let fresh = ActiveStore::verified(Some(cached), &replacement, &receipt)?;
         assert!(!fresh.java_loaded);
         assert_eq!(fresh.store.current.analysis.limitations, ["changed"]);
         receipt.snapshot = "wrong-snapshot".into();
-        assert!(ActiveStore::verified(Some(fresh), replacement, &receipt).is_err());
+        assert!(ActiveStore::verified(Some(fresh), &replacement, &receipt).is_err());
         Ok(())
     }
 
