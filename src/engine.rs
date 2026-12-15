@@ -325,7 +325,11 @@ impl Engine {
                 "Unverified database. Review local state and use grai rebuild"
             );
             ensure!(indexed && !stale, "Index missing or stale. Run grai sync");
-            markdown::check(&self.root, receipt.as_ref().context("No index")?)?;
+            markdown::check(
+                &self.root,
+                receipt.as_ref().context("No index")?,
+                &self.pool,
+            )?;
             // The layout check below expects every card published.
             markdown::refuse_held(receipt.as_ref().context("No index")?)?;
         }
@@ -566,7 +570,7 @@ impl Engine {
         }
         self.maps = Some(MapCheck {
             stamps: stamps.map(|(stamps, _)| stamps).unwrap_or_default(),
-            matched: markdown::check(&self.root, receipt).is_ok(),
+            matched: markdown::check(&self.root, receipt, &self.pool).is_ok(),
             at: now,
         });
     }
@@ -609,7 +613,7 @@ impl Engine {
         if !dry_run {
             markdown::preserve_conflicts(&self.root, &receipt, &cards)?;
         }
-        let (writes, drops) = markdown::plan(&self.root, &receipt, &cards)?;
+        let (writes, drops) = markdown::plan(&self.root, &receipt, &cards, &self.pool)?;
         ensure!(
             receipt.map_format == markdown::MAP_FORMAT,
             "Older map format. Run grai sync to regenerate the shared maps"
@@ -740,7 +744,7 @@ impl Engine {
             let mut state = before.context("Missing active snapshot")?;
             let mut restored = false;
             let (update, remove) = if receipt.status_cache.is_some()
-                && markdown::check(&self.root, &receipt).is_ok()
+                && markdown::check(&self.root, &receipt, &self.pool).is_ok()
                 // An explicit sync retries held cards, which covers an upgrade
                 // or a fix that left both files unchanged.
                 && !(approval && !receipt.held.is_empty())
@@ -762,7 +766,7 @@ impl Engine {
                 enrich::fill(&scan, &mut state.current, &pool)?;
                 pool.settle(&scan, &state.current)?;
                 let cards = markdown::cards(&scan, &state.current)?;
-                markdown::plan(&self.root, &receipt, &cards)?
+                markdown::plan(&self.root, &receipt, &cards, &self.pool)?
             };
             if dry_run {
                 let mut result = json!({"dry_run":true,"files":scan.files.len(),"skipped":scan.skipped,"snapshot":state.current.id,
@@ -900,7 +904,7 @@ impl Engine {
         };
         if dry_run {
             let cards = markdown::cards(&scan, &current)?;
-            let (writes, remove) = markdown::plan(&self.root, &receipt, &cards)?;
+            let (writes, remove) = markdown::plan(&self.root, &receipt, &cards, &self.pool)?;
             let mut result = json!({"dry_run":true,"files":scan.files.len(),"skipped":scan.skipped,"snapshot":current.id,
                 "scip":current.scip,"would_write":writes,"would_remove":remove,"enrichment":enrich::status(&current, scan.drafting),"graph_cache":graph_cache});
             name_skipped(&mut result, &scan);
@@ -1116,9 +1120,9 @@ impl Engine {
             "Concurrent publication detected. Retry"
         );
         let (update, remove) = if batch {
-            markdown::batch_plan(&self.root, receipt, &cards)?
+            markdown::batch_plan(&self.root, receipt, &cards, &self.pool)?
         } else {
-            markdown::plan(&self.root, receipt, &cards)?
+            markdown::plan(&self.root, receipt, &cards, &self.pool)?
         };
         let shared = self.root.prepare_maps(share)?;
         // Readers refuse a torn publication. An explicitly approved sync can
