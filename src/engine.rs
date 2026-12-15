@@ -1885,4 +1885,103 @@ mod tests {
         assert_eq!(decodes(), [false]);
         Ok(())
     }
+
+    #[test]
+    fn a_group_save_flushes_only_its_database_and_final_receipt_through_the_cache() -> Result<()> {
+        use crate::files::Durability::{self, Commit, Ordered};
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = tempfile::tempdir()?;
+        let top = scratch.path().canonicalize()?;
+        let (project, home) = (top.join("project"), top.join("home"));
+        for dir in [&top, &project, &home] {
+            std::fs::create_dir_all(dir)?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let source = "class A { void m() { m(); } }\n";
+        std::fs::write(project.join("A.java"), source)?;
+        let mut engine = Engine::new(&project, 2, true, false)?;
+        engine.trust = Trust::in_home(&engine.root, &home)?;
+        let scan = engine.root.scan(&engine.pool)?;
+        let symbol = |id: &str, kind: &str| {
+            json!({"id":id,"kind":kind,"name":id,"signature":id,"file":"A.java","startLine":1,"endLine":1,
+                "startByte":0,"endByte":source.len() - 1,"parent":"","test":false,"entry":false,"summary":""})
+        };
+        let graph: Snapshot = serde_json::from_value(json!({
+            "id":scan.id, "hashes":{"A.java": digest(source)},
+            "analysis":{"symbols":[symbol("A", "type"), symbol("A#m()", "method")],
+                "sites":[],"relations":[],"limitations":[]}
+        }))?;
+        let mut progress = Progress::start(&engine.trust, true, None);
+        let first = Receipt {
+            policy: scan.policy.clone(),
+            ..Receipt::default()
+        };
+        let pool = enrich::Pool::default();
+        let index = Publication::Index {
+            current: &graph,
+            old: None,
+            prior: None,
+            watch: false,
+            head: None,
+            pool: &pool,
+            share: false,
+        };
+        engine.publish(&first, &scan, index, &mut progress)?;
+        let receipt = engine.trust.load()?.context("Missing receipt")?;
+        // A group save of one description through the engine's publication.
+        let (mut active, base) = engine.take_store(&receipt, true)?;
+        let description = serde_json::from_value(json!({
+            "owner":"A#m()","fingerprint":"f","summary":"Repeats itself.","model":"m","host":"codex",
+            "links":{},"cache_key":"k","evidence":{"schema":"java-v2","language":"en","purpose":null,
+                "unknown":[],"facts":[{"text":"Repeats itself.","lines":[1],"sites":[]}]}
+        }))?;
+        active
+            .store
+            .current
+            .descriptions
+            .insert("A#m()".into(), description);
+        let mut progress = Progress::start(&engine.trust, true, Some(json!({})));
+        crate::files::watch_flushes(&top);
+        let batch = Publication::Batch {
+            state: &mut active.store,
+            ids: &["A#m()"],
+            base: base
+                .as_ref()
+                .map(|(stamp, bytes)| (bytes.as_slice(), *stamp)),
+        };
+        engine.publish(&receipt, &scan, batch, &mut progress)?;
+        // Progress views are never flushed. The pending receipt, the cards
+        // and the description record are ordered before the database image,
+        // the root index after it, and only the image and the final receipt
+        // pass through the drive cache. Pool threads write the cards.
+        let mut flushed: Vec<(String, Durability)> = crate::files::flushed(&top)
+            .into_iter()
+            .filter(|(_, durability)| *durability != Durability::View)
+            .map(|(path, durability)| {
+                (
+                    path.strip_prefix(&top).unwrap().display().to_string(),
+                    durability,
+                )
+            })
+            .collect();
+        if let Some(cards) = flushed.get_mut(1..3) {
+            cards.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        let key = engine.root.identity()?;
+        let (saved, area) = (
+            format!("home/.grai/{key}.json"),
+            format!("home/.grai/db/{key}"),
+        );
+        let expected = [
+            (saved.clone(), Ordered),
+            ("project/.grai/evidence/A.java.json".into(), Ordered),
+            ("project/.grai/src/A.java.grai".into(), Ordered),
+            (format!("{area}/descriptions.log"), Ordered),
+            (format!("{area}/index.db"), Commit),
+            ("project/.grai/_index.grai".into(), Ordered),
+            (saved, Commit),
+        ];
+        assert_eq!(flushed, expected);
+        Ok(())
+    }
 }

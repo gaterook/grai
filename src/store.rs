@@ -1547,39 +1547,6 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_publication_flushes_only_its_database_and_final_receipt() -> Result<()> {
-        use crate::files::{Durability, FLUSHES};
-        let project = tempfile::tempdir()?;
-        let home = tempfile::tempdir()?;
-        let root = Root::new(project.path())?;
-        let trust = Trust::in_home(&root, home.path())?;
-        trust.publish_data(&[1; 70_000], &BackupWrite::Replace(b"{}".to_vec()), None)?;
-        trust.save(&Receipt::default())?;
-        let (stamp, read) = trust.stamped_database()?.context("Missing image")?;
-        let mut next = read.clone();
-        next[40_000] = 2;
-        FLUSHES.with(|flushes| flushes.borrow_mut().clear());
-        trust.save_pending(&Receipt {
-            pending: Some(Box::default()),
-            ..Receipt::default()
-        })?;
-        for card in [".grai/src/A.java.grai", ".grai/_index.grai"] {
-            root.write(card, b"card")?;
-        }
-        let record = b"{}\n".to_vec();
-        let append = BackupWrite::Append { offset: 0, record };
-        trust.publish_data(&next, &append, Some((&read, stamp)))?;
-        trust.save(&Receipt::default())?;
-        use Durability::{Commit, Ordered};
-        assert_eq!(
-            FLUSHES.with(|flushes| flushes.take()),
-            [Ordered, Ordered, Ordered, Ordered, Commit, Commit]
-        );
-        assert_eq!(trust.database()?, Some(next));
-        Ok(())
-    }
-
-    #[test]
     fn group_saves_chain_backup_records_that_merge_and_compact() -> Result<()> {
         let project = tempfile::tempdir()?;
         let home = tempfile::tempdir()?;

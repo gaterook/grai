@@ -61,17 +61,45 @@ pub(crate) enum Durability {
 
 #[cfg(test)]
 thread_local! {
-    /// The flushes of this thread, for tests that count them.
-    pub(crate) static FLUSHES: std::cell::RefCell<Vec<Durability>> =
-        const { std::cell::RefCell::new(Vec::new()) };
     /// Whether each page diff on this thread trusted the verified bytes
     /// instead of reading the file back.
     static TRUSTED: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// A file that a write flushed, with its class.
+#[cfg(test)]
+pub(crate) type Flushed = (PathBuf, Durability);
+
+/// The folders that tests watch, each with the flushed files below it in
+/// order. Pool threads write cards, so every thread records here.
+#[cfg(test)]
+static WATCHED: std::sync::Mutex<Vec<(PathBuf, Vec<Flushed>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Records each file below `dir` that a write flushes, with its class, until
+/// `flushed` returns them.
+#[cfg(test)]
+pub(crate) fn watch_flushes(dir: &Path) {
+    let mut watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    watched.push((dir.to_path_buf(), Vec::new()));
+}
+
+/// Stops watching `dir` and returns its flushed files, oldest first.
+#[cfg(test)]
+pub(crate) fn flushed(dir: &Path) -> Vec<Flushed> {
+    let mut watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    let at = watched.iter().position(|(watched, _)| watched == dir);
+    at.map(|at| watched.swap_remove(at).1).unwrap_or_default()
+}
+
+#[cfg(test)]
+fn record(path: PathBuf, durability: Durability) {
+    let mut watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, files)) = watched.iter_mut().find(|(dir, _)| path.starts_with(dir)) {
+        files.push((path, durability));
+    }
+}
+
 fn flush(file: &File, durability: Durability) -> Result<()> {
-    #[cfg(test)]
-    FLUSHES.with(|flushes| flushes.borrow_mut().push(durability));
     match durability {
         Durability::View => {}
         Durability::Ordered => {
@@ -642,7 +670,10 @@ impl Root {
         self.publish_temp(&parent, &tmp, &name, durability, || {
             file.write_all(bytes)?;
             Ok(file)
-        })
+        })?;
+        #[cfg(test)]
+        record(self.path.join(path), durability);
+        Ok(())
     }
 
     /// Writes `bytes` at `offset` of a private log after dropping whatever
@@ -674,7 +705,10 @@ impl Root {
         );
         file.set_len(offset)?;
         file.write_all_at(bytes, offset)?;
-        flush(&file, Durability::Ordered)
+        flush(&file, Durability::Ordered)?;
+        #[cfg(test)]
+        record(self.path.join(path), Durability::Ordered);
+        Ok(())
     }
 
     /// Whether a macOS access control list on this directory allows access.
@@ -772,7 +806,7 @@ impl Root {
                         .filter(|(_, read)| stamp.precise() && *read == stamp)
                         .map(|(before, _)| before)
                         .filter(|_| sys::fstat(&source).is_ok_and(|m| Stamp::of(&m) == stamp));
-                    return self.publish_temp(&self.dir, &tmp, DB, Durability::Commit, || {
+                    self.publish_temp(&self.dir, &tmp, DB, Durability::Commit, || {
                         let clone = File::from(sys::openat(
                             &self.dir,
                             tmp.as_str(),
@@ -789,7 +823,10 @@ impl Root {
                             None => Self::update_pages(&clone, bytes)?,
                         };
                         Ok(clone)
-                    });
+                    })?;
+                    #[cfg(test)]
+                    record(self.path.join(DB), Durability::Commit);
+                    return Ok(());
                 }
                 Err(Errno::NOTSUP | Errno::OPNOTSUPP | Errno::NOSYS | Errno::XDEV) => {}
                 Err(e) => return Err(e.into()),
@@ -1723,7 +1760,7 @@ mod tests {
         let root = Root::new(dir.path())?;
         let path = dir.path().join("state");
         root.write("state", b"first")?;
-        FLUSHES.with(|flushes| flushes.borrow_mut().clear());
+        watch_flushes(&root.path);
         let mut expected = b"first".to_vec();
         for durability in [Durability::View, Durability::Ordered, Durability::Commit] {
             let mut reader = File::open(&path)?;
@@ -1736,9 +1773,10 @@ mod tests {
             assert_eq!(path.metadata()?.mode() & 0o777, 0o600);
             expected = next;
         }
+        let state = root.path.join("state");
         assert_eq!(
-            FLUSHES.with(|flushes| flushes.take()),
-            [Durability::View, Durability::Ordered, Durability::Commit]
+            flushed(&root.path),
+            [Durability::View, Durability::Ordered, Durability::Commit].map(|d| (state.clone(), d))
         );
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         // Ordered writes use a barrier on this filesystem instead of a full flush.
