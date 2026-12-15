@@ -2235,4 +2235,27 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn docs_describe_switch_overrides_and_opted_out_work() {
+        // Status counts follow the configured switches, never a request's
+        // override, so the docs say how to find work only an override offers.
+        let counts = "An override changes only the tasks that request offers";
+        for doc in [
+            include_str!("../README.md"),
+            include_str!("../ENRICHMENT.md"),
+        ] {
+            assert!(doc.contains(counts));
+        }
+        let skill = include_str!("../packaging/codex/skills/enrich/SKILL.md");
+        for phrase in [
+            "Pass `tests` or `bodyless` only when the user asks.",
+            "When `opted_out` is above zero, report it",
+        ] {
+            assert!(
+                skill.contains(phrase),
+                "{phrase} missing in the enrich skill"
+            );
+        }
+    }
 }

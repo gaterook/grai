@@ -15,7 +15,7 @@ const MAX_PROJECTS: usize = 5;
 const DIRECT_IDLE: Duration = Duration::from_secs(600);
 /// Declarations a new selection may assign before the user approves more.
 const FIRST_RUN: usize = 100;
-const APPROVAL: &str = "Ask the user before describing more. Report estimate.declarations in estimate.files files and estimate.token_range as a rough range of host tokens. Assigned declarations count, released ones included (index_status.worker_run.released). Offer all, a smaller count or stop. To continue, repeat this request once with budget set to the user's count. Never choose it for the user.";
+const APPROVAL: &str = "Ask the user before describing more. Report estimate.declarations in estimate.files files and estimate.token_range as a rough range of host tokens. Assigned declarations count even when their run was cancelled or an edit released them. Offer all, a smaller count or stop. To continue, repeat this request once with budget set to the user's count. Never choose it for the user.";
 // The largest worker read: one file part, its group's metadata, the rules and
 // the envelope. About 20,000 tokens, under common host output limits.
 #[cfg(test)]
@@ -331,12 +331,24 @@ impl Draft {
             .context("Unknown assignment. Return to the coordinator")?
             .clone();
         self.check_read()?;
+        // A worker chain receives the rules with its first read, also when
+        // that read is a receipt handing out next_assignment. A repeated head
+        // read or rules=true sends them again. Later parts and
+        // next_assignment reads omit them.
+        let head = self.direct.as_ref().is_some_and(|direct| {
+            !direct.successor(token)
+                && direct
+                    .windows
+                    .get(token)
+                    .is_none_or(|w| part.unwrap_or(w.first) == w.first)
+        });
+        let rules = rules && self.direct.is_some();
         if self
             .direct
             .as_ref()
             .is_some_and(|d| d.released.contains_key(token))
         {
-            return self.release(token);
+            return Ok(Self::ruled(self.release(token)?, head, rules));
         }
         let ids: Vec<_> = keys.iter().map(|k| &self.refs[k].id).collect();
         let window = self.direct.as_ref().and_then(|d| d.windows.get(token));
@@ -370,7 +382,11 @@ impl Draft {
         {
             // A lost acknowledgement must not trigger another generation.
             // Declarations reopened by a later edit are new pending work.
-            return Ok(direct.already_saved(token, keys.len()));
+            return Ok(Self::ruled(
+                direct.already_saved(token, keys.len()),
+                head,
+                rules,
+            ));
         }
         if self.direct.is_some() {
             // A declaration that is gone, or a changed file in file mode,
@@ -387,7 +403,7 @@ impl Draft {
                     Some(row) if !file_mode || row["source_sha256"] == bound.sha256 => {
                         tasks.push(row)
                     }
-                    _ => return self.release(token),
+                    _ => return Ok(Self::ruled(self.release(token)?, head, rules)),
                 }
             }
             for (task, key) in tasks.iter().zip(&keys) {
@@ -417,17 +433,7 @@ impl Draft {
             Self::compact(task, key, true)?;
         }
         let mut response = json!({"tasks":tasks,"language":page["language"]});
-        // A worker chain receives the rules with its first read. A repeated
-        // head read or rules=true sends them again. Later parts and
-        // next_assignment reads omit them.
-        if let Some(direct) = &self.direct
-            && (rules
-                || (!direct.successor(token)
-                    && direct
-                        .windows
-                        .get(token)
-                        .is_none_or(|w| part.unwrap_or(w.first) == w.first)))
-        {
+        if head || rules {
             response["writing_rules"] = json!(WRITING_RULES);
         }
         if let Some(window) = self.direct.as_mut().and_then(|d| d.windows.get_mut(token)) {
@@ -444,6 +450,16 @@ impl Draft {
             }
         }
         Ok(response)
+    }
+
+    /// A released or already_saved receipt that answers a chain's first read
+    /// and hands out next_assignment carries the rules, because the worker
+    /// continues without another head read. rules=true always adds them.
+    fn ruled(mut receipt: Value, head: bool, rules: bool) -> Value {
+        if rules || (head && receipt.get("next_assignment").is_some()) {
+            receipt["writing_rules"] = json!(WRITING_RULES);
+        }
+        receipt
     }
 
     fn check_read(&self) -> Result<()> {

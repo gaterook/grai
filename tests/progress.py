@@ -127,7 +127,7 @@ class Progress(unittest.TestCase):
         self.assertTrue(path.with_name("index.db").is_file())
         html = path.read_text(encoding="utf-8")
         self.check_html(html)
-        for key in ("completed", "pending", "eligible"):
+        for key in ("completed", "pending", "eligible", "opted_out"):
             self.assertRegex(html, rf'"{key}"\s*:\s*{result["enrichment"][key]}\b')
         return path, html
 
@@ -265,6 +265,14 @@ class Progress(unittest.TestCase):
         preview()
         self.assertEqual(path.stat().st_mtime_ns, before)
         self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+    def test_private_report_counts_opted_out_declarations(self):
+        # An interface method has no body, so the default switches leave it out.
+        (self.first / "Gate.java").write_text("interface Gate { void open(); }\n")
+        index = self.call("grai_analyze", path=str(self.first), confirm=True)
+        self.assertEqual(index["enrichment"]["opted_out"], 1)
+        _, html = self.report(index)
+        self.assertRegex(html, r'"opted_out"\s*:\s*1\b')
 
 
 if __name__ == "__main__":

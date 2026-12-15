@@ -525,13 +525,20 @@ class FileWorkers(unittest.TestCase):
             saved = self.save(call, token, self.read(call, token))
             replay = call("grai_tasks", assignment=token)
             self.assertTrue(replay["already_saved"])
-            self.assertNotIn("writing_rules", replay)
+            # A head replay that hands out the rest of its chain carries them,
+            # since a worker can start there after a lost first reply.
+            self.assertEqual(replay["writing_rules"], first["writing_rules"])
             successor = saved["next_assignment"]
             reply = self.read(call, successor, reuse=True)
             self.assertEqual(self.read(call, successor, reuse=True, rules=True)["tasks"], reply["tasks"])
             self.assertEqual(self.read(call, successor, part=1)["tasks"], reply["tasks"])
             done = self.save(call, successor, reply)
             self.assertEqual((done["worker_saved"], done["remaining_groups"]), (31, 0))
+            # Receipts of a finished chain carry them only on request.
+            for receipt in (call("grai_tasks", assignment=token), call("grai_tasks", assignment=successor)):
+                self.assertTrue(receipt["already_saved"])
+                self.assertNotIn("writing_rules", receipt)
+            self.assertIn("grai_submit", call("grai_tasks", assignment=successor, rules=True)["writing_rules"])
 
     def estimate(self, *paths, declarations):
         size = sum(len((self.root / path).read_bytes()) for path in paths)
@@ -552,6 +559,9 @@ class FileWorkers(unittest.TestCase):
             self.assertEqual(asked["error"], "approval_required")
             self.assertEqual(asked["estimate"], self.estimate(EXTRA, enrichment.FILE, declarations=155))
             self.assertIn("budget", asked["next"])
+            # Cancelled work counts too, and index_status no longer lists the run.
+            self.assertIn("cancelled", asked["next"])
+            self.assertNotIn("worker_run", asked["next"])
             self.assertEqual(self.artifacts(), before)
             after = call("index_status")
             self.assertFalse({"worker_run", "ai_active_ms"} & after.keys())
@@ -616,6 +626,31 @@ class FileWorkers(unittest.TestCase):
             selection = call("grai_analyze", path=str(self.root), confirm=True)["project_id"]
             renewed = self.dispatch(call, project_id=selection)
             self.assertEqual((renewed["assigned"], renewed["budget_left"]), (100, 0))
+
+    def test_a_head_released_before_its_first_read_passes_on_the_rules(self):
+        path = self.root / EXTRA
+        with self.server(watch=True) as call:
+            page = self.dispatch(call, workers=1, run_limit=6)
+            self.assertEqual((page["files_assigned"], page["queued_groups"]), (2, 1))
+            token = page["assignments"][0]["assignment"]
+            # The head's own file changes before the worker reads it.
+            path.write_text(path.read_text().replace("void run() {}", "void run() {} void stop() {}"))
+            released = call("grai_tasks", assignment=token)
+            self.assertTrue(released["released"])
+            self.assertIn("grai_submit", released["writing_rules"])
+            self.assertEqual(call("grai_tasks", assignment=token), released)
+            # The worker keeps them for the next file, which omits them.
+            successor = released["next_assignment"]
+            reply = self.read(call, successor)
+            self.assertEqual(reply["file_context"]["file"], enrichment.FILE)
+            self.assertEqual(self.read(call, successor, rules=True)["tasks"], reply["tasks"])
+            done = self.save(call, successor, reply)
+            self.assertEqual((done["worker_saved"], done["remaining_groups"]), (4, 0))
+            finished = call("grai_tasks", assignment=token)
+            self.assertEqual((finished["released"], finished["worker_saved"]), (True, 4))
+            self.assertNotIn("writing_rules", finished)
+            self.assertEqual(call("grai_tasks", assignment=token, rules=True)["writing_rules"],
+                             released["writing_rules"])
 
 
 if __name__ == "__main__":

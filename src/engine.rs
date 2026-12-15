@@ -313,14 +313,17 @@ impl Engine {
             && self.covers(&r)
         {
             let allowed = self.allowed(&r);
+            // This includes a switch edit that outdated only the status hint.
             let source_changed = !self.trust.database_path().try_exists()?
                 || if self.scan_cache.is_some() {
-                    self.root
-                        .query_scan(&self.pool, &allowed, &mut self.scan_cache)?
-                        .id
-                        != r.source()
+                    outdated(
+                        &r,
+                        &*self
+                            .root
+                            .query_scan(&self.pool, &allowed, &mut self.scan_cache)?,
+                    )?
                 } else {
-                    self.root.scan_with_policy(&self.pool, Some(&allowed))?.id != r.source()
+                    outdated(&r, &self.root.scan_with_policy(&self.pool, Some(&allowed))?)?
                 };
             // A pull can contain only descriptions. Bound full map verification
             // separately from the much more frequent Java source checks.
@@ -1186,6 +1189,28 @@ fn summary_checksum(
         drafting,
         summary,
     ))?))
+}
+
+/// Whether a watcher refreshes: the source changed, or an edit of the
+/// description switches outdated the stored status hint. Status never writes,
+/// so until a refresh renews the hint every status read decodes the store.
+fn outdated(receipt: &Receipt, scan: &Scan) -> Result<bool> {
+    if scan.id != receipt.source() {
+        return Ok(true);
+    }
+    Ok(match &receipt.status_cache {
+        Some(cache) => {
+            cache["checksum"]
+                != summary_checksum(
+                    &receipt.db,
+                    &receipt.snapshot,
+                    &scan.id,
+                    scan.drafting,
+                    &cache["summary"],
+                )?
+        }
+        None => false,
+    })
 }
 
 fn changes(base: &Snapshot, scan: &Scan) -> Value {

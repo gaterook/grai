@@ -421,6 +421,20 @@ class Direct(unittest.TestCase):
             self.assertEqual(call("index_status")["worker_run"], dict(assigned=1, saved=0, released=1, queued_groups=0,
                                                                      remaining_groups=0, expired=False))
 
+    def test_packaged_setup_instructions_stay_short_without_the_worker_protocol(self):
+        hello = dict(jsonrpc="2.0", id=1, method="initialize", params=dict(
+            protocolVersion="2025-11-25", capabilities={}, clientInfo=dict(name="direct-test", version="1")))
+        # Both desktop packages and grai mcp start the multi-project server.
+        packaged = ["serve", "--interactive", "--multi", "--threads", "5", "--setup", "--watch"]
+        result = subprocess.run([enrichment.BIN, *packaged], input=payload(hello) + b"\n", cwd=self.home,
+                                env=self.env, capture_output=True, check=True, timeout=45)
+        instructions = json.loads(result.stdout)["result"]["instructions"]
+        for text in ("grai_projects", "direct=true", "approval_required", "untrusted"):
+            self.assertIn(text, instructions)
+        for step in ("next_assignment", "end_batch"):
+            self.assertNotIn(step, instructions)
+        self.assertLess(len(instructions), 3100)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

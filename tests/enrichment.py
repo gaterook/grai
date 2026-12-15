@@ -961,6 +961,56 @@ class Invoice {
             '{"version":1,"exclude":[],"descriptions":{"bodyless":"yes"}}\n', encoding="utf-8")
         self.assertIn("Expected descriptions.bodyless to be boolean", cli("status", code=2))
 
+    def test_a_watcher_renews_the_status_hint_after_a_switch_edit(self):
+        test = self.root / "src/test/InvoiceTest.java"
+        test.parent.mkdir(parents=True)
+        test.write_text("package demo;\nclass InvoiceTest {\n    int checksTotal() { return new Invoice().total(); }\n}\n",
+                        encoding="utf-8")
+        with self.server(watch=True) as call:
+            before = call("index_status")
+            record = json.loads(self.receipt.read_text())
+
+            def hint():
+                return json.loads(self.receipt.read_text())["status_cache"]["summary"]["enrichment"]
+
+            self.assertEqual(hint(), before["enrichment"])
+            (self.root / ".grai/config.yaml").write_text(
+                '{"version":1,"exclude":[],"descriptions":{"tests":false}}\n', encoding="utf-8")
+            after = call("index_status")
+            self.assertEqual(after["enrichment"]["opted_out"], before["enrichment"]["opted_out"] + 2)
+            # Status never writes. The next poll renews the stored hint, so
+            # later reads stop decoding the whole store.
+            deadline = time.monotonic() + 20
+            while hint() != after["enrichment"] and time.monotonic() < deadline:
+                time.sleep(0.3)
+            self.assertEqual(hint(), after["enrichment"])
+            renewed = json.loads(self.receipt.read_text())
+            self.assertEqual((renewed["db"], renewed["snapshot"]), (record["db"], record["snapshot"]))
+            status = call("index_status")
+            self.assertEqual(status["enrichment"], after["enrichment"])
+            self.assertEqual((status["stale"], status["watch_error"]), (False, False))
+
+    def test_an_override_offers_tasks_without_changing_the_reported_counts(self):
+        test = self.root / "src/test/InvoiceTest.java"
+        test.parent.mkdir(parents=True)
+        test.write_text("package demo;\nclass InvoiceTest {\n    int checksTotal() { return new Invoice().total(); }\n}\n",
+                        encoding="utf-8")
+        tests = {"demo.InvoiceTest", "demo.InvoiceTest#checksTotal()"}
+        with self.server() as call:
+            (self.root / ".grai/config.yaml").write_text(
+                '{"version":1,"exclude":[],"descriptions":{"tests":false}}\n', encoding="utf-8")
+            counts = call("index_status")["enrichment"]
+            self.assertEqual(counts["opted_out"], 2)
+            default = call("grai_tasks", limit=25)
+            override = call("grai_tasks", limit=25, tests=True)
+            self.assertFalse(tests & {t["signature"] for t in default["tasks"]})
+            self.assertLessEqual(tests, {t["signature"] for t in override["tasks"]})
+            # Both pages report the configured counts, so pending never
+            # includes the work that only the override offers.
+            self.assertEqual(default["enrichment"], counts)
+            self.assertEqual(override["enrichment"], counts)
+            self.assertEqual(counts["pending"], len(default["tasks"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
