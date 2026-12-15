@@ -71,7 +71,7 @@ project="/absolute/path/to/project"
 
 The first two commands preview the work. The third publishes the local index and Markdown maps. `describe` reads pending tasks and can print source excerpts. It makes no model requests. Use the [assistant workflow](#assistant-descriptions) for reviewed descriptions.
 
-Use `sync` to refresh saved changes or `sync --staged` at the checkout root for a separate view of Git's staged contents. See [verified SCIP import](SCIP.md) to add an external Java index without running the target build. A manual `index` can revoke an existing watch grant. See [stop automatic updates](#stop-automatic-updates).
+Use `sync` to refresh saved changes or `sync --staged` at the checkout root for a separate view of Git's staged contents. See [verified SCIP import](SCIP.md) to add an external Java index without running the target build. CLI refreshes keep an existing watch grant. `grai unwatch` revokes it. See [stop automatic updates](#stop-automatic-updates).
 
 ## Extract a manual package
 
@@ -230,10 +230,10 @@ In compatible hosts, the visible analysis widget updates in place while work is 
 
 Ask for `grai_close` to detach from the active project in this server without deleting its index. Other server processes can still watch the same folder. To stop all activity, disconnect the project in each active host or disable the integrations. Server sessions start unbound even when an approval and integrity receipt exists in `~/.grai/`.
 
-For a final synchronization that also revokes the project's stored watch grant, run the command below from a built GRAI checkout with the same local account as the desktop client. For a guided installation, substitute the executable path returned by the helper for `target/grai`. Confirm that the result includes `"watching": false`.
+To revoke the project's stored watch grant, run the command below from a built GRAI checkout with the same local account as the desktop client. For a guided installation, substitute the executable path returned by the helper for `target/grai`. Confirm that the result includes `"revoked": true`, or `"watch_approved": false` when no grant was stored. Connected servers stop refreshing the project, and outstanding worker saves in watching servers fail. The command does not index the project.
 
 ```sh
-target/grai index --repo /absolute/path/to/project
+target/grai unwatch --repo /absolute/path/to/project
 ```
 
 Another approved `grai_analyze` in a watch-enabled installation enables automatic updates again. For a fixed read-only integration launch `grai serve --repo <absolute-project-path>` without write flags.

@@ -61,6 +61,8 @@ python3 packaging/check.py --codex
 - A watch session keeps a private `*` ignore policy while it reindexes a saved change. An explicitly approved `sync` then replaces it with the sharing rules and reports `maps_sharing_enabled`
 - The stdio checks send a 200 KiB frame. The server answers -32600 and keeps serving the next request. The CLI rejects the removed `--max-spend` option
 - The progress page is written without a flush. Each stage is written at once and progress within a stage at most once a second. The progress checks still read each final state
+- CLI `analyze`, `index`, `sync` and `rebuild` keep the stored watch grant and report `watch_approved`. `grai unwatch` revokes it, reports `revoked` and creates no state in an unindexed checkout. The direct, enrichment and command checks cover both, and a watching session stops refreshing after `unwatch`
+- Direct groups bind each declaration to its fingerprint and file digest instead of the run snapshot. The direct, pool and file-worker checks save groups after an edit to another file and after an explicit `grai_index`. A callee edit answers `evidence_changed` with only the caller's ref. An edit to a declaration group's file asks for a rewrite, and an edit to a file chain's file, also between two part reads, releases only that chain. `worker_run.released` counts the declarations given up, a unit test hands the worker the next waiting file, and a worker read finishes an interrupted publication
 
 ## Merge-friendly cards in 0.3.7
 
