@@ -273,3 +273,19 @@ test('30 idle minutes pause polling even with successful replies, manual refresh
   app.tick(interval);
   assert.equal(app.calls.length, 151);
 });
+
+test('opted-out declarations show apart from pending work and never block completion', () => {
+  const app = widget();
+  const counts = (completed, pending, opted_out) =>
+    snapshot(completed, {enrichment: {eligible: completed + pending, completed, pending, opted_out, links: 2}});
+  app.update(counts(4, 4, 3));
+  assert.equal(app.elements.notes.textContent, '4 pending · 3 opted out · 2 call explanations');
+  assert.equal(app.elements.ratio.textContent, '50%');
+  assert.equal(app.elements.saved.textContent, '4 of 8 saved');
+  app.update(counts(8, 0, 3));
+  assert.equal(app.elements.notes.textContent, '0 pending · 3 opted out · 2 call explanations');
+  assert.equal(app.elements.ratio.textContent, '100%');
+  assert.equal(app.elements.message.textContent, 'Queue complete');
+  app.update(counts(8, 0, 0));
+  assert.equal(app.elements.notes.textContent, '0 pending · 2 call explanations');
+});

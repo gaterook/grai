@@ -5,7 +5,7 @@ description: Check GRAI status and explain how to start Java analysis from chat 
 
 # Set up GRAI
 
-Call `grai_projects` to list open projects. Use `index_status` with a specific `project_id` for the intended path or `{}` if the list is empty. A fresh installation starts without a project. Keep it idle until the user requests analysis. Offer `$grai:analyze` for the current Java workspace, `$grai:analyze /absolute/project/path` for another project, or a local macOS folder chooser. The same command can switch projects later. Explain that analysis uses the current assistant session for pending descriptions. Offer `$grai:analyze structure only` for a local graph without generated text.
+Call `grai_projects` to list open projects. Use `index_status` with a specific `project_id` for the intended path or `{}` if the list is empty. A fresh installation starts without a project. Keep it idle until the user requests analysis. Offer `$grai:analyze` for the current Java workspace, `$grai:analyze /absolute/project/path` for another project, or a local macOS folder chooser. The same command can switch projects later. Explain that analysis uses the current assistant session for pending descriptions, starting with at most 100 declarations before it asks. Offer `$grai:analyze structure only` for a local graph without generated text.
 
 If `grai doctor` reports `restart_required`, or a connected server version differs from the installed plugin, explain how to fully quit and reopen Codex and reconnect CLI sessions. Never remove receipts to repair an older server.
 

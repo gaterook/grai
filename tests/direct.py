@@ -48,6 +48,12 @@ class Direct(unittest.TestCase):
             self.assertEqual(set(group), {"assignment", "count"})
             self.assertRegex(group["assignment"], r"^[a-f0-9]{32}$")
             self.assertGreater(group["count"], 0)
+        # Every run carries the worker protocol. An empty dispatch starts none.
+        if page["assigned"]:
+            for step in ("next_assignment", "end_batch", "already_saved"):
+                self.assertIn(step, page["protocol"])
+        else:
+            self.assertNotIn("protocol", page)
         return page
 
     def packet(self, call, group):
@@ -90,11 +96,22 @@ class Direct(unittest.TestCase):
             input=b"".join(payload(dict(jsonrpc="2.0", **req)) + b"\n" for req in requests),
             cwd=self.home, env=self.env, capture_output=True, check=True, timeout=45)
         hello, listing = [json.loads(line)["result"] for line in result.stdout.splitlines()]
-        self.assertIn("direct", hello["instructions"])
+        instructions = hello["instructions"]
+        # Setup sessions keep the model policy, the approval rule and a pointer
+        # to the dispatch. Dispatch replies and prompts carry the worker steps.
+        for text in ("direct=true", "gpt-6-luna", "claude-haiku-5-5", "approval_required", "untrusted"):
+            self.assertIn(text, instructions)
+        for step in ("next_assignment", "end_batch"):
+            self.assertNotIn(step, instructions)
+        self.assertLess(len(instructions), 3000)
         schemas = {tool["name"]: tool["inputSchema"] for tool in listing["tools"]}
         tasks = schemas["grai_tasks"]
         self.assertTrue(DIRECT.keys() <= tasks["properties"].keys())
         self.assertEqual(tasks["properties"]["direct"]["type"], "boolean")
+        for flag in ("tests", "bodyless", "rules"):
+            self.assertEqual(tasks["properties"][flag]["type"], "boolean")
+        budget = tasks["properties"]["budget"]
+        self.assertEqual((budget["type"], budget["minimum"], budget["maximum"]), ("integer", 1, 1000000))
         submit = schemas["grai_submit"]
         self.assertEqual(set(submit["required"]), {"project_id", "confirm", "items"})
         self.assertEqual(submit["properties"]["assignment"]["pattern"],
@@ -110,8 +127,11 @@ class Direct(unittest.TestCase):
             self.assertEqual(len(legacy["tasks"]), 25)
             page = self.dispatch(call)
             self.assertEqual(page["assigned"], 25)
+            # The worker protocol arrives once per run, apart from the assignments.
+            protocol = len(payload(page.pop("protocol")))
             self.assertLess(len(payload(page)) * 4, len(payload(legacy)))
-            print(f"Coordinator bytes for 25 tasks: {len(payload(legacy))} compact, {len(payload(page))} direct")
+            print(f"Coordinator bytes for 25 tasks: {len(payload(legacy))} compact, {len(payload(page))} direct "
+                  f"and {protocol} protocol bytes once per run")
             self.assertGreater(call("index_status")["ai_active_ms"], 0)
             seen = set()
             groups = list(reversed(page["assignments"]))
@@ -400,6 +420,20 @@ class Direct(unittest.TestCase):
             self.assertIn("Returns the rate.", self.card.read_text())
             self.assertEqual(call("index_status")["worker_run"], dict(assigned=1, saved=0, released=1, queued_groups=0,
                                                                      remaining_groups=0, expired=False))
+
+    def test_packaged_setup_instructions_stay_short_without_the_worker_protocol(self):
+        hello = dict(jsonrpc="2.0", id=1, method="initialize", params=dict(
+            protocolVersion="2025-11-25", capabilities={}, clientInfo=dict(name="direct-test", version="1")))
+        # Both desktop packages and grai mcp start the multi-project server.
+        packaged = ["serve", "--interactive", "--multi", "--threads", "5", "--setup", "--watch"]
+        result = subprocess.run([enrichment.BIN, *packaged], input=payload(hello) + b"\n", cwd=self.home,
+                                env=self.env, capture_output=True, check=True, timeout=45)
+        instructions = json.loads(result.stdout)["result"]["instructions"]
+        for text in ("grai_projects", "direct=true", "approval_required", "untrusted"):
+            self.assertIn(text, instructions)
+        for step in ("next_assignment", "end_batch"):
+            self.assertNotIn(step, instructions)
+        self.assertLess(len(instructions), 3100)
 
 
 if __name__ == "__main__":

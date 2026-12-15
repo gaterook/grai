@@ -57,17 +57,148 @@ pub(crate) fn eligible(s: &Symbol) -> bool {
             && !s.summary.starts_with("Synthetic record accessor."))
 }
 
-pub fn status(graph: &Snapshot) -> Value {
-    let eligible = graph
-        .analysis
-        .symbols
-        .iter()
-        .filter(|s| eligible(s))
-        .count();
+/// Which pending declarations are offered for descriptions. Unlike
+/// eligibility, the switches never change cards, evidence or saved text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Drafting {
+    pub tests: bool,
+    pub bodyless: bool,
+}
+
+impl Default for Drafting {
+    fn default() -> Self {
+        Self {
+            tests: true,
+            bodyless: false,
+        }
+    }
+}
+
+impl Drafting {
+    pub(crate) fn offers(self, s: &Symbol) -> bool {
+        (self.tests || !s.test) && (self.bodyless || !bodyless(s))
+    }
+}
+
+/// Interface, abstract and native methods and annotation elements. Their
+/// descriptions can cite only the signature. JavaScan.summarize writes this
+/// fixed fact after any annotation or main-method fact, and compact::kind
+/// reads its fixed facts the same way.
+fn bodyless(s: &Symbol) -> bool {
+    s.kind == "method" && s.summary.contains("Declares a method without a body.")
+}
+
+/// Completed plus pending is eligible. Undescribed declarations the settings
+/// do not offer are counted apart as opted_out.
+pub fn status(graph: &Snapshot, drafting: Drafting) -> Value {
+    let (mut pending, mut opted_out) = (0, 0);
+    for s in &graph.analysis.symbols {
+        if eligible(s) && !graph.descriptions.contains_key(&s.id) {
+            if drafting.offers(s) {
+                pending += 1;
+            } else {
+                opted_out += 1;
+            }
+        }
+    }
     let completed = graph.descriptions.len();
+    let eligible = completed + pending;
     let links: usize = graph.descriptions.values().map(|d| d.links.len()).sum();
-    json!({"eligible":eligible,"completed":completed,"pending":eligible.saturating_sub(completed),
-           "links":links,"parallelism":5})
+    let mut status = json!({"eligible":eligible,"completed":completed,"pending":pending,
+           "links":links,"parallelism":5});
+    status["opted_out"] = json!(opted_out);
+    status
+}
+
+/// Which pending declarations a request selects. Previews, dispatch and the
+/// estimate share it.
+#[derive(Default)]
+pub(crate) struct Filter<'a> {
+    file: Option<&'a str>,
+    symbol: Option<&'a str>,
+    ids: Option<Vec<&'a str>>,
+    tests: Option<bool>,
+    bodyless: Option<bool>,
+}
+
+impl<'a> Filter<'a> {
+    pub(crate) fn parse(args: &'a Value) -> Result<Self> {
+        Ok(Self {
+            file: args.get("file").map(text).transpose()?,
+            symbol: args.get("symbol").map(text).transpose()?,
+            ids: args
+                .get("ids")
+                .map(|v| {
+                    array(v, 1, 25)?
+                        .iter()
+                        .map(text)
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?,
+            tests: flag(args, "tests")?,
+            bodyless: flag(args, "bodyless")?,
+        })
+    }
+
+    /// A request can override the settings. Named declarations are always
+    /// offered, so a worker read never depends on them.
+    fn pending(&self, s: &Symbol, graph: &Snapshot, settings: Drafting) -> bool {
+        let drafting = Drafting {
+            tests: self.tests.unwrap_or(settings.tests),
+            bodyless: self.bodyless.unwrap_or(settings.bodyless),
+        };
+        let named = self.ids.is_some() || self.symbol.is_some();
+        eligible(s)
+            && self
+                .ids
+                .as_ref()
+                .is_none_or(|list| list.contains(&s.id.as_str()))
+            && self.file.is_none_or(|f| f == s.file)
+            && self.symbol.is_none_or(|id| id == s.id || id == s.signature)
+            && (named || drafting.offers(s))
+            && !graph.descriptions.contains_key(&s.id)
+    }
+}
+
+/// Read once per file: the writing rules a worker chain receives plus the
+/// read envelope. A rough constant, not a measurement.
+const GROUP_BYTES: usize = 2560;
+/// Task metadata a worker reads plus the description it writes.
+const DECLARATION_BYTES: usize = 1536;
+
+/// A rough host token range for the selected pending declarations. Whole
+/// files are read once. Host prompts, tool definitions, reasoning and retries
+/// are excluded.
+pub(crate) fn estimate(scan: &Scan, graph: &Snapshot, filter: &Filter) -> Value {
+    let mut files: BTreeMap<&str, usize> = BTreeMap::new();
+    for s in &graph.analysis.symbols {
+        if filter.pending(s, graph, scan.drafting) {
+            *files.entry(&s.file).or_default() += 1;
+        }
+    }
+    let sizes: HashMap<&str, usize> = scan
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.text.len()))
+        .collect();
+    estimate_files(
+        files
+            .into_iter()
+            .map(|(path, n)| (n, sizes.get(path).copied().unwrap_or_default())),
+    )
+}
+
+/// Takes (declarations, bytes) per file.
+fn estimate_files(files: impl IntoIterator<Item = (usize, usize)>) -> Value {
+    let (mut declarations, mut count, mut bytes) = (0, 0, 0);
+    for (n, size) in files {
+        declarations += n;
+        count += 1;
+        bytes += size;
+    }
+    let t = bytes + count * GROUP_BYTES + declarations * DECLARATION_BYTES;
+    json!({"declarations":declarations,"files":count,"source_bytes":bytes,
+           "token_range":[t / 5, t.div_ceil(2)]})
 }
 
 struct Catalog<'a> {
@@ -657,6 +788,15 @@ fn text(value: &Value) -> Result<&str> {
         .context("Expected nonempty text")
 }
 
+fn flag(args: &Value, key: &str) -> Result<Option<bool>> {
+    args.get(key)
+        .map(|v| {
+            v.as_bool()
+                .with_context(|| format!("Expected boolean {key}"))
+        })
+        .transpose()
+}
+
 pub(crate) fn batch_id(scope: Option<&str>, snapshot: &str, mut ids: Vec<&str>) -> Result<String> {
     ids.sort_unstable();
     Ok(digest(serde_json::to_vec(&(SCHEMA, scope, snapshot, ids))?))
@@ -668,8 +808,16 @@ pub(crate) fn batch_id(scope: Option<&str>, snapshot: &str, mut ids: Vec<&str>) 
 pub(crate) enum Tasks {
     Page,
     Plan(usize),
-    Files { workers: usize, cap: Option<usize> },
-    Context { part: u32, reuse: bool },
+    Files {
+        workers: usize,
+        cap: Option<usize>,
+        allowance: usize,
+    },
+    Context {
+        part: u32,
+        reuse: bool,
+    },
+    Estimate,
 }
 
 pub fn tasks(
@@ -679,7 +827,16 @@ pub fn tasks(
     scope: Option<&str>,
     mode: Tasks,
 ) -> Result<Value> {
-    fields(args, &["limit", "file", "symbol", "after", "ids"])?;
+    fields(
+        args,
+        &[
+            "limit", "file", "symbol", "after", "ids", "tests", "bodyless",
+        ],
+    )?;
+    if let Tasks::Estimate = mode {
+        let estimate = estimate(scan, graph, &Filter::parse(args)?);
+        return Ok(json!({"snapshot":graph.id,"estimate":estimate}));
+    }
     let limit = args
         .get("limit")
         .unwrap_or(&json!(5))
@@ -690,7 +847,7 @@ pub fn tasks(
     // identities and costs. Source excerpts are delivered on worker read.
     let limit = match mode {
         Tasks::Plan(n) => n,
-        Tasks::Files { cap, .. } => cap.unwrap_or(usize::MAX),
+        Tasks::Files { cap, allowance, .. } => cap.unwrap_or(usize::MAX).min(allowance),
         _ => limit,
     };
     let file_mode = matches!(mode, Tasks::Files { .. } | Tasks::Context { .. });
@@ -700,17 +857,7 @@ pub fn tasks(
     // Files with a line too long for a worker read stay pending.
     let mut skipped = Vec::new();
     let mut skip = false;
-    let file = args.get("file").map(text).transpose()?;
-    let symbol = args.get("symbol").map(text).transpose()?;
-    let ids = args
-        .get("ids")
-        .map(|v| {
-            array(v, 1, 25)?
-                .iter()
-                .map(text)
-                .collect::<Result<Vec<_>>>()
-        })
-        .transpose()?;
+    let filter = Filter::parse(args)?;
     let mut catalog = Catalog::new(scan, graph)?;
     let mut members: HashMap<&str, Vec<&str>> = HashMap::new();
     for s in &graph.analysis.symbols {
@@ -729,14 +876,7 @@ pub fn tasks(
             }
             continue;
         }
-        if !eligible(s)
-            || ids
-                .as_ref()
-                .is_some_and(|list| !list.contains(&s.id.as_str()))
-            || file.is_some_and(|f| f != s.file)
-            || symbol.is_some_and(|id| id != s.id && id != s.signature)
-            || graph.descriptions.contains_key(&s.id)
-        {
+        if !filter.pending(s, graph, scan.drafting) {
             continue;
         }
         if rows.len() == limit {
@@ -744,7 +884,9 @@ pub fn tasks(
             break;
         }
         if file_mode && current_file != Some(s.file.as_str()) {
-            if let Tasks::Files { workers, cap: None } = mode
+            if let Tasks::Files {
+                workers, cap: None, ..
+            } = mode
                 && num_files == workers
             {
                 truncated = true;
@@ -1809,6 +1951,7 @@ mod tests {
             language: "en".into(),
             vectors: false,
             skipped_files: vec![],
+            drafting: Default::default(),
         };
         let graph = Snapshot {
             id: scan.id.clone(),
@@ -2180,6 +2323,7 @@ mod tests {
             language: "en".into(),
             vectors: false,
             skipped_files: vec![],
+            drafting: Default::default(),
         };
         let method = |text: &str, signature: &str, syntax: Option<&str>| -> Result<Value> {
             let start = text.find("void m").context("method")?;
@@ -2316,5 +2460,128 @@ mod tests {
             assert_eq!(syntax_only.descriptions.values().collect::<Vec<_>>(), [&d]);
         }
         Ok(())
+    }
+
+    #[test]
+    fn drafting_switches_never_change_eligibility() -> Result<()> {
+        let symbol = |name: &str, kind: &str, test: bool, summary: &str| {
+            serde_json::from_value::<Symbol>(json!({
+                "id":name, "kind":kind, "name":name, "signature":format!("T#{name}()"),
+                "file":"T.java", "startLine":1, "endLine":1, "startByte":0, "endByte":1,
+                "parent":"", "test":test, "entry":false, "summary":summary
+            }))
+        };
+        let graph = Snapshot {
+            id: "snapshot".into(),
+            hashes: BTreeMap::new(),
+            analysis: crate::store::Analysis {
+                symbols: vec![
+                    symbol("T", "type", true, "Declares a class.")?,
+                    symbol("check", "method", true, "Invokes assertEquals.")?,
+                    symbol(
+                        "get",
+                        "method",
+                        false,
+                        "Annotated with @GET. Declares a method without a body.",
+                    )?,
+                    symbol("<init>", "method", false, "Declares a constructor.")?,
+                    symbol(
+                        "<lambda>",
+                        "method",
+                        false,
+                        "Declares a method without a body.",
+                    )?,
+                ],
+                sites: Vec::new(),
+                relations: Vec::new(),
+                limitations: Vec::new(),
+            },
+            scip: None,
+            descriptions: BTreeMap::new(),
+        };
+        let symbols = &graph.analysis.symbols;
+        let eligibility: Vec<_> = symbols.iter().map(eligible).collect();
+        assert_eq!(eligibility, [true, true, true, true, false]);
+        let offered = |drafting: Drafting| {
+            symbols
+                .iter()
+                .filter(|s| eligible(s) && drafting.offers(s))
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        let drafting = |tests, bodyless| Drafting { tests, bodyless };
+        assert_eq!(offered(Drafting::default()), ["T", "check", "<init>"]);
+        assert_eq!(offered(drafting(false, false)), ["<init>"]);
+        assert_eq!(offered(drafting(false, true)), ["get", "<init>"]);
+        assert_eq!(
+            offered(drafting(true, true)),
+            ["T", "check", "get", "<init>"]
+        );
+        // Status splits eligible declarations into offered and opted-out work.
+        let counts = |drafting| {
+            let status = status(&graph, drafting);
+            let count = |key: &str| status[key].as_u64().unwrap_or(u64::MAX);
+            [count("eligible"), count("pending"), count("opted_out")]
+        };
+        assert_eq!(counts(Drafting::default()), [3, 3, 1]);
+        assert_eq!(counts(drafting(false, false)), [1, 1, 3]);
+        assert_eq!(counts(drafting(true, true)), [4, 4, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn estimate_counts_each_file_once() -> Result<()> {
+        // 1,010 bytes of source, 2,560 per file and 1,536 per declaration.
+        assert_eq!(
+            estimate_files([(26, 1000), (1, 10)]),
+            json!({"declarations":27,"files":2,"source_bytes":1010,"token_range":[9520, 23801]})
+        );
+        // One chain reads a file's rules once, however many groups it saves.
+        assert_eq!(
+            estimate_files([(60, 100)]),
+            json!({"declarations":60,"files":1,"source_bytes":100,"token_range":[18964, 47410]})
+        );
+        assert_eq!(
+            estimate_files(std::iter::empty()),
+            json!({"declarations":0,"files":0,"source_bytes":0,"token_range":[0, 0]})
+        );
+        let a = "class A { int a() { return 1; } int b() { return 2; } }\n";
+        let (scan, graph) = project(a)?;
+        let b = scan.files[1].text.len();
+        let all = estimate(&scan, &graph, &Filter::default());
+        assert_eq!(
+            [&all["declarations"], &all["files"], &all["source_bytes"]],
+            [&json!(3), &json!(2), &json!(a.len() + b)]
+        );
+        let args = json!({"file":"B.java"});
+        let one = estimate(&scan, &graph, &Filter::parse(&args)?);
+        assert_eq!(
+            [&one["declarations"], &one["files"], &one["source_bytes"]],
+            [&json!(1), &json!(1), &json!(b)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn docs_describe_switch_overrides_and_opted_out_work() {
+        // Status counts follow the configured switches, never a request's
+        // override, so the docs say how to find work only an override offers.
+        let counts = "An override changes only the tasks that request offers";
+        for doc in [
+            include_str!("../README.md"),
+            include_str!("../ENRICHMENT.md"),
+        ] {
+            assert!(doc.contains(counts));
+        }
+        let skill = include_str!("../packaging/codex/skills/enrich/SKILL.md");
+        for phrase in [
+            "Pass `tests` or `bodyless` only when the user asks.",
+            "When `opted_out` is above zero, report it",
+        ] {
+            assert!(
+                skill.contains(phrase),
+                "{phrase} missing in the enrich skill"
+            );
+        }
     }
 }

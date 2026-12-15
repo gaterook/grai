@@ -9,7 +9,7 @@
   "interface": {
     "displayName": "GRAI",
     "shortDescription": "Explore Java declarations, calls, paths and tests.",
-    "longDescription": "Run $grai:analyze to index the Git repository containing your current folder. You can also give an explicit project path. From a linked worktree, choose the primary checkout or the current one. Approve the folder in macOS to generate shareable Markdown maps. The latest available Luna workers describe types, methods and selected calls. Use $grai:enrich to resume pending work, $grai:locate for edit locations and $grai:explore for source-backed answers.",
+    "longDescription": "Run $grai:analyze to index the Git repository containing your current folder. You can also give an explicit project path. From a linked worktree, choose the primary checkout or the current one. Approve the folder in macOS to generate shareable Markdown maps. The latest available Luna workers describe types, methods and selected calls. The first run describes at most 100 declarations. GRAI then returns an estimate and Codex asks before continuing. Use $grai:enrich to resume pending work, $grai:locate for edit locations and $grai:explore for source-backed answers.",
     "category": "Developer Tools",
     "capabilities": ["Read", "Write"],
     "defaultPrompt": [

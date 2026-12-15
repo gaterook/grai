@@ -185,9 +185,14 @@ fn render_cards(scan: &Scan, graph: &Snapshot, batch: Option<&[&str]>) -> Result
     for (directory, items) in children {
         let path = index_path(directory);
         let mut text = if directory.is_empty() {
-            let status = crate::enrich::status(graph);
+            let status = crate::enrich::status(graph, scan.drafting);
+            // The switches are local settings. Only a nonzero count shows.
+            let opted_out = match status["opted_out"].as_u64() {
+                Some(n) if n > 0 => format!(" · {n} opted out"),
+                _ => String::new(),
+            };
             format!(
-                "# GRAI · Java\n\n- Publication · `{}`\n- Files · {} · Skipped · {}\n- AI descriptions [derived] · {} of {} completed · {} pending · {} link rationales\n- Relationships are static. Verify derived text against source and check `index_status` for freshness.\n\n",
+                "# GRAI · Java\n\n- Publication · `{}`\n- Files · {} · Skipped · {}\n- AI descriptions [derived] · {} of {} completed · {} pending{opted_out} · {} link rationales\n- Relationships are static. Verify derived text against source and check `index_status` for freshness.\n\n",
                 graph.id,
                 scan.files.len(),
                 scan.skipped,
@@ -487,6 +492,35 @@ pub fn refuse_held(receipt: &Receipt) -> Result<()> {
         )));
     }
     anyhow::bail!("Map conflict in {path}{more}: {}", first.detail)
+}
+
+/// The root header counts follow the description switches, which can change
+/// without a publication. Export keeps a published root whose links still
+/// match. A missing one waits for sync, which publishes a current root.
+pub fn keep_root(root: &Root, receipt: &Receipt, cards: &mut Cards) -> Result<()> {
+    let Some(body) = cards.get_mut(ROOT_INDEX) else {
+        return Ok(());
+    };
+    let published = receipt.outputs.get(ROOT_INDEX);
+    if published == Some(&digest(&*body)) {
+        return Ok(());
+    }
+    let saved = root
+        .read(ROOT_INDEX, MAX_CARD)?
+        .context("The root index is missing. Run grai sync")?;
+    let links = |s: &str| {
+        s.lines()
+            .filter(|l| l.starts_with("- ["))
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    if published == Some(&digest(&saved))
+        && let Ok(saved) = String::from_utf8(saved)
+        && links(&saved) == links(body)
+    {
+        *body = saved;
+    }
+    Ok(())
 }
 #[cfg(test)]
 mod tests {

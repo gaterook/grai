@@ -24,9 +24,10 @@ class Pool(unittest.TestCase):
         body = "".join(f"    int amount{i}() {{ return {i}; }}\n" for i in range(METHODS))
         self.extra.write_text("package demo; class Extra {\n" + body + "}\n")
 
-    def start(self, call, workers, limit):
+    def start(self, call, workers, limit, **options):
         owner, = call("grai_tasks", symbol="demo.Extra")["tasks"]
-        page = call("grai_tasks", **dict(RUN, workers=workers, run_limit=limit, file=FILE, after=owner["id"]))
+        page = call("grai_tasks", **dict(RUN, workers=workers, run_limit=limit, file=FILE, after=owner["id"],
+                                         **options))
         self.assertEqual(page["assigned"], limit)
         self.assertNotIn("tasks", page)
         self.assertNotIn("refs", page)
@@ -37,13 +38,18 @@ class Pool(unittest.TestCase):
         for group in groups:
             self.assertEqual(set(group), {"assignment", "count"})
             self.assertIn(group["count"], range(1, 6))
+        # Only initial assignments start worker chains, which receive the rules.
+        self.heads = getattr(self, "heads", set()) | {g["assignment"] for g in groups}
         return page
 
     def read(self, call, token, expected=None):
         self.assertRegex(token, r"^[a-f0-9]{32}$")
         data = call("grai_tasks", assignment=token)
-        self.assertEqual(set(data), {"language", "tasks", "writing_rules"})
-        self.assertIn("grai_submit", data["writing_rules"])
+        if token in self.heads:
+            self.assertEqual(set(data), {"language", "tasks", "writing_rules"})
+            self.assertIn("grai_submit", data["writing_rules"])
+        else:
+            self.assertEqual(set(data), {"language", "tasks"})
         self.assertEqual(data["language"], "en")
         tasks = data["tasks"]
         self.assertIn(len(tasks), range(1, 6))
@@ -199,7 +205,8 @@ class Pool(unittest.TestCase):
 
     def test_replacement_and_changed_source_revoke_outstanding_work(self):
         with self.server() as call:
-            page = self.start(call, workers=2, limit=55)
+            # Two runs of 55 need more than a selection's first 100 declarations.
+            page = self.start(call, workers=2, limit=55, budget=110)
             token = page["assignments"][0]["assignment"]
             followup = call("grai_submit", **self.read(call, token))["next_assignment"]
             old = self.read(call, followup)

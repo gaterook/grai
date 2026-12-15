@@ -155,7 +155,8 @@ def exercise(repo, home, env):
         # Exercise a full coordinator page and separate worker reads without
         # submitting synthetic descriptions or changing the coverage.
         start = perf_counter()
-        grouped = query("grai_tasks", generating=True, compact=True, workers=5, limit=25)
+        # The page and the direct run below share one selection's first approval.
+        grouped = query("grai_tasks", generating=True, compact=True, workers=5, limit=25, budget=125)
         assert len(grouped["assignments"]) == min(5, len(grouped["tasks"]))
         assigned = []
         for group in grouped["assignments"]:

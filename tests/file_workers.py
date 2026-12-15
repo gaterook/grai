@@ -50,12 +50,18 @@ class FileWorkers(unittest.TestCase):
             self.assertEqual(set(group), {"assignment", "count"})
             self.assertRegex(group["assignment"], r"^[a-f0-9]{32}$")
             self.assertIn(group["count"], range(1, 26))
+        # Initial assignments start worker chains. Their first part carries the rules.
+        self.heads = getattr(self, "heads", set()) | {g["assignment"] for g in groups}
         return page
 
     def read(self, call, token, *, reuse=False, **options):
         reply = call("grai_tasks", assignment=token, **options)
         self.assertEqual(reply["language"], "en")
-        self.assertIn("grai_submit", reply["writing_rules"])
+        head = token in getattr(self, "heads", ()) and options.get("part", 1) == 1
+        if head or options.get("rules") is True:
+            self.assertIn("grai_submit", reply["writing_rules"])
+        else:
+            self.assertNotIn("writing_rules", reply)
         # A worker read stays under 60 KiB, within the default MCP output limits of hosts.
         self.assertLess(len(direct.payload(reply)), 60 * 1024)
         context = reply["file_context"]
@@ -158,7 +164,7 @@ class FileWorkers(unittest.TestCase):
     def test_large_file_continues_on_its_own_worker_and_reuses_the_source(self):
         expected = self.methods(109)
         with self.server() as call:
-            page = self.dispatch(call, workers=2)
+            page = self.dispatch(call, workers=2, budget=len(expected) + 4)
             self.assertEqual(page["assigned"], len(expected) + 4)
             self.assertEqual(len(page["assignments"]), 2)
             packets = {}
@@ -490,6 +496,161 @@ class FileWorkers(unittest.TestCase):
                 dispatches, page = dispatches + 1, self.dispatch(call, workers=1)
             self.assertGreater(dispatches, 0)
             self.assertEqual(page["files_skipped"], [dict(file="src/Zeta.java", line=2, reason="line_too_long")])
+
+    def test_writing_rules_travel_once_per_worker_chain(self):
+        (self.root / "src/Long.java").write_text("package demo; class Long {\n" + "\n" * 5999 + "}\n")
+        self.methods(30)
+        with self.server() as call:
+            # A head carries the rules on its first part, and on request.
+            page = call("grai_tasks", **dict(FILE_RUN, file="src/Long.java"))
+            group, = page["assignments"]
+            token = group["assignment"]
+            first = call("grai_tasks", assignment=token)
+            self.assertIn("grai_submit", first["writing_rules"])
+            self.assertEqual((first["tasks"], first["next_part"]), ([], 2))
+            self.assertNotIn("writing_rules", call("grai_tasks", assignment=token, part=2))
+            for options in (dict(part=2, rules=True), dict(part=1), dict(rules=False)):
+                with self.subTest(options=options):
+                    reply = call("grai_tasks", assignment=token, **options)
+                    self.assertEqual(reply["writing_rules"], first["writing_rules"])
+            for options in (dict(rules="yes"), dict(rules=1), dict(rules=None), dict(rules=True, limit=5)):
+                with self.subTest(options=options):
+                    call("grai_tasks", assignment=token, reject=True, **options)
+            call("grai_tasks", end_batch=page["batch"])
+            # A continuation of the chain omits them unless the worker asks again.
+            page = self.dispatch(call, file=EXTRA)
+            self.assertEqual(page["assigned"], 31)
+            group, = page["assignments"]
+            token = group["assignment"]
+            saved = self.save(call, token, self.read(call, token))
+            replay = call("grai_tasks", assignment=token)
+            self.assertTrue(replay["already_saved"])
+            # A head replay that hands out the rest of its chain carries them,
+            # since a worker can start there after a lost first reply.
+            self.assertEqual(replay["writing_rules"], first["writing_rules"])
+            successor = saved["next_assignment"]
+            reply = self.read(call, successor, reuse=True)
+            self.assertEqual(self.read(call, successor, reuse=True, rules=True)["tasks"], reply["tasks"])
+            self.assertEqual(self.read(call, successor, part=1)["tasks"], reply["tasks"])
+            done = self.save(call, successor, reply)
+            self.assertEqual((done["worker_saved"], done["remaining_groups"]), (31, 0))
+            # Receipts of a finished chain carry them only on request.
+            for receipt in (call("grai_tasks", assignment=token), call("grai_tasks", assignment=successor)):
+                self.assertTrue(receipt["already_saved"])
+                self.assertNotIn("writing_rules", receipt)
+            self.assertIn("grai_submit", call("grai_tasks", assignment=successor, rules=True)["writing_rules"])
+
+    def estimate(self, *paths, declarations):
+        size = sum(len((self.root / path).read_bytes()) for path in paths)
+        tokens = size + 2560 * len(paths) + 1536 * declarations
+        return dict(declarations=declarations, files=len(paths), source_bytes=size,
+                    token_range=[tokens // 5, -(-tokens // 2)])
+
+    def test_first_run_stops_at_one_hundred_declarations_and_asks_before_more(self):
+        self.methods(150)
+        with self.server() as call:
+            first = self.dispatch(call)
+            self.assertEqual((first["assigned"], first["truncated"], first["budget_left"]), (100, True, 0))
+            running = call("index_status")
+            self.assertEqual((running["budget_left"], running["worker_run"]["released"]), (0, 0))
+            call("grai_tasks", end_batch=first["batch"])
+            before, status = self.artifacts(), call("index_status")
+            asked = call("grai_tasks", reject=True, **FILE_RUN)
+            self.assertEqual(asked["error"], "approval_required")
+            self.assertEqual(asked["estimate"], self.estimate(EXTRA, enrichment.FILE, declarations=155))
+            self.assertIn("budget", asked["next"])
+            # Cancelled work counts too, and index_status no longer lists the run.
+            self.assertIn("cancelled", asked["next"])
+            self.assertNotIn("worker_run", asked["next"])
+            self.assertEqual(self.artifacts(), before)
+            after = call("index_status")
+            self.assertFalse({"worker_run", "ai_active_ms"} & after.keys())
+            self.assertEqual(after["enrichment"], status["enrichment"])
+            small = self.dispatch(call, budget=10)
+            self.assertEqual((small["assigned"], small["budget_left"]), (10, 0))
+            self.assertEqual(call("grai_tasks", reject=True, budget=10, **FILE_RUN)["error"],
+                             "Budget applies to the first run of a selection or right after approval_required. "
+                             "Omit budget")
+            call("grai_tasks", end_batch=small["batch"])
+            self.assertEqual(call("grai_tasks", reject=True, **FILE_RUN)["error"], "approval_required")
+            rest = self.dispatch(call, budget=500)
+            self.assertEqual((rest["assigned"], rest["budget_left"]), (155, 345))
+
+    def test_first_run_budget_replaces_the_default_allowance(self):
+        self.methods(150)
+        with self.server() as call:
+            page = self.dispatch(call, budget=1000)
+            self.assertEqual((page["assigned"], page["budget_left"]), (155, 845))
+        with self.server() as call:
+            page = self.dispatch(call, budget=3)
+            self.assertEqual((page["assigned"], page["budget_left"]), (3, 0))
+            call("grai_tasks", end_batch=page["batch"])
+            self.assertEqual(call("grai_tasks", reject=True, **FILE_RUN)["error"], "approval_required")
+
+    def test_budget_requires_generating_and_a_valid_count(self):
+        with self.server() as call:
+            before = self.artifacts()
+            self.assertEqual(call("grai_tasks", budget=10, reject=True)["error"],
+                             "Use budget only with generating=true")
+            for value in (0, 1000001, True, 1.5, "10", None):
+                with self.subTest(budget=value):
+                    error = call("grai_tasks", reject=True, budget=value, **FILE_RUN)["error"]
+                    self.assertEqual(error, "Expected budget from 1 to 1000000")
+            page = self.dispatch(call)
+            call("grai_tasks", assignment=page["assignments"][0]["assignment"], budget=10, reject=True)
+            call("grai_tasks", end_batch=page["batch"], budget=10, reject=True)
+            call("grai_tasks", end_batch=page["batch"])
+            self.assertEqual(self.artifacts(), before)
+
+    def test_approval_yields_to_run_in_progress_and_empty_requests(self):
+        self.methods(150)
+        with self.server() as call:
+            page = self.dispatch(call)
+            self.assertEqual(page["budget_left"], 0)
+            self.assertEqual(call("grai_tasks", reject=True, **FILE_RUN)["error"], "run_in_progress")
+            call("grai_tasks", end_batch=page["batch"])
+            empty = call("grai_tasks", symbol="missing", **FILE_RUN)
+            self.assertEqual((empty["assigned"], empty["assignments"], empty["budget_left"]), (0, [], 0))
+            asked = call("grai_tasks", reject=True, file=EXTRA, **FILE_RUN)
+            self.assertEqual(asked["error"], "approval_required")
+            self.assertEqual(asked["estimate"], self.estimate(EXTRA, declarations=151))
+
+    def test_new_selection_and_legacy_pages_share_the_allowance(self):
+        self.methods(150)
+        legacy = dict(generating=True, compact=True, limit=25)
+        with self.server() as call:
+            for spent in range(1, 5):
+                page = call("grai_tasks", **legacy)
+                self.assertEqual((len(page["tasks"]), page["budget_left"]), (25, 100 - 25 * spent))
+            self.assertEqual(call("grai_tasks", reject=True, **legacy)["error"], "approval_required")
+            selection = call("grai_analyze", path=str(self.root), confirm=True)["project_id"]
+            renewed = self.dispatch(call, project_id=selection)
+            self.assertEqual((renewed["assigned"], renewed["budget_left"]), (100, 0))
+
+    def test_a_head_released_before_its_first_read_passes_on_the_rules(self):
+        path = self.root / EXTRA
+        with self.server(watch=True) as call:
+            page = self.dispatch(call, workers=1, run_limit=6)
+            self.assertEqual((page["files_assigned"], page["queued_groups"]), (2, 1))
+            token = page["assignments"][0]["assignment"]
+            # The head's own file changes before the worker reads it.
+            path.write_text(path.read_text().replace("void run() {}", "void run() {} void stop() {}"))
+            released = call("grai_tasks", assignment=token)
+            self.assertTrue(released["released"])
+            self.assertIn("grai_submit", released["writing_rules"])
+            self.assertEqual(call("grai_tasks", assignment=token), released)
+            # The worker keeps them for the next file, which omits them.
+            successor = released["next_assignment"]
+            reply = self.read(call, successor)
+            self.assertEqual(reply["file_context"]["file"], enrichment.FILE)
+            self.assertEqual(self.read(call, successor, rules=True)["tasks"], reply["tasks"])
+            done = self.save(call, successor, reply)
+            self.assertEqual((done["worker_saved"], done["remaining_groups"]), (4, 0))
+            finished = call("grai_tasks", assignment=token)
+            self.assertEqual((finished["released"], finished["worker_saved"]), (True, 4))
+            self.assertNotIn("writing_rules", finished)
+            self.assertEqual(call("grai_tasks", assignment=token, rules=True)["writing_rules"],
+                             released["writing_rules"])
 
 
 if __name__ == "__main__":

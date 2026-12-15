@@ -86,6 +86,7 @@ pub(crate) struct ScanCache {
     vectors: bool,
     id: String,
     scan: Option<Arc<Scan>>,
+    drafting: crate::enrich::Drafting,
 }
 
 impl ScanCache {
@@ -98,6 +99,7 @@ impl ScanCache {
         self.checked.elapsed() < RECHECK
             && self.policy == policy
             && self.vectors != profile.disable_vectors
+            && self.drafting == profile.drafting
             && self.skipped == listing.skipped
             && self.paths == listing.paths
     }
@@ -114,6 +116,10 @@ impl Inputs {
             self.0.skipped,
             &self.0.paths,
         ))?))
+    }
+    /// The description switches, which stay outside the policy and the digest.
+    pub(crate) fn drafting(&self) -> crate::enrich::Drafting {
+        self.1.drafting
     }
 }
 
@@ -154,6 +160,7 @@ pub struct Scan {
     pub vectors: bool,
     /// Java files skipped for their encoding or name, sorted and capped.
     pub(crate) skipped_files: Vec<SkippedFile>,
+    pub drafting: crate::enrich::Drafting,
 }
 const CONFIG: &str = ".grai/config.yaml";
 // Migrate only byte-for-byte defaults. Repository-specific rules take priority.
@@ -189,6 +196,10 @@ pub(crate) struct Profile {
     local_maps: bool,
     #[serde(skip)]
     disable_vectors: bool,
+    // Which pending declarations are offered. Outside the policy digest, so a
+    // change needs no new approval and keeps the graph cache.
+    #[serde(skip)]
+    drafting: crate::enrich::Drafting,
 }
 
 // Project configuration can narrow the scan. All authority remains outside it.
@@ -210,6 +221,7 @@ pub(crate) fn profile(data: &[u8]) -> Result<Profile> {
     }
     let mut local_maps = false;
     let mut disable_vectors = false;
+    let mut drafting = crate::enrich::Drafting::default();
     let fixed = json!({
         "analysis":{"default":"syntax","build_execution":false,"annotation_processors":false,"semantic_import":"verified_only"},
         "markdown":{"naming":"full","notes":".grai/notes"},
@@ -262,6 +274,18 @@ pub(crate) fn profile(data: &[u8]) -> Result<Profile> {
                     fields.insert("language".into(), Value::String(lang.to_owned()));
                 }
             }
+            if section == "descriptions" {
+                for (key, value) in [
+                    ("tests", &mut drafting.tests),
+                    ("bodyless", &mut drafting.bodyless),
+                ] {
+                    if let Some(switch) = opts.remove(key) {
+                        *value = switch.as_bool().with_context(|| {
+                            format!("Expected descriptions.{key} to be boolean")
+                        })?;
+                    }
+                }
+            }
             ensure!(
                 opts.iter()
                     .all(|(key, val)| fixed[section].get(key) == Some(val)),
@@ -274,6 +298,7 @@ pub(crate) fn profile(data: &[u8]) -> Result<Profile> {
     ensure!(profile.version == 1, "Unsupported GRAI profile");
     profile.local_maps = local_maps;
     profile.disable_vectors = disable_vectors;
+    profile.drafting = drafting;
     Ok(profile)
 }
 
@@ -720,6 +745,7 @@ impl Root {
                 vectors: scan.vectors,
                 id: scan.id.clone(),
                 scan: keep_text.then(|| scan.clone()),
+                drafting: scan.drafting,
             });
         }
         Ok(scan)
@@ -903,6 +929,7 @@ impl Root {
             language: profile.language.unwrap_or_else(|| "en".into()),
             policy,
             skipped_files: named(listing, encoding),
+            drafting: profile.drafting,
         })
     }
 
@@ -1356,6 +1383,52 @@ mod tests {
         let expected: Vec<_> = (0..10).map(|i| format!("L{i:02}.java")).collect();
         assert_eq!(named, expected);
         assert!(scan.skipped_files.iter().all(|f| f.reason == "encoding"));
+        Ok(())
+    }
+
+    #[test]
+    fn profile_reads_description_switches_outside_the_policy() -> Result<()> {
+        use crate::enrich::Drafting;
+        let plain = profile(b"version: 1\ndescriptions: {language: en}\n")?;
+        assert_eq!(plain.drafting, Drafting::default());
+        assert_eq!(
+            profile(DEFAULT_PROFILE)?.drafting,
+            Drafting {
+                tests: true,
+                bodyless: false
+            }
+        );
+        let switched =
+            profile(b"version: 1\ndescriptions: {language: en, tests: false, bodyless: true}\n")?;
+        assert_eq!(
+            switched.drafting,
+            Drafting {
+                tests: false,
+                bodyless: true
+            }
+        );
+        // The policy digest and the scan ID hash the serialized profile.
+        assert_eq!(serde_json::to_vec(&plain)?, serde_json::to_vec(&switched)?);
+        for (setting, message) in [
+            (
+                "{tests: \"no\"}",
+                "Expected descriptions.tests to be boolean",
+            ),
+            (
+                "{bodyless: 1}",
+                "Expected descriptions.bodyless to be boolean",
+            ),
+            (
+                "{drafts: true}",
+                "Unsupported or unsafe profile option in descriptions",
+            ),
+        ] {
+            let config = format!("version: 1\ndescriptions: {setting}\n");
+            let error = profile(config.as_bytes())
+                .err()
+                .context("Accepted an invalid switch")?;
+            assert_eq!(error.to_string(), message);
+        }
         Ok(())
     }
 }

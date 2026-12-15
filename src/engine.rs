@@ -365,6 +365,7 @@ impl Engine {
                         &receipt.db,
                         &receipt.snapshot,
                         &scan.id,
+                        scan.drafting,
                         &cache["summary"],
                     )?
                 && let Ok(summary) =
@@ -378,7 +379,7 @@ impl Engine {
                     markdown::verify_layout(&self.root, &scan, &state.current, receipt)?;
                 }
                 response["changes"] = changes(&state.current, &scan);
-                GraphSummary::new(&state.current, state.previous.as_ref())
+                GraphSummary::new(&state.current, state.previous.as_ref(), scan.drafting)
             };
             response["source_snapshot"] = json!(scan.id);
             if self.trust.has_progress().unwrap_or(false) {
@@ -481,11 +482,16 @@ impl Engine {
         if self.failure.as_ref().is_some_and(|f| !f.due(&key, now)) {
             return Ok(());
         }
+        let drafting = inputs.drafting();
         let source = self
             .root
             .source_id(&self.pool, inputs, &mut self.scan_cache);
+        // This includes a switch edit that outdated only the status hint.
         let stale = !self.trust.database_path().try_exists()?
-            || !source.as_ref().is_ok_and(|id| id == r.source());
+            || match &source {
+                Ok(id) => outdated(&r, id, drafting)?,
+                Err(_) => true,
+            };
         if !stale && self.maps.as_ref().is_none_or(|m| m.matched) {
             self.failure = None;
             return Ok(());
@@ -597,6 +603,7 @@ impl Engine {
         // Held cards and their evidence stay untouched, as in sync.
         let held = markdown::held_paths(&receipt);
         cards.retain(|p, _| !held.contains(p.as_str()));
+        markdown::keep_root(&self.root, &receipt, &mut cards)?;
         if !dry_run {
             markdown::preserve_conflicts(&self.root, &receipt, &cards)?;
         }
@@ -757,9 +764,10 @@ impl Engine {
             };
             if dry_run {
                 let mut result = json!({"dry_run":true,"files":scan.files.len(),"skipped":scan.skipped,"snapshot":state.current.id,
-                    "scip":state.current.scip,"would_write":update,"would_remove":remove,"enrichment":enrich::status(&state.current)});
+                    "scip":state.current.scip,"would_write":update,"would_remove":remove,"enrichment":enrich::status(&state.current, scan.drafting)});
                 name_skipped(&mut result, &scan);
                 card_report(&mut result, &receipt, imported.as_ref());
+                result["estimate"] = enrich::estimate(&scan, &state.current, &Default::default());
                 return Ok(result);
             }
             if receipt.map_format == markdown::MAP_FORMAT
@@ -772,17 +780,43 @@ impl Engine {
             {
                 let shared = self.root.prepare_maps(approval)?;
                 self.trust.refresh_backup(&receipt, &state.current)?;
-                if watch != receipt.watch || head != receipt.head {
+                // An edit of the description switches changes no source or
+                // map, only the status hint, which the refresh renews.
+                let checksum = |summary: &Value| {
+                    summary_checksum(
+                        &receipt.db,
+                        &receipt.snapshot,
+                        &scan.id,
+                        scan.drafting,
+                        summary,
+                    )
+                };
+                let status_cache = match &receipt.status_cache {
+                    Some(cache) if cache["checksum"] != checksum(&cache["summary"])? => {
+                        let summary = serde_json::to_value(GraphSummary::new(
+                            &state.current,
+                            state.previous.as_ref(),
+                            scan.drafting,
+                        ))?;
+                        Some(json!({"checksum":checksum(&summary)?,"summary":summary}))
+                    }
+                    cache => cache.clone(),
+                };
+                if watch != receipt.watch
+                    || head != receipt.head
+                    || status_cache != receipt.status_cache
+                {
                     self.trust.save(&Receipt {
                         watch,
                         head,
+                        status_cache,
                         ..receipt.clone()
                     })?;
                 }
                 self.failure = None;
                 self.settling = None;
                 let mut result = json!({"indexed":true,"snapshot":state.current.id,"scip":state.current.scip,"files":scan.files.len(),"unchanged":true,"maps_written":0,"watching":watch,"threads":self.threads,"changes":changed,"skipped":scan.skipped,
-                    "enrichment":enrich::status(&state.current),"symbols":state.current.analysis.symbols.len(),"sites":state.current.analysis.sites.len(),"limitations":state.current.analysis.limitations});
+                    "enrichment":enrich::status(&state.current, scan.drafting),"symbols":state.current.analysis.symbols.len(),"sites":state.current.analysis.sites.len(),"limitations":state.current.analysis.limitations});
                 if shared {
                     result["maps_sharing_enabled"] = json!(true);
                 }
@@ -792,6 +826,7 @@ impl Engine {
                 // grant is reported separately because CLI refreshes keep it.
                 result["watching"] = json!(watch && self.watch);
                 result["watch_approved"] = json!(watch);
+                result["estimate"] = enrich::estimate(&scan, &state.current, &Default::default());
                 return Ok(progress.finish(result));
             }
             (state.current, state.previous, Some(state.conn))
@@ -863,9 +898,10 @@ impl Engine {
             let cards = markdown::cards(&scan, &current)?;
             let (writes, remove) = markdown::plan(&self.root, &receipt, &cards)?;
             let mut result = json!({"dry_run":true,"files":scan.files.len(),"skipped":scan.skipped,"snapshot":current.id,
-                "scip":current.scip,"would_write":writes,"would_remove":remove,"enrichment":enrich::status(&current),"graph_cache":graph_cache});
+                "scip":current.scip,"would_write":writes,"would_remove":remove,"enrichment":enrich::status(&current, scan.drafting),"graph_cache":graph_cache});
             name_skipped(&mut result, &scan);
             card_report(&mut result, &receipt, imported.as_ref());
+            result["estimate"] = enrich::estimate(&scan, &current, &Default::default());
             return Ok(result);
         }
         let (written, removed, shared) = self.publish(
@@ -883,7 +919,7 @@ impl Engine {
             &mut progress,
         )?;
         let mut result = json!({"indexed":true,"snapshot":current.id,"scip":current.scip,"previous":old.map(|s|s.id),"files":scan.files.len(),"skipped":scan.skipped,"threads":self.threads,
-            "maps_written":written,"maps_removed":removed,"enrichment":enrich::status(&current),"changes":changed,"watching":watch,"root_index":".grai/_index.grai",
+            "maps_written":written,"maps_removed":removed,"enrichment":enrich::status(&current, scan.drafting),"changes":changed,"watching":watch,"root_index":".grai/_index.grai",
             "symbols":current.analysis.symbols.len(),"sites":current.analysis.sites.len(),"limitations":current.analysis.limitations,
             "graph_cache":graph_cache,"elapsed_ms":start.elapsed().as_millis()});
         if shared {
@@ -893,6 +929,7 @@ impl Engine {
         card_report(&mut result, &receipt, imported.as_ref());
         result["watching"] = json!(watch && self.watch);
         result["watch_approved"] = json!(watch);
+        result["estimate"] = enrich::estimate(&scan, &current, &Default::default());
         Ok(progress.finish(result))
     }
 
@@ -1003,8 +1040,8 @@ impl Engine {
         };
         let backup = enrich::backup(current)?;
         let db_hash = digest(&db);
-        let summary = serde_json::to_value(GraphSummary::new(current, old))?;
-        let checksum = summary_checksum(&db_hash, &current.id, &scan.id, &summary)?;
+        let summary = serde_json::to_value(GraphSummary::new(current, old, scan.drafting))?;
+        let checksum = summary_checksum(&db_hash, &current.id, &scan.id, scan.drafting, &summary)?;
         let mut outputs = if batch {
             receipt.outputs.clone()
         } else {
@@ -1200,11 +1237,11 @@ impl Engine {
                 "Index changed while reading tasks. Retry"
             );
             self.root.verify()?;
-            tasks["enrichment"] = enrich::status(&state.current);
+            tasks["enrichment"] = enrich::status(&state.current, scan.drafting);
             self.active = Some(active);
             return Ok(Some(tasks));
         }
-        let previous = enrich::status(&state.current);
+        let previous = enrich::status(&state.current, scan.drafting);
         let ids: Vec<_> = args["items"]
             .as_array()
             .into_iter()
@@ -1236,7 +1273,7 @@ impl Engine {
         let result = progress.finish(
             json!({"snapshot":state.current.id, "accepted":accepted,"maps_written":written,
             "files":scan.files.len(),"skipped":scan.skipped,"limitations":state.current.analysis.limitations,
-            "enrichment":enrich::status(&state.current)}),
+            "enrichment":enrich::status(&state.current, scan.drafting)}),
         );
         if accepted > 0 {
             active.db_stamp = None;
@@ -1431,13 +1468,13 @@ struct GraphSummary {
 }
 
 impl GraphSummary {
-    fn new(current: &Snapshot, previous: Option<&Snapshot>) -> Self {
+    fn new(current: &Snapshot, previous: Option<&Snapshot>, drafting: enrich::Drafting) -> Self {
         let mut resolution = std::collections::BTreeMap::new();
         for site in &current.analysis.sites {
             *resolution.entry(site.resolution.as_str()).or_insert(0usize) += 1;
         }
         Self {
-            enrichment: enrich::status(current),
+            enrichment: enrich::status(current, drafting),
             scip: json!(current.scip),
             symbols: current.analysis.symbols.len(),
             sites: current.analysis.sites.len(),
@@ -1452,13 +1489,21 @@ impl GraphSummary {
 }
 
 // Bind the hint to the exact published image, including enrichment-only
-// updates that retain the same source and graph identifiers.
-fn summary_checksum(db: &str, snapshot: &str, source: &str, summary: &Value) -> Result<String> {
+// updates that retain the same source and graph identifiers. The description
+// switches change neither, so they are bound too.
+fn summary_checksum(
+    db: &str,
+    snapshot: &str,
+    source: &str,
+    drafting: enrich::Drafting,
+    summary: &Value,
+) -> Result<String> {
     Ok(digest(serde_json::to_vec(&(
-        "status-v1",
+        "status-v2",
         db,
         snapshot,
         source,
+        drafting,
         summary,
     ))?))
 }
@@ -1468,6 +1513,28 @@ fn name_skipped(result: &mut Value, scan: &Scan) {
     if !scan.skipped_files.is_empty() {
         result["skipped_files"] = json!(scan.skipped_files);
     }
+}
+
+/// Whether a watcher refreshes: the source changed, or an edit of the
+/// description switches outdated the stored status hint. Status never writes,
+/// so until a refresh renews the hint every status read decodes the store.
+fn outdated(receipt: &Receipt, source: &str, drafting: enrich::Drafting) -> Result<bool> {
+    if source != receipt.source() {
+        return Ok(true);
+    }
+    Ok(match &receipt.status_cache {
+        Some(cache) => {
+            cache["checksum"]
+                != summary_checksum(
+                    &receipt.db,
+                    &receipt.snapshot,
+                    source,
+                    drafting,
+                    &cache["summary"],
+                )?
+        }
+        None => false,
+    })
 }
 
 fn changes(base: &Snapshot, scan: &Scan) -> Value {
@@ -1517,6 +1584,7 @@ mod tests {
             language: "en".into(),
             vectors: false,
             skipped_files: vec![],
+            drafting: Default::default(),
         };
         let mut graph: Snapshot = serde_json::from_value(json!({
             "id":scan.id, "hashes":{},

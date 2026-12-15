@@ -20,6 +20,9 @@ use std::{
 
 const MAX_PROJECTS: usize = 5;
 const DIRECT_IDLE: Duration = Duration::from_secs(600);
+/// Declarations a new selection may assign before the user approves more.
+const FIRST_RUN: usize = 100;
+const APPROVAL: &str = "Ask the user before describing more. Report estimate.declarations in estimate.files files and estimate.token_range as a rough range of host tokens. Assigned declarations count even when their run was cancelled or an edit released them. Offer all, a smaller count or stop. To continue, repeat this request once with budget set to the user's count. Never choose it for the user.";
 // The largest worker read: one file part, its group's metadata, the rules and
 // the envelope. About 20,000 tokens, under common host output limits.
 #[cfg(test)]
@@ -45,6 +48,7 @@ const WRITING_RULES: &str = concat!(
     "On released discard drafts for this group, then follow next_assignment if present, otherwise return worker_result. ",
     "On evidence_changed nothing was saved: read the same assignment again with the given part, rewrite the listed refs, fix every other listed problem and resubmit the complete group with the same refs. ",
     "On invalid_submission nothing was saved: fix every listed problem at its ref and path within allowed, then resubmit the complete group once. Never sum counts or use project totals. ",
+    "Only your chain's first read includes these rules. Keep them for every part and next_assignment, or repeat a read with rules=true. ",
     "Never return tokens, drafts or source."
 );
 
@@ -140,6 +144,12 @@ impl Direct {
                 "worker_saved: {saved}, worker_accepted: {accepted}"
             ));
         }
+    }
+
+    /// Whether the token continues a worker chain. Successors are recorded
+    /// before they are handed out, so no other state is needed.
+    fn successor(&self, token: &str) -> bool {
+        self.successors.values().any(|next| next == token)
     }
 }
 
@@ -315,19 +325,37 @@ impl Draft {
 
     // Workers receive no filesystem paths outside their own evidence and
     // cannot extend the signal by polling. Recheck the live graph and policy.
-    fn assigned(&mut self, engine: &mut Engine, token: &str, part: Option<u32>) -> Result<Value> {
+    fn assigned(
+        &mut self,
+        engine: &mut Engine,
+        token: &str,
+        part: Option<u32>,
+        rules: bool,
+    ) -> Result<Value> {
         let keys = self
             .groups
             .get(token)
             .context("Unknown assignment. Return to the coordinator")?
             .clone();
         self.check_read()?;
+        // A worker chain receives the rules with its first read, also when
+        // that read is a receipt handing out next_assignment. A repeated head
+        // read or rules=true sends them again. Later parts and
+        // next_assignment reads omit them.
+        let head = self.direct.as_ref().is_some_and(|direct| {
+            !direct.successor(token)
+                && direct
+                    .windows
+                    .get(token)
+                    .is_none_or(|w| part.unwrap_or(w.first) == w.first)
+        });
+        let rules = rules && self.direct.is_some();
         if self
             .direct
             .as_ref()
             .is_some_and(|d| d.released.contains_key(token))
         {
-            return self.release(token);
+            return Ok(Self::ruled(self.release(token)?, head, rules));
         }
         let ids: Vec<_> = keys.iter().map(|k| &self.refs[k].id).collect();
         let window = self.direct.as_ref().and_then(|d| d.windows.get(token));
@@ -361,7 +389,11 @@ impl Draft {
         {
             // A lost acknowledgement must not trigger another generation.
             // Declarations reopened by a later edit are new pending work.
-            return Ok(direct.already_saved(token, keys.len()));
+            return Ok(Self::ruled(
+                direct.already_saved(token, keys.len()),
+                head,
+                rules,
+            ));
         }
         if self.direct.is_some() {
             // A declaration that is gone, or a changed file in file mode,
@@ -378,7 +410,7 @@ impl Draft {
                     Some(row) if !file_mode || row["source_sha256"] == bound.sha256 => {
                         tasks.push(row)
                     }
-                    _ => return self.release(token),
+                    _ => return Ok(Self::ruled(self.release(token)?, head, rules)),
                 }
             }
             for (task, key) in tasks.iter().zip(&keys) {
@@ -408,7 +440,7 @@ impl Draft {
             Self::compact(task, key, true)?;
         }
         let mut response = json!({"tasks":tasks,"language":page["language"]});
-        if self.direct.is_some() {
+        if head || rules {
             response["writing_rules"] = json!(WRITING_RULES);
         }
         if let Some(window) = self.direct.as_mut().and_then(|d| d.windows.get_mut(token)) {
@@ -425,6 +457,16 @@ impl Draft {
             }
         }
         Ok(response)
+    }
+
+    /// A released or already_saved receipt that answers a chain's first read
+    /// and hands out next_assignment carries the rules, because the worker
+    /// continues without another head read. rules=true always adds them.
+    fn ruled(mut receipt: Value, head: bool, rules: bool) -> Value {
+        if rules || (head && receipt.get("next_assignment").is_some()) {
+            receipt["writing_rules"] = json!(WRITING_RULES);
+        }
+        receipt
     }
 
     fn check_read(&self) -> Result<()> {
@@ -804,6 +846,24 @@ struct Project {
     handle: String,
     engine: Engine,
     draft: Option<Draft>,
+    allowance: Allowance,
+}
+
+/// Declarations the user approved for one selection. Assigned work is spent
+/// even when a run is cancelled or released, because workers may have read it.
+struct Allowance {
+    left: usize,
+    // A budget is accepted on a first run or right after approval_required.
+    open: bool,
+}
+
+impl Default for Allowance {
+    fn default() -> Self {
+        Self {
+            left: FIRST_RUN,
+            open: true,
+        }
+    }
 }
 
 impl Project {
@@ -845,15 +905,21 @@ impl Project {
                     "remaining_groups":direct.remaining(draft.groups.len()),
                     "queued_groups":direct.queued(), "expired": Instant::now() >= direct.expires});
                 status["worker_run"]["released"] = json!(direct.released.values().sum::<usize>());
+                // Released declarations stay spent, so the allowance is shown beside them.
+                status["budget_left"] = json!(self.allowance.left);
             }
             let remaining = draft
                 .until
                 .saturating_duration_since(Instant::now())
                 .as_millis();
+            // A run can use an override of the switches, so open groups count too.
             if remaining > 0
-                && status["enrichment"]["pending"]
+                && (status["enrichment"]["pending"]
                     .as_u64()
                     .is_some_and(|n| n > 0)
+                    || status["worker_run"]["remaining_groups"]
+                        .as_u64()
+                        .is_some_and(|n| n > 0))
             {
                 status["ai_active_ms"] = json!(remaining as u64);
             }
@@ -886,6 +952,7 @@ impl Session {
                 handle: String::new(),
                 engine,
                 draft: None,
+                allowance: Allowance::default(),
             }],
             schemas: None,
         }
@@ -1074,7 +1141,7 @@ impl Session {
         candidate.selection = Some(handle.clone());
         let mut indexed = candidate.index(false, true)?;
         indexed["next"] = json!(
-            "For semantic analysis use grai_tasks with direct=true, generating=true, compact=true, workers=1..5, group_by=file and the verified small host and model. Omit limits for whole files. Keep one worker per file, follow next_part for source and next_assignment for submissions. Each worker reads its assignment and calls grai_submit directly. Collect only counts. No key required. Skip this step for structure only."
+            "Report estimate: pending declarations, their files and token_range, a rough range of host tokens. Skip descriptions for structure only. Otherwise use grai_tasks with direct=true, generating=true, compact=true, workers=1..5, group_by=file and the verified small host and model. Omit limits for whole files. A selection's first run assigns at most 100 declarations. Set budget only to a count the user gave, or to estimate.declarations if the user asked to describe everything. Keep one worker per file, follow next_part for source and next_assignment for submissions. Each worker reads its assignment and calls grai_submit directly. Collect only counts. On approval_required ask the user before continuing. No key required. The dispatch reply's protocol lists every worker step."
         );
         // A rejected selection or failed analysis leaves the previous engine untouched.
         self.projects
@@ -1087,6 +1154,7 @@ impl Session {
             handle,
             engine: candidate,
             draft: None,
+            allowance: Allowance::default(),
         };
         let response = project.identify(indexed);
         self.projects.push(project);
@@ -1147,6 +1215,7 @@ impl Session {
         let mut direct = None;
         let mut run_limit = None;
         let mut by_file = false;
+        let mut budget = None;
         if interactive && name == "grai_tasks" {
             let fields = args.as_object_mut().context("Expected task arguments")?;
             if let Some(value) = fields.get("assignment") {
@@ -1159,16 +1228,20 @@ impl Session {
                             .context("Use a positive file part")
                     })
                     .transpose()?;
+                let rules = fields
+                    .get("rules")
+                    .map(|v| v.as_bool().context("Expected boolean rules"))
+                    .transpose()?;
                 ensure!(
-                    fields.len() == 1 + usize::from(part.is_some()),
-                    "Use only assignment, project_id and an optional file part"
+                    fields.len() == 1 + usize::from(part.is_some()) + usize::from(rules.is_some()),
+                    "Use only assignment, project_id, an optional file part and rules"
                 );
                 let token = value.as_str().context("Invalid worker assignment")?;
                 let draft = project
                     .draft
                     .as_mut()
                     .context("Missing worker assignment")?;
-                return draft.assigned(&mut project.engine, token, part);
+                return draft.assigned(&mut project.engine, token, part, rules == Some(true));
             }
             if let Some(batch) = fields.get("end_batch") {
                 ensure!(
@@ -1191,6 +1264,23 @@ impl Session {
                 generating = value
                     .as_bool()
                     .context("Expected a boolean generating flag")?;
+            }
+            // A refused budget keeps the warm state, like other rejected arguments.
+            if let Some(value) = fields.remove("budget") {
+                ensure!(generating, Rejected("Use budget only with generating=true"));
+                ensure!(
+                    project.allowance.open,
+                    Rejected(
+                        "Budget applies to the first run of a selection or right after approval_required. Omit budget"
+                    )
+                );
+                budget = Some(
+                    value
+                        .as_u64()
+                        .filter(|n| (1..=1_000_000).contains(n))
+                        .context(Rejected("Expected budget from 1 to 1000000"))?
+                        as usize,
+                );
             }
             if let Some(value) = fields.remove("compact") {
                 compact = value.as_bool().context("Expected a boolean compact flag")?;
@@ -1260,12 +1350,33 @@ impl Session {
                     .expand(&mut args)?;
             }
         }
+        // Planning moves the arguments, and an approval estimate reuses them.
+        let filters = args.clone();
+        // A floor of one shows whether matching work exists once it is spent.
+        let allowance = budget.unwrap_or(project.allowance.left).max(1);
+        if generating && !by_file && run_limit.is_none() {
+            // Clamp inside the planner so pages and their batch IDs agree.
+            let limit = args.get("limit").map_or(Some(5), Value::as_u64);
+            if let Some(n) = limit
+                && (1..=25).contains(&n)
+                && n as usize > allowance
+            {
+                args["limit"] = json!(allowance);
+            }
+        }
         let engine = &mut project.engine;
         let answer = if by_file {
             let cap = run_limit.or_else(|| args["limit"].as_u64().map(|n| n as usize));
-            engine.tasks(&args, Tasks::Files { workers, cap })
+            engine.tasks(
+                &args,
+                Tasks::Files {
+                    workers,
+                    cap,
+                    allowance,
+                },
+            )
         } else if let Some(n) = run_limit {
-            engine.tasks(&args, Tasks::Plan(n))
+            engine.tasks(&args, Tasks::Plan(n.min(allowance)))
         } else if interactive && name == "grai_index" {
             ensure!(
                 args == json!({"confirm":true}),
@@ -1304,6 +1415,18 @@ impl Session {
                     .as_array()
                     .context("Missing assignment page")?
                     .len();
+                let left = budget.unwrap_or(project.allowance.left);
+                if count > 0 && left == 0 {
+                    // The plan is discarded and the current draft kept.
+                    project.allowance.open = true;
+                    let estimate = project.engine.tasks(&filters, Tasks::Estimate)?;
+                    return Ok(json!({"error":"approval_required",
+                        "estimate":estimate["estimate"],"next":APPROVAL}));
+                }
+                project.allowance.left = left.saturating_sub(count);
+                if count > 0 {
+                    project.allowance.open = false;
+                }
                 let writing = direct.is_some();
                 let binding = direct.map(|(host, model)| Direct {
                     host: host.as_str().unwrap_or_default().to_owned(),
@@ -1349,7 +1472,12 @@ impl Session {
                             value["queued_groups"] = json!(0);
                         }
                     }
+                    if count > 0 {
+                        // Stateless, so one server can serve several chats.
+                        value["protocol"] = json!(mcp::PROTOCOL);
+                    }
                 }
+                value["budget_left"] = json!(project.allowance.left);
             }
             return Ok(project.identify(value));
         }
@@ -1419,6 +1547,20 @@ fn approve_with(
     }
 }
 
+/// The native approval and chooser text. README and INSTALL repeat its
+/// disclosure, which a unit test checks.
+#[cfg(any(target_os = "macos", test))]
+fn approval_text(watch: bool) -> String {
+    let scope = if watch {
+        "Read Java files, write .grai/ and watch saved changes."
+    } else {
+        "Read Java files and write .grai/."
+    };
+    format!(
+        "{scope} For descriptions, your assistant sends whole Java files, comments included, to its model, using your plan's allowance. The first run stops at {FIRST_RUN} declarations. Exclude private paths in .graiignore first. Review .grai/src before committing these maps to Git."
+    )
+}
+
 #[cfg(target_os = "macos")]
 fn dialog(candidate: Option<&Path>, watch: bool) -> Result<String> {
     use std::{
@@ -1426,11 +1568,7 @@ fn dialog(candidate: Option<&Path>, watch: bool) -> Result<String> {
         thread,
         time::{Duration, Instant},
     };
-    let action = if watch {
-        "Read Java files, write .grai/ and watch saved changes. Your assistant can use Java excerpts and your session allowance for descriptions. Review .grai/src before committing these maps to Git."
-    } else {
-        "Read Java files and write .grai/. Your assistant can use Java excerpts and your session allowance for descriptions. Review .grai/src before committing these maps to Git."
-    };
+    let action = approval_text(watch);
     let mut command = Command::new("/usr/bin/osascript");
     command
         .current_dir("/")
@@ -1632,5 +1770,23 @@ mod tests {
                 + envelope
                 <= WORKER_READ
         );
+    }
+
+    #[test]
+    fn approval_text_discloses_whole_files_and_matches_the_docs() {
+        for watch in [true, false] {
+            let text = approval_text(watch);
+            for phrase in [
+                "whole Java files, comments included",
+                ".graiignore",
+                "100 declarations",
+            ] {
+                assert!(text.contains(phrase), "{phrase} missing in {text}");
+            }
+            assert!(!text.contains("excerpt"));
+        }
+        for doc in [include_str!("../README.md"), include_str!("../INSTALL.md")] {
+            assert!(doc.contains("whole Java files, comments included"));
+        }
     }
 }

@@ -124,6 +124,10 @@ class Enrichment(unittest.TestCase):
                 status = call("index_status")
                 self.assertEqual(status["database_path"], str(self.db))
                 self.assertEqual(report["enrichment"], status["enrichment"])
+                estimate = report["estimate"]
+                self.assertEqual(estimate["declarations"], report["enrichment"]["pending"])
+                for key in ("files", "source_bytes"):
+                    self.assertEqual(estimate[key] > 0, estimate["declarations"] > 0)
             yield call
         finally:
             process.stdin.close()
@@ -249,7 +253,7 @@ class Enrichment(unittest.TestCase):
                 first("grai_tasks", assignment=assignment, reject=True)
             for key, value in dict(limit=25, file=FILE, symbol=TOTAL, ids=[page["tasks"][0]["id"]],
                                    after=page["tasks"][0]["id"], generating=True, compact=True,
-                                   workers=1, end_batch=page["batch"], unexpected=True).items():
+                                   workers=1, end_batch=page["batch"], budget=10, unexpected=True).items():
                 with self.subTest(key=key):
                     first("grai_tasks", assignment=token, reject=True, **{key: value})
             self.assertTrue(first("grai_tasks", assignment=token)["tasks"])
@@ -305,7 +309,7 @@ class Enrichment(unittest.TestCase):
     def test_pending_tasks_are_bounded_and_grounded_in_source(self):
         with self.server() as call:
             self.assertEqual(call("index_status")["enrichment"],
-                             dict(eligible=6, pending=6, completed=0, links=0, parallelism=5))
+                             dict(eligible=6, pending=6, completed=0, links=0, parallelism=5, opted_out=0))
             page = call("grai_tasks")
             self.assertEqual(len(page["tasks"]), 5)
             self.assertTrue(page["truncated"])
@@ -500,7 +504,8 @@ class Invoice {
             valid = self.batch(call, DUE)
             reply = call("grai_submit", **batch)
             self.assertEqual((reply["snapshot"], reply["accepted"]), (batch["snapshot"], 1))
-            self.assertEqual(reply["enrichment"], dict(eligible=6, pending=5, completed=1, links=1, parallelism=5))
+            self.assertEqual(reply["enrichment"], dict(eligible=6, pending=5, completed=1, links=1, parallelism=5,
+                                                       opted_out=0))
             saved = self.artifacts()
             self.assertEqual(call("grai_submit", **batch)["accepted"], 0)
             call("grai_submit", reject=True, **dict(batch, host="claude", model="claude-haiku-5-5"))
@@ -724,7 +729,7 @@ class Invoice {
             first("grai_submit", **dict(batch, batch=page["batch"], items=[item(t, "Fixture description.") for t in remaining]))
             self.assertEqual(second("grai_tasks")["tasks"], [])
             self.assertEqual(second("grai_index", confirm=True)["enrichment"],
-                             dict(eligible=6, pending=0, completed=6, links=1, parallelism=5))
+                             dict(eligible=6, pending=0, completed=6, links=1, parallelism=5, opted_out=0))
 
     def test_unknown_and_purpose_cli_preview(self):
         def cli(*args, packet=None, code=0):
@@ -872,6 +877,139 @@ class Invoice {
         self.assertIn("items[0].facts[0].lines[0] line_outside_declaration", result.stderr)
         self.assertIn("items[1].unknown[0] credential at 0", result.stderr)
         self.assertNotIn("abc123", result.stderr)
+
+    def test_description_switches_choose_offered_work_without_new_approval(self):
+        sources = {
+            "src/Port.java": "package demo;\ninterface Port {\n    int send();\n"
+                             "    default int retry() { return send(); }\n}\n",
+            "src/Base.java": "package demo;\nabstract class Base {\n    abstract int size();\n"
+                             "    native long address();\n    int twice() { return size() * 2; }\n}\n",
+            "src/Marker.java": "package demo;\n@interface Marker {\n    String value();\n}\n",
+            "src/test/InvoiceTest.java": "package demo;\nclass InvoiceTest {\n"
+                                         "    int checksTotal() { return new Invoice().total(); }\n}\n",
+        }
+        for path, text in sources.items():
+            target = self.root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        bodyless = {"demo.Port#send()", "demo.Base#size()", "demo.Base#address()", "demo.Marker#value()"}
+        tests = {"demo.InvoiceTest", "demo.InvoiceTest#checksTotal()"}
+        test_file = "src/test/InvoiceTest.java"
+        test_card = self.root / f".grai/src/{test_file}.grai"
+        direct = dict(generating=True, compact=True, direct=True, workers=5, host="codex", model="gpt-6-luna")
+        with self.server() as call:
+            counts = call("index_status")["enrichment"]
+            self.assertEqual((counts["pending"], counts["opted_out"], counts["completed"]), (13, 4, 0))
+            self.assertEqual(counts["eligible"], counts["completed"] + counts["pending"])
+            offered = {t["signature"] for t in call("grai_tasks", limit=25)["tasks"]}
+            self.assertEqual(len(offered), 13)
+            self.assertFalse(offered & bodyless)
+            self.assertLessEqual(tests, offered)
+            everything = {t["signature"]: t for t in call("grai_tasks", limit=25, bodyless=True)["tasks"]}
+            self.assertEqual(set(everything), offered | bodyless)
+            # A named declaration is offered whatever the switches say.
+            send = everything["demo.Port#send()"]
+            self.assertEqual(call("grai_tasks", symbol="demo.Port#send()")["tasks"], [send])
+            self.assertEqual([t["id"] for t in call("grai_tasks", ids=[send["id"]])["tasks"]], [send["id"]])
+            for key in ("tests", "bodyless"):
+                self.assertEqual(call("grai_tasks", reject=True, **{key: "yes"})["error"], f"Expected boolean {key}")
+            accepted = call("grai_submit", **self.batch(call, "demo.InvoiceTest#checksTotal()"))
+            self.assertEqual(accepted["accepted"], 1)
+            card = test_card.read_bytes()
+            before = call("index_status")
+            (self.root / ".grai/config.yaml").write_text(
+                '{"version":1,"exclude":[],"descriptions":{"tests":false}}\n', encoding="utf-8")
+            after = call("index_status")
+            self.assertFalse(after["policy_changed"])
+            for key in ("snapshot", "source_snapshot"):
+                self.assertEqual(after[key], before[key])
+            # The cached status follows the switches at once. Saved work stays completed.
+            self.assertEqual(after["enrichment"], dict(before["enrichment"], eligible=12, pending=11, opted_out=5))
+            hidden = {t["signature"] for t in call("grai_tasks", limit=25)["tasks"]}
+            self.assertFalse(hidden & tests)
+            shown = {t["signature"] for t in call("grai_tasks", limit=25, tests=True)["tasks"]}
+            self.assertEqual(shown - hidden, {"demo.InvoiceTest"})
+            refreshed = call("grai_index", confirm=True)
+            self.assertTrue(refreshed["unchanged"])
+            self.assertEqual(refreshed["enrichment"], after["enrichment"])
+            self.assertEqual(refreshed["estimate"]["declarations"], 11)
+            self.assertEqual(call("index_status")["enrichment"], after["enrichment"])
+            self.assertEqual(test_card.read_bytes(), card)
+            # A direct dispatch follows the setting unless the request overrides it.
+            none = call("grai_tasks", file=test_file, **direct)
+            self.assertEqual((none["assigned"], none["files_assigned"]), (0, 0))
+            run = call("grai_tasks", file=test_file, tests=True, **direct)
+            self.assertEqual((run["assigned"], run["files_assigned"]), (1, 1))
+            call("grai_tasks", end_batch=run["batch"])
+        # Export keeps the published root, whose counts predate the edit.
+        def cli(*args, code=0):
+            result = subprocess.run([BIN, "--repo", self.root, *args], env=self.env, cwd=self.home,
+                                    capture_output=True, text=True, timeout=45)
+            self.assertEqual(result.returncode, code, result.stderr)
+            return json.loads(result.stdout) if code == 0 else result.stderr
+        root = (self.root / ".grai/_index.grai").read_bytes()
+        self.assertEqual(cli("export", "--markdown")["maps_written"], 0)
+        self.assertEqual((self.root / ".grai/_index.grai").read_bytes(), root)
+        self.assertEqual(test_card.read_bytes(), card)
+        preview = {t["signature"] for t in cli("describe", "--limit", "25")["tasks"]}
+        self.assertFalse(preview & (bodyless | tests))
+        with_bodyless = {t["signature"] for t in cli("describe", "--limit", "25", "--bodyless", "true")["tasks"]}
+        self.assertEqual(with_bodyless - preview, bodyless)
+        self.assertIn("demo.InvoiceTest", {t["signature"] for t in cli("describe", "--limit", "25", "--tests", "true")["tasks"]})
+        cli("describe", "--tests", "maybe", code=2)
+        (self.root / ".grai/config.yaml").write_text(
+            '{"version":1,"exclude":[],"descriptions":{"bodyless":"yes"}}\n', encoding="utf-8")
+        self.assertIn("Expected descriptions.bodyless to be boolean", cli("status", code=2))
+
+    def test_a_watcher_renews_the_status_hint_after_a_switch_edit(self):
+        test = self.root / "src/test/InvoiceTest.java"
+        test.parent.mkdir(parents=True)
+        test.write_text("package demo;\nclass InvoiceTest {\n    int checksTotal() { return new Invoice().total(); }\n}\n",
+                        encoding="utf-8")
+        with self.server(watch=True) as call:
+            before = call("index_status")
+            record = json.loads(self.receipt.read_text())
+
+            def hint():
+                return json.loads(self.receipt.read_text())["status_cache"]["summary"]["enrichment"]
+
+            self.assertEqual(hint(), before["enrichment"])
+            (self.root / ".grai/config.yaml").write_text(
+                '{"version":1,"exclude":[],"descriptions":{"tests":false}}\n', encoding="utf-8")
+            after = call("index_status")
+            self.assertEqual(after["enrichment"]["opted_out"], before["enrichment"]["opted_out"] + 2)
+            # Status never writes. The next poll renews the stored hint, so
+            # later reads stop decoding the whole store.
+            deadline = time.monotonic() + 20
+            while hint() != after["enrichment"] and time.monotonic() < deadline:
+                time.sleep(0.3)
+            self.assertEqual(hint(), after["enrichment"])
+            renewed = json.loads(self.receipt.read_text())
+            self.assertEqual((renewed["db"], renewed["snapshot"]), (record["db"], record["snapshot"]))
+            status = call("index_status")
+            self.assertEqual(status["enrichment"], after["enrichment"])
+            self.assertEqual((status["stale"], status["watch_error"]), (False, False))
+
+    def test_an_override_offers_tasks_without_changing_the_reported_counts(self):
+        test = self.root / "src/test/InvoiceTest.java"
+        test.parent.mkdir(parents=True)
+        test.write_text("package demo;\nclass InvoiceTest {\n    int checksTotal() { return new Invoice().total(); }\n}\n",
+                        encoding="utf-8")
+        tests = {"demo.InvoiceTest", "demo.InvoiceTest#checksTotal()"}
+        with self.server() as call:
+            (self.root / ".grai/config.yaml").write_text(
+                '{"version":1,"exclude":[],"descriptions":{"tests":false}}\n', encoding="utf-8")
+            counts = call("index_status")["enrichment"]
+            self.assertEqual(counts["opted_out"], 2)
+            default = call("grai_tasks", limit=25)
+            override = call("grai_tasks", limit=25, tests=True)
+            self.assertFalse(tests & {t["signature"] for t in default["tasks"]})
+            self.assertLessEqual(tests, {t["signature"] for t in override["tasks"]})
+            # Both pages report the configured counts, so pending never
+            # includes the work that only the override offers.
+            self.assertEqual(default["enrichment"], counts)
+            self.assertEqual(override["enrichment"], counts)
+            self.assertEqual(counts["pending"], len(default["tasks"]))
 
 
 if __name__ == "__main__":
