@@ -364,7 +364,10 @@ def run_checks(root):
 
 
 def undo_pin(root, version):
-    git(root, "checkout", "--", str(PREPARE), "INSTALL.md", str(SKILL))
+    paths = [str(PREPARE), "INSTALL.md", str(SKILL)]
+    # A refused commit leaves the pin staged, and checkout restores the index.
+    git(root, "reset", "-q", "--", *paths, str(FIXTURES / version))
+    git(root, "checkout", "--", *paths)
     corpus = root / FIXTURES / version
     if corpus.exists() and not git(root, "ls-files", "--", str(FIXTURES / version)):
         shutil.rmtree(corpus)
@@ -417,14 +420,17 @@ def pin(root, message=None, sign=False, checks=True):
             pinned = write_pin(root, version, head, rust)
             server = verify_release(root, pinned)
             write_corpus(root, version, head, server)
+            git(root, "add", "--", str(PREPARE), "INSTALL.md", str(SKILL), str(FIXTURES / version))
+            git(root, "commit", "-q", "-m", message or f"Pin GRAI {version} for guided installation")
         except BaseException as error:
+            # Once the pin commit exists, a rerun resumes at the checks.
+            if git(root, "rev-parse", "HEAD") != head:
+                raise
             undo_pin(root, version)
             if isinstance(error, KeyboardInterrupt):
                 raise
             raise Failure(f"{str(error) or type(error).__name__} The pin was undone. "
                           "Nothing was committed or tagged.") from error
-        git(root, "add", "--", str(PREPARE), "INSTALL.md", str(SKILL), str(FIXTURES / version))
-        git(root, "commit", "-q", "-m", message or f"Pin GRAI {version} for guided installation")
         commit, revision = git(root, "rev-parse", "HEAD"), head
     if checks and not run_checks(root):
         raise Failure(f"Checks failed. Nothing was tagged. The pin commit {commit} stays local.")

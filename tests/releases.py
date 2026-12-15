@@ -267,6 +267,19 @@ class ReleaseHistory(Scratch):
                 release.pin(clone)
         self.assertEqual(release.git(clone, "status", "--porcelain"), "")
         self.assertEqual(release.git(clone, "rev-parse", "HEAD"), released)
+        # A commit hook that refuses the pin leaves nothing staged or written.
+        hooks = self.scratch / "hooks"
+        hooks.mkdir()
+        (hooks / "pre-commit").write_text("#!/bin/sh\necho 'The hook refused.' >&2\nexit 1\n", encoding="utf-8")
+        (hooks / "pre-commit").chmod(0o755)
+        release.git(clone, "config", "core.hooksPath", str(hooks))
+        with patch.object(release, "verify_release", verify), patch.object(release, "write_corpus", corpus):
+            with self.assertRaisesRegex(release.Failure, "The hook refused. The pin was undone. Nothing was"):
+                release.pin(clone)
+        release.git(clone, "config", "core.hooksPath", "/dev/null")
+        self.assertEqual(release.git(clone, "status", "--porcelain", "--untracked-files=all"), "")
+        self.assertEqual(release.git(clone, "rev-parse", "HEAD"), released)
+        self.assertIsNone(release.tag_target(clone, version))
         with patch.object(release, "verify_release", verify), patch.object(release, "write_corpus", corpus), \
                 patch.object(release, "run_checks", lambda root: checks.append(root) or False):
             with self.assertRaisesRegex(release.Failure, "Checks failed. Nothing was tagged. The pin commit"):
@@ -283,7 +296,7 @@ class ReleaseHistory(Scratch):
         with patch.object(release, "verify_release", verify), \
                 patch.object(release, "run_checks", lambda root: checks.append(root) or True):
             self.assertEqual(release.pin(clone), f"v{version}")
-        self.assertEqual(built, [(version, released)] * 3)
+        self.assertEqual(built, [(version, released)] * 4)
         self.assertEqual(checks, [clone, clone])
         self.assertEqual(release.git(clone, "rev-parse", "HEAD"), pin_commit)
         self.assertEqual(release.tag_target(clone, version), released)
