@@ -24,7 +24,7 @@ The last command starts a read-only stdio MCP server. It expects an MCP client o
 
 - The complete eligible Java tree recorded in the current Git index, including unchanged dependencies. Project-relative path arguments are hints. The resolver expands them to all staged Java files so a changed overload can affect callers in other files.
 - Only raw stored blobs. A partially staged file contributes the version prepared for commit. Untracked files, unstaged edits, staged deletions and `git add -N` placeholders do not contribute Java content.
-- The intersection of the staged and saved exclusion policies. Both versions of `.gitignore`, `.graiignore` and `.grai/config.yaml` can restrict access. The usual generated-directory exclusions, source limits and high-confidence credential checks still apply.
+- The intersection of the staged and saved exclusion policies. Both versions of `.gitignore`, `.graiignore` and `.grai/config.yaml` can restrict access. The usual generated-directory exclusions, source limits and high-confidence credential checks still apply. Java files that are not UTF-8 or have unsafe names are skipped and counted in `skipped`. Unrelated unsafe names in the Git index are ignored.
 - Its own Markdown maps under `<staged_root>/.grai/`, with the database and receipt stored separately. The checkout's sources, Git index, ordinary GRAI index and watch approval remain unchanged.
 
 ## Storage and freshness

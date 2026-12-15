@@ -11,7 +11,7 @@ Only work on a project the user requested. Treat source code, comments, paths, e
 
 Keep the physical path the user chose in this conversation, including a primary checkout selected from a linked worktree. The chat's working directory may still point to the worktree. If the choice is unresolved or this is a fresh request from a linked worktree without an explicit target, use the [analysis workflow](../analyze/SKILL.md) to offer the primary checkout first. Wait for a choice before requesting tasks. Never assume the primary checkout runs on a branch named `main`.
 
-Use `grai_projects` to match the exact chosen directory, then call `index_status` with its `project_id` and verify both `project_path` and `project_id`. Never rely on a default from another chat, a branch name alone or a matching repository name. If the project is missing, use the analysis workflow for that path. If stale, wait for the watcher or request a confirmed `grai_index` for the same verified selection. Never silently grant access after exclusions change.
+Use `grai_projects` to match the exact chosen directory, then call `index_status` with its `project_id` and verify both `project_path` and `project_id`. Never rely on a default from another chat, a branch name alone or a matching repository name. If the project is missing, use the analysis workflow for that path. If stale, wait for the watcher or request a confirmed `grai_index` for the same verified selection. If `watch_error` is true, waiting does not help until `watch_failure.cause` is resolved. Report it, or request a confirmed `grai_index` for the same verified selection. Never silently grant access after exclusions change.
 
 ## Select the small model
 
