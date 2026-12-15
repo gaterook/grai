@@ -348,7 +348,10 @@ impl Trust {
                     ensure!(
                         m.is_file()
                             && m.nlink() == 1
-                            && m.uid() == rustix::process::getuid().as_raw(),
+                            && m.uid() == rustix::process::getuid().as_raw()
+                            // Group saves write into the log in place, so
+                            // refuse it here, before the pending receipt.
+                            && (name != BACKUP_LOG || m.mode() & 0o7777 == 0o600),
                         "Unsafe private database destination"
                     );
                 }
@@ -1643,5 +1646,31 @@ mod tests {
         ));
         assert_eq!(merged(&receipt)?.as_ref(), Some(&full));
         Ok(())
+    }
+
+    #[test]
+    fn destinations_refuse_a_widened_description_log_before_any_write() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let project = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        let root = Root::new(project.path())?;
+        let trust = Trust::in_home(&root, home.path())?;
+        let record = b"{}\n".to_vec();
+        trust.publish_data(b"db", &BackupWrite::Append { offset: 0, record }, None)?;
+        trust.check_destinations()?;
+        // Group saves append in place, so the publication check refuses the
+        // modes that the append refuses, before the pending receipt.
+        let log = home
+            .path()
+            .join(".grai/db")
+            .join(&trust.key)
+            .join(BACKUP_LOG);
+        for mode in [0o640, 0o644, 0o400] {
+            std::fs::set_permissions(&log, std::fs::Permissions::from_mode(mode))?;
+            let error = trust.check_destinations().err().context("Accepted")?;
+            assert_eq!(error.to_string(), "Unsafe private database destination");
+        }
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600))?;
+        trust.check_destinations()
     }
 }

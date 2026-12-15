@@ -543,7 +543,7 @@ enum Size implements Named { SMALL }
         self.assertTrue(status["stale"])
         self.assertNotIn("watch_failure", status)
 
-    def describe_next(self):
+    def describe_next(self, code=0):
         """Save one description through the CLI, as a host would, without a model."""
         page = self.run_cli("describe", "--limit", "1")
         task, = page["tasks"]
@@ -554,7 +554,9 @@ enum Size implements Named { SMALL }
                       host="codex", model="gpt-6-luna", confirm=True)
         r = subprocess.run([*self.args, "describe", "--submit"], input=json.dumps(packet), env=self.env,
                            capture_output=True, text=True, timeout=45)
-        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.returncode, code, r.stderr)
+        if code:
+            return r.stderr
         self.assertEqual(json.loads(r.stdout)["accepted"], 1)
 
     def test_a_group_save_drops_a_torn_description_record(self):
@@ -592,6 +594,26 @@ enum Size implements Named { SMALL }
         self.assertEqual(json.loads(state.read_text())["backup_v2"], pending["backup_v2"])
         database.unlink()
         self.run_cli("sync")
+        self.assertEqual(self.run_cli("status")["enrichment"]["completed"], 2)
+
+    def test_a_widened_description_log_stops_a_group_save_before_any_write(self):
+        database = Path(self.run_cli("index")["database_path"])
+        log = database.with_name("descriptions.log")
+        self.describe_next()
+        # A restore or a recursive chmod can widen the private log's mode.
+        log.chmod(0o640)
+        written = lambda: {p: p.read_bytes() for p in [*self.state.rglob("*"), *self.maps.rglob("*")]
+                           if p.is_file() and p.name != "progress.html"}
+        before = written()
+        error = self.describe_next(code=3)
+        # Refused before the pending receipt: no card, record or image changed.
+        after = written()
+        self.assertEqual(after.keys(), before.keys())
+        self.assertEqual([p.name for p in before if after[p] != before[p]], [])
+        self.assertIn("Unsafe private database destination", error)
+        self.assertEqual(self.run_cli("status")["enrichment"]["completed"], 1)
+        log.chmod(0o600)
+        self.describe_next()
         self.assertEqual(self.run_cli("status")["enrichment"]["completed"], 2)
 
 
