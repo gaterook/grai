@@ -154,7 +154,11 @@ class Updates(unittest.TestCase):
         self.assertIn("error", call("outline"))
         self.assertIsNone(call("grai_index", confirm=True)["previous"])
         self.assertFalse(self.card.exists())
-        self.assertFalse(self.run_cli("index")["watching"])
+        # A CLI refresh keeps the server's watch grant. Only unwatch revokes it.
+        report = self.run_cli("index")
+        self.assertEqual((report["watching"], report["watch_approved"]), (False, True))
+        self.assertTrue(call("index_status")["watching"])
+        self.assertTrue(self.run_cli("unwatch")["revoked"])
         self.assertFalse(call("index_status")["watching"])
 
     def test_exclusions_and_private_inputs(self):
