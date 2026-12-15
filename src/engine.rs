@@ -985,16 +985,17 @@ impl Engine {
             None
         };
         let behavior = ranking.as_ref().and_then(|r| r.behavior.as_ref());
-        let hits = if matches!(tool, "search" | "locate") && behavior.is_none() {
+        let code = tool == "search" || tool == "locate" && args["mode"] != "behavior";
+        let hits = if code {
             let q = args["query"].as_str().context("Expected query string")?;
             ensure!(q.chars().count() <= 4096, "Query too long");
             store.search(q, args)?
         } else {
             vec![]
         };
-        // Only code-mode locate scans literals. Cache its source image until the
+        // Code and auto locate scan literals. Cache their source image until the
         // next graph load. All get_source reads go through Root in this process.
-        if tool == "locate" && behavior.is_none() && !active.java_sources_loaded {
+        if tool == "locate" && code && !active.java_sources_loaded {
             let _: Value = self.worker()?.request(&LocateSources {
                 op: "sources",
                 files: &scan.files,

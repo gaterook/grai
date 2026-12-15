@@ -194,6 +194,14 @@ def navigate(call, project, cli_search):
     assert candidate["symbol"] == ADD and candidate["basis"] == "literal"
     assert candidate["map"] == f".grai/src/{CHECKOUT}.grai"
     assert any(link["symbol"] == RESERVE for link in candidate["dependencies"])
+    # Basket#buy calls the interface; Checkout#addOrder implements it.
+    buy, = [link for link in candidate["callers"] if link["symbol"] == BUY]
+    assert buy["binding"] == "possible_dispatch" and buy["declared_target"] == INTERFACE
+    test, = [link for link in candidate["tests"] if link["symbol"] == MAIN]
+    assert test["via"] == BUY and test["binding"] == "possible_dispatch"
+    add, = call("get_symbol", {"symbol": ADD})["results"]
+    assert any(n["direction"] == "in" and n["caller"] == BUY and n["binding"] == "possible_dispatch"
+               and n["declared_target"] == INTERFACE for n in add["neighbors"])
     fragment, = call("get_source", source_args(candidate))["results"]
     assert fragment["source"] == evidence(project, candidate)
     assert "order.quantity() > available" in fragment["source"]
@@ -350,6 +358,9 @@ def main():
                 assert trial(call) == baseline, "Top-three rankings changed across clean builds"
                 if threads == 5:
                     source, page = navigate(call, project, cli_search)
+                    text = subprocess.check_output([*command, "locate", "Insufficient stock", "--mode", "code",
+                                                    "--text"], **options, timeout=45)
+                    assert f"possible dispatch of {INTERFACE}" in text, text
                     revisions(call, project, cli, source, page)
         with session(command, options, watch=True) as call:
             assert call("grai_index", {"confirm": True})["watching"]

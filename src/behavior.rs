@@ -276,22 +276,66 @@ fn words(text: &str, language: &str) -> BTreeSet<String> {
             ) {
                 return None;
             }
-            let mut stem = word;
-            if word.len() > 4 && !word.ends_with("ss") {
-                stem = word.strip_suffix('s').unwrap_or(word);
-            }
-            if stem.len() > 5 {
-                stem = stem
-                    .strip_suffix("ing")
-                    .or_else(|| stem.strip_suffix("ed"))
-                    .unwrap_or(stem);
-            }
-            if stem.len() > 3 {
-                stem = stem.strip_suffix('e').unwrap_or(stem);
-            }
-            Some(stem.to_owned())
+            Some(stem(word))
         })
         .collect()
+}
+
+/// Reduce an English word so that its common inflections share one term:
+/// add, adds, added and adding all become add. Irregular forms stay apart.
+fn stem(word: &str) -> String {
+    let vowel = |text: &str| text.chars().any(|c| "aeiouy".contains(c));
+    let letters = |text: &str| text.chars().count();
+    // Plurals and the third person.
+    let mut stem = if let Some(rest) = word.strip_suffix("ies").filter(|r| letters(r) >= 2) {
+        format!("{rest}i")
+    } else if let Some(rest) = word.strip_suffix("sses") {
+        format!("{rest}ss")
+    } else {
+        match word.strip_suffix('s') {
+            Some(rest)
+                if letters(word) >= 3
+                    && !["ss", "us", "is"].iter().any(|end| word.ends_with(end))
+                    && vowel(rest) =>
+            {
+                rest.to_owned()
+            }
+            _ => word.to_owned(),
+        }
+    };
+    // Past tense and gerund. Words such as need and exceed keep their ending.
+    if let Some(rest) = stem.strip_suffix("ied").filter(|r| letters(r) >= 2) {
+        stem = format!("{rest}i");
+    } else if !stem.ends_with("eed")
+        && let Some(rest) = stem
+            .strip_suffix("ing")
+            .or_else(|| stem.strip_suffix("ed"))
+            .filter(|r| letters(r) >= 2 && vowel(r))
+    {
+        let doubled = ["bb", "dd", "gg", "mm", "nn", "pp", "rr", "tt"]
+            .iter()
+            .any(|pair| rest.ends_with(pair));
+        stem = if doubled && letters(rest) > 3 {
+            rest[..rest.len() - 1].to_owned()
+        } else {
+            rest.to_owned()
+        };
+    }
+    // Endings: reserve and reserv, verify and verifi, cancell and cancel.
+    let size = letters(&stem);
+    let before_y = stem
+        .strip_suffix('y')
+        .and_then(|rest| rest.chars().last())
+        .is_some_and(|c| c.is_alphabetic() && !"aeiouy".contains(c));
+    if size >= 3 && stem.ends_with('e') {
+        stem.pop();
+    } else if size >= 3 && before_y {
+        stem.pop();
+        stem.push('i');
+    } else if size >= 7 && stem.ends_with("ll") {
+        stem.pop();
+    }
+    stem
 }
 
 impl Index {
@@ -602,6 +646,10 @@ impl Index {
     }
 }
 
+/// Extra ranked rows for the worker. It drops hits that fail grounding or
+/// share an edit point with an earlier hit, and refills the page from these.
+const GROUNDING_SPARE: usize = 5;
+
 pub(crate) struct Ranking {
     pub behavior: Option<Value>,
     pub fallback: Option<&'static str>,
@@ -650,7 +698,12 @@ pub(crate) fn query(
     for phrase in phrases {
         unavailable |= index.score(phrase, &scan.language, &mut scores, &mut seen);
     }
-    let (matches, results) = index.rank(&store.current, args, &scores, limit as usize);
+    let (matches, results) = index.rank(
+        &store.current,
+        args,
+        &scores,
+        limit as usize + GROUNDING_SPARE,
+    );
     let mut limitations = Vec::new();
     if index.coverage["pending"].as_u64().is_some_and(|n| n > 0) {
         limitations.push("partial_description_coverage");
@@ -688,4 +741,68 @@ pub(crate) fn query(
         fallback: None,
         freshness,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn terms(text: &str) -> Vec<String> {
+        words(text, "en").into_iter().collect()
+    }
+
+    #[test]
+    fn english_inflections_share_one_term() {
+        for (term, family) in [
+            ("add", "add adds added adding"),
+            ("get", "get gets getting"),
+            ("set", "set setting"),
+            ("log", "log logged logging"),
+            ("run", "run running"),
+            ("us", "use uses used using"),
+            ("key", "key keys"),
+            ("id", "id ids"),
+            ("verifi", "verify verifies verified verifying"),
+            ("appli", "apply applies applied"),
+            ("queri", "query queries"),
+            ("tri", "try tries tried trying"),
+            ("reserv", "reserve reserves reserved reserving"),
+            ("pass", "pass passes passed"),
+            ("match", "match matches matched matching"),
+            ("status", "status statuses"),
+            ("exceed", "exceed exceeds exceeded exceeding"),
+            ("submit", "submit submits submitted"),
+            ("cancel", "cancel cancels cancelled canceled"),
+        ] {
+            for word in family.split(' ') {
+                assert_eq!(terms(word), [term], "{word}");
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_words_stay_apart() {
+        assert_eq!(terms("ad"), ["ad"]);
+        assert_eq!(terms("add"), ["add"]);
+        for word in ["string", "bring", "thing", "need", "status", "analysis"] {
+            assert_eq!(terms(word), [word], "{word}");
+        }
+        assert_eq!(
+            words("Adds added", "de").into_iter().collect::<Vec<_>>(),
+            ["added", "adds"]
+        );
+    }
+
+    #[test]
+    fn imperative_and_third_person_openings_agree() {
+        assert_eq!(opening("add item to cart", "en").as_deref(), Some("add"));
+        assert_eq!(
+            opening("add item to cart", "en"),
+            opening("Adds the item to the cart.", "en")
+        );
+        assert_eq!(
+            opening("verify the signature", "en"),
+            opening("Verifies the signature.", "en")
+        );
+    }
 }

@@ -309,6 +309,16 @@ final class QueryGraph {
     /** Type and override dependencies are static relationships, never execution steps.
      * Only the declaring symbol's span is available for these facts. */
     void dependents(Symbol dependency, Budget budget, Predicate<Edge> visitor) {
+        // Code in an initializer block or an anonymous class runs for whoever
+        // initializes or creates its type, so impact continues from that type.
+        Symbol container = container(dependency);
+        if (container != null) {
+            if (!budget.take()) return;
+            Site contains = new Site(container.id(), dependency.id(), dependency.name(), "CONTAINS", "resolved",
+                    dependency.startLine(), dependency.startByte(), dependency.endByte(), "declaration", "",
+                    List.of(dependency.id()));
+            if (!visitor.test(new Edge(container, contains, dependency, false))) return;
+        }
         // Prefer an explanatory hierarchy edge over the redundant USES_TYPE
         // fact that javac emits at the same declaration.
         for (Relation r : relations.getOrDefault(dependency.id(), List.of())) {
@@ -320,6 +330,14 @@ final class QueryGraph {
             if (!visitor.test(new Edge(child, relation, dependency, false))) return;
         }
         walk(dependency, true, true, budget, visitor);
+    }
+
+    /** The type of an initializer block, or the anonymous class that declares a member. */
+    private Symbol container(Symbol member) {
+        Symbol parent = symbols.get(member.parent());
+        if (parent == null || !parent.kind().equals("type")) return null;
+        if (member.name().equals("<clinit>") || member.name().equals("<initializer>")) return parent;
+        return parent.name().startsWith("<anonymous>") ? parent : null;
     }
 
     private Set<String> overrideFamily(String id, boolean parents, boolean expand, Budget budget) {

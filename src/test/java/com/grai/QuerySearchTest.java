@@ -75,4 +75,34 @@ class QuerySearchTest {
         assertEquals(2, rows.size());
         assertNotEquals(rows.get(0).getAsJsonObject().get("id"), rows.get(1).getAsJsonObject().get("id"));
     }
+
+    @Test void shortTermsMatchWholeIdentifierParts() throws Exception {
+        assertTrue(QuerySearch.Parts.of("getUserId").has("userid"));
+        assertTrue(QuerySearch.Parts.of("reserveItems").has("reserve"));
+        assertTrue(QuerySearch.Parts.of("ids").has("id"));
+        assertTrue(QuerySearch.Parts.of("user_id").has("id"));
+        assertTrue(QuerySearch.Parts.of("FileIO").has("io"));
+        assertFalse(QuerySearch.Parts.of("validate").has("id"));
+        assertFalse(QuerySearch.Parts.of("FileConfiguration").has("io"));
+        var parts = QueriesTest.snapshot("parts", List.of(
+                QueriesTest.source("src/User.java", "class User { long id; long getId() { return id; } }"),
+                QueriesTest.source("src/UserValidator.java", "class UserValidator { boolean validate() { return true; } }"),
+                QueriesTest.source("src/FileIO.java", "class FileIO { void read() {} }"),
+                QueriesTest.source("src/FileConfiguration.java", "class FileConfiguration {}")));
+        var queries = new Queries(parts, null, null, (q, limit) -> List.of());
+        var user = names(queries, "user id", "type", "method", "field");
+        assertEquals(List.of("User#id", "User#getId()"), user);
+        var id = names(queries, "id", "method");
+        assertTrue(id.contains("User#getId()") && id.stream().noneMatch(s -> s.contains("validate")), id::toString);
+        assertEquals(List.of("FileIO"), names(queries, "file io", "type"));
+    }
+
+    private static List<String> names(Queries queries, String query, String... kinds) throws IOException {
+        var args = new JsonObject();
+        args.addProperty("query", query);
+        args.add("kinds", new JsonArray());
+        for (String kind : kinds) args.getAsJsonArray("kinds").add(kind);
+        return queries.run("search", args).getAsJsonArray("results").asList().stream()
+                .map(row -> row.getAsJsonObject().get("symbol").getAsString()).toList();
+    }
 }

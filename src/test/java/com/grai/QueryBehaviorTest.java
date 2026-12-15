@@ -104,8 +104,8 @@ final class QueryBehaviorTest {
         assertEquals(1, limited.getAsJsonArray("results").size());
     }
 
-    @Test void autoGroundsTheMatchedCallAndAllowsContextOutsideTheAnchorPrefix() throws IOException {
-        var args = json("{'query':'reserve before billing','path_prefix':'src/shop/','include_tests':false}");
+    @Test void behaviorGroundsTheMatchedCallAndAllowsContextOutsideTheAnchorPrefix() throws IOException {
+        var args = json("{'query':'reserve before billing','mode':'behavior','path_prefix':'src/shop/','include_tests':false}");
         var response = queries.run("locate", args, ranked(rationale()));
         assertEquals("behavior", response.get("strategy").getAsString());
         var row = response.getAsJsonArray("results").get(0).getAsJsonObject();

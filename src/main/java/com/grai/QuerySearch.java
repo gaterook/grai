@@ -10,6 +10,7 @@ import com.grai.QueryGraph.Edge;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -49,13 +50,44 @@ final class QuerySearch {
 
     private static String fold(String text) { return text.toLowerCase(Locale.ROOT); }
 
+    /** Shorter terms must equal an identifier part, and shorter queries never match inside a word. */
+    static final int PARTIAL = 3;
+
+    /** The folded identifier parts of a text, joined, with every offset where a part starts or ends. */
+    record Parts(String joined, BitSet bounds) {
+        static Parts of(String text) {
+            var joined = new StringBuilder();
+            var bounds = new BitSet();
+            for (String part : SEPARATOR.split(text)) {
+                if (part.isEmpty()) continue;
+                bounds.set(joined.length());
+                joined.append(fold(part));
+                bounds.set(joined.length());
+            }
+            return new Parts(joined.toString(), bounds);
+        }
+
+        /** True when a part starts with term. A short term must also end the part or precede its final s. */
+        boolean has(String term) {
+            if (term.isEmpty()) return false;
+            for (int i = joined.indexOf(term); i >= 0; i = joined.indexOf(term, i + 1)) {
+                if (!bounds.get(i)) continue;
+                int end = i + term.length();
+                if (term.length() >= PARTIAL || bounds.get(end)
+                        || end < joined.length() && joined.charAt(end) == 's' && bounds.get(end + 1)) return true;
+            }
+            return false;
+        }
+    }
+
     private record Hit(Symbol symbol, String kind, String label, Edge call, int priority,
                        String basis, int ftsRank) {}
 
+    /** Fields keep their case so that camelCase boundaries survive. The substring test is a cheap filter. */
     private static boolean covered(List<String> terms, String... fields) {
         outer: for (String term : terms) {
             for (String field : fields) {
-                if (field.contains(term)) continue outer;
+                if (fold(field).contains(term) && Parts.of(field).has(term)) continue outer;
             }
             return false;
         }
@@ -96,29 +128,30 @@ final class QuerySearch {
         }
         if (lower.startsWith(query)) return new Hit(symbol, kind, label, call, 4, "prefix", fts);
         String signature = declaration ? fold(label) : lower;
-        if (lower.contains(query) || signature.contains(query)) {
+        boolean words = query.length() >= PARTIAL;
+        if (words && (lower.contains(query) || signature.contains(query))) {
             return new Hit(symbol, kind, label, call, 3, "substring", fts);
         }
         if (declaration && initials(name, raw)) {
             return new Hit(symbol, kind, label, call, 5, "initials", fts);
         }
         boolean compound = terms.size() > 1;
-        if (!terms.isEmpty() && covered(terms, lower)) {
+        if (!terms.isEmpty() && covered(terms, name)) {
             return new Hit(symbol, kind, label, call, endsWithTerms(name, terms) ? 5 : 3, "identifier_parts", fts);
         }
-        if (compound && declaration && covered(terms, signature)) {
+        if (compound && declaration && covered(terms, label)) {
             int params = label.indexOf('(');
             boolean qualified = endsWithTerms(params < 0 ? label : label.substring(0, params), terms);
             return new Hit(symbol, kind, label, call, qualified ? 5 : 2, "signature_parts", fts);
         }
-        String file = declaration ? fold(symbol.file()) : "";
-        String summary = declaration && symbol.summary() != null ? fold(symbol.summary()) : "";
-        if (file.contains(query) || summary.contains(query)
-                || compound && covered(terms, signature, file, summary)) {
+        String file = declaration ? symbol.file() : "";
+        String summary = declaration && symbol.summary() != null ? symbol.summary() : "";
+        if (words && (fold(file).contains(query) || fold(summary).contains(query))
+                || compound && covered(terms, label, file, summary)) {
             return new Hit(symbol, kind, label, call, 1, "path_or_summary", fts);
         }
-        if (derived != null && (fold(derived).contains(query)
-                || compound && covered(terms, signature, file, summary, fold(derived)))) {
+        if (derived != null && (words && fold(derived).contains(query)
+                || compound && covered(terms, label, file, summary, derived))) {
             String basis = call == null ? "derived_summary" : "derived_rationale";
             return new Hit(symbol, kind, label, call, 1, basis, fts);
         }
@@ -204,7 +237,7 @@ final class QuerySearch {
             } else {
                 row = graph.symbol(hit.symbol());
                 if (in.bool("include_neighbors", false)) {
-                    row.add("neighbors", Queries.neighbors(graph, hit.symbol(), out, 3, allowed));
+                    row.add("neighbors", Queries.neighbors(graph, hit.symbol(), out, 3, allowed, false));
                 }
             }
             row.addProperty("basis", hit.basis());

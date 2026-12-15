@@ -14,6 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.PriorityQueue;
@@ -21,8 +22,13 @@ import java.util.Set;
 
 /** Find a small set of possible edit points. Only source-backed declarations can be anchors. */
 final class QueryLocate {
+    // The function words of the description normalizer in behavior.rs, except by and from, which
+    // name identifier parts such as findById and fromJson. Not is prose here: a literal that
+    // contains the whole query, such as "Order not found", still matches.
     private static final Set<String> FILLER = Set.of("a", "an", "the", "of", "for", "in", "to", "and", "or", "is",
-            "how", "where", "do", "i", "should", "can", "we", "please", "find", "would", "with", "this");
+            "how", "where", "do", "i", "should", "can", "we", "please", "find", "would", "with", "this",
+            "on", "at", "it", "are", "does", "when", "what", "which", "that", "not", "if", "be", "been", "was",
+            "will", "has", "have", "there", "they", "them", "their", "its", "already", "someone", "else", "s");
     private final String raw;
     private final String query;
     private final List<String> terms;
@@ -38,18 +44,25 @@ final class QueryLocate {
 
     private static String fold(String value) { return value.toLowerCase(Locale.ROOT); }
 
-    /** Count a term only once across overlapping evidence such as a type name and its file name. */
-    private int mask(String lower) {
+    /** Count a term only once across overlapping evidence such as a type name and its file name.
+     * Text keeps its case: a term must start an identifier part or a word, as in search. */
+    private int mask(String text) {
+        String lower = fold(text);
+        QuerySearch.Parts parts = null;
         int bits = 0;
         for (int i = 0; i < terms.size(); i++) {
-            if (lower.contains(terms.get(i))) bits |= 1 << i;
+            if (!lower.contains(terms.get(i))) continue;
+            if (parts == null) parts = QuerySearch.Parts.of(text);
+            if (parts.has(terms.get(i))) bits |= 1 << i;
         }
         return bits;
     }
 
-    private record Hit(Symbol symbol, int score, int ftsRank, boolean strong, List<String> signals) {}
+    private record Hit(Symbol symbol, int score, int ftsRank, boolean strong, List<String> signals, boolean exact) {}
     private static final Comparator<Hit> BEST = Comparator.comparingInt(Hit::score).reversed()
             .thenComparingInt(Hit::ftsRank).thenComparing(Hit::symbol, QueryGraph.ORDER);
+    /** The best hits in order, all matching candidates, the exact ones among them, and whether any is strong. */
+    private record Found(List<Hit> top, int matches, int exact, boolean strong) {}
 
     static void run(QueryGraph graph, QueryInput in, Reply out, Reader reader, Search search, JsonObject behavior) {
         String mode = in.str("mode", "auto");
@@ -58,10 +71,14 @@ final class QueryLocate {
         String path = in.str("path_prefix", "");
         String prefix = path.isEmpty() ? "" : QuerySearch.path(path);
         out.limitations.add("static_relationships_only");
-        if (mode.equals("behavior") || behavior != null && !mode.equals("code")) {
+        if (mode.equals("behavior")) {
             // No identifier, file content or lexical index can add candidates to this branch.
             out.value.addProperty("strategy", "behavior");
             QueryBehavior.locate(graph, out, behavior, prefix, tests, limit);
+            return;
+        }
+        if (behavior != null && !mode.equals("code")) {
+            new QueryLocate(in.str("query", "")).auto(graph, out, reader, search, behavior, prefix, tests, limit);
             return;
         }
         out.value.addProperty("strategy", "code");
@@ -69,6 +86,72 @@ final class QueryLocate {
     }
 
     private void locate(QueryGraph graph, Reply out, Reader reader, Search search, String prefix, boolean tests, int limit) {
+        Found found = find(graph, out, reader, search, prefix, tests, limit);
+        if (!found.strong() && found.matches() > 0) out.limitations.add("partial_intent_match");
+        out.value.addProperty("matches", found.matches());
+        out.truncated = found.matches() > limit;
+        var listed = new HashSet<String>();
+        for (Hit hit : found.top()) render(graph, out, hit, tests, limit, listed);
+    }
+
+    /** Exact code matches come first and descriptions next. While descriptions cover only part of
+     * the project, strong code matches fill the page. Without a usable description, as in code mode. */
+    private void auto(QueryGraph graph, Reply out, Reader reader, Search search, JsonObject ranking,
+                      String prefix, boolean tests, int limit) {
+        Found code = find(graph, out, reader, search, prefix, tests, 2 * limit);
+        var listed = new HashSet<String>();
+        for (Hit hit : code.top()) {
+            if (hit.exact() && out.rows.size() < limit) render(graph, out, hit, tests, limit, listed);
+        }
+        int exact = out.rows.size();
+        QueryBehavior.Grounded grounded = QueryBehavior.ground(graph, out, ranking, prefix, tests, limit, listed);
+        long matches = code.exact() + grounded.matches();
+        // A page of exact matches leaves no room to check any description.
+        if (grounded.valid() == 0 && exact < limit) {
+            out.limitations.add("no_behavior_match");
+            if (!code.strong() && code.matches() > 0) out.limitations.add("partial_intent_match");
+            for (Hit hit : code.top()) {
+                if (!hit.exact() && out.rows.size() < limit) render(graph, out, hit, tests, limit, listed);
+            }
+            matches = code.matches();
+        } else if (QueryBehavior.partial(ranking) && code.strong()) {
+            var extra = new ArrayList<Hit>();
+            int repeated = 0;
+            for (Hit hit : code.top()) {
+                if (hit.exact()) continue;
+                if (listed.contains(hit.symbol().id())) repeated++;
+                else extra.add(hit);
+            }
+            // Count each edit point once, even when a description row already lists it.
+            matches += code.matches() - code.exact() - repeated;
+            if (!extra.isEmpty() && out.rows.size() >= limit && out.rows.size() - exact >= 2) {
+                listed.remove(out.rows.remove(out.rows.size() - 1).getAsJsonObject().get("id").getAsString());
+            }
+            for (Hit hit : extra) {
+                if (out.rows.size() < limit) render(graph, out, hit, tests, limit, listed);
+            }
+        }
+        boolean described = false, coded = false;
+        for (var row : out.rows) {
+            if (row.getAsJsonObject().has("match_text")) described = true;
+            else coded = true;
+        }
+        out.value.addProperty("strategy", described && coded ? "mixed" : described ? "behavior" : "code");
+        out.value.addProperty("matches", matches);
+        out.truncated = matches > out.rows.size();
+    }
+
+    private void render(QueryGraph graph, Reply out, Hit hit, boolean tests, int limit, Set<String> listed) {
+        var row = anchor(graph, hit.symbol(), out.rows.size() + 1);
+        row.addProperty("basis", hit.signals().getFirst());
+        JsonArray signals = new JsonArray();
+        hit.signals().forEach(signals::add);
+        row.add("signals", signals);
+        context(graph, hit.symbol(), out, tests, row, null);
+        if (out.add(row, limit)) listed.add(hit.symbol().id());
+    }
+
+    private Found find(QueryGraph graph, Reply out, Reader reader, Search search, String prefix, boolean tests, int keep) {
         var ranks = new HashMap<String, Integer>();
         if (search != null) {
             try {
@@ -82,11 +165,11 @@ final class QueryLocate {
         // Only the unique, resolved sites validated by QueryGraph can contribute a rationale.
         var reasons = new HashMap<String, Integer>();
         graph.forEachRationale((site, text) -> {
-            int found = mask(fold(text));
+            int found = mask(text);
             if (found != 0) reasons.merge(site.owner(), found, (a, b) -> a | b);
         });
-        var top = new PriorityQueue<>(limit, BEST.reversed());
-        int matches = 0;
+        var top = new PriorityQueue<>(keep, BEST.reversed());
+        int matches = 0, exact = 0;
         boolean strong = false;
         boolean filename = query.endsWith(".java") && graph.snapshot.hashes().keySet().stream()
                 .anyMatch(file -> fold(file).equals(query) || fold(file).endsWith("/" + query));
@@ -101,12 +184,13 @@ final class QueryLocate {
                     || !(fold(s.file()).equals(query) || fold(s.file()).endsWith("/" + query)))) continue;
             if (!s.file().equals(last)) {
                 last = s.file();
-                file = mask(fold(last));
+                file = mask(last);
                 if (!filename) bytes = verified(graph, reader, last, out);
             }
+            boolean named = filename && (fold(s.file()).endsWith("/" + fold(s.name()) + ".java")
+                    || s.file().equalsIgnoreCase(s.name() + ".java"));
             var hit = filename
-                    ? new Hit(s, fold(s.file()).endsWith("/" + fold(s.name()) + ".java")
-                            || s.file().equalsIgnoreCase(s.name() + ".java") ? 1 : 0, 0, true, List.of("file"))
+                    ? new Hit(s, named ? 1 : 0, 0, true, List.of("file"), named)
                     : match(graph, s, file, bytes, ranks.getOrDefault(s.id(), Integer.MAX_VALUE),
                             reasons.getOrDefault(s.id(), 0));
             if (hit == null || strong && !hit.strong()) continue;
@@ -117,22 +201,11 @@ final class QueryLocate {
                 matches = 0;
             }
             matches++;
+            if (hit.exact()) exact++;
             top.add(hit);
-            if (top.size() > limit) top.remove();
+            if (top.size() > keep) top.remove();
         }
-        if (!strong && matches > 0) out.limitations.add("partial_intent_match");
-        out.value.addProperty("matches", matches);
-        out.truncated = matches > limit;
-        int rank = 0;
-        for (Hit hit : top.stream().sorted(BEST).toList()) {
-            var row = anchor(graph, hit.symbol(), ++rank);
-            row.addProperty("basis", hit.signals().getFirst());
-            JsonArray signals = new JsonArray();
-            hit.signals().forEach(signals::add);
-            row.add("signals", signals);
-            context(graph, hit.symbol(), out, tests, row, null);
-            out.add(row, limit);
-        }
+        return new Found(top.stream().sorted(BEST).toList(), matches, exact, strong);
     }
 
     static JsonObject anchor(QueryGraph graph, Symbol s, int rank) {
@@ -148,7 +221,20 @@ final class QueryLocate {
     }
 
     static boolean editable(Symbol s) {
-        return !s.name().startsWith("<") && (s.summary() == null || !s.summary().startsWith("Synthetic record accessor."));
+        return (!s.name().startsWith("<") || initializer(s))
+                && (s.summary() == null || !s.summary().startsWith("Synthetic record accessor."));
+    }
+
+    /** An initializer block of a named type. A double-brace initializer belongs to the declaration that creates it. */
+    static boolean initializer(Symbol s) {
+        return s.kind().equals("method") && (s.name().equals("<clinit>") || s.name().equals("<initializer>"))
+                && !s.signature().contains("<anonymous>@");
+    }
+
+    /** The nearest editable declaration that is or contains s, such as the method that creates an anonymous class. */
+    static Symbol anchorOf(QueryGraph graph, Symbol s) {
+        while (s != null && !editable(s)) s = graph.symbols.get(s.parent());
+        return s;
     }
 
     private static byte[] verified(QueryGraph graph, Reader reader, String file, Reply out) {
@@ -169,11 +255,11 @@ final class QueryLocate {
     private Hit match(QueryGraph graph, Symbol s, int file, byte[] bytes, int fts, int rationale) {
         boolean signature = s.signature().equals(raw) || s.id().equals(raw);
         boolean identifier = s.name().equalsIgnoreCase(raw) || QueryGraph.alias(s, raw);
-        int name = mask(fold(s.name()));
+        int name = mask(s.name());
         Symbol parent = graph.symbols.get(s.parent());
-        int owner = parent == null ? 0 : mask(fold(parent.name()));
+        int owner = parent == null ? 0 : mask(parent.name());
         Description d = graph.snapshot.description(s.id());
-        int summary = d == null ? 0 : mask(fold(d.summary()));
+        int summary = d == null ? 0 : mask(d.summary());
         int literals = bytes == null ? 0 : literals(graph, s, bytes);
         boolean exactLiteral = (literals & EXACT) != 0;
         boolean literalPhrase = (literals & PHRASE) != 0;
@@ -205,7 +291,8 @@ final class QueryLocate {
         if (s.test() && !testIntent) score -= signature || identifier ? 35 : 15000;
         if (s.kind().equals("method") && (name | literals | summary | rationale) != 0) score += 4;
         if (s.kind().equals("type") && name != 0) score += 6;
-        return new Hit(s, score, fts, strong, signals);
+        boolean exact = signature || identifier || exactLiteral && (!s.test() || testIntent);
+        return new Hit(s, score, fts, strong, signals, exact);
     }
 
     private static final int EXACT = 1 << 30;
@@ -241,10 +328,11 @@ final class QueryLocate {
                         i += 2;
                     } else if (bytes[i] == c && (!block || i + 2 < end && bytes[i + 1] == c && bytes[i + 2] == c)) {
                         if (c == '"') {
-                            String value = fold(new String(bytes, from, i - from, StandardCharsets.UTF_8));
-                            found |= mask(value);
+                            String text = new String(bytes, from, i - from, StandardCharsets.UTF_8);
+                            String value = fold(text);
+                            found |= mask(text);
                             if (value.equals(query)) found |= EXACT | PHRASE;
-                            else if (value.contains(query)) found |= PHRASE;
+                            else if (phrase(value)) found |= PHRASE;
                         }
                         i += block ? 3 : 1;
                         break;
@@ -253,6 +341,15 @@ final class QueryLocate {
             }
         }
         return found;
+    }
+
+    /** The whole query, at least three characters long, starts a word of the literal. */
+    private boolean phrase(String value) {
+        if (query.length() < QuerySearch.PARTIAL) return false;
+        for (int i = value.indexOf(query); i >= 0; i = value.indexOf(query, i + 1)) {
+            if (i == 0 || !Character.isLetterOrDigit(value.charAt(i - 1))) return true;
+        }
+        return false;
     }
 
     private record Link(Symbol symbol, Edge edge, Link via, int priority) {
@@ -271,11 +368,15 @@ final class QueryLocate {
         var dependencies = new ArrayList<Link>();
         var references = new ArrayList<Link>();
         if (match != null) dependencies.add(new Link(match.target(), match, null, Integer.MAX_VALUE));
-        collect(graph, s, out, tests, true, callers, references, null);
-        collect(graph, s, out, tests, false, dependencies, references, null);
+        collect(graph, s, out, tests, true, callers, references, null, false);
+        collect(graph, s, out, tests, false, dependencies, references, null, false);
+        // Callers of an overridden declaration may reach this implementation. They rank below direct links.
+        if (callers.size() < 2 || tests && references.size() < 2) {
+            collect(graph, s, out, tests, true, callers, references, null, true);
+        }
         if (tests && references.size() < 2) {
             for (Link caller : callers) {
-                collect(graph, caller.symbol(), out, true, true, null, references, caller);
+                collect(graph, caller.symbol(), out, true, true, null, references, caller, false);
             }
         }
         row.add("callers", links(graph, callers));
@@ -284,9 +385,11 @@ final class QueryLocate {
     }
 
     private void collect(QueryGraph graph, Symbol symbol, Reply out, boolean tests, boolean incoming,
-                         List<Link> code, List<Link> references, Link via) {
+                         List<Link> code, List<Link> references, Link via, boolean dispatch) {
         int[] visited = {0};
-        graph.walk(symbol, incoming, false, out.budget, edge -> {
+        graph.walk(symbol, incoming, dispatch, out.budget, edge -> {
+            // The direct pass has already seen every edge that is not a possible dispatch.
+            if (dispatch && !edge.possible()) return true;
             if (++visited[0] > 256) {
                 out.limitations.add("locate_context_limit");
                 return false;
@@ -299,8 +402,10 @@ final class QueryLocate {
             String reason = graph.rationale(edge);
             boolean resolved = edge.site().resolution().equals("resolved")
                     && (via == null || via.resolution().equals("resolved"));
-            int priority = (via == null ? 100 : 0) + (resolved ? 50 : 0)
-                    + Integer.bitCount(mask(fold(other.name()))) + (reason == null ? 0 : 1 + Integer.bitCount(mask(fold(reason))));
+            // A possible link never displaces a direct one at the same distance.
+            boolean possible = edge.possible() || via != null && via.edge().possible();
+            int priority = (via == null ? 100 : 0) + (resolved ? 50 : 0) - (possible ? 150 : 0)
+                    + Integer.bitCount(mask(other.name())) + (reason == null ? 0 : 1 + Integer.bitCount(mask(reason)));
             var link = new Link(other, edge, via, priority);
             for (int i = 0; i < group.size(); i++) {
                 Link existing = group.get(i);
@@ -329,6 +434,13 @@ final class QueryLocate {
             if (link.via() != null) row.addProperty("via", link.via().symbol().signature());
             String rationale = graph.rationale(link.edge());
             if (rationale != null) row.addProperty("derived_rationale", rationale);
+            Edge possible = link.edge().possible() ? link.edge()
+                    : link.via() != null && link.via().edge().possible() ? link.via().edge() : null;
+            if (possible != null) {
+                row.addProperty("binding", "possible_dispatch");
+                Symbol declared = graph.symbols.get(possible.site().target());
+                if (declared != null) row.addProperty("declared_target", declared.signature());
+            }
             array.add(row);
         }
         return array;
