@@ -287,6 +287,85 @@ class FileWorkers(unittest.TestCase):
             path.write_text("package demo; class Other {}\n")
             call("grai_tasks", assignment=token, part=3, reject=True)
 
+    def test_unrelated_edit_keeps_watching_file_workers_running(self):
+        with self.server(watch=True) as call:
+            page = self.dispatch(call, workers=2)
+            tokens = {}
+            for group in page["assignments"]:
+                reply = call("grai_tasks", assignment=group["assignment"])
+                tokens[reply["file_context"]["file"]] = group["assignment"]
+            reply = self.read(call, tokens[enrichment.FILE])
+            # Save at once, before the watcher's next poll.
+            (self.root / "src/Other.java").write_text("package demo; class Other { int one() { return 1; } }\n")
+            self.save(call, tokens[enrichment.FILE], reply)
+            self.save(call, tokens[EXTRA], self.read(call, tokens[EXTRA]))
+            status = call("index_status")
+            self.assertEqual((status["stale"], status["enrichment"]["pending"]), (False, 2))
+            assigned = page["assigned"]
+            self.assertEqual(status["worker_run"], dict(assigned=assigned, saved=assigned, released=0,
+                                                        queued_groups=0, remaining_groups=0, expired=False))
+
+    def test_editing_a_files_own_source_releases_only_its_chain(self):
+        path = self.root / EXTRA
+        with self.server(watch=True) as call:
+            page = self.dispatch(call, workers=2)
+            packets = {}
+            for group in page["assignments"]:
+                reply = self.read(call, group["assignment"])
+                packets[reply["file_context"]["file"]] = group["assignment"], reply
+            path.write_text(path.read_text().replace("void run() {}", "void run() {} void stop() {}"))
+            token, reply = packets[EXTRA]
+            items = [direct.draft(task) for task in reply["tasks"]]
+            released = call("grai_submit", assignment=token, confirm=True, items=items)
+            self.assertEqual((released["released"], released["saved"], released["accepted"]), (True, 0, 0))
+            self.assertEqual(released["worker_result"], "worker_saved: 0, worker_accepted: 0")
+            self.assertNotIn("next_assignment", released)
+            self.assertEqual(call("grai_tasks", assignment=token), released)
+            self.assertEqual(call("grai_submit", assignment=token, confirm=True, items=items), released)
+            self.save(call, *packets[enrichment.FILE])
+            run = call("index_status")["worker_run"]
+            self.assertEqual((run["released"], run["saved"], run["remaining_groups"]), (2, 4, 0))
+            self.assertNotIn(enrichment.SUMMARY, (self.root / f".grai/src/{EXTRA}.grai").read_text())
+            again = self.dispatch(call, file=EXTRA)
+            group, = again["assignments"]
+            reply = self.read(call, group["assignment"])
+            self.assertCountEqual([t["signature"] for t in reply["tasks"]],
+                                  ["demo.Extra", "demo.Extra#run()", "demo.Extra#stop()"])
+            self.save(call, group["assignment"], reply)
+
+    def test_an_edit_between_part_reads_releases_the_window(self):
+        path = self.root / EXTRA
+        path.write_text("package demo; class Extra {\n" + "\n" * 6000 + "}\n")
+        with self.server(watch=True) as call:
+            group, = self.dispatch(call, file=EXTRA)["assignments"]
+            token = group["assignment"]
+            first = self.read(call, token)
+            self.assertEqual((first["tasks"], first["next_part"]), ([], 2))
+            path.write_text("package demo; class Extra {\n" + "\n" * 6000 + "void stop() {}\n}\n")
+            released = call("grai_tasks", assignment=token, part=2)
+            self.assertTrue(released["released"])
+            self.assertNotIn("file_context", released)
+            self.assertEqual(call("grai_tasks", assignment=token, part=3), released)
+            run = call("index_status")["worker_run"]
+            self.assertEqual((run["assigned"], run["saved"], run["released"], run["remaining_groups"]), (1, 0, 1, 0))
+
+    def test_changed_callee_requests_a_rewrite_of_listed_refs(self):
+        (self.root / EXTRA).write_text("package demo; class Extra { int run() { return new Invoice().rate(); } }\n")
+        with self.server(watch=True) as call:
+            group, = self.dispatch(call, file=EXTRA)["assignments"]
+            token = group["assignment"]
+            reply = self.read(call, token)
+            caller, = [task for task in reply["tasks"] if task["signature"] == "demo.Extra#run()"]
+            self.assertIn(enrichment.RATE, [link["target"] for link in caller["links"]])
+            self.source.write_text(enrichment.SOURCE.replace("return 12;", "return 13;"))
+            items = [direct.draft(task) for task in reply["tasks"]]
+            changed = call("grai_submit", assignment=token, confirm=True, items=items, reject=True)
+            self.assertEqual((changed["error"], changed["refs"], changed["part"]),
+                             ("evidence_changed", [caller["ref"]], 1))
+            again = self.read(call, token, part=1)
+            self.assertEqual([t["ref"] for t in again["tasks"]], [t["ref"] for t in reply["tasks"]])
+            self.save(call, token, again)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

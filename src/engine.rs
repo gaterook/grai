@@ -276,6 +276,32 @@ impl Engine {
         }
         Ok(())
     }
+    /// Revokes the stored watch approval. Connected servers stop automatic
+    /// refreshes and outstanding worker saves until a new approved selection.
+    /// A checkout without a receipt is never locked or written.
+    pub fn unwatch(&self) -> Result<Value> {
+        let mut revoked = false;
+        if self.trust.interrupted()? || self.trust.load()?.is_some_and(|r| r.watch) {
+            let _lock = self.root.lock()?;
+            let r = self.trust.recover(&self.root, false)?;
+            if r.watch {
+                self.trust.save(&Receipt { watch: false, ..r })?;
+                revoked = true;
+            }
+        }
+        Ok(json!({"watching":false,"watch_approved":false,"revoked":revoked}))
+    }
+    /// The one refresh entry point of the watcher and of worker requests
+    /// that find stale source.
+    fn refresh(&mut self) -> Result<()> {
+        self.index(false, false)?;
+        self.forget();
+        Ok(())
+    }
+    /// Whether this process refreshes the receipt's checkout by itself.
+    fn refreshes(&self, r: &Receipt) -> bool {
+        self.setup && self.watch && r.watch && self.covers(r)
+    }
     pub fn poll(&mut self) -> Result<()> {
         if !self.watch || !self.setup {
             return Ok(());
@@ -301,8 +327,7 @@ impl Engine {
             if source_changed || verify_maps {
                 self.last_map_check = std::time::Instant::now();
                 if source_changed || markdown::check(&self.root, &r).is_err() {
-                    self.index(false, false)?;
-                    self.forget();
+                    self.refresh()?;
                 }
             }
         }
@@ -398,7 +423,10 @@ impl Engine {
             let set = std::iter::once(scan.policy.clone()).chain(earlier);
             self.approved = Some(set.take(crate::store::MAX_POLICIES).collect());
         }
-        let watch = if approval { self.watch } else { receipt.watch };
+        // Only an approval in a watching process grants automatic refreshes.
+        // CLI refreshes and watcher refreshes keep the stored grant, and
+        // `grai unwatch` revokes it.
+        let watch = (approval && self.watch) || receipt.watch;
         // A branch switch carries descriptions of identical code to the new
         // branch. On the same branch, a changed card is authoritative.
         let head = crate::workspace::head(&self.root.path);
@@ -486,6 +514,10 @@ impl Engine {
                 if shared {
                     result["maps_sharing_enabled"] = json!(true);
                 }
+                // This process refreshes only while it watches. The stored
+                // grant is reported separately because CLI refreshes keep it.
+                result["watching"] = json!(watch && self.watch);
+                result["watch_approved"] = json!(watch);
                 return Ok(progress.finish(result));
             }
             (state.current, state.previous, Some(state.conn))
@@ -580,6 +612,8 @@ impl Engine {
         if shared {
             result["maps_sharing_enabled"] = json!(true);
         }
+        result["watching"] = json!(watch && self.watch);
+        result["watch_approved"] = json!(watch);
         Ok(progress.finish(result))
     }
 
@@ -789,10 +823,21 @@ impl Engine {
     }
 
     pub fn submit(&mut self, args: &Value, dry_run: bool) -> Result<Value> {
-        self.enrichment(args, true, dry_run, enrich::Tasks::Page)
+        self.enrichment(args, true, dry_run, enrich::Tasks::Page, None)
     }
     pub fn tasks(&mut self, args: &Value, mode: enrich::Tasks) -> Result<Value> {
-        self.enrichment(args, false, false, mode)
+        self.enrichment(args, false, false, mode, None)
+    }
+    /// Saves one direct worker group. The session token proves membership,
+    /// so each declaration is bound to its fingerprint and file digest
+    /// instead of the snapshot the run started on.
+    pub fn save_group(
+        &mut self,
+        args: &Value,
+        bound: &[enrich::Bound],
+        dry_run: bool,
+    ) -> Result<Value> {
+        self.enrichment(args, true, dry_run, enrich::Tasks::Page, Some(bound))
     }
     fn enrichment(
         &mut self,
@@ -800,12 +845,33 @@ impl Engine {
         write: bool,
         dry_run: bool,
         mode: enrich::Tasks,
+        bound: Option<&[enrich::Bound]>,
     ) -> Result<Value> {
         ensure!(!write || self.setup, "Server is read-only");
         ensure!(
             !write || args["confirm"] == true,
             "Confirm enrichment before writing"
         );
+        // Direct worker requests bypass Engine::call.
+        self.resume()?;
+        if let Some(value) = self.enrich_now(args, write, dry_run, mode, bound)? {
+            return Ok(value);
+        }
+        // A watching session refreshes stale source once, so a worker never
+        // waits for the next poll. The lock of enrich_now is released here.
+        self.refresh()?;
+        self.enrich_now(args, write, dry_run, mode, bound)?
+            .context("Source changed. Refresh before requesting new tasks")
+    }
+    /// None when the source changed and this session refreshes by itself.
+    fn enrich_now(
+        &mut self,
+        args: &Value,
+        write: bool,
+        dry_run: bool,
+        mode: enrich::Tasks,
+        bound: Option<&[enrich::Bound]>,
+    ) -> Result<Option<Value>> {
         let _lock = (write && !dry_run).then(|| self.root.lock()).transpose()?;
         let receipt = self
             .trust
@@ -822,6 +888,9 @@ impl Engine {
         let scan = self
             .root
             .scan_with_policy(&self.pool, Some(&self.allowed(&receipt)))?;
+        if scan.id != receipt.source() && self.refreshes(&receipt) {
+            return Ok(None);
+        }
         ensure!(
             scan.id == receipt.source(),
             "Source changed. Refresh before requesting new tasks"
@@ -844,7 +913,7 @@ impl Engine {
             self.root.verify()?;
             tasks["enrichment"] = enrich::status(&state.current);
             self.active = Some(active);
-            return Ok(tasks);
+            return Ok(Some(tasks));
         }
         let previous = enrich::status(&state.current);
         let ids: Vec<_> = args["items"]
@@ -854,9 +923,11 @@ impl Engine {
             .filter_map(|row| row["id"].as_str())
             .filter(|id| !state.current.descriptions.contains_key(*id))
             .collect();
-        let accepted = enrich::submit(&scan, &mut state.current, args, Some(&scope))?;
+        let accepted = enrich::submit(&scan, &mut state.current, args, Some(&scope), bound)?;
         if dry_run {
-            return Ok(json!({"dry_run":true,"would_accept":accepted,"snapshot":state.current.id}));
+            return Ok(Some(
+                json!({"dry_run":true,"would_accept":accepted,"snapshot":state.current.id}),
+            ));
         }
         // An invalid batch must not replace even the private progress view.
         let mut progress = Progress::start(&self.trust, true, Some(previous));
@@ -885,7 +956,7 @@ impl Engine {
             active.behavior = None;
         }
         self.active = Some(active);
-        Ok(result)
+        Ok(Some(result))
     }
 
     // Reopen and authenticate the private image on every use. Only successful

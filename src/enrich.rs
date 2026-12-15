@@ -626,6 +626,8 @@ pub fn tasks(
                 "Declaration metadata exceeds the response budget"
             );
             let mut plan = json!({"id":row["id"],"fingerprint":row["fingerprint"],"cost":cost});
+            // Direct groups bind each declaration to the file its evidence came from.
+            plan["source_sha256"] = row["source_sha256"].clone();
             if let Some(parts) = &parts {
                 plan["file"] = json!(s.file);
                 plan["part"] = json!(parts.part(s.end_byte));
@@ -655,7 +657,11 @@ pub fn tasks(
         rows.iter().map(|t| text(&t["id"])).collect::<Result<_>>()?,
     )?;
     let mut page = json!({"snapshot":graph.id,"batch":batch,"schema":SCHEMA,"language":scan.language,"tasks":rows,"truncated":truncated});
-    if let (Tasks::Context { part, reuse }, Some(parts)) = (mode, parts) {
+    // An edit can remove the part of a direct worker's window. The session
+    // then releases the group, because the file digest changed.
+    if let (Tasks::Context { part, reuse }, Some(parts)) = (mode, parts)
+        && part <= parts.count()
+    {
         page["file_context"] = parts.context(part, reuse)?;
     }
     Ok(page)
@@ -844,11 +850,38 @@ fn provenance(args: &Value) -> Result<(&str, String)> {
     Ok((host, model))
 }
 
+/// A direct worker's declaration, bound to the digest of the file its
+/// evidence came from.
+pub struct Bound {
+    pub id: String,
+    pub sha256: String,
+}
+
+/// Declarations of a bound group whose evidence changed since the worker
+/// read it. Nothing was written.
+#[derive(Debug, Default)]
+pub struct Stale {
+    pub ids: Vec<String>,
+    /// The file of at least one declaration changed.
+    pub file_changed: bool,
+    /// At least one declaration was removed, renamed or became ineligible.
+    pub gone: bool,
+}
+impl std::fmt::Display for Stale {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Stale task fingerprint. Request tasks again")
+    }
+}
+impl std::error::Error for Stale {}
+
+/// With `bound`, the session token proves group membership, so the snapshot
+/// and batch checks give way to a check of every declaration's evidence.
 pub fn submit(
     scan: &Scan,
     current: &mut Snapshot,
     args: &Value,
     scope: Option<&str>,
+    bound: Option<&[Bound]>,
 ) -> Result<usize> {
     fields(
         args,
@@ -858,7 +891,7 @@ pub fn submit(
     )?;
     ensure!(args["confirm"] == true, "Confirm enrichment before writing");
     ensure!(
-        args["snapshot"] == current.id,
+        bound.is_some() || args["snapshot"] == current.id,
         "Stale snapshot. Request tasks again"
     );
     let (host, model) = provenance(args)?;
@@ -871,18 +904,40 @@ pub fn submit(
         "Invalid description language"
     );
     ensure!(
-        args["batch"]
-            == batch_id(
-                scope,
-                &current.id,
-                items
-                    .iter()
-                    .map(|i| text(&i["id"]))
-                    .collect::<Result<_>>()?
-            )?,
+        bound.is_some()
+            || args["batch"]
+                == batch_id(
+                    scope,
+                    &current.id,
+                    items
+                        .iter()
+                        .map(|i| text(&i["id"]))
+                        .collect::<Result<_>>()?
+                )?,
         "Invalid batch. Return all and only the requested task IDs"
     );
     let mut catalog = Catalog::new(scan, current)?;
+    if let Some(bound) = bound {
+        let mut stale = Stale::default();
+        for item in items {
+            let id = text(&item["id"])?;
+            let Some(s) = catalog.symbols.get(id).copied().filter(|s| eligible(s)) else {
+                stale.gone = true;
+                stale.ids.push(id.to_owned());
+                continue;
+            };
+            let read = bound.iter().find(|b| b.id == id).map(|b| b.sha256.as_str());
+            if read != Some(catalog.files[s.file.as_str()].sha256.as_str()) {
+                stale.file_changed = true;
+                stale.ids.push(id.to_owned());
+            } else if item["fingerprint"] != catalog.evidence(s)?.fingerprint {
+                stale.ids.push(id.to_owned());
+            }
+        }
+        if !stale.ids.is_empty() {
+            return Err(stale.into());
+        }
+    }
     let mut batch = BTreeMap::new();
     for item in items {
         fields(item, &["id", "fingerprint", "facts", "purpose", "unknown"])?;
@@ -986,5 +1041,141 @@ mod tests {
         ] {
             assert!(summary(&json!(value), 140).is_err());
         }
+    }
+
+    /// A.java declares the given methods and B.java declares c().
+    fn project(a: &str) -> Result<(Scan, Snapshot)> {
+        let files = [
+            ("A.java", a),
+            ("B.java", "class B { int c() { return 3; } }\n"),
+        ];
+        let mut symbols = Vec::new();
+        for (file, text) in files {
+            for name in ["a", "b", "c"] {
+                let Some(start) = text.find(&format!("int {name}()")) else {
+                    continue;
+                };
+                let end = start + text[start..].find('}').context("Missing method end")? + 1;
+                symbols.push(serde_json::from_value::<Symbol>(json!({
+                    "id":name, "kind":"method", "name":name, "signature":format!("T#{name}()"),
+                    "file":file, "startLine":1, "endLine":1, "startByte":start, "endByte":end,
+                    "parent":"", "test":false, "entry":false, "summary":""
+                }))?);
+            }
+        }
+        let scan = Scan {
+            files: files
+                .iter()
+                .map(|(path, text)| Source {
+                    path: (*path).into(),
+                    sha256: digest(text),
+                    text: (*text).into(),
+                    test: false,
+                })
+                .collect(),
+            hashes: BTreeMap::new(),
+            id: digest(a),
+            skipped: 0,
+            skipped_by_reason: Default::default(),
+            policy: String::new(),
+            language: "en".into(),
+            vectors: false,
+        };
+        let graph = Snapshot {
+            id: scan.id.clone(),
+            hashes: BTreeMap::new(),
+            analysis: crate::store::Analysis {
+                symbols,
+                sites: Vec::new(),
+                relations: Vec::new(),
+                limitations: Vec::new(),
+            },
+            scip: None,
+            descriptions: BTreeMap::new(),
+        };
+        Ok((scan, graph))
+    }
+
+    #[test]
+    fn bound_groups_report_every_changed_declaration_before_writing() -> Result<()> {
+        let (scan, mut graph) =
+            project("class A { int a() { return 1; } int b() { return 2; } }\n")?;
+        let mut catalog = Catalog::new(&scan, &graph)?;
+        let mut fingerprints = HashMap::new();
+        for id in ["a", "b", "c"] {
+            let s = catalog.symbols[id];
+            fingerprints.insert(id, catalog.evidence(s)?.fingerprint);
+        }
+        let item = |id: &str, fingerprint: &str| {
+            json!({"id":id, "fingerprint":fingerprint, "purpose":null, "unknown":[],
+                "facts":[{"text":"Returns a constant.", "lines":[1]}]})
+        };
+        let args = |items: Vec<Value>| json!({"language":"en", "host":"codex", "model":"gpt-6-luna", "confirm":true, "items":items});
+        let sha = |path: &str| digest(&scan.files.iter().find(|f| f.path == path).unwrap().text);
+        let bound = |a: &str| {
+            [
+                ("a", a.to_owned()),
+                ("b", sha("A.java")),
+                ("c", sha("B.java")),
+                ("x", String::new()),
+            ]
+            .map(|(id, sha256)| Bound {
+                id: id.into(),
+                sha256,
+            })
+        };
+        // A changed file, changed evidence and a removed declaration are all
+        // reported at once, and nothing is written.
+        let mixed = args(vec![
+            item("a", &fingerprints["a"]),
+            item("b", &fingerprints["b"]),
+            item("c", "changed"),
+            item("x", "removed"),
+        ]);
+        let err = submit(&scan, &mut graph, &mixed, None, Some(&bound("old")[..]))
+            .expect_err("changed evidence");
+        let stale = err.downcast_ref::<Stale>().expect("stale declarations");
+        assert_eq!(stale.ids, ["a", "c", "x"]);
+        assert!(stale.file_changed && stale.gone);
+        assert_eq!(
+            err.to_string(),
+            "Stale task fingerprint. Request tasks again"
+        );
+        assert!(graph.descriptions.is_empty());
+        let evidence = args(vec![item("b", &fingerprints["b"]), item("c", "changed")]);
+        let err = submit(
+            &scan,
+            &mut graph,
+            &evidence,
+            None,
+            Some(&bound(&sha("A.java"))[..]),
+        )
+        .expect_err("changed evidence");
+        let stale = err.downcast_ref::<Stale>().expect("stale declarations");
+        assert_eq!(stale.ids, ["c"]);
+        assert!(!stale.file_changed && !stale.gone);
+        assert!(graph.descriptions.is_empty());
+        // Bound groups need neither the snapshot nor the batch of a page.
+        let current = args(vec![
+            item("a", &fingerprints["a"]),
+            item("c", &fingerprints["c"]),
+        ]);
+        assert_eq!(
+            submit(
+                &scan,
+                &mut graph,
+                &current,
+                None,
+                Some(&bound(&sha("A.java"))[..])
+            )?,
+            2
+        );
+        assert_eq!(graph.descriptions.len(), 2);
+        // An ordinary batch stays bound to its snapshot.
+        let mut page = args(vec![item("b", &fingerprints["b"])]);
+        page["snapshot"] = json!("earlier");
+        let err = submit(&scan, &mut graph, &page, None, None).expect_err("stale snapshot");
+        assert_eq!(err.to_string(), "Stale snapshot. Request tasks again");
+        Ok(())
     }
 }

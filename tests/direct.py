@@ -5,6 +5,7 @@ from contextlib import closing
 import json
 import sqlite3
 import subprocess
+import time
 import unittest
 
 import enrichment
@@ -258,16 +259,81 @@ class Direct(unittest.TestCase):
             call("grai_submit", **packet, reject=True)
             self.assertEqual(before, self.artifacts())
 
-    def test_watch_revocation_blocks_outstanding_direct_submission(self):
+    def cli(self, *args):
+        result = subprocess.run([enrichment.BIN, "--repo", self.root, *args], cwd=self.home, env=self.env,
+                                check=True, capture_output=True, text=True, timeout=45)
+        return json.loads(result.stdout)
+
+    def test_cli_sync_keeps_and_unwatch_revokes_the_watch_grant(self):
         with self.server(watch=True) as call:
-            group, = self.dispatch(call, symbol=enrichment.TOTAL)["assignments"]
-            packet = self.packet(call, group)
-            subprocess.run([enrichment.BIN, "--repo", self.root, "index"], cwd=self.home, env=self.env,
-                           check=True, capture_output=True, timeout=45)
+            page = self.dispatch(call, workers=2)
+            first, second = [self.packet(call, group) for group in page["assignments"]]
+            for command in ("sync", "index"):
+                report = self.cli(command)
+                self.assertEqual((report["watching"], report["watch_approved"]), (False, True), command)
+            status = call("index_status")
+            self.assertEqual((status["watching"], status["watch_approved"]), (True, True))
+            self.assertEqual(call("grai_submit", **first)["accepted"], len(first["items"]))
+            self.assertEqual(self.cli("unwatch"), dict(schema=1, watching=False, watch_approved=False, revoked=True))
             self.assertFalse(call("index_status")["watch_approved"])
             before = self.artifacts()
-            call("grai_submit", **packet, reject=True)
+            call("grai_submit", **second, reject=True)
             self.assertEqual(self.artifacts(), before)
+            self.assertFalse(self.cli("unwatch")["revoked"])
+            self.source.write_text(enrichment.SOURCE.replace("return 12", "return 22"))
+            time.sleep(6)
+            self.assertTrue(call("index_status")["stale"])
+
+    def test_watching_declaration_groups_survive_other_files_and_rewrite_own(self):
+        with self.server(watch=True) as call:
+            page = self.dispatch(call, workers=4, file=enrichment.FILE)
+            packets = {}
+            for group in page["assignments"]:
+                evidence = call("grai_tasks", assignment=group["assignment"])
+                task, = evidence["tasks"]
+                packets[task["signature"]] = self.packet(call, group)
+            extra = self.source.with_name("Extra.java")
+            extra.write_text(extra.read_text().replace("void run() {}", "void run() {} void stop() {}"))
+            self.assertEqual(call("grai_submit", **packets[enrichment.TOTAL])["accepted"], 1)
+            self.source.write_text(enrichment.SOURCE.replace("    int rate()", "    int fee() { return 1; }\n    int rate()"))
+            changed = call("grai_submit", **packets[enrichment.RATE], reject=True)
+            self.assertEqual(changed["error"], "evidence_changed")
+            self.assertEqual(changed["refs"], [item["ref"] for item in packets[enrichment.RATE]["items"]])
+            self.assertNotIn("part", changed)
+            rewritten = self.packet(call, dict(assignment=packets[enrichment.RATE]["assignment"], count=1))
+            self.assertEqual(rewritten["items"][0]["ref"], packets[enrichment.RATE]["items"][0]["ref"])
+            self.assertEqual(call("grai_submit", **rewritten)["accepted"], 1)
+            self.source.write_text(self.source.read_text().replace("    int due() { return 7; } // €\n", ""))
+            token = packets[enrichment.DUE]["assignment"]
+            released = call("grai_tasks", assignment=token)
+            self.assertEqual((released["released"], released["saved"], released["tasks"]), (True, 0, []))
+            self.assertEqual(call("grai_submit", **packets[enrichment.DUE]), released)
+            owner = packets["demo.Invoice"]
+            stale = call("grai_submit", **owner, reject=True)
+            self.assertEqual(stale["refs"], [owner["items"][0]["ref"]])
+            self.assertEqual(call("grai_submit", **self.packet(call, dict(assignment=owner["assignment"], count=1)))["accepted"], 1)
+            status = call("index_status")
+            self.assertFalse(status["stale"])
+            self.assertEqual(status["worker_run"], dict(assigned=4, saved=3, released=1, queued_groups=0,
+                                                        remaining_groups=0, expired=False))
+
+    def test_worker_requests_finish_an_interrupted_publication(self):
+        with self.server() as call:
+            group, = self.dispatch(call, symbol=enrichment.TOTAL)["assignments"]
+            prior = json.loads(self.receipt.read_text())
+            root = self.root / ".grai/_index.grai"
+            old_index = root.read_bytes()
+            extra = self.source.with_name("Extra.java")
+            extra.write_text(extra.read_text().replace("void run() {}", "void run() {} void stop() {}"))
+            self.cli("sync")
+            pending = json.loads(self.receipt.read_text())
+            # Simulate a full disk after the database rename and before the root index.
+            root.write_bytes(old_index)
+            self.receipt.write_text(json.dumps(dict(prior, pending=pending)))
+            packet = self.packet(call, group)
+            self.assertNotIn("pending", json.loads(self.receipt.read_text()))
+            self.assertEqual(call("grai_submit", **packet)["accepted"], 1)
+            self.assertFalse(call("index_status")["stale"])
 
 
 if __name__ == "__main__":

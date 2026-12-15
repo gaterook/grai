@@ -622,7 +622,7 @@ class Invoice {
     def test_revoked_watch_disallows_submissions(self):
         with self.server(watch=True) as call:
             batch = self.batch(call, TOTAL)
-            subprocess.run([BIN, "--repo", self.root, "index"], env=self.env, capture_output=True,
+            subprocess.run([BIN, "--repo", self.root, "unwatch"], env=self.env, capture_output=True,
                            cwd=self.home, check=True, timeout=45)
             self.assertFalse(call("index_status")["watch_approved"])
             before = self.artifacts()
@@ -805,6 +805,21 @@ class Invoice {
             call("grai_submit", reject=True, **pending)
             call("grai_analyze", path=str(self.root), confirm=True, reject=True)
             self.assertEqual(self.artifacts(), altered)
+
+    def test_cli_refreshes_keep_the_watch_grant(self):
+        with self.server(watch=True) as call:
+            for command in ("analyze", "index", "sync", "rebuild"):
+                result = subprocess.run([BIN, "--repo", self.root, command], cwd=self.home, env=self.env,
+                                        check=True, capture_output=True, text=True, timeout=45)
+                report = json.loads(result.stdout)
+                self.assertEqual((report["watching"], report["watch_approved"]), (False, True), command)
+                status = call("index_status")
+                self.assertEqual((status["watching"], status["watch_approved"]), (True, True), command)
+            self.source.write_text(self.source.read_text() + "// saved\n")
+            deadline = time.monotonic() + 20
+            while call("index_status")["stale"] and time.monotonic() < deadline:
+                time.sleep(0.3)
+            self.assertFalse(call("index_status")["stale"])
 
 
 if __name__ == "__main__":

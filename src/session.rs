@@ -31,6 +31,8 @@ const WRITING_RULES: &str = concat!(
     "Example item shape: {\"ref\":\"<issued ref>\",\"facts\":[{\"text\":\"<fact>\",\"lines\":[1]}],\"purpose\":null,\"unknown\":[]}. Replace the line with real evidence. ",
     "If next_assignment is present, replace assignment with that new token for BOTH the next grai_tasks and grai_submit. ",
     "On already_saved skip writing. Follow next_assignment if present. Otherwise copy the final worker_result exactly. ",
+    "On released discard drafts for this group, then follow next_assignment if present, otherwise return worker_result. ",
+    "On evidence_changed read the same assignment again with the given part and resubmit the complete group with the same refs, rewriting the listed ones. ",
     "On invalid_submission correct the named field and retry the same group. Never sum counts or use project totals. ",
     "Never return tokens, drafts or source."
 );
@@ -65,11 +67,24 @@ struct Direct {
     continuations: BTreeMap<String, (String, Vec<String>)>,
     // Each continuation inherits the cumulative counters of its own worker.
     totals: BTreeMap<String, (usize, u64)>,
+    // Declarations given up per released group, its continuations included.
+    released: BTreeMap<String, usize>,
 }
 
 impl Direct {
     fn queued(&self) -> usize {
         self.waiting.len() + self.continuations.len()
+    }
+
+    fn remaining(&self, groups: usize) -> usize {
+        groups + self.queued() - self.completed.len() - self.released.len()
+    }
+
+    fn already_saved(&self, token: &str, saved: usize) -> Value {
+        let mut receipt = json!({"already_saved":true,"tasks":[],"saved":saved,"accepted":0,
+            "next":"Skip this group. Follow next_assignment if present, otherwise return worker_result."});
+        self.add_receipt(token, &mut receipt);
+        receipt
     }
 
     fn verify(&self) -> Result<()> {
@@ -93,9 +108,11 @@ impl Direct {
         // A file worker may only have its original token after a lost reply.
         // Recover its current position without consuming another assignment.
         let mut token = token;
+        let done =
+            |next: &String| self.completed.contains_key(next) || self.released.contains_key(next);
         if self.windows.contains_key(token) {
             while let Some(next) = self.successors.get(token)
-                && self.completed.contains_key(next)
+                && done(next)
             {
                 token = next;
             }
@@ -104,7 +121,7 @@ impl Direct {
         receipt["worker_saved"] = json!(saved);
         receipt["worker_accepted"] = json!(accepted);
         if let Some(next) = self.successors.get(token)
-            && !self.completed.contains_key(next)
+            && !done(next)
         {
             receipt["next_assignment"] = json!(next);
         } else {
@@ -115,11 +132,20 @@ impl Direct {
     }
 }
 
+/// A worker reference. Its key never changes. Each read rebinds the
+/// fingerprint to the latest evidence, and in declaration mode the digest of
+/// the file that evidence came from.
+struct Ref {
+    id: String,
+    fingerprint: String,
+    sha256: String,
+}
+
 struct Draft {
     batch: String,
     snapshot: String,
     until: Instant,
-    refs: BTreeMap<String, (String, String)>,
+    refs: BTreeMap<String, Ref>,
     groups: BTreeMap<String, Vec<String>>,
     direct: Option<Direct>,
 }
@@ -150,10 +176,19 @@ impl Draft {
                     .as_str()
                     .context("Missing fingerprint")?
                     .to_owned();
+                let sha256 = task["source_sha256"]
+                    .as_str()
+                    .context("Missing source digest")?
+                    .to_owned();
                 let key =
                     crate::files::digest(format!("{batch}/{id}/{fingerprint}"))[..12].to_owned();
+                let bound = Ref {
+                    id,
+                    fingerprint,
+                    sha256,
+                };
                 ensure!(
-                    refs.insert(key.clone(), (id, fingerprint)).is_none(),
+                    refs.insert(key.clone(), bound).is_none(),
                     "Duplicate task reference"
                 );
                 if pooled || by_file {
@@ -273,10 +308,19 @@ impl Draft {
         let keys = self
             .groups
             .get(token)
-            .context("Unknown assignment. Return to the coordinator")?;
+            .context("Unknown assignment. Return to the coordinator")?
+            .clone();
         self.check_read()?;
-        let ids: Vec<_> = keys.iter().map(|k| &self.refs[k].0).collect();
+        if self
+            .direct
+            .as_ref()
+            .is_some_and(|d| d.released.contains_key(token))
+        {
+            return self.release(token);
+        }
+        let ids: Vec<_> = keys.iter().map(|k| &self.refs[k].id).collect();
         let window = self.direct.as_ref().and_then(|d| d.windows.get(token));
+        let file_mode = window.is_some();
         let mode = if let Some(window) = window {
             let number = part.unwrap_or(window.first);
             ensure!(
@@ -296,32 +340,58 @@ impl Draft {
             bail!("Missing tasks")
         };
         self.check_read()?;
+        // Direct groups are bound to their declarations, not to a snapshot.
         ensure!(
-            self.snapshot == page["snapshot"],
+            self.direct.is_some() || self.snapshot == page["snapshot"],
             "Assignment changed. Return to the coordinator"
         );
         if let Some(direct) = &self.direct
             && direct.completed.contains_key(token)
         {
             // A lost acknowledgement must not trigger another generation.
-            // Still verify the selection, snapshot and saved state above.
-            ensure!(
-                tasks.is_empty(),
-                "Saved group changed. Return to the coordinator"
-            );
-            let mut receipt = json!({"already_saved":true,"tasks":[],"saved":keys.len(),"accepted":0,
-                "next":"Skip this group. Follow next_assignment if present, otherwise return worker_result."});
-            direct.add_receipt(token, &mut receipt);
-            return Ok(receipt);
+            // Declarations reopened by a later edit are new pending work.
+            return Ok(direct.already_saved(token, keys.len()));
+        }
+        if self.direct.is_some() {
+            // A declaration that is gone, or a changed file in file mode,
+            // releases the group. Planned parts and a reused file context
+            // must never mix file versions. Otherwise rebind each ref.
+            let mut rows = tasks
+                .into_iter()
+                .map(|t| (t["id"].as_str().unwrap_or_default().to_owned(), t))
+                .collect::<BTreeMap<_, _>>();
+            tasks = Vec::with_capacity(keys.len());
+            for key in &keys {
+                let bound = &self.refs[key];
+                match rows.remove(&bound.id) {
+                    Some(row) if !file_mode || row["source_sha256"] == bound.sha256 => {
+                        tasks.push(row)
+                    }
+                    _ => return self.release(token),
+                }
+            }
+            for (task, key) in tasks.iter().zip(&keys) {
+                let bound = self.refs.get_mut(key).context("Missing task reference")?;
+                bound.fingerprint = task["fingerprint"]
+                    .as_str()
+                    .context("Missing fingerprint")?
+                    .to_owned();
+                if !file_mode {
+                    bound.sha256 = task["source_sha256"]
+                        .as_str()
+                        .context("Missing source digest")?
+                        .to_owned();
+                }
+            }
         }
         ensure!(
             tasks.len() == keys.len(),
             "Assignment changed. Return to the coordinator"
         );
-        for (task, key) in tasks.iter_mut().zip(keys) {
-            let (id, fingerprint) = &self.refs[key];
+        for (task, key) in tasks.iter_mut().zip(&keys) {
+            let bound = &self.refs[key];
             ensure!(
-                task["id"] == *id && task["fingerprint"] == *fingerprint,
+                task["id"] == bound.id && task["fingerprint"] == bound.fingerprint,
                 "Assignment changed. Return to the coordinator"
             );
             Self::compact(task, key, true)?;
@@ -382,6 +452,9 @@ impl Draft {
             .groups
             .get(&token)
             .context("Unknown worker assignment")?;
+        if direct.released.contains_key(&token) {
+            return self.release(&token);
+        }
         if let Some(window) = direct.windows.get(&token) {
             ensure!(
                 window.next > window.last,
@@ -431,17 +504,24 @@ impl Draft {
                 .is_none_or(|v| v == &fingerprint),
             "Conflicting retry. Group already saved"
         );
-        let batch = crate::enrich::batch_id(
-            Some(&engine.scope()?),
-            &self.snapshot,
-            group.iter().map(|key| self.refs[key].0.as_str()).collect(),
-        )?;
-        let payload = json!({"snapshot":self.snapshot,"batch":batch,"language":direct.language,
+        let bound = group
+            .iter()
+            .map(|key| crate::enrich::Bound {
+                id: self.refs[key].id.clone(),
+                sha256: self.refs[key].sha256.clone(),
+            })
+            .collect::<Vec<_>>();
+        let payload = json!({"language":direct.language,
             "host":direct.host,"model":direct.model,"confirm":true,"items":items});
         crate::enrich::worker_model(&payload)?;
         // Submit through the ordinary locked, all-or-nothing validator. A
         // concurrent publication is reloaded before merging these declarations.
-        let saved = engine.submit(&payload, false)?;
+        let saved = match engine.save_group(&payload, &bound, false) {
+            Ok(saved) => saved,
+            Err(err) => return self.changed(&token, err),
+        };
+        let direct = self.direct.as_mut().context("Missing worker pool")?;
+        let group = &self.groups[&token];
         let saved_count = group.len();
         let first = direct
             .completed
@@ -467,7 +547,7 @@ impl Draft {
             self.groups.insert(next.clone(), keys);
             direct.successors.insert(token.clone(), next);
         }
-        let remaining = self.groups.len() + direct.queued() - direct.completed.len();
+        let remaining = direct.remaining(self.groups.len());
         if first {
             self.until = if remaining == 0 {
                 Instant::now()
@@ -479,6 +559,65 @@ impl Draft {
             "completed":saved["enrichment"]["completed"],"pending":saved["enrichment"]["pending"]});
         direct.add_receipt(&token, &mut receipt);
         Ok(receipt)
+    }
+
+    /// Gives up a group whose file changed or whose declarations are gone,
+    /// together with its queued continuations. Their declarations stay
+    /// pending for a later run. The worker moves on to the next waiting head
+    /// exactly as after a save, without renewing the expiry.
+    fn release(&mut self, token: &str) -> Result<Value> {
+        let direct = self.direct.as_mut().context("Missing worker pool")?;
+        if !direct.released.contains_key(token) {
+            let mut count = self.groups.get(token).map_or(0, Vec::len);
+            let mut parent = token.to_owned();
+            while let Some((next, keys)) = direct.continuations.remove(&parent) {
+                direct.windows.remove(&next);
+                count += keys.len();
+                parent = next;
+            }
+            direct.released.insert(token.to_owned(), count);
+            direct.totals.entry(token.to_owned()).or_default();
+            if let Some((next, keys)) = direct.waiting.pop_front() {
+                direct.totals.insert(next.clone(), direct.totals[token]);
+                self.groups.insert(next.clone(), keys);
+                direct.successors.insert(token.to_owned(), next);
+            }
+        }
+        let remaining = direct.remaining(self.groups.len());
+        if remaining == 0 {
+            self.until = Instant::now();
+        }
+        let mut receipt = json!({"released":true,"tasks":[],"saved":0,"accepted":0,"remaining_groups":remaining,
+            "next":"The source of this group changed. Discard drafts for it. Follow next_assignment if present, otherwise return worker_result."});
+        direct.add_receipt(token, &mut receipt);
+        Ok(receipt)
+    }
+
+    /// Answers a group save whose evidence changed after the worker read it.
+    fn changed(&mut self, token: &str, err: anyhow::Error) -> Result<Value> {
+        let Some(stale) = err.downcast_ref::<crate::enrich::Stale>() else {
+            return Err(err);
+        };
+        let direct = self.direct.as_ref().context("Missing worker pool")?;
+        let keys = &self.groups[token];
+        if direct.completed.contains_key(token) {
+            // An identical retry after the code changed.
+            return Ok(direct.already_saved(token, keys.len()));
+        }
+        let window = direct.windows.get(token);
+        if stale.gone || (window.is_some() && stale.file_changed) {
+            return self.release(token);
+        }
+        let refs = keys
+            .iter()
+            .filter(|key| stale.ids.contains(&self.refs[*key].id))
+            .collect::<Vec<_>>();
+        let mut reply = json!({"error":"evidence_changed","refs":refs,
+            "next":"Read this assignment again (with part when given). Rewrite the items for the listed refs from the new evidence, keep the others and submit the complete group again."});
+        if let Some(window) = window {
+            reply["part"] = json!(window.last);
+        }
+        Ok(reply)
     }
 
     // Restore the original evidence keys before the ordinary validator
@@ -503,18 +642,18 @@ impl Draft {
         Ok(())
     }
 
-    fn expand_item(refs: &BTreeMap<String, (String, String)>, item: &mut Value) -> Result<()> {
+    fn expand_item(refs: &BTreeMap<String, Ref>, item: &mut Value) -> Result<()> {
         let row = item.as_object_mut().context("Invalid task item")?;
         ensure!(
             !row.contains_key("id") && !row.contains_key("fingerprint"),
             "Use ref alone for compact assignments"
         );
-        let (id, fingerprint) = row
+        let bound = row
             .remove("ref")
             .and_then(|key| refs.get(key.as_str()?))
             .context("Unknown task reference. Request tasks again")?;
-        row.insert("id".into(), json!(id));
-        row.insert("fingerprint".into(), json!(fingerprint));
+        row.insert("id".into(), json!(bound.id));
+        row.insert("fingerprint".into(), json!(bound.fingerprint));
         Ok(())
     }
 }
@@ -543,11 +682,14 @@ impl Project {
     fn status(&self) -> Result<Value> {
         self.engine.resume()?;
         let mut status = self.identify(self.engine.status(false)?);
+        // A direct run is bound to its declarations, so it outlives edits
+        // and refreshes. Other drafts end with their snapshot.
         if let Some(draft) = &self.draft
             && status["indexed"] == true
-            && status["snapshot"] == draft.snapshot
-            && status["stale"] == false
-            && status["watch_error"] == false
+            && (draft.direct.is_some()
+                || (status["snapshot"] == draft.snapshot
+                    && status["stale"] == false
+                    && status["watch_error"] == false))
             && status["policy_changed"] == false
             && (!self.engine.watch || status["watch_approved"] == true)
         {
@@ -558,8 +700,9 @@ impl Project {
                     .map(|token| draft.groups[token].len())
                     .sum();
                 status["worker_run"] = json!({"assigned":draft.refs.len(),"saved":saved,
-                    "remaining_groups":draft.groups.len()+direct.queued()-direct.completed.len(),
+                    "remaining_groups":direct.remaining(draft.groups.len()),
                     "queued_groups":direct.queued(), "expired": Instant::now() >= direct.expires});
+                status["worker_run"]["released"] = json!(direct.released.values().sum::<usize>());
             }
             let remaining = draft
                 .until
@@ -993,15 +1136,15 @@ impl Session {
         }
         if interactive && matches!(name, "grai_index" | "grai_tasks" | "grai_submit") {
             let mut value = answer?;
-            if name == "grai_index" {
+            // Direct runs are bound to their declarations and survive a refresh.
+            if name == "grai_index" && project.draft.as_ref().is_some_and(|d| d.direct.is_none()) {
                 project.draft = None;
             }
             if generating {
                 if let Some(draft) = &project.draft
                     && let Some(active) = &draft.direct
                     && Instant::now() < active.expires
-                    && value["snapshot"] == draft.snapshot
-                    && active.completed.len() < draft.groups.len() + active.queued()
+                    && active.remaining(draft.groups.len()) > 0
                 {
                     return Ok(json!({"error":"run_in_progress",
                         "next":"Keep existing workers running. Check index_status.worker_run. To replace a stopped run, cancel it first with its original end_batch."}));
@@ -1022,6 +1165,7 @@ impl Session {
                     windows: BTreeMap::new(),
                     continuations: BTreeMap::new(),
                     totals: BTreeMap::new(),
+                    released: BTreeMap::new(),
                 });
                 project.draft = if count == 0 {
                     None
@@ -1195,6 +1339,7 @@ mod tests {
             windows: BTreeMap::new(),
             continuations: BTreeMap::new(),
             totals: BTreeMap::new(),
+            released: BTreeMap::new(),
         };
         assert!(grant.verify().is_ok());
         let issued = Instant::now();
@@ -1251,5 +1396,78 @@ mod tests {
         ] {
             assert!(approve_with(Some(Path::new(path)), |_| panic!("unexpected prompt")).is_err());
         }
+    }
+
+    #[test]
+    fn releasing_a_chain_head_hands_the_worker_the_next_waiting_head() -> Result<()> {
+        let window = |first, last| files::Window {
+            first,
+            last,
+            next: first,
+            reuse: false,
+        };
+        let names = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let mut draft = Draft {
+            batch: "b".into(),
+            snapshot: "s".into(),
+            until: Instant::now() + Duration::from_secs(90),
+            refs: BTreeMap::new(),
+            groups: BTreeMap::from([
+                ("done".into(), names(&["k0"])),
+                ("head".into(), names(&["k1"])),
+            ]),
+            direct: Some(Direct {
+                host: "codex".into(),
+                model: "gpt-6-luna".into(),
+                language: "en".into(),
+                expires: Instant::now() + DIRECT_IDLE,
+                completed: BTreeMap::from([("done".into(), "digest".into())]),
+                waiting: VecDeque::from([("next".into(), names(&["k4", "k5"]))]),
+                successors: BTreeMap::new(),
+                windows: BTreeMap::from([
+                    ("head".into(), window(1, 1)),
+                    ("tail1".into(), window(2, 2)),
+                    ("tail2".into(), window(3, 3)),
+                ]),
+                continuations: BTreeMap::from([
+                    ("head".into(), ("tail1".into(), names(&["k2"]))),
+                    ("tail1".into(), ("tail2".into(), names(&["k3"]))),
+                ]),
+                totals: BTreeMap::from([("head".into(), (5, 4))]),
+                released: BTreeMap::new(),
+            }),
+        };
+        let saved = |draft: &Draft| {
+            let direct = draft.direct.as_ref().unwrap();
+            direct
+                .completed
+                .keys()
+                .map(|t| draft.groups[t].len())
+                .sum::<usize>()
+        };
+        let remaining =
+            |draft: &Draft| draft.direct.as_ref().unwrap().remaining(draft.groups.len());
+        let before = (remaining(&draft), saved(&draft));
+        let receipt = draft.release("head")?;
+        assert_eq!(remaining(&draft), before.0 - 3);
+        assert_eq!(saved(&draft), before.1);
+        assert_eq!(receipt["released"], true);
+        assert_eq!(receipt["next_assignment"], "next");
+        assert_eq!(
+            (
+                receipt["worker_saved"].clone(),
+                receipt["worker_accepted"].clone()
+            ),
+            (json!(5), json!(4))
+        );
+        let direct = draft.direct.as_ref().unwrap();
+        assert_eq!(direct.queued(), 0);
+        assert_eq!(direct.released["head"], 3);
+        assert_eq!(direct.totals["next"], (5, 4));
+        assert!(!direct.windows.contains_key("tail1") && !direct.windows.contains_key("tail2"));
+        assert_eq!(draft.groups["next"], names(&["k4", "k5"]));
+        // A replay returns the same receipt and releases nothing more.
+        assert_eq!(draft.release("head")?, receipt);
+        Ok(())
     }
 }

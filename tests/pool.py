@@ -130,7 +130,7 @@ class Pool(unittest.TestCase):
         self.assertNotIn("next_assignment", last)
         status = call("index_status")
         self.assertNotIn("ai_active_ms", status)
-        self.assertEqual(status["worker_run"], dict(assigned=limit, saved=limit, queued_groups=0,
+        self.assertEqual(status["worker_run"], dict(assigned=limit, saved=limit, released=0, queued_groups=0,
                                                      remaining_groups=0, expired=False))
         self.assertEqual(status["enrichment"]["completed"], limit)
         self.assertEqual(status["enrichment"]["pending"], METHODS + 5 - limit)
@@ -275,6 +275,24 @@ class Pool(unittest.TestCase):
             self.assertEqual((one["assigned"], one["queued_groups"]), (1, 0))
             task, = call("grai_tasks", assignment=one["assignments"][0]["assignment"])["tasks"]
             self.assertEqual(task["signature"], enrichment.DUE)
+
+    def test_explicit_refresh_keeps_outstanding_assignments(self):
+        with self.server() as call:
+            page = self.start(call, workers=2, limit=55)
+            token = page["assignments"][0]["assignment"]
+            followup = call("grai_submit", **self.read(call, token))["next_assignment"]
+            packet = self.read(call, followup)
+            self.source.write_text(self.source.read_text().replace("return 12;", "return 13;"))
+            # Without a watcher, a stale read waits for an explicit refresh.
+            call("grai_tasks", assignment=followup, reject=True)
+            self.assertTrue(call("grai_index", confirm=True)["indexed"])
+            self.assertEqual(self.read(call, followup), packet)
+            saved = call("grai_submit", **packet)
+            self.assertEqual(saved["accepted"], len(packet["items"]))
+            blocked = call("grai_tasks", **dict(RUN, workers=2, run_limit=55), reject=True)
+            self.assertEqual(blocked["error"], "run_in_progress")
+            run = call("index_status")["worker_run"]
+            self.assertEqual((run["saved"], run["released"]), (10, 0))
 
 
 if __name__ == "__main__":
