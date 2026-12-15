@@ -154,7 +154,11 @@ class Updates(unittest.TestCase):
         self.assertIn("error", call("outline"))
         self.assertIsNone(call("grai_index", confirm=True)["previous"])
         self.assertFalse(self.card.exists())
-        self.assertFalse(self.run_cli("index")["watching"])
+        # A CLI refresh keeps the server's watch grant. Only unwatch revokes it.
+        report = self.run_cli("index")
+        self.assertEqual((report["watching"], report["watch_approved"]), (False, True))
+        self.assertTrue(call("index_status")["watching"])
+        self.assertTrue(self.run_cli("unwatch")["revoked"])
         self.assertFalse(call("index_status")["watching"])
 
     def test_exclusions_and_private_inputs(self):
@@ -527,13 +531,15 @@ enum Size implements Named { SMALL }
             status = status_until(lambda s: s["policy_changed"] and not s["watch_error"], 15)
             self.assertNotIn("watch_failure", status)
             ignore.unlink()
-            # Wait for a second failure: its 10-second pause outlasts the CLI
-            # index below, so the watcher cannot refresh first.
+            # Wait for a second failure: its 10-second pause outlasts the
+            # unwatch below, so the watcher cannot refresh first.
             status_until(lambda s: failures(s) == 2, 30)
-        # A CLI index ends the watch grant. Nothing retries the failure then.
-        self.assertFalse(self.run_cli("index")["watching"])
+        # A CLI index keeps the watch grant, and `grai unwatch` ends it.
+        # Nothing retries the failure then, so the edit stays unpublished.
+        self.assertTrue(self.run_cli("unwatch")["revoked"])
         status = status_until(lambda s: not s["watch_error"], 15)
-        self.assertFalse(status["watching"] or status["stale"])
+        self.assertFalse(status["watching"])
+        self.assertTrue(status["stale"])
         self.assertNotIn("watch_failure", status)
 
 

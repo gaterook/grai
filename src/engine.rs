@@ -99,6 +99,14 @@ impl std::fmt::Display for Rejected {
     }
 }
 impl std::error::Error for Rejected {}
+impl Rejected {
+    /// Whether an error is a rejection: this marker anywhere in its chain, or
+    /// worker items refused as invalid or bound to changed evidence before
+    /// anything was written.
+    pub(crate) fn marks(error: &anyhow::Error) -> bool {
+        error.is::<Self>() || error.is::<enrich::InvalidItems>() || error.is::<enrich::Stale>()
+    }
+}
 
 /// The watcher's regular pause between polls.
 pub const POLL: Duration = Duration::from_secs(5);
@@ -400,6 +408,35 @@ impl Engine {
         }
         Ok(())
     }
+    /// Revokes the stored watch approval. Connected servers stop automatic
+    /// refreshes and outstanding worker saves until a new approved selection.
+    /// A checkout without a receipt is never locked or written.
+    pub fn unwatch(&self) -> Result<Value> {
+        let mut revoked = false;
+        if self.trust.interrupted()? || self.trust.load()?.is_some_and(|r| r.watch) {
+            let _lock = self.root.lock()?;
+            let r = self.trust.recover(&self.root, false)?;
+            if r.watch {
+                self.trust.save(&Receipt { watch: false, ..r })?;
+                revoked = true;
+            }
+        }
+        Ok(json!({"watching":false,"watch_approved":false,"revoked":revoked}))
+    }
+    /// The one refresh entry point of the watcher and of worker requests
+    /// that find stale source. It keeps the scan stamps, and the next map
+    /// check starts from the new publication.
+    fn refresh(&mut self) -> Result<()> {
+        self.index(false, false)?;
+        self.last_map_check = Instant::now();
+        self.maps = None;
+        self.release();
+        Ok(())
+    }
+    /// Whether this process refreshes the receipt's checkout by itself.
+    fn refreshes(&self, r: &Receipt) -> bool {
+        self.setup && self.watch && r.watch && self.covers(r)
+    }
     /// One watcher step. A failure is remembered with the input it saw and
     /// retried when that input changes or after a growing pause. Exclusion
     /// changes are not failures: status reports them as policy_changed.
@@ -440,11 +477,7 @@ impl Engine {
             self.last_map_check = now;
             self.check_maps(&r);
         }
-        let key = digest(serde_json::to_vec(&(
-            inputs.digest()?,
-            &r.db,
-            self.maps.as_ref().map(|m| &m.stamps),
-        ))?);
+        let key = self.input_key(&inputs, &r)?;
         if self.failure.as_ref().is_some_and(|f| !f.due(&key, now)) {
             return Ok(());
         }
@@ -465,11 +498,50 @@ impl Engine {
         }
         *input = Some(key);
         source?;
-        self.index(false, false)?;
-        self.last_map_check = Instant::now();
-        self.maps = None;
-        self.release();
-        Ok(())
+        self.refresh()
+    }
+
+    /// What a refresh sees: the listing and policy, the published database
+    /// and the card stamps of the latest map check.
+    fn input_key(&self, inputs: &crate::files::Inputs, r: &Receipt) -> Result<String> {
+        Ok(digest(serde_json::to_vec(&(
+            inputs.digest()?,
+            &r.db,
+            self.maps.as_ref().map(|m| &m.stamps),
+        ))?))
+    }
+
+    /// Refreshes stale source at once for a waiting worker request, without
+    /// the watcher's settle pause. A refresh that failed on the same input is
+    /// not run again before its retry time: the request gets a retry hint.
+    /// A failure is remembered like one of the watcher's.
+    fn refresh_now(&mut self) -> Result<()> {
+        let r = self
+            .trust
+            .load()?
+            .context("Select and index a project first")?;
+        let inputs = self.root.inputs(&self.allowed(&r))?;
+        let key = self.input_key(&inputs, &r)?;
+        let now = Instant::now();
+        if let Some(failure) = &self.failure
+            && !failure.due(&key, now)
+        {
+            // Nothing entered cached state yet, so the session keeps it.
+            let left = failure.retry.saturating_duration_since(now);
+            let seconds = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+            return Err(anyhow::Error::new(Rejected("Automatic refresh failed")).context(
+                format!("Automatic refresh failed on this source. Retry in {seconds} s, or report index_status watch_failure"),
+            ));
+        }
+        let result = self.refresh();
+        if let Err(e) = &result {
+            if !e.is::<crate::files::PolicyChanged>() {
+                self.fail(Some(key), e);
+            }
+            self.settling = None;
+            self.release();
+        }
+        result
     }
 
     /// Compares shared maps with the receipt. Unchanged and reliable card
@@ -614,7 +686,10 @@ impl Engine {
             let set = std::iter::once(scan.policy.clone()).chain(earlier);
             self.approved = Some(set.take(crate::store::MAX_POLICIES).collect());
         }
-        let watch = if approval { self.watch } else { receipt.watch };
+        // Only an approval in a watching process grants automatic refreshes.
+        // CLI refreshes and watcher refreshes keep the stored grant, and
+        // `grai unwatch` revokes it.
+        let watch = (approval && self.watch) || receipt.watch;
         // A branch switch carries descriptions of identical code to the new
         // branch. On the same branch, a changed card is authoritative.
         let head = crate::workspace::head(&self.root.path);
@@ -713,6 +788,10 @@ impl Engine {
                 }
                 name_skipped(&mut result, &scan);
                 card_report(&mut result, &receipt, imported.as_ref());
+                // This process refreshes only while it watches. The stored
+                // grant is reported separately because CLI refreshes keep it.
+                result["watching"] = json!(watch && self.watch);
+                result["watch_approved"] = json!(watch);
                 return Ok(progress.finish(result));
             }
             (state.current, state.previous, Some(state.conn))
@@ -812,6 +891,8 @@ impl Engine {
         }
         name_skipped(&mut result, &scan);
         card_report(&mut result, &receipt, imported.as_ref());
+        result["watching"] = json!(watch && self.watch);
+        result["watch_approved"] = json!(watch);
         Ok(progress.finish(result))
     }
 
@@ -1029,10 +1110,21 @@ impl Engine {
     }
 
     pub fn submit(&mut self, args: &Value, dry_run: bool) -> Result<Value> {
-        self.enrichment(args, true, dry_run, enrich::Tasks::Page)
+        self.enrichment(args, true, dry_run, enrich::Tasks::Page, None)
     }
     pub fn tasks(&mut self, args: &Value, mode: enrich::Tasks) -> Result<Value> {
-        self.enrichment(args, false, false, mode)
+        self.enrichment(args, false, false, mode, None)
+    }
+    /// Saves one direct worker group. The session token proves membership,
+    /// so each declaration is bound to its fingerprint and file digest
+    /// instead of the snapshot the run started on.
+    pub fn save_group(
+        &mut self,
+        args: &Value,
+        bound: &[enrich::Bound],
+        dry_run: bool,
+    ) -> Result<Value> {
+        self.enrichment(args, true, dry_run, enrich::Tasks::Page, Some(bound))
     }
     fn enrichment(
         &mut self,
@@ -1040,12 +1132,35 @@ impl Engine {
         write: bool,
         dry_run: bool,
         mode: enrich::Tasks,
+        bound: Option<&[enrich::Bound]>,
     ) -> Result<Value> {
         ensure!(!write || self.setup, "Server is read-only");
         ensure!(
             !write || args["confirm"] == true,
             "Confirm enrichment before writing"
         );
+        // Direct worker requests bypass Engine::call.
+        self.resume()?;
+        if let Some(value) = self.enrich_now(args, write, dry_run, mode, bound)? {
+            return Ok(value);
+        }
+        // A watching session refreshes stale source once, so a worker never
+        // waits for the next poll or the settle pause. A refresh that failed
+        // on the same input answers with its retry time instead of running
+        // again. The lock of enrich_now is released here.
+        self.refresh_now()?;
+        self.enrich_now(args, write, dry_run, mode, bound)?
+            .context("Source changed. Refresh before requesting new tasks")
+    }
+    /// None when the source changed and this session refreshes by itself.
+    fn enrich_now(
+        &mut self,
+        args: &Value,
+        write: bool,
+        dry_run: bool,
+        mode: enrich::Tasks,
+        bound: Option<&[enrich::Bound]>,
+    ) -> Result<Option<Value>> {
         let _lock = (write && !dry_run).then(|| self.root.lock()).transpose()?;
         let receipt = self
             .trust
@@ -1062,6 +1177,9 @@ impl Engine {
         let scan = self
             .root
             .scan_with_policy(&self.pool, Some(&self.allowed(&receipt)))?;
+        if scan.id != receipt.source() && self.refreshes(&receipt) {
+            return Ok(None);
+        }
         ensure!(
             scan.id == receipt.source(),
             "Source changed. Refresh before requesting new tasks"
@@ -1084,7 +1202,7 @@ impl Engine {
             self.root.verify()?;
             tasks["enrichment"] = enrich::status(&state.current);
             self.active = Some(active);
-            return Ok(tasks);
+            return Ok(Some(tasks));
         }
         let previous = enrich::status(&state.current);
         let ids: Vec<_> = args["items"]
@@ -1094,9 +1212,11 @@ impl Engine {
             .filter_map(|row| row["id"].as_str())
             .filter(|id| !state.current.descriptions.contains_key(*id))
             .collect();
-        let accepted = enrich::submit(&scan, &mut state.current, args, Some(&scope))?;
+        let accepted = enrich::submit(&scan, &mut state.current, args, Some(&scope), bound)?;
         if dry_run {
-            return Ok(json!({"dry_run":true,"would_accept":accepted,"snapshot":state.current.id}));
+            return Ok(Some(
+                json!({"dry_run":true,"would_accept":accepted,"snapshot":state.current.id}),
+            ));
         }
         // An invalid batch must not replace even the private progress view.
         let mut progress = Progress::start(&self.trust, true, Some(previous));
@@ -1125,7 +1245,7 @@ impl Engine {
             active.behavior = None;
         }
         self.active = Some(active);
-        Ok(result)
+        Ok(Some(result))
     }
 
     // Reopen and authenticate the private image on every use. Only successful
@@ -1541,6 +1661,54 @@ mod tests {
             assert!(!engine.failing(), "{end}");
             assert_eq!(engine.pause(), POLL, "{end}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_refreshes_skip_the_settle_but_wait_for_a_failed_input() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let project = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        for dir in [&project, &home] {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        std::fs::write(project.path().join("A.java"), "class A {}")?;
+        let mut engine = Engine::new(project.path(), 1, true, true)?;
+        engine.trust = Trust::in_home(&engine.root, home.path())?;
+        engine.trust.save(&Receipt {
+            policy: engine.root.scan(&engine.pool)?.policy,
+            snapshot: "published".into(),
+            watch: true,
+            ..Receipt::default()
+        })?;
+        // The watcher waits for a second poll, then its refresh fails.
+        engine.poll()?;
+        let input = engine.settling.take();
+        assert!(input.is_some());
+        engine.fail(input, &anyhow::anyhow!("Indexing already in progress"));
+        // A worker request on the same input waits for the retry instead of
+        // analyzing again, and keeps the session's warm state.
+        let hint = engine.refresh_now().unwrap_err();
+        assert!(Rejected::marks(&hint), "{hint}");
+        assert!(
+            hint.to_string()
+                .starts_with("Automatic refresh failed on this source. Retry in "),
+            "{hint}"
+        );
+        assert_eq!(engine.failure.as_ref().map(|f| f.count), Some(1));
+        // After a failure on another input it refreshes at once, without a
+        // settle pause, and remembers its own failure with its input.
+        engine.fail(Some("an earlier input".into()), &anyhow::anyhow!("Earlier"));
+        let _lock = engine.root.lock()?;
+        let error = engine.refresh_now().unwrap_err();
+        assert!(!Rejected::marks(&error), "{error}");
+        assert!(error.to_string().contains("in progress"), "{error}");
+        let failure = engine.failure.as_ref().context("No failure")?;
+        assert_eq!(failure.count, 3);
+        assert_ne!(failure.input.as_deref(), Some("an earlier input"));
+        assert_eq!(engine.pause(), POLL);
+        let hint = engine.refresh_now().unwrap_err();
+        assert!(Rejected::marks(&hint), "{hint}");
         Ok(())
     }
 }

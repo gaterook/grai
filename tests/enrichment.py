@@ -339,7 +339,7 @@ class Enrichment(unittest.TestCase):
             for patch in [dict(id=first["id"]), dict(fingerprint="0" * 64), dict(summary="extra"),
                           dict(facts=[]), dict(facts=[dict(text=REASON)]),
                           dict(purpose={"text": "No proof."}), dict(purpose={"text": "Bad.", "lines": [1]}),
-                          dict(unknown=["token = private"]), dict(facts=[dict(text=REASON, sites=["s0"])]),
+                          dict(unknown=['token = "abcdefgh"']), dict(facts=[dict(text=REASON, sites=["s0"])]),
                           dict(facts=[dict(text=REASON, lines=[4], extra=True)]),
                           dict(facts=[dict(text=REASON, lines=[4, 4])]), dict(facts=[dict(text=REASON, lines=[])]),
                           dict(facts=[dict(text="a\nb", lines=[4])]), dict(facts=[dict(text="x" * 301, lines=[4])])]:
@@ -622,7 +622,7 @@ class Invoice {
     def test_revoked_watch_disallows_submissions(self):
         with self.server(watch=True) as call:
             batch = self.batch(call, TOTAL)
-            subprocess.run([BIN, "--repo", self.root, "index"], env=self.env, capture_output=True,
+            subprocess.run([BIN, "--repo", self.root, "unwatch"], env=self.env, capture_output=True,
                            cwd=self.home, check=True, timeout=45)
             self.assertFalse(call("index_status")["watch_approved"])
             before = self.artifacts()
@@ -805,6 +805,73 @@ class Invoice {
             call("grai_submit", reject=True, **pending)
             call("grai_analyze", path=str(self.root), confirm=True, reject=True)
             self.assertEqual(self.artifacts(), altered)
+
+    def test_cli_refreshes_keep_the_watch_grant(self):
+        with self.server(watch=True) as call:
+            for command in ("analyze", "index", "sync", "rebuild"):
+                result = subprocess.run([BIN, "--repo", self.root, command], cwd=self.home, env=self.env,
+                                        check=True, capture_output=True, text=True, timeout=45)
+                report = json.loads(result.stdout)
+                self.assertEqual((report["watching"], report["watch_approved"]), (False, True), command)
+                status = call("index_status")
+                self.assertEqual((status["watching"], status["watch_approved"]), (True, True), command)
+            self.source.write_text(self.source.read_text() + "// saved\n")
+            deadline = time.monotonic() + 20
+            while call("index_status")["stale"] and time.monotonic() < deadline:
+                time.sleep(0.3)
+            self.assertFalse(call("index_status")["stale"])
+
+    def test_code_symbols_reach_cards_escaped_and_stay_exact(self):
+        text = "Throws when quantity <= 0 and returns List<Order> -> `total`"
+        with self.server() as call:
+            batch = self.batch(call, TOTAL)
+            batch["items"][0]["facts"][0]["text"] = text
+            self.assertEqual(call("grai_submit", **batch)["accepted"], 1)
+            card = self.card.read_text()
+            self.assertIn("Throws when quantity \\<= 0 and returns List\\<Order> -> \\`total\\`\n", card)
+            self.assertNotIn(text, card)
+            with closing(sqlite3.connect(self.db.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                self.assertEqual(db.execute("SELECT summary FROM descriptions").fetchall(), [(text,)])
+            symbol, = call("get_symbol", symbol=TOTAL)["results"]
+            self.assertEqual(symbol["derived_summary"], text)
+
+    def test_legacy_batch_lists_every_problem_by_item_and_id(self):
+        with self.server() as call:
+            before = self.artifacts()
+            batch = self.batch(call, DUE, TOTAL)
+            first, last = batch["items"]
+            first["facts"][0]["lines"] = [99]
+            last["unknown"] = ["See https://example.com"]
+            invalid = call("grai_submit", reject=True, **batch)
+            self.assertEqual(invalid["error"], "invalid_submission")
+            self.assertEqual([(p["item"], p["id"], p["path"], p["reason"]) for p in invalid["problems"]],
+                             [(0, first["id"], "facts[0].lines[0]", "line_outside_declaration"),
+                              (1, last["id"], "unknown[0]", "link")])
+            self.assertEqual(invalid["problems"][0]["allowed"], dict(lines=[3, 3]))
+            self.assertEqual(invalid["problems"][1]["at"], 4)
+            self.assertTrue(all(p["message"] for p in invalid["problems"]))
+            self.assertNotIn("example.com", json.dumps(invalid))
+            self.assertEqual(self.artifacts(), before)
+            self.assertEqual(call("index_status")["enrichment"]["completed"], 0)
+
+    def test_cli_dry_run_names_each_invalid_path_with_exit_code_2(self):
+        for command in ("index", "sync"):
+            subprocess.run([BIN, "--repo", self.root, command], env=self.env, cwd=self.home,
+                           check=True, capture_output=True, timeout=45)
+        cli = [BIN, "--repo", self.root, "describe"]
+        page = json.loads(subprocess.run([*cli, "--file", FILE], env=self.env, cwd=self.home, check=True,
+                                         capture_output=True, text=True, timeout=45).stdout)
+        items = [item(t) for t in page["tasks"]]
+        items[0]["facts"][0]["lines"] = [99]
+        items[1]["unknown"] = ["token: abc123def456"]
+        packet = json.dumps(dict(snapshot=page["snapshot"], batch=page["batch"], language=page["language"],
+                                 items=items, host="codex", model="gpt-6-luna", confirm=True))
+        result = subprocess.run([*cli, "--submit", "--dry-run"], input=packet, env=self.env, cwd=self.home,
+                                capture_output=True, text=True, timeout=45)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("items[0].facts[0].lines[0] line_outside_declaration", result.stderr)
+        self.assertIn("items[1].unknown[0] credential at 0", result.stderr)
+        self.assertNotIn("abc123", result.stderr)
 
 
 if __name__ == "__main__":

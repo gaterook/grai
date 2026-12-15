@@ -173,8 +173,8 @@ fn escape(text: &str) -> String {
     let mut result = String::new();
     let digits = text.bytes().take_while(u8::is_ascii_digit).count();
     for (pos, c) in text.char_indices() {
-        if "\\[]*_&~|".contains(c)
-            || (pos == 0 && "#-+=!".contains(c))
+        if "\\[]*_&~|<`".contains(c)
+            || (pos == 0 && "#-+=!>".contains(c))
             || (pos == digits && digits > 0 && ".)".contains(c))
         {
             result.push('\\');
@@ -252,8 +252,9 @@ enum Part<'a> {
 }
 
 /// Escaping keeps every prose line from looking like a heading or list item,
-/// and no signature, name or link contains a spaced dash. Prose cannot hold
-/// `<`, so a comment line is a trailer that a conflicted merge left behind.
+/// and no signature, name or link contains a spaced dash. Escaped prose never
+/// starts with `<`, so a comment line is a trailer that a conflicted merge
+/// left behind.
 fn parts(body: &str) -> impl Iterator<Item = Part<'_>> {
     body.lines().filter_map(|line| {
         if line.is_empty() || line.starts_with('#') || line.starts_with("<!--") {
@@ -1275,6 +1276,36 @@ mod tests {
             "# `A` class\n- `a()`\n\n# `A.B` class\n- `a()`\n"
         ));
         assert!(combined("# `A` class\n- `a()`\n# `A` class extends `C`\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn code_symbols_stay_literal_and_reversible() -> Result<()> {
+        for s in [
+            "List<Order>",
+            "quantity <= 0",
+            "a -> b",
+            "`x`",
+            "<!-- y -->",
+            "> quote",
+            "<<<<<<< x",
+            ">>>>>>> y",
+        ] {
+            let body = escape(s);
+            let bare = body.replace("\\<", "").replace("\\`", "");
+            assert!(!bare.contains(['<', '`']), "{body}");
+            assert!(!body.starts_with('>'), "{body}");
+            assert_eq!(unescape(&body).as_deref(), Some(s));
+            // Markers and comments in prose stay prose.
+            assert_eq!(unmerge(&format!("# `A` class\n{body}\n"))?, None);
+            assert!(matches!(
+                parts(&body).collect::<Vec<_>>()[..],
+                [Part::Description(found)] if *found == body
+            ));
+        }
+        for raw in ["a<b", "`x`", ">x"] {
+            assert_eq!(unescape(raw), None, "{raw}");
+        }
         Ok(())
     }
 }

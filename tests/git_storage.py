@@ -1317,6 +1317,54 @@ class GitStorage(unittest.TestCase):
         beta.unlink()
         sync(1)
 
+    def test_code_symbols_in_descriptions_survive_clones_exactly(self):
+        self.invoice()
+        summary = "Returns 0 when count <= 0 -> List<Order>"
+        reason = "Calls `rate()` for the factor."
+        self.assertEqual(self.describe_symbol(self.repo, METHOD, summary, [reason])[1]["accepted"], 1)
+        card = (self.repo / CARD).read_text()
+        self.assertIn(" — Returns 0 when count \\<= 0 -> List\\<Order>\n", card)
+        self.assertIn(" — Calls \\`rate()\\` for the factor.\n", card)
+        self.commit_maps("Share descriptions that cite code symbols")
+        root, home = self.fresh_clone()
+        db = self.database(self.cli(root, "analyze", home=home), home)
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+            self.assertEqual(conn.execute("SELECT summary FROM descriptions").fetchall(), [(summary,)])
+            self.assertEqual(conn.execute("SELECT summary FROM link_descriptions").fetchall(), [(reason,)])
+        hit, = self.cli(root, "search", "count", home=home)["results"]
+        self.assertEqual((hit["symbol"], hit["basis"]), (METHOD, "derived_summary"))
+        edge, = self.cli(root, "query", "search", '{"query":"factor","kinds":["call"]}', home=home)["results"]
+        self.assertEqual(edge["derived_rationale"], reason)
+        self.assertEqual(self.git(root, "status", "--porcelain"), "")
+        shared = root / CARD
+        shared.write_text(shared.read_text().replace("\\<= 0", "<= 0", 1))
+        before = fingerprint(shared)
+        # A bare '<' fails the escape round trip: the card is held, left
+        # untouched, and named by check.
+        self.assertEqual(held(self.cli(root, "sync", home=home)), [(CARD, "unverified")])
+        self.assertEqual(fingerprint(shared), before)
+        self.assertIn(CARD, self.cli(root, "check", home=home, code=5))
+
+    def test_cards_of_earlier_versions_that_name_a_www_host_stay_readable(self):
+        # Earlier versions accepted a www. host in prose. New text refuses it,
+        # but the cards they wrote are still imported, rebuilt and shared.
+        self.invoice()
+        summary = "Strips the www. prefix from host names."
+        stand_in = summary.replace("www.", "wwwX")
+        self.assertEqual(self.describe_symbol(self.repo, METHOD, stand_in, [REASON])[1]["accepted"], 1)
+        card, proof = self.repo / CARD, self.repo / PROOF
+        card.write_text(card.read_text().replace(stand_in, summary))
+        proof.write_text(proof.read_text().replace(short(stand_in), short(summary)))
+        self.commit_maps("Share a description that an earlier version wrote")
+        root, home = self.fresh_clone()
+        db = self.database(self.cli(root, "analyze", home=home), home)
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+            self.assertEqual(conn.execute("SELECT summary FROM descriptions").fetchall(), [(summary,)])
+        self.assertEqual(self.git(root, "status", "--porcelain"), "")
+        self.cli(self.repo, "rebuild")
+        self.assertIn(summary, card.read_text())
+        self.assertEqual(self.git(self.repo, "status", "--porcelain"), "")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

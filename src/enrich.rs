@@ -15,6 +15,11 @@ use std::{
 
 pub(crate) const SCHEMA: &str = "java-v2";
 pub(crate) const TASK_BUDGET: usize = 59 * 1024;
+/// Metadata of one file group. With a part of source it keeps a worker read
+/// under about 60 KiB.
+pub(crate) const FILE_GROUP_BUDGET: usize = 24 * 1024;
+/// The JSON-escaped size of one file part's source, quotes included.
+pub(crate) const PART_BYTES: usize = 32 * 1024;
 const MAX_LINKS: usize = 32;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -692,6 +697,9 @@ pub fn tasks(
     let mut current_file: Option<&str> = None;
     let mut parts = None;
     let mut num_files = 0;
+    // Files with a line too long for a worker read stay pending.
+    let mut skipped = Vec::new();
+    let mut skip = false;
     let file = args.get("file").map(text).transpose()?;
     let symbol = args.get("symbol").map(text).transpose()?;
     let ids = args
@@ -747,8 +755,17 @@ pub fn tasks(
                 "Mixed worker files"
             );
             current_file = Some(&s.file);
-            parts = Some(file::Parts::new(catalog.files[s.file.as_str()]));
-            num_files += 1;
+            let next = file::Parts::new(catalog.files[s.file.as_str()]);
+            skip = matches!(mode, Tasks::Files { .. }) && next.long_line.is_some();
+            if let (true, Some(line)) = (skip, next.long_line) {
+                skipped.push(json!({"file":s.file,"line":line,"reason":"line_too_long"}));
+            } else {
+                num_files += 1;
+            }
+            parts = Some(next);
+        }
+        if skip {
+            continue;
         }
         let evidence = catalog.evidence(s)?;
         let links: Vec<_> = evidence
@@ -790,11 +807,18 @@ pub fn tasks(
         }
         let cost = serde_json::to_vec(&row)?.len() + 1;
         if matches!(mode, Tasks::Plan(_) | Tasks::Files { .. }) {
+            let limit = if file_mode {
+                FILE_GROUP_BUDGET
+            } else {
+                TASK_BUDGET
+            };
             ensure!(
-                cost <= TASK_BUDGET,
+                cost <= limit,
                 "Declaration metadata exceeds the response budget"
             );
             let mut plan = json!({"id":row["id"],"fingerprint":row["fingerprint"],"cost":cost});
+            // Direct groups bind each declaration to the file its evidence came from.
+            plan["source_sha256"] = row["source_sha256"].clone();
             if let Some(parts) = &parts {
                 plan["file"] = json!(s.file);
                 plan["part"] = json!(parts.part(s.end_byte));
@@ -824,27 +848,177 @@ pub fn tasks(
         rows.iter().map(|t| text(&t["id"])).collect::<Result<_>>()?,
     )?;
     let mut page = json!({"snapshot":graph.id,"batch":batch,"schema":SCHEMA,"language":scan.language,"tasks":rows,"truncated":truncated});
-    if let (Tasks::Context { part, reuse }, Some(parts)) = (mode, parts) {
+    // An edit can remove the part of a direct worker's window or add a line
+    // too long for a read. The session then releases the group, because the
+    // file digest changed. Such files were never assigned.
+    if let (Tasks::Context { part, reuse }, Some(parts)) = (mode, parts)
+        && part <= parts.count()
+        && parts.long_line.is_none()
+    {
         page["file_context"] = parts.context(part, reuse)?;
+    }
+    if !skipped.is_empty() {
+        if skipped.len() > 20 {
+            page["files_skipped_total"] = json!(skipped.len());
+            skipped.truncate(20);
+        }
+        page["files_skipped"] = json!(skipped);
     }
     Ok(page)
 }
 
-// Generated text is untrusted even when the host is local. Keep values on one
-// line and reject markup, invisible formatting and high-signal credential forms.
-static UNSAFE_TEXT: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"(?i)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\x60<>]|\]\s*[(\[]|://|\bbearer\s+\S+|\b(?:password|passwd|api[_-]?key|(?:access[_-]?)?token|(?:client[_-]?)?secret|secret[_-]?key)\s*[:=]|\b(?:sk-|gh[pousr]_|github_pat_)[a-z0-9_-]{12,}|\bAKIA[A-Z0-9]{16}\b")
-        .expect("constant generated text pattern")
+// Generated text is untrusted even when the host is local. Cards escape
+// Markdown punctuation, so code symbols such as `<`, `>`, `->` and backticks
+// stay literal. Three named rules refuse what escaping cannot neutralize.
+static CONTROL: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]").expect("constant control pattern")
+});
+// Brackets are always escaped in cards, so only inline links and bare URLs
+// matter. `www.` closes the autolink gap of GitHub's renderer for new text.
+// Earlier versions accepted it, so text read back from cards may keep it.
+static LINK: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\b[a-z][a-z0-9+.-]*://|://|\bwww\.|\]\(")
+        .expect("constant link pattern")
+});
+// A keyword or bearer match counts only when a secret-like value follows.
+static CREDENTIAL: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r#"(?i)\b(?:password|passwd|api[_-]?key|(?:access[_-]?)?token|(?:client[_-]?)?secret|secret[_-]?key)\s*[:=]\s*("[^"]*"|'[^']*'|[a-z0-9+/=_.~-]+)|\bbearer\s+("[^"]*"|[a-z0-9+/=_.~-]+)|\b(?:sk-|gh[pousr]_|github_pat_)[a-z0-9_-]{12,}|\bAKIA[A-Z0-9]{16}\b"#)
+        .expect("constant credential pattern")
 });
 
-fn summary(value: &Value, limit: usize) -> Result<String> {
+/// A quoted value with at least six characters inside, or an unquoted run of
+/// at least eight characters with an ASCII letter and an ASCII digit.
+fn secret_like(value: &str) -> bool {
+    match value.as_bytes() {
+        [q @ (b'"' | b'\''), inner @ .., end] if end == q => {
+            String::from_utf8_lossy(inner).chars().count() >= 6
+        }
+        _ => {
+            value.chars().count() >= 8
+                && value.bytes().any(|b| b.is_ascii_alphabetic())
+                && value.bytes().any(|b| b.is_ascii_digit())
+        }
+    }
+}
+
+/// The byte offset of the first credential in `s`.
+fn credential(s: &str) -> Option<usize> {
+    let mut found = SENSITIVE.find(s).map(|m| m.start());
+    let mut at = 0;
+    while let Some(c) = CREDENTIAL.captures_at(s, at) {
+        match c.get(1).or_else(|| c.get(2)) {
+            // A harmless value can itself start the next match.
+            Some(value) if !secret_like(value.as_str()) => at = value.start(),
+            _ => {
+                let start = c.get(0).map_or(at, |m| m.start());
+                found = Some(found.map_or(start, |f| f.min(start)));
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// A rule that generated text broke. `at` is the character offset of the
+/// first match in the trimmed text. Matched text is never echoed.
+pub(crate) struct Refusal {
+    reason: &'static str,
+    message: String,
+    allowed: Option<Value>,
+    at: Option<usize>,
+}
+
+impl Refusal {
+    fn into_problem(self, path: String) -> Problem {
+        Problem {
+            at: self.at,
+            ..Problem::new(path, self.reason, self.message, self.allowed)
+        }
+    }
+}
+
+/// Trimmed single-line text up to `limit` characters without control
+/// characters, links or credentials, or every rule it breaks. A `www.` host
+/// counts as a link only in `fresh` text, not in text read back from cards.
+fn plain(value: &Value, limit: usize, fresh: bool) -> std::result::Result<String, Vec<Refusal>> {
+    let refusal = |reason, message: String, allowed, at| Refusal {
+        reason,
+        message,
+        allowed,
+        at,
+    };
+    let Some(raw) = value.as_str() else {
+        return Err(vec![refusal(
+            "wrong_type",
+            "Use a string.".into(),
+            Some(json!({"type":"string"})),
+            None,
+        )]);
+    };
     // Leading spaces could turn a card line into a heading, list or code block.
-    let s = text(value)?.trim();
-    ensure!(
-        s.chars().count() <= limit && !SENSITIVE.is_match(s) && !UNSAFE_TEXT.is_match(s),
-        "Use plain single-line text up to {limit} characters without secrets or markup"
-    );
-    Ok(s.to_owned())
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(vec![refusal(
+            "empty_text",
+            "Write a nonempty statement.".into(),
+            None,
+            None,
+        )]);
+    }
+    let offset = |byte: usize| Some(s[..byte].chars().count());
+    let mut found = Vec::new();
+    let count = s.chars().count();
+    if count > limit {
+        found.push(refusal(
+            "too_long",
+            format!("Shorten the text from {count} to at most {limit} characters."),
+            Some(json!({"max_chars":limit})),
+            None,
+        ));
+    }
+    if let Some(m) = CONTROL.find(s) {
+        let code = m.as_str().chars().next().map_or(0, u32::from);
+        found.push(refusal(
+            "control_character",
+            format!(
+                "Remove the invisible or line-breaking character U+{code:04X}. Write one line."
+            ),
+            None,
+            offset(m.start()),
+        ));
+    }
+    if let Some(m) = LINK
+        .find_iter(s)
+        .find(|m| fresh || !m.as_str().eq_ignore_ascii_case("www."))
+    {
+        found.push(refusal(
+            "link",
+            "Remove the URL or Markdown link. Name the target in words.".into(),
+            None,
+            offset(m.start()),
+        ));
+    }
+    if let Some(at) = credential(s) {
+        found.push(refusal(
+            "credential",
+            "Remove the secret-like value.".into(),
+            None,
+            offset(at),
+        ));
+    }
+    if found.is_empty() {
+        Ok(s.to_owned())
+    } else {
+        Err(found)
+    }
+}
+
+// Provenance is also read back from evidence that earlier versions wrote.
+// Model names never appear in Markdown, so they keep the earlier link rule.
+fn summary(value: &Value, limit: usize) -> Result<String> {
+    plain(value, limit, false).ok().with_context(|| {
+        format!("Use plain single-line text up to {limit} characters without secrets or links")
+    })
 }
 
 fn array(value: &Value, min: usize, max: usize) -> Result<&[Value]> {
@@ -855,56 +1029,166 @@ fn array(value: &Value, min: usize, max: usize) -> Result<&[Value]> {
         .context("Invalid task array length or type")
 }
 
+/// An array with `min..=max` entries, or a problem at `path`.
+fn sized<'v>(
+    value: &'v Value,
+    path: &str,
+    min: usize,
+    max: usize,
+    found: &mut Vec<Problem>,
+) -> Option<&'v [Value]> {
+    let Some(values) = value.as_array() else {
+        found.push(Problem::new(
+            path,
+            "wrong_type",
+            "Use an array.",
+            Some(json!({"type":"array"})),
+        ));
+        return None;
+    };
+    if !(min..=max).contains(&values.len()) {
+        found.push(Problem::new(
+            path,
+            "count",
+            format!("Use {min} to {max} entries."),
+            Some(json!({"min":min,"max":max})),
+        ));
+        return None;
+    }
+    Some(values)
+}
+
+/// Checks one claim completely and adds each of its problems to `found`.
 fn validate_claim(
     raw: &Value,
+    path: &str,
     s: &Symbol,
     evidence: &Evidence,
     links: &mut BTreeMap<usize, String>,
-) -> Result<Claim> {
-    fields(raw, &["text", "lines", "sites"])?;
+    found: &mut Vec<Problem>,
+    fresh: bool,
+) -> Option<Claim> {
+    let before = found.len();
+    let Some(row) = raw.as_object() else {
+        found.push(Problem::new(
+            path,
+            "wrong_type",
+            "Use an object with text and lines or sites.",
+            Some(json!({"type":"object"})),
+        ));
+        return None;
+    };
+    if row
+        .keys()
+        .any(|k| !["text", "lines", "sites"].contains(&k.as_str()))
+    {
+        found.push(Problem::new(
+            path,
+            "unknown_field",
+            "Use only text, lines and sites.",
+            Some(json!({"fields":["text","lines","sites"]})),
+        ));
+    }
     let mut lines = Vec::new();
-    let mut sites = Vec::new();
     if let Some(values) = raw.get("lines") {
-        for value in array(values, 1, 16)? {
-            let line = value
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|n| (s.start_line..=s.end_line).contains(n))
-                .context("Invalid line outside the declaration")?;
-            ensure!(!lines.contains(&line), "Duplicate evidence line");
-            lines.push(line);
+        let path = format!("{path}.lines");
+        for (j, value) in sized(values, &path, 1, 16, found)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            let path = format!("{path}[{j}]");
+            match value.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                Some(line) if (s.start_line..=s.end_line).contains(&line) => {
+                    if lines.contains(&line) {
+                        found.push(Problem::new(
+                            path,
+                            "duplicate_line",
+                            "Cite each line once per claim.",
+                            None,
+                        ));
+                    } else {
+                        lines.push(line);
+                    }
+                }
+                _ => found.push(Problem::new(
+                    path,
+                    "line_outside_declaration",
+                    format!("Cite a line from {} to {}.", s.start_line, s.end_line),
+                    Some(json!({"lines":[s.start_line, s.end_line]})),
+                )),
+            }
         }
     }
-    let message = summary(
-        &raw["text"],
-        if raw.get("sites").is_some() { 140 } else { 500 },
-    )?;
+    let limit = if raw.get("sites").is_some() { 140 } else { 500 };
+    let text = match plain(&raw["text"], limit, fresh) {
+        Ok(text) => Some(text),
+        Err(refusals) => {
+            let path = format!("{path}.text");
+            found.extend(refusals.into_iter().map(|r| r.into_problem(path.clone())));
+            None
+        }
+    };
+    let mut sites = Vec::new();
     if let Some(values) = raw.get("sites") {
-        for value in array(values, 1, MAX_LINKS)? {
-            let id = text(value)?;
-            let call = evidence
-                .links
-                .iter()
-                .find(|call| call.site_id(s) == id)
-                .context("Invalid site for this declaration")?;
-            ensure!(
-                links.insert(call.key(), message.clone()).is_none(),
-                "Duplicate evidence site"
-            );
-            sites.push(id.to_owned());
+        let path = format!("{path}.sites");
+        for (j, value) in sized(values, &path, 1, MAX_LINKS, found)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            let path = format!("{path}[{j}]");
+            let id = value.as_str().unwrap_or_default();
+            let Some(call) = evidence.links.iter().find(|call| call.site_id(s) == id) else {
+                let offered = evidence
+                    .links
+                    .iter()
+                    .map(|call| call.site_id(s))
+                    .collect::<Vec<_>>();
+                found.push(Problem::new(
+                    path,
+                    "unknown_site",
+                    "Cite an offered site_id of this declaration.",
+                    Some(json!({"sites":offered})),
+                ));
+                continue;
+            };
+            if links
+                .insert(call.key(), text.clone().unwrap_or_default())
+                .is_some()
+            {
+                found.push(Problem::new(
+                    path,
+                    "duplicate_site",
+                    "Cite each site once per declaration.",
+                    None,
+                ));
+            } else {
+                sites.push(id.to_owned());
+            }
         }
     }
-    ensure!(
-        !lines.is_empty() || !sites.is_empty(),
-        "Invalid claim without evidence"
-    );
-    Ok(Claim {
-        text: message,
+    if raw.get("lines").is_none() && raw.get("sites").is_none() {
+        found.push(Problem::new(
+            path,
+            "no_evidence",
+            "Cite lines or sites for this claim.",
+            None,
+        ));
+    }
+    if found.len() > before {
+        return None;
+    }
+    Some(Claim {
+        text: text?,
         lines,
         sites,
     })
 }
 
+/// Checks every claim and unknown entry of an item. The error is
+/// `InvalidItems` with each problem of this item. `fresh` is false for text
+/// read back from a card.
 fn describe(
     item: &Value,
     s: &Symbol,
@@ -912,24 +1196,64 @@ fn describe(
     host: &str,
     model: &str,
     language: &str,
+    fresh: bool,
 ) -> Result<Description> {
+    let mut found = Vec::new();
     let mut links = BTreeMap::new();
-    let facts = array(&item["facts"], 0, 40)?
+    let mut facts = Vec::new();
+    for (i, v) in sized(&item["facts"], "facts", 0, 40, &mut found)
+        .unwrap_or_default()
         .iter()
-        .map(|v| validate_claim(v, s, &ev, &mut links))
-        .collect::<Result<Vec<_>>>()?;
-    let purpose = match item.get("purpose").context("Missing purpose")? {
-        Value::Null => None,
-        claim => Some(validate_claim(claim, s, &ev, &mut links)?),
+        .enumerate()
+    {
+        facts.extend(validate_claim(
+            v,
+            &format!("facts[{i}]"),
+            s,
+            &ev,
+            &mut links,
+            &mut found,
+            fresh,
+        ));
+    }
+    let purpose = match item.get("purpose") {
+        None => {
+            found.push(Problem::new(
+                "purpose",
+                "missing_purpose",
+                "Add purpose: null unless the code supports one.",
+                Some(json!({"type":"null or object"})),
+            ));
+            None
+        }
+        Some(Value::Null) => None,
+        Some(claim) => validate_claim(claim, "purpose", s, &ev, &mut links, &mut found, fresh),
     };
-    let unknown = array(&item["unknown"], 0, 8)?
+    let mut unknown = Vec::new();
+    for (i, v) in sized(&item["unknown"], "unknown", 0, 8, &mut found)
+        .unwrap_or_default()
         .iter()
-        .map(|v| summary(v, 100))
-        .collect::<Result<Vec<_>>>()?;
-    ensure!(
-        !facts.is_empty() || !unknown.is_empty(),
-        "Explain missing facts in unknown"
-    );
+        .enumerate()
+    {
+        match plain(v, 100, fresh) {
+            Ok(text) => unknown.push(text),
+            Err(refusals) => found.extend(
+                refusals
+                    .into_iter()
+                    .map(|r| r.into_problem(format!("unknown[{i}]"))),
+            ),
+        }
+    }
+    if item["facts"].as_array().is_some_and(Vec::is_empty)
+        && item["unknown"].as_array().is_some_and(Vec::is_empty)
+    {
+        found.push(Problem::new(
+            "item",
+            "no_content",
+            "Add a fact or explain the missing evidence in unknown.",
+            None,
+        ));
+    }
     let prose = facts
         .iter()
         .filter(|f| !f.lines.is_empty())
@@ -938,10 +1262,21 @@ fn describe(
         .collect::<Vec<_>>()
         .join(" ");
     let limit = if s.kind == "type" { 500 } else { 300 };
-    ensure!(
-        prose.chars().count() <= limit,
-        "Invalid description length. Limit is {limit} characters"
-    );
+    let length = prose.chars().count();
+    if length > limit {
+        found.push(Problem::new(
+            "item",
+            "description_too_long",
+            format!("Shorten the line facts and purpose from {length} to at most {limit} characters, spaces included."),
+            Some(json!({"max_chars":limit})),
+        ));
+    }
+    if !found.is_empty() {
+        for problem in &mut found {
+            problem.id = s.id.clone();
+        }
+        return Err(InvalidItems(found).into());
+    }
     let cache_key = digest(serde_json::to_vec(&(
         SCHEMA,
         &ev.fingerprint,
@@ -1013,11 +1348,171 @@ fn provenance(args: &Value) -> Result<(&str, String)> {
     Ok((host, model))
 }
 
+/// A direct worker's declaration, bound to the digest of the file its
+/// evidence came from.
+pub struct Bound {
+    pub id: String,
+    pub sha256: String,
+}
+
+/// Declarations of a bound group whose evidence changed since the worker
+/// read it, with the problems of the group's other items. Nothing was written.
+#[derive(Debug, Default)]
+pub struct Stale {
+    pub ids: Vec<String>,
+    /// The file of at least one declaration changed.
+    pub file_changed: bool,
+    /// At least one declaration was removed, renamed, became ineligible or
+    /// was described elsewhere.
+    pub gone: bool,
+    /// An `evidence_changed` problem for each listed declaration, then every
+    /// problem of the other items, in the same envelope as `InvalidItems`.
+    pub(crate) problems: InvalidItems,
+}
+impl Stale {
+    fn add(&mut self, item: usize, id: &str) {
+        self.ids.push(id.to_owned());
+        self.problems.0.push(Problem {
+            item,
+            id: id.to_owned(),
+            ..Problem::new(
+                "item",
+                "evidence_changed",
+                "Read the assignment again and rewrite this item from the new evidence.",
+                None,
+            )
+        });
+    }
+}
+impl std::fmt::Display for Stale {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Stale task fingerprint. Request tasks again")
+    }
+}
+impl std::error::Error for Stale {}
+
+/// A reply lists at most this many problems and counts the rest.
+pub(crate) const MAX_PROBLEMS: usize = 50;
+const ITEM_FIELDS: [&str; 5] = ["id", "fingerprint", "facts", "purpose", "unknown"];
+
+/// One thing to fix in a submitted item. `path` is relative to the item.
+#[derive(Debug)]
+pub(crate) struct Problem {
+    /// The item's index in the submitted order.
+    pub item: usize,
+    /// The declaration ID.
+    pub id: String,
+    pub path: String,
+    pub reason: &'static str,
+    pub message: String,
+    pub allowed: Option<Value>,
+    /// The character offset of a refused construct in the trimmed text.
+    pub at: Option<usize>,
+}
+
+impl Problem {
+    pub(crate) fn new(
+        path: impl Into<String>,
+        reason: &'static str,
+        message: impl Into<String>,
+        allowed: Option<Value>,
+    ) -> Self {
+        Self {
+            item: 0,
+            id: String::new(),
+            path: path.into(),
+            reason,
+            message: message.into(),
+            allowed,
+            at: None,
+        }
+    }
+
+    fn body(&self) -> Value {
+        let mut body = json!({"path":self.path,"reason":self.reason,"message":self.message});
+        if let Some(allowed) = &self.allowed {
+            body["allowed"] = allowed.clone();
+        }
+        if let Some(at) = self.at {
+            body["at"] = json!(at);
+        }
+        body
+    }
+}
+
+/// Every problem of a refused submission. Nothing was written.
+#[derive(Debug, Default)]
+pub(crate) struct InvalidItems(pub Vec<Problem>);
+
+impl InvalidItems {
+    /// Each problem with its item index, keyed by worker ref when `refs`
+    /// maps declaration IDs to refs, otherwise by item and declaration ID.
+    pub(crate) fn keyed<'a>(
+        &'a self,
+        refs: Option<&'a HashMap<&str, &str>>,
+    ) -> impl Iterator<Item = (usize, Value)> + 'a {
+        self.0.iter().map(move |p| {
+            let mut body = p.body();
+            match refs.and_then(|refs| refs.get(p.id.as_str())) {
+                Some(key) => body["ref"] = json!(key),
+                None => {
+                    body["item"] = json!(p.item);
+                    body["id"] = json!(p.id);
+                }
+            }
+            (p.item, body)
+        })
+    }
+}
+
+// The CLI maps this message to exit code 2 by its first word. It must never
+// contain the words that select the integrity or limit codes.
+impl std::fmt::Display for InvalidItems {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Invalid submission. Fix every listed problem: ")?;
+        for (n, p) in self.0.iter().take(MAX_PROBLEMS).enumerate() {
+            if n > 0 {
+                f.write_str("; ")?;
+            }
+            write!(f, "items[{}]", p.item)?;
+            if p.path != "item" {
+                write!(f, ".{}", p.path)?;
+            }
+            write!(f, " {}", p.reason)?;
+            if let Some(at) = p.at {
+                write!(f, " at {at}")?;
+            }
+            write!(f, ": {}", p.message.trim_end_matches('.'))?;
+        }
+        if self.0.len() > MAX_PROBLEMS {
+            write!(f, "; and {} more", self.0.len() - MAX_PROBLEMS)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for InvalidItems {}
+
+/// One reply with the `error` code and every listed problem, such as
+/// `invalid_submission` or `evidence_changed`.
+pub(crate) fn rejection(error: &str, mut problems: Vec<Value>, next: &str) -> Value {
+    let more = problems.len().saturating_sub(MAX_PROBLEMS);
+    problems.truncate(MAX_PROBLEMS);
+    let mut reply = json!({"error":error,"problems":problems,"next":next});
+    if more > 0 {
+        reply["more"] = json!(more);
+    }
+    reply
+}
+
+/// With `bound`, the session token proves group membership, so the snapshot
+/// and batch checks give way to a check of every declaration's evidence.
 pub fn submit(
     scan: &Scan,
     current: &mut Snapshot,
     args: &Value,
     scope: Option<&str>,
+    bound: Option<&[Bound]>,
 ) -> Result<usize> {
     fields(
         args,
@@ -1027,7 +1522,7 @@ pub fn submit(
     )?;
     ensure!(args["confirm"] == true, "Confirm enrichment before writing");
     ensure!(
-        args["snapshot"] == current.id,
+        bound.is_some() || args["snapshot"] == current.id,
         "Stale snapshot. Request tasks again"
     );
     let (host, model) = provenance(args)?;
@@ -1040,22 +1535,49 @@ pub fn submit(
         "Invalid description language"
     );
     ensure!(
-        args["batch"]
-            == batch_id(
-                scope,
-                &current.id,
-                items
-                    .iter()
-                    .map(|i| text(&i["id"]))
-                    .collect::<Result<_>>()?
-            )?,
+        bound.is_some()
+            || args["batch"]
+                == batch_id(
+                    scope,
+                    &current.id,
+                    items
+                        .iter()
+                        .map(|i| text(&i["id"]))
+                        .collect::<Result<_>>()?
+                )?,
         "Invalid batch. Return all and only the requested task IDs"
     );
     let mut catalog = Catalog::new(scan, current)?;
+    // Changed evidence in a bound group stops nothing else. The other items
+    // are still checked, so one reply lists every problem of the group.
+    let mut stale = Stale::default();
+    if let Some(bound) = bound {
+        for (i, item) in items.iter().enumerate() {
+            let id = text(&item["id"])?;
+            let Some(s) = catalog.symbols.get(id).copied().filter(|s| eligible(s)) else {
+                stale.gone = true;
+                stale.add(i, id);
+                continue;
+            };
+            let read = bound.iter().find(|b| b.id == id).map(|b| b.sha256.as_str());
+            if read != Some(catalog.files[s.file.as_str()].sha256.as_str()) {
+                stale.file_changed = true;
+                stale.add(i, id);
+            } else if item["fingerprint"] != catalog.evidence(s)?.fingerprint {
+                stale.add(i, id);
+            }
+        }
+    }
     let mut batch = BTreeMap::new();
-    for item in items {
-        fields(item, &["id", "fingerprint", "facts", "purpose", "unknown"])?;
+    // State and protocol errors stop at once. Every problem a worker can fix
+    // is collected across all items before anything changes.
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for (i, item) in items.iter().enumerate() {
         let id = text(&item["id"])?;
+        if stale.ids.iter().any(|changed| changed == id) {
+            continue;
+        }
         let s = catalog
             .symbols
             .get(id)
@@ -1067,12 +1589,50 @@ pub fn submit(
             item["fingerprint"] == evidence.fingerprint,
             "Stale task fingerprint. Request tasks again"
         );
-        let d = describe(item, s, evidence, host, &model, &scan.language)?;
-        ensure!(
-            current.descriptions.get(id).is_none_or(|known| *known == d),
-            "Conflicting description. Existing work was preserved"
-        );
-        ensure!(batch.insert(s.id.clone(), d).is_none(), "Duplicate task");
+        ensure!(seen.insert(id), "Duplicate task");
+        let mut problems = Vec::new();
+        if item
+            .as_object()
+            .is_some_and(|row| row.keys().any(|k| !ITEM_FIELDS.contains(&k.as_str())))
+        {
+            problems.push(Problem::new(
+                "item",
+                "unknown_field",
+                "Use only id, fingerprint, facts, purpose and unknown.",
+                Some(json!({"fields":ITEM_FIELDS})),
+            ));
+        }
+        let described = describe(item, s, evidence, host, &model, &scan.language, true);
+        let known = current.descriptions.get(id);
+        // Another session, the CLI or a pulled card described a bound
+        // declaration after dispatch. Its group no longer owns it.
+        if bound.is_some() && known.is_some_and(|known| described.as_ref().ok() != Some(known)) {
+            stale.gone = true;
+            stale.add(i, id);
+            continue;
+        }
+        match described {
+            Ok(d) => {
+                ensure!(
+                    known.is_none_or(|known| *known == d),
+                    "Conflicting description. Existing work was preserved"
+                );
+                batch.insert(s.id.clone(), d);
+            }
+            Err(err) => problems.extend(err.downcast::<InvalidItems>()?.0),
+        }
+        for mut problem in problems {
+            problem.item = i;
+            problem.id = id.to_owned();
+            found.push(problem);
+        }
+    }
+    if !stale.ids.is_empty() {
+        stale.problems.0.extend(found);
+        return Err(stale.into());
+    }
+    if !found.is_empty() {
+        return Err(InvalidItems(found).into());
     }
     // Validate the entire batch before changing even one entry. Identical
     // retries are accepted without publishing a replacement.
@@ -1142,19 +1702,465 @@ mod tests {
         assert!(summary(&json!("é".repeat(140)), 140).is_ok());
         assert!(summary(&json!("é".repeat(141)), 140).is_err());
         for value in [
-            "",
-            "  ",
-            "a\nb",
-            "a\u{202e}b",
-            "a\u{2028}b",
-            "![x](payload)",
+            "Throws when quantity <= 0",
+            "Returns a List<Order> sorted by date",
+            "Maps each line -> total",
+            "Calls `Basket#buy`",
             "<img>",
-            "Authorization: Bearer example",
-            "password = example",
-            "-----BEGIN RSA PRIVATE KEY-----",
+            "Validates the token: rejects expired values",
+            "Sets password = null",
+            "Adds the Bearer token header",
+            "Reads args[0] (the path)",
+            "Sums matrix[i][j]",
         ] {
-            assert!(summary(&json!(value), 140).is_err());
+            assert_eq!(plain(&json!(value), 140, true).ok().as_deref(), Some(value));
         }
+        let github = format!("Uses ghp_{}", "a1".repeat(18));
+        let aws = "Key AKIAA1B2C3D4E5F6G7H8".to_owned();
+        let long = "x".repeat(141);
+        for (value, reason, at) in [
+            ("a\nb", "control_character", Some(1)),
+            ("a\u{202e}b", "control_character", Some(1)),
+            ("a\u{2028}b", "control_character", Some(1)),
+            ("![x](payload)", "link", Some(3)),
+            ("See https://example.com", "link", Some(4)),
+            ("Visit www.example.com", "link", Some(6)),
+            (
+                "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9",
+                "credential",
+                Some(15),
+            ),
+            ("Sets password = \"example1\"", "credential", Some(5)),
+            ("token: abc123def456", "credential", Some(0)),
+            (
+                "Reads token: id then token: abc123def456",
+                "credential",
+                Some(21),
+            ),
+            (github.as_str(), "credential", Some(5)),
+            (aws.as_str(), "credential", Some(4)),
+            ("-----BEGIN RSA PRIVATE KEY-----", "credential", Some(0)),
+            (long.as_str(), "too_long", None),
+            ("", "empty_text", None),
+            ("  ", "empty_text", None),
+        ] {
+            let found = plain(&json!(value), 140, true).err().unwrap_or_default();
+            let [refusal] = &found[..] else {
+                panic!("{value:?} gave {} refusals", found.len());
+            };
+            assert_eq!((refusal.reason, refusal.at), (reason, at), "{value:?}");
+            for secret in ["example", "eyJ", "abc123", "a1a1", "A1B2", "PRIVATE"] {
+                assert!(!refusal.message.contains(secret), "{}", refusal.message);
+            }
+            let message = refusal.message.to_lowercase();
+            assert!(!EXIT_WORDS.iter().any(|w| message.contains(w)), "{message}");
+        }
+        let newline = plain(&json!("a\u{2028}b"), 140, true)
+            .err()
+            .unwrap_or_default();
+        assert!(newline[0].message.contains("U+2028"));
+        let both = plain(&json!(format!("See https://example.com {long}")), 140, true);
+        let reasons = both
+            .err()
+            .unwrap_or_default()
+            .iter()
+            .map(|r| r.reason)
+            .collect::<Vec<_>>();
+        assert_eq!(reasons, ["too_long", "link"]);
+        let error = summary(&json!("a\nb"), 80).unwrap_err().to_string();
+        assert!(error.starts_with("Use plain single-line text up to 80 characters"));
+    }
+
+    /// A.java declares the given methods and B.java declares c().
+    fn project(a: &str) -> Result<(Scan, Snapshot)> {
+        let files = [
+            ("A.java", a),
+            ("B.java", "class B { int c() { return 3; } }\n"),
+        ];
+        let mut symbols = Vec::new();
+        for (file, text) in files {
+            for name in ["a", "b", "c"] {
+                let Some(start) = text.find(&format!("int {name}()")) else {
+                    continue;
+                };
+                let end = start + text[start..].find('}').context("Missing method end")? + 1;
+                symbols.push(serde_json::from_value::<Symbol>(json!({
+                    "id":name, "kind":"method", "name":name, "signature":format!("T#{name}()"),
+                    "file":file, "startLine":1, "endLine":1, "startByte":start, "endByte":end,
+                    "parent":"", "test":false, "entry":false, "summary":""
+                }))?);
+            }
+        }
+        let scan = Scan {
+            files: files
+                .iter()
+                .map(|(path, text)| Source {
+                    path: (*path).into(),
+                    sha256: digest(text),
+                    text: (*text).into(),
+                    test: false,
+                })
+                .collect(),
+            hashes: BTreeMap::new(),
+            id: digest(a),
+            skipped: 0,
+            skipped_by_reason: Default::default(),
+            policy: String::new(),
+            language: "en".into(),
+            vectors: false,
+            skipped_files: vec![],
+        };
+        let graph = Snapshot {
+            id: scan.id.clone(),
+            hashes: BTreeMap::new(),
+            analysis: crate::store::Analysis {
+                symbols,
+                sites: Vec::new(),
+                relations: Vec::new(),
+                limitations: Vec::new(),
+            },
+            scip: None,
+            descriptions: BTreeMap::new(),
+        };
+        Ok((scan, graph))
+    }
+
+    #[test]
+    fn bound_groups_report_every_changed_declaration_before_writing() -> Result<()> {
+        let (scan, mut graph) =
+            project("class A { int a() { return 1; } int b() { return 2; } }\n")?;
+        let mut catalog = Catalog::new(&scan, &graph)?;
+        let mut fingerprints = HashMap::new();
+        for id in ["a", "b", "c"] {
+            let s = catalog.symbols[id];
+            fingerprints.insert(id, catalog.evidence(s)?.fingerprint);
+        }
+        let item = |id: &str, fingerprint: &str| {
+            json!({"id":id, "fingerprint":fingerprint, "purpose":null, "unknown":[],
+                "facts":[{"text":"Returns a constant.", "lines":[1]}]})
+        };
+        let args = |items: Vec<Value>| json!({"language":"en", "host":"codex", "model":"gpt-6-luna", "confirm":true, "items":items});
+        let sha = |path: &str| digest(&scan.files.iter().find(|f| f.path == path).unwrap().text);
+        let bound = |a: &str| {
+            [
+                ("a", a.to_owned()),
+                ("b", sha("A.java")),
+                ("c", sha("B.java")),
+                ("x", String::new()),
+            ]
+            .map(|(id, sha256)| Bound {
+                id: id.into(),
+                sha256,
+            })
+        };
+        // A changed file, changed evidence and a removed declaration are all
+        // reported at once, and nothing is written.
+        let mixed = args(vec![
+            item("a", &fingerprints["a"]),
+            item("b", &fingerprints["b"]),
+            item("c", "changed"),
+            item("x", "removed"),
+        ]);
+        let err = submit(&scan, &mut graph, &mixed, None, Some(&bound("old")[..]))
+            .expect_err("changed evidence");
+        let stale = err.downcast_ref::<Stale>().expect("stale declarations");
+        assert_eq!(stale.ids, ["a", "c", "x"]);
+        assert!(stale.file_changed && stale.gone);
+        assert_eq!(
+            err.to_string(),
+            "Stale task fingerprint. Request tasks again"
+        );
+        assert!(graph.descriptions.is_empty());
+        let evidence = args(vec![item("b", &fingerprints["b"]), item("c", "changed")]);
+        let err = submit(
+            &scan,
+            &mut graph,
+            &evidence,
+            None,
+            Some(&bound(&sha("A.java"))[..]),
+        )
+        .expect_err("changed evidence");
+        let stale = err.downcast_ref::<Stale>().expect("stale declarations");
+        assert_eq!(stale.ids, ["c"]);
+        assert!(!stale.file_changed && !stale.gone);
+        assert!(graph.descriptions.is_empty());
+        // Bound groups need neither the snapshot nor the batch of a page.
+        let current = args(vec![
+            item("a", &fingerprints["a"]),
+            item("c", &fingerprints["c"]),
+        ]);
+        assert_eq!(
+            submit(
+                &scan,
+                &mut graph,
+                &current,
+                None,
+                Some(&bound(&sha("A.java"))[..])
+            )?,
+            2
+        );
+        assert_eq!(graph.descriptions.len(), 2);
+        // An ordinary batch stays bound to its snapshot.
+        let mut page = args(vec![item("b", &fingerprints["b"])]);
+        page["snapshot"] = json!("earlier");
+        let err = submit(&scan, &mut graph, &page, None, None).expect_err("stale snapshot");
+        assert_eq!(err.to_string(), "Stale snapshot. Request tasks again");
+        Ok(())
+    }
+
+    const EXIT_WORDS: [&str; 9] = [
+        "budget",
+        "exceeds",
+        "conflict",
+        "digest",
+        "mismatch",
+        "integrity",
+        "unverified",
+        "tamper",
+        "altered",
+    ];
+
+    #[test]
+    fn describe_lists_every_problem_of_an_item() -> Result<()> {
+        let owner = serde_json::from_value::<Symbol>(json!({
+            "id":"m", "kind":"method", "name":"m", "signature":"T#m()", "file":"T.java",
+            "startLine":12, "endLine":40, "startByte":10, "endByte":64, "parent":"t",
+            "test":false, "entry":false, "summary":""
+        }))?;
+        let symbols = HashMap::from([("m", &owner)]);
+        let site = serde_json::from_value::<Site>(json!({
+            "owner":"m", "target":"m", "name":"m", "op":"CALL", "resolution":"resolved",
+            "line":13, "startByte":20, "endByte":23, "dispatch":"virtual",
+            "condition":"", "candidates":["m"]
+        }))?;
+        let evidence = || Evidence {
+            fingerprint: "f".into(),
+            links: resolved_calls(&owner, &[&site], &symbols).collect(),
+            links_truncated: false,
+        };
+        let long = "y".repeat(160);
+        let item = json!({
+            "facts":[
+                {"text":"Starts here.", "lines":[41, 12, 12]},
+                {"text":"x".repeat(141), "sites":["s10"]},
+                {"text":"Calls itself.", "sites":["s99", "s10"]},
+                {"text":long, "lines":[13]},
+                {"text":long, "lines":[14]},
+            ],
+            "purpose":null,
+            "unknown":["See https://example.com"]
+        });
+        let error =
+            describe(&item, &owner, evidence(), "codex", "gpt-6-luna", "en", true).unwrap_err();
+        let invalid = error.downcast::<InvalidItems>()?;
+        let found = invalid
+            .0
+            .iter()
+            .map(|p| (p.path.as_str(), p.reason, p.allowed.clone(), p.at))
+            .collect::<Vec<_>>();
+        let lines = Some(json!({"lines":[12, 40]}));
+        assert_eq!(
+            found,
+            [
+                ("facts[0].lines[0]", "line_outside_declaration", lines, None),
+                ("facts[0].lines[2]", "duplicate_line", None, None),
+                (
+                    "facts[1].text",
+                    "too_long",
+                    Some(json!({"max_chars":140})),
+                    None
+                ),
+                (
+                    "facts[2].sites[0]",
+                    "unknown_site",
+                    Some(json!({"sites":["s10"]})),
+                    None
+                ),
+                ("facts[2].sites[1]", "duplicate_site", None, None),
+                ("unknown[0]", "link", None, Some(4)),
+                (
+                    "item",
+                    "description_too_long",
+                    Some(json!({"max_chars":300})),
+                    None
+                ),
+            ]
+        );
+        assert!(invalid.0.iter().all(|p| p.id == "m"));
+        assert!(invalid.0[6].message.contains("321"));
+        let text = invalid.to_string();
+        assert!(text.starts_with("Invalid submission. Fix every listed problem: "));
+        for p in &invalid.0 {
+            let path = if p.path == "item" {
+                String::new()
+            } else {
+                format!(".{}", p.path)
+            };
+            assert!(
+                text.contains(&format!("items[0]{path} {}", p.reason)),
+                "{text}"
+            );
+        }
+        assert!(text.contains("unknown[0] link at 4: "));
+        // A valid item passes.
+        let valid = json!({"facts":[{"text":"Calls itself.", "sites":["s10"]}, {"text":"Starts.", "lines":[12]}],
+            "purpose":null, "unknown":[]});
+        let d = describe(
+            &valid,
+            &owner,
+            evidence(),
+            "codex",
+            "gpt-6-luna",
+            "en",
+            true,
+        )?;
+        assert_eq!((d.summary.as_str(), d.links.len()), ("Starts.", 1));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_items_message_keeps_exit_code_2() {
+        let problems = (0..60)
+            .map(|i| Problem {
+                item: i % 3,
+                id: format!("id{i}"),
+                ..Problem::new(
+                    format!("facts[{i}].lines[0]"),
+                    "line_outside_declaration",
+                    "Cite a line from 12 to 40.",
+                    Some(json!({"lines":[12, 40]})),
+                )
+            })
+            .collect();
+        let invalid = InvalidItems(problems);
+        let text = invalid.to_string();
+        assert!(text.starts_with("Invalid "));
+        assert!(text.contains(
+            "; items[1].facts[1].lines[0] line_outside_declaration: Cite a line from 12 to 40; "
+        ));
+        assert!(text.ends_with("; and 10 more"));
+        let lower = text.to_lowercase();
+        assert!(!EXIT_WORDS.iter().any(|w| lower.contains(w)), "{text}");
+        let reply = rejection(
+            "invalid_submission",
+            invalid.keyed(None).map(|(_, p)| p).collect(),
+            "Fix them.",
+        );
+        assert_eq!(reply["error"], "invalid_submission");
+        assert_eq!(
+            reply["problems"].as_array().map(Vec::len),
+            Some(MAX_PROBLEMS)
+        );
+        assert_eq!(reply["more"], 10);
+        assert_eq!(
+            reply["problems"][1],
+            json!({"item":1, "id":"id1", "path":"facts[1].lines[0]", "reason":"line_outside_declaration",
+                "message":"Cite a line from 12 to 40.", "allowed":{"lines":[12, 40]}})
+        );
+        let refs = HashMap::from([("id1", "0f9e8d7c6b5a")]);
+        let (item, keyed) = invalid.keyed(Some(&refs)).nth(1).unwrap_or_default();
+        assert_eq!((item, &keyed["ref"]), (1, &json!("0f9e8d7c6b5a")));
+        assert!(keyed.get("id").is_none());
+        let short = rejection("invalid_submission", vec![json!({})], "Fix it.");
+        assert!(short.get("more").is_none());
+    }
+
+    #[test]
+    fn text_read_back_from_cards_keeps_the_earlier_link_rule() {
+        let found = |value: &str, fresh| {
+            plain(&json!(value), 140, fresh)
+                .err()
+                .unwrap_or_default()
+                .iter()
+                .map(|r| (r.reason, r.at))
+                .collect::<Vec<_>>()
+        };
+        // Earlier versions accepted a www. host. New text refuses it.
+        let host = "Strips the www. prefix from host names";
+        assert_eq!(plain(&json!(host), 140, false).ok().as_deref(), Some(host));
+        assert_eq!(found(host, true), [("link", Some(11))]);
+        let both = "Visit WWW.x.org or ftp://x";
+        assert_eq!(found(both, true), [("link", Some(6))]);
+        // Every other rule still applies to text read back from cards.
+        for (value, refusal) in [
+            (both, ("link", Some(19))),
+            ("See ![x](y)", ("link", Some(7))),
+            ("a\u{2028}b", ("control_character", Some(1))),
+            ("token: abc123def456", ("credential", Some(0))),
+        ] {
+            assert_eq!(found(value, false), [refusal], "{value}");
+        }
+        assert!(summary(&json!("www.local-model"), 80).is_ok());
+    }
+
+    #[test]
+    fn bound_groups_list_every_problem_and_release_what_was_described_elsewhere() -> Result<()> {
+        let (scan, mut graph) =
+            project("class A { int a() { return 1; } int b() { return 2; } }\n")?;
+        let mut catalog = Catalog::new(&scan, &graph)?;
+        let mut fingerprints = HashMap::new();
+        for id in ["a", "b", "c"] {
+            let s = catalog.symbols[id];
+            fingerprints.insert(id, catalog.evidence(s)?.fingerprint);
+        }
+        let item = |id: &str, fingerprint: &str, text: &str, line: u32| {
+            json!({"id":id, "fingerprint":fingerprint, "purpose":null, "unknown":[],
+                "facts":[{"text":text, "lines":[line]}]})
+        };
+        let constant = |id: &str| item(id, &fingerprints[id], "Returns a constant.", 1);
+        let args = |items: Vec<Value>| json!({"language":"en", "host":"codex", "model":"gpt-6-luna", "confirm":true, "items":items});
+        let sha = |path: &str| digest(&scan.files.iter().find(|f| f.path == path).unwrap().text);
+        let bound = [("a", "A.java"), ("b", "A.java"), ("c", "B.java")].map(|(id, path)| Bound {
+            id: id.into(),
+            sha256: sha(path),
+        });
+        let save =
+            |graph: &mut Snapshot, items| submit(&scan, graph, &args(items), None, Some(&bound));
+        let stale = |err: anyhow::Error| {
+            let stale = err.downcast::<Stale>().expect("stale declarations");
+            let problems = stale.problems.0.iter();
+            let listed = problems.map(|p| (p.item, p.id.clone(), p.path.clone(), p.reason));
+            (stale.ids.clone(), stale.gone, listed.collect::<Vec<_>>())
+        };
+        // Changed evidence leaves the other items checked, in the same envelope.
+        let mixed = vec![
+            item("a", &fingerprints["a"], "Returns a constant.", 9),
+            constant("b"),
+            item("c", "changed", "Returns a constant.", 1),
+        ];
+        let changed = (2, "c".into(), "item".into(), "evidence_changed");
+        let invalid = (
+            0,
+            "a".into(),
+            "facts[0].lines[0]".into(),
+            "line_outside_declaration",
+        );
+        let err = save(&mut graph, mixed).expect_err("changed evidence");
+        assert_eq!(
+            stale(err),
+            (vec!["c".into()], false, vec![changed, invalid])
+        );
+        assert!(graph.descriptions.is_empty());
+        assert_eq!(save(&mut graph, vec![constant("b")])?, 1);
+        // Another client describes a with other text after dispatch.
+        let mut page = args(vec![item("a", &fingerprints["a"], "Returns one.", 1)]);
+        page["snapshot"] = json!(graph.id);
+        page["batch"] = json!(batch_id(None, &graph.id, vec!["a"])?);
+        assert_eq!(submit(&scan, &mut graph, &page, None, None)?, 1);
+        // The group gives a up, and its identical retry of b stays accepted.
+        let err = save(&mut graph, vec![constant("a"), constant("b")]).expect_err("taken");
+        let taken = (0, "a".into(), "item".into(), "evidence_changed");
+        assert_eq!(stale(err), (vec!["a".into()], true, vec![taken]));
+        assert_eq!(save(&mut graph, vec![constant("b")])?, 0);
+        // An ordinary batch keeps the plain conflict, and the earlier text stays.
+        page["items"] = json!([constant("a")]);
+        let err = submit(&scan, &mut graph, &page, None, None).expect_err("conflict");
+        assert_eq!(
+            err.to_string(),
+            "Conflicting description. Existing work was preserved"
+        );
+        assert_eq!(graph.descriptions["a"].summary, "Returns one.");
+        Ok(())
     }
 
     #[test]
@@ -1224,7 +2230,15 @@ mod tests {
             let mut before = graph(&text, method(&text, spelled, None)?, false)?;
             let mut catalog = Catalog::new(&same, &before)?;
             let s = catalog.symbols[before.analysis.symbols[0].id.as_str()];
-            let d = describe(&item, s, catalog.evidence(s)?, "codex", "gpt-6-luna", "en")?;
+            let d = describe(
+                &item,
+                s,
+                catalog.evidence(s)?,
+                "codex",
+                "gpt-6-luna",
+                "en",
+                true,
+            )?;
             // A syntax-only analysis has no other key for its own declarations.
             assert_eq!(catalog.syntax(s)?, None);
             before.descriptions.insert(d.owner.clone(), d.clone());
@@ -1236,7 +2250,15 @@ mod tests {
                 catalog.syntax(s)?,
                 Some((spelled.into(), d.fingerprint.clone()))
             );
-            let wanted = describe(&item, s, catalog.evidence(s)?, "codex", "gpt-6-luna", "en")?;
+            let wanted = describe(
+                &item,
+                s,
+                catalog.evidence(s)?,
+                "codex",
+                "gpt-6-luna",
+                "en",
+                true,
+            )?;
             assert_ne!(wanted.fingerprint, d.fingerprint);
             assert_eq!(wanted.owner == d.owner, syntax.is_none());
             let mut current = attributed(&text)?;

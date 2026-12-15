@@ -281,6 +281,17 @@ class Commands(unittest.TestCase):
         self.put(API, "package acme; class Api {}")
         self.cli("check", code=3)
 
+    def test_unwatch_never_creates_state(self):
+        before = self.inventory()
+        result = self.cli("unwatch")
+        self.assertEqual((result["revoked"], result["watching"], result["watch_approved"]), (False, False, False))
+        self.assertEqual(self.inventory(), before)
+        initial = self.cli("init")
+        self.assertEqual((initial["watching"], initial["watch_approved"]), (False, False))
+        self.assertFalse(self.cli("unwatch")["revoked"])
+        synced = self.cli("sync")
+        self.assertEqual((synced["watching"], synced["watch_approved"]), (False, False))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

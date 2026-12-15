@@ -1,7 +1,7 @@
 //! Each file has one chain of assignments. Only chain heads compete for
 //! available workers. A successor is issued after its predecessor commits.
 use super::{Direct, random_id};
-use crate::enrich::TASK_BUDGET;
+use crate::enrich::FILE_GROUP_BUDGET;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -33,7 +33,7 @@ pub(super) fn dispatch(
         let mut rest = ordered.as_slice();
         while let Some(head) = rest.first() {
             let part = head["part"].as_u64().context("Missing file part")? as u32;
-            let mut budget = TASK_BUDGET;
+            let mut budget = FILE_GROUP_BUDGET;
             let mut keys = Vec::new();
             for task in rest.iter().take(25) {
                 let cost = task["cost"].as_u64().context("Missing task size")? as usize;

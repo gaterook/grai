@@ -181,6 +181,8 @@ enum Action {
     },
     /// Index now and keep the mirror updated while the process runs.
     Watch,
+    /// Revoke the stored watch approval. Connected servers stop automatic refreshes until a new approved selection.
+    Unwatch,
 }
 
 fn run() -> Result<()> {
@@ -415,6 +417,7 @@ fn run() -> Result<()> {
                 }
             }
         }
+        Action::Unwatch => e.unwatch()?,
     };
     report(result, cli.text)
 }
@@ -648,7 +651,7 @@ fn main() {
         } else if reason.contains("budget") || reason.contains("exceeds") {
             4
         } else if err.is::<serde_json::Error>()
-            || err.is::<engine::Rejected>()
+            || engine::Rejected::marks(&err)
             || [
                 "invalid ",
                 "unsupported ",

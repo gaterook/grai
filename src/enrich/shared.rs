@@ -114,6 +114,7 @@ fn read_compact(
             host,
             &model,
             catalog.language,
+            false,
         )?;
         imported.insert(s.id.clone(), validated);
     }
