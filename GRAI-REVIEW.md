@@ -52,7 +52,7 @@ The [scale.py](tests/scale.py) test creates a chain of Java classes, changes the
 
 At 3,001 files the build reached the audit's target of a p95 below 30 ms. All 3,000 links of the chain were resolved. Editing one file rewrote two maps. The first index of 1,000 files took longer in the final run. The database image with history grew from 2,236,416 to 2,293,760 bytes. The gain for repeated requests does not extend to initial indexing.
 
-In [navigation.py](tests/navigation.py), the wanted result ranked first for nine of ten control queries and in the top three for all ten. The order repeated across three builds with 5, 1 and 5 threads. On GRAI's own Java code, [corpus.py](tests/corpus.py) checked 21 files, 758 symbols and 5,985 use sites. Of 4,357 calls, 1,502 remained unresolved. Analysis without a third-party classpath has limits. A missing link does not prove a missing call.
+In [navigation.py](tests/navigation.py), the wanted result ranked first for nine of ten control queries and in the top three for all ten. The order repeated across three builds with 5, 1 and 5 threads. On GRAI's own Java code, [corpus.py](tests/corpus.py) checked 21 files, 758 symbols and 5,985 use sites. Of 4,357 calls, 1,502 remained unresolved. Most of them call Gson or JUnit, which the analysis without a classpath cannot bind. About 80 were calls to GRAI's own methods whose binding was dropped because of a compiler error in an argument or a parameter type. The release after 0.3.7 keeps those bindings. Analysis without a third-party classpath has limits. A missing link does not prove a missing call.
 
 ## Checks and rollout
 

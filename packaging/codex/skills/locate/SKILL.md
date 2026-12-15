@@ -27,7 +27,7 @@ For example, if the description language is English, a request about a delayed i
 }
 ```
 
-Set `path_prefix` only for a known module. Inspect the leading matches, `match_text`, summary or call rationale, related callers, dependencies and tests. A rationale identifies the caller's decision and its target. Evaluate both. Prefer the method making the decision over a wrapper, getter or response object. If the results only read a value, follow the producer or retry once with a more precise action. Check coverage, limitations and truncation before drawing a conclusion. Partial coverage and missing semantic vectors can hide useful candidates.
+Set `path_prefix` only for a known module. Inspect the leading matches, `match_text`, summary or call rationale, related callers, dependencies and tests. A rationale identifies the caller's decision and its target. Evaluate both. A caller or test marked `possible_dispatch` reaches the candidate only through its `declared_target`. Confirm that this implementation is the one used. Prefer the method making the decision over a wrapper, getter or response object. If the results only read a value, follow the producer or retry once with a more precise action. Check coverage, limitations and truncation before drawing a conclusion. Partial coverage and missing semantic vectors can hide useful candidates.
 
 ## Verify and report
 

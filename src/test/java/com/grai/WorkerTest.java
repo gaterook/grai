@@ -55,7 +55,7 @@ final class WorkerTest {
                 "match_kind":"lexical","match_text":"Sends receipts","signals":["derived_summary"]}]}
                 """.replace("\n", "");
         String request = """
-                {"op":"query","tool":"locate","args":{"query":"run","mode":"%s"%s}%s}
+                {"op":"query","tool":"locate","args":{"query":"send receipts","mode":"%s"%s}%s}
                 """;
         String ranked = ",\"behavior\":" + ranking;
         var replies = exchange(load + "\n" + request.formatted("auto", "", ranked)

@@ -11,15 +11,19 @@ import com.sun.source.util.Trees;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import javax.lang.model.element.Element;
+import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.Modifier;
 import javax.lang.model.element.TypeElement;
@@ -27,6 +31,8 @@ import javax.lang.model.type.ArrayType;
 import javax.lang.model.type.DeclaredType;
 import javax.lang.model.type.TypeKind;
 import javax.lang.model.type.TypeMirror;
+import javax.lang.model.util.ElementFilter;
+import javax.lang.model.util.Elements;
 import javax.lang.model.util.Types;
 
 /** Extracts facts without rendering arbitrary syntax trees, comments, literals or compiler diagnostics. */
@@ -55,6 +61,7 @@ final class JavaScan extends TreePathScanner<Void, Symbol> {
     private final Map<String, Symbol> lambdaOwners = new HashMap<>();
     private final Map<Tree, Map<String, VariableTree>> variables = new IdentityHashMap<>();
     private final MessageDigest sha;
+    private final Elements elements;
 
     JavaScan(JavacTask task, Trees trees, CompilationUnitTree unit, Source source, JavaFacts facts,
              boolean semantic, JavaAnalyzer.Problems problems) {
@@ -64,6 +71,7 @@ final class JavaScan extends TreePathScanner<Void, Symbol> {
         this.facts = facts;
         this.problems = problems;
         this.types = semantic ? task.getTypes() : null;
+        this.elements = semantic ? task.getElements() : null;
         this.positions = trees.getSourcePositions();
         this.offsets = new JavaOffsets(source.text());
         this.packageName = unit.getPackageName() == null ? "" : typeName(unit.getPackageName()) + ".";
@@ -412,11 +420,149 @@ final class JavaScan extends TreePathScanner<Void, Symbol> {
                      String dispatch, Element target) {
         int start = lo(node);
         int end = hi(node);
-        boolean error = problems.at(source.path(), start, end)
-                || types != null && problems.hasUnlocatedError() && invalidExpression(node)
-                || target instanceof ExecutableElement method && !validParameters(method);
+        boolean error;
+        List<ExecutableElement> overloads = null;
+        boolean partial = false;
+        List<? extends ExpressionTree> arguments = switch (node) {
+            case MethodInvocationTree call -> call.getArguments();
+            case NewClassTree creation -> creation.getArguments();
+            default -> null;
+        };
+        if (types != null && target instanceof ExecutableElement method && arguments != null
+                && arguments.stream().allMatch(this::explicit)) {
+            // javac reports a missing or inapplicable target in the head: the receiver, name, type and
+            // parentheses. An error only inside the arguments, or in an anonymous class body whose members
+            // own their sites, leaves javac's binding usable when no other overload could apply.
+            ClassTree body = node instanceof NewClassTree creation ? creation.getClassBody() : null;
+            int tail = body == null || lo(body) < start ? end : lo(body);
+            boolean head = arguments.isEmpty() ? problems.at(source.path(), start, tail)
+                    : problems.at(source.path(), start, lo(arguments.getFirst()))
+                    || problems.at(source.path(), hi(arguments.getLast()), tail);
+            error = head || problems.hasUnlocatedError() && invalidExpression(node);
+            boolean uncertain = !error && (!arguments.isEmpty()
+                    && problems.at(source.path(), lo(arguments.getFirst()), hi(arguments.getLast()))
+                    || erroneousArguments(arguments) || !validParameters(method));
+            if (uncertain) {
+                Lookup lookup = scope(method, node);
+                overloads = overloads(method, lookup.type(), arguments.size());
+                partial = lookup.partial();
+            }
+        } else {
+            error = problems.at(source.path(), start, end)
+                    || types != null && problems.hasUnlocatedError() && invalidExpression(node)
+                    || target instanceof ExecutableElement method && !validParameters(method);
+        }
         facts.pending.add(new JavaFacts.Pending(lambdaOwners.getOrDefault(owner.id(), owner), name, receiver, arity, op,
-                line(start), offsets.at(start), offsets.at(end), dispatch, condition(), target, error));
+                line(start), offsets.at(start), offsets.at(end), dispatch, condition(), target, error,
+                overloads, partial));
+    }
+
+    private boolean erroneousArguments(List<? extends ExpressionTree> arguments) {
+        for (var argument : arguments) {
+            if (uncertain(trees.getTypeMirror(new TreePath(getCurrentPath(), argument)), new HashSet<>())) return true;
+        }
+        return false;
+    }
+
+    /** True when a type contains a missing type anywhere, as in Missing[] or List<Missing>, or names a
+     * class with a missing supertype. javac cannot tell which overload such an argument fits. */
+    private boolean uncertain(TypeMirror type, Set<Element> seen) {
+        if (type == null) return false;
+        // Switch on the kind: javac's intersection and union types are also declared types.
+        return switch (type.getKind()) {
+            case ERROR -> true;
+            case ARRAY -> uncertain(((ArrayType) type).getComponentType(), seen);
+            case DECLARED -> ((DeclaredType) type).asElement() instanceof TypeElement element && !complete(element)
+                    || ((DeclaredType) type).getTypeArguments().stream().anyMatch(argument -> uncertain(argument, seen));
+            case WILDCARD -> uncertain(((javax.lang.model.type.WildcardType) type).getExtendsBound(), seen)
+                    || uncertain(((javax.lang.model.type.WildcardType) type).getSuperBound(), seen);
+            case TYPEVAR -> type instanceof javax.lang.model.type.TypeVariable variable && seen.add(variable.asElement())
+                    && (uncertain(variable.getUpperBound(), seen) || uncertain(variable.getLowerBound(), seen));
+            case INTERSECTION -> ((javax.lang.model.type.IntersectionType) type).getBounds().stream()
+                    .anyMatch(bound -> uncertain(bound, seen));
+            case UNION -> ((javax.lang.model.type.UnionType) type).getAlternatives().stream()
+                    .anyMatch(alternative -> uncertain(alternative, seen));
+            default -> false;
+        };
+    }
+
+    /** Same-name, arity-compatible competitors in javac's lookup scope, always including javac's choice. */
+    private List<ExecutableElement> overloads(ExecutableElement method, TypeElement scope, int arity) {
+        var result = new ArrayList<ExecutableElement>();
+        if (scope != null) {
+            for (var member : members(scope, method.getKind() == ElementKind.CONSTRUCTOR)) {
+                if (member.getKind() != method.getKind() || !member.getSimpleName().contentEquals(method.getSimpleName())
+                        || elements.isBridge(member)) continue;
+                int count = member.getParameters().size();
+                if (count == arity || member.isVarArgs() && arity >= count - 1) result.add(member);
+            }
+        }
+        if (!result.contains(method)) result.add(method);
+        return result;
+    }
+
+    private List<ExecutableElement> members(TypeElement type, boolean constructors) {
+        if (constructors) return ElementFilter.constructorsIn(type.getEnclosedElements());
+        return facts.members.computeIfAbsent(type, t -> ElementFilter.methodsIn(elements.getAllMembers(t)));
+    }
+
+    /** The type javac searched, and whether a missing supertype could hide a competitor from that search. */
+    private record Lookup(TypeElement type, boolean partial) {}
+
+    private Lookup lookup(TypeElement type, boolean hidden) {
+        return new Lookup(type, hidden || type == null || !complete(type));
+    }
+
+    /** The type javac searched: the declaring type of a constructor, the receiver's type or the comb rule. */
+    private Lookup scope(ExecutableElement method, Tree node) {
+        TypeElement declaring = method.getEnclosingElement() instanceof TypeElement type ? type : null;
+        if (method.getKind() == ElementKind.CONSTRUCTOR || !(node instanceof MethodInvocationTree call)) {
+            return lookup(declaring, false);
+        }
+        if (call.getMethodSelect() instanceof MemberSelectTree select) {
+            TreePath receiver = new TreePath(new TreePath(getCurrentPath(), select), select.getExpression());
+            if (trees.getElement(receiver) instanceof TypeElement type) return lookup(type, false);
+            TypeMirror type = trees.getTypeMirror(receiver);
+            if (type != null && (type.getKind() == TypeKind.DECLARED || type.getKind() == TypeKind.TYPEVAR)
+                    && types.asElement(types.erasure(type)) instanceof TypeElement element) return lookup(element, false);
+            return lookup(declaring, false);
+        }
+        // An unqualified name binds in the innermost enclosing class that has a member of that name.
+        // A class the search passes over may still inherit such a member from a missing supertype.
+        boolean hidden = false;
+        for (TreePath path = getCurrentPath(); path != null; path = path.getParentPath()) {
+            if (!(path.getLeaf() instanceof ClassTree) || !(trees.getElement(path) instanceof TypeElement type)) continue;
+            if (members(type, false).stream().anyMatch(m -> m.getSimpleName().contentEquals(method.getSimpleName()))) {
+                return lookup(type, hidden);
+            }
+            hidden |= !complete(type);
+        }
+        return lookup(declaring, hidden);
+    }
+
+    /** False when the type or a transitive supertype is missing, so javac could not see every competitor. */
+    private boolean complete(TypeElement scope) {
+        Boolean known = facts.complete.get(scope);
+        if (known != null) return known;
+        boolean result = scope.asType().getKind() != TypeKind.ERROR;
+        var seen = new HashSet<Element>();
+        var queue = new ArrayDeque<TypeElement>();
+        queue.add(scope);
+        while (result && !queue.isEmpty()) {
+            TypeElement current = queue.remove();
+            // getInterfaces keeps a missing interface, which Types.directSupertypes leaves out.
+            var parents = new ArrayList<TypeMirror>(current.getInterfaces());
+            parents.add(current.getSuperclass());
+            for (TypeMirror parent : parents) {
+                if (parent.getKind() == TypeKind.ERROR) {
+                    result = false;
+                    break;
+                }
+                if (types.asElement(parent) instanceof TypeElement element && seen.add(element)) queue.add(element);
+            }
+        }
+        facts.complete.put(scope, result);
+        return result;
     }
 
     // A source-less compiler error cannot be assigned to every declaration.

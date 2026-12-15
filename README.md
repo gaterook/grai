@@ -84,8 +84,8 @@ Check `index_status.enrichment` for eligible, completed and pending declarations
 Describe the decision in your own language. For example, ask Codex `$grai:locate Where do we refuse an order if there is not enough inventory?` or ask Claude to use GRAI to find that behavior. No Java identifiers are required.
 
 1. The assistant checks the selected project and `index_status.description_language`. It expresses the action, condition and result in that language, with up to three short paraphrases. A short verb and object pair often helps.
-2. `locate` in `behavior` mode ranks only validated AI descriptions of types and methods and explanations of individual calls. Names, variable names, source text and paths do not contribute to that ranking. The assistant reads the best matches and checks whether they explain the decision. A wrapper or a getter may point to the actual producer.
-3. Each result includes the matched text, declaration, file, line and related callers, dependencies and tests where available. A matching call also identifies its line and target. The Java worker checks the exact text and call site against the current snapshot.
+2. `locate` in `behavior` mode ranks only validated AI descriptions of types and methods and explanations of individual calls. Names, variable names, source text and paths do not contribute to that ranking. For English, forms such as add, adds, added and adding count as one word, so imperative requests match third-person descriptions. The assistant reads the best matches and checks whether they explain the decision. A wrapper or a getter may point to the actual producer.
+3. Each result includes the matched text, declaration, file, line and related callers, dependencies and tests where available. A matching call also identifies its line and target. An initializer block is its own edit point. A description of an anonymous class leads to the declaration that creates it, and `match_symbol` names the described class. Callers and tests that reach a method only through an interface or base method follow the direct ones with `binding` `possible_dispatch` and their `declared_target`. `get_symbol` neighbors mark them the same way. A static index cannot tell which implementation runs. The Java worker checks the exact text and call site against the current snapshot.
 4. Verify the chosen method with `get_source` using its `source_id`, `source_sha256` and `snapshot`. Follow callers and inspect tests before editing. In the [shop example](examples/shop), [addOrder](examples/shop/src/main/java/shop/Checkout.java#L7) rejects an excessive quantity. [reserve](examples/shop/src/main/java/shop/Checkout.java#L14) deducts stock.
 5. If the question is about location, report that evidence and stop. For a fix, reproduce the symptom, change the decision, run the relevant tests and check its impact.
 
@@ -96,7 +96,7 @@ grai locate "Refuse an order when inventory is insufficient" --mode behavior \
   --alternative "Reject orders above available stock" --text
 ```
 
-The CLI uses the supplied language. The signed-in assistant handles translation in chat. The strict mode returns an empty list if no suitable description is available. Check `coverage` and `limitations` before inferring that code is absent. Use `--mode code` for known names, literals and routes. For example, `grai locate "Insufficient stock" --mode code --text` works on a structure-only shop index. The default CLI mode `auto` tries descriptions first and labels a code fallback. Use `--path-prefix` for a known module and `--limit` for one to ten candidates.
+The CLI uses the supplied language. The signed-in assistant handles translation in chat. The strict mode returns an empty list if no suitable description is available. Check `coverage` and `limitations` before inferring that code is absent. Use `--mode code` for known names, literals and routes. For example, `grai locate "Insufficient stock" --mode code --text` works on a structure-only shop index. The default mode `auto` lists exact names, full signatures, string literals and file names first, then description matches. While descriptions cover only part of the project, a strong code match can take the last slot. `strategy` is `behavior`, `code` or `mixed`, and each row names its `basis`. A code-only answer after no usable description is labeled a fallback. Use `--path-prefix` for a known module and `--limit` for one to ten candidates.
 
 ### Local behavior index
 
@@ -122,7 +122,7 @@ server="$PWD/target/grai"
 "$server" --repo "$project" check
 ```
 
-[Basket.buy](examples/shop/src/main/java/shop/Basket.java) calls the `OrderManager` interface. With `expand_dispatch` enabled, `Checkout.addOrder` appears as a possible implementation. It calls `reserve` directly. A static path cannot establish which implementation ran. Missing paths can also indicate incomplete analysis.
+[Basket.buy](examples/shop/src/main/java/shop/Basket.java) calls the `OrderManager` interface. With `expand_dispatch` enabled, `Checkout.addOrder` appears as a possible implementation. It calls `reserve` directly. A static path cannot establish which implementation ran. Missing paths can also indicate incomplete analysis. `find_path` and `get_calls` do not follow the creation of an anonymous class or a type's initializer block to the code that runs later, and `expand_dispatch` does not treat lambdas as implementations. `impact` does: it reaches the methods that create an anonymous class and the dependents of a type whose initializer block changed, with operation `CONTAINS`.
 
 ### CLI reference
 
@@ -132,7 +132,7 @@ Use `grai --repo /absolute/project COMMAND` or run a project command in the inte
 | --- | --- |
 | `doctor` | Check the CLI and Java worker without opening a project. |
 | `analyze [path]` | Run one structural pass on an exact path or discover the nearest Git checkout. Add `--dry-run` to preview it. |
-| `locate QUERY` | Use `--mode behavior` with optional repeatable `--alternative TEXT` for prose, `--mode code` for technical clues or `auto` for both. Rank edit locations with call context, related tests and source evidence. Use `--no-tests` to exclude tests. |
+| `locate QUERY` | Use `--mode behavior` with optional repeatable `--alternative TEXT` for prose, `--mode code` for technical clues or `auto` to list exact code matches before description matches. Rank edit locations with call context, related tests and source evidence. Use `--no-tests` to exclude tests. |
 | `search QUERY` | Look up code using the verified local index. |
 | `mcp` | Start a multi-project stdio server. Add `--no-watch` for manual updates. |
 | `estimate` | Inventory saved sources, skipped files, bytes and a rough raw token range. The estimate excludes prompts, responses and retries. |
@@ -269,12 +269,12 @@ For automatic selection, pass the chat's physical working directory in `workspac
 | `get_calls` | `{"symbol":"reserve","direction":"in","depth":2}` | Callers and use sites |
 | `get_hierarchy` | `{"symbol":"shop.Checkout","direction":"out","depth":2}` | Ancestors (`out`), subtypes and overrides (`in`) or both. Filter `kinds` by `EXTENDS`, `IMPLEMENTS` or `OVERRIDES`. |
 | `find_path` | `{"from":"buy","to":"reserve","expand_dispatch":true}` | Bounded paths with possible dispatch marked |
-| `impact` | `{"symbol":"reserve","base":"previous"}` | Affected callers, entry points and candidate tests |
+| `impact` | `{"symbol":"reserve","base":"previous"}` | Affected callers, entry points and candidate tests, including creators of a changed anonymous class or initializer (`CONTAINS`) |
 | `get_source` | Copy `source_id`, `snapshot` and `source_sha256` from a result | Verified declaration with up to 20 optional context lines |
 
 For a batch of up to ten distinct declarations, call `get_source` with one `snapshot` and `items` such as `[{"source_id":"<first>","source_sha256":"<hash>"},{"source_id":"<second>","source_sha256":"<hash>","context_lines":2}]`. Rust reads and verifies each requested file once per call. A bad reference or changed file rejects the batch. Follow the cursor with the original request and use `chunk_offset_bytes` within each declaration to reassemble split text.
 
-`search` considers whole names, identifier parts, initials and full-text relevance. It applies file and test filters before limiting full-text hits. Run `grai sync` or approve a new analysis to upgrade an older lexical index. Reopening an unchanged graph preserves its prior Java analysis.
+`search` considers whole names, identifier parts, initials and full-text relevance. It applies file and test filters before limiting full-text hits. A one- or two-character word must equal an identifier part or its plural. Longer words can match the start of a part, and a whole-query substring needs at least three characters. For example, `id` finds `getId` but not `validate`. A name that starts with the whole query still matches, so `id` also finds `identify`, and full-text hits match the start of an indexed word. In names, paths, summaries and descriptions written in scripts without spaces, such as Chinese, Japanese and Thai, a word can match at any character. Run `grai sync` or approve a new analysis to upgrade an older lexical index. Reopening an unchanged graph preserves its prior Java analysis.
 
 A fixed, read-only `grai serve --repo /absolute/project` offers **eleven tools**. It omits selection, close, index and submission. Add `--setup` to enable confirmed indexing and submissions, and `--watch` to allow refreshes. Fixed servers omit project IDs. For headless interactive use, the operator can supply repeated `--allow-root /absolute/project` options at launch. These replace the native dialog with an exclusive list of exact directory identities. A subdirectory or a replacement folder does not inherit the grant.
 

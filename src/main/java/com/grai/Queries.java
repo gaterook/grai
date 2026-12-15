@@ -150,15 +150,19 @@ final class Queries {
             related.add(r);
         }
         result.add("relations", related);
-        result.add("neighbors", neighbors(graph, sym, out, 5, s -> true));
+        result.add("neighbors", neighbors(graph, sym, out, 5, s -> true, true));
         out.rows.add(result);
     }
 
-    static JsonArray neighbors(QueryGraph graph, Symbol sym, Reply out, int max, Predicate<Symbol> allowed) {
+    /** With dispatch, callers through an overridden declaration follow the direct ones and fill two rows at most. */
+    static JsonArray neighbors(QueryGraph graph, Symbol sym, Reply out, int max, Predicate<Symbol> allowed,
+                               boolean dispatch) {
         JsonArray neighbors = new JsonArray();
         for (boolean incoming : List.of(true, false)) {
-            graph.walk(sym, incoming, false, out.budget, e -> {
+            graph.walk(sym, incoming, incoming && dispatch, out.budget, e -> {
                 if (neighbors.size() >= max) return false;
+                // Possible edges arrive after every direct one, so none can be accepted later.
+                if (e.possible() && neighbors.size() >= 2) return false;
                 Symbol other = incoming ? e.owner() : e.target();
                 if (other != null && !allowed.test(other)) return true;
                 JsonObject link = graph.edge(e);

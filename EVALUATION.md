@@ -32,6 +32,6 @@ The [CLI tests](tests/eval.py) also check that a caller's files and home stay un
 
 ## Limits of the evidence
 
-The fixture is a regression control. Repeated runs reuse its questions and source code. They do not increase the independent sample size. No population confidence interval, real-project graph accuracy, model quality, time savings, cost savings or security certification follows from a passing report.
+The fixture is a regression control. Repeated runs reuse its questions and source code. They do not increase the independent sample size. No population confidence interval, real-project graph accuracy, model quality, time savings, cost savings or security certification follows from a passing report. `BindingAccuracyTest` measures binding accuracy only on GRAI's own sources, which use Gson and JUnit. It is not a population estimate.
 
 A product evaluation still needs independently labeled repositories and queries, human review of generated claims and a paired agent study on unseen tasks. Freeze the revisions, accepted answers, model, budget and thresholds before the trial. Keep human-reviewed findings separate from these automated controls and report errors by project and task category.

@@ -327,6 +327,110 @@ class Behavior(unittest.TestCase):
         self.call("grai_close", project_id=self.key)
         self.call("locate", project_id=self.key, **params, reject=True)
 
+    def submit(self, symbol, summary, explain=None):
+        """Describe one declaration on its first line, optionally explaining its call to a target."""
+        page = self.call("grai_tasks", project_id=self.key, symbol=symbol)
+        task, = page["tasks"]
+        facts = [dict(text=summary, lines=[task["start_line"]])]
+        if explain:
+            target, text = explain
+            edge = next(link for link in task["links"] if link["target"] == target)
+            facts.append(dict(text=text, sites=[edge["site_id"]]))
+        item = dict(id=task["id"], fingerprint=task["fingerprint"], unknown=[], purpose=None, facts=facts)
+        result = self.call("grai_submit", project_id=self.key, snapshot=page["snapshot"], batch=page["batch"],
+                           language=page["language"], confirm=True, host="codex", model="gpt-6-luna", items=[item])
+        self.assertEqual(result["accepted"], 1)
+
+    def lexical(self):
+        """Rank descriptions by words alone so that ties and verb forms are deterministic."""
+        (self.root / ".grai/config.yaml").write_text("version: 1\nexclude: []\nsearch: {vectors: false}\n")
+
+    def test_auto_lists_exact_code_matches_before_descriptions(self):
+        self.describe()
+        expired = self.cli("expired")
+        self.assertEqual(expired["strategy"], "mixed")
+        self.assertEqual([(row["symbol"], row["basis"]) for row in expired["results"][:2]],
+                         [("Decoy#expired()", "identifier"), (OWNER, "derived_summary")])
+        counter = self.cli("rejection counter")
+        self.assertEqual([(row["symbol"], row["basis"]) for row in counter["results"][:2]],
+                         [("Decoy#expired()", "literal"), (OWNER, "derived_rationale")])
+        self.submit("Entry#accept(int)", "Checks the gate before each run.")
+        first = self.cli("Gate#run(int)")["results"][0]
+        self.assertEqual((first["symbol"], first["basis"]), (OWNER, "exact_signature"))
+        (self.root / "app/Orders.java").write_text(
+            "class Orders {\n    void cancelOrder() {}\n    void close() {\n        cancelOrder();\n    }\n}\n")
+        self.call("grai_index", project_id=self.key, confirm=True)
+        self.submit("Orders#close()", "Closes the order.",
+                    explain=("Orders#cancelOrder()", "Calls cancelOrder to release the reservation."))
+        cancel = self.cli("cancelOrder")
+        self.assertEqual([(row["symbol"], row["basis"]) for row in cancel["results"][:2]],
+                         [("Orders#cancelOrder()", "identifier"), ("Orders#close()", "derived_rationale")])
+        self.assertEqual(self.cli("expired invitations")["strategy"], "behavior")
+
+    def test_auto_adds_strong_code_matches_while_descriptions_are_partial(self):
+        (self.root / "app/Invitations.java").write_text("class Invitations { int expiredInvitations() { return 0; } }")
+        self.call("grai_index", project_id=self.key, confirm=True)
+        self.describe()
+        report = self.call("locate", project_id=self.key, query="expired invitations")
+        self.assertEqual(report["strategy"], "mixed")
+        self.assertEqual([row["symbol"] for row in report["results"]], [OWNER, "Invitations#expiredInvitations()"])
+        self.assertEqual(report["results"][0]["match_text"], SUMMARY)
+        self.assertIn("partial_description_coverage", report["limitations"])
+        self.assertIn("mixed", self.cli("expired invitations", "--text"))
+
+    def test_imperative_query_meets_third_person_description(self):
+        self.lexical()
+        (self.root / "app/Cart.java").write_text(
+            "class Cart {\n    int size;\n    void remove(int item) { size--; }\n    void add(int item) { size++; }\n}\n")
+        self.call("grai_index", project_id=self.key, confirm=True)
+        self.submit("Cart#remove(int)", "Removes the item from the cart.")
+        self.submit("Cart#add(int)", "Adds the item to the cart.")
+        report = self.call("locate", project_id=self.key, mode="behavior", query="add item to cart", limit=1)
+        self.assertEqual(report["freshness"]["vectors"], "absent")
+        hit, = report["results"]
+        self.assertEqual((hit["symbol"], hit["match_text"]), ("Cart#add(int)", "Adds the item to the cart."))
+
+    def test_described_initializer_and_anonymous_class_are_located(self):
+        self.lexical()
+        (self.root / "app/Registry.java").write_text("""class Registry {
+    static java.util.List<String> names = new java.util.ArrayList<>();
+    static {
+        names.add("euro");
+    }
+    Runnable reset() {
+        return new Runnable() {
+            public void run() {
+                names.clear();
+            }
+        };
+    }
+}
+""")
+        self.call("grai_index", project_id=self.key, confirm=True)
+        block, anonymous, reset = "Registry#<clinit>@1", "Registry#reset().<anonymous>@1", "Registry#reset()"
+        registers = "Registers the euro as a currency for every list."
+        self.submit(block, registers)
+        self.submit(anonymous, "Forgets every registered currency.")
+        self.submit(reset, "Returns a task that forgets every registered currency.")
+        request = dict(project_id=self.key, mode="behavior")
+        own = self.call("locate", **request, query="register the euro currency", limit=1)
+        hit, = own["results"]
+        self.assertEqual((hit["symbol"], hit["match_text"]), (block, registers))
+        self.assertNotIn("match_symbol", hit)
+        created = self.call("locate", **request, query="forget every registered currency", limit=1)
+        hit, = created["results"]
+        self.assertEqual((hit["symbol"], hit["match_symbol"]), (reset, anonymous))
+        self.assertEqual(hit["match_text"], "Forgets every registered currency.")
+        self.assertNotIn("behavior_evidence_mismatch", created["limitations"])
+        self.assertIn("In " + anonymous, self.cli("forget every registered currency", "--mode", "behavior",
+                                                  "--limit", "1", "--text"))
+        # Both reset descriptions name one edit point; a spare ranked row fills the second slot.
+        spare = self.call("locate", **request, query="every registered currency to forget", limit=2)
+        self.assertEqual([row["symbol"] for row in spare["results"]], [reset, block])
+        self.assertNotIn("behavior_evidence_mismatch", spare["limitations"])
+        euro = self.call("locate", project_id=self.key, mode="code", query="euro")
+        self.assertEqual(euro["results"][0]["symbol"], block)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

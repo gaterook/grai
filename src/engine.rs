@@ -1207,13 +1207,16 @@ impl Engine {
             None
         };
         let behavior = ranking.as_ref().and_then(|r| r.behavior.as_ref());
+        // Search and every locate mode except behavior consult code. The query
+        // was checked before any cached state was read.
+        let code = tool == "search" || tool == "locate" && args["mode"] != "behavior";
         let hits = match query {
-            Some(q) if behavior.is_none() => store.search(q, args)?,
+            Some(q) if code => store.search(q, args)?,
             _ => vec![],
         };
-        // Only code-mode locate scans literals. Cache its source image until the
+        // Code and auto locate scan literals. Cache their source image until the
         // next graph load. All get_source reads go through Root in this process.
-        if tool == "locate" && behavior.is_none() && !active.java_sources_loaded {
+        if tool == "locate" && code && !active.java_sources_loaded {
             let _: Value = self.worker()?.request(&LocateSources {
                 op: "sources",
                 files: &scan.files,

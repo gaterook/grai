@@ -140,7 +140,7 @@ final class QueryInput {
                 p.add("query", query);
                 var mode = enumeration(List.of("auto", "behavior", "code"));
                 mode.addProperty("default", "auto");
-                mode.addProperty("description", "Use behavior to search saved descriptions and explained calls only. Use code for identifiers or routes. Auto can fall back to code.");
+                mode.addProperty("description", "Use behavior to search saved descriptions and explained calls only. Use code for identifiers or routes. Auto lists exact identifier, signature and literal matches first, then description matches, and falls back to code.");
                 p.add("mode", mode);
                 var alternatives = new JsonObject();
                 alternatives.addProperty("type", "array");

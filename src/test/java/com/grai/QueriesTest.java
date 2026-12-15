@@ -331,4 +331,72 @@ class QueriesTest {
         assertThrows(IllegalArgumentException.class, () -> ask("search", "{'query':'stock','include_tests':'yes'}"));
         assertThrows(IllegalArgumentException.class, () -> ask("search", "{'query':'stock','kinds':['file','file']}"));
     }
+
+    @Test void impactContinuesThroughAnonymousClassesAndInitializers() throws Exception {
+        var snapshot = snapshot("jobs", List.of(source("Jobs.java", """
+                class Registry {
+                    static final Registry SHARED = new Registry();
+                    static void register() {}
+                    void work() {}
+                }
+                class Jobs {
+                    static { Registry.register(); }
+                    Runnable job() {
+                        return new Runnable() { public void run() { Registry.SHARED.work(); } };
+                    }
+                    void start() { job().run(); }
+                }
+                class Boot {
+                    public static void main(String[] args) { new Jobs().start(); }
+                }
+                """)));
+        var q = new Queries(snapshot, null, null, null);
+        var work = enrichedRows(q, "impact", "{'symbol':'Registry#work()'}");
+        var reached = work.asList().stream().map(r -> r.getAsJsonObject().get("symbol").getAsString()).toList();
+        assertTrue(reached.containsAll(List.of("Jobs#job().<anonymous>@1#run()", "Jobs#job().<anonymous>@1", "Jobs#job()",
+                "Jobs#start()", "Boot#main(java.lang.String[])")), reached::toString);
+        var main = work.asList().stream().map(r -> r.getAsJsonObject())
+                .filter(r -> r.get("symbol").getAsString().equals("Boot#main(java.lang.String[])")).findFirst().orElseThrow();
+        var operations = main.getAsJsonArray("steps").asList().stream()
+                .map(step -> step.getAsJsonObject().get("operation").getAsString()).toList();
+        assertEquals(1, operations.stream().filter("CONTAINS"::equals).count(), operations::toString);
+
+        var register = enrichedRows(q, "impact", "{'symbol':'Registry#register()'}").asList().stream()
+                .map(r -> r.getAsJsonObject().get("symbol").getAsString()).toList();
+        assertTrue(register.containsAll(List.of("Jobs#<clinit>@1", "Jobs", "Boot#main(java.lang.String[])")),
+                register::toString);
+        for (String expand : List.of("false", "true")) {
+            assertTrue(enrichedRows(q, "find_path",
+                    "{'from':'Jobs#start()','to':'Registry#work()','expand_dispatch':" + expand + "}").isEmpty());
+        }
+    }
+
+    @Test void getSymbolNeighborsIncludePossibleDispatchCallers() throws Exception {
+        var snapshot = snapshot("gates", List.of(source("Gates.java", """
+                interface Gate { void pass(); }
+                class Door implements Gate { public void pass() {} }
+                class Window implements Gate { public void pass() {} }
+                class Hall { Gate gate; void enter() { gate.pass(); } void leave() { gate.pass(); } void watch(Gate g) { g.pass(); } }
+                class Porch { void knock(Door d) { d.pass(); } void ring(Door d) { d.pass(); } }
+                """)));
+        var q = new Queries(snapshot, null, null, (x, n) -> List.of());
+        var window = enrichedRows(q, "get_symbol", "{'symbol':'Window#pass()'}").get(0).getAsJsonObject();
+        var incoming = window.getAsJsonArray("neighbors").asList().stream().map(n -> n.getAsJsonObject())
+                .filter(n -> n.get("direction").getAsString().equals("in")).toList();
+        assertEquals(2, incoming.size(), incoming::toString);
+        for (var row : incoming) {
+            assertEquals("possible_dispatch", row.get("binding").getAsString());
+            assertEquals("Gate#pass()", row.get("declared_target").getAsString());
+            assertEquals("unknown", row.get("runtime_target").getAsString());
+        }
+        var door = enrichedRows(q, "get_symbol", "{'symbol':'Door#pass()'}").get(0).getAsJsonObject();
+        var direct = door.getAsJsonArray("neighbors").asList().stream().map(n -> n.getAsJsonObject())
+                .filter(n -> n.get("direction").getAsString().equals("in")).toList();
+        assertEquals(List.of("Porch#knock(Door)", "Porch#ring(Door)"),
+                direct.stream().map(n -> n.get("caller").getAsString()).toList());
+        direct.forEach(n -> assertNotEquals("possible_dispatch", n.get("binding").getAsString()));
+        var searched = enrichedRows(q, "search", "{'query':'Window#pass()','include_neighbors':true}");
+        assertFalse(searched.toString().contains("possible_dispatch"), searched::toString);
+        assertEquals("Window#pass()", searched.get(0).getAsJsonObject().get("symbol").getAsString());
+    }
 }

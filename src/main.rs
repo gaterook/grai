@@ -62,7 +62,7 @@ enum Action {
     Locate {
         /// Describe the desired behavior or name an indexed declaration.
         query: String,
-        /// Search saved descriptions only, search code or choose automatically.
+        /// Search saved descriptions only, search code, or (auto) list exact code matches before description matches.
         #[arg(long, value_parser = ["auto", "behavior", "code"], default_value = "auto")]
         mode: String,
         /// Add a short paraphrase in the description language. Repeat up to three times.
@@ -435,6 +435,9 @@ fn print_context(hit: &Value) {
             "Description"
         };
         println!("   {label} [{kind}] {}", plain(&hit["match_text"]));
+        if hit["match_symbol"].is_string() {
+            println!("   In {}", plain(&hit["match_symbol"]));
+        }
         if hit["match_target"].is_string() {
             println!(
                 "   Line {} → {}  {}:{}",
@@ -479,8 +482,13 @@ fn print_context(hit: &Value) {
                 } else {
                     String::new()
                 };
+                let binding = if row["binding"] == "possible_dispatch" {
+                    format!(", possible dispatch of {}", plain(&row["declared_target"]))
+                } else {
+                    String::new()
+                };
                 println!(
-                    "   {label}  {}:{}  {}{via}  [{}]",
+                    "   {label}  {}:{}  {}{via}  [{}{binding}]",
                     plain(&row["file"]),
                     row["line"],
                     plain(&row["symbol"]),
