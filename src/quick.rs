@@ -73,6 +73,7 @@ pub fn doctor() -> Result<Value> {
         "remote_requests":false, "model_spend_usd":0, "api_key_required":false,
         "next":"In a Java Git checkout run grai analyze --dry-run, or pass an exact directory to grai analyze."
     });
+    report["worker_policy"] = crate::enrich::policy::status();
     #[cfg(target_os = "macos")]
     if let Some(count) = stale_servers() {
         report["stale_cache_servers"] = json!(count);
@@ -118,7 +119,7 @@ pub fn analyze(path: Option<&Path>, threads: usize, dry_run: bool) -> Result<Val
     result["next"] = json!(if dry_run {
         "Review project_path and planned changes. Repeat without --dry-run to publish the index."
     } else {
-        "Use grai locate --mode behavior for saved descriptions, --mode code for a technical lookup or grai search for general search. Set --repo to project_path. For descriptions, pass that path to $grai:analyze in Codex or grai_analyze in Claude. Host usage limits apply."
+        "Use grai locate --mode behavior for saved descriptions, --mode code for a technical lookup or grai search for general search. Set --repo to project_path. For descriptions, pass that path to $grai:analyze in Codex, /grai:analyze in Claude Code or grai_analyze in Claude Desktop. Host usage limits apply."
     });
     Ok(result)
 }

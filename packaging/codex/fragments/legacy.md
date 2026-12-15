@@ -1,0 +1,1 @@
+For an explicitly requested run without direct support, use one ordinary task page with a confirmed inline Luna. Check every claim and submit all items together with the original IDs, fingerprints, snapshot, batch, language, actual host, model and confirmation. Otherwise explain how to upgrade and resume. Never send drafts between agents.

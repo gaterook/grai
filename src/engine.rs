@@ -295,11 +295,11 @@ impl Engine {
             .scan_with_policy(&self.pool, self.approved.as_deref())
         {
             Err(e) if e.is::<crate::files::PolicyChanged>() => {
-                return Ok(
-                    json!({"schema":1,"version":env!("CARGO_PKG_VERSION"),"indexed":false,"policy_changed":true,
+                let mut changed = json!({"schema":1,"version":env!("CARGO_PKG_VERSION"),"indexed":false,"policy_changed":true,
                     "watching":false,"watch_approved":false,"stale":true,"snapshot":receipt.as_ref().map(|r|&r.snapshot),
-                    "next":"Review permissions and exclusions. Use grai_analyze to approve a new selection."}),
-                );
+                    "next":"Review permissions and exclusions. Use grai_analyze to approve a new selection."});
+                changed["worker_policy"] = enrich::policy::status();
+                return Ok(changed);
             }
             result => result?,
         };
@@ -355,6 +355,7 @@ impl Engine {
                 "retry_in_s":left.as_secs() + u64::from(left.subsec_nanos() > 0)});
         }
         name_skipped(&mut response, &scan);
+        response["worker_policy"] = enrich::policy::status();
         // Held cards come after setup, selection, staleness and a failed
         // automatic refresh, and replace only the plain ready text.
         if indexed
@@ -1213,6 +1214,11 @@ impl Engine {
             !write || args["confirm"] == true,
             "Confirm enrichment before writing"
         );
+        // Checked again before writing, but first here: a refused worker
+        // model returns before the lock, the scan and the verified image.
+        if write {
+            enrich::worker_model(args)?;
+        }
         // Direct worker requests bypass Engine::call.
         self.resume()?;
         if let Some(value) = self.enrich_now(args, write, dry_run, mode, bound)? {

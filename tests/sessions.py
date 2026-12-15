@@ -103,7 +103,7 @@ class Sessions(unittest.TestCase):
             # Both prompts carry the model policy, the approval rule and every worker step.
             for name in ("grai_analyze", "grai_enrich"):
                 text = rpc("prompts/get", {"name": name})["messages"][0]["content"]["text"]
-                for step in ("claude-haiku-5-5", "approval_required", "next_assignment", "end_batch", "full batch"):
+                for step in ("index_status.worker_policy", "approval_required", "next_assignment", "end_batch", "full batch"):
                     self.assertIn(step, text, name)
             self.assertNotIn("next_assignment", hello["instructions"])
             for key in SCOPED:

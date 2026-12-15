@@ -1,0 +1,15 @@
+{
+  "name": "grai",
+  "version": "0.3.7",
+  "description": "Analyze a Java project from Claude Code, follow call paths and describe pending code with a Haiku worker limited to two GRAI tools.",
+  "author": {
+    "name": "GRAI"
+  },
+  "license": "Apache-2.0",
+  "keywords": [
+    "java",
+    "code-navigation",
+    "call-graph",
+    "mcp"
+  ]
+}

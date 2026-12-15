@@ -33,6 +33,8 @@ TOOLS = {"index_status", "grai_projects", "grai_analyze", "grai_close", "grai_in
 RECEIPT = ".grai-build.json"
 SERVER = Path("codex/plugins/grai/server/grai")
 MCP = Path("codex/plugins/grai/.mcp.json")
+# Releases after 0.3.7 also ship a Claude Code marketplace.
+CLAUDE_CODE = Path("claude-code")
 
 
 def require(ok, message):
@@ -90,6 +92,12 @@ def codex_manifest(root=None):
     }}}
 
 
+def claude_code_manifest():
+    # Claude Code copies the plugin into its own cache and substitutes that
+    # folder. A running server keeps grai.jar open after an update.
+    return {"mcpServers": {"grai": {"command": "${CLAUDE_PLUGIN_ROOT}/server/grai", "args": ARGS}}}
+
+
 def verify(root, revision=REVISION):
     require(not root.is_symlink() and root.is_dir(), f"Unsafe install directory: {root}")
     receipt = root / RECEIPT
@@ -102,6 +110,10 @@ def verify(root, revision=REVISION):
     if root.name == "0.2.1":
         expected["mcpServers"]["grai"]["args"] = [arg for arg in ARGS if arg != "--multi"]
     require(json.loads((root / MCP).read_text()) == expected, "Unexpected Codex MCP configuration")
+    claude_code = root / CLAUDE_CODE / "plugins/grai/.mcp.json"
+    if claude_code.exists():
+        require(json.loads(claude_code.read_text()) == claude_code_manifest(),
+                "Unexpected Claude Code MCP configuration")
 
 
 def run(command, cwd):
@@ -361,6 +373,8 @@ def main():
         "bundle": str(root / "grai.mcpb"),
         "mcpServers": {"grai": {"type": "stdio", "command": str(root / SERVER), "args": ARGS}},
     }
+    if (root / CLAUDE_CODE).is_dir():
+        output["claude_code_marketplace"] = str(root / CLAUDE_CODE)
     if args.install:
         managed(home, VERSION)
         output.update(install(home, root, args.install, args.upgrade))

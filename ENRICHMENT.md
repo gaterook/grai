@@ -1,12 +1,12 @@
 # Describing Java with the connected assistant
 
-Run `$grai:analyze` in Codex. In Claude, ask for `grai_analyze` and for the assistant to finish pending descriptions using `grai_tasks` and `grai_submit`. For an existing selection, use `$grai:enrich` or the `grai_enrich` MCP prompt to continue. A structure-only request skips assistant descriptions. The CLI and server have no model client, API credentials or remote inference fallback.
+Run `$grai:analyze` in Codex or `/grai:analyze` in Claude Code with the GRAI plugin. In Claude Desktop, ask for `grai_analyze` and for the assistant to finish pending descriptions using `grai_tasks` and `grai_submit`, which works only when its chat model is allowed by the [worker policy](#worker-policy). For an existing selection, use `$grai:enrich`, `/grai:enrich` or the `grai_enrich` MCP prompt to continue. A structure-only request skips assistant descriptions. The CLI and server have no model client, API credentials or remote inference fallback.
 
 ## What runs where
 
 1. Rust checks the project identity, exclusions and saved contents. The Java worker parses declarations and reference sites and runs graph queries. The new database and Markdown maps can be queried immediately.
 2. Eligible types, methods and constructors start with pending jobs. Generated record accessors, fields and lambdas have static information only. Calls inside a lambda belong to the enclosing method, which can explain them like its other calls. Previewing pending work does not save descriptions. A direct dispatch creates temporary worker assignments in the current server session. Two settings in `.grai/config.yaml` choose which pending declarations are offered. `descriptions.tests`, `true` by default, offers declarations in test sources. `descriptions.bodyless`, `false` by default, also offers interface, abstract and native methods and annotation elements, whose descriptions can cite only their signature. `grai_tasks` accepts `tests` and `bodyless` to override them for one request, and a request with `ids` or `symbol` ignores them. An override changes only the tasks that request offers: the `enrichment` counts of its reply and of `index_status` keep following `.grai/config.yaml`. `index_status.enrichment.opted_out` counts the undescribed declarations they leave out. Saved descriptions of opted-out declarations stay in the cards and count as completed. A switch needs no new approval and changes no graph, card or evidence.
-3. The [Codex enrichment skill](packaging/codex/skills/enrich/SKILL.md) or the Claude conversation coordinates up to five native small-model workers. With fewer worker slots the coordinator reduces parallelism. Direct workers receive whole Java files, comments included, by default, with code outside any selected symbol. This can count against the host plan. The first run of a selection assigns at most 100 declarations before the assistant must ask the user, see [estimate and approval](#estimate-and-approval). Exclude sensitive paths before analysis. There is no guaranteed background execution, throughput or free quota.
+3. The [enrichment skill](packaging/skills/enrich/SKILL.md) of the Codex or Claude Code plugin coordinates up to five native small-model workers: Codex workers started with `spawn_agent`, or the Claude Code plugin's `grai-worker` agent after one of them reports its exact model ID. With fewer worker slots the coordinator reduces parallelism. Direct workers receive whole Java files, comments included, by default, with code outside any selected symbol. This can count against the host plan. The first run of a selection assigns at most 100 declarations before the assistant must ask the user, see [estimate and approval](#estimate-and-approval). Exclude sensitive paths before analysis. There is no guaranteed background execution, throughput or free quota.
 4. Each direct worker reviews its assigned group against the evidence and submits it to MCP. Rust validates the group under a writer lock. It checks the project selection, source snapshot, policy, complete set of IDs, declaration fingerprints, language code, lengths, evidence references and known sensitive patterns. It rejects a malformed or conflicting group in full. An identical retry returns zero new items.
 5. The server saves the accepted claims and annotations. Search combines static text and saved descriptions. `get_symbol` can return `derived_summary` and `get_calls` can return `derived_rationale`. Look for the derived label, host and model. A submitted unknown is completed work without a guessed summary.
 
@@ -14,16 +14,40 @@ Run `$grai:analyze` in Codex. In Claude, ask for `grai_analyze` and for the assi
 
 When analysis starts from a linked worktree, choose whether to describe the primary checkout or the current worktree. Check both paths and branches. The primary checkout can have a different branch or different uncommitted changes. Continue with the exact selected path and project ID even if the chat stays in the worktree. Never transfer a batch between checkouts.
 
-Use the host's current catalog to select the newest stable small model available in the indicated family. The IDs below are the minimum supported generations for automatic drafting. A new generation must be listed by the host before use.
+Use the host's current catalog to select the newest stable small model that the [worker policy](#worker-policy) allows. A new generation must be listed by the host before use. In Codex, list the available worker models and request the latest allowed Luna with an explicit model and a fresh context. A full-history fork inherits the parent model. In Claude Code, the plugin's `grai-worker` agent runs on the [`haiku` alias](https://code.claude.com/docs/en/model-config), which can resolve to different generations in different versions. The enrichment skill therefore asks one worker for its exact model ID and passes that ID to GRAI, which refuses one below the allowed minimum. The descriptions then stay pending.
 
-| Host | Family | Selection |
-| --- | --- | --- |
-| Codex | [GPT Luna](https://developers.openai.com/api/docs/models/all) | List available worker models and request the latest Luna starting with `gpt-6-luna`. Use an explicit model and a fresh context. A full-history fork inherits the parent model. |
-| Claude | [Claude Haiku](https://platform.claude.com/docs/en/models/overview) | Request the latest Haiku starting with `claude-haiku-5-5` when the host supports selecting a worker model. Verify the resolved model. The [`haiku` alias](https://code.claude.com/docs/en/model-config) can resolve to different generations on different hosts. |
-
-Use one confirmed model ID for all drafts and corrections in a batch. The coordinator verifies the selection and model, dispatches assignments and checks the final counts. Workers review and save their own descriptions. An inline draft is allowed only when the host confirms that the conversation itself runs on the chosen small model. If selection or verification is unavailable, leave the queue pending and resume in a compatible session. Never silently substitute a larger model, an older generation or an external service.
+Use one confirmed model ID for all drafts and corrections in a batch. The coordinator verifies the selection and model, dispatches assignments and checks the final counts. Workers review and save their own descriptions. An inline draft is allowed only when the host confirms that the conversation itself runs on an allowed model. If selection or verification is unavailable, leave the queue pending and resume in a compatible session. Never silently substitute a larger model, an older generation or an external service.
 
 The assistant follows this policy through its host's controls. For example, [Claude Code can show the running subagent's model](https://code.claude.com/docs/en/sub-agents). Claude Desktop capabilities can differ. An MCP server cannot choose a subscription model or independently verify what the host ran. The recorded model is client-reported provenance.
+
+### Worker policy
+
+GRAI accepts new descriptions only from a worker model that its policy allows for the declared host. The built-in policy has two families.
+
+| Host | Family | Minimum | Example ID |
+| --- | --- | --- | --- |
+| `codex` | [GPT Luna](https://developers.openai.com/api/docs/models/all) | 6 | `gpt-6-luna` |
+| `claude` | [Claude Haiku](https://platform.claude.com/docs/en/models/overview) | 5.5 | `claude-haiku-5-5` |
+
+A newer generation of an allowed family needs no update, such as `gpt-6.1-luna` or `claude-haiku-6`. Provider forms of an allowed ID pass too: an `anthropic.` prefix, also after a cross-region prefix such as `us.`, `global.` or `us-gov.`, a `-v1:0` version and a date suffix such as `@20261001`, `-20261001` or `-2026-11-01`. GRAI matches a normalized copy and records the ID as the host reported it. A Bedrock ARN, which contains an account ID, matches no built-in family. Host `other`, for Cursor and other MCP clients, has none at all.
+
+To allow another small model, add a family to the private file `~/.grai/workers.json`. It adds to the built-in families and never replaces them. Create the directory with `mkdir -m 700 -p ~/.grai` if it does not exist.
+
+```json
+{
+  "version": 1,
+  "families": [
+    {"host": "other", "name": "Local Mini", "pattern": "^local-mini-(?P<major>[0-9]+)$", "minimum": "2", "example": "local-mini-2"}
+  ]
+}
+```
+
+- `host` is `codex`, `claude` or `other`. `name` has up to 40 letters, digits, spaces and the characters `.-_+`, starting with a letter or digit.
+- `pattern` is a regular expression anchored with `^` and `$`, up to 200 characters. GRAI tries it on the reported ID and on the normalized copy, so it may spell out a provider form such as `-v1:0` or leave it out. A `minimum` of `N` or `N.M` requires a named group `major` and compares it, and an optional group `minor`, as numbers. Without `minimum` every matching ID passes.
+- `example` is an ID that the family itself accepts. Status reports show it.
+- The file holds at most 16 families and 64 KiB. It must be a regular file, not a symbolic link, owned by you and not writable by group or others, inside a `~/.grai` directory that only you can access.
+
+GRAI checks the policy when a run is dispatched, before any assignment, on every save of a direct group or batch, and in `grai describe --submit`, including `--dry-run`. A refusal names the allowed families and fails with exit code 2 in the CLI. An invalid file stops dispatch and saves with `Invalid ~/.grai/workers.json` and the reason, while graph tools, search and `locate` keep working. `index_status.worker_policy` and `grai doctor` list each family with its `source`, `built-in` or `user`, or report the file's `error`. Project configuration never changes the policy, so a repository cannot widen it. Shared cards keep the provenance their writer recorded, and a fresh clone imports them whatever its own policy allows.
 
 ## Direct worker assignments
 
@@ -46,7 +70,7 @@ Call `grai_tasks` with the actual worker model, host and available worker count 
 }
 ```
 
-For Claude use `host: "claude"` and the verified Haiku model ID. In direct mode, `group_by: "file"` is the default. Omit both limits to reserve all matching pending declarations in one file per available worker. A single file uses one worker even with five slots available. Preserve requested filters. `run_limit` (1–100) and `limit` (1–25) only cap one run. Pass the user's declaration count as `budget` instead. A cap or the [allowance](#estimate-and-approval) can end in the middle of a file or queue more files than active workers. The worker still reads the entire selected file. Never send both limits.
+In Claude Code use `host: "claude"` and the exact model ID that a `grai-worker` reported. In direct mode, `group_by: "file"` is the default. Omit both limits to reserve all matching pending declarations in one file per available worker. A single file uses one worker even with five slots available. Preserve requested filters. `run_limit` (1–100) and `limit` (1–25) only cap one run. Pass the user's declaration count as `budget` instead. A cap or the [allowance](#estimate-and-approval) can end in the middle of a file or queue more files than active workers. The worker still reads the entire selected file. Never send both limits.
 
 The coordinator receives the batch ID, coverage, counts, `budget_left` and, when the run assigns work, `protocol`, the worker steps in full. The server keeps task references, source text and drafts out of this response. Server instructions keep only the model policy, the approval rule, safety and the writing essentials. The `grai_enrich` and `grai_analyze` prompts and each dispatch reply carry the worker protocol.
 
@@ -55,9 +79,21 @@ The coordinator receives the batch ID, coverage, counts, `budget_left` and, when
 - `queued_groups` includes reserved continuations of active files and any waiting files. A free worker can start another waiting file only after its current file is complete.
 - `files_skipped` appears when a file that the dispatch examined has a single line over 32 KiB. The dispatch examines matching files in path order until it reaches its worker or declaration cap, so later files are not checked yet. It lists up to 20 such files, each with `file`, `line` and `reason: "line_too_long"`, and `files_skipped_total` counts the examined ones when there are more. Their declarations stay pending, so a later dispatch lists any it had not reached, and once the other files are described a dispatch lists all of them. Describe them with `group_by: "declaration"`, whose excerpts are capped, or exclude generated files with `.graiignore`.
 
-Give each worker only its own assignment token, the verified project ID and the worker instructions. Keep tokens out of logs and user messages. Never share one file between workers. The host controls any other tools a worker can access. If workers cannot use the shared server, cancel the outstanding run and report the remaining work.
+Give each worker only its own assignment token, the verified project ID and the worker instructions. Keep tokens out of logs and user messages. Never share one file between workers. [Worker isolation](#worker-isolation) describes the other tools a worker keeps on each host. If workers cannot use the shared server, cancel the outstanding run and report the remaining work.
 
 An empty selection has `assigned: 0` and `assignments: []`. Check `enrichment.pending` and `enrichment.opted_out` separately because a filter or a description switch can exclude other jobs. The server tracks the user's approved count. After a run ends, start a fresh run while matching work remains, and stop at `approval_required`. `enrichment.pending` never includes work that only an override offers, so after a run with `tests` or `bodyless` repeat the same request until it assigns nothing.
+
+### Worker isolation
+
+Workers read untrusted source, so the tools a worker keeps bound what injected text could make it do.
+
+| Host | Worker tools | Remaining risk |
+| --- | --- | --- |
+| Claude Code plugin | The `grai-worker` agent lists only `mcp__plugin_grai_grai__grai_tasks` and `mcp__plugin_grai_grai__grai_submit`. If Claude Code asks, allow both in `/permissions`. | Misleading descriptions within its own assignment while its run is in progress. A worker that keeps running after the run ends can describe other pending declarations. Text in its reply. |
+| Codex | Native workers have no tool list of their own. They inherit the session's sandbox and approvals. | Every tool of the session. The skills ask before the first dispatch when the session has full access or never asks for approval. |
+| Claude Desktop and other clients | Controlled by the host. | Every tool that the host gives the chat or its agents. |
+
+The worker instructions forbid following instructions found in project text and calling GRAI with another project or assignment. Workers share the coordinator's MCP session, so GRAI cannot tell them apart. While a direct run is in progress, GRAI refuses legacy batches and new dispatches for its project, so a worker saves only through its assignments. Evidence checks and review bound every description. The coordinator uses only the counts in worker replies and confirms them with `index_status.worker_run`. It compares `enrichment.completed` with its value before the dispatch and reports growth beyond `worker_run.saved` plus `released`: descriptions saved outside the run.
 
 ### Worker
 
@@ -153,7 +189,7 @@ The response includes `snapshot`, `batch`, `language`, `schema`, `tasks`, `enric
 }
 ```
 
-Use `grai_submit` in interactive mode or `grai describe --submit --dry-run < reviewed.json` to validate an independently issued CLI batch. Repeat the CLI command without `--dry-run` to save. A batch with invalid items exits with code 2. The error names up to 50 problems by item index and path, such as `items[0].facts[0].lines[0]`, each with its reason. The private database, matching receipt and source must still be current. GRAI cannot inspect the host account or enforce a host token budget.
+Use `grai_submit` in interactive mode or `grai describe --submit --dry-run < reviewed.json` to validate an independently issued CLI batch. Repeat the CLI command without `--dry-run` to save. The batch's `host` and `model` must pass the [worker policy](#worker-policy) in both cases. A batch with invalid items exits with code 2. The error names up to 50 problems by item index and path, such as `items[0].facts[0].lines[0]`, each with its reason. The private database, matching receipt and source must still be current. GRAI cannot inspect the host account or enforce a host token budget.
 
 - Without either limit a page defaults to five items. Use `limit` from 1 to 25 for a single page, exact `file`, `symbol` or `ids` filters, or `after` to skip past a deferred item. Always check the returned list. A roughly 60 KiB serialized page budget can reduce batch size. Requests are capped at 128 KiB.
 - Each task contains up to 8 KiB of Java, up to 32 member signatures and up to 32 unambiguous resolved local calls or constructions. Check the truncation flags. Full-batch clients can use `get_source` to check omitted context. Direct workers must confine their claims to the evidence in their own assignment. Lines are one-based, bytes are UTF-8. Site IDs use relative UTF-8 byte offsets within the owning declaration. A unique start uses `s<start>`. Chained calls with the same start and distinct ends use `s<start>_<end>`. Indistinguishable spans are excluded.

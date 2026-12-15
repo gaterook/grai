@@ -2,22 +2,23 @@
 
 GRAI 0.3.7 indexes Java through a local Rust CLI and MCP server with a Java compiler worker. Choose [guided installation](#guided-installation) for a local AI agent with shell access or [build from source](#build-from-source) and follow the steps for your client. Each installation works across projects. GRAI needs no account or API key of its own.
 
-Installation leaves projects untouched. For descriptions, a normal analysis in Codex or Claude sends whole Java files, comments included, to your signed-in assistant's model and consumes host usage. The first run stops at 100 declarations and the assistant asks you before describing more. For a local graph without generated descriptions, request **structure only** or use the [Java CLI](#java-cli).
+Installation leaves projects untouched. For descriptions, a normal analysis in Codex or Claude Code sends whole Java files, comments included, to your signed-in assistant's model and consumes host usage. The first run stops at 100 declarations and the assistant asks you before describing more. For a local graph without generated descriptions, request **structure only** or use the [Java CLI](#java-cli).
 
-| Client | Install | Start analysis in chat |
-| --- | --- | --- |
-| [Codex](#codex) | Local plugin marketplace | `$grai:analyze` |
-| [Claude Desktop](#claude-desktop) | Local `.mcpb` extension | Ask Claude to run `grai_analyze` |
-| [Claude Code](#claude-code) | User-scoped stdio MCP server | Ask Claude to run `grai_analyze` |
-| [Cursor and other MCP editors](#cursor-and-other-mcp-editors) | User-level stdio MCP entry | Ask the agent to run `grai_analyze` |
+| Client | Install | Graph and locate | Descriptions | Verified |
+| --- | --- | --- | --- | --- |
+| [Codex](#codex) | Local plugin marketplace | `$grai:analyze` | Native small-model workers through `$grai:enrich` | Isolated app-server checks and one Luna worker through a test adapter |
+| [Claude Code](#claude-code) | Local plugin marketplace | `/grai:analyze` | `grai-worker` agents on Haiku, limited to `grai_tasks` and `grai_submit`, through `/grai:enrich` | Package checks only, not end to end |
+| [Claude Desktop](#claude-desktop) | Local `.mcpb` extension | Ask Claude to run `grai_analyze` | In the chat only when its model is allowed. No workers | Bundle checks only, not in the app |
+| [Cursor and other MCP editors](#cursor-and-other-mcp-editors) | User-level stdio MCP entry | Ask the agent to run `grai_analyze` | Only after you add a family for host `other` | Unverified |
 
 ## Prerequisites
 
 - **Runtime** — macOS, a full JDK 21+ and a build for your Mac's CPU architecture. Local checks used Apple Silicon. Check the JDK the server will use with `/usr/libexec/java_home --exec javac -version`.
 - **First build** — Git, Apple command line tools, Maven, Rust 1.91+ with Cargo and Python 3.10+. The build downloads dependencies unless already cached. If `JAVA_HOME` is set for Maven, it must point to a compatible JDK.
 - **Codex** — a CLI with `codex plugin add` and `codex plugin marketplace add` in the same profile as your app. The installation checks used Codex CLI 0.173.0.
+- **Claude Code** — a version with `claude plugin marketplace add` and `claude plugin install`. The package checks validated the plugin with Claude Code 2.1.332.
 
-If you already have a trusted, compatible `grai-codex.zip` or `grai.mcpb`, go directly to your client's section. The repository contains source code. GitHub's **Download ZIP** contains the source tree and cannot be installed as either package.
+If you already have a trusted, compatible `grai-codex.zip`, `grai-claude-code.zip` or `grai.mcpb`, go directly to your client's section. The repository contains source code. GitHub's **Download ZIP** contains the source tree and cannot be installed as any of these packages.
 
 ## Guided installation
 
@@ -37,7 +38,7 @@ python3 -I .agents/skills/grai-install/scripts/prepare.py --install codex
 
 The helper builds the [pinned sources](https://github.com/gaterook/grai/commit/ed1c498d420cc9920a1bd3205fa67b59301c614b) in a temporary checkout. It keeps the output in `~/.local/share/grai/0.3.7/` and checks local file hashes before reuse. The skill uses the paths it returns to register the selected client. For an existing installation, see [upgrade and removal](#upgrade-and-removal). Keep that directory in place. Claude Desktop still requires you to install the bundle through Settings.
 
-To check prerequisites from a clone without installing, run `python3 -I .agents/skills/grai-install/scripts/prepare.py --check`. Without options the helper prepares the packages and prints their locations and MCP configuration as JSON. With `--install cli` or `--install codex` it also creates a verified symlink under `~/.local/bin/`. If `cli_on_path` is false, use `"$HOME/.local/bin/grai"` or add that directory to your shell's PATH. Shell startup files stay untouched.
+To check prerequisites from a clone without installing, run `python3 -I .agents/skills/grai-install/scripts/prepare.py --check`. Without options the helper prepares the packages and prints their locations and MCP configuration as JSON. It reports `claude_code_marketplace` when the pinned release includes the Claude Code plugin. With `--install cli` or `--install codex` it also creates a verified symlink under `~/.local/bin/`. If `cli_on_path` is false, use `"$HOME/.local/bin/grai"` or add that directory to your shell's PATH. Shell startup files stay untouched.
 
 ## Build from source
 
@@ -49,7 +50,7 @@ cd grai
 ./build.sh
 ```
 
-The script runs the Java and Rust tests, then creates both desktop packages. It accepts no target repository argument. Keep `target/grai` and `target/grai.jar` together. Run `python3 package.py` to repackage a current build.
+The script runs the Java and Rust tests, then creates the Codex and Claude Code marketplaces, their standalone archives and the Claude Desktop extension. It accepts no target repository argument. Keep `target/grai` and `target/grai.jar` together. Run `python3 package.py` to repackage a current build.
 
 ## Java CLI
 
@@ -75,7 +76,7 @@ Use `sync` to refresh saved changes or `sync --staged` at the checkout root for 
 
 ## Extract a manual package
 
-Skip this step for guided installation. For a manual Codex or Claude Code installation, extract a trusted `dist/grai-codex.zip` once into a fresh, persistent directory. The archive contains both the Codex marketplace and the standalone MCP runtime. Substitute the path to your ZIP as needed.
+Skip this step for guided installation. For a manual Codex installation, extract a trusted `dist/grai-codex.zip` once into a fresh, persistent directory. The archive contains both the Codex marketplace and the standalone MCP runtime. Claude Code has [its own archive](#claude-code). Substitute the path to your ZIP as needed.
 
 ```sh
 packages="$HOME/.local/share/grai-manual"
@@ -131,12 +132,28 @@ For example, a chat in `/projects/shop/src/main/java` selects `/projects/shop` i
 
 ## Claude Code
 
-For a manual installation, [extract the package](#extract-a-manual-package). You can use its runtime without Codex. Check `claude mcp get grai` first. Preserve an existing server and check its scope before considering an [upgrade](#upgrade-and-removal).
-
-Register the executable at [user scope](https://code.claude.com/docs/en/mcp#user-scope). For a skill-prepared installation use the returned `mcpServers.grai.command` as the executable path.
+The GRAI plugin adds the server, the `/grai:` skills and the `grai-worker` agent, which can call only `grai_tasks` and `grai_submit`. It is checked as a package only, not yet end to end in Claude Code. For a manual installation, extract a trusted `dist/grai-claude-code.zip` once into a fresh, persistent directory.
 
 ```sh
-binary="$HOME/.local/share/grai-manual/0.3.7/grai-local/plugins/grai/server/grai"
+packages="$HOME/.local/share/grai-manual"
+mkdir -p "$packages" &&
+  mkdir "$packages/0.3.7-claude-code" &&
+  ditto -x -k dist/grai-claude-code.zip "$packages/0.3.7-claude-code"
+```
+
+Check `claude mcp get grai` and `claude plugin marketplace list` first. If they show an earlier manual registration of GRAI, remove it, so two servers do not hand out separate assignments: `claude mcp remove --scope user grai`. Then add the marketplace and install the plugin, or use the `/plugin` menu in Claude Code.
+
+```sh
+claude plugin marketplace add "$HOME/.local/share/grai-manual/0.3.7-claude-code/grai-claude-code"
+claude plugin install grai@grai-local
+```
+
+For a development installation you can add `"$PWD/dist/claude-code"` instead and keep the checkout in place. Fully quit and restart Claude Code. In a fresh session run `/grai:setup` to confirm that the server answers `index_status`, then `/grai:analyze` in your Java repository. `/grai:enrich` resumes pending descriptions. If Claude Code asks permission for the worker's tools, allow `mcp__plugin_grai_grai__grai_tasks` and `mcp__plugin_grai_grai__grai_submit` in `/permissions`. The agent uses the `haiku` alias, and the skill asks one worker for its exact model ID. GRAI accepts it only when `index_status.worker_policy` allows it, Claude Haiku 5.5 or newer by default. If an older Claude Code resolves the alias below that, the descriptions stay pending.
+
+Without the plugin, register the executable at [user scope](https://code.claude.com/docs/en/mcp#user-scope) as a graph-only fallback. It has no skills or worker agent. For a skill-prepared installation use the returned `mcpServers.grai.command` as the executable path.
+
+```sh
+binary="$HOME/.local/share/grai-manual/0.3.7-claude-code/grai-claude-code/plugins/grai/server/grai"
 claude mcp add --scope user --transport stdio grai -- "$binary" serve --interactive --multi --threads 5 --setup --watch
 claude mcp get grai
 ```
@@ -147,7 +164,7 @@ Confirm that the server is connected at user scope. In Claude, ask for `index_st
 
 Run `python3 -I .agents/skills/grai-install/scripts/prepare.py` from a clone, or use the JSON returned by the installation skill. Copy only the `grai` entry inside `mcpServers` to the editor's user settings. For Cursor versions using JSON settings, merge it under `mcpServers` in `~/.cursor/mcp.json`. Preserve other servers. For an editor with a different settings format, use the returned absolute executable as the stdio command and the individual `args` as its arguments.
 
-Reload the client, verify that `index_status` is available and ask the agent to run `grai_analyze` when ready. The `$grai:…` skills belong to the Codex plugin.
+Reload the client, verify that `index_status` is available and ask the agent to run `grai_analyze` when ready. These clients get the graph tools, search and `locate`. Their descriptions use host `other`, which GRAI refuses until you add a family for it to the [worker policy](ENRICHMENT.md#worker-policy). The skills ship in the Codex and Claude Code plugins.
 
 ## Upgrade and removal
 
@@ -163,7 +180,7 @@ Let existing workers finish before restarting the client. In the fresh session v
 
 The helper preserves prior version directories and checks for a modified cache, disabled plugin or unrelated CLI. It attempts to restore the existing registration on failure. When the helper returns `restart_required` and `previous_version`, fully quit and reopen Codex and reconnect any older CLI sessions. A new chat can reuse a running MCP process. Check `grai doctor` and verify the live `index_status.version`. The managed marketplace launches from the persistent version directory. Portable archives retain relative paths. Each running server holds its matching Java worker archive across cache replacement. Version 0.2.1 cannot read migrated receipts and older builds cannot read compressed snapshots. A binary rollback does not downgrade that project’s private index. Keep a backup of any descriptions you need.
 
-After upgrading all clients that write to a checkout, run `grai sync` in that checkout or approve a new analysis. The first sync rewrites the cards this checkout published in the `grai-md/3` layout and preserves descriptions that still match the code. A card in an earlier or a newer layout from another checkout is held: sync leaves it and its evidence untouched, lists it under `held_cards` and indexes everything else. Remove an earlier-layout card with its evidence and describe its declarations again. For a newer layout, upgrade GRAI. GRAI 0.3.7 still stops the whole sync on such a card, and on a card whose descriptions cite `<`, backticks or a leading `>`, so upgrade all writers together. Review the changes before committing them. For enriched maps, include `.grai/evidence/**/*.java.json` in Git alongside `.grai/src/**/*.java.grai` so collaborators can verify the descriptions after cloning.
+After upgrading all clients that write to a checkout, run `grai sync` in that checkout or approve a new analysis. The first sync rewrites the cards this checkout published in the `grai-md/3` layout and preserves descriptions that still match the code. A card in an earlier or a newer layout from another checkout is held: sync leaves it and its evidence untouched, lists it under `held_cards` and indexes everything else. Remove an earlier-layout card with its evidence and describe its declarations again. For a newer layout, upgrade GRAI. GRAI 0.3.7 still stops the whole sync on such a card, on a card whose descriptions cite `<`, backticks or a leading `>`, and on a card with descriptions from host `other` or a model ID that contains `@`, so upgrade all writers together. Review the changes before committing them. For enriched maps, include `.grai/evidence/**/*.java.json` in Git alongside `.grai/src/**/*.java.grai` so collaborators can verify the descriptions after cloning.
 
 For a manual switch, follow these steps.
 
@@ -188,7 +205,7 @@ For a manual upgrade set `marketplace` to the [extracted directory](#codex) endi
 
 **Claude Desktop.** Keep the prior `.mcpb` available. Remove the old extension in Settings and install the selected bundle for an upgrade. Review and enable it locally.
 
-**Claude Code.** After confirming a GRAI user-scope registration, remove only that entry with `claude mcp remove --scope user grai`. For an upgrade, repeat [registration](#claude-code) with the new executable. For another editor, change only its matching `grai` entry.
+**Claude Code.** To remove the plugin, run `claude plugin uninstall grai@grai-local` and, if no other plugin uses the dedicated marketplace, `claude plugin marketplace remove grai-local`. For an upgrade, remove both, then [add and install](#claude-code) the new marketplace directory and restart Claude Code. For a manual registration, after confirming a GRAI user-scope entry, remove only that entry with `claude mcp remove --scope user grai`, and for an upgrade repeat the registration with the new executable. For another editor, change only its matching `grai` entry.
 
 Removing a client integration leaves project maps and stored receipts on disk. Keep packages used by other clients.
 
@@ -197,6 +214,7 @@ Removing a client integration leaves project maps and stored receipts on disk. K
 | Symptom | What to check |
 | --- | --- |
 | No `$grai:analyze` in Codex | Check `codex plugin list --marketplace grai-local` in the app's profile. Installing only `grai-install` prepares the installer skill. Run the installation skill and open a new chat. |
+| No `/grai:analyze` in Claude Code | Check `claude plugin list` and restart Claude Code after installing the plugin. The marketplace directory must contain `.claude-plugin/marketplace.json`. |
 | No marketplace found | Check `codex plugin marketplace list`. The marketplace directory must contain `.agents/plugins/marketplace.json`. Register the generated marketplace directory. |
 | `Invalid receipt` or a missing `grai.jar` after an upgrade | Run `grai doctor`. If it reports stale cache processes or a different version from the connected client, fully quit and reopen the client and reconnect existing CLI sessions. Preserve the database, backup and receipts. If the same version still fails, inspect the private state before recovery. |
 | Missing inline progress | Run `grai progress --text` in the checkout and open the resulting local file after approval. For a picker or module use the exact directory returned by the server. |
@@ -206,7 +224,7 @@ Removing a client integration leaves project maps and stored receipts on disk. K
 
 ## What happens on first use
 
-Both packages start `grai serve --interactive --multi --threads 5 --setup --watch`. For a custom stdio client, the shorter `grai mcp` is equivalent. Use `grai mcp --no-watch` for manual refresh. The client manages the process. No background daemon is installed. A new server has no active project. Installation alone triggers no indexing, folder selection or monitoring. An unbound `index_status` works before any project is selected.
+Every package starts `grai serve --interactive --multi --threads 5 --setup --watch`. For a custom stdio client, the shorter `grai mcp` is equivalent. Use `grai mcp --no-watch` for manual refresh. The client manages the process. No background daemon is installed. A new server has no active project. Installation alone triggers no indexing, folder selection or monitoring. An unbound `index_status` works before any project is selected.
 
 The assistant calls `grai_analyze` with `{"confirm":true,"workspace":"/current/chat/directory"}` to discover a checkout, `{"confirm":true,"choose_folder":true}` for a folder chooser, or `{"confirm":true,"path":"/absolute/path/to/project"}` for a specific directory. When the host supports MCP roots, a call without a selector can discover a single local workspace. Review the path in macOS and approve only the intended directory. The dialog states that descriptions send whole Java files, comments included, and that the first run stops at 100 declarations. Search results and source snippets can reach the host model. Direct file assignments for AI descriptions send whole eligible Java files, comments included, to the model in parts of up to 3,000 lines and 32 KiB. A file with a longer single line is listed in `files_skipped` and is not assigned. Each worker read stays under about 60 KiB, about 20,000 tokens, within Claude Code's default `MAX_MCP_OUTPUT_TOKENS` of 25,000. Choose a project you are allowed to share. Exclude sensitive paths with `.graiignore` before indexing. When launched from a linked worktree, choose between the primary checkout and the current one. Confirm the actual branch. Review and commit the shared source maps and project policy alongside the matching code. Only a reviewed Git commit makes the descriptions part of the branch. Indexes, locks, private database files and progress pages stay local.
 
@@ -220,11 +238,11 @@ While connected, GRAI checks saved changes on disk, including uncommitted edits,
 
 The interactive server built from this checkout exposes 16 MCP tools. Use `grai_projects`, `index_status`, `grai_analyze`, `grai_index` and `grai_close` for project management. Query code with `locate`, `outline`, `search`, `get_symbol`, `get_calls`, `get_hierarchy`, `find_path`, `impact` and `get_source`. The remaining tools are `grai_tasks` and `grai_submit`.
 
-Codex normally continues from `$grai:analyze` into enrichment. In Claude, ask “Analyze the current Java repository with GRAI, then describe pending types, methods and significant calls in this chat using grai_tasks and grai_submit. Report remaining work.” For a local graph alone, ask for structure only. The analysis result reports an `estimate` of the pending work: declarations, files, source bytes and a rough range of host tokens. The first run of each approved selection describes at most 100 declarations. Then `grai_tasks` returns `approval_required` with a fresh estimate, and the assistant asks whether to describe all, a smaller count or stop. See [estimate and approval](ENRICHMENT.md#estimate-and-approval). A direct `grai_analyze` tool call builds the graph. Creating descriptions requires the host assistant to continue.
+Codex normally continues from `$grai:analyze` into enrichment, and Claude Code from `/grai:analyze`. In Claude Desktop, ask “Analyze the current Java repository with GRAI, then describe pending types, methods and significant calls using grai_tasks and grai_submit. Report remaining work.” For a local graph alone, ask for structure only. The analysis result reports an `estimate` of the pending work: declarations, files, source bytes and a rough range of host tokens. The first run of each approved selection describes at most 100 declarations. Then `grai_tasks` returns `approval_required` with a fresh estimate, and the assistant asks whether to describe all, a smaller count or stop. See [estimate and approval](ENRICHMENT.md#estimate-and-approval). A direct `grai_analyze` tool call builds the graph. Creating descriptions requires the host assistant to continue.
 
-For whole-file assignments, verify that `grai_tasks` advertises `group_by`. The assistant dispatches each file to one of up to five native workers on the latest stable Luna 6+ or Haiku 5.5+ available in the host. If the host cannot confirm that small model, keep the queue pending. See [worker selection](ENRICHMENT.md#pick-the-checkout-and-the-drafting-model). These requests count against host usage. GRAI makes no direct model calls. Only Codex and Claude can be named as description hosts. Check `index_status.enrichment` for completed, pending, eligible and opted-out counts. `descriptions.tests` and `descriptions.bodyless` in `.grai/config.yaml` choose which declarations are offered. Verify generated descriptions against the source.
+For whole-file assignments, verify that `grai_tasks` advertises `group_by`. The assistant dispatches each file to one of up to five native workers on the newest small model that `index_status.worker_policy` allows, by default GPT Luna 6 or newer in Codex and Claude Haiku 5.5 or newer in Claude. If the host cannot confirm an allowed model, keep the queue pending. See [worker selection](ENRICHMENT.md#pick-the-checkout-and-the-drafting-model) and the [worker policy](ENRICHMENT.md#worker-policy). These requests count against host usage. GRAI makes no direct model calls. Other MCP clients declare host `other`, which needs a family in `~/.grai/workers.json`. Check `index_status.enrichment` for completed, pending, eligible and opted-out counts. `descriptions.tests` and `descriptions.bodyless` in `.grai/config.yaml` choose which declarations are offered. Verify generated descriptions against the source.
 
-In compatible hosts, the visible analysis widget updates in place while work is pending. Status checks and submissions return data without mounting additional widgets. Use `grai progress --text` in the selected checkout for a local view. The watcher can invalidate descriptions after edits. It cannot start a new model turn. Resume with `$grai:enrich` or ask Claude to finish pending GRAI descriptions for the verified project.
+In compatible hosts, the visible analysis widget updates in place while work is pending. Status checks and submissions return data without mounting additional widgets. Use `grai progress --text` in the selected checkout for a local view. The watcher can invalidate descriptions after edits. It cannot start a new model turn. Resume with `$grai:enrich` or `/grai:enrich`, or ask Claude Desktop to finish pending GRAI descriptions for the verified project.
 
 ### Stop automatic updates
 
@@ -240,13 +258,13 @@ Another approved `grai_analyze` in a watch-enabled installation enables automati
 
 ## Verify locally
 
-The smoke test builds both distributions under `target/` and checks the initial unbound state. It uses temporary projects in isolated profiles for indexing, Markdown placement, verified source access, switching and refresh checks. Automated analysis uses explicitly allowed test roots to avoid native prompts. The test uses no model and leaves the existing installation and `dist/` alone.
+The smoke test builds the distributions under `target/` and checks the initial unbound state. It uses temporary projects in isolated profiles for indexing, Markdown placement, verified source access, switching and refresh checks. Automated analysis uses explicitly allowed test roots to avoid native prompts. The test uses no model and leaves the existing installation and `dist/` alone.
 
 ```sh
-python3 packaging/check.py --codex
+python3 packaging/check.py --codex --claude-code
 ```
 
-The default bundle test extracts the archive and starts the server using the manifest settings. For [official MCPB](https://github.com/modelcontextprotocol/mcpb/blob/main/MANIFEST.md) extraction and schema validation as well, install the optional test CLI under the ignored build directory.
+The Claude Code checks compare the plugin's files, archive and agent definition and start its server as its `.mcp.json` declares. With `--claude-code` and the `claude` CLI installed, they also run `claude plugin validate --strict` on the marketplace and the plugin. They install nothing into Claude Code. The default bundle test extracts the archive and starts the server using the manifest settings. For [official MCPB](https://github.com/modelcontextprotocol/mcpb/blob/main/MANIFEST.md) extraction and schema validation as well, install the optional test CLI under the ignored build directory.
 
 ```sh
 npm --cache "$PWD/target/npm-cache" install --prefix target/package-check \
@@ -254,4 +272,4 @@ npm --cache "$PWD/target/npm-cache" install --prefix target/package-check \
 python3 packaging/check.py --codex --mcpb target/package-check/node_modules/.bin/mcpb
 ```
 
-Omit `--codex` to test only the Claude bundle. The checks cover the Codex CLI and app-server protocol and the Claude extension payload. They do not automate native dialogs, test enterprise policies or exercise a model's wording of consent.
+Omit `--codex` to skip the Codex profile. The checks cover the Codex CLI and app-server protocol, the Claude Code plugin package and the Claude extension payload. They do not automate native dialogs, test enterprise policies or exercise a model's wording of consent.

@@ -658,6 +658,9 @@ fn main() {
         // Only cards from a newer GRAI are held: upgrading resolves them.
         let code = if err.is::<markdown::compact::NewerLayout>() {
             6
+        } else if err.is::<enrich::policy::Refused>() {
+            // A policy refusal repeats the reported model ID and family names.
+            2
         } else if [
             "integrity",
             "conflict",
@@ -694,6 +697,7 @@ fn main() {
                 "submit 1 to",
                 "expected descriptions.",
                 "expected boolean ",
+                "worker model ",
             ]
             .iter()
             .any(|p| reason.starts_with(p))
