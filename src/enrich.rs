@@ -418,6 +418,7 @@ impl<'a> Catalog<'a> {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub struct Backup {
     symbols: Vec<Symbol>,
     descriptions: BTreeMap<String, Description>,
@@ -438,6 +439,73 @@ pub fn backup(graph: &Snapshot) -> Result<Vec<u8>> {
             .collect(),
         descriptions: &graph.descriptions,
     })?)
+}
+
+impl Backup {
+    /// Adds the records of later group saves in order. A later declaration
+    /// replaces an earlier one with the same ID.
+    pub fn merge(&mut self, records: Vec<Backup>) {
+        let mut at: HashMap<String, usize> = (self.symbols.iter().enumerate())
+            .map(|(i, s)| (s.id.clone(), i))
+            .collect();
+        for record in records {
+            for s in record.symbols {
+                match at.get(&s.id) {
+                    Some(&i) => self.symbols[i] = s,
+                    None => {
+                        at.insert(s.id.clone(), self.symbols.len());
+                        self.symbols.push(s);
+                    }
+                }
+            }
+            self.descriptions.extend(record.descriptions);
+        }
+    }
+}
+
+/// One line of the description log: the descriptions a group save added, in
+/// the layout of `backup`, and `prev`, the digest of the line before it or
+/// of the full copy for the first line.
+pub fn backup_record(graph: &Snapshot, ids: &[&str], prev: &str) -> Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Record<'a> {
+        prev: &'a str,
+        symbols: Vec<&'a Symbol>,
+        descriptions: BTreeMap<&'a str, &'a Description>,
+    }
+    let ids: HashSet<&str> = ids.iter().copied().collect();
+    let descriptions: BTreeMap<_, _> = (graph.descriptions.iter())
+        .filter(|(id, _)| ids.contains(id.as_str()))
+        .map(|(id, d)| (id.as_str(), d))
+        .collect();
+    let mut line = serde_json::to_vec(&Record {
+        prev,
+        symbols: (graph.analysis.symbols.iter())
+            .filter(|s| descriptions.contains_key(s.id.as_str()))
+            .collect(),
+        descriptions,
+    })?;
+    line.push(b'\n');
+    Ok(line)
+}
+
+/// The digest of the last line of a description log, or `base` for an empty
+/// log. `None` unless every line ends with a newline and names the digest of
+/// the line before it, the first line naming `base`.
+pub fn log_head(log: &[u8], base: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Link {
+        prev: String,
+    }
+    let mut head = base.to_owned();
+    for line in log.split_inclusive(|&b| b == b'\n') {
+        let link: Link = serde_json::from_slice(line).ok()?;
+        if !line.ends_with(b"\n") || link.prev != head {
+            return None;
+        }
+        head = digest(line);
+    }
+    Some(head)
 }
 
 /// Descriptions whose code left the current snapshot, keyed by the

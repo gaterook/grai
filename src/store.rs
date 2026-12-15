@@ -71,8 +71,9 @@ pub struct Receipt {
     // An optional hint. Old receipts and malformed hints still use the full graph.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_cache: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backup: Option<String>,
+    /// The private description backup this receipt pins.
+    #[serde(rename = "backup_v2", default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<BackupState>,
     pub policy: String,
     /// Earlier policies approved for this checkout, the most recent first.
     /// Returning to one of them needs no new approval.
@@ -111,6 +112,46 @@ pub struct Held {
     /// The import error, without control characters and at most 200 bytes.
     pub detail: String,
 }
+
+/// The description backup a receipt pins: a full copy in descriptions.json
+/// and the records that group saves appended to descriptions.log since.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+pub struct BackupState {
+    /// SHA-256 of descriptions.json.
+    pub base: String,
+    /// How much of descriptions.log belongs to this backup.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub log_len: u64,
+    /// SHA-256 of the last record, newline included. `None` without records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// How a publication saves the description backup.
+pub enum BackupWrite {
+    /// A new full copy, written after the database. The log starts over.
+    Replace(Vec<u8>),
+    /// A record at the end of the pinned log, written before the database.
+    Append { offset: u64, record: Vec<u8> },
+}
+
+const BACKUP_LOG: &str = "descriptions.log";
+
+/// A description backup that its pinned digests refuse.
+#[derive(Debug)]
+struct UnverifiedBackup;
+
+impl std::fmt::Display for UnverifiedBackup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Unverified description backup. Inspect it or explicitly rebuild")
+    }
+}
+
+impl std::error::Error for UnverifiedBackup {}
 const MAX_RECEIPT: usize = 16 * 1024 * 1024;
 /// Approved policies remembered per checkout, the current one included.
 pub const MAX_POLICIES: usize = 16;
@@ -300,7 +341,7 @@ impl Trust {
         let area = self
             .area(true)?
             .context("Missing private database directory")?;
-        for name in ["index.db", "descriptions.json"] {
+        for name in ["index.db", "descriptions.json", BACKUP_LOG] {
             match area.path.join(name).symlink_metadata() {
                 Ok(m) => {
                     use std::os::unix::fs::MetadataExt;
@@ -323,37 +364,111 @@ impl Trust {
     pub fn publish_data(
         &self,
         bytes: &[u8],
-        backup: &[u8],
+        backup: &BackupWrite,
         base: Option<(&[u8], crate::files::Stamp)>,
     ) -> Result<()> {
         let area = self
             .area(true)?
             .context("Missing private database directory")?;
+        // A record past the pinned length counts only once a receipt pins it.
+        if let BackupWrite::Append { offset, record } = backup {
+            area.append(BACKUP_LOG, *offset, record)?;
+        }
         if base.is_some() {
             area.write_database(bytes, base)?;
         } else {
             area.commit("index.db", bytes)?;
         }
-        area.write("descriptions.json", backup)
+        match backup {
+            BackupWrite::Replace(full) => area.write("descriptions.json", full),
+            BackupWrite::Append { .. } => Ok(()),
+        }
     }
 
-    pub fn backup(&self, receipt: &Receipt) -> Result<Option<crate::enrich::Backup>> {
-        let Some(hash) = &receipt.backup else {
-            return Ok(None);
+    /// A group save appends its descriptions to the log while the receipt
+    /// pins a backup, the log holds at least the pinned bytes and the result
+    /// stays within the size limit. Otherwise, and for every other
+    /// publication, a new full copy replaces the backup.
+    pub fn plan_backup(
+        &self,
+        receipt: &Receipt,
+        current: &Snapshot,
+        ids: Option<&[&str]>,
+    ) -> Result<(BackupWrite, BackupState)> {
+        if let (Some(ids), Some(state), Some(area)) = (ids, &receipt.backup, self.area(false)?) {
+            let len = match area.path.join(BACKUP_LOG).symlink_metadata() {
+                Ok(m) => m.len(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) => return Err(e.into()),
+            };
+            let prev = state.head.as_deref().unwrap_or(&state.base);
+            let record = crate::enrich::backup_record(current, ids, prev)?;
+            let log_len = state.log_len + record.len() as u64;
+            if len >= state.log_len && log_len <= MAX_DB as u64 {
+                let next = BackupState {
+                    base: state.base.clone(),
+                    log_len,
+                    head: Some(digest(&record)),
+                };
+                let offset = state.log_len;
+                return Ok((BackupWrite::Append { offset, record }, next));
+            }
+        }
+        let full = crate::enrich::backup(current)?;
+        let next = BackupState {
+            base: digest(&full),
+            ..BackupState::default()
         };
+        Ok((BackupWrite::Replace(full), next))
+    }
+
+    /// The full copy and the log bytes that a backup state pins, checked
+    /// against its digests. A missing file is `None`.
+    fn read_backup(&self, state: &BackupState) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         let Some(area) = self.area(false)? else {
             return Ok(None);
         };
-        let Some(bytes) = area.read("descriptions.json", MAX_DB)? else {
+        let Some(base) = area.read("descriptions.json", MAX_DB)? else {
             return Ok(None);
         };
+        ensure!(digest(&base) == state.base, UnverifiedBackup);
+        let mut log = Vec::new();
+        if state.log_len > 0 {
+            let Some(bytes) = area.read(BACKUP_LOG, MAX_DB)? else {
+                return Ok(None);
+            };
+            log = bytes;
+        }
+        // Bytes past the pinned length belong to no finished publication.
+        ensure!(log.len() as u64 >= state.log_len, UnverifiedBackup);
+        log.truncate(state.log_len as usize);
+        let pinned = match (&state.head, log.is_empty()) {
+            (None, true) => Some(&state.base),
+            (Some(head), false) => Some(head),
+            _ => None,
+        };
         ensure!(
-            digest(&bytes) == *hash,
-            "Unverified description backup. Inspect it or explicitly rebuild"
+            pinned.is_some() && crate::enrich::log_head(&log, &state.base).as_ref() == pinned,
+            UnverifiedBackup
         );
-        Ok(Some(
-            serde_json::from_slice(&bytes).context("Invalid description backup")?,
-        ))
+        Ok(Some((base, log)))
+    }
+
+    pub fn backup(&self, receipt: &Receipt) -> Result<Option<crate::enrich::Backup>> {
+        let Some(state) = &receipt.backup else {
+            return Ok(None);
+        };
+        let Some((base, log)) = self.read_backup(state)? else {
+            return Ok(None);
+        };
+        let mut backup: crate::enrich::Backup =
+            serde_json::from_slice(&base).context("Invalid description backup")?;
+        let records = (log.split_inclusive(|&b| b == b'\n'))
+            .map(serde_json::from_slice)
+            .collect::<Result<_, _>>()
+            .context("Invalid description backup")?;
+        backup.merge(records);
+        Ok(Some(backup))
     }
 
     /// Descriptions kept for code that left the current snapshot. The pool is
@@ -374,18 +489,33 @@ impl Trust {
         area.write("pool.json", &pool.bytes()?)
     }
 
-    pub fn refresh_backup(&self, receipt: &Receipt, current: &Snapshot) -> Result<()> {
-        if let Some(expected) = &receipt.backup {
-            let area = self
-                .area(true)?
-                .context("Missing private database directory")?;
-            if area.read("descriptions.json", MAX_DB)?.map(digest).as_ref() != Some(expected) {
-                let bytes = crate::enrich::backup(current)?;
-                ensure!(digest(&bytes) == *expected, "Description backup mismatch");
-                area.write("descriptions.json", &bytes)?;
-            }
+    /// Compacts a missing or unverifiable description backup into a new full
+    /// copy from the verified database. Returns the state to save when it
+    /// changed.
+    pub fn refresh_backup(
+        &self,
+        receipt: &Receipt,
+        current: &Snapshot,
+    ) -> Result<Option<BackupState>> {
+        let Some(state) = &receipt.backup else {
+            return Ok(None);
+        };
+        match self.read_backup(state) {
+            Ok(Some(_)) => return Ok(None),
+            Ok(None) => {}
+            Err(e) if e.is::<UnverifiedBackup>() => {}
+            Err(e) => return Err(e),
         }
-        Ok(())
+        let area = self
+            .area(true)?
+            .context("Missing private database directory")?;
+        let bytes = crate::enrich::backup(current)?;
+        area.write("descriptions.json", &bytes)?;
+        let next = BackupState {
+            base: digest(&bytes),
+            ..BackupState::default()
+        };
+        Ok((next != *state).then_some(next))
     }
 
     /// Whether an error interrupted the last publication after it saved its
@@ -437,7 +567,9 @@ impl Trust {
         }
         if !db.is_empty() && !force && db == base.db {
             let image = Store::read(self, &base)?;
-            self.refresh_backup(&base, &image.current)?;
+            if let Some(state) = self.refresh_backup(&base, &image.current)? {
+                base.backup = Some(state);
+            }
         }
         self.save(&base)?;
         Ok(base)
@@ -1355,7 +1487,7 @@ mod tests {
         let home = tempfile::tempdir()?;
         let root = Root::new(project.path())?;
         let trust = Trust::in_home(&root, home.path())?;
-        trust.publish_data(&[1; 70_000], b"{}", None)?;
+        trust.publish_data(&[1; 70_000], &BackupWrite::Replace(b"{}".to_vec()), None)?;
         trust.save(&Receipt::default())?;
         let (stamp, read) = trust.stamped_database()?.context("Missing image")?;
         let mut next = read.clone();
@@ -1368,14 +1500,148 @@ mod tests {
         for card in [".grai/src/A.java.grai", ".grai/_index.grai"] {
             root.write(card, b"card")?;
         }
-        trust.publish_data(&next, b"{}", Some((&read, stamp)))?;
+        let record = b"{}\n".to_vec();
+        let append = BackupWrite::Append { offset: 0, record };
+        trust.publish_data(&next, &append, Some((&read, stamp)))?;
         trust.save(&Receipt::default())?;
         use Durability::{Commit, Ordered};
         assert_eq!(
             FLUSHES.with(|flushes| flushes.take()),
-            [Ordered, Ordered, Ordered, Commit, Ordered, Commit]
+            [Ordered, Ordered, Ordered, Ordered, Commit, Commit]
         );
         assert_eq!(trust.database()?, Some(next));
+        Ok(())
+    }
+
+    #[test]
+    fn group_saves_chain_backup_records_that_merge_and_compact() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        let root = Root::new(project.path())?;
+        let trust = Trust::in_home(&root, home.path())?;
+        let (_, mut graph, description) = graph_fixture()?;
+        let described = |summary: &str| crate::enrich::Description {
+            summary: summary.into(),
+            ..description.clone()
+        };
+        let mut receipt = Receipt::default();
+        let save = |receipt: &mut Receipt, graph: &Snapshot, ids: Option<&[&str]>| {
+            let (write, state) = trust.plan_backup(receipt, graph, ids)?;
+            trust.publish_data(b"db", &write, None)?;
+            receipt.backup = Some(state);
+            anyhow::Ok(write)
+        };
+        graph.descriptions.insert("A".into(), described("Type."));
+        assert!(matches!(
+            save(&mut receipt, &graph, Some(&["A"]))?,
+            BackupWrite::Replace(_)
+        ));
+        let base = std::fs::read(
+            home.path()
+                .join(".grai/db")
+                .join(&trust.key)
+                .join("descriptions.json"),
+        )?;
+        graph.descriptions.insert("A#f".into(), described("Field."));
+        let write = save(&mut receipt, &graph, Some(&["A#f"]))?;
+        assert!(matches!(write, BackupWrite::Append { offset: 0, .. }));
+        graph
+            .descriptions
+            .insert("A#f".into(), described("Counter."));
+        graph
+            .descriptions
+            .insert("A#m()".into(), described("Counts."));
+        let write = save(&mut receipt, &graph, Some(&["A#m()", "A#f"]))?;
+        let state = receipt.backup.clone().context("Missing backup")?;
+        assert!(matches!(write, BackupWrite::Append { offset, .. } if offset > 0));
+        let full = serde_json::from_slice::<serde_json::Value>(&crate::enrich::backup(&graph)?)?;
+        let merged = |receipt: &Receipt| -> Result<Option<serde_json::Value>> {
+            Ok(match trust.backup(receipt)? {
+                Some(backup) => Some(serde_json::to_value(backup)?),
+                None => None,
+            })
+        };
+        assert_eq!(merged(&receipt)?.as_ref(), Some(&full));
+        let dir = home.path().join(".grai/db").join(&trust.key);
+        let path = dir.join(BACKUP_LOG);
+        let log = std::fs::read(&path)?;
+        assert_eq!(std::fs::read(dir.join("descriptions.json"))?, base);
+        let (first, second) =
+            log.split_at(log.iter().position(|&b| b == b'\n').context("Torn log")? + 1);
+        assert_eq!(state.log_len, log.len() as u64);
+        assert_eq!(state.head.as_deref(), Some(digest(second).as_str()));
+        assert!(second.starts_with(format!("{{\"prev\":\"{}\"", digest(first)).as_bytes()));
+        // Bytes past the pinned length belong to no publication.
+        std::fs::write(&path, [&log[..], b"{\"prev\":"].concat())?;
+        assert_eq!(merged(&receipt)?.as_ref(), Some(&full));
+        let refused = |log: &[u8], state: BackupState| -> Result<()> {
+            std::fs::write(&path, log)?;
+            let receipt = Receipt {
+                backup: Some(state),
+                ..Receipt::default()
+            };
+            let error = trust
+                .backup(&receipt)
+                .err()
+                .context("Accepted a broken backup")?;
+            assert_eq!(
+                error.to_string(),
+                "Unverified description backup. Inspect it or explicitly rebuild"
+            );
+            Ok(())
+        };
+        let pinned = |log: &[u8]| BackupState {
+            log_len: log.len() as u64,
+            head: Some(digest(&log[first.len()..])),
+            ..state.clone()
+        };
+        let text = |record: &[u8]| String::from_utf8(record.to_vec());
+        let edited = [text(first)?.replace("Field.", "Fixed.").as_bytes(), second].concat();
+        refused(&edited, state.clone())?;
+        // The first hex digit of the second record's link, changed.
+        let mut broken = log.clone();
+        broken[first.len() + 9] = if broken[first.len() + 9] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        refused(&broken, pinned(&broken))?;
+        let unended = &log[..log.len() - 1];
+        refused(unended, pinned(unended))?;
+        refused(&log[..log.len() - 1], state.clone())?;
+        let wrong = BackupState {
+            head: Some(digest(first)),
+            ..state.clone()
+        };
+        refused(&log, wrong)?;
+        // A missing log restores from cards instead.
+        std::fs::remove_file(&path)?;
+        assert_eq!(merged(&receipt)?, None);
+        // A verified backup stays. Any other is compacted from the database.
+        std::fs::write(&path, &log)?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        assert_eq!(trust.refresh_backup(&receipt, &graph)?, None);
+        std::fs::write(&path, &edited)?;
+        let compacted = trust
+            .refresh_backup(&receipt, &graph)?
+            .context("Not compacted")?;
+        assert_eq!(compacted.log_len, 0);
+        assert_eq!(compacted.head, None);
+        receipt.backup = Some(compacted);
+        assert_eq!(merged(&receipt)?.as_ref(), Some(&full));
+        assert_eq!(trust.refresh_backup(&receipt, &graph)?, None);
+        // The next group save starts the log over.
+        let write = save(&mut receipt, &graph, Some(&["A#m()"]))?;
+        assert!(matches!(write, BackupWrite::Append { offset: 0, .. }));
+        assert_eq!(merged(&receipt)?.as_ref(), Some(&full));
+        // A log shorter than the pinned length starts a full copy.
+        std::fs::write(&path, b"")?;
+        assert!(matches!(
+            save(&mut receipt, &graph, Some(&["A"]))?,
+            BackupWrite::Replace(_)
+        ));
+        assert_eq!(merged(&receipt)?.as_ref(), Some(&full));
         Ok(())
     }
 }

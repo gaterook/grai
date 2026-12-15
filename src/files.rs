@@ -590,6 +590,38 @@ impl Root {
         })
     }
 
+    /// Writes `bytes` at `offset` of a private log after dropping whatever
+    /// follows `offset`, such as a record of a failed publication. The write
+    /// is ordered before every later one.
+    pub fn append(&self, path: &str, offset: u64, bytes: &[u8]) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        const UNSAFE: &str = "Expected a private single-link description log (0600)";
+        self.verify()?;
+        let (parent, name) = self.parent(path, true)?;
+        let file = match sys::openat(
+            &parent,
+            name.as_str(),
+            OFlags::CREATE | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(rustix::io::Errno::LOOP) => bail!(UNSAFE),
+            Err(e) => return Err(e.into()),
+        };
+        let m = sys::fstat(&file)?;
+        ensure!(
+            sys::FileType::from_raw_mode(m.st_mode) == sys::FileType::RegularFile
+                && m.st_uid == rustix::process::getuid().as_raw()
+                && m.st_nlink == 1
+                && m.st_mode & 0o7777 == 0o600
+                && u64::try_from(m.st_size).is_ok_and(|len| len >= offset),
+            UNSAFE
+        );
+        file.set_len(offset)?;
+        file.write_all_at(bytes, offset)?;
+        flush(&file, Durability::Ordered)
+    }
+
     fn check_database_file(file: &File) -> Result<Stamp> {
         let m = sys::fstat(file)?;
         ensure!(
@@ -1629,6 +1661,40 @@ mod tests {
                 -1
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn appends_drop_a_torn_tail_and_refuse_unsafe_logs() -> Result<()> {
+        let dir = private_directory()?;
+        let root = Root::new(dir.path())?;
+        let log = dir.path().join("log");
+        root.append("log", 0, b"one\n")?;
+        assert_eq!(fs::read(&log)?, b"one\n");
+        assert_eq!(log.metadata()?.mode() & 0o777, 0o600);
+        // A record of a failed publication past the offset is dropped.
+        fs::write(&log, b"one\ntorn")?;
+        root.append("log", 4, b"two\n")?;
+        assert_eq!(fs::read(&log)?, b"one\ntwo\n");
+        let refused = |offset| {
+            let error = root.append("log", offset, b"x\n").err();
+            assert_eq!(
+                error.map(|e| e.to_string()).as_deref(),
+                Some("Expected a private single-link description log (0600)")
+            );
+        };
+        refused(9);
+        let other = dir.path().join("other");
+        fs::hard_link(&log, &other)?;
+        refused(8);
+        fs::remove_file(&other)?;
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o644))?;
+        refused(8);
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&log, &other)?;
+        std::os::unix::fs::symlink(&other, &log)?;
+        refused(8);
+        assert_eq!(fs::read(&other)?, b"one\ntwo\n");
         Ok(())
     }
 }

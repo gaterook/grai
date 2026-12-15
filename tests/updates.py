@@ -2,6 +2,7 @@
 """Exercise publication, authorization, Git transitions and active MCP sessions on disk."""
 
 import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -541,6 +542,57 @@ enum Size implements Named { SMALL }
         self.assertFalse(status["watching"])
         self.assertTrue(status["stale"])
         self.assertNotIn("watch_failure", status)
+
+    def describe_next(self):
+        """Save one description through the CLI, as a host would, without a model."""
+        page = self.run_cli("describe", "--limit", "1")
+        task, = page["tasks"]
+        facts = [dict(text=f"Describes {task['signature']}.", lines=[task["start_line"]])]
+        facts += [dict(text="Explains the call.", sites=[link["site_id"]]) for link in task["links"]]
+        item = dict(id=task["id"], fingerprint=task["fingerprint"], purpose=None, unknown=[], facts=facts)
+        packet = dict(snapshot=page["snapshot"], batch=page["batch"], language=page["language"], items=[item],
+                      host="codex", model="gpt-6-luna", confirm=True)
+        r = subprocess.run([*self.args, "describe", "--submit"], input=json.dumps(packet), env=self.env,
+                           capture_output=True, text=True, timeout=45)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["accepted"], 1)
+
+    def test_a_group_save_drops_a_torn_description_record(self):
+        database = Path(self.run_cli("index")["database_path"])
+        state = self.state / f"{database.parent.name}.json"
+        log = database.with_name("descriptions.log")
+        self.describe_next()
+        first = log.read_bytes()
+        # A failed publication can leave a record past the pinned length,
+        # longer than the next one.
+        with log.open("ab") as stream:
+            stream.write(b'{"prev":"torn",' + b" " * 65536)
+        self.describe_next()
+        records = log.read_bytes()
+        self.assertTrue(records.startswith(first))
+        self.assertEqual(json.loads(records[len(first):])["prev"], sha256(first).hexdigest())
+        self.assertEqual(json.loads(state.read_text())["backup_v2"]["log_len"], len(records))
+        # Both records restore their descriptions after a lost database.
+        database.unlink()
+        self.run_cli("sync")
+        self.assertEqual(self.run_cli("status")["enrichment"]["completed"], 2)
+
+    def test_an_interrupted_group_save_keeps_its_description_record(self):
+        database = Path(self.run_cli("index")["database_path"])
+        state = self.state / f"{database.parent.name}.json"
+        self.describe_next()
+        prior = json.loads(state.read_text())
+        self.describe_next()
+        pending = json.loads(state.read_text())
+        self.assertGreater(pending["backup_v2"]["log_len"], prior["backup_v2"]["log_len"])
+        # Simulate a crash after the SQLite rename and before the final receipt.
+        state.write_text(json.dumps(dict(prior, pending=pending)))
+        self.assertIn("interrupted", self.run_cli("check", fail=True))
+        self.run_cli("sync")
+        self.assertEqual(json.loads(state.read_text())["backup_v2"], pending["backup_v2"])
+        database.unlink()
+        self.run_cli("sync")
+        self.assertEqual(self.run_cli("status")["enrichment"]["completed"], 2)
 
 
 if __name__ == "__main__":

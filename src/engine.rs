@@ -781,7 +781,7 @@ impl Engine {
                     || behavior::compatible(&state.conn, &scan)?)
             {
                 let shared = self.root.prepare_maps(approval)?;
-                self.trust.refresh_backup(&receipt, &state.current)?;
+                let backup = self.trust.refresh_backup(&receipt, &state.current)?;
                 // An edit of the description switches changes no source or
                 // map, only the status hint, which the refresh renews.
                 let checksum = |summary: &Value| {
@@ -807,11 +807,13 @@ impl Engine {
                 if watch != receipt.watch
                     || head != receipt.head
                     || status_cache != receipt.status_cache
+                    || backup.is_some()
                 {
                     self.trust.save(&Receipt {
                         watch,
                         head,
                         status_cache,
+                        backup: backup.or_else(|| receipt.backup.clone()),
                         ..receipt.clone()
                     })?;
                 }
@@ -1001,9 +1003,9 @@ impl Engine {
         progress: &mut Progress,
     ) -> Result<(usize, usize, bool)> {
         let batch = matches!(&publication, Publication::Batch { .. });
-        let base = match &publication {
-            Publication::Batch { base, .. } => *base,
-            Publication::Index { .. } => None,
+        let (ids, base) = match &publication {
+            Publication::Batch { ids, base, .. } => (Some(*ids), *base),
+            Publication::Index { .. } => (None, None),
         };
         let share = matches!(&publication, Publication::Index { share: true, .. });
         progress.stage(3., "Rendering Markdown maps");
@@ -1060,7 +1062,8 @@ impl Engine {
                 )
             }
         };
-        let backup = enrich::backup(current)?;
+        // A group save appends its descriptions to the backup log.
+        let (backup, backup_state) = self.trust.plan_backup(receipt, current, ids)?;
         let summary = serde_json::to_value(GraphSummary::new(current, old, scan.drafting))?;
         let checksum = summary_checksum(&db_hash, &current.id, &scan.id, scan.drafting, &summary)?;
         let mut outputs = if batch {
@@ -1078,7 +1081,7 @@ impl Engine {
         let next = Receipt {
             map_format: markdown::MAP_FORMAT,
             status_cache: Some(json!({"checksum":checksum,"summary":summary})),
-            backup: Some(digest(&backup)),
+            backup: Some(backup_state),
             pending: None,
             snapshot: current.id.clone(),
             source_snapshot: (current.id != scan.id).then(|| scan.id.clone()),

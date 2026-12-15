@@ -140,7 +140,7 @@ class Pool(unittest.TestCase):
                                                      remaining_groups=0, expired=False))
         self.assertEqual(status["enrichment"]["completed"], limit)
         self.assertEqual(status["enrichment"]["pending"], METHODS + 5 - limit)
-        saved = json.loads(self.backup.read_bytes())["descriptions"]
+        saved = enrichment.saved_descriptions(self.db, self.receipt)
         self.assertCountEqual([row["summary"] for row in saved.values()],
                               [f"Returns the fixed amount {n}." for n in range(limit)])
         owner, = call("grai_tasks", symbol="demo.Extra")["tasks"]
