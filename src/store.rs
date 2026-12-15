@@ -494,7 +494,9 @@ impl Trust {
 
     /// Compacts a missing or unverifiable description backup into a new full
     /// copy from the verified database. Returns the state to save when it
-    /// changed.
+    /// changed. Before it writes a copy with another digest, it saves the
+    /// receipt without a backup, so a crash until the caller saves the new
+    /// state leaves a lost database to the cards, not to an unpinned copy.
     pub fn refresh_backup(
         &self,
         receipt: &Receipt,
@@ -513,12 +515,20 @@ impl Trust {
             .area(true)?
             .context("Missing private database directory")?;
         let bytes = crate::enrich::backup(current)?;
-        area.write("descriptions.json", &bytes)?;
         let next = BackupState {
             base: digest(&bytes),
             ..BackupState::default()
         };
-        Ok((next != *state).then_some(next))
+        let changed = next != *state;
+        if changed {
+            let unpinned = Receipt {
+                backup: None,
+                ..receipt.clone()
+            };
+            self.save_with(&unpinned, crate::files::Durability::Ordered)?;
+        }
+        area.write("descriptions.json", &bytes)?;
+        Ok(changed.then_some(next))
     }
 
     /// Whether an error interrupted the last publication after it saved its
@@ -1686,5 +1696,49 @@ mod tests {
         }
         std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600))?;
         trust.check_destinations()
+    }
+
+    #[test]
+    fn compaction_unpins_the_backup_before_writing_another_copy() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        let root = Root::new(project.path())?;
+        let trust = Trust::in_home(&root, home.path())?;
+        let (_, mut graph, description) = graph_fixture()?;
+        graph
+            .descriptions
+            .insert(description.owner.clone(), description);
+        // A full copy and one group record, pinned by the saved receipt.
+        let mut receipt = Receipt::default();
+        for ids in [None, Some(&["A#m()"][..])] {
+            let (write, state) = trust.plan_backup(&receipt, &graph, ids)?;
+            trust.publish_data(b"db", &write, None)?;
+            receipt.backup = Some(state);
+        }
+        trust.save(&receipt)?;
+        let dir = home.path().join(".grai/db").join(&trust.key);
+        std::fs::remove_file(dir.join(BACKUP_LOG))?;
+        assert!(trust.backup(&receipt)?.is_none());
+        let next = trust
+            .refresh_backup(&receipt, &graph)?
+            .context("Not compacted")?;
+        // Until the caller saves the new state, the saved receipt pins no
+        // backup, so a lost database still restores from the cards.
+        let saved = trust.load()?.context("Missing receipt")?;
+        assert_eq!(saved.backup, None);
+        assert!(trust.backup(&saved)?.is_none());
+        receipt.backup = Some(next);
+        let restored = trust.backup(&receipt)?.context("Missing backup")?;
+        assert_eq!(
+            serde_json::to_value(restored)?,
+            serde_json::from_slice::<serde_json::Value>(&crate::enrich::backup(&graph)?)?
+        );
+        // A copy with the pinned digest leaves the saved receipt alone.
+        trust.save(&receipt)?;
+        std::fs::remove_file(dir.join("descriptions.json"))?;
+        assert_eq!(trust.refresh_backup(&receipt, &graph)?, None);
+        assert_eq!(trust.load()?.and_then(|r| r.backup), receipt.backup);
+        assert!(trust.backup(&receipt)?.is_some());
+        Ok(())
     }
 }
