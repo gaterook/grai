@@ -7,7 +7,7 @@ description: Check GRAI status and explain how to start Java analysis from chat 
 
 Call `grai_projects` to list open projects. Use `index_status` with a specific `project_id` for the intended path or `{}` if the list is empty. A fresh installation starts without a project. Keep it idle until the user requests analysis. Offer `{{command}}analyze` for the current Java workspace, `{{command}}analyze /absolute/project/path` for another project, or a local macOS folder chooser. The same command can switch projects later. Explain that analysis uses the current assistant session for pending descriptions, starting with at most 100 declarations before it asks. Offer `{{command}}analyze structure only` for a local graph without generated text.
 
-If `grai doctor` reports `restart_required`, or a connected server version differs from the installed plugin, explain how to {{restart}} and reconnect CLI sessions. Never remove receipts to repair an older server.
+{{reconnect}} Never remove receipts to repair an older server.
 
 When the user explicitly requests analysis, follow the analyze skill. By default use `pwd -P` in the current chat and pass the result as `workspace` with `confirm: true` to `grai_analyze`. On `selection_required`, show both checkouts and branches, recommend primary, and wait for the user. Reserve `path` for their choice or another user-specified folder and `choose_folder: true` for a requested picker. Approval permits indexing with five workers, writing maps in `.grai/` and monitoring saved Java files while connected. Respect cancellation.
 
