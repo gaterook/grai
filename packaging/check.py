@@ -221,9 +221,12 @@ def exercise(call, project, other, env, host):
     assert extra.is_file()
 
     check_switch(call, project, other, renewed["project_id"])
-    # Opt out through the CLI while the packaged client remains connected.
+    # A CLI refresh keeps the grant. Opt out through the CLI while the packaged client remains connected.
     cli = json.loads(run([ROOT / "target/grai", "index", "--repo", project], project.parent, env))
-    assert not cli["watching"] and cli["database_path"] == str(db), cli
+    assert not cli["watching"] and cli["watch_approved"] and cli["database_path"] == str(db), cli
+    assert answer(call("index_status", {}))["watching"], "A CLI refresh revoked watch approval"
+    revoked = json.loads(run([ROOT / "target/grai", "unwatch", "--repo", project], project.parent, env))
+    assert revoked["revoked"] and not revoked["watch_approved"], revoked
     inactive = answer(call("index_status", {}))
     assert not inactive["watching"], inactive
     assert call("grai_index", {"project_id": inactive["project_id"], "confirm": True}).get("isError")
