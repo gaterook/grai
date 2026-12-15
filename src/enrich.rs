@@ -705,7 +705,8 @@ static CONTROL: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]").expect("constant control pattern")
 });
 // Brackets are always escaped in cards, so only inline links and bare URLs
-// matter. `www.` closes the autolink gap of GitHub's renderer.
+// matter. `www.` closes the autolink gap of GitHub's renderer for new text.
+// Earlier versions accepted it, so text read back from cards may keep it.
 static LINK: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?i)\b[a-z][a-z0-9+.-]*://|://|\bwww\.|\]\(")
         .expect("constant link pattern")
@@ -768,8 +769,9 @@ impl Refusal {
 }
 
 /// Trimmed single-line text up to `limit` characters without control
-/// characters, links or credentials, or every rule it breaks.
-fn plain(value: &Value, limit: usize) -> std::result::Result<String, Vec<Refusal>> {
+/// characters, links or credentials, or every rule it breaks. A `www.` host
+/// counts as a link only in `fresh` text, not in text read back from cards.
+fn plain(value: &Value, limit: usize, fresh: bool) -> std::result::Result<String, Vec<Refusal>> {
     let refusal = |reason, message: String, allowed, at| Refusal {
         reason,
         message,
@@ -816,7 +818,10 @@ fn plain(value: &Value, limit: usize) -> std::result::Result<String, Vec<Refusal
             offset(m.start()),
         ));
     }
-    if let Some(m) = LINK.find(s) {
+    if let Some(m) = LINK
+        .find_iter(s)
+        .find(|m| fresh || !m.as_str().eq_ignore_ascii_case("www."))
+    {
         found.push(refusal(
             "link",
             "Remove the URL or Markdown link. Name the target in words.".into(),
@@ -839,8 +844,10 @@ fn plain(value: &Value, limit: usize) -> std::result::Result<String, Vec<Refusal
     }
 }
 
+// Provenance is also read back from evidence that earlier versions wrote.
+// Model names never appear in Markdown, so they keep the earlier link rule.
 fn summary(value: &Value, limit: usize) -> Result<String> {
-    plain(value, limit).ok().with_context(|| {
+    plain(value, limit, false).ok().with_context(|| {
         format!("Use plain single-line text up to {limit} characters without secrets or links")
     })
 }
@@ -890,6 +897,7 @@ fn validate_claim(
     evidence: &Evidence,
     links: &mut BTreeMap<usize, String>,
     found: &mut Vec<Problem>,
+    fresh: bool,
 ) -> Option<Claim> {
     let before = found.len();
     let Some(row) = raw.as_object() else {
@@ -944,7 +952,7 @@ fn validate_claim(
         }
     }
     let limit = if raw.get("sites").is_some() { 140 } else { 500 };
-    let text = match plain(&raw["text"], limit) {
+    let text = match plain(&raw["text"], limit, fresh) {
         Ok(text) => Some(text),
         Err(refusals) => {
             let path = format!("{path}.text");
@@ -1010,7 +1018,8 @@ fn validate_claim(
 }
 
 /// Checks every claim and unknown entry of an item. The error is
-/// `InvalidItems` with each problem of this item.
+/// `InvalidItems` with each problem of this item. `fresh` is false for text
+/// read back from a card.
 fn describe(
     item: &Value,
     s: &Symbol,
@@ -1018,6 +1027,7 @@ fn describe(
     host: &str,
     model: &str,
     language: &str,
+    fresh: bool,
 ) -> Result<Description> {
     let mut found = Vec::new();
     let mut links = BTreeMap::new();
@@ -1034,6 +1044,7 @@ fn describe(
             &ev,
             &mut links,
             &mut found,
+            fresh,
         ));
     }
     let purpose = match item.get("purpose") {
@@ -1047,7 +1058,7 @@ fn describe(
             None
         }
         Some(Value::Null) => None,
-        Some(claim) => validate_claim(claim, "purpose", s, &ev, &mut links, &mut found),
+        Some(claim) => validate_claim(claim, "purpose", s, &ev, &mut links, &mut found, fresh),
     };
     let mut unknown = Vec::new();
     for (i, v) in sized(&item["unknown"], "unknown", 0, 8, &mut found)
@@ -1055,7 +1066,7 @@ fn describe(
         .iter()
         .enumerate()
     {
-        match plain(v, 100) {
+        match plain(v, 100, fresh) {
             Ok(text) => unknown.push(text),
             Err(refusals) => found.extend(
                 refusals
@@ -1176,14 +1187,33 @@ pub struct Bound {
 }
 
 /// Declarations of a bound group whose evidence changed since the worker
-/// read it. Nothing was written.
+/// read it, with the problems of the group's other items. Nothing was written.
 #[derive(Debug, Default)]
 pub struct Stale {
     pub ids: Vec<String>,
     /// The file of at least one declaration changed.
     pub file_changed: bool,
-    /// At least one declaration was removed, renamed or became ineligible.
+    /// At least one declaration was removed, renamed, became ineligible or
+    /// was described elsewhere.
     pub gone: bool,
+    /// An `evidence_changed` problem for each listed declaration, then every
+    /// problem of the other items, in the same envelope as `InvalidItems`.
+    pub(crate) problems: InvalidItems,
+}
+impl Stale {
+    fn add(&mut self, item: usize, id: &str) {
+        self.ids.push(id.to_owned());
+        self.problems.0.push(Problem {
+            item,
+            id: id.to_owned(),
+            ..Problem::new(
+                "item",
+                "evidence_changed",
+                "Read the assignment again and rewrite this item from the new evidence.",
+                None,
+            )
+        });
+    }
 }
 impl std::fmt::Display for Stale {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1242,7 +1272,7 @@ impl Problem {
 }
 
 /// Every problem of a refused submission. Nothing was written.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct InvalidItems(pub Vec<Problem>);
 
 impl InvalidItems {
@@ -1294,11 +1324,12 @@ impl std::fmt::Display for InvalidItems {
 
 impl std::error::Error for InvalidItems {}
 
-/// One `invalid_submission` reply for every listed problem.
-pub(crate) fn rejection(mut problems: Vec<Value>, next: &str) -> Value {
+/// One reply with the `error` code and every listed problem, such as
+/// `invalid_submission` or `evidence_changed`.
+pub(crate) fn rejection(error: &str, mut problems: Vec<Value>, next: &str) -> Value {
     let more = problems.len().saturating_sub(MAX_PROBLEMS);
     problems.truncate(MAX_PROBLEMS);
-    let mut reply = json!({"error":"invalid_submission","problems":problems,"next":next});
+    let mut reply = json!({"error":error,"problems":problems,"next":next});
     if more > 0 {
         reply["more"] = json!(more);
     }
@@ -1348,25 +1379,24 @@ pub fn submit(
         "Invalid batch. Return all and only the requested task IDs"
     );
     let mut catalog = Catalog::new(scan, current)?;
+    // Changed evidence in a bound group stops nothing else. The other items
+    // are still checked, so one reply lists every problem of the group.
+    let mut stale = Stale::default();
     if let Some(bound) = bound {
-        let mut stale = Stale::default();
-        for item in items {
+        for (i, item) in items.iter().enumerate() {
             let id = text(&item["id"])?;
             let Some(s) = catalog.symbols.get(id).copied().filter(|s| eligible(s)) else {
                 stale.gone = true;
-                stale.ids.push(id.to_owned());
+                stale.add(i, id);
                 continue;
             };
             let read = bound.iter().find(|b| b.id == id).map(|b| b.sha256.as_str());
             if read != Some(catalog.files[s.file.as_str()].sha256.as_str()) {
                 stale.file_changed = true;
-                stale.ids.push(id.to_owned());
+                stale.add(i, id);
             } else if item["fingerprint"] != catalog.evidence(s)?.fingerprint {
-                stale.ids.push(id.to_owned());
+                stale.add(i, id);
             }
-        }
-        if !stale.ids.is_empty() {
-            return Err(stale.into());
         }
     }
     let mut batch = BTreeMap::new();
@@ -1376,6 +1406,9 @@ pub fn submit(
     let mut seen = HashSet::new();
     for (i, item) in items.iter().enumerate() {
         let id = text(&item["id"])?;
+        if stale.ids.iter().any(|changed| changed == id) {
+            continue;
+        }
         let s = catalog
             .symbols
             .get(id)
@@ -1400,10 +1433,19 @@ pub fn submit(
                 Some(json!({"fields":ITEM_FIELDS})),
             ));
         }
-        match describe(item, s, evidence, host, &model, &scan.language) {
+        let described = describe(item, s, evidence, host, &model, &scan.language, true);
+        let known = current.descriptions.get(id);
+        // Another session, the CLI or a pulled card described a bound
+        // declaration after dispatch. Its group no longer owns it.
+        if bound.is_some() && known.is_some_and(|known| described.as_ref().ok() != Some(known)) {
+            stale.gone = true;
+            stale.add(i, id);
+            continue;
+        }
+        match described {
             Ok(d) => {
                 ensure!(
-                    current.descriptions.get(id).is_none_or(|known| *known == d),
+                    known.is_none_or(|known| *known == d),
                     "Conflicting description. Existing work was preserved"
                 );
                 batch.insert(s.id.clone(), d);
@@ -1415,6 +1457,10 @@ pub fn submit(
             problem.id = id.to_owned();
             found.push(problem);
         }
+    }
+    if !stale.ids.is_empty() {
+        stale.problems.0.extend(found);
+        return Err(stale.into());
     }
     if !found.is_empty() {
         return Err(InvalidItems(found).into());
@@ -1498,7 +1544,7 @@ mod tests {
             "Reads args[0] (the path)",
             "Sums matrix[i][j]",
         ] {
-            assert_eq!(plain(&json!(value), 140).ok().as_deref(), Some(value));
+            assert_eq!(plain(&json!(value), 140, true).ok().as_deref(), Some(value));
         }
         let github = format!("Uses ghp_{}", "a1".repeat(18));
         let aws = "Key AKIAA1B2C3D4E5F6G7H8".to_owned();
@@ -1529,7 +1575,7 @@ mod tests {
             ("", "empty_text", None),
             ("  ", "empty_text", None),
         ] {
-            let found = plain(&json!(value), 140).err().unwrap_or_default();
+            let found = plain(&json!(value), 140, true).err().unwrap_or_default();
             let [refusal] = &found[..] else {
                 panic!("{value:?} gave {} refusals", found.len());
             };
@@ -1540,9 +1586,11 @@ mod tests {
             let message = refusal.message.to_lowercase();
             assert!(!EXIT_WORDS.iter().any(|w| message.contains(w)), "{message}");
         }
-        let newline = plain(&json!("a\u{2028}b"), 140).err().unwrap_or_default();
+        let newline = plain(&json!("a\u{2028}b"), 140, true)
+            .err()
+            .unwrap_or_default();
         assert!(newline[0].message.contains("U+2028"));
-        let both = plain(&json!(format!("See https://example.com {long}")), 140);
+        let both = plain(&json!(format!("See https://example.com {long}")), 140, true);
         let reasons = both
             .err()
             .unwrap_or_default()
@@ -1732,7 +1780,8 @@ mod tests {
             "purpose":null,
             "unknown":["See https://example.com"]
         });
-        let error = describe(&item, &owner, evidence(), "codex", "gpt-6-luna", "en").unwrap_err();
+        let error =
+            describe(&item, &owner, evidence(), "codex", "gpt-6-luna", "en", true).unwrap_err();
         let invalid = error.downcast::<InvalidItems>()?;
         let found = invalid
             .0
@@ -1786,7 +1835,15 @@ mod tests {
         // A valid item passes.
         let valid = json!({"facts":[{"text":"Calls itself.", "sites":["s10"]}, {"text":"Starts.", "lines":[12]}],
             "purpose":null, "unknown":[]});
-        let d = describe(&valid, &owner, evidence(), "codex", "gpt-6-luna", "en")?;
+        let d = describe(
+            &valid,
+            &owner,
+            evidence(),
+            "codex",
+            "gpt-6-luna",
+            "en",
+            true,
+        )?;
         assert_eq!((d.summary.as_str(), d.links.len()), ("Starts.", 1));
         Ok(())
     }
@@ -1814,7 +1871,11 @@ mod tests {
         assert!(text.ends_with("; and 10 more"));
         let lower = text.to_lowercase();
         assert!(!EXIT_WORDS.iter().any(|w| lower.contains(w)), "{text}");
-        let reply = rejection(invalid.keyed(None).map(|(_, p)| p).collect(), "Fix them.");
+        let reply = rejection(
+            "invalid_submission",
+            invalid.keyed(None).map(|(_, p)| p).collect(),
+            "Fix them.",
+        );
         assert_eq!(reply["error"], "invalid_submission");
         assert_eq!(
             reply["problems"].as_array().map(Vec::len),
@@ -1830,7 +1891,105 @@ mod tests {
         let (item, keyed) = invalid.keyed(Some(&refs)).nth(1).unwrap_or_default();
         assert_eq!((item, &keyed["ref"]), (1, &json!("0f9e8d7c6b5a")));
         assert!(keyed.get("id").is_none());
-        let short = rejection(vec![json!({})], "Fix it.");
+        let short = rejection("invalid_submission", vec![json!({})], "Fix it.");
         assert!(short.get("more").is_none());
+    }
+
+    #[test]
+    fn text_read_back_from_cards_keeps_the_earlier_link_rule() {
+        let found = |value: &str, fresh| {
+            plain(&json!(value), 140, fresh)
+                .err()
+                .unwrap_or_default()
+                .iter()
+                .map(|r| (r.reason, r.at))
+                .collect::<Vec<_>>()
+        };
+        // Earlier versions accepted a www. host. New text refuses it.
+        let host = "Strips the www. prefix from host names";
+        assert_eq!(plain(&json!(host), 140, false).ok().as_deref(), Some(host));
+        assert_eq!(found(host, true), [("link", Some(11))]);
+        let both = "Visit WWW.x.org or ftp://x";
+        assert_eq!(found(both, true), [("link", Some(6))]);
+        // Every other rule still applies to text read back from cards.
+        for (value, refusal) in [
+            (both, ("link", Some(19))),
+            ("See ![x](y)", ("link", Some(7))),
+            ("a\u{2028}b", ("control_character", Some(1))),
+            ("token: abc123def456", ("credential", Some(0))),
+        ] {
+            assert_eq!(found(value, false), [refusal], "{value}");
+        }
+        assert!(summary(&json!("www.local-model"), 80).is_ok());
+    }
+
+    #[test]
+    fn bound_groups_list_every_problem_and_release_what_was_described_elsewhere() -> Result<()> {
+        let (scan, mut graph) =
+            project("class A { int a() { return 1; } int b() { return 2; } }\n")?;
+        let mut catalog = Catalog::new(&scan, &graph)?;
+        let mut fingerprints = HashMap::new();
+        for id in ["a", "b", "c"] {
+            let s = catalog.symbols[id];
+            fingerprints.insert(id, catalog.evidence(s)?.fingerprint);
+        }
+        let item = |id: &str, fingerprint: &str, text: &str, line: u32| {
+            json!({"id":id, "fingerprint":fingerprint, "purpose":null, "unknown":[],
+                "facts":[{"text":text, "lines":[line]}]})
+        };
+        let constant = |id: &str| item(id, &fingerprints[id], "Returns a constant.", 1);
+        let args = |items: Vec<Value>| json!({"language":"en", "host":"codex", "model":"gpt-6-luna", "confirm":true, "items":items});
+        let sha = |path: &str| digest(&scan.files.iter().find(|f| f.path == path).unwrap().text);
+        let bound = [("a", "A.java"), ("b", "A.java"), ("c", "B.java")].map(|(id, path)| Bound {
+            id: id.into(),
+            sha256: sha(path),
+        });
+        let save =
+            |graph: &mut Snapshot, items| submit(&scan, graph, &args(items), None, Some(&bound));
+        let stale = |err: anyhow::Error| {
+            let stale = err.downcast::<Stale>().expect("stale declarations");
+            let problems = stale.problems.0.iter();
+            let listed = problems.map(|p| (p.item, p.id.clone(), p.path.clone(), p.reason));
+            (stale.ids.clone(), stale.gone, listed.collect::<Vec<_>>())
+        };
+        // Changed evidence leaves the other items checked, in the same envelope.
+        let mixed = vec![
+            item("a", &fingerprints["a"], "Returns a constant.", 9),
+            constant("b"),
+            item("c", "changed", "Returns a constant.", 1),
+        ];
+        let changed = (2, "c".into(), "item".into(), "evidence_changed");
+        let invalid = (
+            0,
+            "a".into(),
+            "facts[0].lines[0]".into(),
+            "line_outside_declaration",
+        );
+        let err = save(&mut graph, mixed).expect_err("changed evidence");
+        assert_eq!(
+            stale(err),
+            (vec!["c".into()], false, vec![changed, invalid])
+        );
+        assert!(graph.descriptions.is_empty());
+        assert_eq!(save(&mut graph, vec![constant("b")])?, 1);
+        // Another client describes a with other text after dispatch.
+        let mut page = args(vec![item("a", &fingerprints["a"], "Returns one.", 1)]);
+        page["snapshot"] = json!(graph.id);
+        page["batch"] = json!(batch_id(None, &graph.id, vec!["a"])?);
+        assert_eq!(submit(&scan, &mut graph, &page, None, None)?, 1);
+        // The group gives a up, and its identical retry of b stays accepted.
+        let err = save(&mut graph, vec![constant("a"), constant("b")]).expect_err("taken");
+        let taken = (0, "a".into(), "item".into(), "evidence_changed");
+        assert_eq!(stale(err), (vec!["a".into()], true, vec![taken]));
+        assert_eq!(save(&mut graph, vec![constant("b")])?, 0);
+        // An ordinary batch keeps the plain conflict, and the earlier text stays.
+        page["items"] = json!([constant("a")]);
+        let err = submit(&scan, &mut graph, &page, None, None).expect_err("conflict");
+        assert_eq!(
+            err.to_string(),
+            "Conflicting description. Existing work was preserved"
+        );
+        assert_eq!(graph.descriptions["a"].summary, "Returns one.");
+        Ok(())
     }
 }

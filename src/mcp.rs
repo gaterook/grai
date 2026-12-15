@@ -30,7 +30,7 @@ const ENRICHMENT: &str = concat!(
     "with grai_submit using only project_id, assignment, confirm=true and items containing ref, facts, purpose and unknown. ",
     "On next_assignment the same worker immediately repeats grai_tasks and grai_submit with that token. Never forward it or wait for peers. ",
     "On already_saved, skip writing and follow next_assignment if present. When it is absent return only worker_result exactly as received. ",
-    "On released, discard drafts for that group and continue the same way. On evidence_changed, read the same assignment again with the given part, rewrite the listed refs and resubmit the complete group. ",
+    "On released, discard drafts for that group and continue the same way. On evidence_changed, nothing was saved: read the same assignment again with the given part, rewrite the listed refs, fix any other listed problems and resubmit the complete group. ",
     "The coordinator verifies that index_status.worker_run.saved plus released equals assigned with remaining_groups=0, and starts a new run for pending work when released > 0. Never infer progress by summing replies. ",
     "Keep one active run per selection. On worker failure let peers finish. For cancellation use grai_tasks with project_id and end_batch set to batch. ",
     "Direct assignments expire after ten minutes without a new group save. Saved edits and refreshes keep them. On invalid_submission nothing was saved: fix every listed problem at its ref and path within allowed, then resubmit the complete group once. Retry a lost reply once with identical items. Saved groups persist. ",
@@ -571,6 +571,7 @@ fn handle(engine: &mut Session, req: Value) -> Option<Value> {
                 // A refused batch lists every problem by item and ID.
                 Err(e) => match e.downcast_ref::<crate::enrich::InvalidItems>() {
                     Some(invalid) => crate::enrich::rejection(
+                        "invalid_submission",
                         invalid.keyed(None).map(|(_, problem)| problem).collect(),
                         "Nothing was saved. Fix every listed problem and resubmit the complete batch.",
                     ),

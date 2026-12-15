@@ -36,7 +36,7 @@ const WRITING_RULES: &str = concat!(
     "If next_assignment is present, replace assignment with that new token for BOTH the next grai_tasks and grai_submit. ",
     "On already_saved skip writing. Follow next_assignment if present. Otherwise copy the final worker_result exactly. ",
     "On released discard drafts for this group, then follow next_assignment if present, otherwise return worker_result. ",
-    "On evidence_changed read the same assignment again with the given part and resubmit the complete group with the same refs, rewriting the listed ones. ",
+    "On evidence_changed nothing was saved: read the same assignment again with the given part, rewrite the listed refs, fix every other listed problem and resubmit the complete group with the same refs. ",
     "On invalid_submission nothing was saved: fix every listed problem at its ref and path within allowed, then resubmit the complete group once. Never sum counts or use project totals. ",
     "Never return tokens, drafts or source."
 );
@@ -539,14 +539,7 @@ impl Draft {
                 let bound = bound(&mut keys.iter().map(String::as_str));
                 let payload = payload(subset);
                 if let Err(err) = engine.save_group(&payload, &bound, true) {
-                    match err.downcast::<crate::enrich::InvalidItems>() {
-                        Ok(invalid) => problems.extend(
-                            self.keyed(&token, &invalid)
-                                .into_iter()
-                                .map(|(i, problem)| (formed[i] + 1, problem)),
-                        ),
-                        Err(err) => return self.changed(&token, err),
-                    }
+                    return self.refused(&token, err, problems, |i| formed[i] + 1);
                 }
             }
             return Ok(Self::invalid(problems));
@@ -573,15 +566,7 @@ impl Draft {
         // concurrent publication is reloaded before merging these declarations.
         let saved = match engine.save_group(&payload, &bound, false) {
             Ok(saved) => saved,
-            Err(err) => {
-                return match err.downcast::<crate::enrich::InvalidItems>() {
-                    Ok(invalid) => {
-                        let problems = self.keyed(&token, &invalid).into_iter();
-                        Ok(Self::invalid(problems.map(|(i, p)| (i + 1, p)).collect()))
-                    }
-                    Err(err) => self.changed(&token, err),
-                };
-            }
+            Err(err) => return self.refused(&token, err, Vec::new(), |i| i + 1),
         };
         let direct = self.direct.as_mut().context("Missing worker pool")?;
         let group = &self.groups[&token];
@@ -635,11 +620,21 @@ impl Draft {
     }
 
     /// One reply for every problem. Nothing was saved.
-    fn invalid(mut problems: Vec<(usize, Value)>) -> Value {
+    fn invalid(problems: Vec<(usize, Value)>) -> Value {
+        Self::listed(
+            problems,
+            "invalid_submission",
+            "Nothing was saved. Fix every listed problem and resubmit the complete group with the same assignment.",
+        )
+    }
+
+    /// Every problem under one error code, in the worker's order of items.
+    fn listed(mut problems: Vec<(usize, Value)>, error: &str, next: &str) -> Value {
         problems.sort_by_key(|(position, _)| *position);
         crate::enrich::rejection(
+            error,
             problems.into_iter().map(|(_, problem)| problem).collect(),
-            "Nothing was saved. Fix every listed problem and resubmit the complete group with the same assignment.",
+            next,
         )
     }
 
@@ -675,8 +670,24 @@ impl Draft {
         Ok(receipt)
     }
 
-    /// Answers a group save whose evidence changed after the worker read it.
-    fn changed(&mut self, token: &str, err: anyhow::Error) -> Result<Value> {
+    /// Answers a refused group save with one reply that lists the problems
+    /// found so far and the validator's, each at the worker's position of its
+    /// item (`position` maps the validator's item index). Changed evidence
+    /// asks for a reread and a rewrite of the listed refs in the same
+    /// envelope, unless declarations or a chain's file are gone, which
+    /// releases the group.
+    fn refused(
+        &mut self,
+        token: &str,
+        err: anyhow::Error,
+        mut problems: Vec<(usize, Value)>,
+        position: impl Fn(usize) -> usize,
+    ) -> Result<Value> {
+        if let Some(invalid) = err.downcast_ref::<crate::enrich::InvalidItems>() {
+            let found = self.keyed(token, invalid).into_iter();
+            problems.extend(found.map(|(i, problem)| (position(i), problem)));
+            return Ok(Self::invalid(problems));
+        }
         let Some(stale) = err.downcast_ref::<crate::enrich::Stale>() else {
             return Err(err);
         };
@@ -694,8 +705,14 @@ impl Draft {
             .iter()
             .filter(|key| stale.ids.contains(&self.refs[*key].id))
             .collect::<Vec<_>>();
-        let mut reply = json!({"error":"evidence_changed","refs":refs,
-            "next":"Read this assignment again (with part when given). Rewrite the items for the listed refs from the new evidence, keep the others and submit the complete group again."});
+        let found = self.keyed(token, &stale.problems).into_iter();
+        problems.extend(found.map(|(i, problem)| (position(i), problem)));
+        let mut reply = Self::listed(
+            problems,
+            "evidence_changed",
+            "Nothing was saved. Read this assignment again (with part when given). Rewrite the items for the listed refs from the new evidence, fix every other listed problem and submit the complete group again.",
+        );
+        reply["refs"] = json!(refs);
         if let Some(window) = window {
             reply["part"] = json!(window.last);
         }

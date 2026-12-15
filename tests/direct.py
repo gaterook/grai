@@ -378,6 +378,29 @@ class Direct(unittest.TestCase):
             self.assertEqual((saved["accepted"], saved["saved"]), (3, 3))
             self.assertRegex(saved["next_assignment"], r"^[a-f0-9]{32}$")
 
+    def test_a_declaration_described_elsewhere_releases_its_group(self):
+        with self.server() as call:
+            group, = self.dispatch(call, symbol=enrichment.TOTAL)["assignments"]
+            packet = self.packet(call, group)
+            # Another client describes the same declaration before the worker saves.
+            describe = [enrichment.BIN, "--repo", self.root, "describe"]
+            page = json.loads(subprocess.run([*describe, "--symbol", enrichment.TOTAL], env=self.env, cwd=self.home,
+                                             check=True, capture_output=True, text=True, timeout=45).stdout)
+            task, = page["tasks"]
+            batch = dict(snapshot=page["snapshot"], batch=page["batch"], language=page["language"], host="codex",
+                         model="gpt-6-luna", confirm=True, items=[enrichment.item(task, "Returns the rate.")])
+            subprocess.run([*describe, "--submit"], input=json.dumps(batch), env=self.env, cwd=self.home,
+                           check=True, capture_output=True, text=True, timeout=45)
+            before = self.artifacts()
+            released = call("grai_submit", **packet)
+            self.assertEqual((released["released"], released["saved"], released["accepted"]), (True, 0, 0))
+            self.assertEqual(call("grai_submit", **packet), released)
+            self.assertEqual(call("grai_tasks", assignment=packet["assignment"]), released)
+            self.assertEqual(self.artifacts(), before)
+            self.assertIn("Returns the rate.", self.card.read_text())
+            self.assertEqual(call("index_status")["worker_run"], dict(assigned=1, saved=0, released=1, queued_groups=0,
+                                                                     remaining_groups=0, expired=False))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -440,6 +440,57 @@ class FileWorkers(unittest.TestCase):
                 self.assertEqual(call("grai_submit", **packet)["accepted"], group["count"])
             self.assertEqual(call("index_status")["enrichment"]["pending"], 0)
 
+    def test_changed_evidence_and_invalid_items_are_listed_in_one_reply(self):
+        (self.root / EXTRA).write_text("package demo;\nclass Extra {\n    int run() { return new Invoice().rate(); }\n"
+                                       "    int other() { return 2; }\n}\n")
+        with self.server(watch=True) as call:
+            group, = self.dispatch(call, file=EXTRA)["assignments"]
+            token = group["assignment"]
+            reply = self.read(call, token)
+            tasks = {task["signature"]: task for task in reply["tasks"]}
+            caller, other, owner = (tasks[f"demo.Extra{name}"] for name in ("#run()", "#other()", ""))
+            self.source.write_text(enrichment.SOURCE.replace("return 12;", "return 13;"))
+            items = [direct.draft(task) for task in reply["tasks"]]
+            for item in items:
+                if item["ref"] == other["ref"]:
+                    del item["unknown"]
+                elif item["ref"] == owner["ref"]:
+                    item["facts"][0]["lines"] = [99]
+            expected = {caller["ref"]: ("item", "evidence_changed"), other["ref"]: ("unknown", "missing_field"),
+                        owner["ref"]: ("facts[0].lines[0]", "line_outside_declaration")}
+            # A malformed item, an invalid line and the changed callee arrive in one reply.
+            changed = call("grai_submit", assignment=token, confirm=True, items=items, reject=True)
+            self.assertEqual((changed["error"], changed["refs"], changed["part"]),
+                             ("evidence_changed", [caller["ref"]], 1))
+            self.assertEqual([(p["ref"], p["path"], p["reason"]) for p in changed["problems"]],
+                             [(item["ref"], *expected[item["ref"]]) for item in items])
+            self.assertIn("next", changed)
+            # The watcher refreshed the index for the edit. Nothing else is written.
+            before = self.artifacts()
+            # Without the malformed item, the save itself lists the other two.
+            changed = call("grai_submit", assignment=token, confirm=True, reject=True,
+                           items=[dict(item, unknown=[]) for item in items])
+            self.assertEqual((changed["error"], changed["refs"]), ("evidence_changed", [caller["ref"]]))
+            self.assertEqual([(p["ref"], p["path"], p["reason"]) for p in changed["problems"]],
+                             [(item["ref"], *expected[item["ref"]]) for item in items if item["ref"] != other["ref"]])
+            self.assertEqual(self.artifacts(), before)
+            self.assertEqual(call("index_status")["worker_run"]["saved"], 0)
+            self.save(call, token, self.read(call, token, part=1))
+
+    def test_a_dispatch_lists_the_long_lines_of_the_files_it_reaches(self):
+        long = '    String text() { return "' + "x" * 40 * 1024 + '"; }\n'
+        (self.root / "src/Zeta.java").write_text("package demo; class Zeta {\n" + long + "}\n")
+        with self.server() as call:
+            dispatches, page = 0, self.dispatch(call, workers=1)
+            while page["assigned"]:
+                # A one-worker dispatch stops after its file, before the later one.
+                self.assertNotIn("files_skipped", page)
+                group, = page["assignments"]
+                self.save(call, group["assignment"], self.read(call, group["assignment"]))
+                dispatches, page = dispatches + 1, self.dispatch(call, workers=1)
+            self.assertGreater(dispatches, 0)
+            self.assertEqual(page["files_skipped"], [dict(file="src/Zeta.java", line=2, reason="line_too_long")])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
