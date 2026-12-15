@@ -405,14 +405,14 @@ class QueryLocateTest {
     private static Queries hot(int calls) {
         String file = "src/demo/Hot.java";
         var symbols = List.of(
-                new Symbol("gate", "type", "Gate", "demo.Gate", file, 1, 1, 0, 10, "", false, false, "Declares an interface."),
-                new Symbol("gate.pass", "method", "pass", "demo.Gate#pass()", file, 2, 2, 10, 20, "gate", false, false, null),
-                new Symbol("door", "type", "Door", "demo.Door", file, 3, 3, 20, 30, "", false, false, "Declares a class."),
-                new Symbol("door.pass", "method", "pass", "demo.Door#pass()", file, 4, 4, 30, 40, "door", false, false, null),
-                new Symbol("hall", "type", "Hall", "demo.Hall", file, 5, 5, 40, 50, "", false, false, "Declares a class."),
-                new Symbol("hall.enter", "method", "enter", "demo.Hall#enter()", file, 6, 6, 50, 60, "hall", false, false, null),
-                new Symbol("busy", "type", "Busy", "demo.Busy", file, 7, 7, 60, 70, "", false, false, "Declares a class."),
-                new Symbol("busy.run", "method", "run", "demo.Busy#run()", file, 8, 8, 70, 80, "busy", false, false, null));
+                new Symbol("gate", "type", "Gate", "demo.Gate", file, 1, 1, 0, 10, "", false, false, "Declares an interface.", null),
+                new Symbol("gate.pass", "method", "pass", "demo.Gate#pass()", file, 2, 2, 10, 20, "gate", false, false, null, null),
+                new Symbol("door", "type", "Door", "demo.Door", file, 3, 3, 20, 30, "", false, false, "Declares a class.", null),
+                new Symbol("door.pass", "method", "pass", "demo.Door#pass()", file, 4, 4, 30, 40, "door", false, false, null, null),
+                new Symbol("hall", "type", "Hall", "demo.Hall", file, 5, 5, 40, 50, "", false, false, "Declares a class.", null),
+                new Symbol("hall.enter", "method", "enter", "demo.Hall#enter()", file, 6, 6, 50, 60, "hall", false, false, null, null),
+                new Symbol("busy", "type", "Busy", "demo.Busy", file, 7, 7, 60, 70, "", false, false, "Declares a class.", null),
+                new Symbol("busy.run", "method", "run", "demo.Busy#run()", file, 8, 8, 70, 80, "busy", false, false, null, null));
         var sites = new java.util.ArrayList<Model.Site>();
         sites.add(new Model.Site("hall.enter", "gate.pass", "pass", "CALL", "resolved", 6, 52, 58, "interface", "",
                 List.of("gate.pass")));

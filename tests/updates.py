@@ -200,8 +200,10 @@ class Updates(unittest.TestCase):
         proposed.write_bytes(b"New notes")
         self.run_cli("export", "--markdown", fail=True)
         self.assertEqual(proposed.read_bytes(), b"New notes")
-        self.assertIn("conflict", self.run_cli("sync", fail=True))
-        self.run_cli("check", fail=True)
+        # Sync holds the edited card instead of stopping the project.
+        held, = self.run_cli("sync")["held_cards"]["cards"]
+        self.assertEqual((held["path"], held["reason"], held["detail"]), (CARD, "unverified", "Missing map footer"))
+        self.assertIn("conflict", self.run_cli("check", fail=True))
         self.assertEqual(self.card.read_text(), "Handwritten\n")
         self.card.rename(self.base / "keep.md")
         self.assertEqual(self.run_cli("sync")["maps_written"], 1)
@@ -245,10 +247,12 @@ class Updates(unittest.TestCase):
         state.write_text(json.dumps(dict(prior, pending=pending)))
         self.source.write_text(self.source.read_text() + "// next change\n")
         self.card.write_text("New notes")
-        self.assertIn("conflict", self.run_cli("sync", fail=True))
+        held, = self.run_cli("sync")["held_cards"]["cards"]
+        self.assertEqual((held["path"], held["detail"]), (CARD, "Missing map footer"))
+        self.assertIn("conflict", self.run_cli("check", fail=True))
         self.assertEqual(self.card.read_text(), "New notes")
         self.card.rename(self.base / "kept.md")
-        self.run_cli("sync")
+        self.assertEqual(self.run_cli("sync")["maps_written"], 1)
         self.assertFalse(self.run_cli("check")["stale"])
 
     def test_a_session_request_finishes_an_interrupted_publication(self):

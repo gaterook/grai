@@ -629,7 +629,10 @@ fn main() {
     if let Err(err) = run() {
         eprintln!("grai: {err}");
         let reason = err.to_string().to_lowercase();
-        let code = if [
+        // Only cards from a newer GRAI are held: upgrading resolves them.
+        let code = if err.is::<markdown::compact::NewerLayout>() {
+            6
+        } else if [
             "integrity",
             "conflict",
             "unverified",

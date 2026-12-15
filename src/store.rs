@@ -21,6 +21,10 @@ pub struct Symbol {
     pub test: bool,
     pub entry: bool,
     pub summary: String,
+    /// The signature a syntax-only analysis gives this declaration. Only
+    /// attributed analyses set it, and only where it differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syntax: Option<String>,
 }
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -88,6 +92,24 @@ pub struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<Box<Receipt>>,
     pub outputs: BTreeMap<String, String>,
+    /// Shared cards this checkout could not import, by card path. Neither the
+    /// card nor its evidence is rewritten or removed while both keep these
+    /// digests, and neither is in `outputs`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub held: BTreeMap<String, Held>,
+}
+
+/// A shared card that failed to import, and why.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Held {
+    /// SHA-256 of the card as found.
+    pub card: String,
+    /// SHA-256 of its evidence, or empty when missing or unreadable.
+    pub evidence: String,
+    /// `newer_layout`, `unsupported_layout` or `unverified`.
+    pub reason: String,
+    /// The import error, without control characters and at most 200 bytes.
+    pub detail: String,
 }
 const MAX_RECEIPT: usize = 16 * 1024 * 1024;
 /// Approved policies remembered per checkout, the current one included.
@@ -396,6 +418,10 @@ impl Trust {
             {
                 base.outputs.insert(path, hash);
             }
+        }
+        // A held card and its evidence never count as published.
+        for path in crate::markdown::held_paths(&base) {
+            base.outputs.remove(&path);
         }
         if !db.is_empty() && !force && db == base.db {
             let image = Store::read(self, &base)?;
@@ -1052,5 +1078,28 @@ mod tests {
         assert_eq!(&*unpack_graph(&packed).unwrap(), &graph);
         assert!(unpack_graph(&packed[..packed.len() - 1]).is_err());
         assert!(unpack_graph(&[PACKED, &u32::MAX.to_le_bytes()].concat()).is_err());
+    }
+
+    #[test]
+    fn receipts_keep_held_cards_only_when_present() -> Result<()> {
+        let empty = serde_json::to_value(Receipt::default())?;
+        assert!(empty.get("held").is_none());
+        let old: Receipt = serde_json::from_value(
+            json!({"db":"","policy":"","snapshot":"","watch_v3":false,"outputs":{}}),
+        )?;
+        assert!(old.held.is_empty());
+        let mut receipt = Receipt::default();
+        receipt.held.insert(
+            ".grai/src/A.java.grai".into(),
+            Held {
+                card: "c".into(),
+                evidence: String::new(),
+                reason: "unverified".into(),
+                detail: "Missing map footer".into(),
+            },
+        );
+        let again: Receipt = serde_json::from_slice(&receipt.encode()?)?;
+        assert_eq!(again.held, receipt.held);
+        Ok(())
     }
 }

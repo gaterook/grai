@@ -696,6 +696,9 @@ impl Session {
                         if status.get("watch_failure").is_some() {
                             info["watch_failure"] = status["watch_failure"].clone();
                         }
+                        if let Some(held) = status.get("held_cards") {
+                            info["held_cards"] = held.clone();
+                        }
                     }
                     Err(_) => info["unavailable"] = json!(true),
                 }

@@ -626,10 +626,14 @@ impl Trial {
         let notes = self.root.join(CARD);
         let original = fs::read(&notes)?;
         fs::write(&notes, "Local notes\n")?;
+        // The refresh holds only the edited card and publishes the rest.
         let conflict = self.call("grai_index", json!({"confirm":true}))?;
         self.check(
             "Local edits survive a conflicting refresh",
-            conflict["error"].is_string() && fs::read_to_string(&notes)? == "Local notes\n",
+            conflict["error"].is_null()
+                && conflict["held_cards"]["count"] == 1
+                && conflict["held_cards"]["cards"][0]["path"] == CARD
+                && fs::read_to_string(&notes)? == "Local notes\n",
         );
         fs::write(notes, original)?;
         // Derive the target independently. Never write to an arbitrary path from a tool reply.

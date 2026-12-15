@@ -245,6 +245,40 @@ impl<'a> Catalog<'a> {
             links_truncated,
         })
     }
+
+    /// The key and fingerprint a syntax-only analysis gives a declaration,
+    /// when they differ from this analysis. That analysis spells parameter
+    /// types as written and resolves no call, so its fingerprint has no call
+    /// context. None in syntax-only analyses.
+    fn syntax(&mut self, s: &'a Symbol) -> Result<Option<(String, String)>> {
+        let key = s.syntax.as_deref().unwrap_or(&s.signature);
+        let fingerprint = digest(serde_json::to_vec(&(
+            SCHEMA,
+            self.language,
+            &s.file,
+            &s.kind,
+            key,
+            self.hash(s)?,
+            [(); 0],
+            false,
+        ))?);
+        if s.syntax.is_none() && fingerprint == self.evidence(s)?.fingerprint {
+            return Ok(None);
+        }
+        Ok(Some((key.to_owned(), fingerprint)))
+    }
+
+    /// Declarations by the file, kind and signature a syntax-only analysis
+    /// gives them, where the signature differs from this analysis.
+    fn spelled(&self) -> HashMap<(&'a str, &'a str, &'a str), &'a Symbol> {
+        self.symbols
+            .values()
+            .filter_map(|s| {
+                let syntax = s.syntax.as_deref()?;
+                Some(((s.file.as_str(), s.kind.as_str(), syntax), *s))
+            })
+            .collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -286,6 +320,11 @@ struct Kept {
     byte: usize,
     seen: u64,
     description: Description,
+    /// Whether the code this description was kept for under the key and
+    /// fingerprint of a syntax-only analysis is described in an attributed
+    /// one. Only exactly that code brings it back then.
+    #[serde(default)]
+    carried: bool,
 }
 
 const POOL_FORMAT: u32 = 1;
@@ -346,6 +385,7 @@ impl Pool {
                     byte: s.start_byte,
                     seen: self.generation,
                     description: d.clone(),
+                    carried: false,
                 },
             );
         }
@@ -361,6 +401,50 @@ impl Pool {
                 self.entries.remove(&f);
             }
         }
+    }
+
+    /// Marks the descriptions kept under the key and fingerprint that a
+    /// syntax-only analysis gives code described now: written in such an
+    /// analysis, or before the calls of that code resolved. The current
+    /// description has the attributed fingerprint and invalidates normally,
+    /// so neither a removal nor a changed callee brings the earlier one back.
+    /// Only exactly its code still does.
+    pub fn settle(&mut self, scan: &Scan, current: &Snapshot) -> Result<()> {
+        let owners: HashSet<&str> = self
+            .entries
+            .values()
+            .filter(|k| !k.carried)
+            .map(|k| k.description.owner.as_str())
+            .collect();
+        if owners.is_empty() {
+            return Ok(());
+        }
+        let described: Vec<&str> = current
+            .analysis
+            .symbols
+            .iter()
+            .filter(|s| {
+                current.descriptions.contains_key(&s.id) && owners.contains(syntax_id(s).as_str())
+            })
+            .map(|s| s.id.as_str())
+            .collect();
+        if described.is_empty() {
+            return Ok(());
+        }
+        let mut catalog = Catalog::new(scan, current)?;
+        let mut settled = Vec::new();
+        for id in described {
+            let s = catalog.symbols[id];
+            if let Some((_, fingerprint)) = catalog.syntax(s)? {
+                settled.push(fingerprint);
+            }
+        }
+        for f in settled {
+            if let Some(k) = self.entries.get_mut(&f) {
+                k.carried = true;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -393,6 +477,38 @@ fn relocate(
     (relocated.links.len() == d.links.len()).then_some(relocated)
 }
 
+/// Carries a description that a syntax-only analysis made to the same code in
+/// an attributed analysis. Such a description explains no call. It takes the
+/// attributed declaration and fingerprint, so it invalidates normally.
+fn carry(
+    d: &Description,
+    line: u32,
+    s: &Symbol,
+    evidence: Evidence,
+    language: &str,
+) -> Result<Option<Description>> {
+    if !d.links.is_empty() {
+        return Ok(None);
+    }
+    let mut carried = d.clone();
+    carried.owner = s.id.clone();
+    carried.cache_key = digest(serde_json::to_vec(&(
+        SCHEMA,
+        &evidence.fingerprint,
+        &d.host,
+        &d.model,
+        language,
+    ))?);
+    carried.fingerprint = evidence.fingerprint;
+    let proof = &mut carried.evidence;
+    for claim in proof.facts.iter_mut().chain(proof.purpose.iter_mut()) {
+        for l in &mut claim.lines {
+            *l = s.start_line + (*l - line);
+        }
+    }
+    Ok(Some(carried))
+}
+
 /// Describes declarations that have no description from the pool, when the
 /// pool kept one for exactly their code. Returns how many it described.
 pub fn fill(scan: &Scan, current: &mut Snapshot, pool: &Pool) -> Result<usize> {
@@ -407,17 +523,31 @@ pub fn fill(scan: &Scan, current: &mut Snapshot, pool: &Pool) -> Result<usize> {
     let mut catalog = Catalog::new(scan, current)?;
     let mut found = Vec::new();
     for s in &current.analysis.symbols {
-        if !owners.contains(s.id.as_str())
-            || current.descriptions.contains_key(&s.id)
-            || !eligible(s)
-        {
+        if current.descriptions.contains_key(&s.id) || !eligible(s) {
             continue;
         }
-        let evidence = catalog.evidence(s)?;
-        let Some(k) = pool.entries.get(&evidence.fingerprint) else {
-            continue;
-        };
-        if let Some(d) = relocate(&k.description, k.line, k.byte, s, evidence) {
+        if owners.contains(s.id.as_str()) {
+            let evidence = catalog.evidence(s)?;
+            if let Some(k) = pool.entries.get(&evidence.fingerprint)
+                && let Some(d) = relocate(&k.description, k.line, k.byte, s, evidence)
+            {
+                found.push((s.id.clone(), d));
+                continue;
+            }
+        }
+        // A description a syntax-only analysis made names this code by that
+        // analysis's declaration ID and fingerprint.
+        if owners.contains(syntax_id(s).as_str())
+            && let Some((_, fingerprint)) = catalog.syntax(s)?
+            && let Some(k) = pool.entries.get(&fingerprint).filter(|k| !k.carried)
+            && let Some(d) = carry(
+                &k.description,
+                k.line,
+                s,
+                catalog.evidence(s)?,
+                catalog.language,
+            )?
+        {
             found.push((s.id.clone(), d));
         }
     }
@@ -445,25 +575,64 @@ pub fn reconcile(
     }
     let mut catalog = Catalog::new(scan, current)?;
     let mut kept = BTreeMap::new();
+    let mut spelled = None;
     for before in symbols {
         let Some(d) = descriptions.get(&before.id) else {
             continue;
         };
-        let Some(s) = catalog
+        if let Some(s) = catalog
             .symbols
             .get(before.id.as_str())
             .copied()
             .filter(|s| eligible(s))
+        {
+            let evidence = catalog.evidence(s)?;
+            if let Some(relocated) = relocate(d, before.start_line, before.start_byte, s, evidence)
+            {
+                kept.insert(s.id.clone(), relocated);
+                continue;
+            }
+        }
+        // A description a syntax-only analysis made, for the same code.
+        let key = (
+            before.file.as_str(),
+            before.kind.as_str(),
+            before.signature.as_str(),
+        );
+        let Some(s) = spelled
+            .get_or_insert_with(|| catalog.spelled())
+            .get(&key)
+            .copied()
+            .or_else(|| catalog.symbols.get(before.id.as_str()).copied())
+            .filter(|s| eligible(s) && !kept.contains_key(&s.id))
         else {
             continue;
         };
-        let evidence = catalog.evidence(s)?;
-        if let Some(relocated) = relocate(d, before.start_line, before.start_byte, s, evidence) {
-            kept.insert(s.id.clone(), relocated);
+        if catalog
+            .syntax(s)?
+            .is_some_and(|(k, f)| (k.as_str(), &f) == (key.2, &d.fingerprint))
+            && let Some(d) = carry(
+                d,
+                before.start_line,
+                s,
+                catalog.evidence(s)?,
+                catalog.language,
+            )?
+        {
+            kept.insert(s.id.clone(), d);
         }
     }
     current.descriptions = kept;
     Ok(())
+}
+
+/// The declaration ID a syntax-only analysis gives this code, as
+/// JavaScan.declare computes it.
+fn syntax_id(s: &Symbol) -> String {
+    use sha2::Digest;
+    let key = s.syntax.as_deref().unwrap_or(&s.signature);
+    let hash = sha2::Sha256::digest(format!("{}\0{}\0{key}", s.file, s.kind));
+    hash[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn fields(value: &Value, allowed: &[&str]) -> Result<()> {
@@ -986,5 +1155,144 @@ mod tests {
         ] {
             assert!(summary(&json!(value), 140).is_err());
         }
+    }
+
+    #[test]
+    fn syntax_key_carries_syntax_descriptions() -> Result<()> {
+        let scan = |text: &str| Scan {
+            files: vec![crate::files::Source {
+                path: "A.java".into(),
+                sha256: digest(text),
+                text: text.into(),
+                test: false,
+            }],
+            hashes: Default::default(),
+            id: "source".into(),
+            skipped: 0,
+            skipped_by_reason: Default::default(),
+            policy: "test".into(),
+            language: "en".into(),
+            vectors: false,
+            skipped_files: vec![],
+        };
+        let method = |text: &str, signature: &str, syntax: Option<&str>| -> Result<Value> {
+            let start = text.find("void m").context("method")?;
+            let mut value = json!({
+                "id":"", "kind":"method", "name":"m", "signature":signature, "file":"A.java",
+                "startLine":2, "endLine":2, "startByte":start,
+                "endByte":text.find("}\n    void helper").context("end")? + 1,
+                "parent":"", "test":false, "entry":false, "summary":"", "syntax":syntax
+            });
+            let mut symbol: Symbol = serde_json::from_value(value.clone())?;
+            symbol.syntax = None;
+            value["id"] = json!(syntax_id(&symbol));
+            Ok(value)
+        };
+        // The attributed analysis resolves the call, which the syntax scan cannot.
+        let graph = |text: &str, m: Value, resolved: bool| -> Result<Snapshot> {
+            let start = text.find("void helper").context("helper")?;
+            let call = text.find("helper();").context("call")?;
+            let sites = if resolved {
+                json!([{"owner":m["id"], "target":"h", "name":"helper", "op":"CALL",
+                        "resolution":"resolved", "line":2, "startByte":call, "endByte":call + 8,
+                        "dispatch":"virtual", "condition":"", "candidates":["h"]}])
+            } else {
+                json!([])
+            };
+            Ok(serde_json::from_value(json!({
+                "id":"source", "hashes":{},
+                "analysis":{"symbols":[m, {
+                    "id":"h", "kind":"method", "name":"helper", "signature":"A#helper()",
+                    "file":"A.java", "startLine":3, "endLine":3, "startByte":start,
+                    "endByte":start + 16, "parent":"", "test":false, "entry":false, "summary":""
+                }], "sites":sites, "relations":[], "limitations":[]}
+            }))?)
+        };
+        let item = json!({"facts":[{"text":"Calls the helper.", "lines":[2]}], "purpose":null, "unknown":[]});
+        // Parameter types spelled as written, and a signature both scans share.
+        for (declaration, spelled, signature) in [
+            (
+                "void m(List<String> xs) { helper(); }",
+                "A#m(List)",
+                "A#m(java.util.List)",
+            ),
+            ("void m() { helper(); }", "A#m()", "A#m()"),
+        ] {
+            let text = format!("class A {{\n    {declaration}\n    void helper() {{}}\n}}\n");
+            let syntax = (spelled != signature).then_some(spelled);
+            let same = scan(&text);
+            let mut before = graph(&text, method(&text, spelled, None)?, false)?;
+            let mut catalog = Catalog::new(&same, &before)?;
+            let s = catalog.symbols[before.analysis.symbols[0].id.as_str()];
+            let d = describe(&item, s, catalog.evidence(s)?, "codex", "gpt-6-luna", "en")?;
+            // A syntax-only analysis has no other key for its own declarations.
+            assert_eq!(catalog.syntax(s)?, None);
+            before.descriptions.insert(d.owner.clone(), d.clone());
+            let attributed = |text: &str| graph(text, method(text, signature, syntax)?, true);
+            let current = attributed(&text)?;
+            let mut catalog = Catalog::new(&same, &current)?;
+            let s = catalog.symbols[current.analysis.symbols[0].id.as_str()];
+            assert_eq!(
+                catalog.syntax(s)?,
+                Some((spelled.into(), d.fingerprint.clone()))
+            );
+            let wanted = describe(&item, s, catalog.evidence(s)?, "codex", "gpt-6-luna", "en")?;
+            assert_ne!(wanted.fingerprint, d.fingerprint);
+            assert_eq!(wanted.owner == d.owner, syntax.is_none());
+            let mut current = attributed(&text)?;
+            reconcile(&same, &mut current, Some(&before), None)?;
+            assert_eq!(current.descriptions.values().collect::<Vec<_>>(), [&wanted]);
+            let mut pool = Pool::default();
+            pool.entries.insert(
+                d.fingerprint.clone(),
+                Kept {
+                    line: 2,
+                    byte: 0,
+                    seen: 0,
+                    description: d.clone(),
+                    carried: false,
+                },
+            );
+            let mut current = attributed(&text)?;
+            assert_eq!(fill(&same, &mut current, &pool)?, 1);
+            assert_eq!(current.descriptions.values().collect::<Vec<_>>(), [&wanted]);
+            // Other code, or an explained call, is never carried.
+            let edited = text.replace("{ helper(); }", "{ helper(); helper(); }");
+            let other = scan(&edited);
+            let mut current = attributed(&edited)?;
+            reconcile(&other, &mut current, Some(&before), None)?;
+            assert_eq!(fill(&other, &mut current, &pool)?, 0);
+            assert!(current.descriptions.is_empty());
+            let mut linked = d.clone();
+            linked.links.insert(0, "Calls the helper.".into());
+            before.descriptions.insert(d.owner.clone(), linked.clone());
+            pool.entries
+                .values_mut()
+                .for_each(|k| k.description = linked.clone());
+            let mut current = attributed(&text)?;
+            reconcile(&same, &mut current, Some(&before), None)?;
+            assert_eq!(fill(&same, &mut current, &pool)?, 0);
+            assert!(current.descriptions.is_empty());
+            // Once the attributed analysis describes the code, neither a
+            // removal nor a changed call brings the syntax description back.
+            // Exactly its code still does.
+            before.descriptions.insert(d.owner.clone(), d.clone());
+            let mut current = attributed(&text)?;
+            reconcile(&same, &mut current, Some(&before), None)?;
+            let mut pool = Pool::default();
+            pool.retire(&before, &current, &[]);
+            pool.settle(&same, &current)?;
+            assert_eq!(fill(&same, &mut attributed(&text)?, &pool)?, 0);
+            let callee = text.replace("void helper() {}", "void helper(){ }");
+            let changed = scan(&callee);
+            let mut next = attributed(&callee)?;
+            reconcile(&changed, &mut next, Some(&current), None)?;
+            assert_eq!(fill(&changed, &mut next, &pool)?, 0);
+            assert!(next.descriptions.is_empty());
+            let mut syntax_only = graph(&text, method(&text, spelled, None)?, false)?;
+            assert_eq!(fill(&same, &mut syntax_only, &pool)?, 1);
+            assert_eq!(syntax_only.descriptions.values().collect::<Vec<_>>(), [&d]);
+        }
+        Ok(())
     }
 }

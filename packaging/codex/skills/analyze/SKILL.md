@@ -23,6 +23,8 @@ After the choice, repeat `grai_analyze` with `{"path":"<chosen absolute checkout
 
 Use the inline GRAI progress view when available. After a choice use the returned `progress_path` or run `grai progress /chosen/absolute/path --text`. Share the local link once. Let the existing widget refresh itself. Never repeat an analysis or refresh the index just to show progress. This lookup is optional and never substitutes for the MCP selection. A folder picker has no known path in advance. After approval use the actual `progress_path` and report file counts, limitations and confirmed coverage. Distinguish partial static attribution from completed AI descriptions.
 
+If a result or `index_status` lists `held_cards`, report each card's `path`, `reason` and `detail` and the advice in `held_cards.next`. These cards could not be imported and stay untouched with their evidence, while everything else is indexed. For reason `newer_layout`, suggest upgrading GRAI. Never edit, delete or regenerate held files unless the user asks. If `card_import.removed` is above zero, say that cards changed on this branch removed that many descriptions.
+
 If MCP reports `Invalid receipt` or a missing `grai.jar`, check `grai doctor` and compare the installed version with the connected `index_status` version. A stale server may require fully quitting and reopening Codex and reconnecting any CLI sessions. Preserve the private index and descriptions. Avoid a forced rebuild. Distinguish a CLI fallback from a connected watcher.
 
 ## Explicit choices

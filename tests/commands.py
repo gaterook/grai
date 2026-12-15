@@ -182,12 +182,21 @@ class Commands(unittest.TestCase):
         self.assertEqual(git("check-ignore", "--", *shared, *private).splitlines(), private)
         self.assertEqual(git("check-attr", "eol", "--", *shared).splitlines(),
                          [f"{path}: eol: lf" for path in shared])
+        # Git's union merge combines both sides of cards and evidence.
+        self.assertEqual(git("check-attr", "merge", "--", CARD, *shared).splitlines(),
+                         [f"{path}: merge: union" for path in (CARD, *shared)])
         comment = "# Local overrides\n"
         ignore.write_text(legacy + comment)
         attributes.write_text(attrs + comment)
         self.cli("sync")
         self.assertEqual(ignore.read_text(), legacy + comment)
         self.assertEqual(attributes.read_text(), attrs + comment)
+        # The exact default of 0.3.7, which merged with conflict markers, is upgraded.
+        attributes.write_text("src/**/*.java.grai text eol=lf\nevidence/**/*.java.json text eol=lf\n")
+        self.cli("sync")
+        self.assertEqual(git("check-attr", "merge", "--", CARD, *shared).splitlines(),
+                         [f"{path}: merge: union" for path in (CARD, *shared)])
+        attributes.write_text(attrs + comment)
         ignore.write_text(legacy)
         self.put(CONFIG, "version: 1\nmarkdown: {tracking: local}")
         self.cli("sync")

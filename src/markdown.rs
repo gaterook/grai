@@ -252,6 +252,7 @@ fn plan_changes(
 ) -> Result<(Vec<String>, Vec<String>)> {
     let mut update = vec![];
     let mut remove = vec![];
+    let held = held_paths(receipt);
     let mut ordered = cards
         .keys()
         .chain(receipt.outputs.keys())
@@ -260,6 +261,10 @@ fn plan_changes(
         .collect::<Vec<_>>();
     ordered.sort_by_key(|p| *p == ROOT_INDEX);
     for p in ordered {
+        // A held card and its evidence are neither written nor removed.
+        if held.contains(p.as_str()) {
+            continue;
+        }
         let old = root.read(p, MAX_CARD)?.map(digest);
         let wanted = cards.get(p).map(digest);
         if partial && wanted.is_none() {
@@ -339,13 +344,19 @@ pub fn verify_layout(root: &Root, scan: &Scan, graph: &Snapshot, receipt: &Recei
     Ok(())
 }
 
-/// A digest of the receipt's database and the stamps of its outputs, without
-/// reading a card, and whether every output exists with a precise change time.
+/// A digest of the receipt's database and the stamps of its outputs, held
+/// cards and their evidence, without reading a card, and whether every output
+/// exists with a precise change time. A held file may be missing, because
+/// that is part of what was held, but one that exists needs a precise change
+/// time too, so a change to a held card or its evidence reaches the map check.
 pub fn stamps(root: &Root, receipt: &Receipt) -> Result<(String, bool)> {
     let stamps = root.stamps(receipt.outputs.keys().map(String::as_str))?;
-    let reliable = stamps.iter().all(|s| s.is_some_and(|s| s.precise()));
+    let held = held_paths(receipt).into_iter().collect::<BTreeSet<_>>();
+    let held = root.stamps(held.iter().map(String::as_str))?;
+    let reliable = stamps.iter().all(|s| s.is_some_and(|s| s.precise()))
+        && held.iter().all(|s| s.is_none_or(|s| s.precise()));
     Ok((
-        digest(serde_json::to_vec(&(&receipt.db, &stamps))?),
+        digest(serde_json::to_vec(&(&receipt.db, &stamps, &held))?),
         reliable,
     ))
 }
@@ -364,7 +375,118 @@ pub fn check(root: &Root, receipt: &Receipt) -> Result<()> {
             "Map digest mismatch. A generated card has local changes"
         );
     }
+    // An unchanged held card passes, so the watcher stays quiet until the
+    // card or its evidence changes.
+    for (path, held) in &receipt.held {
+        let evidence = compact::evidence_path(held_source(path));
+        ensure!(
+            found(root, path) == held.card && found(root, &evidence) == held.evidence,
+            "Map digest mismatch. A held card or its evidence changed. Run grai sync"
+        );
+    }
     Ok(())
+}
+
+/// SHA-256 of a map file, or empty when it is missing or unreadable. Held
+/// digests use this tolerant read when recorded and when checked, so an
+/// unreadable file cannot make sync and the map check disagree forever.
+pub(crate) fn found(root: &Root, path: &str) -> String {
+    root.read(path, MAX_CARD)
+        .ok()
+        .flatten()
+        .map(digest)
+        .unwrap_or_default()
+}
+
+/// The source path a card path names.
+fn held_source(card: &str) -> &str {
+    card.strip_prefix(".grai/src/")
+        .and_then(|p| p.strip_suffix(".grai"))
+        .unwrap_or(card)
+}
+
+/// Every held card and the evidence beside it.
+pub(crate) fn held_paths(receipt: &Receipt) -> HashSet<String> {
+    receipt
+        .held
+        .keys()
+        .flat_map(|p| [p.clone(), compact::evidence_path(held_source(p))])
+        .collect()
+}
+
+/// The longest list of held cards a result shows.
+const HELD_SHOWN: usize = 20;
+
+/// Held cards for results and `index_status`, or `None` when none is held.
+pub fn held_report(receipt: &Receipt) -> Option<serde_json::Value> {
+    if receipt.held.is_empty() {
+        return None;
+    }
+    let newer = receipt
+        .held
+        .values()
+        .filter(|h| h.reason == "newer_layout")
+        .count();
+    let next = if newer == receipt.held.len() {
+        "Upgrade GRAI, then run grai sync. Until then these cards and their evidence stay untouched."
+            .to_owned()
+    } else {
+        let rest = "These cards and their evidence stay untouched, and this checkout keeps its own descriptions of those files. Restore a matching card and evidence from Git history, or remove both files and run grai sync to regenerate them from this checkout's descriptions.";
+        if newer > 0 {
+            format!("Upgrade GRAI for cards with reason newer_layout. {rest}")
+        } else {
+            rest.to_owned()
+        }
+    };
+    let cards = receipt
+        .held
+        .iter()
+        .take(HELD_SHOWN)
+        .map(|(path, h)| serde_json::json!({"path":path,"reason":h.reason,"detail":h.detail}))
+        .collect::<Vec<_>>();
+    Some(serde_json::json!({"count":receipt.held.len(),"cards":cards,"next":next}))
+}
+
+/// Status advice while cards are held and graph queries are otherwise ready.
+pub fn held_advice(receipt: &Receipt) -> String {
+    let n = receipt.held.len();
+    let (cards, stay) = if n == 1 {
+        ("1 shared card".to_owned(), "stays")
+    } else {
+        (format!("{n} shared cards"), "stay")
+    };
+    if receipt.held.values().all(|h| h.reason == "newer_layout") {
+        format!(
+            "Upgrade GRAI. A newer GRAI wrote {cards}, which {stay} untouched until then. Graph queries are ready."
+        )
+    } else {
+        format!(
+            "Ready for local graph queries. {cards} could not be imported and {stay} untouched. Report held_cards to the user."
+        )
+    }
+}
+
+/// Fails `grai check` while a card is held. Only cards from a newer GRAI keep
+/// the `NewerLayout` cause, which selects its own exit code.
+pub fn refuse_held(receipt: &Receipt) -> Result<()> {
+    let Some((path, first)) = receipt
+        .held
+        .iter()
+        .find(|(_, h)| h.reason != "newer_layout")
+        .or_else(|| receipt.held.iter().next())
+    else {
+        return Ok(());
+    };
+    let more = match receipt.held.len() {
+        1 => String::new(),
+        n => format!(" and {} more held cards", n - 1),
+    };
+    if first.reason == "newer_layout" {
+        return Err(anyhow::Error::new(compact::NewerLayout).context(format!(
+            "A newer GRAI wrote {path}{more}. Upgrade GRAI, then run grai sync"
+        )));
+    }
+    anyhow::bail!("Map conflict in {path}{more}: {}", first.detail)
 }
 #[cfg(test)]
 mod tests {
@@ -423,6 +545,113 @@ mod tests {
         std::fs::remove_file(dir.path().join(cards[1].0))?;
         let (_, reliable) = stamps(&root, &receipt)?;
         assert!(!reliable);
+        assert!(check(&root, &receipt).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn held_cards_are_skipped_until_they_change() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Root::new(dir.path())?;
+        let card = ".grai/src/src/A.java.grai";
+        let proof = ".grai/evidence/src/A.java.json";
+        root.write(card, b"Handwritten\n")?;
+        let mut receipt = Receipt {
+            map_format: MAP_FORMAT,
+            ..Receipt::default()
+        };
+        receipt.held.insert(
+            card.into(),
+            crate::store::Held {
+                card: digest(b"Handwritten\n"),
+                evidence: String::new(),
+                reason: "unverified".into(),
+                detail: "Missing map footer".into(),
+            },
+        );
+        let cards: Cards = [card, proof, ROOT_INDEX]
+            .into_iter()
+            .map(|p| (p.to_owned(), format!("{p}\n")))
+            .collect();
+        let only_index = (vec![ROOT_INDEX.to_owned()], vec![]);
+        assert_eq!(plan(&root, &receipt, &cards)?, only_index);
+        assert_eq!(batch_plan(&root, &receipt, &cards)?, only_index);
+        check(&root, &receipt)?;
+        let report = held_report(&receipt).context("held cards")?;
+        assert_eq!(report["count"], 1);
+        assert_eq!(report["cards"][0]["reason"], "unverified");
+        let refused = refuse_held(&receipt).unwrap_err();
+        assert!(!refused.is::<compact::NewerLayout>());
+        assert_eq!(
+            refused.to_string(),
+            format!("Map conflict in {card}: Missing map footer")
+        );
+        let changed = |root: &Root| {
+            check(root, &receipt)
+                .unwrap_err()
+                .to_string()
+                .contains("held card")
+        };
+        root.write(proof, b"[]\n")?;
+        assert!(changed(&root));
+        std::fs::remove_file(dir.path().join(proof))?;
+        root.write(card, b"Edited\n")?;
+        assert!(changed(&root));
+        std::fs::remove_file(dir.path().join(card))?;
+        assert!(changed(&root));
+        // Cards from a newer GRAI keep the cause that selects their exit code.
+        receipt
+            .held
+            .values_mut()
+            .for_each(|h| h.reason = "newer_layout".into());
+        let newer = refuse_held(&receipt).unwrap_err();
+        assert!(newer.is::<compact::NewerLayout>());
+        assert!(newer.to_string().starts_with("A newer GRAI wrote"));
+        assert!(
+            held_report(&receipt).context("held cards")?["next"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("Upgrade GRAI, then run grai sync"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stamps_cover_held_cards_and_their_evidence() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let root = Root::new(dir.path())?;
+        let card = ".grai/src/src/A.java.grai";
+        let proof = ".grai/evidence/src/A.java.json";
+        root.write(card, b"Handwritten\n")?;
+        let mut receipt = Receipt {
+            db: "db".into(),
+            map_format: MAP_FORMAT,
+            ..Receipt::default()
+        };
+        let (plain, _) = stamps(&root, &receipt)?;
+        receipt.held.insert(
+            card.into(),
+            crate::store::Held {
+                card: digest(b"Handwritten\n"),
+                evidence: String::new(),
+                reason: "unverified".into(),
+                detail: "Missing map footer".into(),
+            },
+        );
+        // Held files are not outputs, yet their stamps count, and missing
+        // evidence keeps the stamps reliable.
+        let (first, reliable) = stamps(&root, &receipt)?;
+        assert!(reliable);
+        assert_ne!(first, plain);
+        assert_eq!(stamps(&root, &receipt)?.0, first);
+        check(&root, &receipt)?;
+        root.write(proof, b"[]\n")?;
+        let (second, reliable) = stamps(&root, &receipt)?;
+        assert!(reliable);
+        assert_ne!(second, first);
+        root.write(card, b"Edited\n")?;
+        assert_ne!(stamps(&root, &receipt)?.0, second);
         assert!(check(&root, &receipt).is_err());
         Ok(())
     }

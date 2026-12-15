@@ -13,9 +13,16 @@
 //!
 //! Both files merge line by line. Nothing depends on byte offsets or on the
 //! rest of the card, and the evidence keys each entry by its declaration and
-//! writes one entry per line in key order. Descriptions of declarations that
-//! are separated by an unchanged line merge without conflicts. Git reports a
-//! conflict for adjacent ones, and sync then verifies and keeps both sides.
+//! writes one entry per line in card order. Changes to adjacent described
+//! declarations touch in both files, and Git's union merge, which
+//! `.grai/.gitattributes` selects, keeps both sides of such a hunk in both,
+//! so each description it keeps still has its entry. A change to an
+//! undescribed line touches the card only: beside it, the union can keep a
+//! description that the other side dropped together with its entry. Readers
+//! accept a merged card with both sides' lines and two trailers, evidence
+//! with repeated lines or two headers, and the conflict markers of a merge
+//! without the union driver. Sync verifies every line, leaves a description
+//! without evidence in such a card pending, and then rewrites both files.
 use super::{code, link};
 use crate::{
     enrich::{Description, SCHEMA, eligible, resolved_calls},
@@ -61,13 +68,12 @@ pub(crate) struct Header {
 }
 
 /// An evidence file is a JSON array. The opening bracket has a line of its
-/// own, each entry follows on one line in key order, and the header closes
-/// the array. Inserting an entry therefore never changes another line.
+/// own, each entry follows on one line in the order of the card, and the
+/// header closes the array. Inserting an entry therefore never changes
+/// another line, and entries touch exactly where their card lines do.
 pub(crate) struct Record {
     pub header: Header,
     pub entries: Vec<Entry>,
-    /// Whether the entries come from both sides of a conflicted merge.
-    pub merged: bool,
 }
 
 impl Record {
@@ -89,18 +95,15 @@ impl Record {
                 Line::Header(_) => bail!("Malformed evidence"),
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self {
-            header,
-            entries,
-            merged: false,
-        })
+        Ok(Self { header, entries })
     }
 
-    /// The entries of both sides of a conflicted merge, in the order `unmerge`
-    /// leaves them: the current branch's first. Each distinct entry is kept,
-    /// because the card shows the prose of both sides until sync rewrites it.
+    /// The entries of both sides of a merge, in the order a union merge or
+    /// `unmerge` leaves them: the current branch's first. Each distinct entry
+    /// is kept, because the card shows the prose of both sides until sync
+    /// rewrites it. A union merge can repeat the opening and closing lines.
     pub(crate) fn merged(text: &str) -> Result<Self> {
-        let mut header = None;
+        let mut header: Option<Header> = None;
         let mut entries = Vec::new();
         let mut seen = HashSet::new();
         for line in text.lines().filter(|l| !l.is_empty() && *l != "[") {
@@ -109,24 +112,23 @@ impl Record {
                     entries.push(serde_json::from_str(entry)?);
                 }
             } else {
-                let last = line.strip_suffix(']').context("Malformed evidence")?;
+                let last: Header =
+                    serde_json::from_str(line.strip_suffix(']').context("Malformed evidence")?)?;
                 ensure!(
-                    header.is_none_or(|h| h == last),
+                    header
+                        .as_ref()
+                        .is_none_or(|h| (&h.schema, &h.language) == (&last.schema, &last.language)),
                     "The merged evidence names two schemas or languages"
                 );
                 header = Some(last);
             }
         }
-        let header = serde_json::from_str(header.context("Missing evidence schema")?)?;
-        Ok(Self {
-            header,
-            entries,
-            merged: true,
-        })
+        let header = header.context("Missing evidence schema")?;
+        Ok(Self { header, entries })
     }
 
-    fn write(language: &str, mut entries: Vec<Entry>) -> Result<String> {
-        entries.sort_by(|a, b| (&a.key, &a.fingerprint).cmp(&(&b.key, &b.fingerprint)));
+    /// Entries keep the order of the card, which `render` writes them in.
+    fn write(language: &str, entries: Vec<Entry>) -> Result<String> {
         let mut out = String::from("[\n");
         for entry in &entries {
             out.push_str(&serde_json::to_string(entry)?);
@@ -322,10 +324,36 @@ pub(crate) fn has_prose(body: &str) -> bool {
     parts(body).next().is_some()
 }
 
+/// Whether a merge combined both sides of a card: its body keeps the other
+/// side's trailer, or lists one declaration twice under one heading. A change
+/// to an undescribed line has no evidence, so beside it the union, or
+/// `unmerge`, can keep a description that the other side dropped together
+/// with its evidence entry.
+pub(crate) fn combined(body: &str) -> bool {
+    let mut heading = "";
+    let mut seen = HashSet::new();
+    body.lines().any(|line| {
+        let key = if line.starts_with("<!--") {
+            return true;
+        } else if let Some(rest) = line.strip_prefix("# ") {
+            heading = rest.split(' ').next().unwrap_or(rest);
+            ""
+        } else if let Some(item) = line.strip_prefix("- ") {
+            item.split_once(" — ").map_or(item, |(head, _)| head)
+        } else {
+            return false;
+        };
+        !seen.insert((heading, key))
+    })
+}
+
 /// Find the claims of every evidence entry in the card. Each description and
 /// call explanation in the card must belong to an entry, so an edited line or
-/// a mismatched merge never passes for verified text.
+/// a mismatched merge never passes for verified text. In a card that a merge
+/// combined, a line without an entry is what one side dropped: it is never
+/// imported, and its declaration stays pending.
 pub(crate) fn verify(body: &str, entries: &[Entry]) -> Result<Prose> {
+    let merged = combined(body);
     // The writer renders each distinct description claim once, in order.
     let lines = entries
         .iter()
@@ -359,10 +387,13 @@ pub(crate) fn verify(body: &str, entries: &[Entry]) -> Result<Prose> {
             Part::Call(raw) => {
                 let text = unescape(raw).context("A call explanation in the card is malformed")?;
                 let hash = claim_hash(&text);
-                ensure!(
-                    edges.contains(hash.as_str()),
-                    "A call explanation in the card has no matching evidence"
-                );
+                if !edges.contains(hash.as_str()) {
+                    ensure!(
+                        merged,
+                        "A call explanation in the card has no matching evidence"
+                    );
+                    continue;
+                }
                 calls.insert(hash.clone());
                 texts.insert(hash, text);
             }
@@ -384,7 +415,7 @@ pub(crate) fn verify(body: &str, entries: &[Entry]) -> Result<Prose> {
                     }
                 }
                 ensure!(
-                    matched,
+                    matched || merged,
                     "A description in the card has no matching evidence"
                 );
             }
@@ -1016,8 +1047,9 @@ mod tests {
     }
 
     #[test]
-    fn evidence_entries_are_sorted_lines_that_insert_without_changing_others() -> Result<()> {
+    fn evidence_entries_follow_card_order_and_insert_without_changing_others() -> Result<()> {
         let one = Record::write("java", vec![entry("A#b()", &[("B.", &[])])])?;
+        // The card lists b() before a(), so the evidence does too.
         let two = Record::write(
             "java",
             vec![
@@ -1035,6 +1067,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(added.len(), 1);
         assert!(added[0].starts_with("{\"key\":\"A#a()\","));
+        assert_eq!(two.lines().position(|l| l == added[0]), Some(2));
         let record = Record::read(two.as_bytes())?;
         assert_eq!(record.header.schema, SCHEMA);
         assert_eq!(
@@ -1043,7 +1076,7 @@ mod tests {
                 .iter()
                 .map(|e| e.key.as_str())
                 .collect::<Vec<_>>(),
-            ["A#a()", "A#b()"]
+            ["A#b()", "A#a()"]
         );
         for bad in [
             "{}",
@@ -1129,7 +1162,6 @@ mod tests {
             line("A#a()", "Theirs.")?
         );
         let record = Record::merged(&text)?;
-        assert!(record.merged && !Record::read(Record::write("en", vec![])?.as_bytes())?.merged);
         let keys = record
             .entries
             .iter()
@@ -1178,5 +1210,71 @@ mod tests {
         assert_eq!(kind(&s), Some("record"));
         s.summary = "Something else.".into();
         assert_eq!(kind(&s), None);
+    }
+
+    #[test]
+    fn union_merged_files_parse() -> Result<()> {
+        // Both branches changed the source, so the union kept both trailers
+        // and both sides of the hunk where the descriptions touch.
+        let body = "# `A` class\n- `a()` — Opens.\n- `b()`\n- `a()`\n- `b()` — Closes.\n\n";
+        let card =
+            format!("{body}<!-- {FORMAT} 0123456789ab -->\n<!-- {FORMAT} ba9876543210 -->\n");
+        let opened = open(card.as_bytes())?;
+        assert_eq!(opened, format!("{body}<!-- {FORMAT} 0123456789ab -->\n"));
+        assert_eq!(unmerge(&card)?, None);
+        let entries = [
+            entry("A#a()", &[("Opens.", &[])]),
+            entry("A#b()", &[("Closes.", &[])]),
+        ];
+        assert_eq!(verify(opened, &entries)?.complete, [true, true]);
+        // Ours, then theirs: the line both sides share appears twice and the
+        // file is still one JSON array.
+        let line = |e: &Entry| -> Result<String> { Ok(serde_json::to_string(e)? + ",") };
+        let header = r#"{"schema":"java-v2","language":"en"}]"#;
+        let (a, b) = (line(&entries[0])?, line(&entries[1])?);
+        let union = format!("[\n{a}\n{b}\n{a}\n{header}\n");
+        let keys = |r: &Record| r.entries.iter().map(|e| e.key.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            keys(&Record::read(union.as_bytes())?),
+            ["A#a()", "A#b()", "A#a()"]
+        );
+        // Two headers only the line reader accepts. It keeps distinct entries.
+        let twice = format!("[\n{a}\n{header}\n[\n{b}\n{a}\n{header}\n");
+        assert!(Record::read(twice.as_bytes()).is_err());
+        assert_eq!(keys(&Record::merged(&twice)?), ["A#a()", "A#b()"]);
+        // The same header written with other spacing is the same header.
+        let spaced = r#"{"schema": "java-v2", "language": "en"}]"#;
+        assert!(Record::merged(&format!("[\n{a}\n{header}\n{spaced}\n")).is_ok());
+        let other = r#"{"schema":"java-v2","language":"de"}]"#;
+        assert!(Record::merged(&format!("[\n{a}\n{header}\n{other}\n")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn merged_cards_leave_lines_without_evidence_pending() -> Result<()> {
+        let entries = [entry("A#b()", &[("Closes.", &[])])];
+        // One side dropped the description of a() with its evidence, the other
+        // added c() beside it, and the union kept both versions of a().
+        let body = "# `A` class\n- `a()`\n- `a()` — Opens.\n  - `a` -> `B.go()` — Calls B.\n\
+                    - `c()`\n- `b()` — Closes.\n\n";
+        assert!(combined(body));
+        let prose = verify(body, &entries)?;
+        assert_eq!((prose.complete, prose.texts.len()), (vec![true], 1));
+        // Both trailers show the merge when one side removed the declaration.
+        let removed = format!(
+            "# `A` class\n- `a()` — Opens.\n- `b()` — Closes.\n\n<!-- {FORMAT} 0123456789ab -->\n"
+        );
+        assert!(combined(&removed));
+        assert_eq!(verify(&removed, &entries)?.complete, [true]);
+        // A card that shows no merge still fails closed.
+        let edited = "# `A` class\n- `a()` — Opens.\n- `b()` — Closes.\n\n";
+        assert!(!combined(edited));
+        assert!(verify(edited, &entries).is_err());
+        // Methods of two types can share a line, and only a merge repeats a heading.
+        assert!(!combined(
+            "# `A` class\n- `a()`\n\n# `A.B` class\n- `a()`\n"
+        ));
+        assert!(combined("# `A` class\n- `a()`\n# `A` class extends `C`\n"));
+        Ok(())
     }
 }
