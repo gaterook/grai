@@ -645,11 +645,25 @@ enum Size implements Named { SMALL }
         after = written()
         self.assertEqual(after.keys(), before.keys())
         self.assertEqual([p.name for p in before if after[p] != before[p]], [])
-        self.assertIn("Unsafe private database destination", error)
+        # The message names the file and the fix.
+        self.assertEqual(error, f"grai: Expected a private single-link description log (0600) at "
+                                f"~/.grai/db/{database.parent.name}/descriptions.log. "
+                                f"Run chmod 600 on it or remove it\n")
         self.assertEqual(self.run_cli("status")["enrichment"]["completed"], 1)
         log.chmod(0o600)
         self.describe_next()
         self.assertEqual(self.run_cli("status")["enrichment"]["completed"], 2)
+        # A sync after an edit and a rebuild write a full copy, so they never
+        # write the log. They unlink it, and the next group save starts a new one.
+        for command in ("sync", "rebuild"):
+            log.chmod(0o644)
+            self.source.write_text(self.source.read_text() + "\n// Edited.\n")
+            self.assertTrue(self.run_cli(command)["indexed"], command)
+            self.assertFalse(log.exists(), command)
+            completed = self.run_cli("status")["enrichment"]["completed"]
+            self.describe_next()
+            self.assertEqual(log.stat().st_mode & 0o7777, 0o600)
+            self.assertEqual(self.run_cli("status")["enrichment"]["completed"], completed + 1)
 
 
 if __name__ == "__main__":

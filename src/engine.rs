@@ -1117,7 +1117,7 @@ impl Engine {
             held: receipt.held.clone(),
         };
         next.encode()?;
-        self.trust.check_destinations()?;
+        self.trust.check_destinations(&backup)?;
         ensure!(
             self.root
                 .scan_with_policy(&self.pool, Some(std::slice::from_ref(&scan.policy)))?

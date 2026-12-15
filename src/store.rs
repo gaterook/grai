@@ -337,26 +337,37 @@ impl Trust {
             .query_database(cached)
     }
 
-    pub fn check_destinations(&self) -> Result<()> {
+    /// Refuses an unsafe destination of `backup` before the pending receipt.
+    /// Only a group save writes into the description log in place, so only an
+    /// append checks it. Every other publication unlinks it.
+    pub fn check_destinations(&self, backup: &BackupWrite) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
         let area = self
             .area(true)?
             .context("Missing private database directory")?;
-        for name in ["index.db", "descriptions.json", BACKUP_LOG] {
-            match area.path.join(name).symlink_metadata() {
-                Ok(m) => {
-                    use std::os::unix::fs::MetadataExt;
-                    ensure!(
-                        m.is_file()
-                            && m.nlink() == 1
-                            && m.uid() == rustix::process::getuid().as_raw()
-                            // Group saves write into the log in place, so
-                            // refuse it here, before the pending receipt.
-                            && (name != BACKUP_LOG || m.mode() & 0o7777 == 0o600),
-                        "Unsafe private database destination"
-                    );
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        let append = matches!(backup, BackupWrite::Append { .. });
+        let names: &[&str] = if append {
+            &["index.db", "descriptions.json", BACKUP_LOG]
+        } else {
+            &["index.db", "descriptions.json"]
+        };
+        for &name in names {
+            let m = match area.path.join(name).symlink_metadata() {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e.into()),
+            };
+            let private =
+                m.is_file() && m.nlink() == 1 && m.uid() == rustix::process::getuid().as_raw();
+            if name == BACKUP_LOG {
+                ensure!(
+                    private && m.mode() & 0o7777 == 0o600,
+                    "Expected a private single-link description log (0600) at \
+                     ~/.grai/db/{}/{BACKUP_LOG}. Run chmod 600 on it or remove it",
+                    self.key
+                );
+            } else {
+                ensure!(private, "Unsafe private database destination");
             }
         }
         Ok(())
@@ -383,7 +394,13 @@ impl Trust {
             area.commit("index.db", bytes)?;
         }
         match backup {
-            BackupWrite::Replace(full) => area.write("descriptions.json", full),
+            BackupWrite::Replace(full) => {
+                area.write("descriptions.json", full)?;
+                // The new receipt pins no log bytes. A log that cannot be
+                // unlinked stays unread, and a group save checks it first.
+                let _ = area.discard(BACKUP_LOG);
+                Ok(())
+            }
             BackupWrite::Append { .. } => Ok(()),
         }
     }
@@ -1702,8 +1719,9 @@ mod tests {
         let root = Root::new(project.path())?;
         let trust = Trust::in_home(&root, home.path())?;
         let record = b"{}\n".to_vec();
-        trust.publish_data(b"db", &BackupWrite::Append { offset: 0, record }, None)?;
-        trust.check_destinations()?;
+        let append = BackupWrite::Append { offset: 0, record };
+        trust.publish_data(b"db", &append, None)?;
+        trust.check_destinations(&append)?;
         // Group saves append in place, so the publication check refuses the
         // modes that the append refuses, before the pending receipt.
         let log = home
@@ -1711,13 +1729,33 @@ mod tests {
             .join(".grai/db")
             .join(&trust.key)
             .join(BACKUP_LOG);
+        let full = BackupWrite::Replace(b"{}".to_vec());
         for mode in [0o640, 0o644, 0o400] {
             std::fs::set_permissions(&log, std::fs::Permissions::from_mode(mode))?;
-            let error = trust.check_destinations().err().context("Accepted")?;
-            assert_eq!(error.to_string(), "Unsafe private database destination");
+            let error = trust
+                .check_destinations(&append)
+                .err()
+                .context("Accepted")?;
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Expected a private single-link description log (0600) at \
+                     ~/.grai/db/{}/descriptions.log. Run chmod 600 on it or remove it",
+                    trust.key
+                )
+            );
+            // A full copy never writes the log.
+            trust.check_destinations(&full)?;
         }
         std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600))?;
-        trust.check_destinations()
+        trust.check_destinations(&append)?;
+        // A full publication unlinks the log that its receipt no longer pins,
+        // whatever its mode.
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644))?;
+        trust.publish_data(b"db", &full, None)?;
+        assert!(!log.exists());
+        trust.check_destinations(&append)?;
+        trust.publish_data(b"db", &full, None)
     }
 
     #[test]

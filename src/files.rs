@@ -622,6 +622,17 @@ impl Root {
         flush(&file, Durability::Ordered)
     }
 
+    /// Unlinks a file that no receipt pins any more, if present. A link is
+    /// removed, never followed.
+    pub fn discard(&self, path: &str) -> Result<()> {
+        self.verify()?;
+        let (parent, name) = self.parent(path, false)?;
+        match sys::unlinkat(parent, name.as_str(), AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     fn check_database_file(file: &File) -> Result<Stamp> {
         let m = sys::fstat(file)?;
         ensure!(
