@@ -246,12 +246,13 @@ The smoke test builds both distributions under `target/` and checks the initial 
 python3 packaging/check.py --codex
 ```
 
-The default bundle test extracts the archive and starts the server using the manifest settings. For [official MCPB](https://github.com/modelcontextprotocol/mcpb/blob/main/MANIFEST.md) extraction and schema validation as well, install the optional test CLI under the ignored build directory.
+The default bundle test extracts the archive and starts the server using the manifest settings. For [official MCPB](https://github.com/modelcontextprotocol/mcpb/blob/main/MANIFEST.md) extraction and schema validation as well, install the pinned test clients from `tests/tools/package-lock.json`. They go to the ignored `tests/tools/node_modules/`, and no install script runs.
 
 ```sh
-npm --cache "$PWD/target/npm-cache" install --prefix target/package-check \
-  --no-save --ignore-scripts --no-audit --no-fund @anthropic-ai/mcpb@2.1.2
-python3 packaging/check.py --codex --mcpb target/package-check/node_modules/.bin/mcpb
+npm --cache "$PWD/target/npm-cache" ci --prefix tests/tools --ignore-scripts --no-audit --no-fund
+python3 packaging/check.py --codex --mcpb tests/tools/node_modules/.bin/mcpb
 ```
 
 Omit `--codex` to test only the Claude bundle. The checks cover the Codex CLI and app-server protocol and the Claude extension payload. They do not automate native dialogs, test enterprise policies or exercise a model's wording of consent.
+
+`python3 tests/run.py` runs this check with every other one and uses the pinned clients when they are installed. See [engineering verification](VERIFICATION.md#reproducing-the-checks).

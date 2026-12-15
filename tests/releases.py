@@ -2,6 +2,7 @@
 """Check that every file states the release it belongs to, and the release commands on clones."""
 
 import difflib
+import importlib.util
 import json
 from pathlib import Path
 import re
@@ -116,6 +117,35 @@ class Releases(Scratch):
             with self.assertRaisesRegex(ValueError, "must declare version " + re.escape(package.version())):
                 package.package(ROOT / "target", self.scratch / "dist")
         self.assertFalse((self.scratch / "dist").exists())
+
+    def test_runner_classifies_every_test_file(self):
+        spec = importlib.util.spec_from_file_location("grai_test_runner", ROOT / "tests/run.py")
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        modules, problems = runner.classify()
+        self.assertEqual(problems, [])
+        files = {path.relative_to(ROOT).as_posix() for path in (ROOT / "tests").rglob("*.py")
+                 if "node_modules" not in path.parts and "__pycache__" not in path.parts}
+        scripts = {script.arguments[0] for script in runner.SCRIPTS}
+        modules = {path.relative_to(ROOT).as_posix() for path in modules}
+        self.assertEqual(modules | (scripts & files) | (runner.MANUAL & files), files)
+        self.assertTrue(scripts <= files and not modules & scripts)
+        self.assertIn("tests/release_corpus.py", modules)
+        self.assertIn("tests/fixtures/generate.py", runner.MANUAL)
+        self.assertEqual({script.name: script.extended for script in runner.SCRIPTS}, {
+            "navigation": False, "corpus": False, "branches": False, "worker-speed": True, "scale": True,
+            "scale-3001": True, "branches-3000": True, "scale-saves": True})
+        saves, = [script for script in runner.SCRIPTS if script.name == "scale-saves"]
+        self.assertEqual(saves.arguments, ("tests/scale.py", "--files", "3001", "--saves", "20"))
+        for reason in runner.ENVIRONMENT_SKIPS:
+            self.assertIn(reason, (ROOT / "tests/behavior.py").read_text(encoding="utf-8"))
+        stray = self.scratch / "tests"
+        stray.mkdir()
+        (stray / "measure.py").write_text("print(1)\n", encoding="utf-8")
+        with patch.object(runner, "ROOT", self.scratch), patch.object(runner, "TESTS", stray):
+            self.assertEqual(runner.classify(), ([], [
+                "tests/measure.py has no unittest cases and is not a registered script. "
+                "Add it to SCRIPTS or MANUAL in tests/run.py."]))
 
 
 class ReleaseHistory(Scratch):

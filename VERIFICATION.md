@@ -18,39 +18,23 @@ Use this build to locate declarations, inspect references, follow small call cha
 Run from the GRAI repository root. The corpus check copies this checkout's Java implementation and test sources into a disposable project. It needs no Git history or external source repository. The synthetic tests generate their own projects. All integration tests use isolated homes and workspaces under `target/`.
 
 ```sh
-./build.sh
-python3 tests/commands.py
-python3 tests/quick.py
-python3 tests/progress.py
-node --test tests/progress-widget.mjs
-python3 tests/git_storage.py
-python3 tests/release_corpus.py
-python3 tests/enrichment.py
-python3 tests/file_workers.py
-python3 tests/query_cache.py
-python3 tests/direct.py
-python3 tests/pool.py
-python3 tests/worker_speed.py
-python3 tests/behavior.py
-python3 tests/multi.py
-python3 tests/staged.py
-python3 tests/scip.py
-python3 tests/eval.py
-python3 tests/navigation.py
-python3 tests/updates.py
-python3 tests/sessions.py
-python3 tests/installation.py
-python3 tests/workspace.py
-python3 tests/host_roots.py
-python3 tests/corpus.py
-python3 tests/scale.py
-python3 tests/scale.py --files 3001
-python3 tests/branches.py
-python3 tests/branches.py --files 3000
-python3 packaging/check.py --codex
+npm --cache "$PWD/target/npm-cache" ci --prefix tests/tools --ignore-scripts --no-audit --no-fund
+python3 tests/run.py --all
 ```
 
-[INSTALL.md](INSTALL.md) gives the additional MCPB validator command. With rustfmt and Clippy installed, run `cargo fmt --check` and `cargo clippy --release --all-targets --locked -- -D warnings` from the repository root. The build already runs Maven tests and Cargo release tests. The Maven tests include `BindingAccuracyTest`, which compiles GRAI's own sources with javac and compares every call, constructor call and method reference with GRAI's target. No target project compilation or cloud model request enters the measurements.
+The first command installs the pinned Codex and MCPB clients from `tests/tools/package-lock.json` into the ignored `tests/tools/node_modules/`. Without them the runner skips the checks that need them and lists each skip. `tests/run.py` checks the format with rustfmt and runs `./build.sh`: the Maven and Cargo release tests, then both packages. A failed build stops the run. It then runs Clippy with warnings as errors, every unittest module under `tests/`, the progress widget test with Node.js, the `navigation`, `corpus` and `branches` scripts and the package check with every test client it finds. `--all` adds `worker-speed`, `scale`, `scale-3001`, `branches-3000` and `scale-saves`, which saves 20 times in 3,001 files. Name suites to run only those after the build, for example `python3 tests/run.py releases installation`. `--no-build` reuses a build that is newer than every build input. `--jobs N` runs the suites after Clippy in parallel. Each suite logs to `target/test-reports/`. `--strict` fails on any skip that the runner does not list as machine-dependent, which today is only the behavior controls calibrated for one local model, and refuses `--no-build`. The run prints a table of suites and every skipped test with its reason, and writes `target/test-report.json`. A new unittest module joins the run by itself. Register a new assert script or manual helper in `tests/run.py`, which refuses a test file it cannot classify.
+
+The Maven tests include `BindingAccuracyTest`, which compiles GRAI's own sources with javac and compares every call, constructor call and method reference with GRAI's target. No target project compilation or cloud model request enters the measurements.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push to main, on every pull request, weekly and on request. It reads the repository without credentials, uses no secrets and pins every action by commit.
+
+- **Checks on macOS** (macos-15, arm64) install Temurin JDK 21 and register it with `java_home`, Rust 1.100.1 with rustfmt and Clippy, Python 3.10, the documented floor, Node.js 22 and the pinned test clients. They run `python3 -B tests/run.py --strict`, and the weekly run adds `--all`. The step points `CARGO_TARGET_DIR` elsewhere and sets `CARGO_BUILD_TARGET`, so every run also shows that `build.sh` builds into `target/` and packages the binary Cargo built. The job keeps `target/test-report.json` and uploads no package.
+- **Rust 1.91** runs `cargo check --locked --all-targets` with the `rust-version` floor.
+- **Dependency policy** runs cargo-deny with `deny.toml`: RustSec advisories, yanked crates, licenses, wildcard requirements and crate sources.
+
+Coverage is macOS arm64 only. Dependabot proposes weekly updates for Cargo, Maven, the pinned actions and the test clients, with minor and patch updates grouped. `.mvn/maven.config` makes Maven refuse an artifact whose repository checksum does not match, and `pom.xml` pins every plugin the package build runs.
 
 ## Releases
 
@@ -98,6 +82,12 @@ Release and pin commits must reach main with their commit IDs: push them directl
 - `descriptions.tests` and `descriptions.bodyless` choose the offered declarations outside the approval digest. The enrichment check turns test declarations off and on per request, keeps the snapshot, the graph and the card byte for byte, reports `opted_out` beside `pending`, lets `ids` and `symbol` bypass the switches and refuses a non-boolean switch or flag with exit code 2. A unit test fixes eligibility and the offered declarations for every combination, and the widget check shows the opted-out count. An overriding request offers its tasks while its reply and `index_status` keep the configured counts, and a unit test keeps this note and the enrich skill's switch steps in the docs. A watching session renews the stored status hint after a switch edit, so later status reads stop decoding the store, and the progress check reads a nonzero `opted_out` in the local page
 - Writing rules travel once per worker chain. The file-worker and pool checks expect them on a head's first read and with `rules: true` only. The file-worker check also expects them on a `released` or `already_saved` receipt that answers a head's first read with `next_assignment`, not on the next file's reads, and on a finished chain's receipts only with `rules: true`. Setup instructions omit the worker protocol, which both prompts and every dispatch reply that assigns work carry. The direct check keeps them under 3,000 characters for one project and under 3,100 for the packaged multi-project server. A fixed server keeps the full-batch sentence
 - Every analysis and refresh result reports `estimate`. The enrichment check compares it with the pending count, the command check fixes the formula in `grai index` and `grai estimate`, and a unit test counts each file once. The file-worker checks stop the first run at 100 declarations, report `budget_left` beside `worker_run.released`, answer `approval_required` with a fresh estimate and change nothing, accept one `budget` after it, refuse one at other times, let `run_in_progress` take precedence, and count legacy pages against the same allowance until a new selection restores it. A unit test keeps the approval dialog's whole-file disclosure in README and INSTALL. The `approval_required` text counts cancelled and released work without pointing at `worker_run`, which `end_batch` removes
+- `tests/run.py` runs every check in one command, lists every skip with its reason and writes `target/test-report.json`. `--strict` fails on a skip the runner does not list as machine-dependent. `tests/releases.py` checks that the runner classifies every test file
+- CI runs the strict runner on macOS arm64 on every push and pull request, checks Rust 1.91 and the dependency policy in `deny.toml`, and pins every action by commit. The workflow has not run on GitHub yet
+- `build.sh` builds into `target/` whatever `CARGO_TARGET_DIR` or `build.target` say, copies the executable Cargo reports and checks its version. A build with `CARGO_TARGET_DIR` elsewhere and `CARGO_BUILD_TARGET` set packaged the binary Cargo built, and every CI run repeats that
+- `release.py` bumps the version lines, pins a release after a clean-clone build, writes the release corpus, runs the strict checks and tags the release without pushing. `tests/releases.py` checks the version and installer lines and every pin, and runs the three commands on temporary clones. The corpus generator chooses a profile per release
+- Packaging refuses a manifest that declares another version than `Cargo.toml`. The upgrade checks cover every earlier pin from 0.3.1, now including 0.3.6, and count the tools from the installer's list
+- Maven refuses mismatched repository checksums and runs maven-resources-plugin 3.3.1. The pinned test clients install with `npm ci` and no install scripts
 
 ## Merge-friendly cards in 0.3.7
 
