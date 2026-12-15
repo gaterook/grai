@@ -97,7 +97,7 @@ def check_packaging(base, claude):
     config = json.loads((plugin / ".mcp.json").read_text(encoding="utf-8"))
     assert config["mcpServers"]["grai"]["args"] == ARGS
     assert str(base) not in json.dumps(config) and str(ROOT) not in json.dumps(config)
-    assert json.loads((plugin / ".codex-plugin/plugin.json").read_text())["version"] == "0.3.7"
+    assert json.loads((plugin / ".codex-plugin/plugin.json").read_text())["version"] == package.version()
     assert {p.name for p in (plugin / "server").iterdir()} == {"grai", "grai.jar"}
     check_claude_code_package(output)
     check_rendered(output)
@@ -128,7 +128,7 @@ def check_claude_code_package(output):
         assert set(archive.namelist()) == {"grai-claude-code/" + name for name in files}
         assert archive.getinfo("grai-claude-code/plugins/grai/server/grai").external_attr >> 16 & 0o777 == 0o755
     assert (plugin / "server/grai").stat().st_mode & 0o777 == 0o755
-    version = json.loads((output / "codex/plugins/grai/.codex-plugin/plugin.json").read_text())["version"]
+    version = package.version()
     manifest = json.loads((plugin / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
     assert (manifest["name"], manifest["version"]) == ("grai", version), manifest
     catalog = json.loads((market / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
@@ -383,7 +383,7 @@ def check_claude(base, env, mcpb, project, other):
         run([mcpb, "unpack", bundle, root], base, env)
         run([mcpb, "validate", root / "manifest.json"], base, env)
     manifest = json.loads((root / "manifest.json").read_text())
-    assert manifest["version"] == "0.3.7" and not manifest.get("user_config")
+    assert manifest["version"] == package.version() and not manifest.get("user_config")
     conf = manifest["server"]["mcp_config"]
     assert conf["command"] == "${__dirname}/server/grai"
     assert conf["args"] == ARGS

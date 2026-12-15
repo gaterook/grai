@@ -27,6 +27,36 @@ HOSTS = {
                     "host": "claude"},
 }
 PLACEHOLDER = re.compile(r"\{\{([a-z]+)\}\}")
+# Package manifests under TEMPLATES and the JSON keys that hold their version.
+MANIFESTS = {
+    "claude/manifest.json": ("version",),
+    "codex/.codex-plugin/plugin.json": ("version",),
+    "claude-code/.claude-plugin/plugin.json": ("version",),
+    "claude-code/marketplace.json": ("plugins", 0, "version"),
+}
+
+
+def version() -> str:
+    """The release version that Cargo.toml declares for the package."""
+    found = re.search(r'^version = "(.*)"$', (ROOT / "Cargo.toml").read_text(encoding="utf-8"), re.M)
+    if not found:
+        raise ValueError("Cargo.toml declares no package version")
+    return found[1]
+
+
+def check_manifests() -> None:
+    """Refuse a half-bumped release before packaging it."""
+    expected = version()
+    for name, keys in MANIFESTS.items():
+        path = TEMPLATES / name
+        value = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            for key in keys:
+                value = value[key]
+        except (KeyError, IndexError, TypeError):
+            value = None
+        if value != expected:
+            raise ValueError(f"{path} must declare version {expected}")
 
 
 class Renderer:
@@ -169,6 +199,7 @@ def replace_folder(stage: Path, name: str, target: Path) -> None:
 
 
 def package(runtime: Path, output: Path) -> None:
+    check_manifests()
     if runtime.is_symlink() or output.is_symlink():
         raise ValueError("Build and output folders must be local directories")
     for name in RUNTIME:

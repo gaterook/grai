@@ -50,6 +50,10 @@
           </configuration>
         </execution></executions>
       </plugin>
+      <plugin>
+        <!-- Maven 3.8 would otherwise bind resources 2.6 to package. -->
+        <groupId>org.apache.maven.plugins</groupId><artifactId>maven-resources-plugin</artifactId><version>3.3.1</version>
+      </plugin>
     </plugins>
   </build>
 </project>

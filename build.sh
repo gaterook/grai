@@ -24,6 +24,9 @@ for tool in cargo mvn python3; do
 done
 mkdir -p target/tmp
 export TMPDIR="$root/target/tmp"
+# Packages, tests and the path remapping below expect target/. Build there even
+# when Cargo is configured to use another directory.
+export CARGO_TARGET_DIR="$root/target"
 # Keep private paths out of Rust diagnostics compiled into the desktop binary.
 export CARGO_ENCODED_RUSTFLAGS="$(python3 - "$root" <<'PY'
 import os, shlex, sys
@@ -36,7 +39,28 @@ PY
 )"
 mvn -B -q package
 cargo test --release --locked
-cargo build --release --locked
-cp target/release/grai target/grai.next
+# Copy the executable Cargo built. With a build target it lies under target/<triple>/.
+binary="$(cargo build --release --locked --message-format=json-render-diagnostics | python3 -c '
+import json, sys
+binary = ""
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except ValueError:
+        continue
+    if message.get("reason") == "compiler-artifact" and message.get("target", {}).get("name") == "grai":
+        binary = message.get("executable") or binary
+print(binary)
+')"
+if [[ -z "$binary" || ! -x "$binary" ]]; then
+  echo "Cargo reported no grai executable." >&2
+  exit 1
+fi
+cp "$binary" target/grai.next
 mv target/grai.next target/grai
+version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+if [[ "$(target/grai --version)" != "grai $version" ]]; then
+  echo "target/grai does not report version $version." >&2
+  exit 1
+fi
 python3 package.py

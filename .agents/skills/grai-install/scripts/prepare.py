@@ -15,6 +15,7 @@ import tempfile
 REPOSITORY = "https://github.com/gaterook/grai.git"
 REVISION = "ed1c498d420cc9920a1bd3205fa67b59301c614b"
 VERSION = "0.3.7"
+RUST = (1, 91)
 PREVIOUS_PINS = {
     "0.2.1": "c6151a33785838323507b9130765270e23573f11",
     "0.3.0": "3bfb3fed2cd1be25d916a917bcdedc348b8ae339",
@@ -55,7 +56,7 @@ def check_tools(build):
         missing = [x for x in ("git", "mvn", "cargo", "rustc", "cc", "python3") if not shutil.which(x)]
         require(not missing, "Missing build tools: " + ", ".join(missing))
         version = subprocess.check_output(["rustc", "--version"], text=True).split()[1]
-        require(tuple(map(int, version.split(".")[:2])) >= (1, 91), "Use Rust 1.91 or newer.")
+        require(tuple(map(int, version.split(".")[:2])) >= RUST, f"Use Rust {RUST[0]}.{RUST[1]} or newer.")
 
 
 def contents(root, *, package=False):

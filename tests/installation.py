@@ -24,6 +24,10 @@ with patch.object(sys, "dont_write_bytecode", True):
     spec.loader.exec_module(prepare)
 
 
+def release(version):
+    return tuple(map(int, version.split(".")))
+
+
 class Fixture(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="installation-")
@@ -190,7 +194,8 @@ class Installation(Fixture):
         report = self.invoke("--install", "cli", build=True)
         self.assertEqual(report["cli"], str(self.cli))
         self.assertTrue(report["cli_on_path"])
-        self.assertEqual(report["mcp_check"], dict(isolated=True, selected=False, tools=16, version=prepare.VERSION))
+        self.assertEqual(report["mcp_check"], dict(isolated=True, selected=False, tools=len(prepare.TOOLS),
+                                                  version=prepare.VERSION))
         self.assertNotIn("plugin", report)
         self.assertEqual(self.cli.readlink(), self.root / prepare.SERVER)
         before = self.cli.lstat().st_ino
@@ -252,9 +257,10 @@ class CodexInstallation(Fixture):
         self.unrelated = '[plugins."example@other"]\nenabled = false\n'
         self.config.write_text(self.unrelated)
 
-    def previous(self, version="0.3.6"):
+    def previous(self, version=None):
         # Simulate the old package metadata with a local test runtime. Never run
         # the prior executable or obtain a release from the network.
+        version = version or max(prepare.PREVIOUS_PINS, key=release)
         self.prepare_profile()
         old = self.root.parent / version
         shutil.copytree(self.root, old)
@@ -347,21 +353,6 @@ class CodexInstallation(Fixture):
         self.assertEqual(self.state(), (self.root / "codex", prepare.VERSION))
         self.assertEqual(json.loads((old / prepare.MCP).read_text()), prepare.codex_manifest(old))
 
-    def test_upgrade_from_031_preserves_the_original_server_path(self):
-        self.check_upgrade_path("0.3.1")
-
-    def test_upgrade_from_032_preserves_the_original_server_path(self):
-        self.check_upgrade_path("0.3.2")
-
-    def test_upgrade_from_033_preserves_the_original_server_path(self):
-        self.check_upgrade_path("0.3.3")
-
-    def test_upgrade_from_034_preserves_the_original_server_path(self):
-        self.check_upgrade_path("0.3.4")
-
-    def test_upgrade_from_035_preserves_the_original_server_path(self):
-        self.check_upgrade_path("0.3.5")
-
     def test_upgrade_rejects_a_redirected_managed_manifest(self):
         old = self.previous()
         config = old / prepare.MCP
@@ -438,7 +429,7 @@ class CodexInstallation(Fixture):
         self.invoke(build=True)
         result = subprocess.check_output([sys.executable, "-I", SCRIPT, "--install", "codex"],
                                          env=self.env, cwd=self.home, text=True, timeout=60)
-        self.assertEqual(json.loads(result)["mcp_check"]["tools"], 16)
+        self.assertEqual(json.loads(result)["mcp_check"]["tools"], len(prepare.TOOLS))
         self.assertEqual(self.state(), (self.root / "codex", prepare.VERSION))
         self.assertFalse(any(self.home.rglob(".grai")))
 
@@ -457,6 +448,20 @@ class CodexInstallation(Fixture):
                 self.assertEqual(self.state(), (old / "codex", old.name))
                 self.assertEqual(self.cli.readlink(), old / prepare.SERVER)
                 self.assertIn(self.unrelated, self.config.read_text())
+
+
+def upgrade_test(version):
+    def test(self):
+        self.check_upgrade_path(version)
+    return test
+
+
+# Every managed release since 0.3.1 binds its manifest to the original package.
+# A new pin adds its test without an edit here.
+for pinned in prepare.PREVIOUS_PINS:
+    if release(pinned) >= (0, 3, 1):
+        name = f"test_upgrade_from_{pinned.replace('.', '')}_preserves_the_original_server_path"
+        setattr(CodexInstallation, name, upgrade_test(pinned))
 
 
 if __name__ == "__main__":

@@ -302,4 +302,4 @@ Read full schemas via `tools/list`. To continue graph results, repeat the origin
 
 ## Validation
 
-See [local evaluation suites](EVALUATION.md) for reproducible controls and [engineering verification](VERIFICATION.md) for prior measurements and limitations. The agent control runs a scripted sequence of real tool calls. Measuring model quality, usage or savings requires a separate study.
+See [local evaluation suites](EVALUATION.md) for reproducible controls and [engineering verification](VERIFICATION.md) for prior measurements and limitations. `python3 tests/run.py --all` runs every check. CI runs `python3 tests/run.py --strict` on every push to main and every pull request, and adds `--all` weekly. The agent control runs a scripted sequence of real tool calls. Measuring model quality, usage or savings requires a separate study.

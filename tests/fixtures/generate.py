@@ -10,6 +10,14 @@ analyzes it with that build in an isolated home and describes fixed
 declarations through `describe --symbol` and `describe --submit`. It makes no
 model call and uses no network.
 
+The profile of the release decides which declarations it describes and how its
+CLI takes a description: the fields of the task page that the submission
+repeats, the host and the model. When the release reports a worker policy, the
+model is the example that policy gives for the host. A profile can describe
+single declarations with another host and model, and add the worker families
+they need to the isolated home's private ~/.grai/workers.json. `release.py pin`
+runs this script with the build of the release it pins.
+
 It writes tests/fixtures/X.Y.Z/: the Java sources under java/, the files Git
 shares under .grai/ in grai/, and manifest.json. The ignore and attribute files
 are stored without their leading dot, so they never apply inside this
@@ -46,7 +54,51 @@ DESCRIPTIONS = [
     ("shop.Basket#buy(shop.Order)", "Ignores a missing order and passes the rest to the order manager.",
      {"shop.OrderManager#addOrder(shop.Order)": "Hands the order to the configured manager."}),
 ]
+# From 0.3.8 descriptions may cite code symbols, which cards escape. 0.3.7 refused them.
+SYMBOLS = [
+    ("shop.Basket", "Passes each non-null `Order` to the `OrderManager` it was built with.", {}),
+    ("shop.Order", "Pairs a `sku` with a quantity that checkout refuses when it is <= 0.", {}),
+]
+# A private worker family for host `other`, which the built-in policy refuses.
+LOCAL_MINI = dict(host="other", name="Local Mini", pattern="^local-mini-(?P<major>[0-9]+)$", minimum="2",
+                  example="local-mini-2")
+# What the corpus of a release describes and how that release takes it. A
+# profile applies from its version until the next one. Add a profile when a
+# release changes the submit packet, the worker policy or what a card can hold,
+# so every pinned release can still regenerate its own corpus. An optional
+# `workers` entry {symbol: (host, model)} describes single declarations with
+# another host and model. An optional `families` entry lists the worker families
+# that the writer's private ~/.grai/workers.json adds for them.
+PROFILES = [
+    dict(since="0.3.7", texts=DESCRIPTIONS, page=("snapshot", "batch", "language"), host="codex",
+         model="gpt-6-luna"),
+    # From 0.3.8 a card may hold descriptions from host `other` and a model ID
+    # in a provider's form, which 0.3.7 refused.
+    dict(since="0.3.8", texts=DESCRIPTIONS + SYMBOLS, page=("snapshot", "batch", "language"), host="codex",
+         model="gpt-6-luna", families=[LOCAL_MINI],
+         workers={"shop.Basket": ("other", "local-mini-2"), "shop.Order": ("claude", "claude-haiku-5-5@20261001")}),
+]
 HIDDEN = {".gitignore": "gitignore", ".gitattributes": "gitattributes"}
+
+
+def release(version):
+    return tuple(map(int, version.split(".")))
+
+
+def profile(version):
+    """The newest profile that applies to the version."""
+    known = [entry for entry in PROFILES if release(entry["since"]) <= release(version)]
+    if not known:
+        raise SystemExit(f"No corpus profile covers GRAI {version}")
+    return max(known, key=lambda entry: release(entry["since"]))
+
+
+def worker(doctor, chosen):
+    """The host and model the release accepts: its policy's example for the host, or the profile's."""
+    for family in (doctor.get("worker_policy") or {}).get("families", []):
+        if family.get("host") == chosen["host"] and family.get("example"):
+            return chosen["host"], family["example"]
+    return chosen["host"], chosen["model"]
 
 
 def pinned(version):
@@ -89,8 +141,8 @@ class Build:
         return subprocess.check_output(command, cwd=project, env=self.env, text=True, timeout=60)
 
 
-def describe(build, project):
-    for symbol, summary, calls in DESCRIPTIONS:
+def describe(build, project, chosen, host, model):
+    for symbol, summary, calls in chosen["texts"]:
         page = build.run("--repo", project, "describe", "--symbol", symbol)
         task, = page["tasks"]
         listed = {link["target"]: link for link in task["links"]}
@@ -99,8 +151,9 @@ def describe(build, project):
         facts = [dict(text=summary, lines=[task["start_line"]])]
         facts += [dict(text=reason, sites=[listed[target]["site_id"]]) for target, reason in sorted(calls.items())]
         item = dict(id=task["id"], fingerprint=task["fingerprint"], purpose=None, unknown=[], facts=facts)
-        packet = dict(snapshot=page["snapshot"], batch=page["batch"], language=page["language"], items=[item],
-                      host="codex", model="gpt-6-luna", confirm=True)
+        packet = {key: page[key] for key in chosen["page"]}
+        worker_host, worker_model = chosen.get("workers", {}).get(symbol, (host, model))
+        packet.update(items=[item], host=worker_host, model=worker_model, confirm=True)
         if build.run("--repo", project, "describe", "--submit", packet=packet)["accepted"] != 1:
             raise SystemExit(f"The release did not accept the description of {symbol}")
 
@@ -118,27 +171,30 @@ def collect(build, project):
     return files
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
-    parser.add_argument("--grai", type=Path, required=True, help="directory with grai and grai.jar of the release")
-    parser.add_argument("--version", required=True, help="the release version, pinned in the installer")
-    options = parser.parse_args()
-    revision = pinned(options.version)
-    output = ROOT / "tests/fixtures" / options.version
+def generate(directory, version, revision, output, chosen):
+    """Write the corpus of the release in `directory` to `output` and return the number of files."""
     (ROOT / "target/tmp").mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="fixture-", dir=ROOT / "target/tmp") as scratch:
         scratch = Path(scratch).resolve()
-        build = Build(options.grai.resolve(), scratch)
+        build = Build(directory.resolve(), scratch)
+        if chosen.get("families"):
+            # The writer's own policy, private as GRAI requires.
+            policy = build.home / ".grai"
+            policy.mkdir(mode=0o700)
+            (policy / "workers.json").write_text(json.dumps(dict(version=1, families=chosen["families"])),
+                                                 encoding="utf-8")
+            (policy / "workers.json").chmod(0o600)
         doctor = build.run("doctor")
-        if not doctor["ok"] or doctor["version"] != options.version:
-            raise SystemExit(f"The release directory holds GRAI {doctor['version']}, not {options.version}")
+        if not doctor["ok"] or doctor["version"] != version:
+            raise SystemExit(f"The release directory holds GRAI {doctor['version']}, not {version}")
+        host, model = worker(doctor, chosen)
         project = scratch / "shop"
         shutil.copytree(EXAMPLE, project)
         build.git(project, "init", "-q", "-b", "main")
         build.git(project, "add", "-A")
         build.git(project, "commit", "-qm", "Shop sources")
         build.run("--repo", project, "analyze")
-        describe(build, project)
+        describe(build, project, chosen, host, model)
         report = build.run("--repo", project, "check")
         files = collect(build, project)
     trailer = files[".grai/src/src/main/java/shop/Checkout.java.grai"].decode().rstrip("\n").rsplit("\n", 1)[1]
@@ -155,12 +211,22 @@ def main():
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
     manifest = dict(
-        version=options.version, revision=revision, layout=trailer.removeprefix("<!-- ").split()[0],
+        version=version, revision=revision, layout=trailer.removeprefix("<!-- ").split()[0],
         enrichment={key: report["enrichment"][key] for key in ("completed", "links")},
-        texts=[dict(symbol=symbol, summary=summary, calls=calls) for symbol, summary, calls in DESCRIPTIONS],
+        texts=[dict(symbol=symbol, summary=summary, calls=calls) for symbol, summary, calls in chosen["texts"]],
         rewrites=rewrites)
     (output / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
-    print(f"Wrote {len(files)} files and the manifest to {output.relative_to(ROOT)}")
+    return len(files)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
+    parser.add_argument("--grai", type=Path, required=True, help="directory with grai and grai.jar of the release")
+    parser.add_argument("--version", required=True, help="the release version, pinned in the installer")
+    options = parser.parse_args()
+    output = ROOT / "tests/fixtures" / options.version
+    count = generate(options.grai, options.version, pinned(options.version), output, profile(options.version))
+    print(f"Wrote {count} files and the manifest to {output.relative_to(ROOT)}")
 
 
 if __name__ == "__main__":

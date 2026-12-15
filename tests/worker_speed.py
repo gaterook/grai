@@ -55,5 +55,7 @@ def run(workers, pooled):
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Run with Python assertions enabled")
     print(json.dumps({"model_latency": "simulated", "mcp_and_disk": "real",
                       "runs": [run(1, True), run(5, False), run(5, True)]}, indent=2))

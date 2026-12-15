@@ -18,40 +18,33 @@ Use this build to locate declarations, inspect references, follow small call cha
 Run from the GRAI repository root. The corpus check copies this checkout's Java implementation and test sources into a disposable project. It needs no Git history or external source repository. The synthetic tests generate their own projects. All integration tests use isolated homes and workspaces under `target/`.
 
 ```sh
-./build.sh
-python3 tests/commands.py
-python3 tests/quick.py
-python3 tests/progress.py
-node --test tests/progress-widget.mjs
-python3 tests/git_storage.py
-python3 tests/release_corpus.py
-python3 tests/enrichment.py
-python3 tests/file_workers.py
-python3 tests/query_cache.py
-python3 tests/direct.py
-python3 tests/pool.py
-python3 tests/worker_speed.py
-python3 tests/behavior.py
-python3 tests/multi.py
-python3 tests/staged.py
-python3 tests/scip.py
-python3 tests/eval.py
-python3 tests/navigation.py
-python3 tests/updates.py
-python3 tests/sessions.py
-python3 tests/installation.py
-python3 tests/workspace.py
-python3 tests/host_roots.py
-python3 tests/corpus.py
-python3 tests/scale.py
-python3 tests/scale.py --files 3001
-python3 tests/scale.py --files 3001 --saves 20
-python3 tests/branches.py
-python3 tests/branches.py --files 3000
-python3 packaging/check.py --codex --claude-code
+npm --cache "$PWD/target/npm-cache" ci --prefix tests/tools --ignore-scripts --no-audit --no-fund
+python3 tests/run.py --all
 ```
 
-[INSTALL.md](INSTALL.md) gives the additional MCPB validator command. With rustfmt and Clippy installed, run `cargo fmt --check` and `cargo clippy --release --all-targets --locked -- -D warnings` from the repository root. The build already runs Maven tests and Cargo release tests. The Maven tests include `BindingAccuracyTest`, which compiles GRAI's own sources with javac and compares every call, constructor call and method reference with GRAI's target. No target project compilation or cloud model request enters the measurements.
+The first command installs the pinned Codex and MCPB clients from `tests/tools/package-lock.json` into the ignored `tests/tools/node_modules/`. Without them the runner skips the checks that need them and lists each skip. `tests/run.py` checks the format with rustfmt and runs `./build.sh`: the Maven and Cargo release tests, then the packages. A failed build stops the run. It then runs Clippy with warnings as errors, every unittest module under `tests/`, the progress widget test with Node.js, the `navigation`, `corpus` and `branches` scripts and the package check with every test client it finds, including `claude plugin validate` when the `claude` CLI is on `PATH`. `--all` adds `worker-speed`, `scale`, `scale-3001`, `branches-3000` and `scale-saves`, which saves 20 times in 3,001 files. Name suites to run only those after the build, for example `python3 tests/run.py releases installation`. `--no-build` reuses a build that is newer than every build input. `--jobs N` runs the suites after Clippy in parallel. Each suite logs to `target/test-reports/`. `--strict` fails on any skip that the runner does not accept, and refuses `--no-build`. It accepts two: the behavior controls calibrated for one local model, and a missing Claude Code CLI, which the pinned clients do not include. The run prints a table of suites and every skipped test with its reason, and writes `target/test-report.json`. A new unittest module joins the run by itself. Register a new assert script or manual helper in `tests/run.py`, which refuses a test file it cannot classify.
+
+The Maven tests include `BindingAccuracyTest`, which compiles GRAI's own sources with javac and compares every call, constructor call and method reference with GRAI's target. No target project compilation or cloud model request enters the measurements.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push to main, on every pull request, weekly and on request. It reads the repository without credentials, uses no secrets and pins every action by commit.
+
+- **Checks on macOS** (macos-15, arm64) install Temurin JDK 21 and register it with `java_home`, Rust 1.100.1 with rustfmt and Clippy, Python 3.10, the documented floor, Node.js 22 and the pinned test clients. They run `python3 -B tests/run.py --strict`, and the weekly run adds `--all`. The step points `CARGO_TARGET_DIR` elsewhere and sets `CARGO_BUILD_TARGET`, so every run also shows that `build.sh` builds into `target/` and packages the binary Cargo built. The job keeps `target/test-report.json` and uploads no package.
+- **Rust 1.91** runs `cargo check --locked --all-targets` with the `rust-version` floor.
+- **Dependency policy** runs cargo-deny with `deny.toml`: RustSec advisories, yanked crates, licenses, wildcard requirements and crate sources.
+
+Coverage is macOS arm64 only. Dependabot proposes weekly updates for Cargo, Maven, the pinned actions and the test clients, with minor and patch updates grouped. `.mvn/maven.config` makes Maven refuse an artifact whose repository checksum does not match, and `pom.xml` pins every plugin the package build runs.
+
+## Releases
+
+`release.py` keeps the version and the installer pin consistent. It never pushes, publishes or uploads. Each command prints the push that publishes its result instead.
+
+1. `python3 release.py bump X.Y.Z` rewrites the version that `Cargo.toml`, `Cargo.lock`, `pom.xml`, the four package manifests, the progress page and the README state. Name the release in the VERIFICATION.md heading that still says unreleased, finish the notes and commit the release on main.
+2. Install the pinned test clients with `npm ci --prefix tests/tools --ignore-scripts --no-audit --no-fund`, then run `python3 release.py pin`. On a clean main it points the installer helper, INSTALL.md and the installer skill at HEAD and adds the previous pin to the upgrade list. It builds HEAD from a clean clone as guided installation does and checks the package receipt, the served tools against the installer's list and an isolated MCP start. With that build it writes the release's card corpus to `tests/fixtures/X.Y.Z/`. It commits the pin with the corpus, runs `python3 -B tests/run.py --all --strict` and tags the release commit `vX.Y.Z`. `--sign` signs the tag, `--message` replaces the commit message and `--no-checks` skips the test run. A failure before the commit undoes the pin. After a failed check the pin commit stays local and untagged, and `pin` on that commit resumes at the checks.
+3. `git push origin main vX.Y.Z` publishes both commits and the tag together. The release commit alone fails `tests/installation.py`, because its installer still pins the previous release.
+
+Release and pin commits must reach main with their commit IDs: push them directly or merge them with a merge commit, never squash or rebase them. A rewritten release commit leaves the installer pinned to a commit that is not on main, and every guided installation then fails at checkout. `python3 release.py tags` adds the missing annotated tags of pinned releases and refuses a tag that points elsewhere. `tests/releases.py` checks every version and installer line, the history of every pin, and the three commands on temporary clones. An install path in INSTALL.md that names the pinned release must match an installer line in `release.py`, so that `pin` rewrites it. The analysis profile IDs in `src/files.rs` are not version lines, and `release.py` never changes them.
 
 ## Branch switches and recovery after 0.3.7 (unreleased)
 
@@ -97,6 +90,12 @@ python3 packaging/check.py --codex --claude-code
 - `python3 tests/scale.py --files 3001 --saves 20` saves 20 groups of five declarations through `grai_submit` after the index and query timings, and reports save p50 and p95, the image size and the sizes of `descriptions.json` and `descriptions.log`. It asserts that `descriptions.json` stays byte for byte, that the log grows on every save and that the median of the last three saves takes at most 1.5 times the median of the first three. After 20 saves the image of 1,000 files shrank from 2,609,152 to 1,519,616 bytes and that of 3,001 files from 7,213,056 to 4,096,000. Each save used to rewrite all of `descriptions.json`, about 83 KB at the end. Now it appends a record of about 4.3 KB. Save timings depend on the machine and its load
 - The worker policy is data. `src/enrich/workers.json` allows GPT Luna 6 or newer for `codex` and Claude Haiku 5.5 or newer for `claude`, and only a private `~/.grai/workers.json` adds families, never a project's configuration. Dispatch, every save and CLI `describe --submit`, also with `--dry-run`, check it, and a refusal or an invalid file exits with code 2. Unit tests cover provider forms of allowed IDs, old, large, foreign and cross-host models, a Bedrock ARN, user families, 22 invalid files and the refusal text. The enrichment check saves a provider-form ID as reported, refuses host `other` until a user family allows it, and with a corrupt, group-writable or linked file refuses saves and dispatch while graph reads answer and `index_status.worker_policy` shows the error. It also imports a card of host `other` in a fresh home without that family, reports `worker_policy` while a selection is paused, accepts a user family whose pattern spells out a `-v1:0` suffix and keeps exit code 2 when the model ID or a family name contains a word such as `conflict` or `budget`. Unit tests accept the `global.` and `us-gov.` Bedrock prefixes. The direct check refuses host `other` before any reservation, and refuses a legacy batch while a direct run is in progress, so a worker sharing the session cannot save outside its assignment until the run ends
 - The six skills are shared templates under `packaging/skills/`, rendered strictly for each host. The rendered Codex skills changed only in the policy and worker safety lines and in the explore skill's `impact` sentence. A new Claude Code plugin adds the same skills and a `grai-worker` agent on Haiku limited to `grai_tasks` and `grai_submit`. `packaging/check.py` checks its marketplace, plugin and archive byte for byte, the agent's frontmatter, each host's wording and tool names, and starts the plugin's server as its `.mcp.json` declares. With `--claude-code` it runs `claude plugin validate --strict`, which passed with Claude Code 2.1.332. The installation check reports `claude_code_marketplace` and refuses a plugin `.mcp.json` that is not portable. Claude Code workers remain unverified end to end
+- `tests/run.py` runs every check in one command, lists every skip with its reason and writes `target/test-report.json`. `--strict` fails on a skip the runner does not accept. `tests/releases.py` checks that the runner classifies every test file, fails a strict run on an unlisted skip and every run on a failed suite, refuses outputs older than a build input under `--no-build` and writes the report. A run in which no suite ran, after an early interrupt or an empty selection, fails and still writes its report
+- CI runs the strict runner on macOS arm64 on every push to main and every pull request, adds the long scripts weekly, checks Rust 1.91 and the dependency policy in `deny.toml`, and pins every action by commit. The workflow has not run on GitHub yet
+- `build.sh` builds into `target/` whatever `CARGO_TARGET_DIR` or `build.target` say, copies the executable Cargo reports and checks its version. A build with `CARGO_TARGET_DIR` elsewhere and `CARGO_BUILD_TARGET` set packaged the binary Cargo built, and every CI run repeats that
+- `release.py` bumps the version lines, pins a release after a clean-clone build, writes the release corpus, runs the strict checks and tags the release without pushing. `tests/releases.py` checks the version and installer lines and every pin, reports a pin whose commit declares another version, a short or missing commit ID, a commit that main never reached, versions out of order and a Rust floor that differs from the installer's, and runs the three commands on temporary clones that leave the checkout's release tags behind. An install path that names the pinned release must be an installer line, so the next pin rewrites it. `tests/release_corpus.py` checks each release's corpus out in folders of its own, and two corpora side by side. The corpus generator chooses a profile per release. From 0.3.8 it adds two descriptions that cite code symbols, one from host `other` under a private worker family and one with the provider-form model ID `claude-haiku-5-5@20261001`. A scratch corpus that this build wrote with that profile imported all seven descriptions in a fresh home without the family, and held a damaged card of it alone
+- Packaging refuses a manifest that declares another version than `Cargo.toml`. The upgrade checks cover every earlier pin from 0.3.1, now including 0.3.6, and count the tools from the installer's list
+- Maven refuses mismatched repository checksums and runs maven-resources-plugin 3.3.1. The pinned test clients install with `npm ci` and no install scripts
 
 ## Merge-friendly cards in 0.3.7
 
