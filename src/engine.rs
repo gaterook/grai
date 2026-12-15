@@ -1016,7 +1016,7 @@ impl Engine {
         // A new image is hashed once. A batch borrows its bytes from the
         // in-memory database instead of copying them.
         let owned;
-        let shared;
+        let borrowed;
         let (current, old, watch, cards, db, db_hash, kept) = match publication {
             Publication::Index {
                 current,
@@ -1054,13 +1054,13 @@ impl Engine {
                 let db_hash = digest(&*bytes);
                 // This private copy is reusable only after the entire publication succeeds.
                 slot.clone_from(&db_hash);
-                shared = bytes;
+                borrowed = bytes;
                 (
                     current,
                     previous,
                     receipt.watch,
                     cards,
-                    &*shared,
+                    &*borrowed,
                     db_hash,
                     None,
                 )
