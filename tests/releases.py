@@ -376,26 +376,56 @@ class RunnerVerdicts(Scratch):
 
     def test_no_build_refuses_outputs_older_than_an_input(self):
         root = self.scratch / "checkout"
-        now = time.time()
 
-        def touch(name, age):
+        def write(name, text="input"):
+            # Every change lands after the outputs of the last build.
+            time.sleep(0.02)
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.touch()
-            os.utime(path, (now - age, now - age))
+            path.write_text(text, encoding="utf-8")
+            return path
 
-        for name in self.runner.OUTPUTS:
-            touch(name, 60)
-        touch("src/main.rs", 120)
-        # The package check is not a build input.
-        touch("packaging/check.py", 0)
+        def build():
+            time.sleep(0.02)
+            for name in self.runner.OUTPUTS:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).touch()
+
+        for name in ("src/main.rs", "src/old.rs", "build.sh", "packaging/skills/setup/SKILL.md"):
+            write(name)
+        write("packaging/check.py")
+        build()
         with patch.object(self.runner, "ROOT", root):
-            self.assertIsNone(self.runner.stale_build())
-            touch("src/main.rs", 0)
-            self.assertEqual(self.runner.stale_build(), "target/grai is older than src/main.rs")
-            touch("src/main.rs", 120)
+            stale = self.runner.stale_build
+            self.assertIsNone(stale())
+            write("src/main.rs", "edited")
+            self.assertEqual(stale(), "target/grai is older than src/main.rs")
+            build()
+            write("build.sh", "edited")
+            self.assertEqual(stale(), "target/grai is older than build.sh")
+            build()
+            # A copy that keeps an old modification time, as cp -p does.
+            copied = write("src/copied.rs")
+            os.utime(copied, (0, 0))
+            self.assertEqual(stale(), "target/grai is older than src/copied.rs")
+            build()
+            time.sleep(0.02)
+            (root / "src/old.rs").unlink()
+            self.assertEqual(stale(), "target/grai is older than src")
+            build()
+            time.sleep(0.02)
+            (root / "src/copied.rs").rename(root / "src/renamed.rs")
+            self.assertIn(stale(), {"target/grai is older than src", "target/grai is older than src/renamed.rs"})
+            build()
+            # The package check is not a build input, even after a safe write
+            # that renames a temporary file over it.
+            os.replace(write("packaging/check.py.tmp", "edited"), root / "packaging/check.py")
+            self.assertIsNone(stale())
+            write("packaging/skills/setup/SKILL.md", "edited")
+            self.assertEqual(stale(), "target/grai is older than packaging/skills/setup/SKILL.md")
+            build()
             (root / "dist/grai.mcpb").unlink()
-            self.assertEqual(self.runner.stale_build(), "dist/grai.mcpb is missing")
+            self.assertEqual(stale(), "dist/grai.mcpb is missing")
 
     def test_report_lists_each_suite_and_a_run_without_suites_fails(self):
         root = self.scratch / "checkout"
