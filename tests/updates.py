@@ -479,15 +479,57 @@ enum Size implements Named { SMALL }
             self.assertGreaterEqual(failure["failures"], 1)
             self.assertTrue(0 <= failure["retry_in_s"] <= 600, failure)
             self.assertLessEqual(failure["since"], time.time())
-            # Retries of the same input wait 5, then 10 seconds. A fixed
-            # five-second retry would fail a fourth time by now.
-            time.sleep(16)
-            failure = call("index_status")["watch_failure"]
-            self.assertTrue(2 <= failure["failures"] <= 3, failure)
+            # The pause before a retry of the same input doubles, and the
+            # watcher leaves that input alone until the pause ends. Each retry
+            # also waits for a second poll, so the gaps are about 7 and 12 s.
+            deadline = time.monotonic() + 20
+            while failure["failures"] < 2 and time.monotonic() < deadline:
+                time.sleep(0.2)
+                failure = call("index_status")["watch_failure"]
+            self.assertEqual(failure["failures"], 2, failure)
+            self.assertTrue(5 < failure["retry_in_s"] <= 10, failure)
+            time.sleep(failure["retry_in_s"] - 1.5)
+            self.assertEqual(call("index_status")["watch_failure"]["failures"], 2)
         self.source.write_text(text.replace("void buy", "void unblocked"))
         published("unblocked", 30)
         status = call("index_status")
         self.assertFalse(status["watch_error"])
+        self.assertNotIn("watch_failure", status)
+
+    def test_a_failed_refresh_ends_when_the_watcher_stops(self):
+        call, _ = self.server("--setup", "--watch")
+        self.assertTrue(call("grai_index", confirm=True)["watching"])
+
+        def status_until(check, seconds):
+            deadline = time.monotonic() + seconds
+            status = call("index_status")
+            while not check(status) and time.monotonic() < deadline:
+                time.sleep(0.2)
+                status = call("index_status")
+            self.assertTrue(check(status), status)
+            return status
+
+        def failures(status):
+            return status.get("watch_failure", {}).get("failures", 0)
+
+        with (self.project / ".grai/write.lock").open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.source.write_text(self.source.read_text().replace("void buy", "void blocked"))
+            status_until(lambda s: s["watch_error"], 20)
+            # New exclusions wait for approval. They are not a failure, and
+            # the earlier failure is not retried.
+            ignore = self.project / ".graiignore"
+            ignore.write_text("Unrelated.java\n")
+            status = status_until(lambda s: s["policy_changed"] and not s["watch_error"], 15)
+            self.assertNotIn("watch_failure", status)
+            ignore.unlink()
+            # Wait for a second failure: its 10-second pause outlasts the CLI
+            # index below, so the watcher cannot refresh first.
+            status_until(lambda s: failures(s) == 2, 30)
+        # A CLI index ends the watch grant. Nothing retries the failure then.
+        self.assertFalse(self.run_cli("index")["watching"])
+        status = status_until(lambda s: not s["watch_error"], 15)
+        self.assertFalse(status["watching"] or status["stale"])
         self.assertNotIn("watch_failure", status)
 
 

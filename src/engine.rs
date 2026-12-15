@@ -175,9 +175,11 @@ pub struct Engine {
     pub setup: bool,
     pub watch: bool,
     last_map_check: std::time::Instant,
-    /// The last failed automatic refresh, until a poll or an index succeeds.
+    /// The last failed automatic refresh, until a poll or an index succeeds or
+    /// the watcher stops refreshing this index.
     failure: Option<Failure>,
-    /// The input key of a source change waiting for a second poll.
+    /// The input key of a source change that the latest poll saw, waiting for
+    /// a second poll.
     settling: Option<String>,
     /// The latest map verdict. `None` means none yet and counts as current.
     maps: Option<MapCheck>,
@@ -395,7 +397,10 @@ impl Engine {
         let mut input = None;
         let result = self.watch_step(&mut input);
         if let Err(e) = &result {
-            if !e.is::<crate::files::PolicyChanged>() {
+            if e.is::<crate::files::PolicyChanged>() {
+                // The watcher waits for a new approval, so nothing retries.
+                self.failure = None;
+            } else {
                 self.fail(input, e);
             }
             self.settling = None;
@@ -405,13 +410,14 @@ impl Engine {
     }
 
     fn watch_step(&mut self, input: &mut Option<String>) -> Result<()> {
+        // Only the latest poll can keep a change waiting for a second poll.
+        let settling = self.settling.take();
         self.resume()?;
-        let Some(r) = self.trust.load()? else {
+        let Some(r) = self.trust.load()?.filter(|r| r.watch && self.covers(r)) else {
+            // Nothing retries a failure for an index this watcher no longer refreshes.
+            self.failure = None;
             return Ok(());
         };
-        if !r.watch || !self.covers(&r) {
-            return Ok(());
-        }
         let allowed = self.allowed(&r);
         let inputs = self.root.inputs(&allowed)?;
         // A pull can contain only descriptions. Bound map verification
@@ -436,15 +442,14 @@ impl Engine {
             || !source.as_ref().is_ok_and(|id| id == r.source());
         if !stale && self.maps.as_ref().is_none_or(|m| m.matched) {
             self.failure = None;
-            self.settling = None;
             return Ok(());
         }
         // Act on a source change only when a second poll sees the same input,
         // so a burst of saves or a checkout is analyzed once.
-        if stale && self.settling.replace(key.clone()).as_ref() != Some(&key) {
+        if stale && settling.as_ref() != Some(&key) {
+            self.settling = Some(key);
             return Ok(());
         }
-        self.settling = None;
         *input = Some(key);
         source?;
         self.index(false, false)?;
@@ -1408,5 +1413,77 @@ mod tests {
         let line = one_line(&long, 300);
         assert_eq!(line.chars().count(), 300);
         assert!(line.chars().all(|c| c == 'ä'));
+    }
+
+    #[test]
+    fn watcher_failures_back_off_and_end_with_the_watch() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let project = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        for dir in [&project, &home] {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        std::fs::write(project.path().join("A.java"), "class A {}")?;
+        let mut engine = Engine::new(project.path(), 1, true, true)?;
+        engine.trust = Trust::in_home(&engine.root, home.path())?;
+        let mut receipt = Receipt {
+            policy: engine.root.scan(&engine.pool)?.policy,
+            snapshot: "published".into(),
+            watch: true,
+            ..Receipt::default()
+        };
+        engine.trust.save(&receipt)?;
+        // Without its database the index is stale: a refresh waits for a second poll.
+        engine.poll()?;
+        assert_eq!(engine.pause(), SETTLE);
+        let input = engine.settling.take();
+        let blocked = anyhow::anyhow!("Indexing already in progress");
+        engine.fail(input.clone(), &blocked);
+        // The failed input is left alone until its pause ends.
+        engine.poll()?;
+        assert_eq!(engine.pause(), POLL);
+        engine.fail(input, &blocked);
+        let failure = engine.failure.as_ref().context("No failure")?;
+        let left = failure.retry.saturating_duration_since(Instant::now());
+        assert_eq!(failure.count, 2);
+        assert!(
+            left > Duration::from_secs(9) && left <= Duration::from_secs(10),
+            "{left:?}"
+        );
+        // When the watcher stops refreshing this index, nothing retries an
+        // earlier failure and a change no longer waits for a second poll.
+        let saved = home
+            .path()
+            .canonicalize()?
+            .join(format!(".grai/{}.json", engine.root.identity()?));
+        for end in [
+            "watch revoked",
+            "receipt removed",
+            "not approved",
+            "exclusions",
+        ] {
+            receipt.watch = true;
+            engine.trust.save(&receipt)?;
+            engine.approved = None;
+            engine.fail(Some("an earlier input".into()), &blocked);
+            engine.poll()?;
+            assert!(engine.failing() && engine.pause() == SETTLE, "{end}");
+            match end {
+                "watch revoked" => {
+                    receipt.watch = false;
+                    engine.trust.save(&receipt)?;
+                }
+                "receipt removed" => std::fs::remove_file(&saved)?,
+                "not approved" => engine.approved = Some(vec![]),
+                _ => std::fs::write(project.path().join(".graiignore"), "B.java\n")?,
+            }
+            let changed = engine
+                .poll()
+                .is_err_and(|e| e.is::<crate::files::PolicyChanged>());
+            assert_eq!(changed, end == "exclusions");
+            assert!(!engine.failing(), "{end}");
+            assert_eq!(engine.pause(), POLL, "{end}");
+        }
+        Ok(())
     }
 }

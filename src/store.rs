@@ -154,6 +154,19 @@ impl Trust {
         })
     }
 
+    /// Private state below `home` instead of the user's home directory.
+    #[cfg(test)]
+    pub(crate) fn in_home(root: &Root, home: &std::path::Path) -> Result<Self> {
+        let home = home.canonicalize()?;
+        let key = root.identity()?;
+        Ok(Self {
+            dir: home.join(".grai"),
+            name: format!("{key}.json"),
+            key,
+            legacy: home.join(".local/state/grai"),
+        })
+    }
+
     pub fn database_path(&self) -> PathBuf {
         self.dir.join("db").join(&self.key).join("index.db")
     }

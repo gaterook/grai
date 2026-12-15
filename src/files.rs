@@ -673,7 +673,7 @@ impl Root {
 
     /// The scan ID of `inputs`. A cache with matching stamps answers without
     /// reading, even after its text was released. A fresh read keeps text only
-    /// if the cache had it, so a watcher's poll never holds source text.
+    /// if the cache had it, so a watcher's poll never adds source text.
     pub(crate) fn source_id(
         &self,
         pool: &rayon::ThreadPool,
