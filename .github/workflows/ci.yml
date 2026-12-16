@@ -90,7 +90,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Rust 1.91
-        uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
+        uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.91.0
       - name: Check every target
         run: cargo check --locked --all-targets
 
