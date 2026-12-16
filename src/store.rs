@@ -250,7 +250,7 @@ impl Trust {
         Self::open_private(&self.dir)
     }
 
-    fn area(&self, create: bool) -> Result<Option<Root>> {
+    pub(crate) fn area(&self, create: bool) -> Result<Option<Root>> {
         self.private(&["db", self.key.as_str()], create)
     }
 

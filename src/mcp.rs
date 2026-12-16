@@ -239,7 +239,19 @@ fn tools(engine: &mut Session) -> Result<Vec<Value>> {
         tasks["annotations"]["idempotentHint"] = json!(false);
     }
     list.push(tasks);
+    list.push(tool(
+        crate::testplan::PLAN,
+        "Plan checks after edits using Java dependencies, observed coverage and private runner results. Refresh a stale index first. Supply a runner context digest to reuse passes. Run selected tests outside MCP. Deferred checks still need verification. Follow cursor until exhausted.",
+        crate::testplan::schema(false),
+        false,
+    ));
     if engine.setup {
+        list.push(tool(
+            crate::testplan::RECORD,
+            "Record actual runner outcomes for a current grai_test_plan. Repeat the same context, tests and inputs. Never infer a pass or input completeness. Use the returned plan_id for another batch. No project code runs.",
+            crate::testplan::schema(true),
+            true,
+        ));
         list.push(submit_tool(interactive));
         list.push(tool("grai_index","Only after explicit user approval. Build or update this project's local SQLite index and Markdown maps. In watch mode this enables ongoing local updates.",
             json!({"type":"object","properties":{"confirm":{"type":"boolean","enum":[true]}},"required":["confirm"],"additionalProperties":false}),true));
@@ -295,7 +307,12 @@ pub fn scoped_query(
 ) -> Result<Value> {
     if matches!(
         name,
-        "index_status" | "grai_index" | "grai_tasks" | "grai_submit"
+        "index_status"
+            | "grai_index"
+            | "grai_tasks"
+            | "grai_submit"
+            | crate::testplan::PLAN
+            | crate::testplan::RECORD
     ) {
         return engine.call(name, &args);
     }

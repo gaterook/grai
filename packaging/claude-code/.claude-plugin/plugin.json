@@ -1,6 +1,6 @@
 {
   "name": "grai",
-  "version": "0.3.7",
+  "version": "0.4.0",
   "description": "Analyze a Java project from Claude Code, follow call paths and describe pending code with a Haiku worker limited to two GRAI tools.",
   "author": {
     "name": "GRAI"

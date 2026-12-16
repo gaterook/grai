@@ -29,8 +29,10 @@ PREVIOUS_PINS = {
 MARKET = "grai-local"
 PLUGIN = "grai@grai-local"
 ARGS = ["serve", "--interactive", "--multi", "--threads", "5", "--setup", "--watch"]
+TEST_TOOLS = {"grai_test_plan", "grai_test_record"}
 TOOLS = {"index_status", "grai_projects", "grai_analyze", "grai_close", "grai_index", "grai_tasks",
-         "grai_submit", "get_symbol", "get_calls", "get_hierarchy", "outline", "get_source", "find_path", "impact", "search", "locate"}
+         "grai_submit", "get_symbol", "get_calls", "get_hierarchy", "outline", "get_source", "find_path",
+         "impact", "search", "locate"} | TEST_TOOLS
 RECEIPT = ".grai-build.json"
 SERVER = Path("codex/plugins/grai/server/grai")
 MCP = Path("codex/plugins/grai/.mcp.json")
@@ -145,7 +147,7 @@ def build(destination):
         dist.rename(destination)
 
 
-def probe(binary):
+def probe(binary, *, expected=TOOLS):
     """Check an isolated process. No host chat, model, project selection or persistent state."""
     with tempfile.TemporaryDirectory(prefix="grai-idle-", dir=os.environ.get("TMPDIR")) as tmp:
         env = dict(PATH="/usr/bin:/bin", LANG="en_US.UTF-8", HOME=tmp, TMPDIR=tmp)
@@ -170,7 +172,7 @@ def probe(binary):
         server = info.get("serverInfo", {})
         require(server.get("name") == "grai" and server.get("version") == VERSION, "Wrong MCP version")
         names = [tool.get("name") for tool in catalog.get("tools", [])]
-        require(len(names) == len(TOOLS) and set(names) == TOOLS, "Unexpected MCP tool inventory")
+        require(len(names) == len(expected) and set(names) == expected, "Unexpected MCP tool inventory")
         tasks = next(t for t in catalog["tools"] if t["name"] == "grai_tasks")
         props = tasks.get("inputSchema", {}).get("properties", {})
         require("file" in props.get("group_by", {}).get("enum", []) and "part" in props,
@@ -308,7 +310,10 @@ def install(home, root, client, upgrade):
     if previous is not None and previous != binary:
         prior_version(home, previous, SERVER)
         require(upgrade, "Existing GRAI CLI. Use --upgrade only for an explicitly requested upgrade")
-    check = probe(binary)
+    # The original 0.3.7 package predates both the Claude Code marketplace
+    # and test planning. A development package can share its version string.
+    original = VERSION == "0.3.7" and not (root / CLAUDE_CODE).is_dir()
+    check = probe(binary, expected=TOOLS - TEST_TOOLS if original else TOOLS)
     codex = Codex(home) if client == "codex" else None
     if codex:
         before = codex.state()

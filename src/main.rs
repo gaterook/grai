@@ -15,6 +15,7 @@ mod session;
 mod source;
 mod staged;
 mod store;
+mod testplan;
 mod worker;
 mod workspace;
 
@@ -185,10 +186,23 @@ enum Action {
         #[arg(default_value = "{}")]
         arguments: String,
     },
+    /// Plan tests or record runner results using the MCP JSON contract on stdin.
+    Test {
+        #[command(subcommand)]
+        action: TestAction,
+    },
     /// Index now and keep the mirror updated while the process runs.
     Watch,
     /// Revoke the stored watch approval. Connected servers stop automatic refreshes until a new approved selection.
     Unwatch,
+}
+
+#[derive(Subcommand)]
+enum TestAction {
+    /// Read a JSON plan request from stdin. An empty input previews Java test sources.
+    Plan,
+    /// Read a confirmed JSON result batch from stdin. Never executes project code.
+    Record,
 }
 
 fn run() -> Result<()> {
@@ -294,7 +308,12 @@ fn run() -> Result<()> {
     }
     let setup = matches!(
         cli.command,
-        Action::Serve { setup: true, .. } | Action::Watch | Action::Describe { submit: true, .. }
+        Action::Serve { setup: true, .. }
+            | Action::Watch
+            | Action::Describe { submit: true, .. }
+            | Action::Test {
+                action: TestAction::Record
+            }
     );
     let watch = matches!(
         cli.command,
@@ -418,6 +437,24 @@ fn run() -> Result<()> {
         | Action::Locate { .. }
         | Action::Mcp { .. } => unreachable!(),
         Action::Check => e.status(true)?,
+        Action::Test { action } => {
+            use std::io::IsTerminal;
+            let mut bytes = Vec::new();
+            if !std::io::stdin().is_terminal() {
+                std::io::stdin().take(131073).read_to_end(&mut bytes)?;
+            }
+            ensure!(bytes.len() <= 131072, "Test request exceeds 128 KiB");
+            let args = if bytes.iter().all(u8::is_ascii_whitespace) {
+                json!({})
+            } else {
+                mcp::parse(&bytes)?
+            };
+            let tool = match action {
+                TestAction::Plan => testplan::PLAN,
+                TestAction::Record => testplan::RECORD,
+            };
+            e.call(tool, &args)?
+        }
         Action::Query { tool, arguments } => {
             mcp::query(&mut e, &tool, mcp::parse(arguments.as_bytes())?)?
         }

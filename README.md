@@ -1,6 +1,6 @@
 # GRAI for Java
 
-GRAI 0.3.7 helps Codex and Claude find Java declarations, trace callers and identify tests worth running. The **Rust MCP server** handles selection, storage, local behavior and full-text search, description jobs and validation. A local Java worker parses sources, resolves references and answers graph queries. Keep a JDK installed for navigation as well as indexing. It stores a searchable graph under `~/.grai/db/` and Markdown maps in `.grai/src/`. Your signed-in assistant can add descriptions with source references. GRAI needs no separate account or model API key.
+GRAI 0.4.0 helps Codex and Claude find Java declarations, trace callers and identify tests worth running. The **Rust MCP server** handles selection, storage, local behavior and full-text search, description jobs and validation. A local Java worker parses sources, resolves references and answers graph queries. Keep a JDK installed for navigation as well as indexing. It stores a searchable graph under `~/.grai/db/` and Markdown maps in `.grai/src/`. Your signed-in assistant can add descriptions with source references. GRAI needs no separate account or model API key.
 
 ## Install
 
@@ -51,7 +51,7 @@ Each host gets the same graph tools. Descriptions depend on what the host lets G
 | Codex | Plugin | `$grai:analyze`, `$grai:locate` and the other `$grai:` skills | Native small-model workers through `$grai:enrich` | Isolated app-server checks and one Luna worker through a test adapter |
 | Claude Code | Plugin | `/grai:analyze`, `/grai:locate` and the other `/grai:` skills | `grai-worker` agents on Haiku, limited to `grai_tasks` and `grai_submit`, through `/grai:enrich` | Package checks only, not end to end |
 | Claude Desktop | MCPB extension | Ask for `grai_analyze`, `locate` and the graph tools | In the chat only when its model is allowed. No workers | Bundle checks only, not in the app |
-| Cursor and other MCP clients | Stdio entry | All 16 tools | Only after you add a family for host `other` | Unverified |
+| Cursor and other MCP clients | Stdio entry | All 18 tools | Only after you add a family for host `other` | Unverified |
 
 ## First analysis
 
@@ -116,6 +116,12 @@ On a Mac with an installed sentence model for the description language, GRAI com
 
 After upgrading an older checkout, run `grai sync` once from the repository root. Approved writes build or reuse the local vector cache by text, language and model revision. This requires no new AI descriptions for unchanged evidence. Reads never generate missing document vectors. The private SQLite file holds up to 96 MiB of quantized vector data. No vectors enter Git. GRAI requests no model downloads. If a model is missing, the project sets `search: {vectors: false}` in `.grai/config.yaml`, or coverage is partial, matching by description text and paraphrases remains available. Check `freshness.vectors`, `coverage.vector_passages` and `coverage.passages` in a behavior result.
 
+## Choose tests after a change
+
+The [test selection guide](TEST_SELECTION.md) covers the MCP workflow and examples for Maven and GRAI's own Python tests. After upgrading to 0.4.0, reconnect the client and check `tools/list` for `grai_test_plan` and `grai_test_record`.
+
+Refresh the index, then use `grai_test_plan` to combine Java dependencies with inputs seen in previous runs. Supply a runner fingerprint to reuse successful results. The assistant should run the selected tests outside MCP and report the outcomes with `grai_test_record`. A deferred test remains unverified. Keep the full integration checks.
+
 ## Try the CLI on the shop example
 
 Run these commands from the GRAI checkout. They index the example locally and preview pending description tasks.
@@ -130,6 +136,7 @@ server="$PWD/target/grai"
 "$server" --repo "$project" query get_calls '{"symbol":"reserve","direction":"in"}'
 "$server" --repo "$project" query find_path '{"from":"shop.Basket#buy(shop.Order)","to":"reserve","expand_dispatch":true}'
 "$server" --repo "$project" query impact '{"symbol":"reserve","max_tokens":8000}'
+"$server" --repo "$project" test plan </dev/null
 "$server" --repo "$project" describe --limit 5
 "$server" --repo "$project" check
 ```
@@ -160,6 +167,8 @@ Use `grai --repo /absolute/project COMMAND` or run a project command in the inte
 | `export --markdown` | Recreate missing maps from a current verified graph. Held cards and their evidence stay untouched. |
 | `rebuild` | Reanalyze locally, dropping the previous graph and imported bindings. Revalidate descriptions present in source maps. Preserve local edits before recovery. |
 | `query TOOL 'JSON'` | Run a local read-only query using the tool arguments below. |
+| `test plan` | Read a JSON request from stdin. Empty input previews indexed Java test sources. |
+| `test record` | Read a confirmed [result batch](TEST_SELECTION.md) from stdin. Only the external runner executes tests. |
 | `serve` | Start a stdio MCP server with a fixed absolute `--repo` or interactive selection. |
 | `eval SUITE` | Run an isolated Java control for `graph`, `markdown`, `describe`, `search`, `agent` or `security`. |
 
@@ -181,6 +190,7 @@ After a merge or checkout, run `grai sync` to refresh immediately. It keeps the 
 | Private user path | Purpose |
 | --- | --- |
 | `~/.grai/db/<id>/index.db` | SQLite graph, private sentence vectors, lexical FTS5 index, descriptions and at most one previous graph. |
+| `~/.grai/db/<id>/test-results-v1.json` | Private test IDs, outcomes, durations, observed input paths and fingerprints for this checkout. |
 | `~/.grai/db/<id>/descriptions.json` | Verified description recovery data with source-relative evidence. |
 | `~/.grai/db/<id>/descriptions.log` | Hash-chained description records saved since the last full publication. |
 | `~/.grai/db/<id>/pool.json` | Up to 20,000 descriptions whose code left the current snapshot, keyed by that code's fingerprint. |
@@ -265,7 +275,7 @@ Project settings cannot grant write access, enable build execution or authorize 
 
 ## MCP contract
 
-The Codex and Claude Code plugins and the Claude Desktop extension start `grai serve --interactive --multi --threads 5 --setup --watch`, equivalent to `grai mcp`. They expose **16 tools** plus the `grai_analyze` and `grai_enrich` prompts. The first connection starts with no project. Closing the client stops the server and its watchers.
+The Codex and Claude Code plugins and the Claude Desktop extension start `grai serve --interactive --multi --threads 5 --setup --watch`, equivalent to `grai mcp`. They expose **18 tools** plus the `grai_analyze` and `grai_enrich` prompts. The first connection starts with no project. Closing the client stops the server and its watchers.
 
 Use `grai_projects` to see up to five approved projects. Each project has its own database, maps, queue, watch permission and random `project_id`. Verify the full `project_path` using `index_status` with that ID. Without arguments, status defaults to the most recently opened project. Include that project's ID with **every query, refresh, description batch and close request**. Reopening a project replaces its ID. Old cursors and draft batches expire. A failed selection leaves the other projects open. A sixth selection requires closing one first.
 
@@ -282,6 +292,8 @@ For automatic selection, pass the chat's physical working directory in `workspac
 | `grai_index` | `{"confirm":true}` | Refresh the selected project |
 | `grai_tasks` | `{"limit":5}` for a preview or [direct worker assignments](ENRICHMENT.md#direct-worker-assignments) | Preview evidence, dispatch a bounded run or read an assigned group. Once a selection's allowance is spent, a dispatch returns `approval_required` with an estimate. |
 | `grai_submit` | One direct worker group or [reviewed batch](ENRICHMENT.md) | Verify and publish all items in the group, then return counts and an optional continuation |
+| `grai_test_plan` | `{}` for a preview or [runner inputs](TEST_SELECTION.md) | Ordered tests to run, previous passes to reuse and deferred checks |
+| `grai_test_record` | Confirmed outcomes and the current plan ID with the same runner inputs | Recorded count and updated plan ID for the next batch |
 | `locate` | `{"mode":"behavior","query":"Reject excessive orders","alternatives":["Refuse orders above available stock"],"limit":3}` | Ranked edit candidates, match reasons, call context, tests and source identifiers |
 | `search` | `{"query":"checkout","include_neighbors":true}` | Ranked lexical matches and the evidence for each match |
 | `outline` | `{"target":"shop.Checkout"}` | Packages, files, types and members |
@@ -296,7 +308,7 @@ For a batch of up to ten distinct declarations, call `get_source` with one `snap
 
 `search` considers whole names, identifier parts, initials and full-text relevance. It applies file and test filters before limiting full-text hits. A one- or two-character word must equal an identifier part or its plural. Longer words can match the start of a part, and a whole-query substring needs at least three characters. For example, `id` finds `getId` but not `validate`. A name that starts with the whole query still matches, so `id` also finds `identify`, and full-text hits match the start of an indexed word. In names, paths, summaries and descriptions written in scripts without spaces, such as Chinese, Japanese and Thai, a word can match at any character. Run `grai sync` or approve a new analysis to upgrade an older lexical index. Reopening an unchanged graph preserves its prior Java analysis.
 
-A fixed, read-only `grai serve --repo /absolute/project` offers **eleven tools**. It omits selection, close, index and submission. Add `--setup` to enable confirmed indexing and submissions, and `--watch` to allow refreshes. Fixed servers omit project IDs. For headless interactive use, the operator can supply repeated `--allow-root /absolute/project` options at launch. These replace the native dialog with an exclusive list of exact directory identities. A subdirectory or a replacement folder does not inherit the grant.
+A fixed, read-only `grai serve --repo /absolute/project` offers **twelve tools**, including test planning. It omits selection, close, index, submission and test recording. Add `--setup` to enable confirmed indexing, submissions and test recording, and `--watch` to allow refreshes. Fixed servers omit project IDs. For headless interactive use, the operator can supply repeated `--allow-root /absolute/project` options at launch. These replace the native dialog with an exclusive list of exact directory identities. A subdirectory or a replacement folder does not inherit the grant.
 
 Read full schemas via `tools/list`. To continue graph results, repeat the original query with its returned `cursor` within 15 minutes. A changed answer or selection requires restarting the query. A `limit` caps candidates before pagination. If `truncated` is true without a cursor, narrow the query or raise its limit. The soft `max_tokens` range is 200–8,000 with a default of 4,000 for `locate` and 1,500 for the other graph queries. GRAI estimates three bytes per token with a minimum of 1,536 bytes for evidence. Exact counts depend on the host. Lines are one-based. UTF-8 byte ranges start at zero and exclude the end position. A rejected argument, an invalid or expired cursor, a result over the response budget and a `source_changed` answer keep the server's Java worker and verified index warm, so a corrected retry starts no new JVM.
 

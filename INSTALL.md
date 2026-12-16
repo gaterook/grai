@@ -52,6 +52,8 @@ cd grai
 
 The script runs the Java and Rust tests, then creates the Codex and Claude Code marketplaces, their standalone archives and the Claude Desktop extension. It accepts no target repository argument. It builds into `target/` and copies the binary Cargo built, whatever `CARGO_TARGET_DIR` or `build.target` say, then checks that the binary reports the version in `Cargo.toml`. Keep `target/grai` and `target/grai.jar` together. Run `python3 package.py` to repackage a current build.
 
+For [hybrid test selection](TEST_SELECTION.md), check that the connected server offers the read-only `grai_test_plan` and, with `--setup`, the confirmed `grai_test_record`. Your test runner executes the tests and supplies results. GRAI never runs project code.
+
 ## Java CLI
 
 Run `grai doctor` to check the CLI and Java worker. Run `grai analyze` inside a Java Git checkout and then `grai search "checkout" --text`. Neither command needs a running server.
@@ -236,7 +238,7 @@ While connected, GRAI checks saved changes on disk, including uncommitted edits,
 
 ### Assistant descriptions
 
-The interactive server built from this checkout exposes 16 MCP tools. Use `grai_projects`, `index_status`, `grai_analyze`, `grai_index` and `grai_close` for project management. Query code with `locate`, `outline`, `search`, `get_symbol`, `get_calls`, `get_hierarchy`, `find_path`, `impact` and `get_source`. The remaining tools are `grai_tasks` and `grai_submit`.
+The interactive server built from this checkout exposes 18 MCP tools. Use `grai_projects`, `index_status`, `grai_analyze`, `grai_index` and `grai_close` for project management. Query code with `locate`, `outline`, `search`, `get_symbol`, `get_calls`, `get_hierarchy`, `find_path`, `impact` and `get_source`. Use `grai_tasks` and `grai_submit` for descriptions. Plan tests with `grai_test_plan` and save external runner results with `grai_test_record`.
 
 Codex normally continues from `$grai:analyze` into enrichment, and Claude Code from `/grai:analyze`. In Claude Desktop, ask “Analyze the current Java repository with GRAI, then describe pending types, methods and significant calls using grai_tasks and grai_submit. Report remaining work.” For a local graph alone, ask for structure only. The analysis result reports an `estimate` of the pending work: declarations, files, source bytes and a rough range of host tokens. The first run of each approved selection describes at most 100 declarations. Then `grai_tasks` returns `approval_required` with a fresh estimate, and the assistant asks whether to describe all, a smaller count or stop. See [estimate and approval](ENRICHMENT.md#estimate-and-approval). A direct `grai_analyze` tool call builds the graph. Creating descriptions requires the host assistant to continue.
 

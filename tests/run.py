@@ -57,9 +57,8 @@ SCRIPTS = [
     Script("branches-3000", ("tests/branches.py", "--files", "3000"), extended=True),
     Script("scale-saves", ("tests/scale.py", "--files", "3001", "--saves", "20"), extended=True),
 ]
-# Not run by the runner: helpers that need another checkout or a released
-# build, and the runner itself.
-MANUAL = {"tests/spring.py", "tests/fixtures/generate.py", "tests/run.py"}
+# Standalone helpers, including the updates suite adapter, and the runner itself.
+MANUAL = {"tests/spring.py", "tests/fixtures/generate.py", "tests/run.py", "tests/tools/grai_test_plan.py"}
 # Skips that a strict run accepts: they depend on the machine, or on a client
 # that the pinned test clients cannot provide. The Claude Code CLI is such a
 # client: its npm package installs its program through an install script,

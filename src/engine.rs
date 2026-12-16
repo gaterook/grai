@@ -1389,6 +1389,13 @@ impl Engine {
         ensure!(args.is_object(), Rejected("Expected an arguments object"));
         self.resume()?;
         match tool {
+            crate::testplan::RECORD => {
+                ensure!(self.setup, Rejected("Server is read-only"));
+                ensure!(
+                    args["confirm"] == true,
+                    Rejected("Test recording requires confirm=true")
+                );
+            }
             "grai_tasks" => return self.tasks(args, enrich::Tasks::Page),
             "grai_submit" => return self.submit(args, false),
             "index_status" => {
@@ -1422,6 +1429,7 @@ impl Engine {
         } else {
             None
         };
+        let recording = tool == crate::testplan::RECORD;
         let receipt = self
             .trust
             .load()?
@@ -1431,9 +1439,13 @@ impl Engine {
             "Approval changed. Select the project again"
         );
         let allowed = self.allowed(&receipt);
-        let scan = self
-            .root
-            .query_scan(&self.pool, &allowed, &mut self.scan_cache)?;
+        let _lock = recording.then(|| self.root.lock()).transpose()?;
+        let scan = if recording {
+            std::sync::Arc::new(self.root.scan_with_policy(&self.pool, Some(&allowed))?)
+        } else {
+            self.root
+                .query_scan(&self.pool, &allowed, &mut self.scan_cache)?
+        };
         let mut active = self.query_store(&receipt)?;
         if scan.id != receipt.source() {
             let delta = changes(&active.store.current, &scan);
@@ -1450,6 +1462,40 @@ impl Engine {
             );
         }
         let store = &active.store;
+        if matches!(tool, crate::testplan::PLAN | crate::testplan::RECORD) {
+            let area = self
+                .trust
+                .area(false)?
+                .context("Missing private index directory")?;
+            let result = crate::testplan::handle(
+                recording,
+                args,
+                &area,
+                store,
+                &scan,
+                &self.scope()?,
+                || {
+                    ensure!(
+                        self.trust.load()?.is_some_and(|r| r.db == receipt.db),
+                        "Snapshot changed. Retry"
+                    );
+                    self.root.verify()?;
+                    let latest = if recording {
+                        self.root.scan_with_policy(&self.pool, Some(&allowed))?.id
+                    } else {
+                        self.root.source_id(
+                            &self.pool,
+                            self.root.inputs(&allowed)?,
+                            &mut self.scan_cache,
+                        )?
+                    };
+                    ensure!(latest == scan.id, "Sources changed. Refresh and replan");
+                    Ok(())
+                },
+            );
+            self.active = Some(active);
+            return result;
+        }
         if !active.java_loaded {
             self.load(store)?;
             active.java_loaded = true;

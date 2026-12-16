@@ -20,7 +20,8 @@ sys.path.insert(0, str(ROOT))
 import package
 
 TOOLS = {"grai_projects", "grai_tasks", "grai_submit", "grai_analyze", "grai_close", "grai_index", "index_status", "get_symbol",
-         "get_hierarchy", "get_calls", "search", "locate", "find_path", "outline", "impact", "get_source"}
+         "get_hierarchy", "get_calls", "search", "locate", "find_path", "outline", "impact", "get_source",
+         "grai_test_plan", "grai_test_record"}
 ARGS = ["serve", "--interactive", "--multi", "--threads", "5", "--setup", "--watch"]
 # The only tools of the Claude Code worker agent.
 WORKER_TOOLS = ["mcp__plugin_grai_grai__grai_tasks", "mcp__plugin_grai_grai__grai_submit"]
@@ -164,6 +165,9 @@ def check_rendered(output):
                "claude-code": ["$grai:", "spawn_agent", "list_agent_models", "Luna"]}
     for host, words in foreign.items():
         plugin = output / host / "plugins/grai"
+        explore = (plugin / "skills/explore/SKILL.md").read_text(encoding="utf-8")
+        for name in ("grai_test_plan", "grai_test_record"):
+            assert f"`{name}`" in explore, (host, name)
         texts = [*(plugin / "skills").rglob("SKILL.md"), *(plugin / "agents").glob("*.md")]
         assert len(texts) == len(package.SKILLS) + (host == "claude-code"), texts
         for path in texts:
@@ -395,6 +399,9 @@ def check_claude(base, env, mcpb, project, other):
             tools = {t["name"]: t for t in rpc("tools/list", {})["tools"]}
             assert TOOLS <= tools.keys()
             assert tools["locate"]["annotations"]["readOnlyHint"]
+            assert tools["grai_test_plan"]["annotations"]["readOnlyHint"]
+            assert not tools["grai_test_record"]["annotations"]["readOnlyHint"]
+            assert "confirm" in tools["grai_test_record"]["inputSchema"]["required"]
             for name in TOOLS - {"index_status", "grai_analyze", "grai_projects"}:
                 assert "project_id" in tools[name]["inputSchema"]["required"], name
             assert "path" not in tools["grai_analyze"]["inputSchema"]["required"]
