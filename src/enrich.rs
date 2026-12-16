@@ -1,9 +1,9 @@
-//! Evidence and validation for optional, host-provided Java descriptions.
+//! Evidence and validation for optional, host-provided descriptions.
 mod file;
 pub mod policy;
 pub mod shared;
 use crate::{
-    files::{SENSITIVE, Scan, Source, digest},
+    files::{SENSITIVE, Scan, Source, TS_SECRET, digest},
     store::{Site, Snapshot, Symbol},
 };
 use anyhow::{Context, Result, ensure};
@@ -14,6 +14,7 @@ use std::{
     sync::LazyLock,
 };
 
+/// The existing evidence wire format is shared by both languages.
 pub(crate) const SCHEMA: &str = "java-v2";
 pub(crate) const TASK_BUDGET: usize = 59 * 1024;
 /// Metadata of one file group. With a part of source it keeps a worker read
@@ -82,9 +83,7 @@ impl Drafting {
 }
 
 /// Interface, abstract and native methods and annotation elements. Their
-/// descriptions can cite only the signature. JavaScan.summarize writes this
-/// fixed fact after any annotation or main-method fact, and compact::kind
-/// reads its fixed facts the same way.
+/// descriptions can cite only the signature. Both analyzers use this fact.
 fn bodyless(s: &Symbol) -> bool {
     s.kind == "method" && s.summary.contains("Declares a method without a body.")
 }
@@ -831,13 +830,16 @@ pub fn reconcile(
     Ok(())
 }
 
-/// The declaration ID a syntax-only analysis gives this code, as
-/// JavaScan.declare computes it.
+/// The declaration ID before call resolution. Both analyzers hash the same
+/// tuple, with a language prefix on TypeScript IDs.
 fn syntax_id(s: &Symbol) -> String {
-    use sha2::Digest;
     let key = s.syntax.as_deref().unwrap_or(&s.signature);
-    let hash = sha2::Sha256::digest(format!("{}\0{}\0{key}", s.file, s.kind));
-    hash[..16].iter().map(|b| format!("{b:02x}")).collect()
+    let hash = digest(format!("{}\0{}\0{key}", s.file, s.kind));
+    if crate::files::typescript(&s.file) {
+        format!("ts:{}", &hash[..32])
+    } else {
+        hash[..32].to_owned()
+    }
 }
 
 fn fields(value: &Value, allowed: &[&str]) -> Result<()> {
@@ -1114,7 +1116,11 @@ fn secret_like(value: &str) -> bool {
 
 /// The byte offset of the first credential in `s`.
 fn credential(s: &str) -> Option<usize> {
-    let mut found = SENSITIVE.find(s).map(|m| m.start());
+    let mut found = [SENSITIVE.find(s), TS_SECRET.find(s)]
+        .into_iter()
+        .flatten()
+        .map(|m| m.start())
+        .min();
     let mut at = 0;
     while let Some(c) = CREDENTIAL.captures_at(s, at) {
         match c.get(1).or_else(|| c.get(2)) {
@@ -1968,6 +1974,7 @@ mod tests {
             }
         }
         let scan = Scan {
+            configs: Default::default(),
             files: files
                 .iter()
                 .map(|(path, text)| Source {
@@ -2343,6 +2350,7 @@ mod tests {
     #[test]
     fn syntax_key_carries_syntax_descriptions() -> Result<()> {
         let scan = |text: &str| Scan {
+            configs: Default::default(),
             files: vec![crate::files::Source {
                 path: "A.java".into(),
                 sha256: digest(text),
@@ -2493,6 +2501,23 @@ mod tests {
             assert_eq!(fill(&same, &mut syntax_only, &pool)?, 1);
             assert_eq!(syntax_only.descriptions.values().collect::<Vec<_>>(), [&d]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn typescript_descriptions_use_the_analyzers_ids_and_drafting_policy() -> Result<()> {
+        let mut s: Symbol = serde_json::from_value(json!({
+            "id":"ts:f2a19c4dd8fb9480f0cbd09f3c058ede", "kind":"method", "name":"load",
+            "signature":"src.file#load(string)", "file":"src/file.ts", "parent":"",
+            "startLine":1, "endLine":1, "startByte":0, "endByte":32, "test":false,
+            "entry":true, "summary":"Declares a method without a body."
+        }))?;
+        assert_eq!(syntax_id(&s), s.id);
+        assert!(eligible(&s));
+        assert!(!Drafting::default().offers(&s));
+        s.summary = "Method body present.".into();
+        assert!(Drafting::default().offers(&s));
+        assert!(credential("clientSecret: \x60DO_NOT_SHARE\x60").is_some());
         Ok(())
     }
 

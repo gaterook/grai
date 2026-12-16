@@ -192,8 +192,18 @@ fn render_cards(scan: &Scan, graph: &Snapshot, batch: Option<&[&str]>) -> Result
                 Some(n) if n > 0 => format!(" · {n} opted out"),
                 _ => String::new(),
             };
+            let label = match (
+                scan.hashes.keys().any(|file| file.ends_with(".java")),
+                scan.hashes
+                    .keys()
+                    .any(|file| crate::files::typescript(file)),
+            ) {
+                (true, true) => "Java and TypeScript",
+                (false, true) => "TypeScript",
+                _ => "Java",
+            };
             format!(
-                "# GRAI · Java\n\n- Publication · `{}`\n- Files · {} · Skipped · {}\n- AI descriptions [derived] · {} of {} completed · {} pending{opted_out} · {} link rationales\n- Relationships are static. Verify derived text against source and check `index_status` for freshness.\n\n",
+                "# GRAI · {label}\n\n- Publication · `{}`\n- Files · {} · Skipped · {}\n- AI descriptions [derived] · {} of {} completed · {} pending{opted_out} · {} link rationales\n- Relationships are static. Verify derived text against source and check `index_status` for freshness.\n\n",
                 graph.id,
                 scan.files.len(),
                 scan.skipped,

@@ -41,7 +41,10 @@ def digest(path):
 
 def fingerprint():
     """The planner tracks Java. Bind other inputs and guard the exact build during the run."""
-    rust = [ROOT / name for name in ("Cargo.toml", "Cargo.lock", "build.rs", "build.sh")]
+    rust = [ROOT / name for name in (
+        "Cargo.toml", "Cargo.lock", "build.rs", "build.sh",
+        "typescript/analyzer.cjs", "typescript/package.json", "typescript/package-lock.json",
+    )]
     java = []
     for path in (ROOT / "src").rglob("*"):
         if any(part.startswith(".") for part in path.relative_to(ROOT).parts):

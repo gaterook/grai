@@ -77,7 +77,7 @@ final class Queries {
             value.addProperty("tool", tool);
             value.addProperty("snapshot", graph.snapshot.id());
             limitations.addAll(graph.snapshot.analysis().limitations());
-            coverage.addProperty("scope", "indexed_java_sources");
+            coverage.addProperty("scope", graph.scope);
             coverage.addProperty("unresolved_sites", graph.unresolved);
             coverage.addProperty("ambiguous_sites", graph.ambiguous);
             if (graph.unresolved + graph.ambiguous > 0) limitations.add("incomplete_reference_resolution");

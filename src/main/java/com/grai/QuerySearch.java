@@ -39,6 +39,10 @@ final class QuerySearch {
     }
 
     private static String packageName(QueryGraph graph, Symbol s) {
+        if (QueryGraph.typescript(s.file())) {
+            int slash = s.file().lastIndexOf('/');
+            return slash < 0 ? "" : s.file().substring(0, slash).replace('/', '.');
+        }
         while (graph.symbols.containsKey(s.parent())) s = graph.symbols.get(s.parent());
         int i = s.signature().lastIndexOf('.');
         return i < 0 ? "" : s.signature().substring(0, i);
@@ -308,7 +312,7 @@ final class QuerySearch {
         }
         Map<String, JsonObject> groups = new TreeMap<>();
         for (Symbol s : graph.symbols.values()) {
-            if (!s.kind().equals("type") || graph.symbols.containsKey(s.parent())) continue;
+            if (!graph.outlineRoot(s)) continue;
             String pkg = packageName(graph, s);
             if (file || directory) {
                 if (!under(s.file(), prefix)) continue;
@@ -322,7 +326,8 @@ final class QuerySearch {
                 }
                 groups.putIfAbsent(group, group(kind, group));
                 JsonObject summary = groups.get(group);
-                summary.addProperty("types", summary.has("types") ? summary.get("types").getAsInt() + 1 : 1);
+                String counter = s.kind().equals("type") ? "types" : "members";
+                summary.addProperty(counter, summary.has(counter) ? summary.get(counter).getAsInt() + 1 : 1);
             } else {
                 int childDepth = depth - (file ? 1 : 2);
                 if (!out.add(graph.symbol(s), limit)) break;

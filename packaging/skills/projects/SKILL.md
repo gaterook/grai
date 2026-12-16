@@ -3,7 +3,7 @@ name: projects
 description: List open GRAI repositories, check their index and description progress or disconnect a specified project without removing its database.
 ---
 
-# Inspect open Java projects
+# Inspect open Java and TypeScript projects
 
 Call `grai_projects`. Show the physical paths, active selection, watch state, stale or unavailable status, completed and pending counts. If `watch_error` is true, report `watch_failure.cause` and `retry_in_s`. If a row lists `held_cards`, report their count and `held_cards.next`, and leave those files untouched. When nothing is open, offer `{{command}}analyze` for the current repository. An idle state is normal after a restart.
 

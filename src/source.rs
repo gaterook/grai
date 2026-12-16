@@ -59,19 +59,36 @@ fn excerpt(text: &str, row: &mut Value) -> Option<()> {
         return None;
     }
     if context > 0 {
-        // javac uses one-based lines. Count CRLF as one separator and preserve
-        // every original byte, including standalone CR and the final newline.
-        let start = |p| text[..p].rfind(['\r', '\n']).map_or(0, |i| i + 1);
-        let end = |p| text[p..].find(['\r', '\n']).map_or(text.len(), |i| p + i);
+        // Count CRLF as one separator. TypeScript additionally recognizes
+        // line and paragraph separators, both three bytes wide in UTF-8.
+        let ts = row["file"].as_str().is_some_and(crate::files::typescript);
+        let newline = |c| matches!(c, '\r' | '\n') || ts && matches!(c, '\u{2028}' | '\u{2029}');
+        let start = |p| {
+            text[..p]
+                .char_indices()
+                .rfind(|&(_, c)| newline(c))
+                .map_or(0, |(i, c)| i + c.len_utf8())
+        };
+        let end = |p| text[p..].find(newline).map_or(text.len(), |i| p + i);
         lo = start(lo);
         hi = end(hi);
         for _ in 0..context {
             if lo > 0 {
-                lo = start(lo - if text[..lo].ends_with("\r\n") { 2 } else { 1 });
+                lo = start(
+                    lo - if text[..lo].ends_with("\r\n") {
+                        2
+                    } else {
+                        text[..lo].chars().next_back()?.len_utf8()
+                    },
+                );
                 first = first.checked_sub(1)?;
             }
             if hi < text.len() {
-                hi += if text[hi..].starts_with("\r\n") { 2 } else { 1 };
+                hi += if text[hi..].starts_with("\r\n") {
+                    2
+                } else {
+                    text[hi..].chars().next()?.len_utf8()
+                };
                 if hi < text.len() {
                     last = last.checked_add(1)?;
                     hi = end(hi);
@@ -88,6 +105,17 @@ fn excerpt(text: &str, row: &mut Value) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typescript_context_preserves_unicode_separators() {
+        let text = "a\r\n🍏\u{2028}fn()\u{2029}🙂\nb";
+        let lo = text.find("fn").unwrap();
+        let mut row = json!({"file":"src/f.tsx","span":[lo,lo+4],"start_line":3,"end_line":3,"context_lines":1});
+        excerpt(text, &mut row).unwrap();
+        assert_eq!(row["source"], "🍏\u{2028}fn()\u{2029}🙂");
+        assert_eq!(row["excerpt_start_line"], 2);
+        assert_eq!(row["excerpt_end_line"], 4);
+    }
 
     #[test]
     fn context_preserves_utf8_and_original_line_endings() {

@@ -40,7 +40,8 @@ final class QueryLocate {
         query = fold(request);
         terms = QuerySearch.SEPARATOR.splitAsStream(raw).filter(t -> !t.isBlank())
                 .map(QueryLocate::fold).filter(t -> !FILLER.contains(t)).distinct().limit(24).toList();
-        testIntent = terms.stream().anyMatch(t -> t.equals("test") || t.equals("tests") || t.equals("testing") || t.equals("junit"));
+        testIntent = terms.stream().anyMatch(t -> t.equals("test") || t.equals("tests") || t.equals("testing")
+                || t.equals("junit") || t.equals("jest") || t.equals("vitest") || t.equals("spec"));
     }
 
     private static String fold(String value) { return value.toLowerCase(Locale.ROOT); }
@@ -182,7 +183,8 @@ final class QueryLocate {
         var top = new PriorityQueue<>(keep, BEST.reversed());
         int matches = 0, exact = 0;
         boolean strong = false;
-        boolean filename = query.endsWith(".java") && graph.snapshot.hashes().keySet().stream()
+        boolean filename = (query.endsWith(".java") || QueryGraph.typescript(query))
+                && graph.snapshot.hashes().keySet().stream()
                 .anyMatch(file -> fold(file).equals(query) || fold(file).endsWith("/" + query));
         String last = null;
         int file = 0;
@@ -190,16 +192,16 @@ final class QueryLocate {
         for (Symbol s : graph.symbols.values()) {
             if (!tests && s.test()) continue;
             if (!prefix.isEmpty() && !s.file().equals(prefix) && !s.file().startsWith(prefix + "/")) continue;
-            if (!editable(s)) continue;
-            if (filename && (!s.kind().equals("type") || !s.parent().isEmpty()
+            if (!editable(s) && !(filename && QueryGraph.module(s))) continue;
+            if (filename && (!graph.outlineRoot(s)
                     || !(fold(s.file()).equals(query) || fold(s.file()).endsWith("/" + query)))) continue;
             if (!s.file().equals(last)) {
                 last = s.file();
                 file = mask(last);
                 if (!filename) bytes = verified(graph, reader, last, out);
             }
-            boolean named = filename && (fold(s.file()).endsWith("/" + fold(s.name()) + ".java")
-                    || s.file().equalsIgnoreCase(s.name() + ".java"));
+            boolean named = filename && s.file().substring(s.file().lastIndexOf('/') + 1,
+                    s.file().lastIndexOf('.')).equalsIgnoreCase(s.name());
             var hit = filename
                     ? new Hit(s, named ? 1 : 0, 0, true, List.of("file"), named)
                     : match(graph, s, file, bytes, ranks.getOrDefault(s.id(), Integer.MAX_VALUE),
@@ -268,7 +270,7 @@ final class QueryLocate {
         boolean identifier = s.name().equalsIgnoreCase(raw) || QueryGraph.alias(s, raw);
         int name = mask(s.name());
         Symbol parent = graph.symbols.get(s.parent());
-        int owner = parent == null ? 0 : mask(parent.name());
+        int owner = parent == null || QueryGraph.module(parent) ? 0 : mask(parent.name());
         Description d = graph.snapshot.description(s.id());
         int summary = d == null ? 0 : mask(d.summary());
         int literals = bytes == null ? 0 : literals(graph, s, bytes);
@@ -316,6 +318,7 @@ final class QueryLocate {
         // Do not give a class credit for every string in its methods or nested types.
         // Ordered member spans let the outer scan jump over those bytes in constant time.
         List<Symbol> members = graph.children.getOrDefault(s.id(), List.of());
+        boolean ts = QueryGraph.typescript(s.file());
         int found = 0, member = 0;
         for (int i = s.startByte(); i < end;) {
             while (member < members.size() && members.get(member).startByte() <= i) {
@@ -330,15 +333,15 @@ final class QueryLocate {
                 i++;
                 while (i + 1 < end && (bytes[i] != '*' || bytes[i + 1] != '/')) i++;
                 i += 2;
-            } else if (c == '"' || c == '\'') {
-                boolean block = c == '"' && i + 1 < end && bytes[i] == '"' && bytes[i + 1] == '"';
+            } else if (c == '"' || c == '\'' || ts && c == '`') {
+                boolean block = !ts && c == '"' && i + 1 < end && bytes[i] == '"' && bytes[i + 1] == '"';
                 if (block) i += 2;
                 int from = i;
                 while (i < end) {
                     if (bytes[i] == '\\') {
                         i += 2;
                     } else if (bytes[i] == c && (!block || i + 2 < end && bytes[i + 1] == c && bytes[i + 2] == c)) {
-                        if (c == '"') {
+                        if (c == '"' || ts) {
                             String text = new String(bytes, from, i - from, StandardCharsets.UTF_8);
                             String value = fold(text);
                             found |= mask(text);

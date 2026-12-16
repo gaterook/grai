@@ -75,7 +75,7 @@ CLIENTS = [
     ("--claude-code", "claude", False, "Claude Code CLI unavailable"),
 ]
 # Files a build reads and writes, for --no-build.
-INPUTS = ("src", "build.rs", "Cargo.toml", "Cargo.lock", "pom.xml", "package.py", "packaging", ".mvn")
+INPUTS = ("src", "build.rs", "Cargo.toml", "Cargo.lock", "pom.xml", "package.py", "packaging", ".mvn", "typescript/analyzer.cjs", "typescript/package-lock.json", "typescript/package.json")
 NOT_INPUTS = {"packaging/check.py"}
 OUTPUTS = ("target/grai", "target/grai.jar", "dist/grai.mcpb", "dist/grai-codex.zip", "dist/grai-claude-code.zip")
 
@@ -317,6 +317,8 @@ def plan(options, modules, env):
         suites.append(Suite(path.stem, [*python, str(Path(__file__).resolve()), "--child", str(path)], "unittest"))
     node = shutil.which("node", path=env["PATH"])
     suites.append(Suite("progress-widget", [node, "--test", "--test-reporter=tap", "tests/progress-widget.mjs"]
+                        if node else None, "widget", skipped=() if node else ("Node.js unavailable",)))
+    suites.append(Suite("typescript-analyzer", [node, "--test", "--test-reporter=tap", "typescript/analyzer.test.cjs"]
                         if node else None, "widget", skipped=() if node else ("Node.js unavailable",)))
     named = set(options.suites)
     for script in SCRIPTS:

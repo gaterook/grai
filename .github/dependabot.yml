@@ -33,3 +33,11 @@ updates:
       test-clients:
         patterns: ["*"]
         update-types: [minor, patch]
+  - package-ecosystem: npm
+    directory: /typescript
+    schedule:
+      interval: weekly
+    groups:
+      typescript:
+        patterns: ["*"]
+        update-types: [minor, patch]

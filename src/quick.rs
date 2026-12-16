@@ -66,12 +66,13 @@ pub fn doctor() -> Result<Value> {
         "ok":result.is_ok(), "version":env!("CARGO_PKG_VERSION"),
         "platform":env::consts::OS, "architecture":env::consts::ARCH,
         "java_heap_mib":crate::worker::heap_mib(),
+        "typescript_worker":crate::typescript::status(),
         "graph_cache":crate::cache::report(),
         "java_worker":if result.is_ok() {"ready"} else {"unavailable"},
         "query_tools":result.as_ref().copied().unwrap_or_default(),
         "selected":false, "indexed":false, "watching":false,
         "remote_requests":false, "model_spend_usd":0, "api_key_required":false,
-        "next":"In a Java Git checkout run grai analyze --dry-run, or pass an exact directory to grai analyze."
+        "next":"In a Java or TypeScript Git checkout run grai analyze --dry-run, or pass an exact directory to grai analyze."
     });
     report["worker_policy"] = crate::enrich::policy::status();
     #[cfg(target_os = "macos")]

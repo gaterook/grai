@@ -1565,12 +1565,12 @@ fn approve_with(
 #[cfg(any(target_os = "macos", test))]
 fn approval_text(watch: bool) -> String {
     let scope = if watch {
-        "Read Java files, write .grai/ and watch saved changes."
+        "Read Java and TypeScript sources and TypeScript project settings, write .grai/ and watch saved changes."
     } else {
-        "Read Java files and write .grai/."
+        "Read Java and TypeScript sources and TypeScript project settings and write .grai/."
     };
     format!(
-        "{scope} For descriptions, your assistant sends whole Java files, comments included, to its model, using your plan's allowance. The first run stops at {FIRST_RUN} declarations. Exclude private paths in .graiignore first. Review .grai/src before committing these maps to Git."
+        "{scope} For descriptions, your assistant sends whole Java or TypeScript files, comments included, to its model, using your plan's allowance. The first run stops at {FIRST_RUN} declarations. Exclude private paths in .graiignore first. Review .grai/src before committing these maps to Git."
     )
 }
 
@@ -1790,7 +1790,7 @@ mod tests {
         for watch in [true, false] {
             let text = approval_text(watch);
             for phrase in [
-                "whole Java files, comments included",
+                "whole Java or TypeScript files, comments included",
                 ".graiignore",
                 "100 declarations",
             ] {
@@ -1799,7 +1799,7 @@ mod tests {
             assert!(!text.contains("excerpt"));
         }
         for doc in [include_str!("../README.md"), include_str!("../INSTALL.md")] {
-            assert!(doc.contains("whole Java files, comments included"));
+            assert!(doc.contains("whole Java or TypeScript files, comments included"));
         }
     }
 }

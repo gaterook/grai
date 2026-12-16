@@ -135,6 +135,49 @@ class Staged(unittest.TestCase):
         self.sync(fail=True)
         self.assertEqual((current / SOURCE).read_bytes(), b"class Tampered {}")
 
+    def test_typescript_uses_only_staged_sources_and_compiler_settings(self):
+        config = b'{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["src/lib/*"]}}}'
+        changed = config.replace(b"src/lib", b"src/other")
+        self.put("tsconfig.json", config)
+        self.put("src/lib/rate.ts", b"export function rate() { return 2; }")
+        self.put("src/other/rate.ts", b"export function rate() { return 7; }")
+        self.put("src/calc.ts", b"import { rate } from '@lib/rate'; export function price() { return rate(); }")
+        self.put("src/calc.spec.tsx", b"import { price } from './calc'; test('price', () => price());")
+        self.put("src/private.cts", b"const apiKey = `DO_NOT_INDEX`;")
+        self.git("add", "--", "tsconfig.json", "src")
+        self.put("tsconfig.json", changed)
+        self.put("src/calc.ts", b"export const unsavedForCommit = 0;")
+
+        def resolved(tree):
+            edge, = self.cli("query", "get_calls", '{"symbol":"price","direction":"out","kinds":["CALL"]}',
+                             root=tree)["results"]
+            symbol, = self.cli("query", "get_symbol", json.dumps({"symbol": edge["target_id"]}),
+                               root=tree)["results"]
+            return symbol["file"]
+
+        report = self.sync("src/calc.ts")
+        self.assertEqual((report["scope"], report["files"], report["skipped"]), ("all_staged_sources", 6, 1))
+        first = Path(report["staged_root"])
+        self.assertEqual((first / "tsconfig.json").read_bytes(), config)
+        self.assertEqual(resolved(first), "src/lib/rate.ts")
+        self.assertTrue((first / ".grai/src/src/calc.spec.tsx.grai").is_file())
+        self.assertFalse((first / ".grai/src/tsconfig.json.grai").exists())
+        self.assertFalse((first / "src/private.cts").exists())
+        self.assertTrue(self.sync()["unchanged"])
+        self.git("add", "--", "tsconfig.json")
+        second = Path(self.sync()["staged_root"])
+        self.assertNotEqual(first, second)
+        self.assertEqual(resolved(second), "src/other/rate.ts")
+        (second / "tsconfig.json").write_bytes(config)
+        self.assertIn("Staged snapshot changed", self.sync(fail=True))
+
+        self.put(".grai/config.yaml", b"version: 1\nlanguages: [typescript]\n")
+        self.git("add", "-f", ".grai/config.yaml")
+        preview = self.sync("--dry-run")
+        self.assertEqual((preview["scope"], preview["files"]), ("all_staged_typescript", 4))
+        self.put(".grai/config.yaml", b"version: 1\nlanguages: [java]\n")
+        self.assertEqual(self.sync("--dry-run")["files"], 0)
+
     def test_placeholders_do_not_count_but_empty_blobs_do(self):
         self.put("Pending.java", b"class Pending {}")
         self.git("add", "-N", "Pending.java")

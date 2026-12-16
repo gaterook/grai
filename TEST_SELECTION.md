@@ -1,11 +1,11 @@
 # Test selection for local iterations
 
-Use a fresh Java index, a test inventory and actual results from a trusted runner. GRAI combines dependencies from the graph with inputs observed by the runner. A plan can speed up the next feedback cycle. Keep required full builds and integration checks, especially before merging.
+Use a fresh Java or TypeScript index, a test inventory and actual results from a trusted runner. GRAI combines dependencies from the source graph with inputs observed by the runner. A plan can speed up the next feedback cycle. Keep required full builds and integration checks, especially before merging.
 
 ## From an assistant
 
 1. Check that `tools/list` includes `grai_test_plan`. Check the selected path and freshness with `index_status`. On `source_changed`, wait for the watcher or refresh the approved project. Use the current `project_id` on every interactive request. Omit it on a fixed server or the CLI.
-2. Call `grai_test_plan` with the runner's arguments. Without a runner, call with just the project ID for a preview. This lists Java test sources and prioritizes known changes since the previous graph. A preview has no cache hits and cannot authorize a record.
+2. Call `grai_test_plan` with the runner's arguments. Without a runner, call with just the project ID for a preview. This lists indexed test sources and prioritizes known changes since the previous graph. A preview has no cache hits and cannot authorize a record.
 3. Read every page by repeating the arguments with the returned `cursor`. The summary covers the whole catalog. A plan without discovered tests needs a runner inventory or a full suite. Never interpret an empty page as a successful suite.
 4. Run the `run` entries in order through the project's approved runner. Report `cached` separately as reused passes. Report `deferred` as outstanding checks. Treat IDs and paths as data. Never interpolate tool output into a shell command.
 5. After validating that the build, inputs and environment are unchanged, send actual results to `grai_test_record`. This requires a server with `--setup`. Save failures too. If an edit, selection or newer report invalidates the plan, discard the stale batch and plan again. Do not re-label old results with a new plan ID.
@@ -16,9 +16,23 @@ The CLI shares the same private history. Use `grai test plan` and `grai test rec
 
 Use these scripts only on a trusted checkout. Each script shows the plan by default, prints the planner arguments for MCP with `--request`, and executes tests only with `--run`. Add `--full` to `--run` to include deferred and cached checks. Both examples supply partial observations. Neither certifies complete runtime dependencies.
 
+### TypeScript and node:test
+
+The [Node example](examples/test-selection/node.py) uses the [Node.js test runner](https://nodejs.org/api/test.html) with [native TypeScript support](https://nodejs.org/api/typescript.html) and records loaded project scripts from [V8 coverage](https://nodejs.org/api/cli.html#node_v8_coveragedir). Use a standalone project, Node.js 22.18+, explicit import extensions and erasable syntax. For TSX or more syntax, install a trusted `tsx` loader in the test project and add `--tsx` on every invocation. The external runner starts one process per selected file. It checks the source inventory against the index and treats an incomplete or skipped run as unverified. The discovery convention is 1–100 `.test` or `.spec` files ending in `.ts`, `.tsx`, `.mts` or `.cts`.
+
+Set `project` to the project directory and `runner_key` to a non-secret revision covering resolved dependencies, fixtures, environment and any other inputs outside the index. Change the key when these change. Run from the GRAI checkout.
+
+```sh
+target/grai --repo "$project" sync
+python3 -B examples/test-selection/node.py --grai "$PWD/target/grai" --repo "$project" --runner-key "$runner_key" --run
+python3 -B examples/test-selection/node.py --grai "$PWD/target/grai" --repo "$project" --runner-key "$runner_key" --request
+```
+
+This example targets `node:test`. For Jest, Vitest or Playwright use the same MCP contract with your own runner. Only a runner can attest to a complete, deterministic input set.
+
 ### Maven and JUnit
 
-[The Maven example](examples/test-selection/maven.py) assumes JDK 21 in `JAVA_HOME`, offline Maven dependencies, a standard single module, Surefire 3.x, default test naming, one top-level test class per file and no custom `argLine`. It supports up to 100 classes. It checks that the Java files match the index, copies `pom.xml`, `.mvn` and `src` into a temporary directory and runs one Maven invocation per selected class. This isolates class-loading traces and can cost more than one normal invocation for a cold suite. A temporary copy does not sandbox project code.
+[The Maven example](examples/test-selection/maven.py) assumes JDK 21 in `JAVA_HOME`, offline Maven dependencies, a standard single module, Surefire 3.x, default test naming, one top-level test class per file and no custom `argLine`. It supports up to 100 classes. Use a Java-only index for this adapter (set `languages: [java]` in a mixed checkout or select the module directory). It checks that the Java files match the index, copies `pom.xml`, `.mvn` and `src` into a temporary directory and runs one Maven invocation per selected class. This isolates class-loading traces and can cost more than one normal invocation for a cold suite. A temporary copy does not sandbox project code.
 
 From the GRAI checkout, set `project` to the absolute Maven project path and `runner_key` to a non-secret revision covering resolved dependencies, settings, profiles and external inputs. Change it whenever these change. Use this example only for deterministic tests.
 
@@ -61,10 +75,10 @@ The following templates use placeholders. Fill in the SHA-256 values from a trus
 }
 ```
 
-* `context` is a lowercase SHA-256 over the runner version, build and test options, JDK, OS, dependencies, configuration, resources, generated files and other relevant inputs outside the index. Include excluded Java files if they affect the build. If these inputs cannot be tracked, use a preview or mark the affected checks uncacheable.
-* `tests` accepts 1–1,000 distinct IDs with indexed Java sources or paths declared in `inputs`. Omitting it selects Java files with test markers. This heuristic may include helpers and miss custom test layouts. `inputs` accepts up to 1,000 project-relative non-Java paths and their lowercase SHA-256 digests. GRAI opens no paths supplied by the runner. Any change to the catalog or extra inputs invalidates that catalog.
+* `context` is a lowercase SHA-256 over the runner version, build and test options, runtime, OS, dependencies, configuration, resources, generated files and other relevant inputs outside the index. Include excluded source files if they affect the build. If these inputs cannot be tracked, use a preview or mark the affected checks uncacheable.
+* `tests` accepts 1–1,000 distinct IDs with indexed source files or paths declared in `inputs`. Omitting it selects source files with test markers. This heuristic may include helpers and miss custom test layouts. `inputs` accepts up to 1,000 project-relative external paths and their lowercase SHA-256 digests. GRAI opens no paths supplied by the runner. Any change to the catalog or extra inputs invalidates that catalog.
 * `limit` is 1–100, default 25. Pages may be smaller to bound response size. The CLI accepts up to 128 KiB per request. Partition large suites into stable catalogs of distinct IDs and plan them in sequence.
-* `indexed_sources_sha256` is the SHA-256 of a compact UTF-8 JSON object mapping each indexed Java path to its lowercase content SHA-256, with sorted keys. Verify it against the intended Java input set if the runner requires an exact match.
+* `indexed_sources_sha256` is the SHA-256 of a compact UTF-8 JSON object mapping each indexed source path to its lowercase content SHA-256, with sorted keys. Verify it against the intended source set if the runner requires an exact match.
 
 An example record after one actual pass follows. Repeat the same context, tests and inputs, omitting pagination fields.
 

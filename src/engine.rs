@@ -32,7 +32,7 @@ struct LocateSources<'a> {
 struct Analyze<'a> {
     op: &'a str,
     threads: usize,
-    files: &'a [Source],
+    files: &'a [&'a Source],
 }
 
 enum Publication<'a> {
@@ -742,7 +742,7 @@ impl Engine {
         };
         ensure!(
             !scan.files.is_empty() || before.is_some() || recoverable,
-            "No eligible Java source files in this project"
+            "No eligible Java or TypeScript source files in this project"
         );
         let changed = before.as_ref().map(|state| changes(&state.current, &scan));
         let mut graph_cache = None;
@@ -794,7 +794,7 @@ impl Engine {
                 && (state.current.descriptions.is_empty()
                     || behavior::compatible(&state.conn, &scan)?)
             {
-                let shared = self.root.prepare_maps(approval)?;
+                let shared = self.root.prepare_maps(&scan, approval)?;
                 let backup = self.trust.refresh_backup(&receipt, &state.current)?;
                 // An edit of the description switches changes no source or
                 // map, only the status hint, which the refresh renews.
@@ -973,7 +973,7 @@ impl Engine {
             if let Some(analysis) = cached {
                 progress.stage(
                     2.,
-                    &format!("Reusing the analysis of {} Java files", scan.files.len()),
+                    &format!("Reusing the analysis of {} source files", scan.files.len()),
                 );
                 return Ok((analysis, Outcome::Hit));
             }
@@ -981,20 +981,60 @@ impl Engine {
         progress.stage(
             2.,
             &format!(
-                "Analyzing {} Java files with {} workers",
+                "Analyzing {} source files with {} workers",
                 scan.files.len(),
                 self.threads
             ),
         );
-        let msg = Analyze {
-            op: "analyze",
-            threads: self.threads,
-            files: &scan.files,
+        let (typescript, java): (Vec<_>, Vec<_>) = scan
+            .files
+            .iter()
+            .partition(|file| crate::files::typescript(&file.path));
+        let ts = if typescript.is_empty() {
+            None
+        } else {
+            Some(crate::typescript::analyze(
+                self.path(),
+                &typescript,
+                &scan.configs,
+            )?)
         };
-        let worker = self.worker()?;
-        let raw = worker.request_bytes(&msg)?;
-        let analysis = serde_json::from_slice(&raw).context("Invalid Java worker response")?;
-        let outcome = match (&graphs, &worker.identity) {
+        let (analysis, raw) = if java.is_empty() {
+            let only = ts.unwrap_or_else(|| Analysis {
+                symbols: Vec::new(),
+                sites: Vec::new(),
+                relations: Vec::new(),
+                limitations: Vec::new(),
+            });
+            let raw = serde_json::to_vec(&only)?;
+            (only, raw)
+        } else {
+            let msg = Analyze {
+                op: "analyze",
+                threads: self.threads,
+                files: &java,
+            };
+            let mut raw = self.worker()?.request_bytes(&msg)?;
+            let mut analysis: Analysis =
+                serde_json::from_slice(&raw).context("Invalid Java worker response")?;
+            if let Some(other) = ts {
+                analysis.symbols.extend(other.symbols);
+                analysis.sites.extend(other.sites);
+                analysis.relations.extend(other.relations);
+                analysis.limitations.extend(other.limitations);
+                raw = serde_json::to_vec(&analysis)?;
+            }
+            (analysis, raw)
+        };
+        ensure!(
+            raw.len() <= crate::files::MAX_GRAPH,
+            "Combined graph exceeds the size limit"
+        );
+        let identity = match &self.worker {
+            Some(worker) => worker.identity.clone(),
+            None => crate::worker::identity().ok(),
+        };
+        let outcome = match (&graphs, &identity) {
             // A full disk or a concurrent writer costs only a later analysis.
             (Some(graphs), Some(analyzer)) if !dry_run => {
                 match graphs.store(&Graphs::key(analyzer, &scan.id), &raw) {
@@ -1134,7 +1174,7 @@ impl Engine {
         } else {
             markdown::plan(&self.root, receipt, &cards, &self.pool)?
         };
-        let shared = self.root.prepare_maps(share)?;
+        let shared = self.root.prepare_maps(scan, share)?;
         // Readers refuse a torn publication. An explicitly approved sync can
         // recover a crash on either side of the atomic database replacement.
         self.trust.save_pending(&Receipt {
@@ -1557,6 +1597,9 @@ impl Engine {
                     .push(json!(fallback));
             }
         }
+        if result.get("error").is_none() {
+            result["scope"] = json!(crate::typescript::scope(&scan));
+        }
         self.active = Some(active);
         Ok(result)
     }
@@ -1681,6 +1724,7 @@ mod tests {
     #[test]
     fn cached_tasks_recheck_bytes_and_invalidate_java_on_a_new_image() -> Result<()> {
         let scan = Scan {
+            configs: Default::default(),
             files: vec![],
             hashes: Default::default(),
             id: "same-source".into(),

@@ -2,7 +2,7 @@
 
 GRAI 0.4.0 indexes Java through a local Rust CLI and MCP server with a Java compiler worker. Choose [guided installation](#guided-installation) for a local AI agent with shell access or [build from source](#build-from-source) and follow the steps for your client. Each installation works across projects. GRAI needs no account or API key of its own.
 
-Installation leaves projects untouched. For descriptions, a normal analysis in Codex or Claude Code sends whole Java files, comments included, to your signed-in assistant's model and consumes host usage. The first run stops at 100 declarations and the assistant asks you before describing more. For a local graph without generated descriptions, request **structure only** or use the [Java CLI](#java-cli).
+Installation leaves projects untouched. For descriptions, a normal analysis in Codex or Claude Code sends whole Java or TypeScript files, comments included, to your signed-in assistant's model and consumes host usage. The first run stops at 100 declarations and the assistant asks you before describing more. For a local graph without generated descriptions, request **structure only** or use the [CLI](#cli).
 
 | Client | Install | Graph and locate | Descriptions | Verified |
 | --- | --- | --- | --- | --- |
@@ -10,6 +10,8 @@ Installation leaves projects untouched. For descriptions, a normal analysis in C
 | [Claude Code](#claude-code) | Local plugin marketplace | `/grai:analyze` | `grai-worker` agents on Haiku, limited to `grai_tasks` and `grai_submit`, through `/grai:enrich` | Package checks only, not end to end |
 | [Claude Desktop](#claude-desktop) | Local `.mcpb` extension | Ask Claude to run `grai_analyze` | In the chat only when its model is allowed. No workers | Bundle checks only, not in the app |
 | [Cursor and other MCP editors](#cursor-and-other-mcp-editors) | User-level stdio MCP entry | Ask the agent to run `grai_analyze` | Only after you add a family for host `other` | Unverified |
+
+The published 0.4.0 installer targets Java. For [TypeScript](TYPESCRIPT.md), build the development checkout with Node.js 22.18+ and npm. The build embeds the locked compiler. The installed TypeScript worker needs Node.js 20+ on PATH or an absolute `GRAI_NODE`. The shared query worker still requires JDK 21+.
 
 ## Prerequisites
 
@@ -54,9 +56,9 @@ The script runs the Java and Rust tests, then creates the Codex and Claude Code 
 
 For [hybrid test selection](TEST_SELECTION.md), check that the connected server offers the read-only `grai_test_plan` and, with `--setup`, the confirmed `grai_test_record`. Your test runner executes the tests and supplies results. GRAI never runs project code.
 
-## Java CLI
+## CLI
 
-Run `grai doctor` to check the CLI and Java worker. Run `grai analyze` inside a Java Git checkout and then `grai search "checkout" --text`. Neither command needs a running server.
+Run `grai doctor` to check the CLI and Java worker. Run `grai analyze` inside a Java or TypeScript Git checkout and then `grai search "checkout" --text`. Neither command needs a running server.
 
 The CLI works independently of any chat client. From a manual build use `binary="$PWD/target/grai"`. After guided installation use `binary="$HOME/.local/share/grai/0.4.0/codex/plugins/grai/server/grai"`. Check the installation with `"$binary" --version` before selecting a project.
 
@@ -228,7 +230,7 @@ Removing a client integration leaves project maps and stored receipts on disk. K
 
 Every package starts `grai serve --interactive --multi --threads 5 --setup --watch`. For a custom stdio client, the shorter `grai mcp` is equivalent. Use `grai mcp --no-watch` for manual refresh. The client manages the process. No background daemon is installed. A new server has no active project. Installation alone triggers no indexing, folder selection or monitoring. An unbound `index_status` works before any project is selected.
 
-The assistant calls `grai_analyze` with `{"confirm":true,"workspace":"/current/chat/directory"}` to discover a checkout, `{"confirm":true,"choose_folder":true}` for a folder chooser, or `{"confirm":true,"path":"/absolute/path/to/project"}` for a specific directory. When the host supports MCP roots, a call without a selector can discover a single local workspace. Review the path in macOS and approve only the intended directory. The dialog states that descriptions send whole Java files, comments included, and that the first run stops at 100 declarations. Search results and source snippets can reach the host model. Direct file assignments for AI descriptions send whole eligible Java files, comments included, to the model in parts of up to 3,000 lines and 32 KiB. A file with a longer single line is listed in `files_skipped` and is not assigned. Each worker read stays under about 60 KiB, about 20,000 tokens, within Claude Code's default `MAX_MCP_OUTPUT_TOKENS` of 25,000. Choose a project you are allowed to share. Exclude sensitive paths with `.graiignore` before indexing. When launched from a linked worktree, choose between the primary checkout and the current one. Confirm the actual branch. Review and commit the shared source maps and project policy alongside the matching code. Only a reviewed Git commit makes the descriptions part of the branch. Indexes, locks, private database files and progress pages stay local.
+The assistant calls `grai_analyze` with `{"confirm":true,"workspace":"/current/chat/directory"}` to discover a checkout, `{"confirm":true,"choose_folder":true}` for a folder chooser, or `{"confirm":true,"path":"/absolute/path/to/project"}` for a specific directory. When the host supports MCP roots, a call without a selector can discover a single local workspace. Review the path in macOS and approve only the intended directory. The dialog states that descriptions send whole Java or TypeScript files, comments included, and that the first run stops at 100 declarations. Search results and source snippets can reach the host model. Direct file assignments for AI descriptions send whole eligible Java or TypeScript files, comments included, to the model in parts of up to 3,000 lines and 32 KiB. A file with a longer single line is listed in `files_skipped` and is not assigned. Each worker read stays under about 60 KiB, about 20,000 tokens, within Claude Code's default `MAX_MCP_OUTPUT_TOKENS` of 25,000. Choose a project you are allowed to share. Exclude sensitive paths with `.graiignore` before indexing. When launched from a linked worktree, choose between the primary checkout and the current one. Confirm the actual branch. Review and commit the shared source maps and project policy alongside the matching code. Only a reviewed Git commit makes the descriptions part of the branch. Indexes, locks, private database files and progress pages stay local.
 
 After approval, up to five workers index the selected project. GRAI writes Markdown maps under `.grai/src/` and the navigation index to `.grai/_index.grai`. It creates the SQLite database under `~/.grai/db/<id>/index.db`. The checkout identity determines the directory. Missing databases are rebuilt on the next approved analysis. See [local storage and Git](README.md#local-storage-and-git) for recovery and older installations. For example, `src/main/java/Shop.java` maps to `.grai/src/src/main/java/Shop.java.grai`. Open the maps as Markdown.
 

@@ -94,6 +94,7 @@ struct Plan<'a> {
     recent: BTreeSet<String>,
     fallback: bool,
     skipped: usize,
+    catalog: &'static str,
     context: String,
     inventory: String,
     key: String,
@@ -127,11 +128,22 @@ impl<'a> Plan<'a> {
             req.tests.is_some(),
             &tests,
         ))?;
+        // Retain the 0.4.0 fingerprint on Java-only checkouts. Changes in
+        // module resolution or the TS analyzer can affect any TypeScript test.
+        let inventory = if scan.files.iter().any(|f| crate::files::typescript(&f.path)) {
+            hash((inventory, &scan.configs, crate::typescript::identity()))?
+        } else {
+            inventory
+        };
         let mut fallback = snapshot.analysis.limitations.iter().any(|s| {
             s.starts_with("syntax_only")
                 || matches!(
                     s.as_str(),
-                    "syntax_scan_incomplete"
+                    "ts_parse_errors"
+                        | "ts_config_errors"
+                        | "ts_config_inheritance_incomplete"
+                        | "ts_unresolved_imports"
+                        | "syntax_scan_incomplete"
                         | "java_parse_errors"
                         | "duplicate_type_declarations"
                         | "duplicate_signatures"
@@ -170,6 +182,15 @@ impl<'a> Plan<'a> {
             recent,
             fallback,
             skipped: scan.skipped,
+            catalog: if req.tests.is_some() {
+                "runner"
+            } else {
+                match crate::typescript::scope(scan) {
+                    "indexed_java_sources" => "java_test_sources",
+                    "indexed_typescript_sources" => "typescript_test_sources",
+                    _ => "mixed_test_sources",
+                }
+            },
             context,
             inventory,
             key,
@@ -307,7 +328,7 @@ impl<'a> Plan<'a> {
         let mut result = json!({
             "tool":PLAN,"schema":1,"snapshot":self.snapshot.id,"plan_id":plan_id,
             "indexed_sources_sha256":hash(&self.snapshot.hashes)?,
-            "catalog":if req.tests.is_some() {"runner"} else {"java_test_sources"},
+            "catalog":self.catalog,
             "preview":req.context.is_none(),"cache_damaged":damaged,
             "summary":{"total":self.tests.len(),"run":counts[0],"deferred":counts[1],"cached":counts[2],
             "cached_duration_ms":saved},

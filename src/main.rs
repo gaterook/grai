@@ -16,6 +16,7 @@ mod source;
 mod staged;
 mod store;
 mod testplan;
+mod typescript;
 mod worker;
 mod workspace;
 
@@ -33,7 +34,7 @@ use std::{
 #[command(
     name = "grai",
     version,
-    about = "Local Java source maps and code navigation"
+    about = "Local Java and TypeScript source maps and code navigation"
 )]
 struct Cli {
     /// Fixed project for CLI commands and fixed-root servers.
@@ -50,14 +51,14 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
-    /// Analyze the current Git checkout or one explicit Java directory.
+    /// Analyze the current Git checkout or one explicit Java or TypeScript directory.
     Analyze {
         #[arg(conflicts_with = "repo")]
         path: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
     },
-    /// Search the current Java index using plain text.
+    /// Search the current source index using plain text.
     Search { query: String },
     /// Find likely edit locations with callers, dependencies and related tests.
     Locate {
@@ -92,6 +93,8 @@ enum Action {
     },
     /// Check the local CLI and Java query worker without opening a project.
     Doctor,
+    /// Show the license and third-party notices for the bundled TypeScript compiler.
+    Licenses,
     /// Start a local multi-project MCP server on stdio. Open nothing until approved.
     Mcp {
         #[arg(long)]
@@ -115,7 +118,7 @@ enum Action {
         #[arg(long, requires = "interactive", value_name = "ABSOLUTE_PATH")]
         allow_root: Vec<PathBuf>,
     },
-    /// Local Java analysis. Optional SCIP input must be pinned independently.
+    /// Local Java and TypeScript analysis. Optional SCIP input must be pinned independently.
     #[command(alias = "init")]
     Index {
         #[arg(long)]
@@ -199,7 +202,7 @@ enum Action {
 
 #[derive(Subcommand)]
 enum TestAction {
-    /// Read a JSON plan request from stdin. An empty input previews Java test sources.
+    /// Read a JSON plan request from stdin. An empty input previews Java and TypeScript test sources.
     Plan,
     /// Read a confirmed JSON result batch from stdin. Never executes project code.
     Record,
@@ -293,6 +296,7 @@ fn run() -> Result<()> {
             }
             return report(report_data, false);
         }
+        Action::Licenses => return typescript::licenses(),
         Action::Doctor => return report(quick::doctor()?, cli.text),
         Action::Eval { suite } => return report(eval::run(suite)?, cli.text),
         _ => (),
@@ -432,6 +436,7 @@ fn run() -> Result<()> {
         Action::Eval { .. }
         | Action::Analyze { .. }
         | Action::Doctor
+        | Action::Licenses
         | Action::Progress { .. }
         | Action::Search { .. }
         | Action::Locate { .. }

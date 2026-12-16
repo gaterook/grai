@@ -17,6 +17,9 @@ pub struct Symbol {
     pub end_line: u32,
     pub start_byte: usize,
     pub end_byte: usize,
+    /// Exact UTF-8 identifier span when supplied by the TypeScript compiler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<[usize; 2]>,
     pub parent: String,
     pub test: bool,
     pub entry: bool,
@@ -37,6 +40,9 @@ pub struct Site {
     pub line: u32,
     pub start_byte: usize,
     pub end_byte: usize,
+    /// Exact UTF-8 identifier span when supplied by the TypeScript compiler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<[usize; 2]>,
     pub dispatch: String,
     pub condition: String,
     pub candidates: Vec<String>,
@@ -1148,6 +1154,7 @@ mod tests {
         let source = format!("{}reserve HTTPClient sha256Hash", " ".repeat(2000));
         let path = "src/%_/XMLParser.java";
         let scan = Scan {
+            configs: Default::default(),
             files: vec![crate::files::Source {
                 path: path.into(),
                 text: source.clone(),
@@ -1304,6 +1311,7 @@ mod tests {
         let source = "class A { int f; void m() { f = f + 1; m(); } }\n".to_owned();
         let path = "src/A.java";
         let scan = Scan {
+            configs: Default::default(),
             files: vec![crate::files::Source {
                 path: path.into(),
                 text: source.clone(),

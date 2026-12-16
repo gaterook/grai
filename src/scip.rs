@@ -1,4 +1,4 @@
-//! Pinned, offline import of Java occurrences. The index never supplies a filesystem path to open.
+//! Pinned, offline import of Java and TypeScript occurrences. The index never supplies a filesystem path to open.
 //! Field numbers follow https://github.com/scip-code/scip/blob/main/scip.proto.
 use crate::{
     files::{Scan, digest},
@@ -30,6 +30,8 @@ struct Manifest {
     tool: Tool,
     position_encoding: Option<i32>,
     sources: BTreeMap<String, String>,
+    #[serde(default)]
+    configs: BTreeMap<String, String>,
 }
 
 #[derive(Message, Deserialize, PartialEq)]
@@ -247,7 +249,30 @@ impl Anchors {
             .or_insert(Some(id));
     }
 
-    fn new(text: &str, methods: &[(usize, &Symbol)], sites: &[(usize, &Site)]) -> Self {
+    // The TypeScript compiler provides the selected identifier itself. Never
+    // scan TSX, template strings, optional calls or nested arguments as Java.
+    fn typescript(text: &str, methods: &[(usize, &Symbol)], sites: &[(usize, &Site)]) -> Self {
+        let mut anchors = Self::default();
+        let token = |identifier: Option<[usize; 2]>, start: usize, end: usize, name: &str| {
+            let [a, b] = identifier?;
+            (start <= a && a < b && b <= end && text.get(a..b) == Some(name)).then_some((a, b))
+        };
+        for &(id, s) in methods {
+            if let Some(span) = token(s.identifier, s.start_byte, s.end_byte, &s.name) {
+                Self::unique(&mut anchors.declarations, span, id);
+            }
+        }
+        for &(id, s) in sites {
+            if matches!(s.op.as_str(), "CALL" | "REFERENCE")
+                && let Some(span) = token(s.identifier, s.start_byte, s.end_byte, &s.name)
+            {
+                Self::unique(&mut anchors.references, span, id);
+            }
+        }
+        anchors
+    }
+
+    fn java(text: &str, methods: &[(usize, &Symbol)], sites: &[(usize, &Site)]) -> Self {
         let mut anchors = Self::default();
         // Java translates Unicode escapes before lexical analysis. A raw token
         // match is unsafe in this case, so keep the worker's facts unchanged.
@@ -318,6 +343,7 @@ impl Anchors {
 
 #[derive(Default)]
 struct Evidence {
+    typescript: bool,
     definitions: HashMap<String, Option<usize>>,
     references: HashMap<usize, Option<String>>,
     occurrences: usize,
@@ -343,7 +369,11 @@ impl Evidence {
         // Definition, read and test are the only applicable role bits.
         if o.roles & !(1 | 8 | 32) != 0
             || o.symbol.starts_with("local ")
-            || !o.symbol.ends_with(").")
+            || if self.typescript {
+                !o.symbol.starts_with("scip-typescript npm ") || !o.symbol.ends_with('.')
+            } else {
+                !o.symbol.ends_with(").")
+            }
         {
             return Ok(());
         }
@@ -377,22 +407,33 @@ impl Evidence {
             };
             let target = &analysis.symbols[*id];
             let site = &mut analysis.sites[index];
-            let Some((_, method)) = symbol.rsplit_once('#') else {
-                continue;
-            };
-            let Some((name, _)) = method.split_once('(') else {
-                continue;
-            };
-            let name = name.trim_matches('`');
-            let constructor = name == "<init>";
-            let different_target = if constructor {
-                site.op == "CALL"
+            let name_matches = if self.typescript {
+                // Named functions and methods have a method descriptor. A
+                // variable holding an arrow function has a term descriptor.
+                let clean = symbol
+                    .strip_suffix("().")
+                    .or_else(|| symbol.strip_suffix('.'));
+                clean
+                    .and_then(|s| s.rsplit_once(['/', '#', '.']))
+                    .is_some_and(|(_, name)| name.trim_matches('`') == target.name)
+                    && site.name == target.name
             } else {
-                name != target.name || site.op == "CONSTRUCT"
-            } || site.target.as_ref().is_some_and(|id| id != &target.id)
-                || (!site.candidates.is_empty() && !site.candidates.contains(&target.id));
-            if different_target
-                || (site.name != target.name && !matches!(site.name.as_str(), "this" | "super"))
+                let Some((_, method)) = symbol.rsplit_once('#') else {
+                    continue;
+                };
+                let Some((name, _)) = method.split_once('(') else {
+                    continue;
+                };
+                let name = name.trim_matches('`');
+                (if name == "<init>" {
+                    site.op != "CALL"
+                } else {
+                    name == target.name && site.op != "CONSTRUCT"
+                }) && (site.name == target.name || matches!(site.name.as_str(), "this" | "super"))
+            };
+            if !name_matches
+                || site.target.as_ref().is_some_and(|id| id != &target.id)
+                || (!site.candidates.is_empty() && !site.candidates.contains(&target.id))
             {
                 conflicts += 1;
             } else if site.resolution == "resolved" {
@@ -412,6 +453,11 @@ impl Evidence {
     }
 }
 
+static NPM_VERSION: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$")
+        .expect("npm package version")
+});
+
 fn verify_metadata(data: &[u8], pin: &Manifest) -> Result<()> {
     ensure!(data.len() <= 128 * 1024, "SCIP metadata limit exceeded");
     let m = Metadata::decode(data)?;
@@ -430,8 +476,9 @@ fn verify_metadata(data: &[u8], pin: &Manifest) -> Result<()> {
         "Expected a local SCIP project root URI"
     );
     ensure!(
-        pin.tool.name == "scip-java"
-            && (1..=128).contains(&pin.tool.version.len())
+        (1..=128).contains(&pin.tool.version.len())
+            && (pin.tool.name == "scip-java"
+                || (pin.tool.name == "scip-typescript" && NPM_VERSION.is_match(&pin.tool.version)))
             && pin
                 .tool
                 .version
@@ -467,6 +514,19 @@ pub fn apply(
         pin.sources == scan.hashes && !pin.sources.is_empty(),
         "SCIP source inventory or hash mismatch"
     );
+    let typescript = pin.tool.name == "scip-typescript";
+    ensure!(
+        if typescript {
+            pin.configs.len() == scan.configs.len()
+                && scan
+                    .configs
+                    .iter()
+                    .all(|(path, text)| pin.configs.get(path) == Some(&digest(text)))
+        } else {
+            pin.configs.is_empty()
+        },
+        "SCIP configuration inventory or hash mismatch"
+    );
     let bytes = artifact(scip, 128 * 1024 * 1024, &pin.scip_sha256)
         .context("SCIP artifact integrity check failed")?;
     let files: HashMap<_, _> = scan
@@ -490,7 +550,10 @@ pub fn apply(
             sites.entry(file).or_default().push((index, s));
         }
     }
-    let mut evidence = Evidence::default();
+    let mut evidence = Evidence {
+        typescript,
+        ..Evidence::default()
+    };
     let mut metadata = false;
     let mut seen = HashSet::new();
     fields(&bytes, false, |tag, value| {
@@ -508,8 +571,19 @@ pub fn apply(
                 );
                 let doc = Document::decode(value)?;
                 ensure!(
-                    doc.language.eq_ignore_ascii_case("java"),
-                    "Expected a Java SCIP document"
+                    if typescript {
+                        crate::files::typescript(&doc.path)
+                            && doc
+                                .language
+                                .eq_ignore_ascii_case(if doc.path.ends_with(".tsx") {
+                                    "TypeScriptReact"
+                                } else {
+                                    "TypeScript"
+                                })
+                    } else {
+                        doc.path.ends_with(".java") && doc.language.eq_ignore_ascii_case("java")
+                    },
+                    "SCIP document language or path mismatches the indexer"
                 );
                 let text = *files
                     .get(doc.path.as_str())
@@ -530,11 +604,13 @@ pub fn apply(
                 );
                 let coords = Coordinates::new(text, encoding)?;
                 let key = doc.path.as_str();
-                let ast = Anchors::new(
-                    text,
-                    methods.get(key).map_or(&[], Vec::as_slice),
-                    sites.get(key).map_or(&[], Vec::as_slice),
-                );
+                let methods = methods.get(key).map_or(&[][..], Vec::as_slice);
+                let sites = sites.get(key).map_or(&[][..], Vec::as_slice);
+                let ast = if typescript {
+                    Anchors::typescript(text, methods, sites)
+                } else {
+                    Anchors::java(text, methods, sites)
+                };
                 ensure!(seen.insert(doc.path), "Duplicate SCIP document");
                 fields(value, true, |number, item| {
                     if number == 2 {

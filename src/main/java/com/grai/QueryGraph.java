@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -28,6 +29,8 @@ final class QueryGraph {
             .thenComparingInt(Symbol::startByte).thenComparing(Symbol::signature).thenComparing(Symbol::id);
 
     final Snapshot snapshot;
+    final String scope;
+    private final Set<String> moduleFilesWithDeclarations = new HashSet<>();
     final int unresolved;
     final int ambiguous;
     final Map<String, Symbol> symbols = new LinkedHashMap<>();
@@ -42,6 +45,11 @@ final class QueryGraph {
 
     QueryGraph(Snapshot snapshot) {
         this.snapshot = snapshot;
+        var files = snapshot.hashes().keySet();
+        boolean ts = files.stream().anyMatch(QueryGraph::typescript);
+        boolean java = files.stream().anyMatch(path -> path.endsWith(".java"));
+        scope = !ts ? "indexed_java_sources"
+                : java ? "indexed_java_and_typescript_sources" : "indexed_typescript_sources";
         snapshot.analysis().symbols().stream().sorted(ORDER).forEach(s -> {
             symbols.put(s.id(), s);
             children.computeIfAbsent(s.parent(), k -> new ArrayList<>()).add(s);
@@ -51,6 +59,11 @@ final class QueryGraph {
             int stop = s.signature().indexOf('(');
             if (stop >= 0) indexAlias(s, s.signature().substring(0, stop));
         });
+        if (ts) {
+            for (Symbol s : symbols.values()) {
+                if (typescript(s.file()) && !module(s) && topLevel(s)) moduleFilesWithDeclarations.add(s.file());
+            }
+        }
         for (Relation r : snapshot.analysis().relations()) {
             if (symbols.containsKey(r.from()) && symbols.containsKey(r.to())) {
                 relations.computeIfAbsent(r.from(), k -> new ArrayList<>()).add(r);
@@ -79,6 +92,26 @@ final class QueryGraph {
                 attachRationales(outgoing.getOrDefault(owner, List.of()), description.links());
             }
         }
+    }
+
+    static boolean typescript(String file) {
+        return file.endsWith(".ts") || file.endsWith(".tsx") || file.endsWith(".mts") || file.endsWith(".cts");
+    }
+
+    static boolean module(Symbol symbol) {
+        return symbol.kind().equals("type") && symbol.name().startsWith("<module>") && typescript(symbol.file());
+    }
+
+    private boolean topLevel(Symbol symbol) {
+        Symbol parent = symbols.get(symbol.parent());
+        return parent == null || module(parent);
+    }
+
+    // File-level functions and variables are children of a synthetic module.
+    // Show the module itself only for scripts with no named declarations.
+    boolean outlineRoot(Symbol symbol) {
+        if (module(symbol)) return !moduleFilesWithDeclarations.contains(symbol.file());
+        return topLevel(symbol) && (symbol.kind().equals("type") || typescript(symbol.file()));
     }
 
     // Mirrors enrich::link_key. Older single-offset links never identify a chained call.
@@ -147,9 +180,15 @@ final class QueryGraph {
         Symbol id = symbols.get(key);
         if (id != null) return List.of(id);
         List<Symbol> exact = signatures.get(key);
-        if (exact != null) return Collections.unmodifiableList(exact);
         String suffix = tail(key);
         List<Symbol> matches = aliasTails.getOrDefault(suffix, List.of());
+        if (exact != null) {
+            // A default-package Java type has an unqualified signature. A
+            // TypeScript declaration with that same name must stay selectable.
+            boolean collision = suffix.equals(key) && scope.equals("indexed_java_and_typescript_sources")
+                    && matches.stream().anyMatch(s -> typescript(s.file()) != typescript(exact.getFirst().file()));
+            if (!collision) return Collections.unmodifiableList(exact);
+        }
         if (suffix.equals(key)) return Collections.unmodifiableList(matches);
         return matches.stream().filter(s -> alias(s, key)).toList();
     }

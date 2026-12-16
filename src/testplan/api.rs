@@ -1,4 +1,4 @@
-//! Test runners own non-Java inventory and environment digests. No reported
+//! Test runners own non-indexed inventory and environment digests. No reported
 //! path is opened, resolved or used as a command by this endpoint.
 use super::*;
 use crate::files::{excluded, validate};
@@ -8,9 +8,9 @@ pub(crate) fn schema(record: bool) -> Value {
     let id = json!({"type":"string","minLength":1,"maxLength":512});
     let path = json!({"type":"string","minLength":1,"maxLength":4096});
     let mut schema = json!({"type":"object","additionalProperties":false,"required":[],"properties":{
-        "context":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"Runner SHA-256 over environment, runner configuration, dependencies and all relevant inputs outside the Java index. Never guess. Omit for a preview without cache reuse."},
-        "inputs":{"type":"object","maxProperties":1000,"additionalProperties":sha,"description":"Extra project-relative non-Java input paths to SHA-256 digests. Changes invalidate the whole catalog."},
-        "tests":{"type":"array","minItems":1,"maxItems":1000,"description":"Optional actual runner inventory instead of Java test source discovery. Use stable IDs. Each source must be indexed or in inputs.",
+        "context":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"Runner SHA-256 over environment, runner configuration, dependencies and all relevant inputs outside the source index. Never guess. Omit for a preview without cache reuse."},
+        "inputs":{"type":"object","maxProperties":1000,"additionalProperties":sha,"description":"Extra project-relative non-indexed input paths to SHA-256 digests. Changes invalidate the whole catalog."},
+        "tests":{"type":"array","minItems":1,"maxItems":1000,"description":"Optional actual runner inventory instead of Java or TypeScript test source discovery. Use stable IDs. Each source must be indexed or in inputs.",
             "items":{"type":"object","additionalProperties":false,"required":["id","source"],"properties":{"id":id,"source":path}}}
     }});
     let props = &mut schema["properties"];
@@ -118,8 +118,8 @@ impl Request {
         for (file, hash) in &req.inputs {
             validate(file)?;
             ensure!(
-                !file.split('/').any(excluded) && !file.ends_with(".java") && sha(hash),
-                Rejected("Expected non-Java project inputs and SHA-256 digests")
+                !file.split('/').any(excluded) && sha(hash),
+                Rejected("Expected non-indexed project inputs and SHA-256 digests")
             );
         }
         Ok(req)
@@ -130,6 +130,10 @@ impl Request {
         scan: &Scan,
         snapshot: &Snapshot,
     ) -> Result<BTreeMap<String, String>> {
+        ensure!(
+            self.inputs.keys().all(|p| !snapshot.hashes.contains_key(p)),
+            Rejected("Expected non-indexed project inputs and SHA-256 digests")
+        );
         let mut tests = BTreeMap::new();
         if let Some(runner) = &self.tests {
             ensure!(

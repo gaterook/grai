@@ -25,6 +25,22 @@ OTHER = SYMBOL + "pay(+1)."
 CTOR = SYMBOL + "`<init>`()."
 
 
+TS_SOURCE = """export function pay(n: number) { return n; }
+export const fee = () => 1;
+export class Bank { pay(n: number) { return n; } }
+"""
+TS_VIEW = """import { fee, pay } from './Bank';
+export function checkout(service: any) {
+  return <div>{/* 🚀 pay */ service.pay(fee()) + pay(3)}</div>;
+}
+"""
+TS_PREFIX = "scip-typescript npm shop 1.0.0 app/`Bank.ts`/"
+TS_METHOD = TS_PREFIX + "Bank#pay()."
+TS_CALL = TS_PREFIX + "pay()."
+TS_FEE = TS_PREFIX + "fee."
+TS_CONFIG = '{"compilerOptions":{"jsx":"preserve"}}'
+
+
 def varint(n):
     out = bytearray()
     while n > 127:
@@ -41,8 +57,8 @@ def field(tag, value):
     return varint(tag << 3 | 2) + varint(len(data)) + data
 
 
-def point(line, word, encoding, index=0):
-    prefix = CODE.splitlines()[line].split(word)
+def point(line, word, encoding, index=0, code=CODE):
+    prefix = code.splitlines()[line].split(word)
     n = len(word.join(prefix[:index + 1]).encode({1: "utf-8", 2: "utf-16le", 3: "utf-32le"}[encoding]))
     start = n // {1: 1, 2: 2, 3: 4}[encoding]
     return line, start, start + len(word)
@@ -82,8 +98,6 @@ class Scip(unittest.TestCase):
 
     def prepare(self, encoding=2, *, path=PATH, extra=b"", fallback=False, overrides=None,
                 suffix=b"", occurrences=None):
-        tool = field(1, "scip-java") + field(2, "1.2.3") + field(3, "index")
-        meta = field(1, field(2, tool) + field(3, self.uri) + field(4, 1))
         if occurrences is None:
             occurrences = b"".join([
                 occurrence(CTOR, point(2, "Module", encoding), 1),
@@ -97,17 +111,83 @@ class Scip(unittest.TestCase):
         doc = field(1, path) + field(4, "java") + occurrences + extra
         if not fallback:
             doc += field(6, encoding)
-        data = meta + field(2, doc) + suffix
+        settings = {"position_encoding": encoding} if fallback else {}
+        return self.write_index(field(2, doc) + suffix, "scip-java", "1.2.3", ["index"],
+                                overrides, **settings)
+
+    def write_index(self, docs, name, version, arguments, overrides, **settings):
+        tool = field(1, name) + field(2, version) + b"".join(field(3, arg) for arg in arguments)
+        data = field(1, field(2, tool) + field(3, self.uri) + field(4, 1)) + docs
         self.index.write_bytes(data)
-        pin = dict(version=1, project_root=self.uri, tool=dict(name="scip-java", version="1.2.3", arguments=["index"]),
-                   build_profile_sha256=sha256(b"JDK 21, test profile").hexdigest(),
+        pin = dict(version=1, project_root=self.uri, tool=dict(name=name, version=version, arguments=arguments),
+                   build_profile_sha256=sha256(b"test profile").hexdigest(),
                    scip_sha256=sha256(data).hexdigest(),
-                   sources={p: sha256(text.encode()).hexdigest() for p, text in self.files.items()})
-        if fallback:
-            pin["position_encoding"] = encoding
+                   sources={p: sha256(text.encode()).hexdigest() for p, text in self.files.items()},
+                   **settings)
         self.manifest.write_text(json.dumps({**pin, **(overrides or {})}))
         return ["index", "--scip", self.index, "--scip-manifest", self.manifest,
                 "--scip-trust", sha256(self.manifest.read_bytes()).hexdigest()]
+
+    def typescript_files(self):
+        self.files.update({"app/Bank.ts": TS_SOURCE, "app/Start.tsx": TS_VIEW})
+        for path, text in self.files.items():
+            (self.root / path).write_bytes(text.encode())
+        (self.root / "tsconfig.json").write_text(TS_CONFIG)
+
+    def prepare_typescript(self, *, language="TypeScriptReact", path="app/Start.tsx",
+                           name="scip-typescript", version="0.6.2", overrides=None, refs=None):
+        definitions = b"".join(occurrence(symbol, point(i, word, 2, code=TS_SOURCE), 1)
+                               for i, (word, symbol) in enumerate([
+                                   ("pay", TS_CALL), ("fee", TS_FEE), ("pay", TS_METHOD)]))
+        if refs is None:
+            refs = (occurrence(TS_METHOD, point(2, "pay", 2, 1, TS_VIEW), 0, 8)
+                    + occurrence(TS_FEE, point(2, "fee", 2, 0, TS_VIEW))
+                    + occurrence(TS_CALL, point(2, "pay", 2, 2, TS_VIEW)))
+        docs = (field(2, field(1, "app/Bank.ts") + field(4, "TypeScript") + field(6, 2) + definitions)
+                + field(2, field(1, path) + field(4, language) + field(6, 2) + refs))
+        return self.write_index(docs, name, version, [], overrides,
+                                configs={"tsconfig.json": sha256(TS_CONFIG.encode()).hexdigest()})
+
+    def test_typescript_exact_tokens_and_compiler_bindings(self):
+        self.typescript_files()
+        query = ("query", "get_calls", '{"symbol":"checkout","direction":"out","max_tokens":8000}')
+        self.cli("index")
+        self.assertEqual(self.cli(*query)["results"][0]["resolution"], "unresolved")
+        result = self.cli(*self.prepare_typescript())["scip"]
+        self.assertEqual(result["tool"], "scip-typescript")
+        self.assertEqual((result["definitions"], result["upgraded"], result["confirmed"]), (3, 1, 2), result)
+        self.assertEqual(self.cli("check")["scip"], result)
+        self.assertEqual(self.cli(*query)["results"][0]["target"], "app.Bank.Bank#pay(number)")
+
+        # A comment, partial token and conflicting binding must not
+        # capture the call or redirect the compiler-resolved free function.
+        line, start, end = point(2, "pay", 2, 1, TS_VIEW)
+        refs = (occurrence(TS_METHOD, point(2, "pay", 2, 0, TS_VIEW))
+                + occurrence(TS_METHOD, (line, start + 1, end))
+                + occurrence(TS_METHOD, point(2, "pay", 2, 2, TS_VIEW)))
+        result = self.cli(*self.prepare_typescript(refs=refs))["scip"]
+        self.assertEqual((result["conflicts"], result["upgraded"]), (1, 0))
+        calls = self.cli(*query)["results"]
+        self.assertEqual(calls[0]["resolution"], "unresolved")
+        self.assertEqual(calls[-1]["target"], "app.Bank#pay(number)")
+
+    def test_typescript_rejects_mismatches_before_publication(self):
+        self.typescript_files()
+        args = self.prepare_typescript()
+        db = Path(self.cli(*args)["database_path"])
+        before = db.read_bytes()
+        for case in [
+                dict(language="TypeScript"), dict(language="JavaScriptReact"), dict(language=""),
+                dict(path=PATH), dict(path="../app/Start.tsx"), dict(name="unknown"),
+                dict(version=""), dict(version="development"),
+                dict(overrides=dict(tool=dict(name="scip-typescript", version="9.0.0", arguments=[]))),
+                dict(overrides=dict(configs={})), dict(overrides=dict(sources={}))]:
+            with self.subTest(case=case):
+                self.cli(*self.prepare_typescript(**case), fail=True)
+                self.assertEqual(db.read_bytes(), before)
+        (self.root / "tsconfig.json").write_text(TS_CONFIG + " ")
+        self.cli(*self.prepare_typescript(), fail=True)
+        self.assertEqual(db.read_bytes(), before)
 
     def calls(self):
         return self.cli("query", "get_calls", '{"symbol":"start","direction":"out","max_tokens":8000}')["results"]

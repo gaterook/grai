@@ -559,8 +559,7 @@ fn shown(s: &Symbol) -> &str {
     }
 }
 
-/// The kind word of a type heading. JavaScan.visitClass writes these fixed
-/// summaries for every declared type.
+/// The kind word of a type heading, from fixed analyzer summaries.
 fn kind(s: &Symbol) -> Option<&'static str> {
     Some(match s.summary.as_str() {
         "Declares a class." => "class",
@@ -568,6 +567,8 @@ fn kind(s: &Symbol) -> Option<&'static str> {
         "Declares an enumeration." => "enum",
         "Declares a record." => "record",
         "Declares an annotation type." => "annotation",
+        "Declares a type alias." => "type alias",
+        "Declares a TypeScript module." => "module",
         _ => return None,
     })
 }

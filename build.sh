@@ -3,7 +3,7 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")" && pwd -P)"
 if [[ $# != 0 ]]; then
-  echo "Usage: $0 (choose a Java project in chat after installation)" >&2
+  echo "Usage: $0 (choose a Java or TypeScript project in chat after installation)" >&2
   exit 2
 fi
 cd "$root"
@@ -16,7 +16,7 @@ if ! command -v cargo >/dev/null && [[ -x target/toolchain/cargo/bin/cargo ]]; t
   export RUSTUP_HOME="$root/target/toolchain/rustup"
   export PATH="$CARGO_HOME/bin:$PATH"
 fi
-for tool in cargo mvn python3; do
+for tool in cargo mvn python3 node npm; do
   if ! command -v "$tool" >/dev/null; then
     echo "Missing $tool. See README.md for prerequisites." >&2
     exit 1
@@ -37,6 +37,9 @@ options += ["--remap-path-prefix=" + os.path.expanduser("~") + "=/home/user",
 print("\x1f".join(options))
 PY
 )"
+# The compiler is embedded in the executable. Never use the project's node_modules.
+npm ci --prefix typescript --ignore-scripts --no-audit --no-fund
+test -s typescript/node_modules/typescript/lib/typescript.js
 mvn -B -q package
 cargo test --release --locked
 # Copy the executable Cargo built. With a build target it lies under target/<triple>/.

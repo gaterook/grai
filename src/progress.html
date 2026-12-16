@@ -40,7 +40,7 @@ button:disabled{opacity:.6;cursor:default}
 </style></head>
 <body>
 <main>
-<header><strong><svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6v12m0-6h6l6-6m-6 6 6 6"/><g fill="currentColor"><circle cx="6" cy="5" r="2"/><circle cx="18" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="19" r="2"/></g></svg>GRAI <span>Java workspace</span></strong><time id="time"></time></header>
+<header><strong><svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6v12m0-6h6l6-6m-6 6 6 6"/><g fill="currentColor"><circle cx="6" cy="5" r="2"/><circle cx="18" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="19" r="2"/></g></svg>GRAI <span>Workspace</span></strong><time id="time"></time></header>
 <section>
 <div class="row"><h2>Code analysis <span class="spinner" id="codeSpinner" role="img" aria-label="Analyzing code" hidden></span></h2><b id="state">Waiting</b></div>
 <output id="count">—</output>
@@ -97,7 +97,7 @@ function render(data) {
       syntax ? 'Syntax only' : ready ? 'Indexed' : 'Waiting';
   text('state', state);
   el('state').classList.toggle('warn', Boolean(syntax || failed || stale));
-  count('count', data.files, 'Java files');
+  count('count', data.files, 'Source files');
   el('analysis').value = ready && !stale ? 6 : data.step || 0;
   text('details', data.policy_changed ? 'Review exclusions and select the project again in chat.' :
     failed ? 'Check index_status before resuming.' : stale ? 'The last snapshot is out of date.' :

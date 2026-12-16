@@ -1,6 +1,6 @@
 ---
 name: locate
-description: Find the Java code behind a behavior, bug or feature request, with related callers and tests. No class or method name is needed.
+description: Find the Java and TypeScript code behind a behavior, bug or feature request, with related callers and tests. No class or method name is needed.
 ---
 
 # Find the code responsible for a behavior

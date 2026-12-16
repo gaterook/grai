@@ -55,7 +55,9 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: tests/tools/package-lock.json
+          cache-dependency-path: |
+            tests/tools/package-lock.json
+            typescript/package-lock.json
       - name: Install the pinned test clients
         run: npm ci --prefix tests/tools --ignore-scripts --no-audit --no-fund
       - name: Show tool versions

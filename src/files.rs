@@ -39,6 +39,65 @@ pub fn digest(bytes: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(bytes.as_ref()))
 }
 
+pub(crate) fn typescript(path: &str) -> bool {
+    matches!(
+        path.rsplit_once('.'),
+        Some((_, "ts" | "tsx" | "mts" | "cts"))
+    )
+}
+
+pub(crate) fn source_path(path: &str) -> bool {
+    path.ends_with(".java") || typescript(path)
+}
+
+pub(crate) fn tsconfig(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.starts_with("tsconfig.") && name.ends_with(".json")
+}
+
+// TypeScript adds single-quoted and template strings, typed variable
+// declarations and object literals. Check the same key names in configs.
+pub(crate) static TS_SECRET: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r#"(?i)\b(?:password|passwd|api_?key|access_?token|client_?secret|secret_?key)\b["']?\s*(?::\s*string\s*)?[:=]\s*(?:"[^"\r\n]{6,}"|'[^'\r\n]{6,}'|\x60[^\x60]{6,}\x60)"#)
+        .expect("constant TypeScript credential pattern")
+});
+
+pub(crate) fn sensitive(path: &str, text: &str) -> bool {
+    SENSITIVE.is_match(text) || ((typescript(path) || tsconfig(path)) && TS_SECRET.is_match(text))
+}
+
+fn test_path(path: &str) -> bool {
+    let ts = typescript(path);
+    path.split('/').any(|part| {
+        matches!(
+            part,
+            "test" | "tests" | "testFixtures" | "integrationTest" | "androidTest"
+        ) || ts && part == "__tests__"
+    }) || path.ends_with("Test.java")
+        || path.ends_with("Tests.java")
+        || ts
+            && path
+                .rsplit('/')
+                .next()
+                .and_then(|name| name.rsplit_once('.'))
+                .is_some_and(|(stem, _)| matches!(stem.rsplit('.').next(), Some("spec" | "test")))
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Languages {
+    #[default]
+    Both,
+    Java,
+    TypeScript,
+}
+
+impl Languages {
+    pub(crate) fn accepts(self, path: &str) -> bool {
+        (self != Self::TypeScript && path.ends_with(".java"))
+            || (self != Self::Java && (typescript(path) || tsconfig(path)))
+    }
+}
+
 #[derive(Serialize)]
 pub struct Source {
     pub path: String,
@@ -188,6 +247,7 @@ const MAX_NAMED: usize = 10;
 /// One source read by a scan.
 enum Loaded {
     Source(Source),
+    Config(String, String),
     Sensitive,
     Encoding(String),
 }
@@ -195,13 +255,16 @@ enum Loaded {
 pub struct Scan {
     pub files: Vec<Source>,
     pub hashes: BTreeMap<String, String>,
+    /// Screened compiler settings. Bind these to the scan, never to a source
+    /// card, source excerpt, full-text index or description task.
+    pub configs: BTreeMap<String, String>,
     pub id: String,
     pub skipped: usize,
     pub(crate) skipped_by_reason: Skipped,
     pub policy: String,
     pub language: String,
     pub vectors: bool,
-    /// Java files skipped for their encoding or name, sorted and capped.
+    /// Files skipped for their encoding or name, sorted and capped.
     pub(crate) skipped_files: Vec<SkippedFile>,
     pub drafting: crate::enrich::Drafting,
 }
@@ -209,17 +272,32 @@ const CONFIG: &str = ".grai/config.yaml";
 // Migrate only byte-for-byte defaults. Repository-specific rules take priority.
 const LEGACY_RULES: &[u8] = b"/*\n!/.gitignore\n!/.gitattributes\n!/config.yaml\n!/src/\n/src/**\n!/src/**/\n!/src/**/*.java.grai\n.grai-tmp-*\n";
 const LEGACY_ATTRIBUTES: &[u8] = b"src/**/*.java.grai text eol=lf\n";
-const MAP_RULES: &[u8] = b"/*\n!/.gitignore\n!/.gitattributes\n!/config.yaml\n\
+const JAVA_RULES: &[u8] = b"/*\n!/.gitignore\n!/.gitattributes\n!/config.yaml\n\
     !/src/\n/src/**\n!/src/**/\n!/src/**/*.java.grai\n\
     !/evidence/\n/evidence/**\n!/evidence/**/\n!/evidence/**/*.java.json\n.grai-tmp-*\n";
+const MAP_RULES: &[u8] = b"/*\n!/.gitignore\n!/.gitattributes\n!/config.yaml\n\
+    !/src/\n/src/**\n!/src/**/\n!/src/**/*.java.grai\n\
+    !/src/**/*.ts.grai\n!/src/**/*.tsx.grai\n!/src/**/*.mts.grai\n!/src/**/*.cts.grai\n\
+    !/evidence/\n/evidence/**\n!/evidence/**/\n!/evidence/**/*.java.json\n\
+    !/evidence/**/*.ts.json\n!/evidence/**/*.tsx.json\n!/evidence/**/*.mts.json\n!/evidence/**/*.cts.json\n.grai-tmp-*\n";
 /// Git's built-in union driver keeps both sides of a conflicting hunk without
 /// markers, the current branch's lines first, so merges, rebases,
 /// cherry-picks and stash pops never stop on a card or its evidence. Readers
 /// accept the result, and sync rewrites canonical files. A custom driver would
 /// need `.git/config` and `grai` on `PATH` and could not compute the merged
 /// source's trailer. `merge=binary` would still stop the merge.
-const MAP_ATTRIBUTES: &[u8] = b"src/**/*.java.grai text eol=lf merge=union\n\
+const JAVA_ATTRIBUTES: &[u8] = b"src/**/*.java.grai text eol=lf merge=union\n\
     evidence/**/*.java.json text eol=lf merge=union\n";
+const MAP_ATTRIBUTES: &[u8] = b"src/**/*.java.grai text eol=lf merge=union\n\
+    evidence/**/*.java.json text eol=lf merge=union\n\
+    src/**/*.ts.grai text eol=lf merge=union\n\
+    evidence/**/*.ts.json text eol=lf merge=union\n\
+    src/**/*.tsx.grai text eol=lf merge=union\n\
+    evidence/**/*.tsx.json text eol=lf merge=union\n\
+    src/**/*.mts.grai text eol=lf merge=union\n\
+    evidence/**/*.mts.json text eol=lf merge=union\n\
+    src/**/*.cts.grai text eol=lf merge=union\n\
+    evidence/**/*.cts.json text eol=lf merge=union\n";
 /// The exact default of 0.3.7, which merged maps with conflict markers.
 const UNION_FREE_ATTRIBUTES: &[u8] =
     b"src/**/*.java.grai text eol=lf\nevidence/**/*.java.json text eol=lf\n";
@@ -234,6 +312,9 @@ pub(crate) struct Profile {
     pub include: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    // Stored separately in the policy to preserve Java-only approvals.
+    #[serde(skip)]
+    pub(crate) languages: Languages,
     // Output preference, independent of source eligibility and snapshot IDs.
     #[serde(skip)]
     local_maps: bool,
@@ -259,9 +340,15 @@ pub(crate) fn profile(data: &[u8]) -> Result<Profile> {
         !fields.contains_key("language"),
         "Use descriptions.language"
     );
-    if let Some(languages) = fields.remove("languages") {
-        ensure!(languages == json!(["java"]), "Only Java is supported");
-    }
+    let languages = match fields.remove("languages") {
+        None => Languages::Both,
+        Some(v) if v == json!(["java"]) => Languages::Java,
+        Some(v) if v == json!(["typescript"]) => Languages::TypeScript,
+        Some(v) if v == json!(["java", "typescript"]) || v == json!(["typescript", "java"]) => {
+            Languages::Both
+        }
+        _ => bail!("Unsupported languages. Use java, typescript or both"),
+    };
     let mut local_maps = false;
     let mut disable_vectors = false;
     let mut drafting = crate::enrich::Drafting::default();
@@ -339,6 +426,7 @@ pub(crate) fn profile(data: &[u8]) -> Result<Profile> {
     let mut profile: Profile = serde_json::from_value(config)
         .map_err(|_| anyhow::anyhow!("Invalid or unsupported GRAI profile"))?;
     ensure!(profile.version == 1, "Unsupported GRAI profile");
+    profile.languages = languages;
     profile.local_maps = local_maps;
     profile.disable_vectors = disable_vectors;
     profile.drafting = drafting;
@@ -467,39 +555,50 @@ impl Root {
     /// Writes missing ignore rules, attributes and profile for the maps. Only
     /// an explicitly approved command replaces a private `*` policy with the
     /// sharing rules, and the result says so. A watcher or session never does.
-    pub fn prepare_maps(&self, share: bool) -> Result<bool> {
+    pub fn prepare_maps(&self, scan: &Scan, share: bool) -> Result<bool> {
         let path = ".grai/.gitignore";
         if let Some(config) = self.read(CONFIG, 256 * 1024)?
             && profile(&config)?.local_maps
         {
             // Respect an explicit private project without modifying custom rules.
             match self.read(path, 256 * 1024)?.as_deref() {
-                Some(LEGACY_RULES | MAP_RULES) => self.write(path, b"*\n")?,
+                Some(LEGACY_RULES | JAVA_RULES | MAP_RULES) => self.write(path, b"*\n")?,
                 None => self.create_default(path, b"*\n")?,
                 _ => {}
             }
             return Ok(false);
         }
+        // Leave Java-only checkouts untouched. Once a project has indexed
+        // TypeScript, keep the extended defaults across branch switches.
+        let (rules, attributes) = if scan.hashes.keys().any(|p| typescript(p)) {
+            (MAP_RULES, MAP_ATTRIBUTES)
+        } else {
+            (JAVA_RULES, JAVA_ATTRIBUTES)
+        };
         let shared = match self.read(path, 256 * 1024)?.as_deref() {
             None => {
-                self.create_default(path, MAP_RULES)?;
+                self.create_default(path, rules)?;
                 false
             }
             Some(b"*\n") if share => {
-                self.write(path, MAP_RULES)?;
+                self.write(path, rules)?;
                 true
             }
             // Replace only the exact sharing policy of earlier versions.
-            Some(LEGACY_RULES) => {
-                self.write(path, MAP_RULES)?;
+            Some(old @ (LEGACY_RULES | JAVA_RULES)) if old != rules => {
+                self.write(path, rules)?;
                 false
             }
             _ => false,
         };
         let attrs = ".grai/.gitattributes";
         match self.read(attrs, 256 * 1024)?.as_deref() {
-            None => self.create_default(attrs, MAP_ATTRIBUTES)?,
-            Some(LEGACY_ATTRIBUTES | UNION_FREE_ATTRIBUTES) => self.write(attrs, MAP_ATTRIBUTES)?,
+            None => self.create_default(attrs, attributes)?,
+            Some(old @ (LEGACY_ATTRIBUTES | UNION_FREE_ATTRIBUTES | JAVA_ATTRIBUTES))
+                if old != attributes =>
+            {
+                self.write(attrs, attributes)?
+            }
             _ => {}
         }
         self.create_default(CONFIG, DEFAULT_PROFILE)?;
@@ -777,8 +876,10 @@ impl Root {
         ensure!(
             path == ".grai/_index.grai"
                 || (path.starts_with(".grai/index/") && path.ends_with("/_index.grai"))
-                || (path.starts_with(".grai/src/") && path.ends_with(".java.grai"))
-                || (path.starts_with(".grai/evidence/") && path.ends_with(".java.json")),
+                || (path.starts_with(".grai/src/")
+                    && path.strip_suffix(".grai").is_some_and(source_path))
+                || (path.starts_with(".grai/evidence/")
+                    && path.strip_suffix(".json").is_some_and(source_path)),
             "Unexpected output path"
         );
         let (parent, name) = self.parent(path, false)?;
@@ -933,17 +1034,36 @@ impl Root {
         listing
             .policy
             .insert(CONFIG.to_string(), digest(serde_json::to_vec(&profile)?));
-        self.walk("", &mut vec![excludes.build()?], &mut listing)?;
-        let policy = digest(serde_json::to_vec(&listing.policy)?);
-        ensure!(
-            expected.is_none_or(|ids| ids.contains(&policy)),
-            PolicyChanged
-        );
+        self.walk(
+            "",
+            &mut vec![excludes.build()?],
+            &mut listing,
+            profile.languages,
+        )?;
         if !profile.include.is_empty() {
             listing
                 .paths
                 .retain(|(p, _)| include.matched(self.path.join(p), false).is_ignore());
         }
+        let has_typescript = listing.paths.iter().any(|(p, _)| typescript(p));
+        if !has_typescript {
+            listing.paths.retain(|(p, _)| !tsconfig(p));
+        }
+        // Never let an older Java-only approval grant access to TypeScript.
+        // Keep existing policy IDs when no TypeScript input is admitted.
+        if has_typescript || profile.languages == Languages::TypeScript {
+            let mode = if profile.languages == Languages::TypeScript {
+                "typescript"
+            } else {
+                "java+typescript"
+            };
+            listing.policy.insert("languages".into(), mode.into());
+        }
+        let policy = digest(serde_json::to_vec(&listing.policy)?);
+        ensure!(
+            expected.is_none_or(|ids| ids.contains(&policy)),
+            PolicyChanged
+        );
         listing.paths.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok((listing, profile, policy))
     }
@@ -974,17 +1094,14 @@ impl Root {
                     let Ok(text) = String::from_utf8(bytes) else {
                         return Ok(Loaded::Encoding(path.clone()));
                     };
-                    if SENSITIVE.is_match(&text) {
+                    if sensitive(path, &text) {
                         return Ok(Loaded::Sensitive);
                     }
+                    if tsconfig(path) {
+                        return Ok(Loaded::Config(path.clone(), text));
+                    }
                     let sha256 = digest(text.as_bytes());
-                    let test = path.split('/').any(|p| {
-                        matches!(
-                            p,
-                            "test" | "tests" | "testFixtures" | "integrationTest" | "androidTest"
-                        )
-                    }) || path.ends_with("Test.java")
-                        || path.ends_with("Tests.java");
+                    let test = test_path(path);
                     Ok(Loaded::Source(Source {
                         path: path.clone(),
                         sha256,
@@ -995,11 +1112,15 @@ impl Root {
                 .collect::<Result<Vec<_>>>()
         })?;
         let mut files = Vec::with_capacity(reads.len());
+        let mut configs = BTreeMap::new();
         let mut sensitive = 0;
         let mut encoding = Vec::new();
         for read in reads {
             match read {
                 Loaded::Source(source) => files.push(source),
+                Loaded::Config(path, text) => {
+                    configs.insert(path, text);
+                }
                 Loaded::Sensitive => sensitive += 1,
                 Loaded::Encoding(path) => encoding.push(path),
             }
@@ -1026,12 +1147,26 @@ impl Root {
         } else {
             "0.3.8"
         };
-        let id = digest(serde_json::to_vec(&(
+        let mut id = digest(serde_json::to_vec(&(
             profile_id, &policy, skipped, &hashes,
         ))?);
+        if hashes.keys().any(|p| typescript(p)) {
+            let settings: BTreeMap<_, _> = configs
+                .iter()
+                .map(|(name, text)| (name, digest(text)))
+                .collect();
+            id = digest(serde_json::to_vec(&(
+                crate::typescript::identity(),
+                id,
+                settings,
+            ))?);
+        } else {
+            configs.clear();
+        }
         Ok(Scan {
             files,
             hashes,
+            configs,
             id,
             skipped,
             skipped_by_reason: Skipped {
@@ -1049,7 +1184,13 @@ impl Root {
         })
     }
 
-    fn walk(&self, dir: &str, filters: &mut Vec<Gitignore>, listing: &mut Listing) -> Result<()> {
+    fn walk(
+        &self,
+        dir: &str,
+        filters: &mut Vec<Gitignore>,
+        listing: &mut Listing,
+        languages: Languages,
+    ) -> Result<()> {
         ensure!(
             dir.matches('/').count() < 80,
             "Directory nesting limit exceeded"
@@ -1091,13 +1232,14 @@ impl Root {
             let name = raw.to_bytes();
             // Check a name only for an entry the scan uses: after hidden and
             // generated names, the type check and the ignore rules.
-            if excluded(&String::from_utf8_lossy(name)) {
+            let display = String::from_utf8_lossy(name);
+            if excluded(&display) {
                 continue;
             }
             let m = sys::statat(&dir_handle, raw, AtFlags::SYMLINK_NOFOLLOW)?;
             let kind = sys::FileType::from_raw_mode(m.st_mode);
             let is_dir = kind == sys::FileType::Directory;
-            if !is_dir && !name.ends_with(b".java") {
+            if !is_dir && !languages.accepts(&display) {
                 continue;
             }
             if filters.iter().any(|ig| {
@@ -1118,7 +1260,7 @@ impl Root {
                 }
             };
             if is_dir {
-                self.walk(&path, filters, listing)?;
+                self.walk(&path, filters, listing, languages)?;
             } else {
                 if kind != sys::FileType::RegularFile
                     || m.st_size < 0
@@ -1154,11 +1296,11 @@ struct Listing {
     size: u64,
     skipped: usize,
     policy: BTreeMap<String, String>,
-    /// Escaped paths of Java files and directories with unusable names.
+    /// Escaped paths of source files and directories with unusable names.
     unsafe_names: Vec<String>,
 }
 
-/// The first skipped files a user can fix, by path: unusable names and Java
+/// The first skipped files a user can fix, by path: unusable names and
 /// sources that are not UTF-8. Sensitive, linked and oversized files stay counts.
 fn named(listing: &Listing, encoding: Vec<String>) -> Vec<SkippedFile> {
     let unsafe_names = listing.unsafe_names.iter().map(|path| SkippedFile {
@@ -1373,6 +1515,10 @@ mod tests {
             ".grai/src/src/Example.java.grai",
             ".grai/evidence/Top.java.json",
             ".grai/evidence/src/Example.java.json",
+            ".grai/src/components/Example.tsx.grai",
+            ".grai/src/index.d.ts.grai",
+            ".grai/evidence/Top.mts.json",
+            ".grai/evidence/src/Example.cts.json",
         ] {
             root.write(path, b"generated")?;
             root.remove_card(path)?;
@@ -1384,6 +1530,8 @@ mod tests {
             ".grai/evidence/src/Example.java.grai",
             ".grai/evidence/other.json",
             ".grai/evidence/src/Top.java.json.bak",
+            ".grai/src/notes.tsx.json",
+            ".grai/evidence/src/Top.ts.json.bak",
             ".grai/Top.java.json",
         ] {
             root.write(path, b"private")?;
@@ -1392,6 +1540,172 @@ mod tests {
         }
         assert!(root.remove_card(".grai/evidence/../Top.java.json").is_err());
         assert_eq!(root.read(".grai/Top.java.json", 16)?.unwrap(), b"private");
+        Ok(())
+    }
+
+    #[test]
+    fn typescript_sources_use_the_same_exclusions_and_test_inventory() -> Result<()> {
+        let dir = private_directory()?;
+        let root = Root::new(dir.path())?;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+        root.write("src/A.java", b"class A {}")?;
+        root.write("tsconfig.json", br#"{"compilerOptions":{}}"#)?;
+        let java = root.scan(&pool)?;
+        assert!(java.configs.is_empty());
+        root.write("src/index.d.ts", b"export interface Invoice {}")?;
+        for path in [
+            "src/app.tsx",
+            "src/lib.ts",
+            "src/tests.mts",
+            "src/standalone.cts",
+            "src/app.spec.tsx",
+            "src/feature.test.ts",
+            "src/__tests__/api.mts",
+            "src/test/demo.cts",
+            "src/note.js",
+            "src/notats",
+            "node_modules/dep/index.ts",
+            "src/out/lib.ts",
+            "src/private/nested.ts",
+            "src/.cache/ignored.ts",
+            "src/hidden.ts",
+        ] {
+            root.write(path, b"export const n = 1;")?;
+        }
+        root.write(".graiignore", b"**/private/\n")?;
+        root.write("src/.gitignore", b"hidden.ts\n")?;
+        root.write("src/utf8.ts", b"\xff")?;
+        root.write(
+            "src/secret.ts",
+            b"const password: string = 'NOT_FOR_INDEXING';",
+        )?;
+        root.write(
+            "src/secret.tsx",
+            b"const settings = {accessToken: \x60DON'T_INDEX_THIS\x60};",
+        )?;
+        root.write(
+            "tsconfig.private.json",
+            br#"{"api_key":"NOT_FOR_INDEXING"}"#,
+        )?;
+        root.write("src/private/tsconfig.json", b"{}")?;
+        let scan = root.scan(&pool)?;
+        assert_eq!(scan.skipped_by_reason.encoding, 1);
+        assert_eq!(scan.skipped_by_reason.sensitive, 3);
+        assert_eq!(scan.configs.len(), 1);
+        assert!(scan.configs.contains_key("tsconfig.json"));
+        assert_eq!(scan.files.len(), 10);
+        assert_eq!(scan.hashes.len(), 10);
+        assert!(scan.hashes.contains_key("src/A.java"));
+        assert!(scan.hashes.contains_key("src/index.d.ts"));
+        assert_eq!(
+            scan.files
+                .iter()
+                .filter(|s| s.test)
+                .map(|s| s.path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "src/__tests__/api.mts",
+                "src/app.spec.tsx",
+                "src/feature.test.ts",
+                "src/test/demo.cts"
+            ]
+        );
+        root.write(CONFIG, b"version: 1\nlanguages: [typescript, java]\n")?;
+        assert_eq!(root.scan(&pool)?.id, scan.id);
+        root.write(
+            CONFIG,
+            b"version: 1\nlanguages: [typescript]\ninclude: ['src/**']\n",
+        )?;
+        let ts = root.scan(&pool)?;
+        assert_eq!(ts.hashes.len(), 9);
+        assert!(!ts.hashes.contains_key("src/A.java"));
+        assert!(ts.configs.is_empty());
+        for languages in ["[javascript]", "[java, java]", "[]", "typescript"] {
+            assert!(profile(format!("version: 1\nlanguages: {languages}\n").as_bytes()).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn typescript_configs_invalidate_cached_reads_without_becoming_sources() -> Result<()> {
+        let dir = private_directory()?;
+        let root = Root::new(dir.path())?;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+        root.write("A.java", b"class A {}")?;
+        let java = root.scan(&pool)?;
+        root.write("entry.ts", b"export const value = 1;")?;
+        root.write("tsconfig.json", b"{}")?;
+        // A Java-only approval does not expose newly supported source files.
+        assert!(root.inputs(std::slice::from_ref(&java.policy)).is_err());
+        root.write(CONFIG, b"version: 1\nlanguages: [java]\n")?;
+        assert_eq!(root.scan(&pool)?.id, java.id);
+        root.write(CONFIG, DEFAULT_PROFILE)?;
+        let base = root.scan(&pool)?;
+        let policy = std::slice::from_ref(&base.policy);
+        let mut cache = None;
+        let first = root.query_scan(&pool, policy, &mut cache)?;
+        assert_eq!(first.id, base.id);
+        let mut older = base.id.clone();
+        for value in ["a", "b", "c"] {
+            root.write(
+                "lib/tsconfig.base.json",
+                format!(r#"{{"extends":"./{value}"}}"#).as_bytes(),
+            )?;
+            let id = root.source_id(&pool, root.inputs(policy)?, &mut cache)?;
+            assert_ne!(older, id);
+            older = id.clone();
+            let current = root.query_scan(&pool, policy, &mut cache)?;
+            assert_eq!(current.id, id);
+            assert_eq!(current.hashes, base.hashes);
+            assert_eq!(current.files.len(), 2);
+            assert_eq!(current.configs.len(), 2);
+        }
+        fs::remove_file(dir.path().join("lib/tsconfig.base.json"))?;
+        assert_eq!(
+            root.source_id(&pool, root.inputs(policy)?, &mut cache)?,
+            base.id
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn typescript_maps_upgrade_only_exact_git_rules() -> Result<()> {
+        let dir = private_directory()?;
+        let root = Root::new(dir.path())?;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+        let rules = ".grai/.gitignore";
+        let attributes = ".grai/.gitattributes";
+        root.write("A.java", b"class A {}")?;
+        root.write("tsconfig.json", b"{}")?;
+        root.prepare_maps(&root.scan(&pool)?, true)?;
+        assert_eq!(root.read(rules, 4096)?.as_deref(), Some(JAVA_RULES));
+        assert_eq!(
+            root.read(attributes, 4096)?.as_deref(),
+            Some(JAVA_ATTRIBUTES)
+        );
+        let initial = root.stamps([rules, attributes])?;
+        root.prepare_maps(&root.scan(&pool)?, true)?;
+        assert_eq!(root.stamps([rules, attributes])?, initial);
+        root.write("entry.ts", b"export const value = 1;")?;
+        let mixed = root.scan(&pool)?;
+        root.prepare_maps(&mixed, true)?;
+        assert_eq!(root.read(rules, 4096)?.as_deref(), Some(MAP_RULES));
+        assert_eq!(
+            root.read(attributes, 4096)?.as_deref(),
+            Some(MAP_ATTRIBUTES)
+        );
+        let extended = root.stamps([rules, attributes])?;
+        fs::remove_file(dir.path().join("entry.ts"))?;
+        root.prepare_maps(&root.scan(&pool)?, false)?;
+        assert_eq!(root.stamps([rules, attributes])?, extended);
+        root.write(rules, b"# custom policy\n*\n")?;
+        root.write(attributes, b"# custom merge driver\n")?;
+        root.prepare_maps(&mixed, true)?;
+        assert_eq!(root.read(rules, 4096)?.unwrap(), b"# custom policy\n*\n");
+        assert_eq!(
+            root.read(attributes, 4096)?.unwrap(),
+            b"# custom merge driver\n"
+        );
         Ok(())
     }
 

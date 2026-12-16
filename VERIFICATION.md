@@ -34,7 +34,7 @@ The Maven tests include `BindingAccuracyTest`, which compiles GRAI's own sources
 - **Rust 1.91** runs `cargo check --locked --all-targets` with the `rust-version` floor.
 - **Dependency policy** runs cargo-deny with `deny.toml`: RustSec advisories, yanked crates, licenses, wildcard requirements and crate sources.
 
-Coverage is macOS arm64 only. Dependabot proposes weekly updates for Cargo, Maven, the pinned actions and the test clients, with minor and patch updates grouped. `.mvn/maven.config` makes Maven refuse an artifact whose repository checksum does not match, and `pom.xml` pins every plugin the package build runs.
+Coverage is macOS arm64 only. Dependabot proposes weekly updates for Cargo, Maven, the pinned actions and both npm packages, with minor and patch updates grouped. `.mvn/maven.config` makes Maven refuse an artifact whose repository checksum does not match, and `pom.xml` pins every plugin the package build runs.
 
 ## Releases
 
@@ -45,6 +45,12 @@ Coverage is macOS arm64 only. Dependabot proposes weekly updates for Cargo, Mave
 3. `git push origin main vX.Y.Z` publishes both commits and the tag together. The release commit alone fails `tests/installation.py`, because its installer still pins the previous release.
 
 Release and pin commits must reach main with their commit IDs: push them directly or merge them with a merge commit, never squash or rebase them. A rewritten release commit leaves the installer pinned to a commit that is not on main, and every guided installation then fails at checkout. `python3 release.py tags` adds the missing annotated tags of pinned releases and refuses a tag that points elsewhere. `tests/releases.py` checks every version and installer line, the history of every pin, and the three commands on temporary clones. An install path in INSTALL.md that names the pinned release must match an installer line in `release.py`, so that `pin` rewrites it. The analysis profile IDs in `src/files.rs` are not version lines, and `release.py` never changes them.
+
+## TypeScript support (unreleased)
+
+- The bundled compiler handles TypeScript and TSX on a virtual filesystem. `typescript/analyzer.test.cjs` checks declarations, imports, aliases, inheritance, standard library types, byte ranges and syntax failures.
+- `tests/typescript.py` exercises MCP navigation, descriptions, impact, automatic refresh after an alias change, and test selection in TypeScript and mixed projects. `tests/staged.py` checks staged configuration and source isolation. `tests/scip.py` covers verified TypeScript imports.
+- `tests/node_selection.py` runs real Node tests in a scratch project. It checks an observed dynamic import, cache hits, a failing run, recovery and skipped tests.
 
 ## Test selection in 0.4.0
 

@@ -1,4 +1,4 @@
-//! One-based physical Java lines. Never normalize the source or count CRLF twice.
+//! One-based physical lines. Never normalize the source or count CRLF twice.
 use super::PART_BYTES;
 use crate::files::Source;
 use anyhow::{Result, ensure};
@@ -29,6 +29,7 @@ impl<'a> Parts<'a> {
     /// escaped source over PART_BYTES.
     pub fn new(file: &'a Source) -> Self {
         let bytes = file.text.as_bytes();
+        let ts = crate::files::typescript(&file.path);
         let mut parts = Self {
             file,
             starts: vec![(0, 1)],
@@ -43,6 +44,12 @@ impl<'a> Parts<'a> {
                 end += 1;
                 size += escaped(b);
                 if b == b'\n' || b == b'\r' && bytes.get(end) != Some(&b'\n') {
+                    break;
+                }
+                // The TypeScript compiler counts U+2028 and U+2029 as line breaks.
+                if ts && b == 0xe2 && matches!(bytes.get(end..end + 2), Some([0x80, 0xa8 | 0xa9])) {
+                    size += 2;
+                    end += 2;
                     break;
                 }
             }
@@ -126,6 +133,17 @@ mod tests {
             sha256: String::new(),
             test: false,
         }
+    }
+
+    #[test]
+    fn typescript_parts_count_unicode_line_separators() -> Result<()> {
+        let mut input = source("a\u{2028}b\u{2029}c\r\nd".into());
+        assert_eq!(Parts::new(&input).context(1, false)?["end_line"], 2);
+        input.path = "test.ts".into();
+        let context = Parts::new(&input).context(1, false)?;
+        assert_eq!(context["end_line"], 4);
+        assert_eq!(context["source"], input.text);
+        Ok(())
     }
 
     #[test]

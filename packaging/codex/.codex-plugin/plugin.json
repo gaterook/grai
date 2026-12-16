@@ -1,19 +1,19 @@
 {
   "name": "grai",
   "version": "0.4.0",
-  "description": "Analyze a Java project from chat, follow call paths and query up to five local repositories independently.",
+  "description": "Analyze a Java or TypeScript project from chat, follow call paths and query up to five local repositories independently.",
   "author": { "name": "GRAI" },
   "skills": "./skills/",
   "extensions": { "com.openai": { "onboardingSkill": "./skills/setup/SKILL.md" } },
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "GRAI",
-    "shortDescription": "Explore Java declarations, calls, paths and tests.",
+    "shortDescription": "Trace Java and TypeScript calls, paths and tests.",
     "longDescription": "Run $grai:analyze to index the Git repository containing your current folder. You can also give an explicit project path. From a linked worktree, choose the primary checkout or the current one. Approve the folder in macOS to generate shareable Markdown maps. Workers on the newest small model the worker policy allows (GPT Luna 6 or newer by default) describe types, methods and selected calls. The first run describes at most 100 declarations. GRAI then returns an estimate and Codex asks before continuing. Use $grai:enrich to resume pending work, $grai:locate for edit locations and $grai:explore for source-backed answers.",
     "category": "Developer Tools",
     "capabilities": ["Read", "Write"],
     "defaultPrompt": [
-      "$grai:analyze Analyze the Java project in this workspace.",
+      "$grai:analyze Analyze the Java or TypeScript project in this workspace.",
       "$grai:locate Find the code that handles the behavior I want to change.",
       "Use GRAI to close the active project and stop watching it in this session."
     ],

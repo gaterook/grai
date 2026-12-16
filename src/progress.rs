@@ -58,7 +58,7 @@ impl Progress {
             if batch {
                 "Preparing verified descriptions"
             } else {
-                "Scanning Java sources"
+                "Scanning Java and TypeScript sources"
             },
         );
         state

@@ -2,7 +2,7 @@
 //! opens the checkout as a working tree for this operation.
 use crate::{
     engine::Engine,
-    files::{self, MAX_FILE, MAX_TOTAL, Root, SENSITIVE, digest},
+    files::{self, MAX_FILE, MAX_TOTAL, Root, digest},
     store::Trust,
 };
 use anyhow::{Context, Result, ensure};
@@ -80,7 +80,7 @@ struct Blobs {
     child: Child,
     output: BufReader<ChildStdout>,
     entries: BTreeMap<String, String>,
-    /// Staged Java files skipped for an unusable name.
+    /// Staged source files skipped for an unusable name.
     unsafe_names: usize,
 }
 impl Drop for Blobs {
@@ -186,19 +186,20 @@ impl Blobs {
                 "Resolve Git conflicts before staged analysis"
             );
             let name = String::from_utf8_lossy(raw);
-            if !name.ends_with(".java")
+            if !files::source_path(&name)
+                && !files::tsconfig(&name)
                 && name != CONFIG
                 && !matches!(name.rsplit('/').next(), Some(".gitignore" | ".graiignore"))
             {
                 continue;
             }
-            // Like the working-tree scan, skip and count a Java file with an
+            // Like the working-tree scan, skip and count a source file with an
             // unusable name unless an excluded directory holds it.
             let path = match std::str::from_utf8(raw) {
                 Ok(path) if files::validate(path).is_ok() => path,
                 _ => {
                     unsafe_names += usize::from(
-                        name.ends_with(".java") && !name.split('/').any(files::excluded),
+                        files::source_path(&name) && !name.split('/').any(files::excluded),
                     );
                     continue;
                 }
@@ -277,6 +278,7 @@ struct Rules {
     live: BTreeMap<String, Option<String>>,
     directories: HashMap<String, Vec<Gitignore>>,
     includes: Vec<Gitignore>,
+    languages: Vec<files::Languages>,
     bytes: usize,
 }
 
@@ -325,6 +327,7 @@ impl Rules {
                 if dir.is_empty() {
                     for data in self.versions(root, git, CONFIG)? {
                         let profile = files::profile(&data)?;
+                        self.languages.push(profile.languages);
                         filters.push(patterns(&root.path, &profile.exclude)?);
                         if !profile.include.is_empty() {
                             self.includes.push(patterns(&root.path, &profile.include)?);
@@ -370,10 +373,11 @@ impl Rules {
                 return Ok(false);
             }
         }
-        Ok(self
-            .includes
-            .iter()
-            .all(|ig| ig.matched(root.path.join(path), false).is_ignore()))
+        Ok(self.languages.iter().all(|lang| lang.accepts(path))
+            && self
+                .includes
+                .iter()
+                .all(|ig| ig.matched(root.path.join(path), false).is_ignore()))
     }
 }
 
@@ -411,14 +415,22 @@ pub fn sync(root: &Path, threads: usize, paths: &[PathBuf], dry_run: bool) -> Re
     let mut skipped = git.unsafe_names;
     let mut sources = BTreeMap::new();
     let mut hashes = BTreeMap::new();
+    let mut configs = BTreeMap::new();
+    let mut has_typescript = false;
     let mut names = std::collections::HashSet::new();
-    let files: Vec<_> = git
+    let mut files: Vec<_> = git
         .entries
         .keys()
-        .filter(|p| p.ends_with(".java"))
+        .filter(|p| files::source_path(p) || files::tsconfig(p))
         .cloned()
         .collect();
+    // Only read compiler settings for accepted TypeScript sources, and
+    // only from the same Git index. Never consult a live tsconfig.json.
+    files.sort_by_key(|path| files::tsconfig(path));
     for path in files {
+        if !has_typescript && files::tsconfig(&path) {
+            break;
+        }
         ensure!(
             path.matches('/').count() < 80,
             "Directory nesting limit exceeded"
@@ -438,7 +450,7 @@ pub fn sync(root: &Path, threads: usize, paths: &[PathBuf], dry_run: bool) -> Re
             skipped += 1;
             continue;
         };
-        if SENSITIVE.is_match(text) {
+        if files::sensitive(&path, text) {
             skipped += 1;
             continue;
         }
@@ -446,7 +458,12 @@ pub fn sync(root: &Path, threads: usize, paths: &[PathBuf], dry_run: bool) -> Re
             names.insert(path.nfc().collect::<String>().to_lowercase()),
             "Staged path collision"
         );
-        hashes.insert(path.clone(), digest(&data));
+        if files::tsconfig(&path) {
+            configs.insert(path.clone(), digest(&data));
+        } else {
+            has_typescript |= files::typescript(&path);
+            hashes.insert(path.clone(), digest(&data));
+        }
         sources.insert(path, data);
     }
     drop(git);
@@ -466,18 +483,31 @@ pub fn sync(root: &Path, threads: usize, paths: &[PathBuf], dry_run: bool) -> Re
         Ok(())
     };
     verify()?;
-    let id = digest(serde_json::to_vec(&(
+    let mut id = digest(serde_json::to_vec(&(
         "staged-v1",
         root.identity()?,
         &hashes,
     ))?);
+    if has_typescript {
+        id = digest(serde_json::to_vec(&("staged-ts-v1", id, &configs))?);
+    }
+    let scope = if !has_typescript {
+        "all_staged_java"
+    } else if hashes.keys().any(|path| path.ends_with(".java")) {
+        "all_staged_sources"
+    } else {
+        "all_staged_typescript"
+    };
     let mut result = json!({"staged":true,"dry_run":dry_run,"requested_paths":paths.len(),
-        "scope":"all_staged_java","staged_id":id,"files":sources.len(),"skipped":skipped,
-        "source_bytes":sources.values().map(Vec::len).sum::<usize>(),"indexed":false});
+        "scope":scope,"staged_id":id,"files":hashes.len(),"skipped":skipped,
+        "source_bytes":hashes.keys().map(|p| sources[p].len()).sum::<usize>(),"indexed":false});
     if dry_run {
         return Ok(result);
     }
-    ensure!(!sources.is_empty(), "No eligible staged Java sources");
+    ensure!(
+        !hashes.is_empty(),
+        "No eligible staged Java or TypeScript sources"
+    );
     let parent = Trust::for_root(&root)?.prepare()?.path.join("staged");
     private_dir(&parent)?;
     let lock = File::open(&parent)?;
@@ -502,10 +532,17 @@ pub fn sync(root: &Path, threads: usize, paths: &[PathBuf], dry_run: bool) -> Re
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()?;
+    let scan = tree.scan(&pool)?;
     ensure!(
-        tree.scan(&pool)?.hashes == hashes,
+        scan.hashes == hashes
+            && scan.configs.len() == configs.len()
+            && scan
+                .configs
+                .iter()
+                .all(|(file, text)| configs.get(file) == Some(&digest(text))),
         "Staged snapshot changed. Refusing reuse"
     );
+    drop(scan);
     let mut engine = Engine::from_root(tree, threads, false, false)?;
     let indexed = engine.index(false, true)?;
     verify()?;

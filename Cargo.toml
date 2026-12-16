@@ -29,6 +29,7 @@ libc = "0.2"
 
 [build-dependencies]
 cc = "1"
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 
 [profile.release]
 strip = "symbols"

@@ -1,4 +1,4 @@
-//! Static Java inputs for each test source. Work from the complete snapshot,
+//! Static source inputs for each test source. Work from the complete snapshot,
 //! not the ranked, paginated paths in an impact query.
 use crate::store::Snapshot;
 use anyhow::{Context, Result, ensure};
@@ -24,7 +24,7 @@ fn collect(
 ) -> Result<Inputs> {
     let files: Vec<_> = snapshot.hashes.keys().map(String::as_str).collect();
     let indexes: HashMap<_, usize> = files.iter().copied().zip(0..).collect();
-    // A runner can identify tests in any indexed Java source, including
+    // A runner can identify tests in any indexed source, including
     // files outside standard test directories. Ignore external inputs and
     // sources absent from a previous snapshot used only for prioritization.
     let roots: BTreeSet<_> = tests

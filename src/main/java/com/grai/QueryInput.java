@@ -135,7 +135,7 @@ final class QueryInput {
         switch (tool) {
             case "locate" -> {
                 required.add("query");
-                var query = text("Edit intent, Java identifier, route or distinctive words from a message.");
+                var query = text("Edit intent, Java or TypeScript identifier, route or distinctive words from a message.");
                 query.addProperty("maxLength", 4096);
                 p.add("query", query);
                 var mode = enumeration(List.of("auto", "behavior", "code"));
@@ -201,7 +201,7 @@ final class QueryInput {
             }
             case "impact" -> {
                 p.add("symbol", symbol);
-                p.add("file", text("Repository-relative Java source. Optional line range applies to this file."));
+                p.add("file", text("Repository-relative Java or TypeScript source. Optional line range applies to this file."));
                 p.add("start_line", integer(1, Integer.MAX_VALUE, 1));
                 p.add("end_line", integer(1, Integer.MAX_VALUE, Integer.MAX_VALUE));
                 p.add("base", text("Previous indexed snapshot ID or 'previous'. Omit for single-snapshot impact."));
