@@ -4,6 +4,6 @@
   "description": "Pinned clients for the GRAI package checks. Install with npm ci --ignore-scripts.",
   "devDependencies": {
     "@anthropic-ai/mcpb": "2.1.2",
-    "@openai/codex": "0.173.0"
+    "@openai/codex": "0.177.4"
   }
 }
