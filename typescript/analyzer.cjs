@@ -550,7 +550,8 @@ function links(units, {checker, resolve, program}, declared, limitations) {
 }
 
 function analyze({files, configs = {}}) {
-    const limitations = new Set(['static_analysis_only']);
+    // The engine adds static_analysis_only once to the combined graph.
+    const limitations = new Set();
     const compiler = compile(files, configs, limitations);
     const units = files.filter(file => file.text.length > 0).map(file => {
         const source = compiler.program.getSourceFile(projectPath(file.path));

@@ -236,6 +236,7 @@ test('amount', () => { charge(new Checkout(), 10); });
         with self.server() as call:
             plan = call("grai_test_plan", context=CONTEXT)
             self.assertEqual(plan["catalog"], "mixed_test_sources")
+            self.assertEqual(plan["coverage"]["limitations"].count("static_analysis_only"), 1)
             self.assertEqual({r["id"] for r in plan["results"]}, {"InvoiceTest.java", "fee.test.ts"})
             call("grai_test_record", context=CONTEXT, confirm=True, plan_id=plan["plan_id"],
                  results=[dict(id=t["id"], status="passed") for t in plan["results"]])
