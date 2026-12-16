@@ -1,0 +1,4 @@
+# `shop.Order` record
+Pairs a \`sku\` with a quantity that checkout refuses when it is \<= 0.
+
+<!-- grai-md/3 26b436853497 -->
