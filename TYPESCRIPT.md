@@ -1,6 +1,6 @@
 # TypeScript in GRAI
 
-TypeScript support lives in the development checkout. The published 0.4.0 packages and guided installer target Java. Build this checkout to use both languages in one index. Keep the development server separate from any released server watching the same project.
+GRAI supports Java and TypeScript in the same index. Use the [guided installer](INSTALL.md#guided-installation) or a prebuilt macOS package. With a guided installation, run `grai doctor` to check the runtime. The example below uses the source checkout so the test adapter is available.
 
 ## Try a local project
 
@@ -44,7 +44,7 @@ The second plan reuses both passes. The final plan selects `calc.test.ts` becaus
 
 ## Use the same MCP tools
 
-Configure a stdio server with the absolute path to this checkout's `target/grai` and argument `mcp`. Select a specific directory with `grai_analyze` and `{"path":"/absolute/project","confirm":true}`. Include its `project_id` on subsequent requests. Check the selected path with `index_status`.
+Use the GRAI plugin in Codex or Claude Code. For a custom stdio server, set the command to the absolute path of `grai` and pass the argument `mcp`. Select a specific directory with `grai_analyze` and `{"path":"/absolute/project","confirm":true}`. Include its `project_id` on subsequent requests. Check the selected path with `index_status`.
 
 | Task | Calls and example arguments |
 | --- | --- |

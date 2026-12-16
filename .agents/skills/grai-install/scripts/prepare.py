@@ -56,7 +56,7 @@ def check_tools(build):
     major = re.search(r"javac (\d+)", javac)
     require(major and int(major[1]) >= 21, "The default macOS JDK must be 21 or newer.")
     if build:
-        missing = [x for x in ("git", "mvn", "cargo", "rustc", "cc", "python3") if not shutil.which(x)]
+        missing = [x for x in ("git", "mvn", "cargo", "rustc", "cc", "python3", "node", "npm") if not shutil.which(x)]
         require(not missing, "Missing build tools: " + ", ".join(missing))
         version = subprocess.check_output(["rustc", "--version"], text=True).split()[1]
         require(tuple(map(int, version.split(".")[:2])) >= RUST, f"Use Rust {RUST[0]}.{RUST[1]} or newer.")

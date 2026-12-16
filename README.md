@@ -1,8 +1,8 @@
 # GRAI for Java and TypeScript
 
-GRAI 0.4.0 helps Codex and Claude find Java declarations, trace callers and identify tests worth running. The **Rust MCP server** handles selection, storage, local behavior and full-text search, description jobs and validation. The Java and TypeScript analyzers feed a common local query worker. Keep a JDK installed for navigation as well as indexing. GRAI stores a searchable graph under `~/.grai/db/` and Markdown maps in `.grai/src/`. Your signed-in assistant can add descriptions with source references. GRAI needs no separate account or model API key.
+GRAI 0.5.0 helps Codex and Claude find Java and TypeScript declarations, trace callers and identify tests worth running. The **Rust MCP server** handles selection, storage, local behavior and full-text search, description jobs and validation. The Java and TypeScript analyzers feed a common local query worker. Keep a JDK installed for navigation as well as indexing. GRAI stores a searchable graph under `~/.grai/db/` and Markdown maps in `.grai/src/`. Your signed-in assistant can add descriptions with source references. GRAI needs no separate account or model API key.
 
-**TypeScript is available in this development checkout.** The published 0.4.0 packages and pinned installer support Java. Build this checkout to use [TypeScript and mixed projects](TYPESCRIPT.md).
+Index [TypeScript, TSX and mixed projects](TYPESCRIPT.md) with the bundled compiler and a local Node.js 20+ runtime. Java-only projects can use a prebuilt package without Node.js.
 
 ## Install
 
@@ -14,7 +14,7 @@ Install GRAI for this IDE and my CLI using the grai-install skill from https://g
 
 The [installer skill](.agents/skills/grai-install/SKILL.md) works from any directory. It builds a pinned revision, installs `~/.local/bin/grai` and checks the local MCP server. In Codex it also registers and verifies the plugin for your user. Claude Desktop requires a final extension approval in Settings. See [prerequisites and other clients](INSTALL.md). An existing installation requires an explicit upgrade request. Stop older GRAI watchers before switching.
 
-In a fresh Codex chat inside a Java repository, run **`$grai:analyze`**. Use **`$grai:analyze structure only`** for a local graph without sending source to the assistant's model. Repeat with another repository path to open up to five independent local databases in one server.
+In a fresh Codex chat inside a Java or TypeScript repository, run **`$grai:analyze`**. Use **`$grai:analyze structure only`** for a local graph without sending source to the assistant's model. Repeat with another repository path to open up to five independent local databases in one server.
 
 From a terminal with `~/.local/bin` on `PATH`, try the following commands.
 
@@ -120,7 +120,7 @@ After upgrading an older checkout, run `grai sync` once from the repository root
 
 ## Choose tests after a change
 
-The [test selection guide](TEST_SELECTION.md) covers the MCP workflow and examples for Node.js, Maven and GRAI's own Python tests. After upgrading to 0.4.0, reconnect the client and check `tools/list` for `grai_test_plan` and `grai_test_record`.
+The [test selection guide](TEST_SELECTION.md) covers the MCP workflow and examples for Node.js, Maven and GRAI's own Python tests. After upgrading, reconnect the client and check `tools/list` for `grai_test_plan` and `grai_test_record`.
 
 Refresh the index, then use `grai_test_plan` to combine Java and TypeScript dependencies with inputs seen in previous runs. Supply a runner fingerprint to reuse successful results. The assistant should run the selected tests outside MCP and report the outcomes with `grai_test_record`. A deferred test remains unverified. Keep the full integration checks.
 
