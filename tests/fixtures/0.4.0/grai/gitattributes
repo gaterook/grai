@@ -1,0 +1,2 @@
+src/**/*.java.grai text eol=lf merge=union
+evidence/**/*.java.json text eol=lf merge=union

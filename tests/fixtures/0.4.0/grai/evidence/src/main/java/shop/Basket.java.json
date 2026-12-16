@@ -1,0 +1,4 @@
+[
+{"key":"shop.Basket","fingerprint":"2545ba760b6cea1f9ae8d0e610929fe30f5dbff3b883318656b68dced02611d9","host":"other","model":"local-mini-2","facts":[{"hash":"f6f3c7b58580","lines":[0]}],"purpose":null,"unknown":[]},
+{"key":"shop.Basket#buy(shop.Order)","fingerprint":"c6ba7c68d46834e1d13af10f2e7e323e485e782339de1c3b4af6b9d1353ac7aa","host":"codex","model":"gpt-6-luna","facts":[{"hash":"dc5f52e3816b","lines":[0]},{"hash":"c65187450717","sites":["s74"]}],"purpose":null,"unknown":[]},
+{"schema":"java-v2","language":"en"}]

@@ -1,0 +1,13 @@
+/*
+!/.gitignore
+!/.gitattributes
+!/config.yaml
+!/src/
+/src/**
+!/src/**/
+!/src/**/*.java.grai
+!/evidence/
+/evidence/**
+!/evidence/**/
+!/evidence/**/*.java.json
+.grai-tmp-*
