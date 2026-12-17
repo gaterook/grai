@@ -177,4 +177,55 @@ func TestLoopbackServerAuthCSRFTicketsAndWebCryptoSave(t *testing.T) {
 	if !strings.Contains(string(decBytes), `"status":"completed"`) {
 		t.Fatalf("expected completed status in approval response, got %s", string(decBytes))
 	}
+
+	// 7. Verify /approvals?token=... renders the interactive approval queue directly (queueMode=true)
+	// and /t/<ticket> for an approval also includes pendingQueue!
+	_, apPending, err := eng.RequestPolicyChange(ctx, ops.RequestPolicyChangeRequest{
+		ClientName: "codex",
+		Connection: "pg-web",
+		ToolName:   "sql_execute",
+		ChangeType: "policy_change",
+		Reason:     "test queue rendering",
+	})
+	if err != nil {
+		t.Fatalf("RequestPolicyChange #2: %v", err)
+	}
+	approvalsURL, err := srv.ApprovalsURL()
+	if err != nil {
+		t.Fatalf("ApprovalsURL: %v", err)
+	}
+	qResp, err := client.Get(approvalsURL)
+	if err != nil {
+		t.Fatalf("GET /approvals: %v", err)
+	}
+	qBodyBytes, _ := io.ReadAll(qResp.Body)
+	qResp.Body.Close()
+	if qResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /approvals, got %d", qResp.StatusCode)
+	}
+	qBody := string(qBodyBytes)
+	if !strings.Contains(qBody, `"queueMode":true`) || !strings.Contains(qBody, `"pendingQueue"`) || !strings.Contains(qBody, apPending.ID) {
+		t.Fatalf("expected /approvals to render interactive approval-card queue with %s, got snippet: %s", apPending.ID, qBody[:min(len(qBody), 400)])
+	}
+
+	apTicket, err := eng.CreateFormTicket(ctx, "codex", "approval", apPending.ID, "", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("CreateFormTicket approval: %v", err)
+	}
+	apURL, err := srv.TicketURL(apTicket.Ticket)
+	if err != nil {
+		t.Fatalf("TicketURL: %v", err)
+	}
+	apResp, err := client.Get(apURL)
+	if err != nil {
+		t.Fatalf("GET /t/approval: %v", err)
+	}
+	apBodyBytes, _ := io.ReadAll(apResp.Body)
+	apResp.Body.Close()
+	if apResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /t/approval, got %d", apResp.StatusCode)
+	}
+	if !strings.Contains(string(apBodyBytes), `"pendingQueue"`) || !strings.Contains(string(apBodyBytes), `"action-banner"`) {
+		t.Fatalf("expected /t/approval to include pendingQueue and action-banner")
+	}
 }

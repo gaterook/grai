@@ -160,6 +160,96 @@ func TestMCPInitializeResourcesPromptsAndZeroSecretFlow(t *testing.T) {
 		t.Fatalf("expected WebCrypto connection_form_save to succeed, got %v", okSave)
 	}
 
+	// 7. Codex regression: commit_connection_draft returns actionRequired, handle, approvalHandle,
+	//    whatToConfirm, approvalsUrl, pendingCount, and userInstructions; approval_card works with BOTH
+	//    canonical ap_... handle AND ah_... approvalHandle, and approval_card_action approves cleanly!
+	eng.SetWebURLFunc(func(ticketID string) (string, error) {
+		return "http://127.0.0.1:41234/t/" + ticketID, nil
+	})
+	eng.SetApprovalsURLFunc(func() (string, error) {
+		return "http://127.0.0.1:41234/approvals?token=testtok", nil
+	})
+
+	draftRes := rpc(9, "tools/call", map[string]any{
+		"name": "create_connection_draft",
+		"arguments": map[string]any{
+			"name": "pb-mongodb-dev",
+			"type": "mongodb",
+			"env":  "dev",
+			"config": map[string]any{
+				"advanced": map[string]any{"namespaceAllowlist": []string{"pb.*"}},
+				"connection": map[string]any{
+					"databases": []string{"pb"},
+					"host":      "10.128.0.2",
+					"mode":      "host",
+					"port":      27017,
+				},
+			},
+		},
+	})
+	draftID := draftRes["structuredContent"].(map[string]any)["id"].(string)
+
+	commitRes := rpc(10, "tools/call", map[string]any{
+		"name":      "commit_connection_draft",
+		"arguments": map[string]any{"draft_id": draftID},
+	})
+	commitSC := commitRes["structuredContent"].(map[string]any)
+	apID, _ := commitSC["handle"].(string)
+	ahHandle, _ := commitSC["approvalHandle"].(string)
+	if !strings.HasPrefix(apID, "ap_") || !strings.HasPrefix(ahHandle, "ah_") {
+		t.Fatalf("expected ap_ handle and ah_ approvalHandle in commit_connection_draft, got %+v", commitSC)
+	}
+	if commitSC["actionRequired"] != true || commitSC["approvalsUrl"] == "" || commitSC["reviewUrl"] == "" || commitSC["whatToConfirm"] == "" || commitSC["userInstructions"] == "" {
+		t.Fatalf("missing confirmation UX fields in commit_connection_draft: %+v", commitSC)
+	}
+
+	// Simulate Codex calling approval_card using ah_... approvalHandle (exact live failure mode!).
+	cardByAH := rpc(11, "tools/call", map[string]any{
+		"name":      "approval_card",
+		"arguments": map[string]any{"handle": ahHandle},
+	})
+	cardSC := cardByAH["structuredContent"].(map[string]any)
+	if cardSC["handle"] != apID || cardSC["approvalHandle"] != ahHandle {
+		t.Fatalf("approval_card by ah_ handle must return canonical ap_ handle AND matching approvalHandle: %+v", cardSC)
+	}
+	if cardSC["actionRequired"] != true || cardSC["approvalsUrl"] == "" || cardSC["whatToConfirm"] == "" || cardSC["userInstructions"] == "" {
+		t.Fatalf("approval_card missing confirmation UX fields: %+v", cardSC)
+	}
+
+	// list_approvals and approval_status also include actionRequired, approvalsUrl, pendingCount, userInstructions.
+	listAp := rpc(12, "tools/call", map[string]any{
+		"name":      "list_approvals",
+		"arguments": map[string]any{"status": "PENDING"},
+	})
+	listSC := listAp["structuredContent"].(map[string]any)
+	if listSC["actionRequired"] != true || listSC["approvalsUrl"] == "" || listSC["userInstructions"] == "" {
+		t.Fatalf("list_approvals missing confirmation UX fields: %+v", listSC)
+	}
+
+	statusAp := rpc(13, "tools/call", map[string]any{
+		"name":      "approval_status",
+		"arguments": map[string]any{"handle": ahHandle},
+	})
+	statusSC := statusAp["structuredContent"].(map[string]any)
+	if statusSC["actionRequired"] != true || statusSC["approvalsUrl"] == "" || statusSC["whatToConfirm"] == "" || statusSC["userInstructions"] == "" {
+		t.Fatalf("approval_status missing confirmation UX fields: %+v", statusSC)
+	}
+
+	// Widget approval_card_action approves using digest prefix and completes cleanly.
+	digest := cardSC["digest"].(string)
+	approveRes := rpc(14, "tools/call", map[string]any{
+		"name": "approval_card_action",
+		"arguments": map[string]any{
+			"handle": apID,
+			"action": "approve",
+			"digest": digest[:12],
+		},
+	})
+	approveSC := approveRes["structuredContent"].(map[string]any)
+	if approveSC["status"] != "completed" {
+		t.Fatalf("expected approval_card_action approve to complete, got %+v", approveSC)
+	}
+
 	_ = c2sW.Close()
 	if err := <-errCh; err != nil {
 		t.Fatalf("ServeSession returned error: %v", err)

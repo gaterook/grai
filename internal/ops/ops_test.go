@@ -15,6 +15,7 @@ import (
 
 	"github.com/gaterook/grai/internal/approval"
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/mask"
 	"github.com/gaterook/grai/internal/secretimport"
 	"github.com/gaterook/grai/internal/store"
 	"github.com/gaterook/grai/internal/vault"
@@ -437,5 +438,108 @@ func TestExtMCPRugPullDetectionResetsToApproval(t *testing.T) {
 	}
 	if tpAfter.Mode != string(gpp.ModeApproval) {
 		t.Fatalf("expected mode reset to APPROVAL after rug-pull, got %s", tpAfter.Mode)
+	}
+}
+
+func TestNonSecretDatabaseAndAllowlistNotFalselyMaskedByLocalDevDraftsOrMatchingPasswords(t *testing.T) {
+	ctx := context.Background()
+	eng := newTestEngine(t)
+
+	// 1. Reproduce live bug: local docker-compose MySQL draft where password == database == user ("provenbase").
+	localDraft, err := eng.CreateDraft(ctx, CreateDraftRequest{
+		Name: "pb-local-mysql",
+		Type: "mysql",
+		Env:  "dev",
+		Config: map[string]any{
+			"connection": map[string]any{
+				"host":      "127.0.0.1",
+				"port":      13306,
+				"database":  "provenbase",
+				"databases": []any{"provenbase"},
+			},
+			"credentials": map[string]any{"user": "provenbase"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateDraft pb-local-mysql: %v", err)
+	}
+	if _, err := eng.SetDraftSecretDirect(ctx, localDraft.ID, "/credentials/password", []byte("provenbase"), "file:yaml"); err != nil {
+		t.Fatalf("SetDraftSecretDirect pb-local-mysql: %v", err)
+	}
+
+	// 2. Also stage & commit a real connection with a strong canary password to ensure real secret protection holds!
+	strongPW := "CanaryMySQLProdPass9876!"
+	mysqlDraft, err := eng.CreateDraft(ctx, CreateDraftRequest{
+		Name: "pb-mysql-dev",
+		Type: "mysql",
+		Env:  "dev",
+		Config: map[string]any{
+			"connection": map[string]any{
+				"host":      "10.128.0.2",
+				"port":      3306,
+				"database":  "provenbase",
+				"databases": []any{"provenbase", "provenbase_mail"},
+			},
+			"credentials": map[string]any{"user": "pp_user"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateDraft pb-mysql-dev: %v", err)
+	}
+	if _, err := eng.SetDraftSecretDirect(ctx, mysqlDraft.ID, "/credentials/password", []byte(strongPW), "cli-direct"); err != nil {
+		t.Fatalf("SetDraftSecretDirect pb-mysql-dev: %v", err)
+	}
+	if _, err := eng.CommitDraft(ctx, CommitDraftRequest{DraftID: mysqlDraft.ID, DirectHuman: true, Actor: "test"}); err != nil {
+		t.Fatalf("CommitDraft pb-mysql-dev: %v", err)
+	}
+
+	// 3. Also commit pb-local-mysql directly (password == database == "provenbase") so BOTH uncommitted draft AND committed dev connection paths are covered!
+	if _, err := eng.CommitDraft(ctx, CommitDraftRequest{DraftID: localDraft.ID, DirectHuman: true, Actor: "test"}); err != nil {
+		t.Fatalf("CommitDraft pb-local-mysql: %v", err)
+	}
+
+	// 4. Create MongoDB draft with databases: ["provenbase", "pb"] and namespaceAllowlist: ["provenbase.*", "pb.*"] and queue approval.
+	mongoDraft, err := eng.CreateDraft(ctx, CreateDraftRequest{
+		Name: "pb-mongodb-dev",
+		Type: "mongodb",
+		Env:  "dev",
+		Config: map[string]any{
+			"advanced": map[string]any{
+				"namespaceAllowlist": []any{"provenbase.*", "pb.*"},
+			},
+			"connection": map[string]any{
+				"databases":      []any{"provenbase", "pb"},
+				"host":           "10.128.0.2",
+				"mode":           "host",
+				"port":           27017,
+				"readPreference": "primary",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateDraft pb-mongodb-dev: %v", err)
+	}
+	commitRes, err := eng.CommitDraft(ctx, CommitDraftRequest{
+		DraftID:     mongoDraft.ID,
+		ClientName:  "codex",
+		DirectHuman: false,
+	})
+	if err != nil {
+		t.Fatalf("CommitDraft pb-mongodb-dev: %v", err)
+	}
+	exactText := commitRes.ApprovalCard.Request.Text
+	for _, want := range []string{`"provenbase"`, `"provenbase.*"`, `"pb"`, `"pb.*"`} {
+		if !strings.Contains(exactText, want) {
+			t.Fatalf("expected non-secret %s to remain readable in Exact action JSON, got:\n%s", want, exactText)
+		}
+	}
+	if strings.Contains(exactText, "‹masked›") {
+		t.Fatalf("unexpected false-positive masking in MongoDB Exact action JSON:\n%s", exactText)
+	}
+
+	// 5. Verify real strong password from pb-mysql-dev is STILL masked in ProcessFingerprints!
+	masked := eng.masker.Text("leaked "+strongPW+" in output", nil, mask.SecretsOnly).Text
+	if strings.Contains(masked, strongPW) || !strings.Contains(masked, "‹masked›") {
+		t.Fatalf("expected real canary password to stay masked via ProcessFingerprints, got %q", masked)
 	}
 }

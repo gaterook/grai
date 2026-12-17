@@ -1126,3 +1126,189 @@ test('connection-form refuses plaintext direct secrets without ephemeral key in 
   assert.ok(!JSON.stringify(saveCall.params).includes('NEVER_SEND_PLAINTEXT'));
 });
 
+// ── 8. Codex Regression Tests (ah_ handle mismatch fix, Action Required Banner, Loopback Queue) ──
+
+test('Codex regression: approval-card accepts ah_... approvalHandle in tool-input when tool-result returns canonical ap_... handle', async t => {
+  const h = createWindow(approvalHtml);
+  const app = mountApprovalCard(h.win);
+  t.after(() => app.destroy());
+  await h.initialize();
+
+  // Exact Codex sequence that previously threw "GRAI returned a different request. Refresh to verify.":
+  // tool-input carries approval.handle ("ah_..."), tool-result carries handle ("ap_...") + approvalHandle ("ah_...").
+  h.notify('ui/notifications/tool-input', { arguments: { handle: 'ah_qI5NMfM5aTnO1HXQdcdCgg' } });
+  h.notify('ui/notifications/tool-result', sampleApproval({
+    requestKind: 'change_request',
+    changeType: 'new_connection',
+    handle: 'ap_b870bf2c2b288f21e98930bd',
+    approvalHandle: 'ah_qI5NMfM5aTnO1HXQdcdCgg',
+    tool: 'create_connection',
+    connection: 'pb-mongodb-dev',
+    environment: 'dev',
+    whatToConfirm: 'Add mongodb connection "pb-mongodb-dev" (DEV) targeting 10.128.0.2:27017',
+    reviewUrl: 'http://127.0.0.1:65373/t/ft_123456',
+    approvalsUrl: 'http://127.0.0.1:65373/approvals?token=abc',
+    pendingCount: 6,
+  }));
+
+  assert.equal(h.el('card-error').hidden, true, 'must NOT show different-request error');
+  assert.equal(h.el('request-content').hidden, false);
+  assert.equal(h.el('status-badge').textContent, 'Waiting for approval');
+  assert.equal(h.el('request-handle').textContent, 'ap_b870bf2c2b288f21e98930bd');
+  assert.equal(h.el('approve-button').disabled, false);
+  assert.equal(h.el('decline-button').disabled, false);
+  assert.equal(h.el('refresh-button').disabled, false);
+  assert.match(h.el('action-banner-title').textContent, /Confirmation required/);
+  assert.match(h.el('action-banner-summary').textContent, /pb-mongodb-dev/);
+  assert.match(h.el('action-cta-hint').textContent, /activate this connection/);
+  assert.equal(h.el('external-links-bar').hidden, false);
+
+  // Clicking Approve sends canonical ap_... handle + digest to approval_card_action!
+  h.el('approve-button').click();
+  assert.equal(h.calls().length, 1);
+  assert.equal(h.calls()[0].params.name, 'approval_card_action');
+  assert.equal(h.calls()[0].params.arguments.handle, 'ap_b870bf2c2b288f21e98930bd');
+  assert.equal(h.calls()[0].params.arguments.action, 'approve');
+});
+
+test('Codex regression: genuine handle mismatch shows error AND keeps Refresh button enabled to recover', async t => {
+  const h = createWindow(approvalHtml);
+  const app = mountApprovalCard(h.win);
+  t.after(() => app.destroy());
+  await h.initialize();
+
+  h.notify('ui/notifications/tool-input', { arguments: { handle: 'ap_expected0001' } });
+  h.notify('ui/notifications/tool-result', sampleApproval({
+    handle: 'ap_different002',
+    approvalHandle: 'ah_different002',
+  }));
+
+  assert.equal(h.el('card-error').hidden, false);
+  assert.match(h.el('error-message').textContent, /GRAI returned a different request/);
+  assert.equal(h.el('approve-button').disabled, true);
+  assert.equal(h.el('refresh-button').disabled, false, 'Refresh must remain enabled so user can recover');
+
+  // Clicking Refresh polls approval_card_action with invocationHandle and recovers cleanly.
+  h.el('refresh-button').click();
+  assert.equal(h.calls().length, 1);
+  assert.deepEqual(h.calls()[0].params, {
+    name: 'approval_card_action',
+    arguments: { handle: 'ap_expected0001', action: 'status' },
+  });
+  await h.reply(h.calls()[0], sampleApproval({ handle: 'ap_expected0001' }));
+  assert.equal(h.el('card-error').hidden, true);
+  assert.equal(h.el('request-content').hidden, false);
+  assert.equal(h.el('approve-button').disabled, false);
+});
+
+test('loopback approval queue shows pending pills, advances to next pending after Approve, and renders All caught up when empty', async t => {
+  const card1 = sampleApproval({
+    requestKind: 'change_request',
+    changeType: 'new_connection',
+    handle: 'ap_queueitem001',
+    tool: 'create_connection',
+    connection: 'pb-mysql-dev',
+    environment: 'dev',
+    whatToConfirm: 'Add mysql connection "pb-mysql-dev" (DEV) targeting 10.128.0.2:3306/provenbase',
+  }).structuredContent;
+  const card2 = sampleApproval({
+    requestKind: 'change_request',
+    changeType: 'new_connection',
+    handle: 'ap_queueitem002',
+    tool: 'create_connection',
+    connection: 'pb-mongodb-prod',
+    environment: 'prod',
+    commentRequired: false,
+    whatToConfirm: 'Add mongodb connection "pb-mongodb-prod" (PROD) targeting 10.128.0.24:27017',
+  }).structuredContent;
+
+  const remaining = new Map([
+    [card1.handle, { ...card1 }],
+    [card2.handle, { ...card2 }],
+  ]);
+
+  const fetchImpl = async (url, init) => {
+    if (url === '/api/approvals?status=PENDING' && init.method === 'GET') {
+      const items = [...remaining.values()].filter(c => c.status === 'pending');
+      return { ok: true, status: 200, text: async () => JSON.stringify({ items }) };
+    }
+    const decideMatch = /^\/api\/approvals\/([^/]+)\/decide$/.exec(url);
+    if (decideMatch && init.method === 'POST') {
+      const id = decodeURIComponent(decideMatch[1]);
+      const cur = remaining.get(id);
+      const updated = {
+        ...cur,
+        status: 'completed',
+        canApprove: false,
+        canDecline: false,
+        serverTime: new Date(BASE_TIME + 5_000).toISOString(),
+      };
+      remaining.set(id, updated);
+      return { ok: true, status: 200, text: async () => JSON.stringify(updated) };
+    }
+    const getMatch = /^\/api\/approvals\/([^/]+)$/.exec(url);
+    if (getMatch && init.method === 'GET') {
+      const id = decodeURIComponent(getMatch[1]);
+      return { ok: true, status: 200, text: async () => JSON.stringify(remaining.get(id)) };
+    }
+    throw new Error(`unexpected fetch ${init.method} ${url}`);
+  };
+
+  const h = createWindow(approvalHtml, {
+    mode: 'loopback',
+    bootstrap: {
+      mode: 'loopback',
+      csrfToken: 'csrf_q',
+      queueMode: true,
+      consoleUrl: '/console',
+      pendingQueue: [card1, card2],
+      initialData: card1,
+    },
+    fetchImpl,
+  });
+  const app = mountApprovalCard(h.win);
+  t.after(() => app.destroy());
+  await settle();
+
+  assert.equal(h.el('queue-bar').hidden, false);
+  assert.match(h.el('queue-title').textContent, /Pending confirmations \(2\)/);
+  assert.equal(h.el('queue-pills').children.length, 2);
+  assert.equal(h.el('request-handle').textContent, 'ap_queueitem001');
+  assert.equal(h.el('next-pending-bar').hidden, true);
+
+  // Approve item #1 -> banner turns Approved and offers Next pending confirmation (1 remaining)!
+  h.el('approve-button').click();
+  await settle();
+  assert.equal(h.el('status-badge').textContent, 'Completed');
+  assert.match(h.el('action-banner-title').textContent, /Approved and applied/);
+  assert.equal(h.el('next-pending-bar').hidden, false);
+  assert.match(h.el('next-pending-button').textContent, /Next pending confirmation \(1 remaining\)/);
+
+  // Click Next pending confirmation -> loads item #2 (PROD) with Production confirmation banner!
+  h.el('next-pending-button').click();
+  await settle();
+  assert.equal(h.el('request-handle').textContent, 'ap_queueitem002');
+  assert.match(h.el('action-banner-title').textContent, /Production confirmation required/);
+  assert.match(h.el('action-banner').className, /grai-action-banner--prod/);
+
+  // Empty queue mode renders "All caught up".
+  const hEmpty = createWindow(approvalHtml, {
+    mode: 'loopback',
+    bootstrap: {
+      mode: 'loopback',
+      csrfToken: 'csrf_empty',
+      queueMode: true,
+      consoleUrl: '/console',
+      pendingQueue: [],
+    },
+    fetchImpl,
+  });
+  const appEmpty = mountApprovalCard(hEmpty.win);
+  t.after(() => appEmpty.destroy());
+  await settle();
+  assert.equal(hEmpty.el('queue-empty').hidden, false);
+  assert.equal(hEmpty.el('request-content').hidden, true);
+  assert.equal(hEmpty.el('status-badge').textContent, 'All caught up');
+});
+
+

@@ -176,7 +176,7 @@ func (s *Session) handleToolsList() map[string]any {
 		{
 			Name:        "approval_card",
 			Description: "Render the interactive 1-click approval card widget (with ActionInspector highlights and SHA-256 digest) for a pending tool approval or change request handle. Call ONCE per pending handle.",
-			InputSchema: objSchema(map[string]any{"handle": strProp("Approval ID (ap_...) or handle (ah_...)")}, "handle"),
+			InputSchema: objSchema(map[string]any{"handle": strProp("Approval ID (ap_..., preferred) or handle (ah_...)")}, "handle"),
 			Annotations: roAnn(),
 			Meta:        widgetMeta(URIApprovalCard),
 		},
@@ -459,6 +459,22 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
+		if res.Status == "pending_approval" {
+			res.ActionRequired = true
+			if res.ApprovalsURL == "" {
+				res.ApprovalsURL = s.approvalsURL()
+			}
+			if res.PendingCount == 0 {
+				res.PendingCount = s.engine.PendingApprovalCount(ctx)
+			}
+			if res.ApprovalCard != nil && res.ApprovalCard.ApprovalsURL == "" {
+				res.ApprovalCard.ApprovalsURL = res.ApprovalsURL
+			}
+			res.UserInstructions = ops.FormatApprovalUserInstructions(res.WhatToConfirm, res.ReviewURL, res.ApprovalsURL, res.PendingCount)
+			if res.ApprovalCard != nil {
+				res.ApprovalCard.UserInstructions = res.UserInstructions
+			}
+		}
 		return jsonToolResult(res), nil
 
 	case "open_connection_import", "open_connection_form":
@@ -523,17 +539,32 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			return convertToolResultToMCP(*resp.Result), nil
 		}
 		if resp.Status == "pending" && resp.Approval != nil {
+			approvalsURL := firstNonEmpty(resp.ApprovalsURL, s.approvalsURL())
+			pendingCount := resp.PendingCount
+			if pendingCount == 0 {
+				pendingCount = s.engine.PendingApprovalCount(ctx)
+			}
+			whatToConfirm := fmt.Sprintf("Execute %s on %s (%s)", a.Tool, a.Connection, strings.ToUpper(resp.Approval.Env))
+			if resp.ApprovalCard != nil && resp.ApprovalCard.WhatToConfirm != "" {
+				whatToConfirm = resp.ApprovalCard.WhatToConfirm
+			}
+			userInstr := ops.FormatApprovalUserInstructions(whatToConfirm, resp.ReviewURL, approvalsURL, pendingCount)
 			return jsonToolResult(map[string]any{
-				"status":         "pending_approval",
-				"handle":         resp.Approval.ID,
-				"approvalHandle": resp.Approval.Handle,
-				"digest":         resp.Approval.Digest,
-				"reason":         resp.Reason,
-				"ruleId":         resp.RuleID,
-				"reused":         resp.Reused,
-				"reviewUrl":      resp.ReviewURL,
-				"inspection":     resp.Inspection,
-				"nextAction":     fmt.Sprintf("Explain what this call does and why, show approval_card(handle=%q) once, then poll approval_status(handle=%q). Do NOT repeat the tool call.", resp.Approval.ID, resp.Approval.ID),
+				"status":           "pending_approval",
+				"actionRequired":   true,
+				"handle":           resp.Approval.ID,
+				"approvalHandle":   resp.Approval.Handle,
+				"digest":           resp.Approval.Digest,
+				"reason":           resp.Reason,
+				"ruleId":           resp.RuleID,
+				"reused":           resp.Reused,
+				"reviewUrl":        resp.ReviewURL,
+				"approvalsUrl":     approvalsURL,
+				"pendingCount":     pendingCount,
+				"whatToConfirm":    whatToConfirm,
+				"userInstructions": userInstr,
+				"inspection":       resp.Inspection,
+				"nextAction":       fmt.Sprintf("Display a clear Action Required confirmation block explaining %q with explicit clickable link(s) to open and click Approve, call approval_card(handle=%q) once, then poll approval_status(handle=%q). Do NOT repeat the tool call.", whatToConfirm, resp.Approval.ID, resp.Approval.ID),
 			}), nil
 		}
 		return toolErrorResult(fmt.Sprintf("%s (%s)", resp.Reason, resp.RuleID)), nil
@@ -549,9 +580,25 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			return toolErrorResult(err.Error()), nil
 		}
 		card := s.engine.BuildApprovalCard(ctx, ap)
-		summary := fmt.Sprintf("Approval card for %s on %s (%s) — status: %s, digest: %s", card.Tool, card.Connection, strings.ToUpper(card.Environment), card.Status, card.Digest[:12])
+		if card.ApprovalsURL == "" {
+			card.ApprovalsURL = s.approvalsURL()
+		}
+		if card.ActionRequired {
+			card.UserInstructions = ops.FormatApprovalUserInstructions(card.WhatToConfirm, card.ReviewURL, card.ApprovalsURL, card.PendingCount)
+		}
+		digestShort := card.Digest
+		if len(digestShort) > 12 {
+			digestShort = digestShort[:12]
+		}
+		summary := fmt.Sprintf("Confirmation required (%s): %s — status: %s, digest: %s", strings.ToUpper(card.Environment), card.WhatToConfirm, card.Status, digestShort)
+		if !card.ActionRequired {
+			summary = fmt.Sprintf("Approval card for %s on %s (%s) — status: %s, digest: %s", card.Tool, card.Connection, strings.ToUpper(card.Environment), card.Status, digestShort)
+		}
 		if card.ReviewURL != "" {
-			summary += " · Review URL: " + card.ReviewURL
+			summary += " · Open & Confirm: " + card.ReviewURL
+		}
+		if card.ActionRequired && card.PendingCount > 1 && card.ApprovalsURL != "" {
+			summary += fmt.Sprintf(" · All Pending (%d): %s", card.PendingCount, card.ApprovalsURL)
 		}
 		return structuredToolResult(summary, card), nil
 
@@ -572,13 +619,23 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			return toolErrorResult(err.Error()), nil
 		}
 		card := s.engine.BuildApprovalCard(ctx, ap)
+		approvalsURL := firstNonEmpty(card.ApprovalsURL, s.approvalsURL())
+		isPending := ap.Status == store.ApprovalStatusPending
 		out := map[string]any{
-			"handle":     ap.ID,
-			"status":     strings.ToLower(string(ap.Status)),
-			"digest":     ap.Digest,
-			"reviewUrl":  card.ReviewURL,
-			"errorText":  ap.ErrorText,
-			"decidedVia": ap.DecidedVia,
+			"handle":         ap.ID,
+			"approvalHandle": ap.Handle,
+			"status":         strings.ToLower(string(ap.Status)),
+			"actionRequired": isPending,
+			"digest":         ap.Digest,
+			"whatToConfirm":  card.WhatToConfirm,
+			"reviewUrl":      card.ReviewURL,
+			"approvalsUrl":   approvalsURL,
+			"pendingCount":   card.PendingCount,
+			"errorText":      ap.ErrorText,
+			"decidedVia":     ap.DecidedVia,
+		}
+		if isPending {
+			out["userInstructions"] = ops.FormatApprovalUserInstructions(card.WhatToConfirm, card.ReviewURL, approvalsURL, card.PendingCount)
 		}
 		if len(ap.ResultJSON) > 0 {
 			var resObj any
@@ -598,11 +655,41 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
+		approvalsURL := s.approvalsURL()
 		cards := make([]ops.ApprovalCardView, 0, len(rows))
 		for _, r := range rows {
-			cards = append(cards, s.engine.BuildApprovalCard(ctx, r))
+			c := s.engine.BuildApprovalCard(ctx, r)
+			if c.ApprovalsURL == "" {
+				c.ApprovalsURL = approvalsURL
+			}
+			if c.ActionRequired {
+				c.UserInstructions = ops.FormatApprovalUserInstructions(c.WhatToConfirm, c.ReviewURL, c.ApprovalsURL, c.PendingCount)
+			}
+			cards = append(cards, c)
 		}
-		return jsonToolResult(map[string]any{"approvals": cards, "count": len(cards)}), nil
+		pendingCount := s.engine.PendingApprovalCount(ctx)
+		out := map[string]any{
+			"approvals":      cards,
+			"count":          len(cards),
+			"pendingCount":   pendingCount,
+			"actionRequired": pendingCount > 0,
+			"approvalsUrl":   approvalsURL,
+		}
+		if pendingCount > 0 {
+			what := fmt.Sprintf("%d pending confirmation(s)", pendingCount)
+			firstReview := ""
+			for _, c := range cards {
+				if c.Status == "pending" {
+					what = c.WhatToConfirm
+					firstReview = c.ReviewURL
+					break
+				}
+			}
+			out["whatToConfirm"] = what
+			out["reviewUrl"] = firstReview
+			out["userInstructions"] = ops.FormatApprovalUserInstructions(what, firstReview, approvalsURL, pendingCount)
+		}
+		return jsonToolResult(out), nil
 
 	case "list_activity":
 		var a struct {
@@ -695,12 +782,22 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
+		approvalsURL := firstNonEmpty(card.ApprovalsURL, s.approvalsURL())
+		card.ApprovalsURL = approvalsURL
+		userInstr := ops.FormatApprovalUserInstructions(card.WhatToConfirm, card.ReviewURL, approvalsURL, card.PendingCount)
+		card.UserInstructions = userInstr
 		return jsonToolResult(map[string]any{
-			"status":    "pending_approval",
-			"handle":    ap.ID,
-			"digest":    ap.Digest,
-			"reviewUrl": card.ReviewURL,
-			"card":      card,
+			"status":           "pending_approval",
+			"actionRequired":   true,
+			"handle":           ap.ID,
+			"approvalHandle":   ap.Handle,
+			"digest":           ap.Digest,
+			"reviewUrl":        card.ReviewURL,
+			"approvalsUrl":     approvalsURL,
+			"pendingCount":     card.PendingCount,
+			"whatToConfirm":    card.WhatToConfirm,
+			"userInstructions": userInstr,
+			"card":             card,
 		}), nil
 
 	// ── App-only widget tools ──
@@ -719,6 +816,9 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 				return toolErrorResult(err.Error()), nil
 			}
 			card := s.engine.BuildApprovalCard(ctx, ap)
+			if card.ApprovalsURL == "" {
+				card.ApprovalsURL = s.approvalsURL()
+			}
 			return structuredToolResult("Status: "+card.Status, card), nil
 		case "approve", "decline", "deny":
 			ap, err := s.engine.DecideApproval(ctx, ops.DecideApprovalRequest{
@@ -733,6 +833,9 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 				return toolErrorResult(err.Error()), nil
 			}
 			card := s.engine.BuildApprovalCard(ctx, ap)
+			if card.ApprovalsURL == "" {
+				card.ApprovalsURL = s.approvalsURL()
+			}
 			return structuredToolResult("Updated status: "+card.Status, card), nil
 		default:
 			return toolErrorResult("Unsupported approval_card_action: " + a.Action), nil
@@ -899,6 +1002,18 @@ func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if strings.TrimSpace(v) != "" {
 			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func (s *Session) approvalsURL() string {
+	if u := s.engine.ApprovalsURL(); u != "" {
+		return u
+	}
+	if s.web != nil {
+		if u, err := s.web.ApprovalsURL(); err == nil {
+			return u
 		}
 	}
 	return ""

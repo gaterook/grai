@@ -9,6 +9,17 @@
 </head>
 <body>
   <div class="grai-shell">
+    <nav class="grai-queue-bar" id="queue-bar" aria-label="Pending confirmations" hidden>
+      <div class="grai-queue-bar__header">
+        <p class="grai-queue-bar__title" id="queue-title">Pending confirmations</p>
+        <div class="grai-row">
+          <button class="gw-btn gw-btn--ghost gw-btn--sm" id="queue-refresh-button" type="button">Refresh queue</button>
+          <button class="gw-btn gw-btn--secondary gw-btn--sm" id="queue-console-button" type="button" hidden>Open Console</button>
+        </div>
+      </div>
+      <div class="grai-queue-pills" id="queue-pills" role="list"></div>
+    </nav>
+
     <main class="gw-card gw-approval-request" aria-labelledby="card-title" id="approval-card">
       <header class="gw-card__header gw-approval-request__header">
         <div class="gw-card__heading gw-approval-request__heading">
@@ -28,12 +39,53 @@
           </div>
         </div>
 
+        <section class="grai-queue-empty" id="queue-empty" hidden aria-labelledby="queue-empty-title">
+          <svg class="grai-queue-empty__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <circle cx="12" cy="12" r="10"></circle>
+            <path d="M9 12l2 2 4-4"></path>
+          </svg>
+          <h2 class="grai-queue-empty__title" id="queue-empty-title">All caught up — no pending confirmations</h2>
+          <p class="grai-queue-empty__text" id="queue-empty-text">There are no pending GRAI approvals right now. New connection or mutation confirmations will appear here automatically.</p>
+          <div class="grai-row">
+            <button class="gw-btn gw-btn--secondary gw-btn--sm" id="queue-empty-refresh" type="button">Check again</button>
+            <button class="gw-btn gw-btn--primary gw-btn--sm" id="queue-empty-console" type="button" hidden>Open GRAI Console</button>
+          </div>
+        </section>
+
         <div class="gw-stack" id="request-content" hidden>
+          <section class="grai-action-banner" id="action-banner" aria-labelledby="action-banner-title">
+            <div class="grai-action-banner__top">
+              <div class="grai-action-banner__heading">
+                <svg class="grai-action-banner__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                  <path d="M12 2L3 6v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V6l-9-4z"></path>
+                  <path d="M12 8v4"></path>
+                  <path d="M12 16h.01"></path>
+                </svg>
+                <h2 class="grai-action-banner__title" id="action-banner-title">Confirmation required — review and click Approve</h2>
+              </div>
+              <div class="grai-action-banner__meta">
+                <span class="gw-env" id="action-banner-env"></span>
+                <span class="grai-countdown-pill gw-tabular" id="action-banner-countdown" hidden></span>
+              </div>
+            </div>
+            <p class="grai-action-banner__summary" id="action-banner-summary"></p>
+            <div class="grai-next-bar" id="next-pending-bar" hidden>
+              <span class="grai-muted" id="next-pending-note"></span>
+              <button class="gw-btn gw-btn--primary gw-btn--sm" id="next-pending-button" type="button">Next pending confirmation →</button>
+            </div>
+          </section>
+
           <div class="gw-alert gw-alert--warning" id="inspection-warning" role="alert" hidden>
             <div class="gw-alert__content">
               <p class="gw-alert__body" id="inspection-warning-text"></p>
             </div>
           </div>
+
+          <section class="gw-stack gw-stack--sm" id="change-summary-section" hidden aria-labelledby="change-summary-label">
+            <h2 class="grai-section-title" id="change-summary-label">Requested changes</h2>
+            <p class="grai-muted" id="change-summary-text" hidden></p>
+            <ul class="grai-changes-list" id="change-items"></ul>
+          </section>
 
           <dl class="gw-kv gw-kv--dense">
             <div class="gw-kv__row" id="change-type-row" hidden>
@@ -73,12 +125,6 @@
             </div>
           </dl>
 
-          <section class="gw-stack gw-stack--sm" id="change-summary-section" hidden aria-labelledby="change-summary-label">
-            <h2 class="grai-section-title" id="change-summary-label">Requested changes</h2>
-            <p class="grai-muted" id="change-summary-text" hidden></p>
-            <ul class="grai-changes-list" id="change-items"></ul>
-          </section>
-
           <section class="gw-stack gw-stack--sm" aria-labelledby="request-label">
             <div class="grai-row grai-row--between">
               <h2 class="grai-section-title" id="request-label">Exact action</h2>
@@ -99,6 +145,11 @@
             </div>
           </section>
 
+          <div class="grai-browser-links" id="external-links-bar" hidden>
+            <span class="grai-muted" id="external-links-label">Need a larger view or multiple pending requests?</span>
+            <div class="grai-browser-links__actions" id="external-links-actions"></div>
+          </div>
+
           <div class="gw-field" id="comment-field">
             <label class="gw-field__label" for="reviewer-comment">
               Reviewer comment
@@ -110,10 +161,13 @@
         </div>
       </div>
 
-      <footer class="gw-card__footer gw-card__actions">
-        <button class="gw-btn gw-btn--ghost" id="refresh-button" type="button" disabled>Refresh</button>
-        <button class="gw-btn gw-btn--danger" id="decline-button" type="button" disabled>Decline</button>
-        <button class="gw-btn gw-btn--approve" id="approve-button" type="button" disabled>Approve</button>
+      <footer class="gw-card__footer grai-approval-footer">
+        <p class="grai-cta-hint" id="action-cta-hint" hidden>Click Approve to confirm this request.</p>
+        <div class="grai-approval-footer__buttons">
+          <button class="gw-btn gw-btn--ghost" id="refresh-button" type="button" disabled>Refresh</button>
+          <button class="gw-btn gw-btn--danger" id="decline-button" type="button" disabled>Decline</button>
+          <button class="gw-btn gw-btn--approve grai-btn-approve-cta" id="approve-button" type="button" disabled>Approve</button>
+        </div>
       </footer>
     </main>
   </div>

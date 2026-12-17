@@ -10,8 +10,14 @@ GRAI protects mutating connector tool calls (`call_tool`) and privilege-expandin
 ## Handling pending approvals (`ap_...`)
 
 1. When `call_tool`, `commit_connection_draft`, or `request_policy_change` returns `status: "pending_approval"` with a `handle`:
-   - Summarize clearly **what** exact action or configuration change is requested, **which** connection and environment (`dev` / `stage` / `prod`) it targets, and **why** it is needed.
-   - Call `approval_card(handle)` **once** so the user can inspect the exact action and click **Approve** or **Decline** directly. If inline widgets are unavailable, share the `reviewUrl` or the CLI command `grai approvals approve <handle> --digest <prefix>`.
+   - Call `approval_card(handle)` **once** using the canonical `ap_...` `handle` so the user can inspect the exact action and click **Approve** or **Decline** directly.
+   - Present an unmistakable **Action Required / Требуется подтверждение** section (in the user's language) — **NEVER** hide links inside terse word lists like `MySQL · MongoDB · Redis`:
+     1. A bold callout telling the user explicitly to **open the link below and click `Approve`** (or click **Approve** in the inline card).
+     2. If multiple approvals are pending (`pendingCount > 1`), put the single unified queue link FIRST:
+        `👉 [Open GRAI Approvals Queue & Confirm All (N pending)](<approvalsUrl>)`
+     3. A bulleted list where each pending item clearly states **what** is being confirmed (`name`, `type`, `DEV`/`PROD`, target host:port or exact action, expiry time) + an explicit clickable action link:
+        `→ [Open & Confirm <name>](<reviewUrl>)`
+        (Also mention `grai approvals approve <handle> --digest <prefix>` if in a headless terminal.)
    - Poll `approval_status(handle, wait_seconds=15)` until it reaches a terminal state (`completed`, `rejected`, `expired`, `failed`, or `cancelled`).
 2. **NEVER repeat the original mutating `call_tool`** while an approval is pending or running, and never fabricate or assume an approval outcome.
 3. Every approval binds to the canonical **SHA-256 digest** (`digestPrefix >= 8` verified on Approve), live Row MACs, connection config version, and expiry deadline. If anything changes, a fresh approval is required.

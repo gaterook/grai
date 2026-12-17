@@ -9,7 +9,7 @@ import {
 } from './transport.js';
 
 const STATES = Object.freeze({
-  pending: ['Waiting for approval', 'Not executed. Review the exact action and SHA-256 digest before approving.', 'warning'],
+  pending: ['Waiting for approval', 'Not executed. Review the exact action and click Approve to confirm.', 'warning'],
   running: ['Running', 'Approved. Execution is in progress.', 'info'],
   approved: ['Approved', 'Approved and recorded in the audit log.', 'success'],
   completed: ['Completed', 'Approved and executed. Recorded in the audit log.', 'success'],
@@ -36,12 +36,20 @@ const VALID_REQUEST_KINDS = new Set(['tool_approval', 'approval', 'change_reques
 const VALID_LANGUAGES = new Set(['json', 'arguments', 'sql', 'http', 'sh', 'yaml', 'diff', 'text', 'cql', 'cypher', 'promql']);
 const VALID_ENVS = new Set(['dev', 'stage', 'prod']);
 const HANDLE_RE = /^(?:ap|cr)_[a-zA-Z0-9_-]{6,64}$/;
+const APPROVAL_HANDLE_RE = /^ah_[a-zA-Z0-9_-]{6,128}$/;
 const DIGEST_RE = /^(?:sha256:)?[a-f0-9]{64}$/i;
+const LOOPBACK_URL_RE = /^http:\/\/(?:127\.0\.0\.1|localhost):\d{1,5}\/[^\s<>"']*$/;
 const MAX_PREVIEW_CHARS = 24_000;
 const MAX_SEGMENTS = 12_000;
 const MAX_CHANGES = 50;
 
 const isLive = status => status === 'pending' || status === 'running';
+
+function clearNode(node) {
+  if (!node) return;
+  if (typeof node.replaceChildren === 'function') node.replaceChildren();
+  else node.textContent = '';
+}
 
 function validateSegments(raw) {
   if (raw === undefined || raw === null) return null;
@@ -72,15 +80,58 @@ function validateChanges(raw) {
   return out;
 }
 
+function safeLoopbackUrl(value) {
+  return isNonEmptyString(value, 2048) && LOOPBACK_URL_RE.test(value) ? value : null;
+}
+
+function extractCardCandidate(result) {
+  if (!isRecord(result)) return null;
+  if (result.isError === true) return null;
+  if (isRecord(result.structuredContent)) return result.structuredContent;
+  if (isRecord(result.result)) {
+    if (result.result.isError === true) return null;
+    if (isRecord(result.result.structuredContent)) return result.result.structuredContent;
+    if (VALID_KINDS.has(result.result.kind)) return result.result;
+  }
+  if (VALID_KINDS.has(result.kind)) return result;
+  if (Array.isArray(result.content)) {
+    for (const block of result.content) {
+      if (isRecord(block) && block.type === 'text' && typeof block.text === 'string') {
+        const trimmed = block.text.trim();
+        if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+          try {
+            const parsed = JSON.parse(trimmed);
+            if (isRecord(parsed) && VALID_KINDS.has(parsed.kind)) return parsed;
+          } catch {
+            // Not JSON card payload; keep searching.
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function extractInputHandle(params) {
+  if (!isRecord(params)) return undefined;
+  let args = params.arguments;
+  if (typeof args === 'string') {
+    try { args = JSON.parse(args); } catch { args = null; }
+  }
+  const candidate = (isRecord(args) ? (args.handle ?? args.id) : undefined)
+    ?? params.handle
+    ?? params.id;
+  if (typeof candidate !== 'string') return undefined;
+  const trimmed = candidate.trim();
+  return trimmed.length > 0 && trimmed.length <= 128 ? trimmed : undefined;
+}
+
 /**
  * Strictly validate an approval or change-request projection received from either
  * MCP Apps `structuredContent` or the loopback HTTP JSON API.
  */
 export function readApprovalCard(result) {
-  if (!isRecord(result) || result.isError === true) {
-    throw new Error('This approval card is unavailable. Refresh or open GRAI.');
-  }
-  const value = isRecord(result.structuredContent) ? result.structuredContent : result;
+  const value = extractCardCandidate(result);
   if (!isRecord(value)
       || !VALID_KINDS.has(value.kind)
       || value.version !== 1
@@ -120,6 +171,10 @@ export function readApprovalCard(result) {
     throw new Error('This approval card contains invalid change details.');
   }
 
+  const approvalHandle = isNonEmptyString(value.approvalHandle, 128) && APPROVAL_HANDLE_RE.test(value.approvalHandle)
+    ? value.approvalHandle
+    : null;
+
   const canApprove = typeof value.canApprove === 'boolean' ? value.canApprove : value.status === 'pending';
   const canDecline = typeof value.canDecline === 'boolean'
     ? value.canDecline
@@ -131,7 +186,10 @@ export function readApprovalCard(result) {
     requestKind,
     changeType: isNonEmptyString(value.changeType, 128) ? value.changeType : null,
     summary: isNonEmptyString(value.summary, 1024) ? value.summary : null,
+    whatToConfirm: isNonEmptyString(value.whatToConfirm, 1024) ? value.whatToConfirm : null,
+    actionRequired: typeof value.actionRequired === 'boolean' ? value.actionRequired : value.status === 'pending',
     handle: value.handle,
+    approvalHandle,
     tool: value.tool,
     connection: value.connection,
     environment: value.environment,
@@ -155,7 +213,65 @@ export function readApprovalCard(result) {
     commentRequired: value.commentRequired,
     canApprove,
     canDecline,
+    reviewUrl: safeLoopbackUrl(value.reviewUrl),
+    approvalsUrl: safeLoopbackUrl(value.approvalsUrl),
+    pendingCount: Number.isInteger(value.pendingCount) && value.pendingCount >= 0 ? value.pendingCount : null,
   };
+}
+
+function defaultWhatToConfirm(c) {
+  if (c.whatToConfirm) return c.whatToConfirm;
+  if (c.summary) return c.summary;
+  const env = c.environment.toUpperCase();
+  if (c.requestKind === 'change_request') {
+    if (c.changeType === 'new_connection') {
+      return `Add connection "${c.connection}" (${env})`;
+    }
+    const label = CHANGE_TYPE_LABELS[c.changeType] ?? 'Policy change';
+    return `${label} on ${c.connection} (${env})`;
+  }
+  return `Execute ${c.tool} on ${c.connection} (${env})`;
+}
+
+function ctaHintForCard(c) {
+  if (c.requestKind === 'change_request') {
+    if (c.changeType === 'new_connection') {
+      return 'Click Approve below to activate this connection in GRAI.';
+    }
+    return 'Click Approve below to apply this configuration change.';
+  }
+  return 'Click Approve below to run this action.';
+}
+
+function bannerMetaForCard(c) {
+  if (c.status === 'pending') {
+    if (c.environment === 'prod') {
+      return {
+        toneClass: 'grai-action-banner--prod',
+        title: 'Production confirmation required — review carefully and click Approve',
+      };
+    }
+    return {
+      toneClass: '',
+      title: 'Confirmation required — review and click Approve',
+    };
+  }
+  if (c.status === 'completed' || c.status === 'approved') {
+    return { toneClass: 'grai-action-banner--success', title: 'Approved and applied' };
+  }
+  if (c.status === 'running') {
+    return { toneClass: 'grai-action-banner--info', title: 'Approved — executing now' };
+  }
+  if (c.status === 'rejected') {
+    return { toneClass: 'grai-action-banner--danger', title: 'Declined — nothing ran' };
+  }
+  if (c.status === 'failed') {
+    return { toneClass: 'grai-action-banner--danger', title: 'Execution failed after approval' };
+  }
+  if (c.status === 'expired') {
+    return { toneClass: 'grai-action-banner--neutral', title: 'Expired — nothing ran' };
+  }
+  return { toneClass: 'grai-action-banner--neutral', title: 'Cancelled — nothing ran' };
 }
 
 export function mountApprovalCard(win, options = {}) {
@@ -166,6 +282,11 @@ export function mountApprovalCard(win, options = {}) {
   const approveBtn = byId('approve-button');
   const commentInput = byId('reviewer-comment');
   const argumentsToggle = byId('arguments-toggle');
+  const queueRefreshBtn = byId('queue-refresh-button');
+  const queueConsoleBtn = byId('queue-console-button');
+  const queueEmptyRefreshBtn = byId('queue-empty-refresh');
+  const queueEmptyConsoleBtn = byId('queue-empty-console');
+  const nextPendingBtn = byId('next-pending-button');
   const actionButtons = [refreshBtn, declineBtn, approveBtn];
 
   let card = null;
@@ -177,6 +298,13 @@ export function mountApprovalCard(win, options = {}) {
   let clockTimer;
   let expiredRefresh = false;
   let destroyed = false;
+
+  // Loopback multi-approval queue state (only active when bootstrap provides queueMode or pendingQueue).
+  let queueEnabled = false;
+  let queueMode = false;
+  let consoleUrl = null;
+  const queueByHandle = new Map(); // handle -> ApprovalCard
+  let queueOrder = []; // ordered handles (pending + recently decided in this session)
 
   const setArgumentsExpanded = expanded => {
     argumentsToggle.setAttribute('aria-expanded', String(expanded));
@@ -203,17 +331,192 @@ export function mountApprovalCard(win, options = {}) {
     : 0);
   const expiredLocally = () => card?.status === 'pending' && remainingMs() <= 0;
 
+  const pendingQueueItems = () => queueOrder
+    .map(h => queueByHandle.get(h))
+    .filter(item => item && item.status === 'pending');
+
+  const nextPendingItem = () => {
+    const items = pendingQueueItems();
+    if (!items.length) return null;
+    if (!card) return items[0];
+    return items.find(item => item.handle !== card.handle) ?? null;
+  };
+
+  const renderQueueBar = () => {
+    const bar = byId('queue-bar');
+    const titleEl = byId('queue-title');
+    const pillsEl = byId('queue-pills');
+    const nextBar = byId('next-pending-bar');
+    const nextNote = byId('next-pending-note');
+    if (!bar || !pillsEl) return;
+
+    if (!queueEnabled) {
+      bar.hidden = true;
+      if (nextBar) nextBar.hidden = true;
+      return;
+    }
+
+    const pending = pendingQueueItems();
+    const visibleItems = queueOrder.map(h => queueByHandle.get(h)).filter(Boolean);
+    const shouldShowBar = queueMode ? visibleItems.length > 0 : visibleItems.length > 1;
+    bar.hidden = !shouldShowBar;
+
+    if (titleEl) {
+      titleEl.textContent = pending.length === 1
+        ? 'Pending confirmations (1 remaining)'
+        : `Pending confirmations (${pending.length})`;
+    }
+
+    if (queueConsoleBtn) queueConsoleBtn.hidden = !consoleUrl;
+    if (queueEmptyConsoleBtn) queueEmptyConsoleBtn.hidden = !consoleUrl;
+
+    clearNode(pillsEl);
+    for (const item of visibleItems) {
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      const tone = item.status === 'completed' || item.status === 'approved'
+        ? ' grai-queue-pill--approved'
+        : (item.status === 'rejected' || item.status === 'failed' ? ' grai-queue-pill--rejected' : '');
+      btn.className = `grai-queue-pill${tone}`;
+      btn.setAttribute('data-queue-handle', item.handle);
+      if (card && item.handle === card.handle) {
+        btn.setAttribute('aria-current', 'true');
+      }
+
+      const icon = doc.createElement('span');
+      icon.className = 'grai-queue-pill__status';
+      icon.textContent = item.status === 'completed' || item.status === 'approved'
+        ? '✓'
+        : (item.status === 'rejected' || item.status === 'failed' ? '✕' : '•');
+
+      const envSpan = doc.createElement('span');
+      envSpan.className = `gw-env gw-env--${item.environment}`;
+      envSpan.textContent = item.environment.toUpperCase();
+
+      const labelSpan = doc.createElement('span');
+      labelSpan.textContent = item.connection || item.tool;
+
+      btn.appendChild(icon);
+      btn.appendChild(labelSpan);
+      btn.appendChild(envSpan);
+      btn.addEventListener('click', () => void selectQueueItem(item.handle));
+      pillsEl.appendChild(btn);
+    }
+
+    // Show "Next pending confirmation" bar inside banner when active card was decided and more are waiting!
+    if (nextBar && nextPendingBtn) {
+      const next = nextPendingItem();
+      const showNext = Boolean(card && card.status !== 'pending' && next);
+      nextBar.hidden = !showNext;
+      if (showNext) {
+        const rem = pending.length;
+        nextPendingBtn.textContent = `Next pending confirmation (${rem} remaining) →`;
+        if (nextNote) {
+          nextNote.textContent = `Up next: ${next.connection} (${next.environment.toUpperCase()})`;
+        }
+      }
+    }
+  };
+
+  const renderEmptyQueueState = () => {
+    const emptyEl = byId('queue-empty');
+    if (!emptyEl) return;
+    card = null;
+    clearTimers();
+    byId('request-content').hidden = true;
+    emptyEl.hidden = false;
+    byId('card-title').textContent = 'GRAI approvals';
+    byId('request-kind-badge').hidden = true;
+    byId('status-description').textContent = 'No pending confirmations require your attention.';
+    byId('status-badge').textContent = 'All caught up';
+    byId('status-badge').className = 'gw-badge gw-badge--success';
+    showError('');
+    renderQueueBar();
+    updateButtons();
+  };
+
+  const updateQueueFromList = rawList => {
+    if (!Array.isArray(rawList)) return;
+    const freshPendingHandles = new Set();
+    for (const raw of rawList) {
+      try {
+        const parsed = readApprovalCard(raw);
+        queueByHandle.set(parsed.handle, parsed);
+        if (parsed.status === 'pending') freshPendingHandles.add(parsed.handle);
+        if (!queueOrder.includes(parsed.handle)) {
+          queueOrder.push(parsed.handle);
+        }
+      } catch {
+        // Ignore malformed queue entries.
+      }
+    }
+    // Keep any items still pending, plus items already decided in this browser session (or currently viewed).
+    queueOrder = queueOrder.filter(h => {
+      const item = queueByHandle.get(h);
+      if (!item) return false;
+      if (freshPendingHandles.has(h)) return true;
+      if (card && card.handle === h) return true;
+      return item.status !== 'pending';
+    });
+    renderQueueBar();
+  };
+
+  const refreshQueue = async () => {
+    if (!queueEnabled || transport.mode !== 'loopback' || destroyed) return;
+    try {
+      const data = await transport.requestHttp('GET', '/api/approvals?status=PENDING');
+      const items = Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
+      updateQueueFromList(items);
+      if (queueMode && !card) {
+        const pending = pendingQueueItems();
+        if (pending.length > 0) {
+          accept(pending[0], pending[0].handle);
+        } else {
+          renderEmptyQueueState();
+        }
+      }
+    } catch {
+      // Non-fatal: active card still works independently.
+    }
+  };
+
+  const selectQueueItem = async handle => {
+    if (!handle || destroyed || operation) return;
+    const cached = queueByHandle.get(handle);
+    if (cached) {
+      invocationHandle = cached.handle;
+      accept(cached, cached.handle);
+    }
+    if (transport.mode === 'loopback') {
+      try {
+        const fresh = await transport.requestHttp('GET', `/api/approvals/${encodeURIComponent(handle)}`);
+        if (!destroyed) accept(fresh, handle);
+      } catch (err) {
+        if (!cached && !destroyed) showError(err?.message || 'Could not load approval request.');
+      }
+    }
+  };
+
   const updateButtons = () => {
+    const canRefresh = transport.hasServerTools() && (Boolean(card) || Boolean(invocationHandle)) && !operation && !destroyed;
     const canAct = transport.hasServerTools() && Boolean(card) && !operation && !destroyed;
     const pendingLive = Boolean(card && card.status === 'pending' && !expiredLocally());
-    refreshBtn.disabled = !canAct;
+    refreshBtn.disabled = !canRefresh;
     declineBtn.disabled = !canAct || !pendingLive || !card?.canDecline;
     approveBtn.disabled = !canAct || !pendingLive || !card?.canApprove;
-    const hideDecision = Boolean(card && card.status !== 'pending');
+    const hideDecision = !card || card.status !== 'pending';
     declineBtn.hidden = hideDecision;
     approveBtn.hidden = hideDecision;
     byId('comment-field').hidden = hideDecision;
     commentInput.disabled = !canAct || hideDecision;
+
+    const ctaHint = byId('action-cta-hint');
+    if (ctaHint) {
+      ctaHint.hidden = hideDecision;
+      if (!hideDecision && card) {
+        ctaHint.textContent = ctaHintForCard(card);
+      }
+    }
     for (const btn of actionButtons) {
       btn.setAttribute('aria-busy', String(Boolean(operation && operation.button === btn.id)));
     }
@@ -236,12 +539,23 @@ export function mountApprovalCard(win, options = {}) {
 
   const updateClock = () => {
     if (!card) return;
-    byId('expiry-row').hidden = card.status !== 'pending';
+    const isPending = card.status === 'pending';
+    byId('expiry-row').hidden = !isPending;
+    const countdownPill = byId('action-banner-countdown');
     const ms = remainingMs();
     if (ms > 0) {
-      byId('request-expiry').textContent = formatCountdown(ms);
+      const formatted = formatCountdown(ms);
+      byId('request-expiry').textContent = formatted;
+      if (countdownPill) {
+        countdownPill.hidden = !isPending;
+        countdownPill.textContent = `Expires in ${formatted}`;
+      }
     } else {
       byId('request-expiry').textContent = 'Checking deadline with GRAI…';
+      if (countdownPill) {
+        countdownPill.hidden = !isPending;
+        countdownPill.textContent = 'Checking deadline…';
+      }
     }
     updateButtons();
     if (expiredLocally() && !expiredRefresh && !operation && !doc.hidden && transport.hasServerTools()) {
@@ -254,8 +568,7 @@ export function mountApprovalCard(win, options = {}) {
     const section = byId('change-summary-section');
     const summaryEl = byId('change-summary-text');
     const listEl = byId('change-items');
-    if (typeof listEl.replaceChildren === 'function') listEl.replaceChildren();
-    else listEl.textContent = '';
+    clearNode(listEl);
 
     const hasSummary = Boolean(next.summary);
     const hasItems = next.changes.length > 0;
@@ -289,9 +602,46 @@ export function mountApprovalCard(win, options = {}) {
     }
   };
 
+  const renderExternalLinks = next => {
+    const bar = byId('external-links-bar');
+    const actions = byId('external-links-actions');
+    const label = byId('external-links-label');
+    if (!bar || !actions) return;
+
+    clearNode(actions);
+    if (transport.mode !== 'mcp-app' || (!next.reviewUrl && !next.approvalsUrl)) {
+      bar.hidden = true;
+      return;
+    }
+
+    const addLink = (href, text) => {
+      const a = doc.createElement('a');
+      a.className = 'grai-link';
+      a.setAttribute('href', href);
+      a.setAttribute('target', '_blank');
+      a.setAttribute('rel', 'noopener noreferrer');
+      a.textContent = text;
+      actions.appendChild(a);
+    };
+
+    if (next.approvalsUrl && (next.pendingCount ?? 0) > 1) {
+      if (label) label.textContent = `${next.pendingCount} pending confirmations in GRAI:`;
+      addLink(next.approvalsUrl, `Open all ${next.pendingCount} in GRAI Queue`);
+    } else if (label) {
+      label.textContent = 'Prefer reviewing in your browser?';
+    }
+    if (next.reviewUrl) {
+      addLink(next.reviewUrl, 'Open this request in browser');
+    }
+    bar.hidden = actions.childElementCount === 0;
+  };
+
   const accept = (rawResult, expectedHandle) => {
     const next = readApprovalCard(rawResult);
-    if (expectedHandle && next.handle !== expectedHandle) {
+    const matchesExpected = !expectedHandle
+      || next.handle === expectedHandle
+      || (next.approvalHandle !== null && next.approvalHandle === expectedHandle);
+    if (!matchesExpected) {
       throw new Error('GRAI returned a different request. Refresh to verify.');
     }
     if (card?.handle === next.handle) {
@@ -308,7 +658,19 @@ export function mountApprovalCard(win, options = {}) {
     }
 
     card = next;
+    invocationHandle = next.handle;
     receivedAt = win.performance.now();
+
+    if (queueEnabled) {
+      queueByHandle.set(next.handle, next);
+      if (!queueOrder.includes(next.handle)) {
+        queueOrder.unshift(next.handle);
+      }
+    }
+
+    const emptyEl = byId('queue-empty');
+    if (emptyEl) emptyEl.hidden = true;
+
     const isChangeRequest = card.requestKind === 'change_request';
     const [label, description, tone] = STATES[card.status];
 
@@ -321,6 +683,20 @@ export function mountApprovalCard(win, options = {}) {
     byId('status-description').textContent = description;
     byId('status-badge').textContent = label;
     byId('status-badge').className = `gw-badge gw-badge--${tone}`;
+
+    // Render high-visibility Action Required / Confirmation banner.
+    const banner = byId('action-banner');
+    const bannerTitle = byId('action-banner-title');
+    const bannerSummary = byId('action-banner-summary');
+    const bannerEnv = byId('action-banner-env');
+    if (banner && bannerTitle && bannerSummary && bannerEnv) {
+      const meta = bannerMetaForCard(card);
+      banner.className = `grai-action-banner${meta.toneClass ? ` ${meta.toneClass}` : ''}`;
+      bannerTitle.textContent = meta.title;
+      renderInspectedText(doc, bannerSummary, defaultWhatToConfirm(card));
+      bannerEnv.textContent = card.environment.toUpperCase();
+      bannerEnv.className = `gw-env gw-env--${card.environment}`;
+    }
 
     const changeTypeRow = byId('change-type-row');
     changeTypeRow.hidden = !isChangeRequest || !card.changeType;
@@ -361,6 +737,8 @@ export function mountApprovalCard(win, options = {}) {
 
     byId('request-truncated').hidden = !card.request.truncated;
     renderChanges(card);
+    renderExternalLinks(card);
+    renderQueueBar();
 
     const reqLabel = byId('comment-requirement-label');
     reqLabel.textContent = card.commentRequired ? 'Required' : 'Optional';
@@ -375,9 +753,11 @@ export function mountApprovalCard(win, options = {}) {
   };
 
   async function perform(action, buttonId) {
-    if (!transport.hasServerTools() || !card || operation || destroyed) return;
-    if (action === 'approve' && (!card.canApprove || card.status !== 'pending' || expiredLocally())) return;
-    if (action === 'decline' && (!card.canDecline || card.status !== 'pending' || expiredLocally())) return;
+    if (!transport.hasServerTools() || operation || destroyed) return;
+    const targetHandle = card?.handle || (action === 'status' ? invocationHandle : undefined);
+    if (!targetHandle) return;
+    if (action === 'approve' && (!card || !card.canApprove || card.status !== 'pending' || expiredLocally())) return;
+    if (action === 'decline' && (!card || !card.canDecline || card.status !== 'pending' || expiredLocally())) return;
 
     const comment = commentInput.value.trim();
     if (action === 'approve' && card.commentRequired && !comment) {
@@ -386,7 +766,7 @@ export function mountApprovalCard(win, options = {}) {
     }
     showCommentError('');
 
-    const own = { generation, handle: card.handle, button: buttonId };
+    const own = { generation, handle: targetHandle, button: buttonId };
     operation = own;
     win.clearTimeout(pollTimer);
     updateButtons();
@@ -404,7 +784,7 @@ export function mountApprovalCard(win, options = {}) {
         }
       } else {
         const args = { handle: own.handle, action };
-        if (action === 'approve' && card.digest) args.digest = card.digest;
+        if (action === 'approve' && card?.digest) args.digest = card.digest;
         if (action !== 'status' && comment) args.comment = comment;
         response = await transport.callTool('approval_card_action', args);
         if (response?.isError === true) {
@@ -413,6 +793,9 @@ export function mountApprovalCard(win, options = {}) {
       }
       if (destroyed || generation !== own.generation || operation !== own) return;
       accept(response, own.handle);
+      if (action !== 'status' && queueEnabled && transport.mode === 'loopback') {
+        void refreshQueue();
+      }
     } catch (failure) {
       if (!destroyed && generation === own.generation && operation === own) {
         showError(failure?.message || 'GRAI could not complete this action.');
@@ -441,6 +824,8 @@ export function mountApprovalCard(win, options = {}) {
     card = null;
     clearTimers();
     byId('request-content').hidden = true;
+    const emptyEl = byId('queue-empty');
+    if (emptyEl) emptyEl.hidden = true;
     byId('status-description').textContent = statusText;
     byId('status-badge').textContent = 'Unavailable';
     byId('status-badge').className = 'gw-badge gw-badge--neutral';
@@ -452,9 +837,28 @@ export function mountApprovalCard(win, options = {}) {
     ...options,
     appInfo: { name: 'GRAI approval', version: '0.6.0' },
     displayModes: ['inline'],
-    onReady({ serverTools }) {
-      byId('status-description').textContent = 'Waiting for request details…';
-      byId('status-badge').textContent = 'Loading';
+    onReady({ serverTools, bootstrap }) {
+      queueMode = Boolean(bootstrap?.queueMode);
+      queueEnabled = queueMode || Array.isArray(bootstrap?.pendingQueue);
+      consoleUrl = typeof bootstrap?.consoleUrl === 'string' && bootstrap.consoleUrl.startsWith('/')
+        ? bootstrap.consoleUrl
+        : null;
+      if (Array.isArray(bootstrap?.pendingQueue)) {
+        updateQueueFromList(bootstrap.pendingQueue);
+      }
+
+      if (queueMode && bootstrap?.initialData === undefined) {
+        const pending = pendingQueueItems();
+        if (pending.length > 0) {
+          accept(pending[0], pending[0].handle);
+        } else {
+          renderEmptyQueueState();
+        }
+      } else {
+        byId('status-description').textContent = 'Waiting for request details…';
+        byId('status-badge').textContent = 'Loading';
+      }
+
       if (!serverTools) {
         showError('This host cannot run card actions. Open the GRAI loopback page to decide.');
       }
@@ -472,9 +876,11 @@ export function mountApprovalCard(win, options = {}) {
       generation++;
       operation = null;
       card = null;
-      invocationHandle = typeof params?.arguments?.handle === 'string' ? params.arguments.handle : undefined;
+      invocationHandle = extractInputHandle(params);
       clearTimers();
       byId('request-content').hidden = true;
+      const emptyEl = byId('queue-empty');
+      if (emptyEl) emptyEl.hidden = true;
       byId('status-description').textContent = 'Loading request…';
       byId('status-badge').textContent = 'Loading';
       byId('status-badge').className = 'gw-badge gw-badge--neutral';
@@ -502,10 +908,25 @@ export function mountApprovalCard(win, options = {}) {
   const onRefresh = () => { if (!refreshBtn.disabled) void perform('status', refreshBtn.id); };
   const onDecline = () => { if (!declineBtn.disabled) void perform('decline', declineBtn.id); };
   const onApprove = () => { if (!approveBtn.disabled) void perform('approve', approveBtn.id); };
+  const onQueueRefresh = () => { void refreshQueue(); };
+  const onOpenConsole = () => {
+    if (consoleUrl && win.location && typeof win.location.assign === 'function') {
+      win.location.assign(consoleUrl);
+    }
+  };
+  const onNextPending = () => {
+    const next = nextPendingItem();
+    if (next) void selectQueueItem(next.handle);
+  };
 
   refreshBtn.addEventListener('click', onRefresh);
   declineBtn.addEventListener('click', onDecline);
   approveBtn.addEventListener('click', onApprove);
+  queueRefreshBtn?.addEventListener('click', onQueueRefresh);
+  queueConsoleBtn?.addEventListener('click', onOpenConsole);
+  queueEmptyRefreshBtn?.addEventListener('click', onQueueRefresh);
+  queueEmptyConsoleBtn?.addEventListener('click', onOpenConsole);
+  nextPendingBtn?.addEventListener('click', onNextPending);
   doc.addEventListener('visibilitychange', onVisibility);
 
   function destroy() {
@@ -519,6 +940,11 @@ export function mountApprovalCard(win, options = {}) {
     refreshBtn.removeEventListener('click', onRefresh);
     declineBtn.removeEventListener('click', onDecline);
     approveBtn.removeEventListener('click', onApprove);
+    queueRefreshBtn?.removeEventListener('click', onQueueRefresh);
+    queueConsoleBtn?.removeEventListener('click', onOpenConsole);
+    queueEmptyRefreshBtn?.removeEventListener('click', onQueueRefresh);
+    queueEmptyConsoleBtn?.removeEventListener('click', onOpenConsole);
+    nextPendingBtn?.removeEventListener('click', onNextPending);
     updateButtons();
   }
 

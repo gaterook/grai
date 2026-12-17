@@ -136,18 +136,20 @@ type ToolCallRequest struct {
 
 // ToolCallResponse is the outcome of CallTool (completed result, pending approval, or denial).
 type ToolCallResponse struct {
-	Status           string             `json:"status"` // "ok" | "pending" | "denied" | "error"
-	Result           *gpp.ToolResult    `json:"result,omitempty"`
-	Approval         *store.Approval    `json:"approval,omitempty"`
-	ApprovalCard     *ApprovalCardView  `json:"approvalCard,omitempty"`
+	Status           string              `json:"status"` // "ok" | "pending" | "denied" | "error"
+	Result           *gpp.ToolResult     `json:"result,omitempty"`
+	Approval         *store.Approval     `json:"approval,omitempty"`
+	ApprovalCard     *ApprovalCardView   `json:"approvalCard,omitempty"`
 	Inspection       *inspect.Inspection `json:"inspection,omitempty"`
-	ReviewURL        string             `json:"reviewUrl,omitempty"`
-	RuleID           string             `json:"ruleId,omitempty"`
-	Reason           string             `json:"reason,omitempty"`
-	Hint             string             `json:"hint,omitempty"`
-	MaskedCount      int                `json:"maskedCount,omitempty"`
-	Truncated        bool               `json:"truncated,omitempty"`
-	Reused           bool               `json:"reused,omitempty"`
+	ReviewURL        string              `json:"reviewUrl,omitempty"`
+	ApprovalsURL     string              `json:"approvalsUrl,omitempty"`
+	PendingCount     int                 `json:"pendingCount,omitempty"`
+	RuleID           string              `json:"ruleId,omitempty"`
+	Reason           string              `json:"reason,omitempty"`
+	Hint             string              `json:"hint,omitempty"`
+	MaskedCount      int                 `json:"maskedCount,omitempty"`
+	Truncated        bool                `json:"truncated,omitempty"`
+	Reused           bool                `json:"reused,omitempty"`
 }
 
 // CreateDraftRequest creates a staged non-secret connection draft.
@@ -208,11 +210,18 @@ type CommitDraftRequest struct {
 // CommitDraftResult describes the committed connection or queued change request.
 type CommitDraftResult struct {
 	Status              string             `json:"status"` // "committed" | "pending_approval"
+	Handle              string             `json:"handle,omitempty"`
+	ApprovalHandle      string             `json:"approvalHandle,omitempty"`
+	ActionRequired      bool               `json:"actionRequired,omitempty"`
 	Connection          *ConnectionSummary `json:"connection,omitempty"`
 	Approval            *store.Approval    `json:"approval,omitempty"`
 	ApprovalCard        *ApprovalCardView  `json:"approvalCard,omitempty"`
 	ChangeRequestHandle string             `json:"changeRequestHandle,omitempty"`
 	ReviewURL           string             `json:"reviewUrl,omitempty"`
+	ApprovalsURL        string             `json:"approvalsUrl,omitempty"`
+	PendingCount        int                `json:"pendingCount,omitempty"`
+	WhatToConfirm       string             `json:"whatToConfirm,omitempty"`
+	UserInstructions    string             `json:"userInstructions,omitempty"`
 	ToolCount           int                `json:"toolCount,omitempty"`
 }
 
@@ -291,30 +300,35 @@ type ApprovalCardChangeItem struct {
 
 // ApprovalCardView strictly conforms to ui/screens/approval-card.js readApprovalCard().
 type ApprovalCardView struct {
-	Kind            string                   `json:"kind"` // "grai.approval-card"
-	Version         int                      `json:"version"` // 1
-	RequestKind     string                   `json:"requestKind"` // "tool_approval" | "change_request"
-	ChangeType      string                   `json:"changeType,omitempty"`
-	Summary         string                   `json:"summary,omitempty"`
-	Handle          string                   `json:"handle"` // matches ^(?:ap|cr)_
-	ApprovalHandle  string                   `json:"approvalHandle,omitempty"`
-	Tool            string                   `json:"tool"`
-	Connection      string                   `json:"connection"`
-	Environment     string                   `json:"environment"` // "dev" | "stage" | "prod"
-	Endpoint        string                   `json:"endpoint,omitempty"`
-	Client          string                   `json:"client,omitempty"`
-	Status          string                   `json:"status"` // lowercase: pending|running|completed|rejected|expired|failed|cancelled
-	Digest          string                   `json:"digest"`
-	ExpiresAt       string                   `json:"expiresAt"`
-	ServerTime      string                   `json:"serverTime"`
-	Request         ApprovalCardRequestView  `json:"request"`
-	Changes         []ApprovalCardChangeItem `json:"changes"`
-	CommentRequired bool                     `json:"commentRequired"`
-	CanApprove      bool                     `json:"canApprove"`
-	CanDecline      bool                     `json:"canDecline"`
-	ReviewURL       string                   `json:"reviewUrl,omitempty"`
-	Result          json.RawMessage          `json:"result,omitempty"`
-	ErrorText       string                   `json:"errorText,omitempty"`
+	Kind             string                   `json:"kind"`        // "grai.approval-card"
+	Version          int                      `json:"version"`     // 1
+	RequestKind      string                   `json:"requestKind"` // "tool_approval" | "change_request"
+	ChangeType       string                   `json:"changeType,omitempty"`
+	Summary          string                   `json:"summary,omitempty"`
+	WhatToConfirm    string                   `json:"whatToConfirm,omitempty"`
+	ActionRequired   bool                     `json:"actionRequired"`
+	Handle           string                   `json:"handle"` // matches ^(?:ap|cr)_
+	ApprovalHandle   string                   `json:"approvalHandle,omitempty"`
+	Tool             string                   `json:"tool"`
+	Connection       string                   `json:"connection"`
+	Environment      string                   `json:"environment"` // "dev" | "stage" | "prod"
+	Endpoint         string                   `json:"endpoint,omitempty"`
+	Client           string                   `json:"client,omitempty"`
+	Status           string                   `json:"status"` // lowercase: pending|running|completed|rejected|expired|failed|cancelled
+	Digest           string                   `json:"digest"`
+	ExpiresAt        string                   `json:"expiresAt"`
+	ServerTime       string                   `json:"serverTime"`
+	Request          ApprovalCardRequestView  `json:"request"`
+	Changes          []ApprovalCardChangeItem `json:"changes"`
+	CommentRequired  bool                     `json:"commentRequired"`
+	CanApprove       bool                     `json:"canApprove"`
+	CanDecline       bool                     `json:"canDecline"`
+	ReviewURL        string                   `json:"reviewUrl,omitempty"`
+	ApprovalsURL     string                   `json:"approvalsUrl,omitempty"`
+	PendingCount     int                      `json:"pendingCount,omitempty"`
+	UserInstructions string                   `json:"userInstructions,omitempty"`
+	Result           json.RawMessage          `json:"result,omitempty"`
+	ErrorText        string                   `json:"errorText,omitempty"`
 }
 
 // ActivityEntry is a unified activity row rendered by CLI, MCP, and Console UI.

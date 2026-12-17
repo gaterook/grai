@@ -232,11 +232,14 @@ func (s *Server) handleTicketEntry(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		card := s.engine.BuildApprovalCard(r.Context(), ap)
+		pendingCards := s.pendingApprovalCards(r.Context())
 		s.renderScreen(w, "approval-card", map[string]any{
-			"mode":        "loopback",
-			"csrfToken":   s.csrfToken,
-			"ticket":      ticket.ID,
-			"initialData": card,
+			"mode":         "loopback",
+			"csrfToken":    s.csrfToken,
+			"ticket":       ticket.ID,
+			"initialData":  card,
+			"pendingQueue": pendingCards,
+			"consoleUrl":   "/console",
 		})
 
 	case "console":
@@ -291,7 +294,34 @@ func (s *Server) handleConsolePage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleApprovalsPage(w http.ResponseWriter, r *http.Request) {
-	s.handleConsolePage(w, r)
+	if !s.authenticatePage(w, r) {
+		http.Error(w, "Unauthorized. Open GRAI using `grai open approvals` or a ticket link.", http.StatusUnauthorized)
+		return
+	}
+	pendingCards := s.pendingApprovalCards(r.Context())
+	bootstrap := map[string]any{
+		"mode":         "loopback",
+		"csrfToken":    s.csrfToken,
+		"queueMode":    true,
+		"pendingQueue": pendingCards,
+		"consoleUrl":   "/console",
+	}
+	if len(pendingCards) > 0 {
+		bootstrap["initialData"] = pendingCards[0]
+	}
+	s.renderScreen(w, "approval-card", bootstrap)
+}
+
+func (s *Server) pendingApprovalCards(ctx context.Context) []ops.ApprovalCardView {
+	rows, err := s.engine.ListApprovals(ctx, store.ApprovalStatusPending, 100)
+	if err != nil {
+		return []ops.ApprovalCardView{}
+	}
+	cards := make([]ops.ApprovalCardView, 0, len(rows))
+	for _, row := range rows {
+		cards = append(cards, s.engine.BuildApprovalCard(ctx, row))
+	}
+	return cards
 }
 
 func (s *Server) handleConnectPage(w http.ResponseWriter, r *http.Request) {

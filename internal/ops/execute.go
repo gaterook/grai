@@ -20,10 +20,12 @@ import (
 	"github.com/gaterook/grai/internal/store"
 )
 
-// taintWithFingerprints mirrors every secret into BOTH per-call mask.Taint AND process-wide SecretFingerprints.
+// taintWithFingerprints mirrors every secret into BOTH per-call mask.Taint AND (for committed
+// connections, excluding non-secret config identifiers) process-wide SecretFingerprints.
 type taintWithFingerprints struct {
-	taint *mask.Taint
-	fp    *mask.SecretFingerprints
+	taint        *mask.Taint
+	fp           *mask.SecretFingerprints
+	nonSecretIDs map[string]struct{}
 }
 
 func newCallTaint() *taintWithFingerprints {
@@ -33,19 +35,39 @@ func newCallTaint() *taintWithFingerprints {
 	}
 }
 
+func newDraftCallTaint() *taintWithFingerprints {
+	return &taintWithFingerprints{
+		taint: mask.NewTaint(),
+	}
+}
+
+func newConnectionCallTaint(connName, connType string, configJSON json.RawMessage) *taintWithFingerprints {
+	return &taintWithFingerprints{
+		taint:        mask.NewTaint(),
+		fp:           mask.ProcessFingerprints(),
+		nonSecretIDs: extractNonSecretIdentifiers(connName, connType, configJSON),
+	}
+}
+
 func (t *taintWithFingerprints) Add(value string) {
 	t.taint.Add(value)
-	t.fp.LearnValue(value)
+	if t.fp != nil && !isNonSecretConfigIdentifier(value, t.nonSecretIDs) {
+		t.fp.LearnValue(value)
+	}
 }
 
 func (t *taintWithFingerprints) AddBytes(value []byte) {
 	t.taint.AddBytes(value)
-	t.fp.LearnBytes(value)
+	if t.fp != nil {
+		t.fp.LearnBytes(value)
+	}
 }
 
 func (t *taintWithFingerprints) AddLogin(username, password string) {
 	t.taint.AddLogin(username, password)
-	t.fp.LearnLogin(username, password)
+	if t.fp != nil && !isNonSecretConfigIdentifier(password, t.nonSecretIDs) {
+		t.fp.LearnLogin(username, password)
+	}
 }
 
 func (t *taintWithFingerprints) Clear() {
@@ -54,7 +76,7 @@ func (t *taintWithFingerprints) Clear() {
 
 // ── Connector Test & Extension Dispatch ─────────────────────────────────────────────────────────
 
-func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionConfig, provider gpp.SecretProvider) (gpp.TestResult, error) {
+func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionConfig, provider gpp.SecretProvider, isDraft bool) (gpp.TestResult, error) {
 	if connCfg.Type == "mcp-server" {
 		cfg, err := parseExtMCPConfig(connCfg.Name, connCfg.Config, connCfg.SecretFields)
 		if err != nil {
@@ -65,7 +87,9 @@ func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionCon
 			if err != nil {
 				return nil, err
 			}
-			learnSecretBytes(s.Text)
+			if !isDraft {
+				learnConnectionSecret(connCfg.Name, connCfg.Type, connCfg.Config, s.Text)
+			}
 			return s.Text, nil
 		})
 		cl, err := extmcp.NewClient(cfg, secRes)
@@ -81,7 +105,12 @@ func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionCon
 		return gpp.TestResult{OK: false, Error: &gpp.TestError{Code: "RUNTIME_UNAVAILABLE", Message: err.Error()}}, nil
 	}
 
-	callTaint := newCallTaint()
+	var callTaint *taintWithFingerprints
+	if isDraft {
+		callTaint = newDraftCallTaint()
+	} else {
+		callTaint = newConnectionCallTaint(connCfg.Name, connCfg.Type, connCfg.Config)
+	}
 	defer callTaint.Clear()
 
 	allowedFields := mergeFieldLists(connCfg.SecretFields, mod.SecretPointers)
@@ -144,7 +173,7 @@ func (e *Engine) HealthCheckConnection(ctx context.Context, idOrName string) (gp
 		return gpp.HealthResult{State: "unknown", Message: err.Error()}, nil
 	}
 	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
-	callTaint := newCallTaint()
+	callTaint := newConnectionCallTaint(conn.Name, conn.Type, conn.ConfigJSON)
 	defer callTaint.Clear()
 	callID, _ := randomPrefixedID("hlth_")
 	permit, err := e.hosts.Registry().Open(
@@ -177,7 +206,7 @@ func (e *Engine) DiscoverDatabases(ctx context.Context, idOrName string) (gpp.Te
 		return gpp.TestResult{}, err
 	}
 	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
-	callTaint := newCallTaint()
+	callTaint := newConnectionCallTaint(conn.Name, conn.Type, conn.ConfigJSON)
 	defer callTaint.Clear()
 	callID, _ := randomPrefixedID("disc_")
 	permit, err := e.hosts.Registry().Open(
@@ -209,7 +238,7 @@ func (e *Engine) DiscoverProjects(ctx context.Context, idOrName string) (json.Ra
 		return nil, err
 	}
 	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
-	callTaint := newCallTaint()
+	callTaint := newConnectionCallTaint(conn.Name, conn.Type, conn.ConfigJSON)
 	defer callTaint.Clear()
 	callID, _ := randomPrefixedID("proj_")
 	permit, err := e.hosts.Registry().Open(
@@ -249,7 +278,7 @@ func (e *Engine) BrowseFiles(ctx context.Context, idOrName, remotePath string) (
 		return nil, err
 	}
 	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
-	callTaint := newCallTaint()
+	callTaint := newConnectionCallTaint(conn.Name, conn.Type, conn.ConfigJSON)
 	defer callTaint.Clear()
 	callID, _ := randomPrefixedID("file_")
 	permit, err := e.hosts.Registry().Open(
@@ -306,7 +335,7 @@ func (e *Engine) ListConnectorResources(ctx context.Context, idOrName string) (j
 		return nil, err
 	}
 	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
-	callTaint := newCallTaint()
+	callTaint := newConnectionCallTaint(conn.Name, conn.Type, conn.ConfigJSON)
 	defer callTaint.Clear()
 	callID, _ := randomPrefixedID("res_")
 	permit, err := e.hosts.Registry().Open(
@@ -367,7 +396,7 @@ func (e *Engine) ReadConnectorResource(ctx context.Context, idOrName, uri string
 		return nil, err
 	}
 	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
-	callTaint := newCallTaint()
+	callTaint := newConnectionCallTaint(conn.Name, conn.Type, conn.ConfigJSON)
 	defer callTaint.Clear()
 	callID, _ := randomPrefixedID("rres_")
 	permit, err := e.hosts.Registry().Open(
@@ -658,6 +687,8 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 			ApprovalCard: &card,
 			Inspection:   &ticket.Inspection,
 			ReviewURL:    card.ReviewURL,
+			ApprovalsURL: card.ApprovalsURL,
+			PendingCount: card.PendingCount,
 			RuleID:       dec.RuleID,
 			Reason:       dec.Reason,
 			Reused:       ticket.Reused,
@@ -1221,7 +1252,7 @@ func (e *Engine) classifyAndDescribe(
 	var preparedState json.RawMessage
 	if prepare || cls.Kind == gpp.ClassificationMutation || pv.Mode == gpp.ModeApproval {
 		if prepare && hasCapability(mod.Capabilities, "prepare") {
-			callTaint := newCallTaint()
+			callTaint := newConnectionCallTaint(conn.Name, conn.Type, conn.ConfigJSON)
 			defer callTaint.Clear()
 			permit, perr := e.hosts.Registry().Open(
 				hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(connCfg.SecretFields, mod.SecretPointers),
@@ -1262,7 +1293,7 @@ func (e *Engine) executeConnectorTool(
 	preparedState json.RawMessage,
 	dec policy.Decision,
 ) (gpp.ToolResult, int, error) {
-	callTaint := newCallTaint()
+	callTaint := newConnectionCallTaint(conn.Name, conn.Type, conn.ConfigJSON)
 	defer callTaint.Clear()
 
 	start := time.Now()

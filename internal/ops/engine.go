@@ -10,9 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -74,6 +76,7 @@ type Engine struct {
 
 	mu             sync.RWMutex
 	webURLFn       func(ticketID string) (string, error)
+	approvalsURLFn func() (string, error)
 	onToolsChanged func()
 	waiters        map[string][]chan struct{}
 	lastUpdate     *updater.CheckResult
@@ -167,22 +170,101 @@ func (e *Engine) seedSecretFingerprints(ctx context.Context) {
 		}
 		for _, f := range fields {
 			if pt, _, err := e.store.GetSecret(ctx, c.ID, f); err == nil {
-				learnSecretBytes(pt)
+				learnConnectionSecret(c.Name, c.Type, c.ConfigJSON, pt)
 				vault.ZeroBytes(pt)
 			}
 		}
 	}
 }
 
-func learnSecretBytes(pt []byte) {
+func learnConnectionSecret(connName, connType string, configJSON json.RawMessage, pt []byte) {
 	if len(pt) == 0 {
 		return
 	}
 	if utf8.Valid(pt) {
-		mask.ProcessFingerprints().LearnValue(string(pt))
+		val := string(pt)
+		if isNonSecretConfigIdentifier(val, extractNonSecretIdentifiers(connName, connType, configJSON)) {
+			return
+		}
+		mask.ProcessFingerprints().LearnValue(val)
 	} else {
 		mask.ProcessFingerprints().LearnBytes(pt)
 	}
+}
+
+func isNonSecretConfigIdentifier(val string, ids map[string]struct{}) bool {
+	if len(ids) == 0 {
+		return false
+	}
+	norm := strings.ToLower(strings.TrimSpace(val))
+	if norm == "" {
+		return false
+	}
+	_, ok := ids[norm]
+	return ok
+}
+
+// extractNonSecretIdentifiers collects non-secret identifier values from a connection's
+// own configuration (name, type, host, database, databases[], user, username, schema/namespace
+// allowlists) so weak local dev passwords equal to a database or user name (e.g. "provenbase"
+// or "postgres") never poison process-wide SecretFingerprints and corrupt other connections'
+// configs or approval previews.
+func extractNonSecretIdentifiers(connName, connType string, configJSON json.RawMessage) map[string]struct{} {
+	ids := make(map[string]struct{})
+	add := func(s string) {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s != "" {
+			ids[s] = struct{}{}
+		}
+	}
+	add(connName)
+	add(connType)
+
+	if len(configJSON) == 0 {
+		return ids
+	}
+	var root map[string]any
+	if err := json.Unmarshal(configJSON, &root); err != nil || root == nil {
+		return ids
+	}
+
+	collectFromMap := func(m map[string]any) {
+		if m == nil {
+			return
+		}
+		for _, k := range []string{"host", "database", "schema", "user", "username"} {
+			if s, ok := m[k].(string); ok {
+				add(s)
+			}
+		}
+		for _, k := range []string{"databases", "schemas", "schemaAllowlist", "namespaceAllowlist"} {
+			if arr, ok := m[k].([]any); ok {
+				for _, item := range arr {
+					if s, ok := item.(string); ok {
+						add(s)
+						if trimmed := strings.TrimSuffix(strings.TrimSpace(s), ".*"); trimmed != "" && trimmed != s {
+							add(trimmed)
+						}
+					}
+				}
+			}
+		}
+		for _, k := range []string{"url", "endpoint", "baseUrl"} {
+			if rawU, ok := m[k].(string); ok && strings.TrimSpace(rawU) != "" {
+				if u, err := url.Parse(strings.TrimSpace(rawU)); err == nil && u.Hostname() != "" {
+					add(u.Hostname())
+				}
+			}
+		}
+	}
+
+	collectFromMap(root)
+	for _, section := range []string{"connection", "credentials", "auth", "advanced"} {
+		if sub, ok := root[section].(map[string]any); ok {
+			collectFromMap(sub)
+		}
+	}
+	return ids
 }
 
 // Close gracefully stops JVM hosts, external MCP sessions, SQLite store, and zeroes Vault keys.
@@ -223,6 +305,37 @@ func (e *Engine) SetWebURLFunc(fn func(ticketID string) (string, error)) {
 	e.mu.Lock()
 	e.webURLFn = fn
 	e.mu.Unlock()
+}
+
+// SetApprovalsURLFunc registers the callback that returns the unified /approvals queue URL.
+func (e *Engine) SetApprovalsURLFunc(fn func() (string, error)) {
+	e.mu.Lock()
+	e.approvalsURLFn = fn
+	e.mu.Unlock()
+}
+
+// ApprovalsURL returns the authenticated loopback URL for the unified pending approvals queue.
+func (e *Engine) ApprovalsURL() string {
+	e.mu.RLock()
+	fn := e.approvalsURLFn
+	e.mu.RUnlock()
+	if fn == nil {
+		return ""
+	}
+	u, err := fn()
+	if err != nil {
+		return ""
+	}
+	return u
+}
+
+// PendingApprovalCount returns the number of currently PENDING approvals in SQLite.
+func (e *Engine) PendingApprovalCount(ctx context.Context) int {
+	rows, err := e.store.ListApprovals(ctx, store.ApprovalStatusPending, 500)
+	if err != nil {
+		return 0
+	}
+	return len(rows)
 }
 
 // SetToolsChangedCallback registers a callback invoked whenever connections or tool lists change.
@@ -765,10 +878,18 @@ func (e *Engine) BuildApprovalCard(ctx context.Context, a store.Approval) Approv
 	statusLower := strings.ToLower(string(a.Status))
 	now := e.store.Now().UTC()
 	reviewURL := ""
+	approvalsURL := e.ApprovalsURL()
+	pendingCount := e.PendingApprovalCount(ctx)
 	if a.Status == store.ApprovalStatusPending {
 		if ticket, err := e.CreateFormTicket(ctx, a.ClientID, "approval", a.ID, "", 10*time.Minute); err == nil {
 			reviewURL = ticket.URL
 		}
+	}
+
+	whatToConfirm := formatWhatToConfirm(a, preview, changeType, toolLabel, connLabel, envStr)
+	userInstructions := ""
+	if a.Status == store.ApprovalStatusPending {
+		userInstructions = FormatApprovalUserInstructions(whatToConfirm, reviewURL, approvalsURL, pendingCount)
 	}
 
 	return ApprovalCardView{
@@ -777,6 +898,8 @@ func (e *Engine) BuildApprovalCard(ctx context.Context, a store.Approval) Approv
 		RequestKind:    reqKind,
 		ChangeType:     changeType,
 		Summary:        preview.Summary,
+		WhatToConfirm:  whatToConfirm,
+		ActionRequired: a.Status == store.ApprovalStatusPending,
 		Handle:         a.ID, // Matches HANDLE_RE /^(?:ap|cr)_/ in approval-card.js!
 		ApprovalHandle: a.Handle,
 		Tool:           toolLabel,
@@ -796,14 +919,49 @@ func (e *Engine) BuildApprovalCard(ctx context.Context, a store.Approval) Approv
 			HiddenChars: insp.HiddenChars,
 			Confusables: insp.Confusables,
 		},
-		Changes:         changes,
-		CommentRequired: a.CommentPolicy == "required",
-		CanApprove:      a.Status == store.ApprovalStatusPending,
-		CanDecline:      a.Status == store.ApprovalStatusPending,
-		ReviewURL:       reviewURL,
-		Result:          a.ResultJSON,
-		ErrorText:       a.ErrorText,
+		Changes:          changes,
+		CommentRequired:  a.CommentPolicy == "required",
+		CanApprove:       a.Status == store.ApprovalStatusPending,
+		CanDecline:       a.Status == store.ApprovalStatusPending,
+		ReviewURL:        reviewURL,
+		ApprovalsURL:     approvalsURL,
+		PendingCount:     pendingCount,
+		UserInstructions: userInstructions,
+		Result:           a.ResultJSON,
+		ErrorText:        a.ErrorText,
 	}
+}
+
+// FormatApprovalUserInstructions builds explicit presentation guidance for AI hosts
+// whenever one or more human approvals are pending in GRAI.
+func FormatApprovalUserInstructions(whatToConfirm, reviewURL, approvalsURL string, pendingCount int) string {
+	var b strings.Builder
+	b.WriteString("ACTION REQUIRED — Tell the user clearly that they must open the confirmation link and click Approve (or click Approve in the inline card). ")
+	b.WriteString("Do NOT bury approval links inside a compact word list like 'MySQL · MongoDB · Redis'. ")
+	if pendingCount > 1 && approvalsURL != "" {
+		fmt.Fprintf(&b, "There are %d pending confirmations: put the single unified queue link FIRST as `👉 [Open GRAI Approvals Queue & Confirm All (%d pending)](%s)`, then list each item on its own bullet with what is being confirmed (name, type, DEV/PROD, target, expiry) and an explicit `→ [Open & Confirm <name>](<reviewUrl>)` link.", pendingCount, pendingCount, approvalsURL)
+	} else if reviewURL != "" {
+		fmt.Fprintf(&b, "Show what is being confirmed (%s) and provide an explicit link: `👉 [Open & Confirm in GRAI](%s)` instructing the user to click Approve.", whatToConfirm, reviewURL)
+	} else if approvalsURL != "" {
+		fmt.Fprintf(&b, "Show what is being confirmed (%s) and provide an explicit link: `👉 [Open GRAI Approvals Queue](%s)` instructing the user to click Approve.", whatToConfirm, approvalsURL)
+	} else {
+		fmt.Fprintf(&b, "Show what is being confirmed (%s) and call approval_card(handle) once with the canonical ap_... handle.", whatToConfirm)
+	}
+	return b.String()
+}
+
+func formatWhatToConfirm(a store.Approval, preview gpp.ActionPreview, changeType, toolLabel, connLabel, envStr string) string {
+	if s := strings.TrimSpace(preview.Summary); s != "" {
+		return s
+	}
+	envUpper := strings.ToUpper(envStr)
+	if a.Kind == store.ApprovalKindChangeRequest {
+		if changeType == "new_connection" {
+			return fmt.Sprintf("Add connection %q (%s)", connLabel, envUpper)
+		}
+		return fmt.Sprintf("Approve %s on %s (%s)", changeType, connLabel, envUpper)
+	}
+	return fmt.Sprintf("Execute %s on %s (%s)", toolLabel, connLabel, envUpper)
 }
 
 func (e *Engine) ListActivity(ctx context.Context, limit int, includeVerify bool) (ActivityReport, error) {
@@ -1519,10 +1677,32 @@ func extractHostTarget(raw json.RawMessage) (string, string) {
 	if host != "" {
 		host = mask.Standard().URL(host)
 	}
+	port := ""
+	for _, src := range []map[string]any{conn, m} {
+		if src == nil {
+			continue
+		}
+		switch pv := src["port"].(type) {
+		case float64:
+			if int(pv) > 0 {
+				port = strconv.Itoa(int(pv))
+			}
+		case int:
+			if pv > 0 {
+				port = strconv.Itoa(pv)
+			}
+		}
+		if port != "" {
+			break
+		}
+	}
 	db := pick("database")
 	target := host
-	if host != "" && db != "" {
-		target = host + "/" + db
+	if host != "" && port != "" && !strings.Contains(host, "://") && !strings.Contains(host, ":") {
+		target = host + ":" + port
+	}
+	if target != "" && db != "" {
+		target = target + "/" + db
 	}
 	return host, target
 }

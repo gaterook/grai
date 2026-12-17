@@ -170,6 +170,7 @@ func Run(ctx context.Context, cfg RunConfig) error {
 	}
 
 	eng.SetWebURLFunc(webSrv.TicketURL)
+	eng.SetApprovalsURLFunc(webSrv.ApprovalsURL)
 	eng.SetToolsChangedCallback(d.broadcastToolsChanged)
 
 	if err := writeMetaAtomic(platform.DaemonMetaPath(home), d.meta); err != nil {

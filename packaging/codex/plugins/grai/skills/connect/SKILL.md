@@ -27,9 +27,12 @@ Use GRAI to configure and manage infrastructure connections across all **53 conn
    - **Encrypted widget / loopback page:** call `open_connection_import(type, variant)` so the human submits credentials encrypted client-side with WebCrypto (ECDH P-256 + HKDF-SHA256 + AES-256-GCM bound to a one-time ticket).
    - **Hidden terminal input:** `grai secret set --draft <draft_id> --field /credentials/password`.
 4. Call `test_connection_draft(draft_id)` to verify connectivity, TLS, and permissions.
-5. Call `commit_connection_draft(draft_id)` to queue a 1-click change-request approval, show `approval_card(handle)` once, and poll `approval_status(handle)`.
+5. Call `commit_connection_draft(draft_id)` to queue a 1-click change-request approval, show `approval_card(handle)` once (using the canonical `ap_...` `handle`), present an unmistakable **Action Required / Требуется подтверждение** section, and poll `approval_status(handle)`.
+   - **NEVER** bury approval links in terse inline word lists like `MySQL · MongoDB · Redis`.
+   - Always include a bold callout instructing the user to **open the link below and click `Approve`** (or click **Approve** in the inline card).
+   - If multiple approvals are pending, put `👉 [Open GRAI Approvals Queue & Confirm All (N pending)](<approvalsUrl>)` FIRST, then list each pending item on its own bullet with `name`, `type`, `DEV`/`PROD`, target host:port, expiry, and `→ [Open & Confirm <name>](<reviewUrl>)`.
 
 ## Tightening vs. privilege expansion
 
 - **Tightening applies immediately (audited):** `tighten_tool_mode` (`BYPASS -> READ_ONLY -> APPROVAL -> OFF`), `disable_connection`, and `revoke_client`.
-- **Widening access requires 1-click approval:** call `request_policy_change` (for `mode_weakening`, `bypass`, `policy_change`, or `grant_prod`), show `approval_card(handle)` once, and wait for human approval.
+- **Widening access requires 1-click approval:** call `request_policy_change` (for `mode_weakening`, `bypass`, `policy_change`, or `grant_prod`), show `approval_card(handle)` once, present the **Action Required** confirmation block with explicit clickable links, and wait for human approval.

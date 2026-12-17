@@ -134,7 +134,6 @@ func (e *Engine) ImportDraftSecret(ctx context.Context, req ImportDraftSecretReq
 			if req.Field != "" && len(res.DSN.Secrets) == 1 {
 				fieldPtr = normalizePointer(req.Field)
 			}
-			learnSecretBytes(secBytes)
 			if _, err := e.store.PutDraftSecret(ctx, d.ID, fieldPtr, secBytes, res.Source, metaJSON); err != nil {
 				return ImportDraftSecretResult{}, err
 			}
@@ -149,7 +148,6 @@ func (e *Engine) ImportDraftSecret(ctx context.Context, req ImportDraftSecretReq
 		if fieldPtr == "" {
 			fieldPtr = defaultSecretPointer(d.Type)
 		}
-		learnSecretBytes(res.Value)
 		if _, err := e.store.PutDraftSecret(ctx, d.ID, fieldPtr, res.Value, res.Source, metaJSON); err != nil {
 			return ImportDraftSecretResult{}, err
 		}
@@ -197,7 +195,6 @@ func (e *Engine) SetDraftSecretDirect(ctx context.Context, draftID, field string
 	if source == "" {
 		source = "direct"
 	}
-	learnSecretBytes(plaintext)
 	if _, err := e.store.PutDraftSecret(ctx, d.ID, fieldPtr, plaintext, source, nil); err != nil {
 		return DraftSummary{}, err
 	}
@@ -235,7 +232,7 @@ func (e *Engine) TestDraft(ctx context.Context, draftID string) (gpp.TestResult,
 		SecretFields: storedFields,
 	}
 	provider := &draftSecretProvider{store: e.store, draftID: d.ID}
-	res, err := e.runConnectorTest(ctx, connCfg, provider)
+	res, err := e.runConnectorTest(ctx, connCfg, provider, true)
 	if err == nil && res.OK {
 		d.Status = "tested"
 		_ = e.store.UpdateConnectionDraft(ctx, &d)
@@ -260,7 +257,7 @@ func (e *Engine) TestConnection(ctx context.Context, idOrName string) (gpp.TestR
 		SecretFields: fields,
 	}
 	provider := &connSecretProvider{store: e.store, connID: conn.ID}
-	return e.runConnectorTest(ctx, connCfg, provider)
+	return e.runConnectorTest(ctx, connCfg, provider, false)
 }
 
 // CommitDraft commits a connection draft:
@@ -384,10 +381,17 @@ func (e *Engine) CommitDraft(ctx context.Context, req CommitDraftRequest) (Commi
 	card := e.BuildApprovalCard(ctx, ticket.Approval)
 	return CommitDraftResult{
 		Status:              "pending_approval",
+		Handle:              ticket.Approval.ID,
+		ApprovalHandle:      ticket.Approval.Handle,
+		ActionRequired:      true,
 		Approval:            &ticket.Approval,
 		ApprovalCard:        &card,
 		ChangeRequestHandle: ticket.Approval.ID,
 		ReviewURL:           card.ReviewURL,
+		ApprovalsURL:        card.ApprovalsURL,
+		PendingCount:        card.PendingCount,
+		WhatToConfirm:       card.WhatToConfirm,
+		UserInstructions:    card.UserInstructions,
 	}, nil
 }
 
@@ -435,7 +439,7 @@ func (e *Engine) commitDraftDirect(ctx context.Context, d store.ConnectionDraft,
 		if err != nil {
 			return ConnectionSummary{}, 0, err
 		}
-		learnSecretBytes(pt)
+		learnConnectionSecret(conn.Name, conn.Type, conn.ConfigJSON, pt)
 		_, putErr := e.store.PutSecret(ctx, conn.ID, m.Field, pt, meta.Source, meta.MetadataJSON)
 		vault.ZeroBytes(pt)
 		if putErr != nil {
@@ -575,7 +579,6 @@ func (e *Engine) stageDirectSubmission(ctx context.Context, sub DirectConnection
 				_ = e.store.DeleteConnectionDraft(ctx, d.ID)
 				return store.ConnectionDraft{}, fmt.Errorf("%w: missing decrypted secret for %s", ErrInvalidInput, ptr)
 			}
-			learnSecretBytes(pt)
 			if _, err := e.store.PutDraftSecret(ctx, d.ID, ptr, pt, "widget-webcrypto", nil); err != nil {
 				_ = e.store.DeleteConnectionDraft(ctx, d.ID)
 				return store.ConnectionDraft{}, err
@@ -586,7 +589,6 @@ func (e *Engine) stageDirectSubmission(ctx context.Context, sub DirectConnection
 				return store.ConnectionDraft{}, fmt.Errorf("%w: plaintext secret submission is only permitted on authenticated loopback HTTP", ErrAccessDenied)
 			}
 			pt := []byte(sec.Value)
-			learnSecretBytes(pt)
 			_, err := e.store.PutDraftSecret(ctx, d.ID, ptr, pt, "loopback", nil)
 			vault.ZeroBytes(pt)
 			if err != nil {
@@ -1015,7 +1017,11 @@ func (e *Engine) extMCPSecretResolver(connID string) extmcp.SecretResolver {
 		if err != nil {
 			return nil, err
 		}
-		learnSecretBytes(pt)
+		if conn, cerr := e.store.GetConnection(ctx, connID); cerr == nil {
+			learnConnectionSecret(conn.Name, conn.Type, conn.ConfigJSON, pt)
+		} else {
+			learnConnectionSecret("", "", nil, pt)
+		}
 		return pt, nil
 	})
 }

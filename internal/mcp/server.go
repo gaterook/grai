@@ -51,8 +51,17 @@ Zero-secret repository onboarding (when the user asks to analyze a repo and add 
 Using connector tools & approvals:
 - Call find_tools(query, connection) to discover available connector tools.
 - Call call_read_tool(connection, tool, arguments) for read-only calls, and call_tool(connection, tool, arguments) for any tool (mutating calls return a pending approval handle).
-- When any call returns a pending approval handle: explain clearly what action is requested and why, show approval_card(handle) ONCE (or share reviewUrl if widgets are unavailable), then poll approval_status(handle, waitSeconds).
-- NEVER repeat a mutating tool call while an approval is pending or running. Approvals work with 1-click Approve/Decline (no PIN or password required).`
+- When any call returns a pending approval handle: call approval_card(handle) ONCE with the canonical ap_... handle, present a clear Action Required confirmation block (following the presentation rule below), then poll approval_status(handle, waitSeconds).
+- NEVER repeat a mutating tool call while an approval is pending or running. Approvals work with 1-click Approve/Decline (no PIN or password required).
+
+Mandatory presentation rule whenever 1+ approvals are pending:
+- NEVER bury confirmation links inside compact inline word lists like "DEV — MySQL · MongoDB · Redis · OpenSearch".
+- ALWAYS render a prominent **Action Required / Требуется подтверждение** section (in the user's language) containing:
+  1. A bold callout telling the user explicitly to **open the link below and click Approve** (or click **Approve** in the inline card).
+  2. When multiple approvals are pending, put the single unified queue link FIRST:
+     👉 [Open GRAI Approvals Queue & Confirm All (N pending)](<approvalsUrl>)
+  3. A clear bulleted list where every pending item states WHAT is being confirmed (connection name, connector type, DEV/PROD environment, target host:port or action, and expiry time) plus an explicit action link:
+     → [Open & Confirm <name>](<reviewUrl>)`
 
 // SessionOptions configures a single MCP client connection inside grai daemon.
 type SessionOptions struct {
@@ -429,7 +438,7 @@ func (s *Session) handlePromptsGet(params json.RawMessage) (any, *rpcError) {
    - Run the exact CLI command returned in secretHints[].cliTemplate (for example: grai secret import --draft <draft_id> --from-file <abs-path> --dotenv DATABASE_URL --parse-dsn), OR
    - Call open_connection_import to let the user enter credentials via the encrypted WebCrypto widget / loopback page.
 5. Call test_connection_draft(draft_id) to confirm connectivity and permissions.
-6. Call commit_connection_draft(draft_id) and display approval_card(handle) once so the user can approve with 1 click, then poll approval_status(handle).`, repoPath, repoPath)
+6. Call commit_connection_draft(draft_id) and display approval_card(handle) once using the canonical ap_... handle. Present an unmistakable **Action Required** confirmation section: do NOT hide links in compact word lists — if multiple approvals are pending, put "👉 [Open GRAI Approvals Queue & Confirm All (N pending)](<approvalsUrl>)" first, followed by a bullet per item stating name, type, DEV/PROD, target host:port, expiry, and "→ [Open & Confirm <name>](<reviewUrl>)". Then poll approval_status(handle).`, repoPath, repoPath)
 		return map[string]any{
 			"description": "Zero-secret repository connector onboarding in GRAI",
 			"messages": []map[string]any{
@@ -448,7 +457,7 @@ func (s *Session) handlePromptsGet(params json.RawMessage) (any, *rpcError) {
 					"role": "user",
 					"content": map[string]any{
 						"type": "text",
-						"text": "Call list_approvals(status='PENDING') and verify_audit_chain(). For any pending approval, explain the exact action clearly and show approval_card(handle) once.",
+						"text": "Call list_approvals(status='PENDING') and verify_audit_chain(). If any approvals are pending, show approval_card(handle) once and present a clear Action Required section with the unified queue link (`👉 [Open GRAI Approvals Queue & Confirm All (N pending)](<approvalsUrl>)`) plus one bullet per pending item clearly stating what is being confirmed and its `→ [Open & Confirm <name>](<reviewUrl>)` link.",
 					},
 				},
 			},

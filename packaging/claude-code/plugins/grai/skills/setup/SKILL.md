@@ -33,7 +33,17 @@ When the user asks to analyze a repository and add the needed connectors to GRAI
    - **Interactive widget / loopback form:** or call `open_connection_import(type)` so the human enters or picks secrets via WebCrypto ECDH P-256 + AES-256-GCM encryption.
    - **Hidden terminal entry:** or have the human run `grai secret set --draft <draft_id> --field /credentials/password`.
 5. **Test before activating:** call `test_connection_draft(draft_id)` to verify reachability, TLS, and permissions.
-6. **Commit via 1-click approval:** call `commit_connection_draft(draft_id)`. Show `approval_card(handle)` **once** so the user clicks **Approve** (no PIN/password), then poll `approval_status(handle, wait_seconds=15)`.
+6. **Commit via 1-click approval:** call `commit_connection_draft(draft_id)`. Show `approval_card(handle)` **once** (always passing the canonical `ap_...` `handle`), present an unmistakable **Action Required / Требуется подтверждение** section (see below), and then poll `approval_status(handle, wait_seconds=15)`.
+
+### Mandatory Confirmation Presentation Rule (when 1+ approvals are pending)
+
+- **NEVER** hide confirmation links inside compact inline word lists like `DEV — MySQL · MongoDB · Redis · OpenSearch`.
+- **ALWAYS** render a visually clear **Action Required / Требуется подтверждение** block (in the user's language) containing:
+  1. A bold callout stating explicitly that the user must **open the link below and click `Approve`** (or click **Approve** in the inline card).
+  2. When multiple approvals are pending, put the **single unified queue link** prominently FIRST so the user can confirm all of them in one browser window:
+     - `👉 [Open GRAI Approvals Queue & Confirm All (N pending)](<approvalsUrl>)`
+  3. A clean bulleted list where every item clearly states **what** is being confirmed (`name`, `type`, `DEV`/`PROD`, `target host:port`, `expires`) + an explicit action link:
+     - `→ [Open & Confirm <name>](<reviewUrl>)`
 
 ## 3. Verify available tools
 
