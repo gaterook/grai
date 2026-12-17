@@ -1,11 +1,16 @@
 import {
+  createLogoBadge,
   createTransport,
+  fallbackIconUrlForType,
   inspectionWarning,
   isRecord,
+  pickIconSrc,
   renderInspectedText,
 } from './transport.js';
 
 const TABS = ['connections', 'approvals', 'activity', 'clients', 'setup'];
+const HEALTH_CHECK_ALL_TIMEOUT_MS = 35_000;
+const HEALTH_CHECK_ONE_TIMEOUT_MS = 20_000;
 
 function clearNode(node) {
   if (typeof node.replaceChildren === 'function') node.replaceChildren();
@@ -19,6 +24,16 @@ function makeCell(doc, text, className = '') {
   return td;
 }
 
+function normalizeUiHealthState(rawState, enabled) {
+  if (enabled === false) return 'disabled';
+  const s = String(rawState || 'unknown').trim().toLowerCase();
+  if (s === 'ok' || s === 'healthy') return 'healthy';
+  if (s === 'degraded' || s === 'slow') return 'degraded';
+  if (s === 'unhealthy' || s === 'unreachable' || s === 'error' || s === 'failed') return 'unhealthy';
+  if (s === 'disabled') return 'disabled';
+  return 'unknown';
+}
+
 export function mountConsole(win, options = {}) {
   const doc = win.document;
   const byId = id => doc.getElementById(id);
@@ -30,6 +45,9 @@ export function mountConsole(win, options = {}) {
   let auditChain = null;
   let clients = [];
   let statusInfo = null;
+  let checkingAll = false;
+  const checkingIds = new Set();
+  let autoHealthTriggered = false;
   let destroyed = false;
 
   const showError = msg => {
@@ -60,6 +78,12 @@ export function mountConsole(win, options = {}) {
 
   const renderConnections = () => {
     byId('count-connections').textContent = String(connections.length);
+    const checkAllBtn = byId('check-health-button');
+    if (checkAllBtn) {
+      checkAllBtn.disabled = checkingAll || connections.length === 0;
+      checkAllBtn.textContent = checkingAll ? 'Checking health…' : 'Check health';
+      checkAllBtn.setAttribute('aria-busy', String(checkingAll));
+    }
     const wrap = byId('connections-table-wrap');
     const empty = byId('connections-empty');
     const tbody = byId('connections-tbody');
@@ -69,7 +93,27 @@ export function mountConsole(win, options = {}) {
 
     for (const conn of connections) {
       const tr = doc.createElement('tr');
-      tr.appendChild(makeCell(doc, conn.name || '—', 'gw-table__cell--mono'));
+      const connKey = conn.id || conn.name || '';
+      const enabled = conn.enabled !== false;
+      const isChecking = enabled && (checkingAll || checkingIds.has(connKey) || (conn.name && checkingIds.has(conn.name)));
+
+      const nameTd = doc.createElement('td');
+      nameTd.className = 'gw-table__cell--mono';
+      const nameWrap = doc.createElement('span');
+      nameWrap.className = 'grai-conn-name';
+      const iconSrc = pickIconSrc(
+        transport.mode,
+        conn.iconUrl || fallbackIconUrlForType(conn.type, conn.mark),
+        conn.iconDataUri,
+      );
+      const logo = createLogoBadge(doc, iconSrc);
+      if (logo) nameWrap.appendChild(logo);
+      const nameSpan = doc.createElement('span');
+      nameSpan.textContent = conn.name || '—';
+      nameWrap.appendChild(nameSpan);
+      nameTd.appendChild(nameWrap);
+      tr.appendChild(nameTd);
+
       tr.appendChild(makeCell(doc, conn.typeName || conn.type || '—'));
 
       const envTd = doc.createElement('td');
@@ -80,20 +124,48 @@ export function mountConsole(win, options = {}) {
       envTd.appendChild(envBadge);
       tr.appendChild(envTd);
 
-      tr.appendChild(makeCell(doc, conn.host || conn.target || '—', 'gw-table__cell--mono'));
+      tr.appendChild(makeCell(doc, conn.target || conn.host || '—', 'gw-table__cell--mono'));
 
       const healthTd = doc.createElement('td');
-      const healthState = conn.health?.state || (conn.enabled === false ? 'disabled' : 'unknown');
-      const healthTone = healthState === 'healthy' || healthState === 'ok' ? 'success'
-        : healthState === 'degraded' ? 'warning'
-          : healthState === 'unhealthy' || healthState === 'error' ? 'danger'
-            : 'neutral';
+      const healthWrap = doc.createElement('div');
+      healthWrap.className = 'grai-health-cell';
       const healthBadge = doc.createElement('span');
-      healthBadge.className = `gw-badge gw-badge--${healthTone}`;
-      healthBadge.textContent = conn.health?.latencyMs !== undefined
-        ? `${healthState} (${conn.health.latencyMs}ms)`
-        : healthState;
-      healthTd.appendChild(healthBadge);
+      if (isChecking) {
+        healthBadge.className = 'gw-badge gw-badge--neutral grai-health-checking';
+        healthBadge.textContent = 'checking…';
+        healthWrap.appendChild(healthBadge);
+      } else {
+        const healthState = normalizeUiHealthState(conn.health?.state, conn.enabled);
+        const healthTone = healthState === 'healthy' ? 'success'
+          : healthState === 'degraded' ? 'warning'
+            : healthState === 'unhealthy' ? 'danger'
+              : 'neutral';
+        healthBadge.className = `gw-badge gw-badge--${healthTone}`;
+        const rawLat = conn.health?.latencyMs ?? conn.healthLatencyMs;
+        const hasLat = typeof rawLat === 'number' && Number.isFinite(rawLat) && (healthState === 'healthy' || healthState === 'degraded');
+        healthBadge.textContent = hasLat ? `${healthState} · ${rawLat} ms` : healthState;
+
+        const message = String(conn.health?.message || conn.healthMessage || '').trim();
+        const serverVer = String(conn.health?.serverVersion || '').trim();
+        const checkedAt = String(conn.health?.checkedAt || conn.healthCheckedAt || '').trim();
+        const tooltipParts = [];
+        if (serverVer) tooltipParts.push(`Version: ${serverVer}`);
+        if (message) tooltipParts.push(message);
+        if (checkedAt) tooltipParts.push(`Checked: ${checkedAt}`);
+        if (tooltipParts.length > 0) {
+          healthBadge.setAttribute('title', tooltipParts.join('\n'));
+        }
+        healthWrap.appendChild(healthBadge);
+
+        if (message && (healthState === 'unhealthy' || healthState === 'degraded')) {
+          const detail = doc.createElement('span');
+          detail.className = `grai-health-detail grai-health-detail--${healthState === 'unhealthy' ? 'danger' : 'warning'}`;
+          detail.textContent = message;
+          detail.setAttribute('title', message);
+          healthWrap.appendChild(detail);
+        }
+      }
+      healthTd.appendChild(healthWrap);
       tr.appendChild(healthTd);
 
       const credTd = doc.createElement('td');
@@ -102,13 +174,26 @@ export function mountConsole(win, options = {}) {
 
       const actTd = doc.createElement('td');
       actTd.className = 'gw-table__cell--actions';
+      const actRow = doc.createElement('div');
+      actRow.className = 'grai-row-actions';
+
+      const checkBtn = doc.createElement('button');
+      checkBtn.type = 'button';
+      checkBtn.className = 'gw-btn gw-btn--ghost gw-btn--sm';
+      checkBtn.setAttribute('data-action', 'check-health');
+      checkBtn.textContent = isChecking ? 'Checking…' : 'Check';
+      checkBtn.disabled = !enabled || isChecking;
+      checkBtn.addEventListener('click', () => void checkSingleHealth(conn));
+      actRow.appendChild(checkBtn);
+
       const toggleBtn = doc.createElement('button');
       toggleBtn.type = 'button';
       toggleBtn.className = 'gw-btn gw-btn--ghost gw-btn--sm';
-      const enabled = conn.enabled !== false;
       toggleBtn.textContent = enabled ? 'Disable' : 'Enable';
       toggleBtn.addEventListener('click', () => void toggleConnection(conn.name, !enabled));
-      actTd.appendChild(toggleBtn);
+      actRow.appendChild(toggleBtn);
+
+      actTd.appendChild(actRow);
       tr.appendChild(actTd);
 
       tbody.appendChild(tr);
@@ -132,13 +217,23 @@ export function mountConsole(win, options = {}) {
       header.className = 'gw-card__header';
       const heading = doc.createElement('div');
       heading.className = 'gw-card__heading';
+      const titleRow = doc.createElement('div');
+      titleRow.className = 'grai-row';
+      const itemIconSrc = pickIconSrc(
+        transport.mode,
+        item.iconUrl || fallbackIconUrlForType(item.connectorType),
+        item.iconDataUri,
+      );
+      const itemLogo = createLogoBadge(doc, itemIconSrc);
+      if (itemLogo) titleRow.appendChild(itemLogo);
       const title = doc.createElement('h3');
       title.className = 'gw-card__title';
       title.textContent = `${item.tool || 'Action'} · ${item.connection || ''}`;
+      titleRow.appendChild(title);
       const desc = doc.createElement('p');
       desc.className = 'gw-card__description gw-mono';
       desc.textContent = `${item.handle || ''}${item.digest ? ` · ${item.digest}` : ''}`;
-      heading.appendChild(title);
+      heading.appendChild(titleRow);
       heading.appendChild(desc);
 
       const badges = doc.createElement('div');
@@ -345,6 +440,67 @@ export function mountConsole(win, options = {}) {
     byId('status-jvm').textContent = statusInfo.jvmHostStatus || 'Idle (starts on first connector call)';
   };
 
+  const canFetchLoopback = () => transport.mode !== 'loopback' || typeof (win.fetch ?? globalThis.fetch) === 'function';
+
+  const checkAllHealth = async () => {
+    if (destroyed || checkingAll || !transport.hasServerTools() || !canFetchLoopback()) return;
+    if (connections.length === 0) return;
+    checkingAll = true;
+    showError('');
+    renderConnections();
+    try {
+      const res = transport.mode === 'loopback'
+        ? await transport.requestHttp('POST', '/api/connections/health', {}, {}, HEALTH_CHECK_ALL_TIMEOUT_MS)
+        : unwrap(await transport.callTool('check_connections_health', {}));
+      if (destroyed) return;
+      if (Array.isArray(res?.connections)) {
+        connections = res.connections;
+      } else if (isRecord(res?.health)) {
+        connections = connections.map(c => (c.id && isRecord(res.health[c.id]) ? { ...c, health: res.health[c.id] } : c));
+      }
+    } catch (err) {
+      if (!destroyed) showError(err?.message || 'Could not check connection health.');
+    } finally {
+      checkingAll = false;
+      if (!destroyed) renderConnections();
+    }
+  };
+
+  const checkSingleHealth = async conn => {
+    const key = conn?.id || conn?.name;
+    if (!key || destroyed || !transport.hasServerTools() || !canFetchLoopback()) return;
+    if (checkingAll || checkingIds.has(key)) return;
+    checkingIds.add(key);
+    showError('');
+    renderConnections();
+    try {
+      const res = transport.mode === 'loopback'
+        ? await transport.requestHttp('POST', `/api/connections/${encodeURIComponent(key)}/health`, {}, {}, HEALTH_CHECK_ONE_TIMEOUT_MS)
+        : unwrap(await transport.callTool('check_connections_health', { connection: key }));
+      if (destroyed) return;
+      if (isRecord(res?.connection)) {
+        connections = connections.map(c => ((c.id && c.id === res.connection.id) || c.name === res.connection.name ? res.connection : c));
+      } else if (isRecord(res?.health)) {
+        connections = connections.map(c => ((c.id === key || c.name === key) ? { ...c, health: res.health } : c));
+      }
+    } catch (err) {
+      if (!destroyed) showError(err?.message || `Could not check health for ${conn?.name || key}.`);
+    } finally {
+      checkingIds.delete(key);
+      if (!destroyed) renderConnections();
+    }
+  };
+
+  const maybeAutoCheckHealth = () => {
+    if (autoHealthTriggered || checkingAll || destroyed || !transport.hasServerTools() || !canFetchLoopback()) return;
+    const hasUnknownEnabled = connections.some(c =>
+      c.enabled !== false && normalizeUiHealthState(c.health?.state, c.enabled) === 'unknown');
+    if (hasUnknownEnabled) {
+      autoHealthTriggered = true;
+      void checkAllHealth();
+    }
+  };
+
   const applySnapshot = data => {
     if (!isRecord(data)) return;
     if (Array.isArray(data.connections)) connections = data.connections;
@@ -358,6 +514,7 @@ export function mountConsole(win, options = {}) {
     renderActivity();
     renderClients();
     renderStatus();
+    maybeAutoCheckHealth();
   };
 
   const unwrap = res => (isRecord(res?.structuredContent) ? res.structuredContent : res);
@@ -504,6 +661,7 @@ export function mountConsole(win, options = {}) {
     syncThemeButtons();
   };
   const onRefresh = () => void loadAll();
+  const onCheckHealth = () => void checkAllHealth();
   const onVerify = () => void verifyAuditChain();
   const onFilter = () => renderActivity();
   const onAddConnection = () => {
@@ -517,6 +675,7 @@ export function mountConsole(win, options = {}) {
   byId('theme-toggle-button').addEventListener('click', onThemeToggle);
   byId('contrast-toggle-button').addEventListener('click', onContrastToggle);
   byId('refresh-all-button').addEventListener('click', onRefresh);
+  byId('check-health-button')?.addEventListener('click', onCheckHealth);
   byId('verify-chain-button').addEventListener('click', onVerify);
   byId('audit-filter').addEventListener('input', onFilter);
   byId('add-connection-button').addEventListener('click', onAddConnection);
@@ -532,12 +691,13 @@ export function mountConsole(win, options = {}) {
     byId('theme-toggle-button').removeEventListener('click', onThemeToggle);
     byId('contrast-toggle-button').removeEventListener('click', onContrastToggle);
     byId('refresh-all-button').removeEventListener('click', onRefresh);
+    byId('check-health-button')?.removeEventListener('click', onCheckHealth);
     byId('verify-chain-button').removeEventListener('click', onVerify);
     byId('audit-filter').removeEventListener('input', onFilter);
     byId('add-connection-button').removeEventListener('click', onAddConnection);
   }
 
-  return { destroy, transport, selectTab, applySnapshot };
+  return { destroy, transport, selectTab, applySnapshot, checkAllHealth, checkSingleHealth };
 }
 
 if (typeof window !== 'undefined' && window.document?.getElementById?.('grai-console')) {

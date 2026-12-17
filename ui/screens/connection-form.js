@@ -1,8 +1,11 @@
 import {
+  createLogoBadge,
   createTransport,
   encryptSecretEnvelope,
+  fallbackIconUrlForType,
   isNonEmptyString,
   isRecord,
+  pickIconSrc,
 } from './transport.js';
 
 // ── Complete 53 Base Connector Types + 71 Compatible Service Cards (124 total) ──
@@ -120,91 +123,91 @@ const tls = (extra = {}) => ({ connection: { tls: true, ...extra } });
 
 export const COMPATIBLE_SERVICES = Object.freeze([
   // PostgreSQL-compatible (12)
-  { id: 'supabase', type: 'postgres', group: PG, name: 'Supabase', preset: verifyFull(), description: 'Supabase Postgres. Use the direct connection or session pooler over verified TLS.' },
-  { id: 'neon', type: 'postgres', group: PG, name: 'Neon', preset: verifyFull(), description: 'Neon serverless Postgres over verified TLS. Use the direct host.' },
-  { id: 'aws-rds', type: 'postgres', group: PG, name: 'Amazon Aurora and RDS for PostgreSQL', search: 'aws amazon aurora rds', description: 'With a database user and password. Paste the Amazon RDS CA bundle for full verification.' },
-  { id: 'cloud-sql', type: 'postgres', group: PG, name: 'Cloud SQL for PostgreSQL', search: 'google gcp', description: 'Instance IP with server CA certificate, or Cloud SQL Auth Proxy on this computer.' },
-  { id: 'alloydb', type: 'postgres', group: PG, name: 'AlloyDB for PostgreSQL', search: 'google gcp', description: 'Instance IP with cluster CA certificate, or AlloyDB Auth Proxy on this computer.' },
-  { id: 'azure', type: 'postgres', group: PG, name: 'Azure Database for PostgreSQL', preset: verifyFull(), search: 'microsoft flexible server', description: 'Flexible server with a database user and password over verified TLS.' },
-  { id: 'timescale', type: 'postgres', group: PG, name: 'TimescaleDB', search: 'tiger data cloud time series', description: 'TimescaleDB and Tiger Cloud: hypertables read as tables and continuous aggregates as views.' },
-  { id: 'postgis', type: 'postgres', group: PG, name: 'PostGIS', search: 'spatial geometry geography gis', preset: { advanced: { allowedFunctions: ['st_asgeojson', 'st_astext', 'st_area', 'st_contains', 'st_distance', 'st_dwithin', 'st_intersects', 'st_length', 'st_srid', 'st_within', 'st_x', 'st_y'] } }, description: 'PostgreSQL with PostGIS spatial read-only functions pre-allowed under Advanced.' },
-  { id: 'cockroachdb', type: 'postgres', group: PG, name: 'CockroachDB', preset: verifyFull(26257), search: 'cockroach labs', description: 'Port 26257 with the cluster CA certificate.' },
-  { id: 'yugabytedb', type: 'postgres', group: PG, name: 'YugabyteDB', preset: { connection: { port: 5433 } }, search: 'ysql yugabyte aeon', description: 'YugabyteDB YSQL API, on port 5433 by default.' },
-  { id: 'edb', type: 'postgres', group: PG, name: 'EDB Postgres', search: 'enterprisedb advanced server biganimal', description: 'EDB Postgres Advanced Server and EDB Postgres AI.' },
-  { id: 'greenplum', type: 'postgres', group: PG, name: 'Greenplum', search: 'mpp warehouse', description: 'Greenplum PostgreSQL interface.' },
+  { id: 'supabase', type: 'postgres', group: PG, name: 'Supabase', mark: 'supabase.svg', preset: verifyFull(), description: 'Supabase Postgres. Use the direct connection or session pooler over verified TLS.' },
+  { id: 'neon', type: 'postgres', group: PG, name: 'Neon', mark: 'neon.svg', preset: verifyFull(), description: 'Neon serverless Postgres over verified TLS. Use the direct host.' },
+  { id: 'aws-rds', type: 'postgres', group: PG, name: 'Amazon Aurora and RDS for PostgreSQL', mark: 'aws-rds.svg', search: 'aws amazon aurora rds', description: 'With a database user and password. Paste the Amazon RDS CA bundle for full verification.' },
+  { id: 'cloud-sql', type: 'postgres', group: PG, name: 'Cloud SQL for PostgreSQL', mark: 'gcp-cloud-sql.svg', search: 'google gcp', description: 'Instance IP with server CA certificate, or Cloud SQL Auth Proxy on this computer.' },
+  { id: 'alloydb', type: 'postgres', group: PG, name: 'AlloyDB for PostgreSQL', mark: 'gcp-alloydb.svg', search: 'google gcp', description: 'Instance IP with cluster CA certificate, or AlloyDB Auth Proxy on this computer.' },
+  { id: 'azure', type: 'postgres', group: PG, name: 'Azure Database for PostgreSQL', mark: 'azure-postgresql.svg', preset: verifyFull(), search: 'microsoft flexible server', description: 'Flexible server with a database user and password over verified TLS.' },
+  { id: 'timescale', type: 'postgres', group: PG, name: 'TimescaleDB', mark: 'timescale.svg', search: 'tiger data cloud time series', description: 'TimescaleDB and Tiger Cloud: hypertables read as tables and continuous aggregates as views.' },
+  { id: 'postgis', type: 'postgres', group: PG, name: 'PostGIS', mark: 'postgis.svg', search: 'spatial geometry geography gis', preset: { advanced: { allowedFunctions: ['st_asgeojson', 'st_astext', 'st_area', 'st_contains', 'st_distance', 'st_dwithin', 'st_intersects', 'st_length', 'st_srid', 'st_within', 'st_x', 'st_y'] } }, description: 'PostgreSQL with PostGIS spatial read-only functions pre-allowed under Advanced.' },
+  { id: 'cockroachdb', type: 'postgres', group: PG, name: 'CockroachDB', mark: 'cockroachdb.svg', preset: verifyFull(26257), search: 'cockroach labs', description: 'Port 26257 with the cluster CA certificate.' },
+  { id: 'yugabytedb', type: 'postgres', group: PG, name: 'YugabyteDB', mark: 'yugabytedb.svg', preset: { connection: { port: 5433 } }, search: 'ysql yugabyte aeon', description: 'YugabyteDB YSQL API, on port 5433 by default.' },
+  { id: 'edb', type: 'postgres', group: PG, name: 'EDB Postgres', mark: 'edb.png', search: 'enterprisedb advanced server biganimal', description: 'EDB Postgres Advanced Server and EDB Postgres AI.' },
+  { id: 'greenplum', type: 'postgres', group: PG, name: 'Greenplum', mark: 'greenplum.png', search: 'mpp warehouse', description: 'Greenplum PostgreSQL interface.' },
 
   // MySQL-compatible (13)
-  { id: 'mariadb', type: 'mysql', group: MYSQL, name: 'MariaDB', search: 'skysql', description: 'MariaDB Server and MariaDB Cloud through the MySQL connector.' },
-  { id: 'aws-rds', type: 'mysql', group: MYSQL, name: 'Amazon Aurora and RDS for MySQL', search: 'aws amazon aurora rds', description: 'With a database user and password. Paste the Amazon RDS CA bundle for full verification.' },
-  { id: 'cloud-sql', type: 'mysql', group: MYSQL, name: 'Cloud SQL for MySQL', search: 'google gcp', description: 'Instance IP with server CA certificate, or Cloud SQL Auth Proxy on this computer.' },
-  { id: 'azure', type: 'mysql', group: MYSQL, name: 'Azure Database for MySQL', search: 'microsoft flexible server', preset: verifyFull(), description: 'Flexible server with a database user and password over verified TLS.' },
-  { id: 'planetscale', type: 'mysql', group: MYSQL, name: 'PlanetScale', preset: verifyFull(), search: 'vitess', description: 'PlanetScale MySQL endpoint over verified TLS with branch credentials.' },
-  { id: 'vitess', type: 'mysql', group: MYSQL, name: 'Vitess', search: 'vtgate', description: 'Vitess through vtgate MySQL port.' },
-  { id: 'tidb', type: 'mysql', group: MYSQL, name: 'TiDB', preset: { connection: { port: 4000 } }, search: 'pingcap tidb cloud', description: 'TiDB and TiDB Cloud, on port 4000 by default.' },
-  { id: 'singlestore', type: 'mysql', group: MYSQL, name: 'SingleStore', search: 'memsql helios', description: 'SingleStore Helios and self-managed SingleStore through the MySQL protocol.' },
-  { id: 'percona', type: 'mysql', group: MYSQL, name: 'Percona Server for MySQL', description: 'Percona Server for MySQL and Percona XtraDB Cluster.' },
-  { id: 'oceanbase', type: 'mysql', group: MYSQL, name: 'OceanBase', preset: { connection: { port: 2881 } }, description: 'OceanBase in MySQL mode, on port 2881 by default.' },
-  { id: 'polardb', type: 'mysql', group: MYSQL, name: 'PolarDB for MySQL', search: 'alibaba cloud', description: 'Alibaba Cloud PolarDB for MySQL.' },
-  { id: 'starrocks', type: 'mysql', group: MYSQL, name: 'StarRocks', preset: { connection: { port: 9030 } }, search: 'celerdata', description: 'StarRocks through the frontend MySQL port, 9030 by default.' },
-  { id: 'doris', type: 'mysql', group: MYSQL, name: 'Apache Doris', preset: { connection: { port: 9030 } }, search: 'velodb selectdb', description: 'Apache Doris through the frontend MySQL port, 9030 by default.' },
+  { id: 'mariadb', type: 'mysql', group: MYSQL, name: 'MariaDB', mark: 'mariadb.svg', search: 'skysql', description: 'MariaDB Server and MariaDB Cloud through the MySQL connector.' },
+  { id: 'aws-rds', type: 'mysql', group: MYSQL, name: 'Amazon Aurora and RDS for MySQL', mark: 'aws-rds.svg', search: 'aws amazon aurora rds', description: 'With a database user and password. Paste the Amazon RDS CA bundle for full verification.' },
+  { id: 'cloud-sql', type: 'mysql', group: MYSQL, name: 'Cloud SQL for MySQL', mark: 'gcp-cloud-sql.svg', search: 'google gcp', description: 'Instance IP with server CA certificate, or Cloud SQL Auth Proxy on this computer.' },
+  { id: 'azure', type: 'mysql', group: MYSQL, name: 'Azure Database for MySQL', mark: 'azure-mysql.svg', search: 'microsoft flexible server', preset: verifyFull(), description: 'Flexible server with a database user and password over verified TLS.' },
+  { id: 'planetscale', type: 'mysql', group: MYSQL, name: 'PlanetScale', mark: 'planetscale.svg', preset: verifyFull(), search: 'vitess', description: 'PlanetScale MySQL endpoint over verified TLS with branch credentials.' },
+  { id: 'vitess', type: 'mysql', group: MYSQL, name: 'Vitess', mark: 'vitess.svg', search: 'vtgate', description: 'Vitess through vtgate MySQL port.' },
+  { id: 'tidb', type: 'mysql', group: MYSQL, name: 'TiDB', mark: 'tidb.svg', preset: { connection: { port: 4000 } }, search: 'pingcap tidb cloud', description: 'TiDB and TiDB Cloud, on port 4000 by default.' },
+  { id: 'singlestore', type: 'mysql', group: MYSQL, name: 'SingleStore', mark: 'singlestore.png', search: 'memsql helios', description: 'SingleStore Helios and self-managed SingleStore through the MySQL protocol.' },
+  { id: 'percona', type: 'mysql', group: MYSQL, name: 'Percona Server for MySQL', mark: 'percona.svg', description: 'Percona Server for MySQL and Percona XtraDB Cluster.' },
+  { id: 'oceanbase', type: 'mysql', group: MYSQL, name: 'OceanBase', mark: 'oceanbase.svg', preset: { connection: { port: 2881 } }, description: 'OceanBase in MySQL mode, on port 2881 by default.' },
+  { id: 'polardb', type: 'mysql', group: MYSQL, name: 'PolarDB for MySQL', mark: 'polardb.png', search: 'alibaba cloud', description: 'Alibaba Cloud PolarDB for MySQL.' },
+  { id: 'starrocks', type: 'mysql', group: MYSQL, name: 'StarRocks', mark: 'starrocks.svg', preset: { connection: { port: 9030 } }, search: 'celerdata', description: 'StarRocks through the frontend MySQL port, 9030 by default.' },
+  { id: 'doris', type: 'mysql', group: MYSQL, name: 'Apache Doris', mark: 'doris.svg', preset: { connection: { port: 9030 } }, search: 'velodb selectdb', description: 'Apache Doris through the frontend MySQL port, 9030 by default.' },
 
   // SQL Server & Oracle-compatible (3 + 2)
-  { id: 'azure-sql', type: 'sqlserver', group: MSSQL, name: 'Azure SQL Database', search: 'microsoft mssql', description: 'With SQL authentication over verified TLS.' },
-  { id: 'azure-sql-mi', type: 'sqlserver', group: MSSQL, name: 'Azure SQL Managed Instance', search: 'microsoft mssql', description: 'With SQL authentication over verified TLS.' },
-  { id: 'aws-rds', type: 'sqlserver', group: MSSQL, name: 'Amazon RDS for SQL Server', search: 'aws amazon mssql', description: 'With SQL authentication and optional RDS CA bundle.' },
-  { id: 'aws-rds', type: 'oracle', group: ORACLE, name: 'Amazon RDS for Oracle', search: 'aws amazon', description: 'With database user and password and optional RDS CA bundle.' },
-  { id: 'autonomous', type: 'oracle', group: ORACLE, name: 'Oracle Autonomous Database', search: 'adb atp adw oci', preset: { connection: { port: 1522, sslMode: 'verify-full' } }, description: 'Over TLS without a wallet on port 1522.' },
+  { id: 'azure-sql', type: 'sqlserver', group: MSSQL, name: 'Azure SQL Database', mark: 'azure-sql.svg', search: 'microsoft mssql', description: 'With SQL authentication over verified TLS.' },
+  { id: 'azure-sql-mi', type: 'sqlserver', group: MSSQL, name: 'Azure SQL Managed Instance', mark: 'azure-sql-mi.svg', search: 'microsoft mssql', description: 'With SQL authentication over verified TLS.' },
+  { id: 'aws-rds', type: 'sqlserver', group: MSSQL, name: 'Amazon RDS for SQL Server', mark: 'aws-rds.svg', search: 'aws amazon mssql', description: 'With SQL authentication and optional RDS CA bundle.' },
+  { id: 'aws-rds', type: 'oracle', group: ORACLE, name: 'Amazon RDS for Oracle', mark: 'aws-rds.svg', search: 'aws amazon', description: 'With database user and password and optional RDS CA bundle.' },
+  { id: 'autonomous', type: 'oracle', group: ORACLE, name: 'Oracle Autonomous Database', mark: 'oracle.svg', search: 'adb atp adw oci', preset: { connection: { port: 1522, sslMode: 'verify-full' } }, description: 'Over TLS without a wallet on port 1522.' },
 
   // MongoDB-compatible (6)
-  { id: 'atlas', type: 'mongodb', group: MONGO, name: 'MongoDB Atlas', preset: tls({ mode: 'uri' }), description: 'With the cluster mongodb+srv:// connection string and database user.' },
-  { id: 'documentdb', type: 'mongodb', group: MONGO, name: 'Amazon DocumentDB', preset: tls(), search: 'aws amazon', description: 'Over TLS with the Amazon RDS CA bundle.' },
-  { id: 'cosmosdb', type: 'mongodb', group: MONGO, name: 'Azure Cosmos DB for MongoDB', preset: tls(), search: 'microsoft ru vcore', description: 'RU and vCore accounts over TLS.' },
+  { id: 'atlas', type: 'mongodb', group: MONGO, name: 'MongoDB Atlas', mark: 'mongodb.svg', preset: tls({ mode: 'uri' }), description: 'With the cluster mongodb+srv:// connection string and database user.' },
+  { id: 'documentdb', type: 'mongodb', group: MONGO, name: 'Amazon DocumentDB', mark: 'aws-documentdb.svg', preset: tls(), search: 'aws amazon', description: 'Over TLS with the Amazon RDS CA bundle.' },
+  { id: 'cosmosdb', type: 'mongodb', group: MONGO, name: 'Azure Cosmos DB for MongoDB', mark: 'cosmosdb.svg', preset: tls(), search: 'microsoft ru vcore', description: 'RU and vCore accounts over TLS.' },
   { id: 'ferretdb', type: 'mongodb', group: MONGO, name: 'FerretDB', description: 'FerretDB MongoDB API on PostgreSQL.' },
-  { id: 'percona', type: 'mongodb', group: MONGO, name: 'Percona Server for MongoDB', description: 'Percona Server for MongoDB.' },
-  { id: 'firestore', type: 'mongodb', group: MONGO, name: 'Firestore with MongoDB compatibility', preset: tls({ mode: 'uri' }), search: 'google gcp firebase', description: 'Firestore MongoDB-compatible endpoint and credentials.' },
+  { id: 'percona', type: 'mongodb', group: MONGO, name: 'Percona Server for MongoDB', mark: 'percona.svg', description: 'Percona Server for MongoDB.' },
+  { id: 'firestore', type: 'mongodb', group: MONGO, name: 'Firestore with MongoDB compatibility', mark: 'firestore.svg', preset: tls({ mode: 'uri' }), search: 'google gcp firebase', description: 'Firestore MongoDB-compatible endpoint and credentials.' },
 
   // Redis-compatible (8)
-  { id: 'valkey', type: 'redis', group: REDIS, name: 'Valkey', description: 'Valkey through the Redis connector.' },
-  { id: 'elasticache', type: 'redis', group: REDIS, name: 'Amazon ElastiCache and MemoryDB', preset: tls(), search: 'aws amazon memorydb', description: 'In-transit encryption with AUTH token or ACL user.' },
-  { id: 'memorystore', type: 'redis', group: REDIS, name: 'Memorystore for Redis and Valkey', preset: tls(), search: 'google gcp', description: 'In-transit encryption with instance CA certificate.' },
-  { id: 'azure', type: 'redis', group: REDIS, name: 'Azure Cache for Redis', preset: tls({ port: 6380 }), search: 'microsoft azure managed redis', description: 'Over TLS with access key on port 6380 (or 10000 for Azure Managed Redis).' },
-  { id: 'upstash', type: 'redis', group: REDIS, name: 'Upstash', preset: { connection: { tls: true }, credentials: { user: 'default' } }, description: 'Over TLS with the default user and password.' },
-  { id: 'dragonfly', type: 'redis', group: REDIS, name: 'Dragonfly', search: 'dragonflydb', description: 'Dragonfly Redis-compatible API.' },
+  { id: 'valkey', type: 'redis', group: REDIS, name: 'Valkey', mark: 'valkey.svg', description: 'Valkey through the Redis connector.' },
+  { id: 'elasticache', type: 'redis', group: REDIS, name: 'Amazon ElastiCache and MemoryDB', mark: 'aws-elasticache.svg', preset: tls(), search: 'aws amazon memorydb', description: 'In-transit encryption with AUTH token or ACL user.' },
+  { id: 'memorystore', type: 'redis', group: REDIS, name: 'Memorystore for Redis and Valkey', mark: 'gcp-memorystore.svg', preset: tls(), search: 'google gcp', description: 'In-transit encryption with instance CA certificate.' },
+  { id: 'azure', type: 'redis', group: REDIS, name: 'Azure Cache for Redis', mark: 'azure-cache-redis.svg', preset: tls({ port: 6380 }), search: 'microsoft azure managed redis', description: 'Over TLS with access key on port 6380 (or 10000 for Azure Managed Redis).' },
+  { id: 'upstash', type: 'redis', group: REDIS, name: 'Upstash', mark: 'upstash.svg', preset: { connection: { tls: true }, credentials: { user: 'default' } }, description: 'Over TLS with the default user and password.' },
+  { id: 'dragonfly', type: 'redis', group: REDIS, name: 'Dragonfly', mark: 'dragonfly.svg', search: 'dragonflydb', description: 'Dragonfly Redis-compatible API.' },
   { id: 'keydb', type: 'redis', group: REDIS, name: 'KeyDB', description: 'KeyDB Redis-compatible API.' },
-  { id: 'garnet', type: 'redis', group: REDIS, name: 'Garnet', search: 'microsoft', description: 'Microsoft Garnet RESP API.' },
+  { id: 'garnet', type: 'redis', group: REDIS, name: 'Garnet', mark: 'garnet.png', search: 'microsoft', description: 'Microsoft Garnet RESP API.' },
 
   // Cassandra-compatible (3)
-  { id: 'scylladb', type: 'cassandra', group: CQL, name: 'ScyllaDB', search: 'scylla cloud', description: 'ScyllaDB and ScyllaDB Cloud through CQL.' },
-  { id: 'keyspaces', type: 'cassandra', group: CQL, name: 'Amazon Keyspaces', preset: { tls: true }, search: 'aws amazon', description: 'Over TLS on port 9142 with service-specific credentials.' },
-  { id: 'azure', type: 'cassandra', group: CQL, name: 'Azure Managed Instance for Apache Cassandra', preset: { tls: true }, search: 'microsoft', description: 'Over TLS with database user and password.' },
+  { id: 'scylladb', type: 'cassandra', group: CQL, name: 'ScyllaDB', mark: 'scylladb.svg', search: 'scylla cloud', description: 'ScyllaDB and ScyllaDB Cloud through CQL.' },
+  { id: 'keyspaces', type: 'cassandra', group: CQL, name: 'Amazon Keyspaces', mark: 'aws-keyspaces.svg', preset: { tls: true }, search: 'aws amazon', description: 'Over TLS on port 9142 with service-specific credentials.' },
+  { id: 'azure', type: 'cassandra', group: CQL, name: 'Azure Managed Instance for Apache Cassandra', mark: 'azure-cassandra.svg', preset: { tls: true }, search: 'microsoft', description: 'Over TLS with database user and password.' },
 
   // Prometheus-compatible (5)
-  { id: 'thanos', type: 'prometheus', group: PROM, name: 'Thanos', description: 'Thanos Query Prometheus API.' },
-  { id: 'mimir', type: 'prometheus', group: PROM, name: 'Grafana Mimir', description: 'Grafana Mimir Prometheus API (set tenant when multi-tenant).' },
-  { id: 'cortex', type: 'prometheus', group: PROM, name: 'Cortex', description: 'Cortex Prometheus API (set tenant when multi-tenant).' },
-  { id: 'victoriametrics', type: 'prometheus', group: PROM, name: 'VictoriaMetrics', search: 'vmselect', description: 'VictoriaMetrics Prometheus API.' },
-  { id: 'grafana-cloud', type: 'prometheus', group: PROM, name: 'Grafana Cloud Metrics', preset: { auth: { mode: 'basic' } }, description: 'With stack instance ID and access policy token.' },
+  { id: 'thanos', type: 'prometheus', group: PROM, name: 'Thanos', mark: 'thanos.svg', description: 'Thanos Query Prometheus API.' },
+  { id: 'mimir', type: 'prometheus', group: PROM, name: 'Grafana Mimir', mark: 'mimir.svg', description: 'Grafana Mimir Prometheus API (set tenant when multi-tenant).' },
+  { id: 'cortex', type: 'prometheus', group: PROM, name: 'Cortex', mark: 'cortex.svg', description: 'Cortex Prometheus API (set tenant when multi-tenant).' },
+  { id: 'victoriametrics', type: 'prometheus', group: PROM, name: 'VictoriaMetrics', mark: 'victoriametrics.png', search: 'vmselect', description: 'VictoriaMetrics Prometheus API.' },
+  { id: 'grafana-cloud', type: 'prometheus', group: PROM, name: 'Grafana Cloud Metrics', mark: 'grafana.svg', preset: { auth: { mode: 'basic' } }, description: 'With stack instance ID and access policy token.' },
 
   // Next to base type (19)
   { id: 'pocketbase', type: 'sqlite', name: 'PocketBase', search: 'pb_data backend', description: 'Choose pb_data/data.db in the PocketBase folder.' },
-  { id: 'starburst', type: 'trino', name: 'Starburst', search: 'galaxy enterprise', description: 'Starburst Galaxy and Starburst Enterprise through Trino.' },
-  { id: 'azure', type: 'databricks', name: 'Azure Databricks', search: 'microsoft', description: 'Azure Databricks workspaces and SQL warehouses.' },
-  { id: 'aws', type: 'opensearch', name: 'Amazon OpenSearch Service', search: 'aws amazon', description: 'With fine-grained access control and internal user/password.' },
-  { id: 'cloud', type: 'elasticsearch', name: 'Elastic Cloud', search: 'elastic', description: 'Elastic Cloud deployments and serverless projects with API key.' },
-  { id: 'aura', type: 'neo4j', name: 'Neo4j AuraDB', description: 'With neo4j+s:// URI and instance credentials.' },
-  { id: 'cloud', type: 'influxdb', name: 'InfluxDB Cloud', description: 'InfluxDB Cloud with an API token.' },
-  { id: 'zilliz', type: 'milvus', name: 'Zilliz Cloud', search: 'managed serverless dedicated', preset: { auth: { method: 'token' } }, description: 'Zilliz Cloud managed Milvus endpoint and API key.' },
-  { id: 'cloud', type: 'qdrant', name: 'Qdrant Cloud', search: 'managed', preset: { auth: { method: 'apiKey' } }, description: 'Cluster URL on port 6333 with API key.' },
-  { id: 'cloud', type: 'weaviate', name: 'Weaviate Cloud', search: 'managed serverless wcd', preset: { auth: { method: 'apiKey' } }, description: 'Cluster REST endpoint and API key.' },
-  { id: 'cloud', type: 'chroma', name: 'Chroma Cloud', search: 'managed trychroma', preset: { url: 'https://api.trychroma.com', auth: { method: 'token' } }, description: 'API key, tenant ID, and database name.' },
-  { id: 'cloud', type: 'meilisearch', name: 'Meilisearch Cloud', search: 'managed', preset: { auth: { method: 'apiKey' } }, description: 'Project URL and search/admin key.' },
-  { id: 'cloud', type: 'typesense', name: 'Typesense Cloud', search: 'managed', description: 'Load-balanced cluster endpoint and API key.' },
-  { id: 'grafana-cloud', type: 'loki', name: 'Grafana Cloud Logs', description: 'Stack user ID and access policy token.' },
-  { id: 'eks', type: 'kubernetes', name: 'Amazon EKS', search: 'aws amazon', description: 'Cluster from kubeconfig with AWS CLI authentication.' },
-  { id: 'gke', type: 'kubernetes', name: 'Google Kubernetes Engine', search: 'google gcp gke', description: 'Cluster from kubeconfig with gke-gcloud-auth-plugin.' },
-  { id: 'aks', type: 'kubernetes', name: 'Azure Kubernetes Service', search: 'microsoft aks', description: 'Cluster from kubeconfig with kubelogin.' },
+  { id: 'starburst', type: 'trino', name: 'Starburst', mark: 'starburst.svg', search: 'galaxy enterprise', description: 'Starburst Galaxy and Starburst Enterprise through Trino.' },
+  { id: 'azure', type: 'databricks', name: 'Azure Databricks', mark: 'azure-databricks.svg', search: 'microsoft', description: 'Azure Databricks workspaces and SQL warehouses.' },
+  { id: 'aws', type: 'opensearch', name: 'Amazon OpenSearch Service', mark: 'aws-opensearch.svg', search: 'aws amazon', description: 'With fine-grained access control and internal user/password.' },
+  { id: 'cloud', type: 'elasticsearch', name: 'Elastic Cloud', mark: 'elasticsearch.svg', search: 'elastic', description: 'Elastic Cloud deployments and serverless projects with API key.' },
+  { id: 'aura', type: 'neo4j', name: 'Neo4j AuraDB', mark: 'neo4j.svg', description: 'With neo4j+s:// URI and instance credentials.' },
+  { id: 'cloud', type: 'influxdb', name: 'InfluxDB Cloud', mark: 'influxdb.svg', description: 'InfluxDB Cloud with an API token.' },
+  { id: 'zilliz', type: 'milvus', name: 'Zilliz Cloud', mark: 'zilliz.png', search: 'managed serverless dedicated', preset: { auth: { method: 'token' } }, description: 'Zilliz Cloud managed Milvus endpoint and API key.' },
+  { id: 'cloud', type: 'qdrant', name: 'Qdrant Cloud', mark: 'qdrant.svg', search: 'managed', preset: { auth: { method: 'apiKey' } }, description: 'Cluster URL on port 6333 with API key.' },
+  { id: 'cloud', type: 'weaviate', name: 'Weaviate Cloud', mark: 'weaviate.svg', search: 'managed serverless wcd', preset: { auth: { method: 'apiKey' } }, description: 'Cluster REST endpoint and API key.' },
+  { id: 'cloud', type: 'chroma', name: 'Chroma Cloud', mark: 'chroma.svg', search: 'managed trychroma', preset: { url: 'https://api.trychroma.com', auth: { method: 'token' } }, description: 'API key, tenant ID, and database name.' },
+  { id: 'cloud', type: 'meilisearch', name: 'Meilisearch Cloud', mark: 'meilisearch.svg', search: 'managed', preset: { auth: { method: 'apiKey' } }, description: 'Project URL and search/admin key.' },
+  { id: 'cloud', type: 'typesense', name: 'Typesense Cloud', mark: 'typesense.png', search: 'managed', description: 'Load-balanced cluster endpoint and API key.' },
+  { id: 'grafana-cloud', type: 'loki', name: 'Grafana Cloud Logs', mark: 'grafana.svg', description: 'Stack user ID and access policy token.' },
+  { id: 'eks', type: 'kubernetes', name: 'Amazon EKS', mark: 'aws-eks.svg', search: 'aws amazon', description: 'Cluster from kubeconfig with AWS CLI authentication.' },
+  { id: 'gke', type: 'kubernetes', name: 'Google Kubernetes Engine', mark: 'gcp-gke.svg', search: 'google gcp gke', description: 'Cluster from kubeconfig with gke-gcloud-auth-plugin.' },
+  { id: 'aks', type: 'kubernetes', name: 'Azure Kubernetes Service', mark: 'azure-aks.svg', search: 'microsoft aks', description: 'Cluster from kubeconfig with kubelogin.' },
   { id: 'openshift', type: 'kubernetes', name: 'Red Hat OpenShift', search: 'okd', description: 'OpenShift cluster from kubeconfig or service account token.' },
-  { id: 'k3s', type: 'kubernetes', name: 'k3s', search: 'rancher k3d', description: 'k3s cluster from kubeconfig.' },
+  { id: 'k3s', type: 'kubernetes', name: 'k3s', mark: 'k3s.svg', search: 'rancher k3d', description: 'k3s cluster from kubeconfig.' },
 ]);
 
 const BASE_BY_TYPE = new Map(BUILTIN_CONNECTOR_TYPES.map(c => [c.type, c]));
@@ -213,10 +216,16 @@ const BASE_BY_TYPE = new Map(BUILTIN_CONNECTOR_TYPES.map(c => [c.type, c]));
  * Build the full 124-card grouped catalog (53 base types + 71 compatible service cards),
  * optionally merging live base connector metadata from the GRAI daemon.
  */
-export function buildConnectorCatalog(daemonBaseCards = null) {
+export function buildConnectorCatalog(daemonBaseCards = null, daemonCards = null) {
   const baseList = Array.isArray(daemonBaseCards) && daemonBaseCards.length > 0
     ? daemonBaseCards
     : BUILTIN_CONNECTOR_TYPES;
+  const serverCardByKey = new Map();
+  if (Array.isArray(daemonCards)) {
+    for (const c of daemonCards) {
+      if (isRecord(c) && typeof c.key === 'string') serverCardByKey.set(c.key, c);
+    }
+  }
 
   const byCategory = new Map(CONNECTOR_CATEGORIES.map(name => [name, []]));
   const addCard = (category, card) => {
@@ -227,7 +236,10 @@ export function buildConnectorCatalog(daemonBaseCards = null) {
 
   for (const raw of baseList) {
     const fallback = BASE_BY_TYPE.get(raw.type);
+    const serverBase = serverCardByKey.get(raw.type);
     const category = raw.category || fallback?.category || 'Other';
+    const baseMark = raw.mark || serverBase?.mark || '';
+    const baseIconUrl = raw.iconUrl || serverBase?.iconUrl || fallbackIconUrlForType(raw.type, baseMark);
     const baseCard = {
       type: raw.type,
       variant: null,
@@ -236,6 +248,8 @@ export function buildConnectorCatalog(daemonBaseCards = null) {
       description: raw.description || fallback?.description || '',
       aliases: raw.aliases || fallback?.aliases || '',
       compatibleWith: null,
+      mark: baseMark || (baseIconUrl ? baseIconUrl.split('/').pop() : ''),
+      iconUrl: baseIconUrl,
       presetConfig: raw.presetConfig ?? null,
       tools: raw.tools ?? null,
       available: raw.available !== false,
@@ -245,6 +259,9 @@ export function buildConnectorCatalog(daemonBaseCards = null) {
     for (const svc of COMPATIBLE_SERVICES) {
       if (svc.type !== baseCard.type) continue;
       const targetCategory = svc.group || category;
+      const serverSvc = serverCardByKey.get(`${baseCard.type}:${svc.id}`);
+      const svcMark = serverSvc?.mark || svc.mark || baseCard.mark;
+      const svcIconUrl = serverSvc?.iconUrl || fallbackIconUrlForType(baseCard.type, svcMark);
       addCard(targetCategory, {
         type: baseCard.type,
         variant: svc.id,
@@ -253,6 +270,8 @@ export function buildConnectorCatalog(daemonBaseCards = null) {
         description: svc.description,
         aliases: [svc.search || '', baseCard.aliases, baseCard.name, baseCard.category].filter(Boolean).join(' '),
         compatibleWith: baseCard.name,
+        mark: svcMark || (svcIconUrl ? svcIconUrl.split('/').pop() : ''),
+        iconUrl: svcIconUrl,
         presetConfig: svc.preset ?? null,
         tools: baseCard.tools,
         available: baseCard.available,
@@ -643,6 +662,7 @@ export function mountConnectionForm(win, options = {}) {
   const byId = id => doc.getElementById(id);
 
   let catalog = buildConnectorCatalog();
+  let iconDataUris = {};
   let selectedCategory = 'ALL';
   let searchQuery = '';
   let selectedCard = null;
@@ -698,6 +718,13 @@ export function mountConnectionForm(win, options = {}) {
     else { container.textContent = ''; for (const b of buttons) container.appendChild(b); }
   };
 
+  const cardIconSrc = card => {
+    const fileKey = card?.mark || (typeof card?.iconUrl === 'string' ? card.iconUrl.split('/').pop() : '');
+    const dataUri = (fileKey && iconDataUris[fileKey]) || card?.iconDataUri || null;
+    const url = card?.iconUrl || fallbackIconUrlForType(card?.type, card?.mark);
+    return pickIconSrc(transport.mode, url, dataUri);
+  };
+
   const renderPicker = () => {
     byId('catalog-count-badge').textContent = `${totalCardCount()} cards`;
     renderCategoryChips();
@@ -725,10 +752,15 @@ export function mountConnectionForm(win, options = {}) {
         if (card.variant) tile.setAttribute('data-connector-variant', card.variant);
         tile.setAttribute('aria-selected', String(Boolean(selectedCard && selectedCard.type === card.type && selectedCard.variant === card.variant)));
 
+        const headerRow = doc.createElement('div');
+        headerRow.className = 'grai-connector-tile__header';
+        const logo = createLogoBadge(doc, cardIconSrc(card), 'grai-logo-badge--md');
+        if (logo) headerRow.appendChild(logo);
         const nameEl = doc.createElement('span');
         nameEl.className = 'grai-connector-tile__name';
         nameEl.textContent = card.name;
-        tile.appendChild(nameEl);
+        headerRow.appendChild(nameEl);
+        tile.appendChild(headerRow);
 
         if (card.description) {
           const descEl = doc.createElement('span');
@@ -1030,6 +1062,13 @@ export function mountConnectionForm(win, options = {}) {
     byId('picker-step').hidden = true;
     byId('config-step').hidden = false;
     byId('form-footer').hidden = false;
+    const selLogoSlot = byId('selected-connector-logo');
+    if (selLogoSlot) {
+      const logo = createLogoBadge(doc, cardIconSrc(card), 'grai-logo-badge--lg');
+      if (typeof selLogoSlot.replaceChildren === 'function') selLogoSlot.replaceChildren(...(logo ? [logo] : []));
+      else { selLogoSlot.textContent = ''; if (logo) selLogoSlot.appendChild(logo); }
+      selLogoSlot.hidden = !logo;
+    }
     byId('selected-connector-title').textContent = card.name;
     const baseBadge = byId('selected-connector-base');
     baseBadge.hidden = !card.compatibleWith;
@@ -1203,8 +1242,11 @@ export function mountConnectionForm(win, options = {}) {
     if (!isRecord(data)) return;
     if (typeof data.ticket === 'string') transport.setTicket(data.ticket);
     if (isRecord(data.ephemeralPublicKey)) transport.setEphemeralPublicKey(data.ephemeralPublicKey);
-    if (Array.isArray(data.connectors) && data.connectors.length > 0) {
-      catalog = buildConnectorCatalog(data.connectors);
+    if (isRecord(data.iconDataUris)) iconDataUris = { ...iconDataUris, ...data.iconDataUris };
+    if ((Array.isArray(data.connectors) && data.connectors.length > 0) || (Array.isArray(data.cards) && data.cards.length > 0)) {
+      catalog = buildConnectorCatalog(data.connectors, data.cards);
+      renderPicker();
+    } else if (isRecord(data.iconDataUris)) {
       renderPicker();
     }
     updateSecurityBadge();

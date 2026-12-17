@@ -35,6 +35,7 @@ import (
 	"github.com/gaterook/grai/internal/updater"
 	"github.com/gaterook/grai/internal/vault"
 	"github.com/gaterook/grai/internal/version"
+	"github.com/gaterook/grai/ui"
 )
 
 var (
@@ -80,6 +81,10 @@ type Engine struct {
 	onToolsChanged func()
 	waiters        map[string][]chan struct{}
 	lastUpdate     *updater.CheckResult
+
+	healthMu         sync.RWMutex
+	healthCache      map[string]ConnectionHealth
+	draftHealthCache map[string]ConnectionHealth
 }
 
 // Open initializes the Vault, SQLite store, ApprovalService, PolicyEngine, runtime module
@@ -147,9 +152,11 @@ func Open(cfg Config) (*Engine, error) {
 		hosts:     hm,
 		extmcp:    extmcp.NewManager(),
 		updater:   upd,
-		javaPath:  javaExe,
-		javaMajor: javaMajor,
-		waiters:   make(map[string][]chan struct{}),
+		javaPath:         javaExe,
+		javaMajor:        javaMajor,
+		waiters:          make(map[string][]chan struct{}),
+		healthCache:      make(map[string]ConnectionHealth),
+		draftHealthCache: make(map[string]ConnectionHealth),
 	}
 	eng.seedSecretFingerprints(context.Background())
 	return eng, nil
@@ -551,7 +558,7 @@ func (e *Engine) ListConnections(ctx context.Context) ([]ConnectionSummary, erro
 		if fields == nil {
 			fields = []string{}
 		}
-		out = append(out, summarizeConnection(c, fields, toolCounts[c.ID]))
+		out = append(out, e.summarizeConnection(c, fields, toolCounts[c.ID], false))
 	}
 	return out, nil
 }
@@ -584,7 +591,7 @@ func (e *Engine) DescribeConnection(ctx context.Context, idOrName string) (Conne
 		cfgMap = m
 	}
 
-	sum := summarizeConnection(conn, fields, len(tools))
+	sum := e.summarizeConnection(conn, fields, len(tools), false)
 	return ConnectionDetail{
 		ConnectionSummary: sum,
 		Config:            cfgMap,
@@ -595,6 +602,19 @@ func (e *Engine) DescribeConnection(ctx context.Context, idOrName string) (Conne
 
 func (e *Engine) ListConnectorTypes(query string) ([]ConnectorTypeSummary, []catalog.Card) {
 	cards := catalog.SearchCards(query)
+	for i := range cards {
+		markKey := cards[i].Mark
+		if markKey == "" {
+			markKey = cards[i].Variant
+		}
+		fn, _, _, _ := ui.IconForType(cards[i].Type, markKey)
+		if fn != "" {
+			if cards[i].Mark == "" {
+				cards[i].Mark = fn
+			}
+			cards[i].IconURL = "/assets/integrations/" + fn
+		}
+	}
 	baseTypes := catalog.ListConnectorTypes()
 	q := strings.ToLower(strings.TrimSpace(query))
 
@@ -623,6 +643,11 @@ func (e *Engine) ListConnectorTypes(query string) ([]ConnectorTypeSummary, []cat
 		} else if ct.Type == "mcp-server" {
 			secretPtrs = ExtractSecretPointers(MCPServerConfigSchema())
 		}
+		fn, _, _, _ := ui.IconForType(ct.Type, "")
+		iconURL := ""
+		if fn != "" {
+			iconURL = "/assets/integrations/" + fn
+		}
 		out = append(out, ConnectorTypeSummary{
 			Type:           ct.Type,
 			Name:           ct.Name,
@@ -630,6 +655,9 @@ func (e *Engine) ListConnectorTypes(query string) ([]ConnectorTypeSummary, []cat
 			Description:    ct.Description,
 			Delivery:       ct.Delivery,
 			Kind:           ct.Kind,
+			Icon:           ct.Icon,
+			Mark:           fn,
+			IconURL:        iconURL,
 			Available:      avail,
 			ToolCount:      toolCount,
 			SecretPointers: secretPtrs,
@@ -661,6 +689,11 @@ func (e *Engine) GetConnectorSchema(connectorType string) (ConnectorSchemaRespon
 
 	for _, c := range catalog.ListAllCards() {
 		if c.Type == ct.Type && c.Variant != "" {
+			markKey := c.Mark
+			if markKey == "" {
+				markKey = c.Variant
+			}
+			c.IconURL = ui.IconURL(c.Type, markKey)
 			resp.CompatibleCards = append(resp.CompatibleCards, c)
 		}
 	}
@@ -823,6 +856,7 @@ func (e *Engine) BuildApprovalCard(ctx context.Context, a store.Approval) Approv
 
 	reqKind := "tool_approval"
 	changeType := ""
+	connType := ""
 	var changes []ApprovalCardChangeItem
 	if a.Kind == store.ApprovalKindChangeRequest {
 		reqKind = "change_request"
@@ -830,6 +864,9 @@ func (e *Engine) BuildApprovalCard(ctx context.Context, a store.Approval) Approv
 		if err := json.Unmarshal(a.ChangeRequestJSON, &cr); err == nil {
 			if ct, ok := cr["changeType"].(string); ok {
 				changeType = ct
+			}
+			if t, ok := cr["type"].(string); ok && strings.TrimSpace(t) != "" {
+				connType = strings.TrimSpace(t)
 			}
 			if items, ok := cr["changes"].([]any); ok {
 				for _, item := range items {
@@ -853,6 +890,23 @@ func (e *Engine) BuildApprovalCard(ctx context.Context, a store.Approval) Approv
 	}
 	if changes == nil {
 		changes = []ApprovalCardChangeItem{}
+	}
+
+	if connType == "" && a.ConnectionID != "" {
+		if c, cerr := e.store.GetConnection(ctx, a.ConnectionID); cerr == nil {
+			connType = c.Type
+		}
+	}
+	if connType == "" && a.ConnectionName != "" {
+		if c, cerr := e.store.GetConnectionByName(ctx, a.ConnectionName); cerr == nil {
+			connType = c.Type
+		}
+	}
+	iconURL := ""
+	iconDataURI := ""
+	if connType != "" {
+		iconURL = ui.IconURL(connType, "")
+		iconDataURI = ui.IconDataURI(connType, "")
 	}
 
 	toolLabel := a.ToolName
@@ -904,6 +958,9 @@ func (e *Engine) BuildApprovalCard(ctx context.Context, a store.Approval) Approv
 		ApprovalHandle: a.Handle,
 		Tool:           toolLabel,
 		Connection:     connLabel,
+		ConnectorType:  connType,
+		IconURL:        iconURL,
+		IconDataURI:    iconDataURI,
 		Environment:    envStr,
 		Endpoint:       a.EndpointSlug,
 		Client:         a.ClientLabel,
@@ -1128,6 +1185,11 @@ func (e *Engine) ConsoleSnapshot(ctx context.Context) (ConsoleSnapshot, error) {
 	if err != nil {
 		return ConsoleSnapshot{}, err
 	}
+	for i := range conns {
+		if conns[i].IconDataURI == "" {
+			conns[i].IconDataURI = ui.IconDataURI(conns[i].Type, conns[i].Mark)
+		}
+	}
 	appRows, err := e.ListApprovals(ctx, "", 50)
 	if err != nil {
 		return ConsoleSnapshot{}, err
@@ -1255,6 +1317,10 @@ func (e *Engine) DisableConnection(ctx context.Context, idOrName, actor, reason 
 		return store.Connection{}, err
 	}
 	e.extmcp.Invalidate(conn.ID)
+	e.setConnectionHealth(conn.ID, ConnectionHealth{
+		State:     "disabled",
+		CheckedAt: e.store.Now().UTC(),
+	})
 	if actor == "" {
 		actor = "local-user"
 	}
@@ -1286,6 +1352,7 @@ func (e *Engine) EnableConnection(ctx context.Context, idOrName, actor, reason s
 	if err := e.store.UpdateConnection(ctx, &conn); err != nil {
 		return store.Connection{}, err
 	}
+	e.deleteConnectionHealth(conn.ID)
 	if actor == "" {
 		actor = "local-user"
 	}
@@ -1618,27 +1685,125 @@ func (e *Engine) lookupToolDef(connType, toolName string) gpp.ToolDefinition {
 	return gpp.ToolDefinition{Name: toolName}
 }
 
-func summarizeConnection(c store.Connection, secretFields []string, toolCount int) ConnectionSummary {
+func (e *Engine) setConnectionHealth(connID string, h ConnectionHealth) {
+	if connID == "" {
+		return
+	}
+	e.healthMu.Lock()
+	e.healthCache[connID] = h
+	e.healthMu.Unlock()
+}
+
+func (e *Engine) getConnectionHealth(connID string) (ConnectionHealth, bool) {
+	e.healthMu.RLock()
+	h, ok := e.healthCache[connID]
+	e.healthMu.RUnlock()
+	return h, ok
+}
+
+func (e *Engine) deleteConnectionHealth(connID string) {
+	e.healthMu.Lock()
+	delete(e.healthCache, connID)
+	e.healthMu.Unlock()
+}
+
+func (e *Engine) setDraftHealth(draftID string, h ConnectionHealth) {
+	if draftID == "" {
+		return
+	}
+	e.healthMu.Lock()
+	e.draftHealthCache[draftID] = h
+	e.healthMu.Unlock()
+}
+
+func (e *Engine) takeDraftHealth(draftID string) (ConnectionHealth, bool) {
+	e.healthMu.Lock()
+	h, ok := e.draftHealthCache[draftID]
+	if ok {
+		delete(e.draftHealthCache, draftID)
+	}
+	e.healthMu.Unlock()
+	return h, ok
+}
+
+func (e *Engine) summarizeConnection(c store.Connection, secretFields []string, toolCount int, includeDataURI bool) ConnectionSummary {
 	typeName := c.Type
+	icon := ""
 	if ct, ok := catalog.FindConnectorType(c.Type); ok {
 		typeName = ct.Name
+		icon = ct.Icon
 	}
+	markFile, _, _, _ := ui.IconForType(c.Type, "")
+	iconURL := ""
+	if markFile != "" {
+		iconURL = "/assets/integrations/" + markFile
+	}
+	iconDataURI := ""
+	if includeDataURI {
+		iconDataURI = ui.IconDataURI(c.Type, "")
+	}
+
 	host, target := extractHostTarget(c.ConfigJSON)
 	credStatus := "none"
 	if len(secretFields) > 0 {
 		credStatus = fmt.Sprintf("stored (%d)", len(secretFields))
 	}
-	var metaMap map[string]any
-	_ = json.Unmarshal(c.MetadataJSON, &metaMap)
-	var health map[string]any
-	if h, ok := metaMap["health"].(map[string]any); ok {
-		health = h
+
+	var healthPtr *ConnectionHealth
+	var healthLatencyMs int64
+	var healthMessage string
+	var healthCheckedAt string
+
+	if !c.Enabled {
+		h := ConnectionHealth{State: "disabled"}
+		if cached, ok := e.getConnectionHealth(c.ID); ok && cached.State == "disabled" {
+			h = cached
+		}
+		healthPtr = &h
+		if !h.CheckedAt.IsZero() {
+			healthCheckedAt = h.CheckedAt.UTC().Format(time.RFC3339)
+		}
+	} else if cached, ok := e.getConnectionHealth(c.ID); ok {
+		cp := cached
+		healthPtr = &cp
+		healthLatencyMs = cp.LatencyMs
+		healthMessage = cp.Message
+		if !cp.CheckedAt.IsZero() {
+			healthCheckedAt = cp.CheckedAt.UTC().Format(time.RFC3339)
+		}
+	} else {
+		var metaMap map[string]any
+		_ = json.Unmarshal(c.MetadataJSON, &metaMap)
+		if hm, ok := metaMap["health"].(map[string]any); ok {
+			state, _ := hm["state"].(string)
+			msg, _ := hm["message"].(string)
+			var lat int64
+			if f, ok := hm["latencyMs"].(float64); ok {
+				lat = int64(f)
+			}
+			h := ConnectionHealth{
+				State:     normalizeHealthState(state),
+				LatencyMs: lat,
+				Message:   msg,
+			}
+			healthPtr = &h
+			healthLatencyMs = h.LatencyMs
+			healthMessage = h.Message
+		} else {
+			h := ConnectionHealth{State: "unknown"}
+			healthPtr = &h
+		}
 	}
+
 	return ConnectionSummary{
 		ID:                c.ID,
 		Name:              c.Name,
 		Type:              c.Type,
 		TypeName:          typeName,
+		Icon:              icon,
+		Mark:              markFile,
+		IconURL:           iconURL,
+		IconDataURI:       iconDataURI,
 		Env:               c.Env,
 		Enabled:           c.Enabled,
 		Host:              host,
@@ -1648,7 +1813,10 @@ func summarizeConnection(c store.Connection, secretFields []string, toolCount in
 		CredentialsStatus: credStatus,
 		SecretFields:      secretFields,
 		ToolCount:         toolCount,
-		Health:            health,
+		Health:            healthPtr,
+		HealthLatencyMs:   healthLatencyMs,
+		HealthMessage:     healthMessage,
+		HealthCheckedAt:   healthCheckedAt,
 		CreatedAt:         c.CreatedAt,
 		UpdatedAt:         c.UpdatedAt,
 	}

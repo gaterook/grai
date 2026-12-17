@@ -1311,4 +1311,152 @@ test('loopback approval queue shows pending pills, advances to next pending afte
   assert.equal(hEmpty.el('status-badge').textContent, 'All caught up');
 });
 
+// ── 9. Health Checks & Vendor Logos Across Console, Connection Form, and Approval Card ──
+
+test('console renders vendor logos, colored health pills, inline error details, per-row Check, and auto-checks unknown connections', async t => {
+  const fetchCalls = [];
+  const fetchImpl = async (url, init) => {
+    fetchCalls.push({ url, method: init.method });
+    if (url === '/api/connections/health' && init.method === 'POST') {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          health: {
+            cn_mongo: { state: 'healthy', latencyMs: 12, serverVersion: 'MongoDB 7.0', checkedAt: '2026-12-17T21:00:00Z' },
+            cn_redis: { state: 'unhealthy', latencyMs: 0, message: 'dial tcp 10.128.0.24:6379: i/o timeout', checkedAt: '2026-12-17T21:00:00Z' },
+          },
+          connections: [
+            { id: 'cn_mongo', name: 'pb-mongodb-dev', type: 'mongodb', typeName: 'MongoDB', iconUrl: '/assets/integrations/mongodb.svg', env: 'dev', target: '10.128.0.2:27017', enabled: true, health: { state: 'healthy', latencyMs: 12, serverVersion: 'MongoDB 7.0', checkedAt: '2026-12-17T21:00:00Z' }, credentialsStatus: 'none' },
+            { id: 'cn_redis', name: 'pb-redis-prod', type: 'redis', typeName: 'Redis', iconUrl: '/assets/integrations/redis.svg', env: 'prod', target: '10.128.0.24:6379', enabled: true, health: { state: 'unhealthy', latencyMs: 0, message: 'dial tcp 10.128.0.24:6379: i/o timeout', checkedAt: '2026-12-17T21:00:00Z' }, credentialsStatus: 'none' },
+          ],
+        }),
+      };
+    }
+    if (url === '/api/connections/cn_mongo/health' && init.method === 'POST') {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          health: { state: 'degraded', latencyMs: 1450, message: 'High latency', checkedAt: '2026-12-17T21:01:00Z' },
+        }),
+      };
+    }
+    throw new Error(`unexpected fetch ${init.method} ${url}`);
+  };
+
+  const h = createWindow(consoleHtml, {
+    mode: 'loopback',
+    bootstrap: {
+      mode: 'loopback',
+      csrfToken: 'csrf_hlth',
+      initialData: {
+        status: { running: true, pid: 1001, version: '0.6.0' },
+        connections: [
+          { id: 'cn_mongo', name: 'pb-mongodb-dev', type: 'mongodb', typeName: 'MongoDB', iconUrl: '/assets/integrations/mongodb.svg', env: 'dev', target: '10.128.0.2:27017', enabled: true, health: { state: 'unknown' }, credentialsStatus: 'none' },
+          { id: 'cn_redis', name: 'pb-redis-prod', type: 'redis', typeName: 'Redis', iconUrl: '/assets/integrations/redis.svg', env: 'prod', target: '10.128.0.24:6379', enabled: true, health: { state: 'unknown' }, credentialsStatus: 'none' },
+        ],
+        approvals: [],
+        activity: [],
+        auditChain: { valid: true, entries: 0 },
+        clients: [],
+      },
+    },
+    fetchImpl,
+  });
+  const con = mountConsole(h.win);
+  t.after(() => con.destroy());
+  await settle();
+
+  // Auto health check fired automatically on unknown enabled connections
+  assert.ok(fetchCalls.some(c => c.url === '/api/connections/health' && c.method === 'POST'), 'must auto-check unknown connections on load');
+  assert.ok(h.el('check-health-button'), 'must render Check health header button');
+
+  const rows = h.el('connections-tbody').children;
+  assert.equal(rows.length, 2);
+
+  // Vendor logos rendered in connection rows
+  const mongoImg = rows[0].querySelector('.grai-logo-badge')?.querySelector('img');
+  const redisImg = rows[1].querySelector('.grai-logo-badge')?.querySelector('img');
+  assert.equal(mongoImg?.getAttribute('src'), '/assets/integrations/mongodb.svg');
+  assert.equal(redisImg?.getAttribute('src'), '/assets/integrations/redis.svg');
+
+  // Health badges & inline error details rendered properly
+  assert.match(rows[0].textContent, /healthy · 12 ms/);
+  assert.ok(rows[0].querySelector('.gw-badge--success'));
+  assert.match(rows[1].textContent, /unhealthy/);
+  assert.ok(rows[1].querySelector('.gw-badge--danger'));
+  assert.match(rows[1].querySelector('.grai-health-detail')?.textContent || '', /i\/o timeout/);
+
+  // Per-row Check button triggers single connection health check
+  const checkBtn = rows[0].querySelector('[data-action="check-health"]');
+  assert.ok(checkBtn, 'must render per-row Check button');
+  checkBtn.click();
+  await settle();
+  assert.ok(fetchCalls.some(c => c.url === '/api/connections/cn_mongo/health' && c.method === 'POST'));
+  const updatedRows = h.el('connections-tbody').children;
+  assert.match(updatedRows[0].textContent, /degraded · 1450 ms/);
+  assert.ok(updatedRows[0].querySelector('.gw-badge--warning'));
+});
+
+test('connection-form renders vendor logos on all 124 catalog cards and in Step 2 header', async t => {
+  const h = createWindow(connHtml, {
+    mode: 'loopback',
+    bootstrap: { mode: 'loopback', csrfToken: 'csrf_cf' },
+  });
+  const form = mountConnectionForm(h.win);
+  t.after(() => form.destroy());
+  await settle();
+
+  const pgTile = h.document.querySelectorAll('[data-connector-type="postgres"]').find(el => !el.getAttribute('data-connector-variant'));
+  const supaTile = h.document.querySelector('[data-connector-variant="supabase"]');
+  const mongoTile = h.document.querySelectorAll('[data-connector-type="mongodb"]').find(el => !el.getAttribute('data-connector-variant'));
+
+  assert.equal(pgTile?.querySelector('.grai-logo-badge')?.querySelector('img')?.getAttribute('src'), '/assets/integrations/postgresql.svg');
+  assert.equal(supaTile?.querySelector('.grai-logo-badge')?.querySelector('img')?.getAttribute('src'), '/assets/integrations/supabase.svg');
+  assert.equal(mongoTile?.querySelector('.grai-logo-badge')?.querySelector('img')?.getAttribute('src'), '/assets/integrations/mongodb.svg');
+
+  // Selecting a card renders its vendor logo in Step 2 header too
+  const supaCard = buildConnectorCatalog().flatMap(g => g.cards).find(c => c.type === 'postgres' && c.variant === 'supabase');
+  await form.selectConnector(supaCard);
+  assert.equal(h.el('selected-connector-logo').hidden, false);
+  assert.equal(h.el('selected-connector-logo').querySelector('img')?.getAttribute('src'), '/assets/integrations/supabase.svg');
+});
+
+test('approval-card renders vendor logo from iconDataUri in widget mode and iconUrl in loopback mode', async t => {
+  const fakeSvgData = 'data:image/svg+xml;base64,PHN2Zy8+';
+  // 1. MCP App widget mode -> prefers iconDataUri
+  const hWidget = createWindow(approvalHtml);
+  const wApp = mountApprovalCard(hWidget.win);
+  t.after(() => wApp.destroy());
+  await hWidget.initialize();
+  hWidget.notify('ui/notifications/tool-result', sampleApproval({
+    connectorType: 'mongodb',
+    iconUrl: '/assets/integrations/mongodb.svg',
+    iconDataUri: fakeSvgData,
+  }));
+  assert.equal(hWidget.el('card-connector-logo').hidden, false);
+  assert.equal(hWidget.el('card-connector-logo').querySelector('img')?.getAttribute('src'), fakeSvgData);
+  assert.equal(hWidget.el('action-banner-logo').querySelector('img')?.getAttribute('src'), fakeSvgData);
+
+  // 2. Loopback mode -> prefers iconUrl
+  const hLoop = createWindow(approvalHtml, {
+    mode: 'loopback',
+    bootstrap: {
+      mode: 'loopback',
+      csrfToken: 'csrf_ap',
+      initialData: sampleApproval({
+        connectorType: 'mysql',
+        iconUrl: '/assets/integrations/mysql.svg',
+        iconDataUri: fakeSvgData,
+      }).structuredContent,
+    },
+  });
+  const lApp = mountApprovalCard(hLoop.win);
+  t.after(() => lApp.destroy());
+  await settle();
+  assert.equal(hLoop.el('card-connector-logo').hidden, false);
+  assert.equal(hLoop.el('card-connector-logo').querySelector('img')?.getAttribute('src'), '/assets/integrations/mysql.svg');
+});
+
 

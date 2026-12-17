@@ -233,9 +233,12 @@ func (e *Engine) TestDraft(ctx context.Context, draftID string) (gpp.TestResult,
 	}
 	provider := &draftSecretProvider{store: e.store, draftID: d.ID}
 	res, err := e.runConnectorTest(ctx, connCfg, provider, true)
-	if err == nil && res.OK {
-		d.Status = "tested"
-		_ = e.store.UpdateConnectionDraft(ctx, &d)
+	if err == nil {
+		e.setDraftHealth(d.ID, e.healthFromTestResult(res, nil))
+		if res.OK {
+			d.Status = "tested"
+			_ = e.store.UpdateConnectionDraft(ctx, &d)
+		}
 	}
 	return res, err
 }
@@ -257,7 +260,11 @@ func (e *Engine) TestConnection(ctx context.Context, idOrName string) (gpp.TestR
 		SecretFields: fields,
 	}
 	provider := &connSecretProvider{store: e.store, connID: conn.ID}
-	return e.runConnectorTest(ctx, connCfg, provider, false)
+	res, err := e.runConnectorTest(ctx, connCfg, provider, false)
+	if err == nil {
+		e.setConnectionHealth(conn.ID, e.healthFromTestResult(res, nil))
+	}
+	return res, err
 }
 
 // CommitDraft commits a connection draft:
@@ -454,6 +461,11 @@ func (e *Engine) commitDraftDirect(ctx context.Context, d store.ConnectionDraft,
 	// Register tool pairs for the connection on the target endpoint.
 	toolCount, _ := e.registerConnectionToolPairs(ctx, conn, ep)
 
+	// Carry forward recent draft health check result into the committed connection's health cache.
+	if dh, ok := e.takeDraftHealth(d.ID); ok {
+		e.setConnectionHealth(conn.ID, dh)
+	}
+
 	// Delete the draft (cascades to draft_secrets).
 	_ = e.store.DeleteConnectionDraft(ctx, d.ID)
 
@@ -473,7 +485,7 @@ func (e *Engine) commitDraftDirect(ctx context.Context, d store.ConnectionDraft,
 	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	e.emitToolsChanged()
 
-	return summarizeConnection(conn, secretFields, toolCount), toolCount, nil
+	return e.summarizeConnection(conn, secretFields, toolCount, false), toolCount, nil
 }
 
 // TestDirectSubmission stages a temporary draft from loopback/WebCrypto form submission,
@@ -636,6 +648,7 @@ func (e *Engine) DeleteConnection(ctx context.Context, idOrName, actor string) e
 		return err
 	}
 	e.extmcp.Invalidate(conn.ID)
+	e.deleteConnectionHealth(conn.ID)
 	if err := e.store.DeleteConnection(ctx, conn.ID); err != nil {
 		return err
 	}

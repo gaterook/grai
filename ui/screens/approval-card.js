@@ -1,11 +1,15 @@
 import {
   POLL_INTERVAL_MS,
+  createLogoBadge,
   createTransport,
+  fallbackIconUrlForType,
   formatCountdown,
   inspectionWarning,
   isNonEmptyString,
   isRecord,
+  pickIconSrc,
   renderInspectedText,
+  safeIconSrc,
 } from './transport.js';
 
 const STATES = Object.freeze({
@@ -192,6 +196,9 @@ export function readApprovalCard(result) {
     approvalHandle,
     tool: value.tool,
     connection: value.connection,
+    connectorType: isNonEmptyString(value.connectorType, 64) ? value.connectorType : null,
+    iconUrl: safeIconSrc(value.iconUrl),
+    iconDataUri: safeIconSrc(value.iconDataUri),
     environment: value.environment,
     endpoint: isNonEmptyString(value.endpoint, 128) ? value.endpoint : null,
     client: isNonEmptyString(value.client, 128) ? value.client : null,
@@ -393,10 +400,18 @@ export function mountApprovalCard(win, options = {}) {
       envSpan.className = `gw-env gw-env--${item.environment}`;
       envSpan.textContent = item.environment.toUpperCase();
 
+      const pillIconSrc = pickIconSrc(
+        transport.mode,
+        item.iconUrl || fallbackIconUrlForType(item.connectorType),
+        item.iconDataUri,
+      );
+      const pillLogo = createLogoBadge(doc, pillIconSrc, 'grai-logo-badge--sm');
+
       const labelSpan = doc.createElement('span');
       labelSpan.textContent = item.connection || item.tool;
 
       btn.appendChild(icon);
+      if (pillLogo) btn.appendChild(pillLogo);
       btn.appendChild(labelSpan);
       btn.appendChild(envSpan);
       btn.addEventListener('click', () => void selectQueueItem(item.handle));
@@ -418,6 +433,19 @@ export function mountApprovalCard(win, options = {}) {
     }
   };
 
+  const setLogoSlot = (id, src, sizeClass) => {
+    const slot = byId(id);
+    if (!slot) return;
+    clearNode(slot);
+    const badge = createLogoBadge(doc, src, sizeClass);
+    if (badge) {
+      slot.appendChild(badge);
+      slot.hidden = false;
+    } else {
+      slot.hidden = true;
+    }
+  };
+
   const renderEmptyQueueState = () => {
     const emptyEl = byId('queue-empty');
     if (!emptyEl) return;
@@ -425,6 +453,8 @@ export function mountApprovalCard(win, options = {}) {
     clearTimers();
     byId('request-content').hidden = true;
     emptyEl.hidden = false;
+    setLogoSlot('card-connector-logo', null, 'grai-logo-badge--md');
+    setLogoSlot('action-banner-logo', null, '');
     byId('card-title').textContent = 'GRAI approvals';
     byId('request-kind-badge').hidden = true;
     byId('status-description').textContent = 'No pending confirmations require your attention.';
@@ -674,6 +704,14 @@ export function mountApprovalCard(win, options = {}) {
     const isChangeRequest = card.requestKind === 'change_request';
     const [label, description, tone] = STATES[card.status];
 
+    const cardLogoSrc = pickIconSrc(
+      transport.mode,
+      card.iconUrl || fallbackIconUrlForType(card.connectorType),
+      card.iconDataUri,
+    );
+    setLogoSlot('card-connector-logo', cardLogoSrc, 'grai-logo-badge--md');
+    setLogoSlot('action-banner-logo', cardLogoSrc, '');
+
     byId('card-title').textContent = isChangeRequest ? 'Approve change request' : 'Approve tool action';
     const kindBadge = byId('request-kind-badge');
     kindBadge.hidden = !isChangeRequest;
@@ -826,6 +864,8 @@ export function mountApprovalCard(win, options = {}) {
     byId('request-content').hidden = true;
     const emptyEl = byId('queue-empty');
     if (emptyEl) emptyEl.hidden = true;
+    setLogoSlot('card-connector-logo', null, 'grai-logo-badge--md');
+    setLogoSlot('action-banner-logo', null, '');
     byId('status-description').textContent = statusText;
     byId('status-badge').textContent = 'Unavailable';
     byId('status-badge').className = 'gw-badge gw-badge--neutral';

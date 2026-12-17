@@ -53,6 +53,16 @@ func TestRuntimeDiscoveryAndCatalog(t *testing.T) {
 	if len(cards) != 124 {
 		t.Fatalf("expected 124 catalog cards, got %d", len(cards))
 	}
+	for _, ct := range types {
+		if !strings.HasPrefix(ct.IconURL, "/assets/integrations/") || ct.Mark == "" || ct.Mark == "logo-mark.svg" {
+			t.Fatalf("base connector type %q missing specific vendor/protocol icon: mark=%q iconUrl=%q", ct.Type, ct.Mark, ct.IconURL)
+		}
+	}
+	for _, card := range cards {
+		if !strings.HasPrefix(card.IconURL, "/assets/integrations/") || card.Mark == "" || card.Mark == "logo-mark.svg" {
+			t.Fatalf("catalog card %q missing icon: mark=%q iconUrl=%q", card.Key, card.Mark, card.IconURL)
+		}
+	}
 	pgSchema, err := eng.GetConnectorSchema("postgres")
 	if err != nil {
 		t.Fatalf("GetConnectorSchema(postgres): %v", err)
@@ -541,5 +551,112 @@ func TestNonSecretDatabaseAndAllowlistNotFalselyMaskedByLocalDevDraftsOrMatching
 	masked := eng.masker.Text("leaked "+strongPW+" in output", nil, mask.SecretsOnly).Text
 	if strings.Contains(masked, strongPW) || !strings.Contains(masked, "‹masked›") {
 		t.Fatalf("expected real canary password to stay masked via ProcessFingerprints, got %q", masked)
+	}
+}
+
+func TestCheckConnectionHealthAndCheckAllConnectionsHealth(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	eng := newTestEngine(t)
+	if eng.javaPath == "" || eng.Runtime().PluginHostJar == "" {
+		t.Skip("Java 25+ or plugin-host.jar unavailable")
+	}
+
+	// 1. Live SQLite connection -> healthy + latencyMs >= 0
+	dbPath := filepath.Join(t.TempDir(), "health.sqlite")
+	if err := os.WriteFile(dbPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sqlDraft, err := eng.CreateDraft(ctx, CreateDraftRequest{
+		Name: "health-sqlite",
+		Type: "sqlite",
+		Env:  "dev",
+		Config: map[string]any{
+			"connection": map[string]any{"file": dbPath},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateDraft health-sqlite: %v", err)
+	}
+	if _, err := eng.CommitDraft(ctx, CommitDraftRequest{DraftID: sqlDraft.ID, DirectHuman: true, Actor: "test"}); err != nil {
+		t.Fatalf("CommitDraft health-sqlite: %v", err)
+	}
+
+	// 2. Unreachable external MCP server -> unhealthy + masked error
+	deadDraft, err := eng.CreateDraft(ctx, CreateDraftRequest{
+		Name: "dead-mcp",
+		Type: "mcp-server",
+		Env:  "dev",
+		Config: map[string]any{
+			"connection": map[string]any{
+				"transport": "streamable-http",
+				"url":       "http://127.0.0.1:1/mcp",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateDraft dead-mcp: %v", err)
+	}
+	canaryTok := "HealthSecretToken999111!"
+	if _, err := eng.SetDraftSecretDirect(ctx, deadDraft.ID, "/auth/token", []byte(canaryTok), "cli-direct"); err != nil {
+		t.Fatalf("SetDraftSecretDirect dead-mcp: %v", err)
+	}
+	if _, err := eng.CommitDraft(ctx, CommitDraftRequest{DraftID: deadDraft.ID, DirectHuman: true, Actor: "test"}); err != nil {
+		t.Fatalf("CommitDraft dead-mcp: %v", err)
+	}
+
+	// 3. Disabled connection -> disabled
+	disDraft, err := eng.CreateDraft(ctx, CreateDraftRequest{
+		Name: "disabled-sqlite",
+		Type: "sqlite",
+		Env:  "dev",
+		Config: map[string]any{
+			"connection": map[string]any{"file": dbPath},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateDraft disabled-sqlite: %v", err)
+	}
+	if _, err := eng.CommitDraft(ctx, CommitDraftRequest{DraftID: disDraft.ID, DirectHuman: true, Actor: "test"}); err != nil {
+		t.Fatalf("CommitDraft disabled-sqlite: %v", err)
+	}
+	if _, err := eng.DisableConnection(ctx, "disabled-sqlite", "test", "off"); err != nil {
+		t.Fatalf("DisableConnection: %v", err)
+	}
+
+	// Run single check on live SQLite
+	hSQL, err := eng.CheckConnectionHealth(ctx, "health-sqlite")
+	if err != nil {
+		t.Fatalf("CheckConnectionHealth(health-sqlite): %v", err)
+	}
+	if hSQL.State != "healthy" || hSQL.LatencyMs < 0 || hSQL.CheckedAt.IsZero() {
+		t.Fatalf("expected healthy SQLite with latencyMs>=0, got %+v", hSQL)
+	}
+
+	// Run concurrent CheckAllConnectionsHealth across all 3 connections
+	all := eng.CheckAllConnectionsHealth(ctx)
+	if len(all) != 3 {
+		t.Fatalf("expected 3 health entries, got %d (%+v)", len(all), all)
+	}
+
+	// Verify health & logo metadata show up in ListConnections!
+	conns, err := eng.ListConnections(ctx)
+	if err != nil {
+		t.Fatalf("ListConnections: %v", err)
+	}
+	byName := make(map[string]ConnectionSummary, len(conns))
+	for _, c := range conns {
+		byName[c.Name] = c
+	}
+
+	if c := byName["health-sqlite"]; c.Health == nil || c.Health.State != "healthy" || c.IconURL != "/assets/integrations/sqlite.svg" {
+		t.Fatalf("unexpected health-sqlite summary: %+v", c)
+	}
+	if c := byName["dead-mcp"]; c.Health == nil || c.Health.State != "unhealthy" || c.Health.Message == "" || strings.Contains(c.Health.Message, canaryTok) || c.IconURL != "/assets/integrations/mcp.svg" {
+		t.Fatalf("unexpected dead-mcp summary: %+v", c)
+	}
+	if c := byName["disabled-sqlite"]; c.Health == nil || c.Health.State != "disabled" {
+		t.Fatalf("unexpected disabled-sqlite summary: %+v", c)
 	}
 }

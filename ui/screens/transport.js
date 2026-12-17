@@ -272,7 +272,7 @@ export function createTransport(win, options = {}) {
       return `${apiBase}${path}`;
     };
 
-    const requestHttp = async (method, path, body, extraHeaders = {}) => {
+    const requestHttp = async (method, path, body, extraHeaders = {}, reqTimeoutMs = timeoutMs) => {
       if (destroyed) throw new Error('The page has closed.');
       const url = sanitizePath(path);
       const headers = { Accept: 'application/json', ...extraHeaders };
@@ -289,7 +289,8 @@ export function createTransport(win, options = {}) {
         init.signal = controller.signal;
         controllers.add(controller);
       }
-      const timer = win.setTimeout(() => controller?.abort(), timeoutMs);
+      const effectiveTimeout = Number.isFinite(reqTimeoutMs) && reqTimeoutMs > 0 ? reqTimeoutMs : timeoutMs;
+      const timer = win.setTimeout(() => controller?.abort(), effectiveTimeout);
       try {
         const fetchFn = win.fetch ?? globalThis.fetch;
         if (typeof fetchFn !== 'function') throw new Error('HTTP transport is unavailable.');
@@ -775,4 +776,103 @@ export function formatCountdown(milliseconds) {
   if (!Number.isFinite(milliseconds) || milliseconds <= 0) return '0:00';
   const seconds = Math.ceil(milliseconds / 1000);
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+const SAFE_INTEGRATION_URL_RE = /^\/assets\/integrations\/[a-z0-9._-]+\.(?:svg|png)$/i;
+const SAFE_DATA_IMG_URI_RE = /^data:image\/(?:svg\+xml|png);base64,[A-Za-z0-9+/=]+$/;
+
+export const TYPE_ICON_FILES = Object.freeze({
+  postgres: 'postgresql.svg',
+  postgresql: 'postgresql.svg',
+  mysql: 'mysql.svg',
+  sqlite: 'sqlite.svg',
+  oracle: 'oracle.svg',
+  sqlserver: 'sqlserver.svg',
+  mssql: 'sqlserver.svg',
+  clickhouse: 'clickhouse.svg',
+  duckdb: 'duckdb.svg',
+  h2: 'database.svg',
+  msaccess: 'database.svg',
+  athena: 'athena.svg',
+  bigquery: 'bigquery.svg',
+  databricks: 'databricks.svg',
+  redshift: 'redshift.svg',
+  snowflake: 'snowflake.svg',
+  spanner: 'spanner.svg',
+  trino: 'trino.svg',
+  mongodb: 'mongodb.svg',
+  mongo: 'mongodb.svg',
+  redis: 'redis.svg',
+  cassandra: 'cassandra.svg',
+  neo4j: 'neo4j.svg',
+  cosmosdb: 'cosmosdb.svg',
+  dynamodb: 'dynamodb.svg',
+  firestore: 'firestore.svg',
+  'firebase-rtdb': 'firebase-realtime-database.svg',
+  influxdb: 'influxdb.svg',
+  prometheus: 'prometheus.svg',
+  alertmanager: 'prometheus.svg',
+  opensearch: 'opensearch.svg',
+  elasticsearch: 'elasticsearch.svg',
+  pinecone: 'pinecone.svg',
+  qdrant: 'qdrant.svg',
+  milvus: 'milvus.svg',
+  weaviate: 'weaviate.svg',
+  chroma: 'chroma.svg',
+  algolia: 'algolia.svg',
+  meilisearch: 'meilisearch.svg',
+  typesense: 'typesense.png',
+  'azure-ai-search': 'azure-ai-search.svg',
+  aws: 'aws.svg',
+  gcp: 'google-cloud.png',
+  azure: 'azure.svg',
+  cloudflare: 'cloudflare.png',
+  s3: 's3.svg',
+  kubernetes: 'kubernetes.svg',
+  k8s: 'kubernetes.svg',
+  logs: 'logs.svg',
+  'gcp-logging': 'cloud-logging.svg',
+  loki: 'loki.svg',
+  cloudwatch: 'cloudwatch.svg',
+  'azure-monitor': 'azure-monitor.svg',
+  'ssh-logs': 'logs.svg',
+  ssh: 'ssh.svg',
+  http: 'http.svg',
+  'mcp-server': 'mcp.svg',
+});
+
+export function fallbackIconUrlForType(type, mark = '') {
+  const m = typeof mark === 'string' ? mark.trim().toLowerCase() : '';
+  if (m && /^[a-z0-9._-]+\.(?:svg|png)$/i.test(m)) {
+    return `/assets/integrations/${m}`;
+  }
+  const t = typeof type === 'string' ? type.trim().toLowerCase() : '';
+  const file = TYPE_ICON_FILES[t];
+  return file ? `/assets/integrations/${file}` : null;
+}
+
+export function safeIconSrc(value) {
+  if (typeof value !== 'string' || !value.length || value.length > 512_000) return null;
+  if (SAFE_INTEGRATION_URL_RE.test(value) || SAFE_DATA_IMG_URI_RE.test(value)) return value;
+  return null;
+}
+
+export function pickIconSrc(mode, iconUrl, iconDataUri) {
+  const safeUrl = safeIconSrc(iconUrl);
+  const safeData = safeIconSrc(iconDataUri);
+  return mode === 'loopback' ? (safeUrl || safeData) : (safeData || safeUrl);
+}
+
+export function createLogoBadge(doc, src, sizeClass = '') {
+  const safe = safeIconSrc(src);
+  if (!safe) return null;
+  const wrap = doc.createElement('span');
+  wrap.className = sizeClass ? `grai-logo-badge ${sizeClass}` : 'grai-logo-badge';
+  wrap.setAttribute('aria-hidden', 'true');
+  const img = doc.createElement('img');
+  img.setAttribute('src', safe);
+  img.setAttribute('alt', '');
+  img.setAttribute('decoding', 'async');
+  wrap.appendChild(img);
+  return wrap;
 }

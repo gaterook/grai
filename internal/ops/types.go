@@ -2,6 +2,7 @@ package ops
 
 import (
 	"encoding/json"
+	"time"
 
 	"github.com/gaterook/grai/internal/audit"
 	"github.com/gaterook/grai/internal/catalog"
@@ -51,24 +52,40 @@ type DoctorReport struct {
 	Checks []DoctorCheck `json:"checks"`
 }
 
+// ConnectionHealth captures the latest health probe status for a configured connection.
+type ConnectionHealth struct {
+	State         string    `json:"state"` // "healthy" | "degraded" | "unhealthy" | "disabled" | "unknown"
+	LatencyMs     int64     `json:"latencyMs"`
+	ServerVersion string    `json:"serverVersion,omitempty"`
+	Message       string    `json:"message,omitempty"`
+	CheckedAt     time.Time `json:"checkedAt,omitzero"`
+}
+
 // ConnectionSummary is the zero-secret summary returned by ListConnections.
 type ConnectionSummary struct {
-	ID                string         `json:"id"`
-	Name              string         `json:"name"`
-	Type              string         `json:"type"`
-	TypeName          string         `json:"typeName"`
-	Env               string         `json:"env"`
-	Enabled           bool           `json:"enabled"`
-	Host              string         `json:"host,omitempty"`
-	Target            string         `json:"target,omitempty"`
-	ConfigVersion     int64          `json:"configVersion"`
-	HasCredentials    bool           `json:"hasCredentials"`
-	CredentialsStatus string         `json:"credentialsStatus"`
-	SecretFields      []string       `json:"secretFields"`
-	ToolCount         int            `json:"toolCount"`
-	Health            map[string]any `json:"health,omitempty"`
-	CreatedAt         int64          `json:"createdAt"`
-	UpdatedAt         int64          `json:"updatedAt"`
+	ID                string            `json:"id"`
+	Name              string            `json:"name"`
+	Type              string            `json:"type"`
+	TypeName          string            `json:"typeName"`
+	Icon              string            `json:"icon,omitempty"`
+	Mark              string            `json:"mark,omitempty"`
+	IconURL           string            `json:"iconUrl,omitempty"`
+	IconDataURI       string            `json:"iconDataUri,omitempty"`
+	Env               string            `json:"env"`
+	Enabled           bool              `json:"enabled"`
+	Host              string            `json:"host,omitempty"`
+	Target            string            `json:"target,omitempty"`
+	ConfigVersion     int64             `json:"configVersion"`
+	HasCredentials    bool              `json:"hasCredentials"`
+	CredentialsStatus string            `json:"credentialsStatus"`
+	SecretFields      []string          `json:"secretFields"`
+	ToolCount         int               `json:"toolCount"`
+	Health            *ConnectionHealth `json:"health,omitempty"`
+	HealthLatencyMs   int64             `json:"healthLatencyMs,omitempty"`
+	HealthMessage     string            `json:"healthMessage,omitempty"`
+	HealthCheckedAt   string            `json:"healthCheckedAt,omitempty"`
+	CreatedAt         int64             `json:"createdAt"`
+	UpdatedAt         int64             `json:"updatedAt"`
 }
 
 // ConnectionDetail includes non-secret configuration, secret metadata (never values!), and tool pairs.
@@ -87,6 +104,9 @@ type ConnectorTypeSummary struct {
 	Description    string   `json:"description"`
 	Delivery       string   `json:"delivery"`
 	Kind           string   `json:"kind"`
+	Icon           string   `json:"icon,omitempty"`
+	Mark           string   `json:"mark,omitempty"`
+	IconURL        string   `json:"iconUrl,omitempty"`
 	Available      bool     `json:"available"`
 	ToolCount      int      `json:"toolCount"`
 	SecretPointers []string `json:"secretPointers,omitempty"`
@@ -311,6 +331,9 @@ type ApprovalCardView struct {
 	ApprovalHandle   string                   `json:"approvalHandle,omitempty"`
 	Tool             string                   `json:"tool"`
 	Connection       string                   `json:"connection"`
+	ConnectorType    string                   `json:"connectorType,omitempty"`
+	IconURL          string                   `json:"iconUrl,omitempty"`
+	IconDataURI      string                   `json:"iconDataUri,omitempty"`
 	Environment      string                   `json:"environment"` // "dev" | "stage" | "prod"
 	Endpoint         string                   `json:"endpoint,omitempty"`
 	Client           string                   `json:"client,omitempty"`

@@ -10,6 +10,7 @@ import (
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/ops"
 	"github.com/gaterook/grai/internal/store"
+	"github.com/gaterook/grai/ui"
 )
 
 type mcpToolDef struct {
@@ -329,6 +330,12 @@ func (s *Session) handleToolsList() map[string]any {
 			Meta:        appOnlyMeta(),
 		},
 		{
+			Name:        "check_connections_health",
+			Description: "Widget-only connection health check (single connection or all connections).",
+			InputSchema: objSchema(map[string]any{"connection": strProp("Optional connection ID or name")}),
+			Meta:        appOnlyMeta(),
+		},
+		{
 			Name:        "enable_connection",
 			Description: "Widget-only re-enable connection action.",
 			InputSchema: objSchema(map[string]any{"name": strProp("Connection name or ID")}, "name"),
@@ -487,13 +494,26 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
-		types, _ := s.engine.ListConnectorTypes("")
+		types, cards := s.engine.ListConnectorTypes("")
+		iconFiles := make([]string, 0, len(types)+len(cards))
+		for _, ct := range types {
+			if ct.Mark != "" {
+				iconFiles = append(iconFiles, ct.Mark)
+			}
+		}
+		for _, card := range cards {
+			if card.Mark != "" {
+				iconFiles = append(iconFiles, card.Mark)
+			}
+		}
 		data := map[string]any{
 			"ticket":             ft.Ticket,
 			"expiresAt":          ft.ExpiresAt,
 			"ephemeralPublicKey": ft.EphemeralPublicKey,
 			"url":                ft.URL,
 			"connectors":         types,
+			"cards":              cards,
+			"iconDataUris":       ui.IconDataURIMap(iconFiles, 48*1024),
 			"preselectType":      a.Type,
 			"preselectVariant":   a.Variant,
 		}
@@ -917,6 +937,38 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			return toolErrorResult(err.Error()), nil
 		}
 		return structuredToolResult("Console snapshot loaded", snap), nil
+
+	case "check_connections_health":
+		var a struct {
+			Connection string `json:"connection"`
+			Name       string `json:"name"`
+		}
+		_ = json.Unmarshal(args, &a)
+		target := firstNonEmpty(a.Connection, a.Name)
+		if target != "" {
+			h, err := s.engine.CheckConnectionHealth(ctx, target)
+			if err != nil {
+				return toolErrorResult(err.Error()), nil
+			}
+			out := map[string]any{"health": h}
+			if det, derr := s.engine.DescribeConnection(ctx, target); derr == nil {
+				det.ConnectionSummary.IconDataURI = ui.IconDataURI(det.Type, det.Mark)
+				out["connection"] = det.ConnectionSummary
+			}
+			return structuredToolResult("Connection health checked", out), nil
+		}
+		healthMap := s.engine.CheckAllConnectionsHealth(ctx)
+		conns, err := s.engine.ListConnections(ctx)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		for i := range conns {
+			conns[i].IconDataURI = ui.IconDataURI(conns[i].Type, conns[i].Mark)
+		}
+		return structuredToolResult("Connections health checked", map[string]any{
+			"health":      healthMap,
+			"connections": conns,
+		}), nil
 
 	case "enable_connection":
 		var a struct {

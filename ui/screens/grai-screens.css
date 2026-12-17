@@ -571,3 +571,107 @@ html, body {
   color: var(--gw-color-text-secondary);
   font-size: var(--gw-type-small-size);
 }
+
+/* ── Vendor connector logos & health status indicators ── */
+
+.grai-logo-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  inline-size: 20px;
+  block-size: 20px;
+  padding: 2px;
+  border-radius: var(--gw-radius-xs, 4px);
+  background: var(--gw-color-bg-mark, #ffffff);
+  box-shadow: inset 0 0 0 var(--gw-border-width-default, 1px) var(--gw-color-border-subtle);
+  box-sizing: border-box;
+}
+
+.grai-logo-badge--sm {
+  inline-size: 18px;
+  block-size: 18px;
+  padding: 2px;
+}
+
+.grai-logo-badge--md {
+  inline-size: 24px;
+  block-size: 24px;
+  padding: 3px;
+  border-radius: var(--gw-radius-sm, 6px);
+}
+
+.grai-logo-badge--lg {
+  inline-size: 28px;
+  block-size: 28px;
+  padding: 4px;
+  border-radius: var(--gw-radius-sm, 6px);
+}
+
+.grai-logo-badge > img {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: contain;
+}
+
+.grai-conn-name {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--gw-space-2);
+}
+
+.grai-connector-tile__header {
+  display: flex;
+  align-items: center;
+  gap: var(--gw-space-2);
+  inline-size: 100%;
+}
+
+.grai-health-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  max-inline-size: 260px;
+}
+
+.grai-health-detail {
+  font-size: var(--gw-type-caption-size);
+  line-height: 1.3;
+  color: var(--gw-color-text-muted);
+  max-inline-size: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.grai-health-detail--danger {
+  color: var(--gw-color-danger-fg);
+}
+
+.grai-health-detail--warning {
+  color: var(--gw-color-warning-fg);
+}
+
+@keyframes grai-health-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+
+.grai-health-checking {
+  animation: grai-health-pulse 1.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .grai-health-checking {
+    animation: none;
+  }
+}
+
+.grai-row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--gw-space-1);
+}

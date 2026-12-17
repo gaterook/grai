@@ -174,7 +174,7 @@ func RenderMcpApp(name string) (html string, cspHashScript string, cspHashStyle 
 	}
 
 	csp := fmt.Sprintf(
-		"default-src 'none'; script-src '%s'; style-src '%s'; connect-src 'none'; img-src 'none'; font-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'",
+		"default-src 'none'; script-src '%s'; style-src '%s'; connect-src 'none'; img-src 'self' data:; font-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'",
 		hashScript, hashStyle,
 	)
 

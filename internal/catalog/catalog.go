@@ -53,6 +53,7 @@ type Card struct {
 	Name           string         `json:"name"`
 	Icon           string         `json:"icon"`
 	Mark           string         `json:"mark,omitempty"`
+	IconURL        string         `json:"iconUrl,omitempty"`
 	Group          string         `json:"group"`
 	Description    string         `json:"description"`
 	Search         string         `json:"search,omitempty"`

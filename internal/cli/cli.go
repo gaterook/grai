@@ -130,7 +130,7 @@ Core commands:
   stop          Gracefully stop the running GRAI daemon
   doctor        Run local diagnostics (permissions, vault, audit chain, Java 25+, modules)
   scan [path]   Safely scan a repo for databases/services (ZERO secrets disclosed)
-  connections   Manage connections (list|show|draft|test|enable|disable|delete)
+  connections   Manage connections (list|show|draft|test|health|enable|disable|delete)
   secret        Import or set connection secrets safely (import|set)
   tools         Inspect or tighten connector tools (list|find|mode)
   approvals     Review and decide approvals (list|show|approve|reject)

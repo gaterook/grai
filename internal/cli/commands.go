@@ -194,7 +194,7 @@ func (a *App) cmdScan(args []string) error {
 
 func (a *App) cmdConnections(ctx context.Context, args []string) error {
 	if len(args) == 0 || isHelpArg(args[0]) {
-		fmt.Fprintln(a.Stdout, "Usage: grai connections <list|show|draft|test|enable|disable|delete> [args]")
+		fmt.Fprintln(a.Stdout, "Usage: grai connections <list|show|draft|test|health|enable|disable|delete> [args]")
 		return nil
 	}
 	sub := strings.ToLower(args[0])
@@ -223,8 +223,15 @@ func (a *App) cmdConnections(ctx context.Context, args []string) error {
 			if !c.Enabled {
 				state = "disabled"
 			}
-			fmt.Fprintf(a.Stdout, "%-20s %-12s %-6s %-9s %-24s tools=%d creds=%s\n",
-				c.Name, c.Type, strings.ToUpper(c.Env), state, c.Target, c.ToolCount, c.CredentialsStatus)
+			healthStr := "unknown"
+			if c.Health != nil && c.Health.State != "" {
+				healthStr = c.Health.State
+				if (c.Health.State == "healthy" || c.Health.State == "degraded") && !c.Health.CheckedAt.IsZero() {
+					healthStr = fmt.Sprintf("%s(%dms)", c.Health.State, c.Health.LatencyMs)
+				}
+			}
+			fmt.Fprintf(a.Stdout, "%-20s %-12s %-6s %-9s %-16s %-24s tools=%d creds=%s\n",
+				c.Name, c.Type, strings.ToUpper(c.Env), state, healthStr, c.Target, c.ToolCount, c.CredentialsStatus)
 		}
 		return nil
 
@@ -300,6 +307,71 @@ func (a *App) cmdConnections(ctx context.Context, args []string) error {
 			msg = res.Error.Message
 		}
 		return errors.New(msg)
+
+	case "health":
+		fs := a.newFlagSet("connections health")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() >= 1 {
+			var out struct {
+				Health     ops.ConnectionHealth   `json:"health"`
+				Connection *ops.ConnectionSummary `json:"connection,omitempty"`
+			}
+			if err := a.callDaemon(ctx, "connections/health", map[string]string{"name": fs.Arg(0)}, &out); err != nil {
+				return err
+			}
+			if *asJSON {
+				return a.writeJSON(out)
+			}
+			name := fs.Arg(0)
+			if out.Connection != nil && out.Connection.Name != "" {
+				name = out.Connection.Name
+			}
+			detail := out.Health.Message
+			if detail == "" && out.Health.ServerVersion != "" {
+				detail = out.Health.ServerVersion
+			}
+			if out.Health.State == "healthy" || out.Health.State == "degraded" {
+				fmt.Fprintf(a.Stdout, "%-20s %-10s %4dms  %s\n", name, out.Health.State, out.Health.LatencyMs, detail)
+			} else {
+				fmt.Fprintf(a.Stdout, "%-20s %-10s         %s\n", name, out.Health.State, detail)
+			}
+			return nil
+		}
+		var out struct {
+			Health      map[string]ops.ConnectionHealth `json:"health"`
+			Connections []ops.ConnectionSummary         `json:"connections"`
+		}
+		if err := a.callDaemon(ctx, "connections/health", nil, &out); err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.writeJSON(out)
+		}
+		if len(out.Connections) == 0 {
+			fmt.Fprintln(a.Stdout, "No connections configured. Run `grai open connect` or `grai scan`.")
+			return nil
+		}
+		for _, c := range out.Connections {
+			h := out.Health[c.ID]
+			if h.State == "" && c.Health != nil {
+				h = *c.Health
+			}
+			detail := h.Message
+			if detail == "" && h.ServerVersion != "" {
+				detail = h.ServerVersion
+			}
+			if h.State == "healthy" || h.State == "degraded" {
+				fmt.Fprintf(a.Stdout, "%-20s %-12s %-5s %-10s %4dms  %s\n",
+					c.Name, c.Type, strings.ToUpper(c.Env), h.State, h.LatencyMs, detail)
+			} else {
+				fmt.Fprintf(a.Stdout, "%-20s %-12s %-5s %-10s         %s\n",
+					c.Name, c.Type, strings.ToUpper(c.Env), h.State, detail)
+			}
+		}
+		return nil
 
 	case "enable", "disable":
 		fs := a.newFlagSet("connections " + sub)

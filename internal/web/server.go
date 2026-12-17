@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -158,6 +159,9 @@ func (s *Server) ApprovalsURL() (string, error) {
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 
+	// Static non-secret vendor integration icons (strictly validated bare filenames from embedded FS)
+	mux.HandleFunc("GET /assets/integrations/{name}", s.handleIntegrationAsset)
+
 	// Entry page routes
 	mux.HandleFunc("GET /t/{ticketId}", s.handleTicketEntry)
 	mux.HandleFunc("GET /console", s.handleConsolePage)
@@ -180,7 +184,9 @@ func (s *Server) routes() http.Handler {
 
 	mux.HandleFunc("GET /api/connections", s.apiGuard(false, s.apiListConnections))
 	mux.HandleFunc("POST /api/connections", s.apiGuard(true, s.apiSaveDirectConnection))
+	mux.HandleFunc("POST /api/connections/health", s.apiGuard(true, s.apiCheckAllConnectionsHealth))
 	mux.HandleFunc("POST /api/connections/test", s.apiGuard(true, s.apiTestDirectConnection))
+	mux.HandleFunc("POST /api/connections/{id}/health", s.apiGuard(true, s.apiCheckConnectionHealth))
 	mux.HandleFunc("POST /api/connections/{id}/test", s.apiGuard(true, s.apiTestConnectionByID))
 	mux.HandleFunc("POST /api/connections/{id}/disable", s.apiGuard(true, s.apiDisableConnection))
 	mux.HandleFunc("POST /api/connections/{id}/enable", s.apiGuard(true, s.apiEnableConnection))
@@ -257,11 +263,12 @@ func (s *Server) handleTicketEntry(w http.ResponseWriter, r *http.Request) {
 
 	default:
 		// connection-form (keep ticket unconsumed so WebCrypto submit consumes it atomically).
-		types, _ := s.engine.ListConnectorTypes("")
+		types, cards := s.engine.ListConnectorTypes("")
 		initial := map[string]any{
 			"ticket":             ticket.ID,
 			"ephemeralPublicKey": s.engine.Vault().WidgetPublicKeyJWK(),
 			"connectors":         types,
+			"cards":              cards,
 		}
 		if ticket.TargetID != "" {
 			initial["preselectType"] = ticket.TargetID
@@ -334,11 +341,12 @@ func (s *Server) handleConnectPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Could not create form ticket.", http.StatusInternalServerError)
 		return
 	}
-	types, _ := s.engine.ListConnectorTypes("")
+	types, cards := s.engine.ListConnectorTypes("")
 	initial := map[string]any{
 		"ticket":             ft.Ticket,
 		"ephemeralPublicKey": ft.EphemeralPublicKey,
 		"connectors":         types,
+		"cards":              cards,
 	}
 	if pt := strings.TrimSpace(r.URL.Query().Get("type")); pt != "" {
 		initial["preselectType"] = pt
@@ -492,13 +500,71 @@ func (s *Server) apiListConnections(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
+func (s *Server) handleIntegrationAsset(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.PathValue("name"))
+	if name == "" || filepath.Base(name) != name || strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") {
+		http.NotFound(w, r)
+		return
+	}
+	mime, data, ok := ui.IntegrationAsset(name)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", mime)
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) apiCheckAllConnectionsHealth(w http.ResponseWriter, r *http.Request) {
+	healthMap := s.engine.CheckAllConnectionsHealth(r.Context())
+	conns, err := s.engine.ListConnections(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"health":      healthMap,
+		"connections": conns,
+	})
+}
+
+func (s *Server) apiCheckConnectionHealth(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	h, err := s.engine.CheckConnectionHealth(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, ops.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	out := map[string]any{"health": h}
+	if det, derr := s.engine.DescribeConnection(r.Context(), id); derr == nil {
+		out["connection"] = det.ConnectionSummary
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 func (s *Server) apiTestConnectionByID(w http.ResponseWriter, r *http.Request) {
-	res, err := s.engine.TestConnection(r.Context(), r.PathValue("id"))
+	id := r.PathValue("id")
+	res, err := s.engine.TestConnection(r.Context(), id)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	raw, _ := json.Marshal(res)
+	var out map[string]any
+	_ = json.Unmarshal(raw, &out)
+	if out == nil {
+		out = map[string]any{}
+	}
+	if det, derr := s.engine.DescribeConnection(r.Context(), id); derr == nil && det.Health != nil {
+		out["health"] = det.Health
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) apiDisableConnection(w http.ResponseWriter, r *http.Request) {

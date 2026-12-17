@@ -442,6 +442,32 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 		}
 		return d.engine.TestConnection(ctx, p.Name)
 
+	case "connections/health":
+		var p struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(params, &p)
+		if strings.TrimSpace(p.Name) != "" {
+			h, err := d.engine.CheckConnectionHealth(ctx, p.Name)
+			if err != nil {
+				return nil, err
+			}
+			out := map[string]any{"health": h}
+			if det, derr := d.engine.DescribeConnection(ctx, p.Name); derr == nil {
+				out["connection"] = det.ConnectionSummary
+			}
+			return out, nil
+		}
+		healthMap := d.engine.CheckAllConnectionsHealth(ctx)
+		conns, err := d.engine.ListConnections(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"health":      healthMap,
+			"connections": conns,
+		}, nil
+
 	case "connections/enable":
 		var p struct {
 			Name   string `json:"name"`

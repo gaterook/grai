@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/cookiejar"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -227,5 +229,169 @@ func TestLoopbackServerAuthCSRFTicketsAndWebCryptoSave(t *testing.T) {
 	}
 	if !strings.Contains(string(apBodyBytes), `"pendingQueue"`) || !strings.Contains(string(apBodyBytes), `"action-banner"`) {
 		t.Fatalf("expected /t/approval to include pendingQueue and action-banner")
+	}
+}
+
+func TestIntegrationIconsAndHealthEndpoints(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	eng, err := ops.Open(ops.Config{HomeDir: t.TempDir(), DisableSandbox: true})
+	if err != nil {
+		t.Fatalf("ops.Open: %v", err)
+	}
+	defer eng.Close(ctx)
+
+	srv, err := New(eng)
+	if err != nil {
+		t.Fatalf("web.New: %v", err)
+	}
+	defer srv.Close(ctx)
+
+	baseURL, err := srv.EnsureStarted()
+	if err != nil {
+		t.Fatalf("EnsureStarted: %v", err)
+	}
+
+	// 1. Static vendor icon endpoint returns 200 with SVG content type & public cache header without requiring cookie.
+	iconResp, err := http.Get(baseURL + "/assets/integrations/mongodb.svg")
+	if err != nil {
+		t.Fatalf("GET mongodb.svg: %v", err)
+	}
+	iconBytes, _ := io.ReadAll(iconResp.Body)
+	iconResp.Body.Close()
+	if iconResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for mongodb.svg, got %d", iconResp.StatusCode)
+	}
+	if !strings.Contains(iconResp.Header.Get("Content-Type"), "image/svg+xml") {
+		t.Fatalf("expected image/svg+xml, got %q", iconResp.Header.Get("Content-Type"))
+	}
+	if !strings.Contains(iconResp.Header.Get("Cache-Control"), "max-age=86400") {
+		t.Fatalf("expected cache-control max-age=86400, got %q", iconResp.Header.Get("Cache-Control"))
+	}
+	if len(iconBytes) == 0 || !strings.Contains(string(iconBytes), "<svg") {
+		t.Fatalf("expected SVG body for mongodb.svg")
+	}
+
+	// 2. Path traversal and non-image files are rejected with 404.
+	for _, badPath := range []string{
+		"/assets/integrations/..%2Fgw-kit.css",
+		"/assets/integrations/..%2F..%2Fetc%2Fpasswd",
+		"/assets/integrations/SOURCES.md",
+		"/assets/integrations/nonexistent.svg",
+	} {
+		badResp, err := http.Get(baseURL + badPath)
+		if err != nil {
+			t.Fatalf("GET %s: %v", badPath, err)
+		}
+		badResp.Body.Close()
+		if badResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 for %s, got %d", badPath, badResp.StatusCode)
+		}
+	}
+
+	// 3. Authenticate a loopback browser client.
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	consoleURL, err := srv.ConsoleURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cResp, err := client.Get(consoleURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cResp.Body.Close()
+	if cResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on console URL, got %d", cResp.StatusCode)
+	}
+
+	// 4. Create a live SQLite connection and an unreachable MCP connection.
+	dbPath := filepath.Join(t.TempDir(), "web-health.sqlite")
+	if err := os.WriteFile(dbPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d1, err := eng.CreateDraft(ctx, ops.CreateDraftRequest{
+		Name:   "web-sqlite",
+		Type:   "sqlite",
+		Env:    "dev",
+		Config: map[string]any{"connection": map[string]any{"file": dbPath}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, err := eng.CommitDraft(ctx, ops.CommitDraftRequest{DraftID: d1.ID, DirectHuman: true, Actor: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	d2, err := eng.CreateDraft(ctx, ops.CreateDraftRequest{
+		Name: "web-dead-mcp",
+		Type: "mcp-server",
+		Env:  "dev",
+		Config: map[string]any{
+			"connection": map[string]any{"transport": "streamable-http", "url": "http://127.0.0.1:1/mcp"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := eng.CommitDraft(ctx, ops.CommitDraftRequest{DraftID: d2.ID, DirectHuman: true, Actor: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. POST /api/connections/health checks all connections and returns health map + enriched connections list.
+	reqAll, _ := http.NewRequest(http.MethodPost, baseURL+"/api/connections/health", bytes.NewReader([]byte(`{}`)))
+	reqAll.Header.Set("Content-Type", "application/json")
+	reqAll.Header.Set(csrfHeaderName, srv.csrfToken)
+	allResp, err := client.Do(reqAll)
+	if err != nil {
+		t.Fatalf("POST /api/connections/health: %v", err)
+	}
+	allBody, _ := io.ReadAll(allResp.Body)
+	allResp.Body.Close()
+	if allResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/connections/health, got %d: %s", allResp.StatusCode, string(allBody))
+	}
+	var allDoc struct {
+		Health      map[string]ops.ConnectionHealth `json:"health"`
+		Connections []ops.ConnectionSummary         `json:"connections"`
+	}
+	if err := json.Unmarshal(allBody, &allDoc); err != nil {
+		t.Fatalf("decode /api/connections/health: %v", err)
+	}
+	if len(allDoc.Connections) != 2 {
+		t.Fatalf("expected 2 connections, got %d", len(allDoc.Connections))
+	}
+	if h2, ok := allDoc.Health[c2.Connection.ID]; !ok || h2.State != "unhealthy" {
+		t.Fatalf("expected web-dead-mcp unhealthy, got %+v", h2)
+	}
+
+	// 6. POST /api/connections/{id}/health checks single connection cleanly.
+	reqOne, _ := http.NewRequest(http.MethodPost, baseURL+"/api/connections/"+c1.Connection.ID+"/health", bytes.NewReader([]byte(`{}`)))
+	reqOne.Header.Set("Content-Type", "application/json")
+	reqOne.Header.Set(csrfHeaderName, srv.csrfToken)
+	oneResp, err := client.Do(reqOne)
+	if err != nil {
+		t.Fatalf("POST /api/connections/{id}/health: %v", err)
+	}
+	oneBody, _ := io.ReadAll(oneResp.Body)
+	oneResp.Body.Close()
+	if oneResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/connections/{id}/health, got %d: %s", oneResp.StatusCode, string(oneBody))
+	}
+	var oneDoc struct {
+		Health     ops.ConnectionHealth  `json:"health"`
+		Connection ops.ConnectionSummary `json:"connection"`
+	}
+	if err := json.Unmarshal(oneBody, &oneDoc); err != nil {
+		t.Fatalf("decode single health response: %v", err)
+	}
+	if oneDoc.Connection.IconURL != "/assets/integrations/sqlite.svg" {
+		t.Fatalf("expected sqlite iconUrl, got %q", oneDoc.Connection.IconURL)
+	}
+	if eng.Runtime().PluginHostJar != "" && oneDoc.Health.State != "healthy" {
+		t.Fatalf("expected live SQLite healthy, got %+v", oneDoc.Health)
 	}
 }

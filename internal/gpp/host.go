@@ -612,10 +612,11 @@ type HostManager struct {
 	cfg      HostManagerConfig
 	registry *SecretCallbackRegistry
 
-	mu      sync.Mutex
-	hosts   map[string]*HostProcess
-	stopCh  chan struct{}
-	stopped bool
+	mu       sync.Mutex
+	hosts    map[string]*HostProcess
+	starting map[string]chan struct{}
+	stopCh   chan struct{}
+	stopped  bool
 }
 
 // NewHostManager creates a HostManager with an optional idle shutdown reaper.
@@ -636,6 +637,7 @@ func NewHostManager(cfg HostManagerConfig, registry *SecretCallbackRegistry) *Ho
 		cfg:      cfg,
 		registry: registry,
 		hosts:    make(map[string]*HostProcess),
+		starting: make(map[string]chan struct{}),
 		stopCh:   make(chan struct{}),
 	}
 	if cfg.IdleTimeout > 0 {
@@ -662,35 +664,56 @@ func (m *HostManager) RunningHostIDs() []string {
 }
 
 // GetOrStart returns a running HostProcess for spec, lazily launching it if needed.
+// Concurrent callers targeting the same module spec.ID share one startup instead of racing.
 func (m *HostManager) GetOrStart(ctx context.Context, spec HostSpec) (*HostProcess, error) {
-	m.mu.Lock()
-	if existing, ok := m.hosts[spec.ID]; ok && existing.Alive() && existing.Spec.Generation() == spec.Generation() && coversPaths(existing.Spec.ReadWritePaths, spec.ReadWritePaths) {
-		existing.lastUsedAt = time.Now()
+	for {
+		m.mu.Lock()
+		if m.stopped {
+			m.mu.Unlock()
+			return nil, errors.New("gpp: host manager stopped")
+		}
+		if existing, ok := m.hosts[spec.ID]; ok && existing.Alive() && existing.Spec.Generation() == spec.Generation() && coversPaths(existing.Spec.ReadWritePaths, spec.ReadWritePaths) {
+			existing.lastUsedAt = time.Now()
+			m.mu.Unlock()
+			return existing, nil
+		}
+		if waitCh, busy := m.starting[spec.ID]; busy {
+			m.mu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if existing, ok := m.hosts[spec.ID]; ok && len(existing.Spec.ReadWritePaths) > 0 {
+			spec.ReadWritePaths = unionPaths(existing.Spec.ReadWritePaths, spec.ReadWritePaths)
+		}
+		waitCh := make(chan struct{})
+		m.starting[spec.ID] = waitCh
 		m.mu.Unlock()
-		return existing, nil
-	}
-	if existing, ok := m.hosts[spec.ID]; ok && len(existing.Spec.ReadWritePaths) > 0 {
-		spec.ReadWritePaths = unionPaths(existing.Spec.ReadWritePaths, spec.ReadWritePaths)
-	}
-	m.mu.Unlock()
 
-	host, err := m.startHost(ctx, spec)
-	if err != nil {
-		return nil, err
-	}
+		host, err := m.startHost(ctx, spec)
 
-	m.mu.Lock()
-	if m.stopped {
+		m.mu.Lock()
+		delete(m.starting, spec.ID)
+		close(waitCh)
+		if err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		if m.stopped {
+			m.mu.Unlock()
+			_ = host.Stop(context.Background())
+			return nil, errors.New("gpp: host manager stopped")
+		}
+		if prev, ok := m.hosts[spec.ID]; ok && prev != host {
+			go func(old *HostProcess) { _ = old.Stop(context.Background()) }(prev)
+		}
+		m.hosts[spec.ID] = host
 		m.mu.Unlock()
-		_ = host.Stop(context.Background())
-		return nil, errors.New("gpp: host manager stopped")
+		return host, nil
 	}
-	if prev, ok := m.hosts[spec.ID]; ok && prev != host {
-		go func(old *HostProcess) { _ = old.Stop(context.Background()) }(prev)
-	}
-	m.hosts[spec.ID] = host
-	m.mu.Unlock()
-	return host, nil
 }
 
 // ShutdownAll gracefully shuts down all running plugin hosts and stops the idle reaper.

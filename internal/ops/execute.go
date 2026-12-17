@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gaterook/grai/internal/approval"
@@ -148,51 +149,286 @@ func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionCon
 	return res, nil
 }
 
-// HealthCheckConnection runs connector/health on a JVM connection (or extmcp test).
-func (e *Engine) HealthCheckConnection(ctx context.Context, idOrName string) (gpp.HealthResult, error) {
+const (
+	healthCheckTimeout     = 8 * time.Second
+	healthHostStartTimeout = 20 * time.Second
+	healthCheckConcurrency = 4
+)
+
+func normalizeHealthState(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "healthy", "ok", "up":
+		return "healthy"
+	case "degraded", "slow", "warn", "warning":
+		return "degraded"
+	case "unhealthy", "unreachable", "down", "error", "failed":
+		return "unhealthy"
+	case "disabled":
+		return "disabled"
+	default:
+		return "unknown"
+	}
+}
+
+func isHealthUnsupportedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var rpcErr *gpp.RPCError
+	if errors.As(err, &rpcErr) && rpcErr.Code == gpp.ErrCodeMethodNotFound {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "method not found") ||
+		strings.Contains(lower, "not supported") ||
+		strings.Contains(lower, "unsupported")
+}
+
+func (e *Engine) healthFromTestResult(res gpp.TestResult, taint *mask.Taint) ConnectionHealth {
+	now := e.store.Now().UTC()
+	if res.OK {
+		return ConnectionHealth{
+			State:         "healthy",
+			LatencyMs:     res.LatencyMs,
+			ServerVersion: strings.TrimSpace(res.ServerVersion),
+			CheckedAt:     now,
+		}
+	}
+	msg := "connection check failed"
+	if res.Error != nil && strings.TrimSpace(res.Error.Message) != "" {
+		msg = res.Error.Message
+	}
+	msg = strings.TrimSpace(e.masker.Text(msg, taint, mask.SecretsOnly).Text)
+	return ConnectionHealth{
+		State:         "unhealthy",
+		LatencyMs:     res.LatencyMs,
+		ServerVersion: strings.TrimSpace(res.ServerVersion),
+		Message:       msg,
+		CheckedAt:     now,
+	}
+}
+
+// CheckConnectionHealth probes a single connection (disabled, mcp-server, or JVM GPP connector/health
+// with transparent fallback to connector/test), masks all messages/errors, caches the result, and returns it.
+func (e *Engine) CheckConnectionHealth(ctx context.Context, idOrName string) (ConnectionHealth, error) {
 	conn, err := e.resolveConnection(ctx, idOrName)
 	if err != nil {
-		return gpp.HealthResult{}, err
+		return ConnectionHealth{}, err
 	}
-	if conn.Type == "mcp-server" {
-		tr, err := e.TestConnection(ctx, conn.ID)
-		if err != nil {
-			return gpp.HealthResult{State: "unhealthy", Message: err.Error()}, nil
+	if !conn.Enabled {
+		h := ConnectionHealth{
+			State:     "disabled",
+			CheckedAt: e.store.Now().UTC(),
 		}
-		if tr.OK {
-			return gpp.HealthResult{State: "healthy", LatencyMs: tr.LatencyMs}, nil
-		}
-		msg := "unreachable"
-		if tr.Error != nil {
-			msg = tr.Error.Message
-		}
-		return gpp.HealthResult{State: "unhealthy", LatencyMs: tr.LatencyMs, Message: msg}, nil
+		e.setConnectionHealth(conn.ID, h)
+		return h, nil
 	}
-	mod, hp, err := e.getJVMHostForType(ctx, conn.Type)
-	if err != nil {
-		return gpp.HealthResult{State: "unknown", Message: err.Error()}, nil
-	}
+
 	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
 	callTaint := newConnectionCallTaint(conn.Name, conn.Type, conn.ConfigJSON)
 	defer callTaint.Clear()
+	maskMsg := func(s string) string {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return ""
+		}
+		return strings.TrimSpace(e.masker.Text(s, callTaint.taint, mask.SecretsOnly).Text)
+	}
+
+	if conn.Type == "mcp-server" {
+		hctx, cancel := context.WithTimeout(ctx, healthCheckTimeout)
+		defer cancel()
+
+		cfg, err := parseExtMCPConfig(conn.Name, conn.ConfigJSON, fields)
+		if err != nil {
+			h := ConnectionHealth{
+				State:     "unhealthy",
+				Message:   maskMsg(err.Error()),
+				CheckedAt: e.store.Now().UTC(),
+			}
+			e.setConnectionHealth(conn.ID, h)
+			return h, nil
+		}
+		provider := &connSecretProvider{store: e.store, connID: conn.ID}
+		secRes := extmcp.SecretResolverFunc(func(ctx context.Context, field string) ([]byte, error) {
+			s, err := provider.GetSecret(ctx, conn.ID, normalizePointer(field))
+			if err != nil {
+				return nil, err
+			}
+			callTaint.AddBytes(s.Text)
+			learnConnectionSecret(conn.Name, conn.Type, conn.ConfigJSON, s.Text)
+			return s.Text, nil
+		})
+		cl, err := extmcp.NewClient(cfg, secRes)
+		if err != nil {
+			h := ConnectionHealth{
+				State:     "unhealthy",
+				Message:   maskMsg(err.Error()),
+				CheckedAt: e.store.Now().UTC(),
+			}
+			e.setConnectionHealth(conn.ID, h)
+			return h, nil
+		}
+		defer cl.Close()
+		tr := cl.TestConnection(hctx)
+		h := e.healthFromTestResult(tr, callTaint.taint)
+		e.setConnectionHealth(conn.ID, h)
+		return h, nil
+	}
+
+	connCfg, _ := gpp.ConnectionConfig{
+		ID:           conn.ID,
+		Name:         conn.Name,
+		Type:         conn.Type,
+		Env:          gpp.ParseEnv(conn.Env),
+		Version:      conn.ConfigVersion,
+		Config:       conn.ConfigJSON,
+		SecretFields: fields,
+	}.WithComputedHash()
+
+	startCtx, startCancel := context.WithTimeout(ctx, healthHostStartTimeout)
+	mod, hp, err := e.getJVMHostForType(startCtx, conn.Type, localDBWriteDirs(connCfg, e.homeDir)...)
+	startCancel()
+	if err != nil {
+		h := ConnectionHealth{
+			State:     "unhealthy",
+			Message:   maskMsg(err.Error()),
+			CheckedAt: e.store.Now().UTC(),
+		}
+		e.setConnectionHealth(conn.ID, h)
+		return h, nil
+	}
+
 	callID, _ := randomPrefixedID("hlth_")
 	permit, err := e.hosts.Registry().Open(
 		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
 		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "health"), true,
 	)
 	if err != nil {
-		return gpp.HealthResult{}, err
+		h := ConnectionHealth{
+			State:     "unhealthy",
+			Message:   maskMsg(err.Error()),
+			CheckedAt: e.store.Now().UTC(),
+		}
+		e.setConnectionHealth(conn.ID, h)
+		return h, nil
 	}
 	defer permit.Close()
 
-	cfg, _ := gpp.ConnectionConfig{
-		ID: conn.ID, Name: conn.Name, Type: conn.Type, Env: gpp.ParseEnv(conn.Env),
-		Version: conn.ConfigVersion, Config: conn.ConfigJSON, SecretFields: fields,
-	}.WithComputedHash()
-	return hp.Health(ctx, gpp.TestParams{
-		Generation: mod.Generation, CallID: callID, CallToken: permit.Token(),
-		Connection: cfg, TimeoutMs: 10000, Egress: e.egressGrantFor(cfg),
-	})
+	lim := policy.LimitsFrom(policy.DefaultSchemas().DefaultsFor(connCfg.Env), connCfg.Env, policy.DefaultSchemas().SectionOf(connCfg.Type))
+	params := gpp.TestParams{
+		Generation: mod.Generation,
+		CallID:     callID,
+		CallToken:  permit.Token(),
+		Connection: connCfg,
+		TimeoutMs:  int64(healthCheckTimeout / time.Millisecond),
+		Limits:     lim,
+		Egress:     e.egressGrantFor(connCfg),
+	}
+
+	healthCtx, cancelHealth := context.WithTimeout(ctx, healthCheckTimeout)
+	start := time.Now()
+	hr, err := hp.Health(healthCtx, params)
+	elapsedMs := time.Since(start).Milliseconds()
+	cancelHealth()
+
+	var result ConnectionHealth
+	if err != nil && isHealthUnsupportedErr(err) {
+		fbCtx, cancelFB := context.WithTimeout(ctx, healthCheckTimeout)
+		tr, terr := hp.Test(fbCtx, params)
+		cancelFB()
+		if terr != nil {
+			result = ConnectionHealth{
+				State:     "unhealthy",
+				LatencyMs: time.Since(start).Milliseconds(),
+				Message:   maskMsg(terr.Error()),
+				CheckedAt: e.store.Now().UTC(),
+			}
+		} else {
+			result = e.healthFromTestResult(tr, callTaint.taint)
+		}
+	} else if err != nil {
+		result = ConnectionHealth{
+			State:     "unhealthy",
+			LatencyMs: elapsedMs,
+			Message:   maskMsg(err.Error()),
+			CheckedAt: e.store.Now().UTC(),
+		}
+	} else {
+		state := normalizeHealthState(hr.State)
+		lat := hr.LatencyMs
+		if lat < 0 {
+			lat = elapsedMs
+		}
+		result = ConnectionHealth{
+			State:     state,
+			LatencyMs: lat,
+			Message:   maskMsg(hr.Message),
+			CheckedAt: e.store.Now().UTC(),
+		}
+		if prev, ok := e.getConnectionHealth(conn.ID); ok && prev.ServerVersion != "" && result.ServerVersion == "" && (state == "healthy" || state == "degraded") {
+			result.ServerVersion = prev.ServerVersion
+		}
+	}
+
+	e.setConnectionHealth(conn.ID, result)
+	return result, nil
+}
+
+// CheckAllConnectionsHealth checks all configured connections concurrently with bounded
+// concurrency so one slow or unreachable host never blocks the others.
+func (e *Engine) CheckAllConnectionsHealth(ctx context.Context) map[string]ConnectionHealth {
+	conns, err := e.store.ListConnections(ctx)
+	if err != nil || len(conns) == 0 {
+		return map[string]ConnectionHealth{}
+	}
+
+	results := make(map[string]ConnectionHealth, len(conns))
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		sem = make(chan struct{}, healthCheckConcurrency)
+	)
+
+	for _, c := range conns {
+		wg.Add(1)
+		go func(conn store.Connection) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			h, herr := e.CheckConnectionHealth(ctx, conn.ID)
+			if herr != nil {
+				h = ConnectionHealth{
+					State:     "unhealthy",
+					Message:   strings.TrimSpace(e.masker.Text(herr.Error(), nil, mask.SecretsOnly).Text),
+					CheckedAt: e.store.Now().UTC(),
+				}
+			}
+			mu.Lock()
+			results[conn.ID] = h
+			mu.Unlock()
+		}(c)
+	}
+
+	wg.Wait()
+	return results
+}
+
+// HealthCheckConnection runs connector/health on a JVM connection (or extmcp test) and updates the health cache.
+func (e *Engine) HealthCheckConnection(ctx context.Context, idOrName string) (gpp.HealthResult, error) {
+	h, err := e.CheckConnectionHealth(ctx, idOrName)
+	if err != nil {
+		return gpp.HealthResult{}, err
+	}
+	return gpp.HealthResult{
+		State:     h.State,
+		LatencyMs: h.LatencyMs,
+		Message:   h.Message,
+	}, nil
 }
 
 // DiscoverDatabases invokes connector/discoverDatabases for a SQL/database connection.
