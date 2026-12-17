@@ -1,0 +1,259 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/gaterook/grai/internal/audit"
+	"github.com/gaterook/grai/internal/vault"
+)
+
+func TestStoreInitPermissionsWALAndDefaultEndpoint(t *testing.T) {
+	home := t.TempDir()
+	v, err := vault.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	st, err := Open(home, v)
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer st.Close()
+
+	// Check 0600 permissions on grai.db.
+	fi, err := os.Stat(filepath.Join(home, "grai.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+		t.Fatalf("grai.db perm = %04o, want 0600", fi.Mode().Perm())
+	}
+
+	// Check WAL journal mode.
+	var mode string
+	if err := st.DB().QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if mode != "wal" {
+		t.Fatalf("journal_mode = %q, want wal", mode)
+	}
+
+	// Default DEV endpoint auto-created & MAC verified.
+	ep, err := st.GetEndpointBySlug(context.Background(), DefaultEndpointSlug)
+	if err != nil {
+		t.Fatalf("default endpoint missing: %v", err)
+	}
+	if ep.Env != "dev" || !ep.Enabled || ep.ReadOnly || !VerifyEndpoint(v, ep) {
+		t.Fatalf("unexpected default endpoint: %+v", ep)
+	}
+}
+
+func TestKeyringRollbackDetection(t *testing.T) {
+	home := t.TempDir()
+	v1, err := vault.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(home, v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	v1.Close()
+
+	// Replace vault with a brand-new key (simulating rollback or foreign master.key).
+	vOther, err := vault.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vOther.Close()
+
+	if _, err := Open(home, vOther); !errors.Is(err, ErrKeyringRollback) {
+		t.Fatalf("expected ErrKeyringRollback, got %v", err)
+	}
+}
+
+func TestConnectionsSecretsPairsGrantsTicketsDrafts(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	v, err := vault.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	now := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
+	st, err := openWithClock(home, v, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Connection CRUD + version bump + MAC verification.
+	conn := Connection{
+		ID:         "cn_1",
+		Name:       "orders-db",
+		Type:       "postgres",
+		Env:        "dev",
+		ConfigJSON: json.RawMessage(`{"host":"localhost","port":5432}`),
+		Enabled:    true,
+	}
+	if err := st.CreateConnection(ctx, &conn); err != nil {
+		t.Fatal(err)
+	}
+	gotConn, err := st.GetConnection(ctx, "cn_1")
+	if err != nil || !VerifyConnection(v, gotConn) || gotConn.ConfigVersion != 1 {
+		t.Fatalf("GetConnection failed: %+v err=%v", gotConn, err)
+	}
+	gotConn.ConfigJSON = json.RawMessage(`{"host":"db.internal","port":5432}`)
+	if err := st.UpdateConnection(ctx, &gotConn); err != nil {
+		t.Fatal(err)
+	}
+	gotConn2, _ := st.GetConnection(ctx, "cn_1")
+	if gotConn2.ConfigVersion != 2 || !VerifyConnection(v, gotConn2) {
+		t.Fatalf("updated connection invalid: %+v", gotConn2)
+	}
+
+	// Secret encryption round-trip + rotation version bump.
+	meta1, err := st.PutSecret(ctx, "cn_1", "/password", []byte("pw-v1"), "local", nil)
+	if err != nil || meta1.Version != 1 {
+		t.Fatalf("PutSecret v1 failed: %+v err=%v", meta1, err)
+	}
+	pt1, _, err := st.GetSecret(ctx, "cn_1", "/password")
+	if err != nil || string(pt1) != "pw-v1" {
+		t.Fatalf("GetSecret v1 failed: %q err=%v", pt1, err)
+	}
+	meta2, err := st.PutSecret(ctx, "cn_1", "/password", []byte("pw-v2"), "local", nil)
+	if err != nil || meta2.Version != 2 {
+		t.Fatalf("PutSecret v2 failed: %+v err=%v", meta2, err)
+	}
+	pt2, _, _ := st.GetSecret(ctx, "cn_1", "/password")
+	if string(pt2) != "pw-v2" {
+		t.Fatalf("GetSecret v2 = %q, want pw-v2", pt2)
+	}
+
+	// Tool pair upsert + MAC verify.
+	tp := ToolPair{
+		EndpointID:     DefaultEndpointID,
+		ConnectionID:   "cn_1",
+		ToolName:       "sql_query",
+		Mode:           "READ_ONLY",
+		DefinitionHash: "abc123",
+	}
+	if err := st.UpsertToolPair(ctx, &tp); err != nil {
+		t.Fatal(err)
+	}
+	gotTP, err := st.GetToolPair(ctx, DefaultEndpointID, "cn_1", "sql_query")
+	if err != nil || !VerifyToolPair(v, gotTP) {
+		t.Fatalf("GetToolPair failed: %+v err=%v", gotTP, err)
+	}
+
+	// Client grant + revoke.
+	grant := ClientGrant{ID: "gr_1", ClientName: "claude-desktop", EndpointID: DefaultEndpointID}
+	if err := st.CreateClientGrant(ctx, &grant); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RevokeClientGrant(ctx, "gr_1"); err != nil {
+		t.Fatal(err)
+	}
+	gotGrant, _ := st.GetClientGrant(ctx, "gr_1")
+	if gotGrant.Status != "revoked" || gotGrant.RevokedAt == nil {
+		t.Fatalf("revoke failed: %+v", gotGrant)
+	}
+
+	// One-time form ticket consumption.
+	tkt := FormTicket{
+		ID:        "tkt_1",
+		ClientID:  "gr_1",
+		Kind:      "secret_import",
+		TargetID:  "cn_1",
+		Field:     "/password",
+		ExpiresAt: now.Add(5 * time.Minute).UnixMilli(),
+	}
+	if err := st.CreateFormTicket(ctx, &tkt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ConsumeFormTicket(ctx, "tkt_1"); err != nil {
+		t.Fatalf("first consume failed: %v", err)
+	}
+	if _, err := st.ConsumeFormTicket(ctx, "tkt_1"); !errors.Is(err, ErrTicketInvalid) {
+		t.Fatalf("second consume should fail with ErrTicketInvalid, got %v", err)
+	}
+
+	// Connection drafts.
+	draft := ConnectionDraft{
+		ID:               "dr_1",
+		Name:             "staging-pg",
+		Type:             "postgres",
+		Env:              "stage",
+		ConfigJSON:       json.RawMessage(`{"host":"stage.internal"}`),
+		SecretFieldsJSON: json.RawMessage(`["/password"]`),
+		ExpiresAt:        now.Add(15 * time.Minute).UnixMilli(),
+	}
+	if err := st.CreateConnectionDraft(ctx, &draft); err != nil {
+		t.Fatal(err)
+	}
+	gotDraft, err := st.GetConnectionDraft(ctx, "dr_1")
+	if err != nil || gotDraft.Name != "staging-pg" {
+		t.Fatalf("GetConnectionDraft failed: %+v err=%v", gotDraft, err)
+	}
+}
+
+func TestAuditAppendOnlyTriggersAndChainVerification(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	v, err := vault.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	st, err := Open(home, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.AppendToolCall(ctx, &audit.ToolCallRow{
+		CallID:         "tc_1",
+		Phase:          "received",
+		EndpointSlug:   "default",
+		ToolName:       "sql_query",
+		ConnectionName: "orders",
+		Env:            "dev",
+		Decision:       "allowed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendSetupChange(ctx, &audit.SetupChangeRow{
+		What:    "connection",
+		Subject: "orders",
+		ByActor: "local",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateAuditHeadAnchor(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := st.VerifyAuditChain(ctx)
+	if err != nil || !rep.OK || !rep.AnchorValid {
+		t.Fatalf("VerifyAuditChain failed: rep=%+v err=%v", rep, err)
+	}
+
+	// Append-only triggers MUST block UPDATE and DELETE!
+	if _, err := st.DB().Exec(`UPDATE audit_tool_calls SET decision='denied' WHERE id=1`); err == nil {
+		t.Fatal("UPDATE on audit_tool_calls should have been rejected by trigger")
+	}
+	if _, err := st.DB().Exec(`DELETE FROM audit_setup_changes WHERE id=1`); err == nil {
+		t.Fatal("DELETE on audit_setup_changes should have been rejected by trigger")
+	}
+}

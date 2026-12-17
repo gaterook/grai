@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "description": "GateRook Masker 6-stage redaction conformance vectors",
+  "textCases": [
+    {"name": "aws-access-key-id", "input": "key AKIAIOSFODNN7EXAMPLE in use", "expected": "key ‹masked› in use", "rule": "aws-access-key-id"},
+    {"name": "aws-secret-key", "input": "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "expected": "aws_secret_access_key = ‹masked›", "rule": "aws-secret-key"},
+    {"name": "jwt", "input": "id eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U ok", "expected": "id ‹masked› ok", "rule": "jwt"},
+    {"name": "gateway-token", "input": "token gwt_K9xPq2LmA7vT4nR8sW1yZ3bC6dF0hJ5kE9gU2iO4pXq here", "expected": "token ‹masked› here", "rule": "gateway-token"},
+    {"name": "github", "input": "{{GH_PAT_PREFIX}}aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789 pushed", "expected": "‹masked› pushed", "rule": "github"},
+    {"name": "slack", "input": "{{SLACK_BOT_PREFIX}}1234567890-0987654321-AbCdEfGhIjKl sent", "expected": "‹masked› sent", "rule": "slack"},
+    {"name": "google-api-key", "input": "key={{GOOGLE_API_KEY_PREFIX}}SyA1234567890abcdefghijklmnopqrstuv;", "expected": "key=‹masked›;", "rule": "google-api-key"},
+    {"name": "gcp-oauth", "input": "{{GCP_OAUTH_PREFIX}}a0AfH6SMBx3Ld9kXa7mQ2-pRt8vWz_1234567890", "expected": "‹masked›", "rule": "gcp-oauth"},
+    {"name": "vault-token", "input": "X-Vault-Token: {{VAULT_TOKEN_PREFIX}}CAESIJ1x2y3z4a5b6c7d8e9f0gHhIiJjKk", "expected": "X-Vault-Token: ‹masked›", "rule": "vault-token"},
+    {"name": "stripe", "input": "stripe {{STRIPE_LIVE_PREFIX}}aaaaaaaaaaaaaaaaaaaaaaaa charge", "expected": "stripe ‹masked› charge", "rule": "stripe"},
+    {"name": "bearer-token", "input": "Authorization: Bearer abcdefghij0123456789KLMNOP", "expected": "Authorization: Bearer ‹masked›", "rule": "bearer-token"},
+    {"name": "basic-auth", "input": "Authorization: Basic dXNlcjpwYXNzd29yZA==", "expected": "Authorization: Basic ‹masked›", "rule": "basic-auth"},
+    {"name": "url-credentials", "input": "postgres://app:s3cr3t-pw@db.dev.internal:5432/app", "expected": "postgres://app:‹masked›@db.dev.internal:5432/app", "rule": "url-credentials"},
+    {"name": "kv-password-quoted", "input": "passwd: \"correct horse battery staple\" user=bob", "expected": "passwd: \"‹masked›\" user=bob", "rule": "kv-password"},
+    {"name": "xml-password-attrs", "input": "<wsse:Password Type=\"t\">hunter2-prod-db</wsse:Password>", "expected": "<wsse:Password Type=\"t\">‹masked›</wsse:Password>", "rule": "xml-password"},
+    {"name": "cli-password-dual", "input": "mysql --password first-pw-1 -psecond-pw-2 app", "expected": "mysql --password ‹masked› -p‹masked› app", "rule": "cli-password"},
+    {"name": "sql-password", "input": "ALTER ROLE app PASSWORD 'n3w-p@ss''word'", "expected": "ALTER ROLE app PASSWORD ‹masked›", "rule": "sql-password"},
+    {"name": "entropy-random-token", "input": "session Zx8Qp3Lr7Vt2Wn9Ks4Jd6Hf1Bg5Mc0Ya8Ue issued", "expected": "session ‹masked› issued", "rule": "entropy"},
+    {"name": "gateway-handle-exempt", "input": "lc1.eyJ2IjoxLCJjIjoiYXBwLWxvZ3MiLCJxIjoiYWJjZGVmMDEiLCJ0IjoxNzI5NjAwMDAwMDAwMDAwMDAwfQ.mU1uY2tZq3Lp0s9x", "expected": "lc1.eyJ2IjoxLCJjIjoiYXBwLWxvZ3MiLCJxIjoiYWJjZGVmMDEiLCJ0IjoxNzI5NjAwMDAwMDAwMDAwMDAwfQ.mU1uY2tZq3Lp0s9x"},
+    {"name": "taint-encodings", "taint": ["Tr0ub@dor!x"], "input": "raw=Tr0ub@dor!x rfc=Tr0ub%40dor%21x uri=Tr0ub%40dor!x rev=x!rod@bu0rT", "expected": "raw=‹masked› rfc=‹masked› uri=‹masked› rev=‹masked›"},
+    {"name": "taint-cut-prefix", "taint": ["Sup3r$ecretP@ss!"], "input": "xxSup3r$ecretP…‹truncated 18 chars›", "expected": "xx‹masked›…‹truncated 18 chars›"},
+    {"name": "pii-prod-all", "pii": ["email", "phone", "card", "iban"], "input": "mail ann.lee@example.com, call +49 30 1234 5678, card 4111 1111 1111 1111, iban DE89 3704 0044 0532 0130 00, id 1729600000000", "expected": "mail ‹masked›, call ‹masked›, card ‹masked›, iban ‹masked›, id 1729600000000"}
+  ],
+  "treeCases": [
+    {
+      "name": "sensitive-keys-and-policy-fields-and-opaque-cursors",
+      "fields": ["orders.customer_email"],
+      "input": {
+        "user": "bob",
+        "password": "hunter2",
+        "DB_PASS": "secret123",
+        "credentials": {"user": "app", "password": "pw-123"},
+        "nextPageToken": "CgwIxZ3Lr7Vt2Wn9Ks4Jd6Hf1Bg5Mc0Ya8UeQ2",
+        "orders": [{"customer_email": "a@b.example", "id": 1}]
+      },
+      "expected": {
+        "user": "bob",
+        "password": "‹masked›",
+        "DB_PASS": "‹masked›",
+        "credentials": {"user": "app", "password": "‹masked›"},
+        "nextPageToken": "CgwIxZ3Lr7Vt2Wn9Ks4Jd6Hf1Bg5Mc0Ya8UeQ2",
+        "orders": [{"customer_email": "‹masked›", "id": 1}]
+      }
+    }
+  ],
+  "binaryCases": [
+    {
+      "name": "withhold-binary-carrying-tainted-secret",
+      "taint": "pw-binary-secret-0123",
+      "plainBytesText": "xyPNG:pw-binary-secret-0123:END",
+      "mimeType": "image/png",
+      "expectedWithheld": true,
+      "expectedText": "[image image/png withheld by GateRook: it carried a secret]"
+    },
+    {
+      "name": "keep-clean-binary",
+      "taint": "pw-binary-secret-0123",
+      "plainBytesText": "PNG:harmless-image-bytes",
+      "mimeType": "image/png",
+      "expectedWithheld": false
+    }
+  ]
+}

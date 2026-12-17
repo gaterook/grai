@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "description": "GateRook ResultLimiter conformance vectors",
+  "tableCases": [
+    {
+      "name": "small-table-exact-render",
+      "rows": 3,
+      "cellChars": 6,
+      "maxRows": 1000,
+      "maxResponseBytes": 524288,
+      "elapsedMs": 38,
+      "expectedRowCount": 3,
+      "expectedTruncated": false,
+      "expectedReason": "",
+      "expectedTextPrefix": "3 rows · 38 ms\nid  status\n0   xxxxxx"
+    },
+    {
+      "name": "row-limit-trim",
+      "rows": 150,
+      "cellChars": 10,
+      "maxRows": 100,
+      "maxResponseBytes": 524288,
+      "elapsedMs": 5,
+      "expectedRowCount": 100,
+      "expectedTruncated": true,
+      "expectedReason": "row_limit",
+      "expectedTextPrefix": "100 rows of 150, cut by the row limit · 5 ms"
+    },
+    {
+      "name": "size-limit-binary-search-rows",
+      "rows": 1000,
+      "cellChars": 200,
+      "maxRows": 10000,
+      "maxResponseBytes": 8192,
+      "elapsedMs": 9,
+      "expectedTruncated": true,
+      "expectedReason": "size_limit",
+      "enforceMaxBytes": true
+    }
+  ],
+  "utf8PrefixCases": [
+    {"input": "aé🙂b", "maxBytes": 1, "expected": "a"},
+    {"input": "aé🙂b", "maxBytes": 2, "expected": "a"},
+    {"input": "aé🙂b", "maxBytes": 3, "expected": "aé"},
+    {"input": "aé🙂b", "maxBytes": 6, "expected": "aé"},
+    {"input": "aé🙂b", "maxBytes": 7, "expected": "aé🙂"},
+    {"input": "aé🙂b", "maxBytes": 100, "expected": "aé🙂b"}
+  ],
+  "binaryDropCase": {
+    "smallBytes": 600,
+    "largeBytes": 3000,
+    "maxResponseBytes": 2000,
+    "expectedLargeDroppedNote": "[image image/png, 2 KB, left out: larger than the size limit]",
+    "expectedSmallKept": true
+  }
+}

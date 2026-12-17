@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "description": "GateRook ApprovalService transition conformance scenarios",
+  "scenarios": [
+    {
+      "name": "dedup-unexpired-pending",
+      "kind": "tool_call",
+      "steps": [
+        {"op": "request", "sql": "DELETE FROM orders WHERE id = 1", "expectReused": false, "expectStatus": "PENDING"},
+        {"op": "request", "sql": "DELETE FROM orders WHERE id = 1", "expectReused": true, "expectStatus": "PENDING"}
+      ]
+    },
+    {
+      "name": "digest-prefix-enforcement-and-cas-approve",
+      "kind": "tool_call",
+      "steps": [
+        {"op": "request", "sql": "UPDATE orders SET status='done'", "expectReused": false, "expectStatus": "PENDING"},
+        {"op": "decide", "action": "APPROVE", "via": "app", "digestPrefixLen": 0, "expectError": "digest_required"},
+        {"op": "decide", "action": "APPROVE", "via": "app", "digestPrefixLen": 7, "expectError": "digest_mismatch"},
+        {"op": "decide", "action": "APPROVE", "via": "desktop-notification", "digestPrefixLen": 8, "expectError": "invalid_channel"},
+        {"op": "decide", "action": "APPROVE", "via": "app", "digestPrefixLen": 8, "expectStatus": "RUNNING"},
+        {"op": "decide", "action": "DENY", "via": "app", "digestPrefixLen": 0, "expectError": "conflict"}
+      ]
+    },
+    {
+      "name": "expiry-denies-pending",
+      "kind": "tool_call",
+      "steps": [
+        {"op": "request", "sql": "DELETE FROM audit_tmp", "expectReused": false, "expectStatus": "PENDING"},
+        {"op": "advanceMinutes", "minutes": 6},
+        {"op": "decide", "action": "APPROVE", "via": "app", "digestPrefixLen": 8, "expectError": "expired"},
+        {"op": "expireDue", "expectExpiredCount": 1}
+      ]
+    },
+    {
+      "name": "startup-reconcile-orphaned-running",
+      "kind": "change_request",
+      "steps": [
+        {"op": "request", "sql": "{\"op\":\"update_mode\",\"mode\":\"BYPASS\"}", "expectReused": false, "expectStatus": "PENDING"},
+        {"op": "decide", "action": "APPROVE", "via": "cli", "digestPrefixLen": 12, "expectStatus": "RUNNING"},
+        {"op": "reconcileStartup", "expectReconciledCount": 1, "expectStatusAfter": "FAILED", "expectOutcomeUnknown": true}
+      ]
+    }
+  ]
+}

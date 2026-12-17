@@ -1,0 +1,1554 @@
+// Package store implements GRAI's pure-Go SQLite persistence layer (modernc.org/sqlite)
+// at <home>/grai.db with WAL mode, 0600 file permissions, Row MAC integrity,
+// vault-encrypted secrets, keyring rollback detection, and append-only hash-chained audit logs.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/gaterook/grai/internal/audit"
+	"github.com/gaterook/grai/internal/vault"
+	_ "modernc.org/sqlite"
+)
+
+var (
+	ErrNotFound         = errors.New("store: not found")
+	ErrConflict         = errors.New("store: conflict")
+	ErrKeyringRollback  = errors.New("store: vault keyring generation MAC mismatch (possible rollback or wrong master.key)")
+	ErrTicketInvalid    = errors.New("store: form ticket invalid, expired, or already consumed")
+	ErrAuditTampered    = errors.New("store: audit chain verification failed")
+)
+
+// Store wraps the SQLite database and local Vault.
+type Store struct {
+	db     *sql.DB
+	dbPath string
+	vault  *vault.Vault
+	now    func() time.Time
+}
+
+// Open opens or initializes <homeDir>/grai.db using modernc.org/sqlite (CGO_ENABLED=0),
+// enables WAL mode and foreign keys, enforces 0600 file permissions, runs migrations,
+// verifies/records the vault keyring generation MAC, and ensures the default DEV endpoint exists.
+func Open(homeDir string, v *vault.Vault) (*Store, error) {
+	return openWithClock(homeDir, v, time.Now)
+}
+
+func openWithClock(homeDir string, v *vault.Vault, clock func() time.Time) (*Store, error) {
+	if v == nil {
+		return nil, errors.New("store: vault is required")
+	}
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		return nil, fmt.Errorf("store: create home dir: %w", err)
+	}
+	dbPath := filepath.Join(homeDir, "grai.db")
+
+	// Pre-create with 0600 if not present so the file is never world-readable.
+	if _, err := os.Lstat(dbPath); errors.Is(err, os.ErrNotExist) {
+		f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("store: create db file: %w", err)
+		}
+		_ = f.Close()
+	} else if err == nil && runtime.GOOS != "windows" {
+		if err := os.Chmod(dbPath, 0o600); err != nil {
+			return nil, fmt.Errorf("store: chmod db file: %w", err)
+		}
+	}
+
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)", filepath.ToSlash(dbPath))
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("store: open sqlite: %w", err)
+	}
+	// Single-writer connection pool prevents SQLITE_BUSY under concurrent Go goroutines.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	s := &Store{
+		db:     db,
+		dbPath: dbPath,
+		vault:  v,
+		now:    clock,
+	}
+	if err := s.init(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) init() error {
+	ctx := context.Background()
+	if _, err := s.db.ExecContext(ctx, schemaV1SQL); err != nil {
+		return fmt.Errorf("store: apply schema: %w", err)
+	}
+	nowMs := s.now().UnixMilli()
+	if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, ?)`, nowMs); err != nil {
+		return fmt.Errorf("store: record migration: %w", err)
+	}
+
+	// Verify or initialize keyring generation MAC to detect vault rollback.
+	storedMAC, err := s.GetMeta(ctx, KeyringGenerationMetaKey)
+	if errors.Is(err, ErrNotFound) {
+		genMAC, err := s.vault.GenerationMAC()
+		if err != nil {
+			return err
+		}
+		if err := s.SetMeta(ctx, KeyringGenerationMetaKey, genMAC); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	} else if !s.vault.VerifyGenerationMAC(storedMAC) {
+		return ErrKeyringRollback
+	}
+
+	// Auto-create default DEV endpoint if missing.
+	if _, err := s.GetEndpointBySlug(ctx, DefaultEndpointSlug); errors.Is(err, ErrNotFound) {
+		ep := Endpoint{
+			ID:         DefaultEndpointID,
+			Slug:       DefaultEndpointSlug,
+			Name:       "Default",
+			Env:        "dev",
+			ReadOnly:   false,
+			Enabled:    true,
+			LimitsJSON: json.RawMessage(`{}`),
+			CreatedAt:  nowMs,
+			UpdatedAt:  nowMs,
+		}
+		if err := s.CreateEndpoint(ctx, &ep); err != nil {
+			return fmt.Errorf("store: create default endpoint: %w", err)
+		}
+	} else if err != nil {
+		return err
+	}
+
+	// Ensure initial empty audit anchor exists if audit tables are empty and no anchor yet.
+	if _, err := s.GetMeta(ctx, audit.HeadAnchorMetaKey); errors.Is(err, ErrNotFound) {
+		heads, err := s.currentAuditHeads(ctx, s.db)
+		if err != nil {
+			return err
+		}
+		if heads.ToolCallID == 0 && heads.SetupChangeID == 0 {
+			if _, err := s.UpdateAuditHeadAnchor(ctx); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Close closes the SQLite connection.
+func (s *Store) Close() error { return s.db.Close() }
+
+// DB returns the underlying *sql.DB for advanced queries.
+func (s *Store) DB() *sql.DB { return s.db }
+
+// DBPath returns the filesystem path of grai.db.
+func (s *Store) DBPath() string { return s.dbPath }
+
+// Vault returns the associated Vault.
+func (s *Store) Vault() *vault.Vault { return s.vault }
+
+// Now returns the current time from the store's clock.
+func (s *Store) Now() time.Time { return s.now() }
+
+// WithTx executes fn inside a SQLite transaction, committing on nil error and rolling back otherwise.
+func (s *Store) WithTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+type queryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// ── Meta ────────────────────────────────────────────────────────────────────────────────────────
+
+func (s *Store) GetMeta(ctx context.Context, key string) (string, error) {
+	var val string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return val, err
+}
+
+func (s *Store) SetMeta(ctx context.Context, key, value string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO meta(key, value, updated_at) VALUES(?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
+		key, value, s.now().UnixMilli())
+	return err
+}
+
+// ── Endpoints ───────────────────────────────────────────────────────────────────────────────────
+
+func (s *Store) CreateEndpoint(ctx context.Context, e *Endpoint) error {
+	nowMs := s.now().UnixMilli()
+	if e.CreatedAt == 0 {
+		e.CreatedAt = nowMs
+	}
+	if e.UpdatedAt == 0 {
+		e.UpdatedAt = nowMs
+	}
+	if len(e.LimitsJSON) == 0 {
+		e.LimitsJSON = json.RawMessage(`{}`)
+	}
+	if err := SignEndpoint(s.vault, e); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO endpoints(id, slug, name, env, read_only, enabled, limits_json, created_at, updated_at, row_mac)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		e.ID, e.Slug, e.Name, e.Env, boolInt(e.ReadOnly), boolInt(e.Enabled), string(e.LimitsJSON),
+		e.CreatedAt, e.UpdatedAt, e.RowMAC)
+	return mapSQLiteErr(err)
+}
+
+func (s *Store) UpdateEndpoint(ctx context.Context, e *Endpoint) error {
+	e.UpdatedAt = s.now().UnixMilli()
+	if len(e.LimitsJSON) == 0 {
+		e.LimitsJSON = json.RawMessage(`{}`)
+	}
+	if err := SignEndpoint(s.vault, e); err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE endpoints SET name=?, env=?, read_only=?, enabled=?, limits_json=?, updated_at=?, row_mac=? WHERE id=?`,
+		e.Name, e.Env, boolInt(e.ReadOnly), boolInt(e.Enabled), string(e.LimitsJSON), e.UpdatedAt, e.RowMAC, e.ID)
+	if err != nil {
+		return mapSQLiteErr(err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) GetEndpoint(ctx context.Context, id string) (Endpoint, error) {
+	return scanEndpoint(s.db.QueryRowContext(ctx,
+		`SELECT id, slug, name, env, read_only, enabled, limits_json, created_at, updated_at, row_mac FROM endpoints WHERE id=?`, id))
+}
+
+func (s *Store) GetEndpointBySlug(ctx context.Context, slug string) (Endpoint, error) {
+	return scanEndpoint(s.db.QueryRowContext(ctx,
+		`SELECT id, slug, name, env, read_only, enabled, limits_json, created_at, updated_at, row_mac FROM endpoints WHERE slug=?`, slug))
+}
+
+func (s *Store) ListEndpoints(ctx context.Context) ([]Endpoint, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, slug, name, env, read_only, enabled, limits_json, created_at, updated_at, row_mac FROM endpoints ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Endpoint
+	for rows.Next() {
+		var e Endpoint
+		var ro, en int
+		var lim string
+		if err := rows.Scan(&e.ID, &e.Slug, &e.Name, &e.Env, &ro, &en, &lim, &e.CreatedAt, &e.UpdatedAt, &e.RowMAC); err != nil {
+			return nil, err
+		}
+		e.ReadOnly = ro != 0
+		e.Enabled = en != 0
+		e.LimitsJSON = json.RawMessage(lim)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteEndpoint(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM endpoints WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func scanEndpoint(row *sql.Row) (Endpoint, error) {
+	var e Endpoint
+	var ro, en int
+	var lim string
+	err := row.Scan(&e.ID, &e.Slug, &e.Name, &e.Env, &ro, &en, &lim, &e.CreatedAt, &e.UpdatedAt, &e.RowMAC)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Endpoint{}, ErrNotFound
+	}
+	if err != nil {
+		return Endpoint{}, err
+	}
+	e.ReadOnly = ro != 0
+	e.Enabled = en != 0
+	e.LimitsJSON = json.RawMessage(lim)
+	return e, nil
+}
+
+// ── Connections ─────────────────────────────────────────────────────────────────────────────────
+
+func (s *Store) CreateConnection(ctx context.Context, c *Connection) error {
+	nowMs := s.now().UnixMilli()
+	if c.CreatedAt == 0 {
+		c.CreatedAt = nowMs
+	}
+	c.UpdatedAt = nowMs
+	if c.ConfigVersion < 1 {
+		c.ConfigVersion = 1
+	}
+	if len(c.ConfigJSON) == 0 {
+		c.ConfigJSON = json.RawMessage(`{}`)
+	}
+	if len(c.MetadataJSON) == 0 {
+		c.MetadataJSON = json.RawMessage(`{}`)
+	}
+	if err := SignConnection(s.vault, c); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO connections(id, name, type, env, config_json, config_version, enabled, metadata_json, created_at, updated_at, row_mac)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.ID, c.Name, c.Type, c.Env, string(c.ConfigJSON), c.ConfigVersion, boolInt(c.Enabled),
+		string(c.MetadataJSON), c.CreatedAt, c.UpdatedAt, c.RowMAC)
+	return mapSQLiteErr(err)
+}
+
+func (s *Store) UpdateConnection(ctx context.Context, c *Connection) error {
+	c.ConfigVersion++
+	c.UpdatedAt = s.now().UnixMilli()
+	if len(c.ConfigJSON) == 0 {
+		c.ConfigJSON = json.RawMessage(`{}`)
+	}
+	if len(c.MetadataJSON) == 0 {
+		c.MetadataJSON = json.RawMessage(`{}`)
+	}
+	if err := SignConnection(s.vault, c); err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE connections SET name=?, type=?, env=?, config_json=?, config_version=?, enabled=?, metadata_json=?, updated_at=?, row_mac=? WHERE id=?`,
+		c.Name, c.Type, c.Env, string(c.ConfigJSON), c.ConfigVersion, boolInt(c.Enabled),
+		string(c.MetadataJSON), c.UpdatedAt, c.RowMAC, c.ID)
+	if err != nil {
+		return mapSQLiteErr(err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) GetConnection(ctx context.Context, id string) (Connection, error) {
+	return scanConnection(s.db.QueryRowContext(ctx,
+		`SELECT id, name, type, env, config_json, config_version, enabled, metadata_json, created_at, updated_at, row_mac FROM connections WHERE id=?`, id))
+}
+
+func (s *Store) GetConnectionByName(ctx context.Context, name string) (Connection, error) {
+	return scanConnection(s.db.QueryRowContext(ctx,
+		`SELECT id, name, type, env, config_json, config_version, enabled, metadata_json, created_at, updated_at, row_mac FROM connections WHERE name=?`, name))
+}
+
+func (s *Store) ListConnections(ctx context.Context) ([]Connection, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, name, type, env, config_json, config_version, enabled, metadata_json, created_at, updated_at, row_mac FROM connections ORDER BY name ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Connection
+	for rows.Next() {
+		var c Connection
+		var cfg, meta string
+		var en int
+		if err := rows.Scan(&c.ID, &c.Name, &c.Type, &c.Env, &cfg, &c.ConfigVersion, &en, &meta, &c.CreatedAt, &c.UpdatedAt, &c.RowMAC); err != nil {
+			return nil, err
+		}
+		c.ConfigJSON = json.RawMessage(cfg)
+		c.MetadataJSON = json.RawMessage(meta)
+		c.Enabled = en != 0
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteConnection(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM connections WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func scanConnection(row *sql.Row) (Connection, error) {
+	var c Connection
+	var cfg, meta string
+	var en int
+	err := row.Scan(&c.ID, &c.Name, &c.Type, &c.Env, &cfg, &c.ConfigVersion, &en, &meta, &c.CreatedAt, &c.UpdatedAt, &c.RowMAC)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Connection{}, ErrNotFound
+	}
+	if err != nil {
+		return Connection{}, err
+	}
+	c.ConfigJSON = json.RawMessage(cfg)
+	c.MetadataJSON = json.RawMessage(meta)
+	c.Enabled = en != 0
+	return c, nil
+}
+
+// ── Secrets (encrypted via Vault XChaCha20-Poly1305 with AAD secret:<id>:v<version>) ────────────
+
+func (s *Store) PutSecret(ctx context.Context, connID, field string, plaintext []byte, source string, metadata json.RawMessage) (SecretMeta, error) {
+	if source == "" {
+		source = "local"
+	}
+	if len(metadata) == 0 {
+		metadata = json.RawMessage(`{}`)
+	}
+	nowMs := s.now().UnixMilli()
+	var meta SecretMeta
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		var existingID string
+		var existingVer int
+		err := tx.QueryRowContext(ctx,
+			`SELECT id, version FROM secrets WHERE connection_id=? AND field=?`, connID, field).Scan(&existingID, &existingVer)
+		if errors.Is(err, sql.ErrNoRows) {
+			id := connID + ":" + field
+			ver := 1
+			ct, err := s.vault.EncryptSecret(id, ver, plaintext)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO secrets(id, connection_id, field, version, ciphertext, source, metadata_json, updated_at)
+				 VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+				id, connID, field, ver, ct, source, string(metadata), nowMs); err != nil {
+				return err
+			}
+			meta = SecretMeta{ID: id, ConnectionID: connID, Field: field, Version: ver, Source: source, MetadataJSON: metadata, UpdatedAt: nowMs}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		newVer := existingVer + 1
+		ct, err := s.vault.EncryptSecret(existingID, newVer, plaintext)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE secrets SET version=?, ciphertext=?, source=?, metadata_json=?, updated_at=? WHERE id=?`,
+			newVer, ct, source, string(metadata), nowMs, existingID); err != nil {
+			return err
+		}
+		meta = SecretMeta{ID: existingID, ConnectionID: connID, Field: field, Version: newVer, Source: source, MetadataJSON: metadata, UpdatedAt: nowMs}
+		return nil
+	})
+	return meta, err
+}
+
+func (s *Store) GetSecret(ctx context.Context, connID, field string) ([]byte, SecretMeta, error) {
+	var m SecretMeta
+	var ct []byte
+	var metaStr string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, connection_id, field, version, ciphertext, source, metadata_json, updated_at
+		 FROM secrets WHERE connection_id=? AND field=?`, connID, field).
+		Scan(&m.ID, &m.ConnectionID, &m.Field, &m.Version, &ct, &m.Source, &metaStr, &m.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, SecretMeta{}, ErrNotFound
+	}
+	if err != nil {
+		return nil, SecretMeta{}, err
+	}
+	m.MetadataJSON = json.RawMessage(metaStr)
+	pt, err := s.vault.DecryptSecret(m.ID, m.Version, ct)
+	if err != nil {
+		return nil, SecretMeta{}, err
+	}
+	return pt, m, nil
+}
+
+func (s *Store) GetSecretMeta(ctx context.Context, connID, field string) (SecretMeta, error) {
+	var m SecretMeta
+	var metaStr string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, connection_id, field, version, source, metadata_json, updated_at
+		 FROM secrets WHERE connection_id=? AND field=?`, connID, field).
+		Scan(&m.ID, &m.ConnectionID, &m.Field, &m.Version, &m.Source, &metaStr, &m.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SecretMeta{}, ErrNotFound
+	}
+	if err != nil {
+		return SecretMeta{}, err
+	}
+	m.MetadataJSON = json.RawMessage(metaStr)
+	return m, nil
+}
+
+func (s *Store) ListSecretFields(ctx context.Context, connID string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT field FROM secrets WHERE connection_id=? ORDER BY field ASC`, connID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var fields []string
+	for rows.Next() {
+		var f string
+		if err := rows.Scan(&f); err != nil {
+			return nil, err
+		}
+		fields = append(fields, f)
+	}
+	return fields, rows.Err()
+}
+
+func (s *Store) DeleteSecret(ctx context.Context, connID, field string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM secrets WHERE connection_id=? AND field=?`, connID, field)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ── Tool Pairs ──────────────────────────────────────────────────────────────────────────────────
+
+func (s *Store) UpsertToolPair(ctx context.Context, p *ToolPair) error {
+	p.UpdatedAt = s.now().UnixMilli()
+	if p.ID == "" {
+		p.ID = p.EndpointID + ":" + p.ConnectionID + ":" + p.ToolName
+	}
+	if len(p.LimitsJSON) == 0 {
+		p.LimitsJSON = json.RawMessage(`{}`)
+	}
+	if err := SignToolPair(s.vault, p); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO tool_pairs(id, endpoint_id, connection_id, tool_name, mode, prod_mode, limits_json, definition_hash, reviewed_definition_json, temp_bypass_until, updated_at, row_mac)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(endpoint_id, connection_id, tool_name) DO UPDATE SET
+		   mode=excluded.mode, prod_mode=excluded.prod_mode, limits_json=excluded.limits_json,
+		   definition_hash=excluded.definition_hash, reviewed_definition_json=excluded.reviewed_definition_json,
+		   temp_bypass_until=excluded.temp_bypass_until, updated_at=excluded.updated_at, row_mac=excluded.row_mac`,
+		p.ID, p.EndpointID, p.ConnectionID, p.ToolName, p.Mode, p.ProdMode, string(p.LimitsJSON),
+		p.DefinitionHash, p.ReviewedDefinitionJSON, p.TempBypassUntil, p.UpdatedAt, p.RowMAC)
+	return err
+}
+
+func (s *Store) GetToolPair(ctx context.Context, endpointID, connectionID, toolName string) (ToolPair, error) {
+	return scanToolPair(s.db.QueryRowContext(ctx,
+		`SELECT id, endpoint_id, connection_id, tool_name, mode, prod_mode, limits_json, definition_hash, reviewed_definition_json, temp_bypass_until, updated_at, row_mac
+		 FROM tool_pairs WHERE endpoint_id=? AND connection_id=? AND tool_name=?`,
+		endpointID, connectionID, toolName))
+}
+
+func (s *Store) ListToolPairs(ctx context.Context, endpointID string) ([]ToolPair, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, endpoint_id, connection_id, tool_name, mode, prod_mode, limits_json, definition_hash, reviewed_definition_json, temp_bypass_until, updated_at, row_mac
+		 FROM tool_pairs WHERE endpoint_id=? ORDER BY connection_id ASC, tool_name ASC`, endpointID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ToolPair
+	for rows.Next() {
+		var p ToolPair
+		var lim string
+		var bypass sql.NullInt64
+		if err := rows.Scan(&p.ID, &p.EndpointID, &p.ConnectionID, &p.ToolName, &p.Mode, &p.ProdMode,
+			&lim, &p.DefinitionHash, &p.ReviewedDefinitionJSON, &bypass, &p.UpdatedAt, &p.RowMAC); err != nil {
+			return nil, err
+		}
+		p.LimitsJSON = json.RawMessage(lim)
+		if bypass.Valid {
+			v := bypass.Int64
+			p.TempBypassUntil = &v
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteToolPair(ctx context.Context, endpointID, connectionID, toolName string) error {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM tool_pairs WHERE endpoint_id=? AND connection_id=? AND tool_name=?`,
+		endpointID, connectionID, toolName)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func scanToolPair(row *sql.Row) (ToolPair, error) {
+	var p ToolPair
+	var lim string
+	var bypass sql.NullInt64
+	err := row.Scan(&p.ID, &p.EndpointID, &p.ConnectionID, &p.ToolName, &p.Mode, &p.ProdMode,
+		&lim, &p.DefinitionHash, &p.ReviewedDefinitionJSON, &bypass, &p.UpdatedAt, &p.RowMAC)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ToolPair{}, ErrNotFound
+	}
+	if err != nil {
+		return ToolPair{}, err
+	}
+	p.LimitsJSON = json.RawMessage(lim)
+	if bypass.Valid {
+		v := bypass.Int64
+		p.TempBypassUntil = &v
+	}
+	return p, nil
+}
+
+// ── Approvals ───────────────────────────────────────────────────────────────────────────────────
+
+const approvalSelectCols = `id, handle, kind, endpoint_id, endpoint_slug, client_id, client_label,
+	connection_id, connection_name, env, tool_name, tool_key, status, version, digest, action_sha256,
+	rule_id, comment_policy, call_json, action_preview_json, prepared_state_json, change_request_json,
+	result_json, result_expires_at, error_text, outcome_unknown, created_at, expires_at, resolved_at,
+	resolved_by, decided_via, comment, row_mac`
+
+func (s *Store) CreateApprovalTx(ctx context.Context, tx *sql.Tx, a *Approval) error {
+	if err := SignApproval(s.vault, a); err != nil {
+		return err
+	}
+	var resJSON any
+	if len(a.ResultJSON) > 0 {
+		resJSON = string(a.ResultJSON)
+	}
+	_, err := tx.ExecContext(ctx,
+		`INSERT INTO approvals(`+approvalSelectCols+`)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		a.ID, a.Handle, string(a.Kind), a.EndpointID, a.EndpointSlug, a.ClientID, a.ClientLabel,
+		a.ConnectionID, a.ConnectionName, a.Env, a.ToolName, a.ToolKey, string(a.Status), a.Version,
+		a.Digest, a.ActionSHA256, a.RuleID, a.CommentPolicy, rawStrOrDefault(a.CallJSON, "{}"),
+		rawStrOrDefault(a.ActionPreviewJSON, "{}"), string(a.PreparedStateJSON), string(a.ChangeRequestJSON),
+		resJSON, a.ResultExpiresAt, a.ErrorText, boolInt(a.OutcomeUnknown), a.CreatedAt, a.ExpiresAt,
+		a.ResolvedAt, a.ResolvedBy, a.DecidedVia, a.Comment, a.RowMAC)
+	return mapSQLiteErr(err)
+}
+
+func (s *Store) GetApproval(ctx context.Context, id string) (Approval, error) {
+	return scanApprovalRow(s.db.QueryRowContext(ctx, `SELECT `+approvalSelectCols+` FROM approvals WHERE id=?`, id))
+}
+
+func (s *Store) GetApprovalByHandle(ctx context.Context, handle string) (Approval, error) {
+	return scanApprovalRow(s.db.QueryRowContext(ctx, `SELECT `+approvalSelectCols+` FROM approvals WHERE handle=?`, handle))
+}
+
+func (s *Store) FindPendingApprovalByDigestTx(ctx context.Context, tx *sql.Tx, endpointID, clientID, digest string, nowMs int64) (Approval, error) {
+	return scanApprovalRow(tx.QueryRowContext(ctx,
+		`SELECT `+approvalSelectCols+` FROM approvals
+		 WHERE endpoint_id=? AND client_id=? AND digest=? AND status='PENDING' AND expires_at > ?
+		 ORDER BY created_at DESC LIMIT 1`,
+		endpointID, clientID, digest, nowMs))
+}
+
+func (s *Store) CountPendingApprovalsByClientTx(ctx context.Context, tx *sql.Tx, clientID string) (int, error) {
+	var n int
+	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM approvals WHERE client_id=? AND status='PENDING'`, clientID).Scan(&n)
+	return n, err
+}
+
+func (s *Store) ListApprovals(ctx context.Context, status ApprovalStatus, limit int) ([]Approval, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if status != "" {
+		order := "created_at DESC"
+		if status == ApprovalStatusPending {
+			order = "expires_at ASC"
+		}
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT `+approvalSelectCols+` FROM approvals WHERE status=? ORDER BY `+order+` LIMIT ?`, string(status), limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT `+approvalSelectCols+` FROM approvals ORDER BY created_at DESC LIMIT ?`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanApprovals(rows)
+}
+
+func (s *Store) ListExpiredPendingApprovals(ctx context.Context, nowMs int64) ([]Approval, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+approvalSelectCols+` FROM approvals WHERE status='PENDING' AND expires_at <= ? ORDER BY expires_at ASC`, nowMs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanApprovals(rows)
+}
+
+func (s *Store) ListRunningApprovals(ctx context.Context) ([]Approval, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+approvalSelectCols+` FROM approvals WHERE status='RUNNING' ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanApprovals(rows)
+}
+
+// TransitionApprovalTx performs a versioned compare-and-set status transition.
+func (s *Store) TransitionApprovalTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	id string,
+	fromStatus ApprovalStatus,
+	expectedVersion int64,
+	toStatus ApprovalStatus,
+	resolvedAtMs int64,
+	resolvedBy, decidedVia, comment, errText string,
+	outcomeUnknown bool,
+	resultJSON json.RawMessage,
+	resultExpiresAt *int64,
+) error {
+	var resVal any
+	if len(resultJSON) > 0 {
+		resVal = string(resultJSON)
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE approvals
+		 SET status=?, version=version+1, resolved_at=COALESCE(resolved_at, ?),
+		     resolved_by=CASE WHEN ? != '' THEN ? ELSE resolved_by END,
+		     decided_via=CASE WHEN ? != '' THEN ? ELSE decided_via END,
+		     comment=CASE WHEN ? != '' THEN ? ELSE comment END,
+		     error_text=CASE WHEN ? != '' THEN ? ELSE error_text END,
+		     outcome_unknown=CASE WHEN ? != 0 THEN 1 ELSE outcome_unknown END,
+		     result_json=COALESCE(?, result_json),
+		     result_expires_at=COALESCE(?, result_expires_at)
+		 WHERE id=? AND status=? AND version=?`,
+		string(toStatus), resolvedAtMs,
+		resolvedBy, resolvedBy,
+		decidedVia, decidedVia,
+		comment, comment,
+		errText, errText,
+		boolInt(outcomeUnknown),
+		resVal, resultExpiresAt,
+		id, string(fromStatus), expectedVersion)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrConflict
+	}
+	return nil
+}
+
+// ForgetExpiredApprovalResults clears result_json for approvals whose 60-minute result window elapsed.
+func (s *Store) ForgetExpiredApprovalResults(ctx context.Context, nowMs int64) (int64, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE approvals SET result_json = NULL WHERE result_json IS NOT NULL AND result_expires_at IS NOT NULL AND result_expires_at <= ?`,
+		nowMs)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func scanApprovalRow(row *sql.Row) (Approval, error) {
+	var a Approval
+	var kind, status, callJSON, previewJSON, preparedJSON, crJSON string
+	var resultJSON sql.NullString
+	var resultExp, resolvedAt sql.NullInt64
+	var outcomeUnk int
+	err := row.Scan(
+		&a.ID, &a.Handle, &kind, &a.EndpointID, &a.EndpointSlug, &a.ClientID, &a.ClientLabel,
+		&a.ConnectionID, &a.ConnectionName, &a.Env, &a.ToolName, &a.ToolKey, &status, &a.Version,
+		&a.Digest, &a.ActionSHA256, &a.RuleID, &a.CommentPolicy, &callJSON, &previewJSON,
+		&preparedJSON, &crJSON, &resultJSON, &resultExp, &a.ErrorText, &outcomeUnk,
+		&a.CreatedAt, &a.ExpiresAt, &resolvedAt, &a.ResolvedBy, &a.DecidedVia, &a.Comment, &a.RowMAC,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Approval{}, ErrNotFound
+	}
+	if err != nil {
+		return Approval{}, err
+	}
+	return hydrateApproval(a, kind, status, callJSON, previewJSON, preparedJSON, crJSON, resultJSON, resultExp, resolvedAt, outcomeUnk), nil
+}
+
+func scanApprovals(rows *sql.Rows) ([]Approval, error) {
+	var out []Approval
+	for rows.Next() {
+		var a Approval
+		var kind, status, callJSON, previewJSON, preparedJSON, crJSON string
+		var resultJSON sql.NullString
+		var resultExp, resolvedAt sql.NullInt64
+		var outcomeUnk int
+		if err := rows.Scan(
+			&a.ID, &a.Handle, &kind, &a.EndpointID, &a.EndpointSlug, &a.ClientID, &a.ClientLabel,
+			&a.ConnectionID, &a.ConnectionName, &a.Env, &a.ToolName, &a.ToolKey, &status, &a.Version,
+			&a.Digest, &a.ActionSHA256, &a.RuleID, &a.CommentPolicy, &callJSON, &previewJSON,
+			&preparedJSON, &crJSON, &resultJSON, &resultExp, &a.ErrorText, &outcomeUnk,
+			&a.CreatedAt, &a.ExpiresAt, &resolvedAt, &a.ResolvedBy, &a.DecidedVia, &a.Comment, &a.RowMAC,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, hydrateApproval(a, kind, status, callJSON, previewJSON, preparedJSON, crJSON, resultJSON, resultExp, resolvedAt, outcomeUnk))
+	}
+	return out, rows.Err()
+}
+
+func hydrateApproval(a Approval, kind, status, callJSON, previewJSON, preparedJSON, crJSON string,
+	resultJSON sql.NullString, resultExp, resolvedAt sql.NullInt64, outcomeUnk int) Approval {
+	a.Kind = ApprovalKind(kind)
+	a.Status = ApprovalStatus(status)
+	if callJSON != "" {
+		a.CallJSON = json.RawMessage(callJSON)
+	}
+	if previewJSON != "" {
+		a.ActionPreviewJSON = json.RawMessage(previewJSON)
+	}
+	if preparedJSON != "" {
+		a.PreparedStateJSON = json.RawMessage(preparedJSON)
+	}
+	if crJSON != "" {
+		a.ChangeRequestJSON = json.RawMessage(crJSON)
+	}
+	if resultJSON.Valid {
+		a.ResultJSON = json.RawMessage(resultJSON.String)
+	}
+	if resultExp.Valid {
+		v := resultExp.Int64
+		a.ResultExpiresAt = &v
+	}
+	if resolvedAt.Valid {
+		v := resolvedAt.Int64
+		a.ResolvedAt = &v
+	}
+	a.OutcomeUnknown = outcomeUnk != 0
+	return a
+}
+
+// ── Client Grants ───────────────────────────────────────────────────────────────────────────────
+
+func (s *Store) CreateClientGrant(ctx context.Context, g *ClientGrant) error {
+	nowMs := s.now().UnixMilli()
+	if g.CreatedAt == 0 {
+		g.CreatedAt = nowMs
+	}
+	if g.LastSeenAt == 0 {
+		g.LastSeenAt = nowMs
+	}
+	if g.Status == "" {
+		g.Status = "active"
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO client_grants(id, client_name, endpoint_id, status, created_at, last_seen_at, revoked_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?)`,
+		g.ID, g.ClientName, g.EndpointID, g.Status, g.CreatedAt, g.LastSeenAt, g.RevokedAt)
+	return mapSQLiteErr(err)
+}
+
+func (s *Store) GetClientGrant(ctx context.Context, id string) (ClientGrant, error) {
+	var g ClientGrant
+	var revoked sql.NullInt64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, client_name, endpoint_id, status, created_at, last_seen_at, revoked_at FROM client_grants WHERE id=?`, id).
+		Scan(&g.ID, &g.ClientName, &g.EndpointID, &g.Status, &g.CreatedAt, &g.LastSeenAt, &revoked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ClientGrant{}, ErrNotFound
+	}
+	if err != nil {
+		return ClientGrant{}, err
+	}
+	if revoked.Valid {
+		v := revoked.Int64
+		g.RevokedAt = &v
+	}
+	return g, nil
+}
+
+func (s *Store) ListClientGrants(ctx context.Context, endpointID string) ([]ClientGrant, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if endpointID != "" {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT id, client_name, endpoint_id, status, created_at, last_seen_at, revoked_at FROM client_grants WHERE endpoint_id=? ORDER BY created_at DESC`, endpointID)
+	} else {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT id, client_name, endpoint_id, status, created_at, last_seen_at, revoked_at FROM client_grants ORDER BY created_at DESC`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ClientGrant
+	for rows.Next() {
+		var g ClientGrant
+		var revoked sql.NullInt64
+		if err := rows.Scan(&g.ID, &g.ClientName, &g.EndpointID, &g.Status, &g.CreatedAt, &g.LastSeenAt, &revoked); err != nil {
+			return nil, err
+		}
+		if revoked.Valid {
+			v := revoked.Int64
+			g.RevokedAt = &v
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) TouchClientGrant(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE client_grants SET last_seen_at=? WHERE id=?`, s.now().UnixMilli(), id)
+	return err
+}
+
+func (s *Store) RevokeClientGrant(ctx context.Context, id string) error {
+	nowMs := s.now().UnixMilli()
+	res, err := s.db.ExecContext(ctx, `UPDATE client_grants SET status='revoked', revoked_at=? WHERE id=?`, nowMs, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ── Audit Hash Chains (Append-Only) ─────────────────────────────────────────────────────────────
+
+func (s *Store) AppendToolCall(ctx context.Context, row *audit.ToolCallRow) error {
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		return s.AppendToolCallTx(ctx, tx, row)
+	})
+}
+
+func (s *Store) AppendToolCallTx(ctx context.Context, tx *sql.Tx, row *audit.ToolCallRow) error {
+	if row.CreatedAtMs == 0 {
+		row.CreatedAtMs = s.now().UnixMilli()
+	}
+	row.HourBucket = audit.HourBucket(row.CreatedAtMs)
+
+	prev := audit.Genesis
+	var lastSHA string
+	err := tx.QueryRowContext(ctx, `SELECT row_sha256 FROM audit_tool_calls ORDER BY id DESC LIMIT 1`).Scan(&lastSHA)
+	if err == nil {
+		prev = lastSHA
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	row.PrevSHA256 = prev
+	row.RowSHA256, err = audit.HashToolCall(prev, *row)
+	if err != nil {
+		return err
+	}
+
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO audit_tool_calls(
+			call_id, phase, created_at, hour_bucket, endpoint_slug, tool_name, tool_key,
+			connection_name, env, client, client_info_json, token_label, principal_kind,
+			ingress, caller_ip, protocol_version, approval_delivery, trace_id, span_id,
+			args_masked_json, args_sha256, request_bytes, classification, decision, rule_id,
+			approval_id, duration_ms, gateway_ms, resource_ms, approval_wait_ms, result_bytes,
+			result_sha256, result_preview, masked_count, truncated, error_kind, error_message,
+			facets_json, action_sha256, executed_sha256, outcome_unknown, decided_via,
+			comment_sha256, prev_sha256, row_sha256
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		row.CallID, row.Phase, row.CreatedAtMs, row.HourBucket, row.EndpointSlug, row.ToolName, row.ToolKey,
+		row.ConnectionName, row.Env, row.Client, nullRaw(row.ClientInfoJSON), row.TokenLabel, row.PrincipalKind,
+		row.Ingress, row.CallerIP, row.ProtocolVersion, row.ApprovalDelivery, row.TraceID, row.SpanID,
+		nullRaw(row.ArgsMaskedJSON), row.ArgsSHA256, row.RequestBytes, row.Classification, row.Decision, row.RuleID,
+		row.ApprovalID, row.DurationMs, row.GatewayMs, row.ResourceMs, row.ApprovalWaitMs, row.ResultBytes,
+		row.ResultSHA256, row.ResultPreview, row.MaskedCount, boolPtrToNullInt(row.Truncated), row.ErrorKind, row.ErrorMessage,
+		nullRaw(row.FacetsJSON), row.ActionSHA256, row.ExecutedSHA256, boolPtrToNullInt(row.OutcomeUnknown), row.DecidedVia,
+		row.CommentSHA256, row.PrevSHA256, row.RowSHA256)
+	if err != nil {
+		return err
+	}
+	id, err := res.LastInsertId()
+	if err == nil {
+		row.ID = id
+	}
+	return nil
+}
+
+func (s *Store) AppendSetupChange(ctx context.Context, row *audit.SetupChangeRow) error {
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		return s.AppendSetupChangeTx(ctx, tx, row)
+	})
+}
+
+func (s *Store) AppendSetupChangeTx(ctx context.Context, tx *sql.Tx, row *audit.SetupChangeRow) error {
+	if row.CreatedAtMs == 0 {
+		row.CreatedAtMs = s.now().UnixMilli()
+	}
+	prev := audit.Genesis
+	var lastSHA string
+	err := tx.QueryRowContext(ctx, `SELECT row_sha256 FROM audit_setup_changes ORDER BY id DESC LIMIT 1`).Scan(&lastSHA)
+	if err == nil {
+		prev = lastSHA
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	row.PrevSHA256 = prev
+	row.RowSHA256, err = audit.HashSetupChange(prev, *row)
+	if err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO audit_setup_changes(
+			created_at, what, subject, change_from, change_to, reason, by_actor,
+			env, endpoint_slug, connection_name, details_json, prev_sha256, row_sha256
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		row.CreatedAtMs, row.What, row.Subject, row.ChangeFrom, row.ChangeTo, row.Reason, row.ByActor,
+		row.Env, row.EndpointSlug, row.ConnectionName, nullRaw(row.DetailsJSON), row.PrevSHA256, row.RowSHA256)
+	if err != nil {
+		return err
+	}
+	id, err := res.LastInsertId()
+	if err == nil {
+		row.ID = id
+	}
+	return nil
+}
+
+func (s *Store) ListToolCalls(ctx context.Context, limit int) ([]audit.ToolCallRow, error) {
+	q := `SELECT id, call_id, phase, created_at, hour_bucket, endpoint_slug, tool_name, tool_key,
+			connection_name, env, client, client_info_json, token_label, principal_kind,
+			ingress, caller_ip, protocol_version, approval_delivery, trace_id, span_id,
+			args_masked_json, args_sha256, request_bytes, classification, decision, rule_id,
+			approval_id, duration_ms, gateway_ms, resource_ms, approval_wait_ms, result_bytes,
+			result_sha256, result_preview, masked_count, truncated, error_kind, error_message,
+			facets_json, action_sha256, executed_sha256, outcome_unknown, decided_via,
+			comment_sha256, prev_sha256, row_sha256
+		  FROM audit_tool_calls ORDER BY id ASC`
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if limit > 0 {
+		rows, err = s.db.QueryContext(ctx, q+` LIMIT ?`, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, q)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []audit.ToolCallRow
+	for rows.Next() {
+		var r audit.ToolCallRow
+		var clientInfo, argsMasked, facets sql.NullString
+		var reqBytes, durMs, gwMs, resMs, waitMs, resBytes sql.NullInt64
+		var maskedCnt, trunc, outUnk sql.NullInt64
+		if err := rows.Scan(
+			&r.ID, &r.CallID, &r.Phase, &r.CreatedAtMs, &r.HourBucket, &r.EndpointSlug, &r.ToolName, &r.ToolKey,
+			&r.ConnectionName, &r.Env, &r.Client, &clientInfo, &r.TokenLabel, &r.PrincipalKind,
+			&r.Ingress, &r.CallerIP, &r.ProtocolVersion, &r.ApprovalDelivery, &r.TraceID, &r.SpanID,
+			&argsMasked, &r.ArgsSHA256, &reqBytes, &r.Classification, &r.Decision, &r.RuleID,
+			&r.ApprovalID, &durMs, &gwMs, &resMs, &waitMs, &resBytes,
+			&r.ResultSHA256, &r.ResultPreview, &maskedCnt, &trunc, &r.ErrorKind, &r.ErrorMessage,
+			&facets, &r.ActionSHA256, &r.ExecutedSHA256, &outUnk, &r.DecidedVia,
+			&r.CommentSHA256, &r.PrevSHA256, &r.RowSHA256,
+		); err != nil {
+			return nil, err
+		}
+		if clientInfo.Valid {
+			r.ClientInfoJSON = json.RawMessage(clientInfo.String)
+		}
+		if argsMasked.Valid {
+			r.ArgsMaskedJSON = json.RawMessage(argsMasked.String)
+		}
+		if facets.Valid {
+			r.FacetsJSON = json.RawMessage(facets.String)
+		}
+		r.RequestBytes = nullInt64Ptr(reqBytes)
+		r.DurationMs = nullInt64Ptr(durMs)
+		r.GatewayMs = nullInt64Ptr(gwMs)
+		r.ResourceMs = nullInt64Ptr(resMs)
+		r.ApprovalWaitMs = nullInt64Ptr(waitMs)
+		r.ResultBytes = nullInt64Ptr(resBytes)
+		if maskedCnt.Valid {
+			v := int(maskedCnt.Int64)
+			r.MaskedCount = &v
+		}
+		r.Truncated = nullBoolPtr(trunc)
+		r.OutcomeUnknown = nullBoolPtr(outUnk)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListSetupChanges(ctx context.Context, limit int) ([]audit.SetupChangeRow, error) {
+	q := `SELECT id, created_at, what, subject, change_from, change_to, reason, by_actor,
+			env, endpoint_slug, connection_name, details_json, prev_sha256, row_sha256
+		  FROM audit_setup_changes ORDER BY id ASC`
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if limit > 0 {
+		rows, err = s.db.QueryContext(ctx, q+` LIMIT ?`, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, q)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []audit.SetupChangeRow
+	for rows.Next() {
+		var r audit.SetupChangeRow
+		var details sql.NullString
+		if err := rows.Scan(
+			&r.ID, &r.CreatedAtMs, &r.What, &r.Subject, &r.ChangeFrom, &r.ChangeTo, &r.Reason, &r.ByActor,
+			&r.Env, &r.EndpointSlug, &r.ConnectionName, &details, &r.PrevSHA256, &r.RowSHA256,
+		); err != nil {
+			return nil, err
+		}
+		if details.Valid {
+			r.DetailsJSON = json.RawMessage(details.String)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// UpdateAuditHeadAnchor computes and stores the HMAC-authenticated audit head anchor in meta.
+func (s *Store) UpdateAuditHeadAnchor(ctx context.Context) (audit.HeadAnchor, error) {
+	heads, err := s.currentAuditHeads(ctx, s.db)
+	if err != nil {
+		return audit.HeadAnchor{}, err
+	}
+	from := audit.ChainHeads{
+		ToolCallID:     1,
+		ToolCallSHA:    audit.Genesis,
+		SetupChangeID:  1,
+		SetupChangeSHA: audit.Genesis,
+	}
+	if existing, err := s.GetAuditHeadAnchor(ctx); err == nil && existing != nil && existing.Links {
+		from = existing.VerifiedFrom
+	}
+	anchor, err := audit.SignHeadAnchor(s.vault, heads, from, s.now().UnixMilli())
+	if err != nil {
+		return audit.HeadAnchor{}, err
+	}
+	b, err := json.Marshal(anchor)
+	if err != nil {
+		return audit.HeadAnchor{}, err
+	}
+	if err := s.SetMeta(ctx, audit.HeadAnchorMetaKey, string(b)); err != nil {
+		return audit.HeadAnchor{}, err
+	}
+	return anchor, nil
+}
+
+func (s *Store) GetAuditHeadAnchor(ctx context.Context) (*audit.HeadAnchor, error) {
+	raw, err := s.GetMeta(ctx, audit.HeadAnchorMetaKey)
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var anchor audit.HeadAnchor
+	if err := json.Unmarshal([]byte(raw), &anchor); err != nil {
+		return nil, err
+	}
+	return &anchor, nil
+}
+
+// VerifyAuditChain walks both audit tables and verifies every hash link, hour bucket, and HMAC anchor.
+func (s *Store) VerifyAuditChain(ctx context.Context) (audit.VerifyReport, error) {
+	anchor, err := s.GetAuditHeadAnchor(ctx)
+	if err != nil {
+		return audit.VerifyReport{}, err
+	}
+	calls, err := s.ListToolCalls(ctx, 0)
+	if err != nil {
+		return audit.VerifyReport{}, err
+	}
+	changes, err := s.ListSetupChanges(ctx, 0)
+	if err != nil {
+		return audit.VerifyReport{}, err
+	}
+	return audit.VerifyChain(s.vault, anchor, calls, changes), nil
+}
+
+func (s *Store) currentAuditHeads(ctx context.Context, q queryer) (audit.ChainHeads, error) {
+	h := audit.ChainHeads{
+		ToolCallSHA:    audit.Genesis,
+		SetupChangeSHA: audit.Genesis,
+	}
+	var id int64
+	var sha string
+	if err := q.QueryRowContext(ctx, `SELECT id, row_sha256 FROM audit_tool_calls ORDER BY id DESC LIMIT 1`).Scan(&id, &sha); err == nil {
+		h.ToolCallID = id
+		h.ToolCallSHA = sha
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return h, err
+	}
+	if err := q.QueryRowContext(ctx, `SELECT id, row_sha256 FROM audit_setup_changes ORDER BY id DESC LIMIT 1`).Scan(&id, &sha); err == nil {
+		h.SetupChangeID = id
+		h.SetupChangeSHA = sha
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return h, err
+	}
+	return h, nil
+}
+
+// ── Form Tickets ────────────────────────────────────────────────────────────────────────────────
+
+func (s *Store) CreateFormTicket(ctx context.Context, t *FormTicket) error {
+	if t.CreatedAt == 0 {
+		t.CreatedAt = s.now().UnixMilli()
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO form_tickets(id, client_id, kind, target_id, field, consumed, created_at, expires_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.ClientID, t.Kind, t.TargetID, t.Field, boolInt(t.Consumed), t.CreatedAt, t.ExpiresAt)
+	return mapSQLiteErr(err)
+}
+
+func (s *Store) GetFormTicket(ctx context.Context, id string) (FormTicket, error) {
+	var t FormTicket
+	var consumed int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, client_id, kind, target_id, field, consumed, created_at, expires_at FROM form_tickets WHERE id=?`, id).
+		Scan(&t.ID, &t.ClientID, &t.Kind, &t.TargetID, &t.Field, &consumed, &t.CreatedAt, &t.ExpiresAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return FormTicket{}, ErrNotFound
+	}
+	if err != nil {
+		return FormTicket{}, err
+	}
+	t.Consumed = consumed != 0
+	return t, nil
+}
+
+// ConsumeFormTicket atomically validates TTL and marks the ticket consumed once.
+func (s *Store) ConsumeFormTicket(ctx context.Context, id string) (FormTicket, error) {
+	nowMs := s.now().UnixMilli()
+	var ticket FormTicket
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE form_tickets SET consumed=1 WHERE id=? AND consumed=0 AND expires_at > ?`, id, nowMs)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return ErrTicketInvalid
+		}
+		var consumed int
+		return tx.QueryRowContext(ctx,
+			`SELECT id, client_id, kind, target_id, field, consumed, created_at, expires_at FROM form_tickets WHERE id=?`, id).
+			Scan(&ticket.ID, &ticket.ClientID, &ticket.Kind, &ticket.TargetID, &ticket.Field, &consumed, &ticket.CreatedAt, &ticket.ExpiresAt)
+	})
+	if err != nil {
+		return FormTicket{}, err
+	}
+	ticket.Consumed = true
+	return ticket, nil
+}
+
+func (s *Store) PurgeExpiredFormTickets(ctx context.Context) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM form_tickets WHERE expires_at <= ?`, s.now().UnixMilli())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// ── Connection Drafts ───────────────────────────────────────────────────────────────────────────
+
+func (s *Store) CreateConnectionDraft(ctx context.Context, d *ConnectionDraft) error {
+	nowMs := s.now().UnixMilli()
+	if d.CreatedAt == 0 {
+		d.CreatedAt = nowMs
+	}
+	d.UpdatedAt = nowMs
+	if d.Status == "" {
+		d.Status = "draft"
+	}
+	if len(d.ConfigJSON) == 0 {
+		d.ConfigJSON = json.RawMessage(`{}`)
+	}
+	if len(d.SecretFieldsJSON) == 0 {
+		d.SecretFieldsJSON = json.RawMessage(`[]`)
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO connection_drafts(id, name, type, env, config_json, secret_fields_json, status, created_at, updated_at, expires_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		d.ID, d.Name, d.Type, d.Env, string(d.ConfigJSON), string(d.SecretFieldsJSON),
+		d.Status, d.CreatedAt, d.UpdatedAt, d.ExpiresAt)
+	return mapSQLiteErr(err)
+}
+
+func (s *Store) GetConnectionDraft(ctx context.Context, id string) (ConnectionDraft, error) {
+	var d ConnectionDraft
+	var cfg, sf string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, name, type, env, config_json, secret_fields_json, status, created_at, updated_at, expires_at
+		 FROM connection_drafts WHERE id=?`, id).
+		Scan(&d.ID, &d.Name, &d.Type, &d.Env, &cfg, &sf, &d.Status, &d.CreatedAt, &d.UpdatedAt, &d.ExpiresAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ConnectionDraft{}, ErrNotFound
+	}
+	if err != nil {
+		return ConnectionDraft{}, err
+	}
+	d.ConfigJSON = json.RawMessage(cfg)
+	d.SecretFieldsJSON = json.RawMessage(sf)
+	return d, nil
+}
+
+func (s *Store) UpdateConnectionDraft(ctx context.Context, d *ConnectionDraft) error {
+	d.UpdatedAt = s.now().UnixMilli()
+	if len(d.ConfigJSON) == 0 {
+		d.ConfigJSON = json.RawMessage(`{}`)
+	}
+	if len(d.SecretFieldsJSON) == 0 {
+		d.SecretFieldsJSON = json.RawMessage(`[]`)
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE connection_drafts SET name=?, type=?, env=?, config_json=?, secret_fields_json=?, status=?, updated_at=?, expires_at=? WHERE id=?`,
+		d.Name, d.Type, d.Env, string(d.ConfigJSON), string(d.SecretFieldsJSON), d.Status, d.UpdatedAt, d.ExpiresAt, d.ID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteConnectionDraft(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM connection_drafts WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) ListConnectionDrafts(ctx context.Context) ([]ConnectionDraft, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, name, type, env, config_json, secret_fields_json, status, created_at, updated_at, expires_at
+		 FROM connection_drafts ORDER BY updated_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ConnectionDraft
+	for rows.Next() {
+		var d ConnectionDraft
+		var cfg, sf string
+		if err := rows.Scan(&d.ID, &d.Name, &d.Type, &d.Env, &cfg, &sf, &d.Status, &d.CreatedAt, &d.UpdatedAt, &d.ExpiresAt); err != nil {
+			return nil, err
+		}
+		d.ConfigJSON = json.RawMessage(cfg)
+		d.SecretFieldsJSON = json.RawMessage(sf)
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// ── Draft Secrets (encrypted via Vault XChaCha20-Poly1305, CASCADE deleted with draft) ──────────
+
+func (s *Store) PutDraftSecret(ctx context.Context, draftID, field string, plaintext []byte, source string, metadata json.RawMessage) (SecretMeta, error) {
+	if source == "" {
+		source = "local"
+	}
+	if len(metadata) == 0 {
+		metadata = json.RawMessage(`{}`)
+	}
+	nowMs := s.now().UnixMilli()
+	var meta SecretMeta
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		var existingID string
+		var existingVer int
+		err := tx.QueryRowContext(ctx,
+			`SELECT id, version FROM draft_secrets WHERE draft_id=? AND field=?`, draftID, field).Scan(&existingID, &existingVer)
+		if errors.Is(err, sql.ErrNoRows) {
+			id := "draft:" + draftID + ":" + field
+			ver := 1
+			ct, err := s.vault.EncryptSecret(id, ver, plaintext)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO draft_secrets(id, draft_id, field, version, ciphertext, source, metadata_json, updated_at)
+				 VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+				id, draftID, field, ver, ct, source, string(metadata), nowMs); err != nil {
+				return err
+			}
+			meta = SecretMeta{ID: id, ConnectionID: draftID, Field: field, Version: ver, Source: source, MetadataJSON: metadata, UpdatedAt: nowMs}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		newVer := existingVer + 1
+		ct, err := s.vault.EncryptSecret(existingID, newVer, plaintext)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE draft_secrets SET version=?, ciphertext=?, source=?, metadata_json=?, updated_at=? WHERE id=?`,
+			newVer, ct, source, string(metadata), nowMs, existingID); err != nil {
+			return err
+		}
+		meta = SecretMeta{ID: existingID, ConnectionID: draftID, Field: field, Version: newVer, Source: source, MetadataJSON: metadata, UpdatedAt: nowMs}
+		return nil
+	})
+	return meta, err
+}
+
+func (s *Store) GetDraftSecret(ctx context.Context, draftID, field string) ([]byte, SecretMeta, error) {
+	var m SecretMeta
+	var ct []byte
+	var metaStr string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, draft_id, field, version, ciphertext, source, metadata_json, updated_at
+		 FROM draft_secrets WHERE draft_id=? AND field=?`, draftID, field).
+		Scan(&m.ID, &m.ConnectionID, &m.Field, &m.Version, &ct, &m.Source, &metaStr, &m.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, SecretMeta{}, ErrNotFound
+	}
+	if err != nil {
+		return nil, SecretMeta{}, err
+	}
+	m.MetadataJSON = json.RawMessage(metaStr)
+	pt, err := s.vault.DecryptSecret(m.ID, m.Version, ct)
+	if err != nil {
+		return nil, SecretMeta{}, err
+	}
+	return pt, m, nil
+}
+
+func (s *Store) GetDraftSecretMeta(ctx context.Context, draftID, field string) (SecretMeta, error) {
+	var m SecretMeta
+	var metaStr string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, draft_id, field, version, source, metadata_json, updated_at
+		 FROM draft_secrets WHERE draft_id=? AND field=?`, draftID, field).
+		Scan(&m.ID, &m.ConnectionID, &m.Field, &m.Version, &m.Source, &metaStr, &m.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SecretMeta{}, ErrNotFound
+	}
+	if err != nil {
+		return SecretMeta{}, err
+	}
+	m.MetadataJSON = json.RawMessage(metaStr)
+	return m, nil
+}
+
+func (s *Store) ListDraftSecretMetas(ctx context.Context, draftID string) ([]SecretMeta, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, draft_id, field, version, source, metadata_json, updated_at
+		 FROM draft_secrets WHERE draft_id=? ORDER BY field ASC`, draftID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SecretMeta
+	for rows.Next() {
+		var m SecretMeta
+		var metaStr string
+		if err := rows.Scan(&m.ID, &m.ConnectionID, &m.Field, &m.Version, &m.Source, &metaStr, &m.UpdatedAt); err != nil {
+			return nil, err
+		}
+		m.MetadataJSON = json.RawMessage(metaStr)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// ── Internal Helpers ────────────────────────────────────────────────────────────────────────────
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func boolPtrToNullInt(p *bool) any {
+	if p == nil {
+		return nil
+	}
+	return boolInt(*p)
+}
+
+func nullInt64Ptr(v sql.NullInt64) *int64 {
+	if !v.Valid {
+		return nil
+	}
+	x := v.Int64
+	return &x
+}
+
+func nullBoolPtr(v sql.NullInt64) *bool {
+	if !v.Valid {
+		return nil
+	}
+	b := v.Int64 != 0
+	return &b
+}
+
+func nullRaw(raw json.RawMessage) any {
+	if len(raw) == 0 {
+		return nil
+	}
+	return string(raw)
+}
+
+func rawStrOrDefault(raw json.RawMessage, def string) string {
+	if len(raw) == 0 {
+		return def
+	}
+	return string(raw)
+}
+
+func mapSQLiteErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		return fmt.Errorf("%w: %v", ErrConflict, err)
+	}
+	return err
+}

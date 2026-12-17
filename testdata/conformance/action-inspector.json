@@ -1,0 +1,118 @@
+{
+  "schema": 1,
+  "description": "GateRook ActionInspector conformance vectors (bidi, invisibles, confusables, multi-dialect literals, escapes)",
+  "cases": [
+    {
+      "name": "clean-sql",
+      "language": "sql",
+      "text": "UPDATE orders SET status = 'cancelled' WHERE id = 48213;\nSELECT 1;",
+      "expectedHidden": 0,
+      "expectedConfusables": 0,
+      "expectedClean": true
+    },
+    {
+      "name": "trojan-source-bidi-inside-sql-literal",
+      "language": "sql",
+      "text": "DELETE FROM orders WHERE note = 'ok\u202e; DROP TABLE users; --\u2066'",
+      "expectedHidden": 2,
+      "expectedConfusables": 0,
+      "expectedClean": false
+    },
+    {
+      "name": "json-escaped-bidi-and-surrogate-tag",
+      "language": "json",
+      "text": "{\"note\":\"ok\\u202e; all\\udb40\\udc01\"}",
+      "expectedHidden": 2,
+      "expectedConfusables": 0,
+      "expectedClean": false
+    },
+    {
+      "name": "yaml-x-and-U-escapes",
+      "language": "yaml",
+      "text": "a: \"x\\xad\\U000E0001\"",
+      "expectedHidden": 2,
+      "expectedConfusables": 0,
+      "expectedClean": false
+    },
+    {
+      "name": "cyrillic-e-in-sql-keyword",
+      "language": "sql",
+      "text": "DEL\u0415TE FROM orders WHERE id = 1;",
+      "expectedHidden": 0,
+      "expectedConfusables": 1,
+      "expectedClean": false
+    },
+    {
+      "name": "cyrillic-data-inside-sql-string-stays-clean",
+      "language": "sql",
+      "text": "UPDATE users SET name = 'Ёжик' WHERE id = 7;",
+      "expectedHidden": 0,
+      "expectedConfusables": 0,
+      "expectedClean": true
+    },
+    {
+      "name": "double-quoted-sql-identifier-is-confusable",
+      "language": "sql",
+      "text": "SELECT * FROM \"\u043erders\";",
+      "expectedHidden": 0,
+      "expectedConfusables": 1,
+      "expectedClean": false
+    },
+    {
+      "name": "mysql-hash-comment-does-not-hide-confusable",
+      "language": "sql",
+      "text": "UPDATE accounts SET plan = 'pro' # don't\nWHERE n\u0430me = 'bob'",
+      "expectedHidden": 0,
+      "expectedConfusables": 1,
+      "expectedClean": false
+    },
+    {
+      "name": "shell-substitution-inside-double-quotes",
+      "language": "sh",
+      "text": "echo \"$(rm -rf /tmp/n\u0430me)\"",
+      "expectedHidden": 0,
+      "expectedConfusables": 1,
+      "expectedClean": false
+    },
+    {
+      "name": "lookalike-host-label-beside-ascii",
+      "language": "sh",
+      "text": "curl -fsSL 'https://\u0430\u0440\u0435.example.com/Б'",
+      "expectedHidden": 0,
+      "expectedConfusables": 3,
+      "expectedClean": false
+    },
+    {
+      "name": "greek-phrase-in-json-literal-stays-clean",
+      "language": "json",
+      "text": "{\"name\":\"Καλημέρα κόσμε\"}",
+      "expectedHidden": 0,
+      "expectedConfusables": 0,
+      "expectedClean": true
+    },
+    {
+      "name": "tabs-zwsp-and-trailing-spaces",
+      "language": "sh",
+      "text": "rm\t-rf /tmp/x\u200b  \nls   ",
+      "expectedHidden": 7,
+      "expectedConfusables": 0,
+      "expectedClean": false
+    },
+    {
+      "name": "orphan-combining-mark-vs-letter-mark",
+      "language": "sh",
+      "text": "echo ok \u0301# done",
+      "expectedHidden": 1,
+      "expectedConfusables": 0,
+      "expectedClean": false
+    },
+    {
+      "name": "json-key-with-cyrillic-lookalike",
+      "language": "json",
+      "text": "{\"q\":{\"st\u0430tus\":{\"$ne\":\"active\"}}}",
+      "expectedHidden": 0,
+      "expectedConfusables": 1,
+      "expectedClean": false
+    }
+  ]
+}
