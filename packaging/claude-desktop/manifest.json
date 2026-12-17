@@ -1,0 +1,91 @@
+{
+  "manifest_version": "0.3",
+  "name": "grai",
+  "display_name": "GRAI — GateRook AI",
+  "version": "1.0.0",
+  "description": "Local GateRook AI gateway connecting 53 infrastructure connector types and 71 compatible services with 1-click approval-gated actions and zero credentials in chat.",
+  "long_description": "GRAI runs one lightweight local daemon (Unix domain socket on macOS/Linux, owner-only Named Pipe on Windows) shared by Claude Desktop, Claude Code, Codex, and Cursor. Connect databases, data warehouses, vector stores, search engines, metrics, logs, Kubernetes, SSH, cloud providers, HTTP APIs, and external MCP servers. Credentials are imported directly by the daemon from local files or encrypted in-browser via WebCrypto and never enter chat history. Mutating actions and configuration changes show the exact inspected action and SHA-256 digest for 1-click approval with no PIN or passphrase prompts.",
+  "author": {
+    "name": "GateRook",
+    "url": "https://gaterook.com"
+  },
+  "homepage": "https://gaterook.com",
+  "compatibility": {
+    "platforms": ["darwin", "linux", "win32"]
+  },
+  "server": {
+    "type": "binary",
+    "entry_point": "server/grai",
+    "mcp_config": {
+      "command": "${__dirname}/server/grai",
+      "args": ["mcp", "--client", "claude-desktop"]
+    }
+  },
+  "tools": [
+    {
+      "name": "grai_status",
+      "description": "Inspect local GRAI daemon status, vault readiness, JVM connector host state, update status, and connected clients."
+    },
+    {
+      "name": "scan_repo_connectors",
+      "description": "Safely scan a local repository for databases and services with zero secret disclosure and ready-to-run secret import commands."
+    },
+    {
+      "name": "list_connector_types",
+      "description": "Browse or search all 53 connector types and 71 compatible service cards."
+    },
+    {
+      "name": "get_connector_schema",
+      "description": "Inspect the JSON Schema, secret field pointers, and tools for a connector type."
+    },
+    {
+      "name": "create_connection_draft",
+      "description": "Stage a non-secret connection draft before importing credentials and testing."
+    },
+    {
+      "name": "test_connection_draft",
+      "description": "Test reachability, TLS, and permissions of a staged connection draft."
+    },
+    {
+      "name": "commit_connection_draft",
+      "description": "Create a 1-click change-request approval card to activate a tested connection draft."
+    },
+    {
+      "name": "open_connection_import",
+      "description": "Open the encrypted WebCrypto connection setup widget covering 53 connector types and 71 compatible services."
+    },
+    {
+      "name": "list_connections",
+      "description": "List configured connections, environments, health status, and non-secret credential metadata."
+    },
+    {
+      "name": "describe_connection",
+      "description": "Show non-secret configuration, active tool modes, and policy for a connection."
+    },
+    {
+      "name": "find_tools",
+      "description": "Discover available connector tools across your configured GRAI connections."
+    },
+    {
+      "name": "call_read_tool",
+      "description": "Run a read-only connector tool immediately with automatic secret masking and size limiting."
+    },
+    {
+      "name": "call_tool",
+      "description": "Run any connector tool (mutating calls return a 1-click approval handle)."
+    },
+    {
+      "name": "approval_card",
+      "description": "Render an interactive 1-click approval or change-request card with exact action inspection and SHA-256 digest."
+    },
+    {
+      "name": "approval_status",
+      "description": "Poll the current status or masked execution result of a pending approval or change request handle."
+    },
+    {
+      "name": "list_activity",
+      "description": "Inspect masked activity entries and verify the tamper-evident audit hash chain."
+    }
+  ],
+  "tools_generated": true
+}

@@ -1,0 +1,22 @@
+{
+  "name": "gaterook",
+  "description": "GateRook plugins for Claude Code, including GRAI (GateRook AI Development Kit).",
+  "owner": {
+    "name": "GateRook",
+    "url": "https://gaterook.com"
+  },
+  "plugins": [
+    {
+      "name": "grai",
+      "source": "./plugins/grai",
+      "description": "GRAI (GateRook AI Development Kit): connect 53 infrastructure connector types and 71 compatible services with approval-gated mutations, encrypted credential forms, and hash-chained audit logs.",
+      "version": "1.0.0",
+      "author": {
+        "name": "GateRook",
+        "url": "https://gaterook.com"
+      },
+      "category": "developer-tools",
+      "homepage": "https://gaterook.com"
+    }
+  ]
+}

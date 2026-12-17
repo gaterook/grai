@@ -2,6 +2,13 @@
 .idea
 .DS_Store
 /target/
+jvm/**/target/
+jvm/**/bin/
+*.class
 /dist/
+/build/
+*.mcpb
+/grai
+/grai.exe
+*.test
 __pycache__/
-

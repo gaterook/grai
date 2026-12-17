@@ -1,0 +1,28 @@
+{
+  "name": "grai",
+  "version": "1.0.0",
+  "description": "GRAI (GateRook AI Development Kit): connect 53 infrastructure connector types and 71 compatible services with approval-gated mutations, encrypted credential forms, and hash-chained audit logs.",
+  "author": {
+    "name": "GateRook",
+    "url": "https://gaterook.com"
+  },
+  "skills": "./skills/",
+  "extensions": {
+    "com.openai": {
+      "onboardingSkill": "./skills/setup/SKILL.md"
+    }
+  },
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "GRAI — GateRook AI",
+    "shortDescription": "Connect databases, clouds, Kubernetes, SSH, and MCP servers with human approvals and zero credentials in chat.",
+    "longDescription": "GRAI runs one lightweight local daemon shared across Codex, Claude Code, and Claude Desktop. Connect 53 connector types and 71 compatible services (124 service cards), inspect exact actions with invisible/confusable character detection and SHA-256 digests, and verify a tamper-evident audit chain without exposing secrets to the model.",
+    "category": "Developer Tools",
+    "capabilities": ["Read", "Write"],
+    "defaultPrompt": [
+      "Set up GRAI, check daemon status, and help me connect a service without putting credentials in chat.",
+      "List my GRAI connections, pending approvals, and verify the audit hash chain."
+    ],
+    "brandColor": "#6C56EE"
+  }
+}

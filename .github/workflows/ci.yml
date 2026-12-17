@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  go-jvm-test-and-cross-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: corretto
+          java-version: "25"
+          cache: maven
+      - name: Package JVM plugin-host and connector modules
+        working-directory: jvm
+        run: mvn -B -DskipTests package
+      - name: Vet (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: "0"
+        run: go vet ./...
+      - name: Test (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: "0"
+        run: go test -count=1 ./...
+      - name: Cross-compile all 6 targets
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          for pair in "darwin arm64" "darwin amd64" "linux amd64" "linux arm64" "windows amd64" "windows arm64"; do
+            read -r GOOS GOARCH <<<"$pair"
+            EXT=""
+            [[ "$GOOS" == "windows" ]] && EXT=".exe"
+            echo "Building $GOOS/$GOARCH..."
+            GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags "-s -w" -o "/tmp/grai_${GOOS}_${GOARCH}${EXT}" ./cmd/grai
+          done
+
+  ui-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run UI widget tests
+        run: node --test ui/test/widgets.test.mjs

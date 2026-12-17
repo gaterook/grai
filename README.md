@@ -1,1 +1,81 @@
-# GRAI - GateRook AI Development Kit
+# GRAI — GateRook AI Development Kit
+
+GRAI is a pure-Go (`CGO_ENABLED=0`) + JVM local MCP gateway connecting **53 connector types** (52 JVM connector modules + native Go `mcp-server`) and **71 compatible service cards** (124 total) to **Codex**, **Claude Desktop**, **Claude Code**, and **Cursor** across **macOS**, **Linux**, and **Windows** (`amd64` and `arm64`).
+
+## Key Capabilities
+
+- **Zero credentials in chat:** Secrets are imported directly by the local daemon from local files (`--dotenv`, `--properties`, `--yaml`, `--json`, `--pgpass`, `--whole`, `--parse-dsn`), environment variables, secret stores (`vault://`, `aws-sm://`, `gcp-sm://`, `azure-kv://`), or submitted via browser WebCrypto (`ECDH P-256 + HKDF-SHA256 + AES-256-GCM`).
+- **No PIN, TouchID, or master-key passphrase prompts:** The local file vault auto-opens from `~/.grai/vault/master.key` (`0600` owner-only file), and approvals use **1-click Approve / Decline** with exact action previews, `ActionInspector` hidden/confusable Unicode detection, canonical SHA-256 digest verification (`digestPrefix >= 8`), live pre-execution re-verification, and a tamper-evident hash-chained SQLite audit log.
+- **Single shared local daemon:** Multiple MCP hosts (Codex + Claude Desktop + Claude Code + Cursor) multiplex cleanly onto one lightweight daemon (`~/.grai/run/daemon.sock` on macOS/Linux; owner-only Named Pipe on Windows). The JVM plugin host starts lazily only on the first JVM connector call and idles down automatically.
+- **Verified self-updater:** `grai update --check` / `grai update --apply` verifies SHA-256 checksums, atomically swaps the binary (with Windows `.old` cleanup), and triggers graceful daemon drain/restart handoff.
+
+## Quick Start
+
+### 1. Connect your AI client
+
+```bash
+# Codex (local plugin marketplace with skills, or --mode toml for ~/.codex/config.toml)
+grai clients connect codex
+grai clients connect codex --mode toml
+
+# Claude Desktop (builds deterministic multi-platform .mcpb, or --config-json)
+grai clients connect claude-desktop
+grai clients connect claude-desktop --config-json
+
+# Claude Code (local plugin marketplace)
+grai clients connect claude-code
+
+# Cursor (merges ~/.cursor/mcp.json preserving existing servers)
+grai clients connect cursor
+```
+
+### 2. Ultra-Easy AI Repo Onboarding
+
+Simply ask Codex or Claude:
+
+> "Analyze this repository and add the needed connectors to GRAI."
+
+GRAI handles onboarding without ever exposing secrets to the model:
+1. The AI calls `scan_repo_connectors(path)` — the daemon safely scans `docker-compose.yml`, `.env*`, `application.yml`/`.properties`, Prisma, `go.mod`, `package.json`, `pom.xml`, `requirements.txt`, SQLite files, and `kubeconfig`, returning **zero secret values** plus ready-to-run `grai secret import` commands.
+2. The AI stages non-secret config via `create_connection_draft`, runs `grai secret import --draft <id> --from-file <abs-path> --dotenv DATABASE_URL --parse-dsn` (or opens `open_connection_import` for encrypted WebCrypto entry), verifies connectivity via `test_connection_draft`, and calls `commit_connection_draft`.
+3. You review the exact target & secret source metadata in the **1-click approval card** and click **Approve**.
+
+## CLI Reference
+
+```bash
+grai status [--json]            # Daemon, vault, JVM runtime, connections, update status
+grai doctor [--json]            # Permissions, vault, audit chain, Java 25+, module checks
+grai stop                       # Gracefully stop the shared local daemon
+grai scan [path] [--json]       # Zero-disclosure repository connector scanner
+grai open [console|connect|approvals]  # Open authenticated 127.0.0.1 loopback UI
+
+grai connections list|show|draft|test|enable|disable|delete
+grai secret import --draft <id> [--field /credentials/password] --from-file <abs-path> [--dotenv KEY|--properties KEY|--yaml PATH|--json PTR|--pgpass SPEC|--whole] [--parse-dsn] [--apply]
+grai secret set --draft <id> --field /credentials/password
+
+grai tools list|find|mode
+grai approvals list|show|approve|reject
+grai activity [--limit 50] [--verify-chain]
+grai clients list|connect <codex|claude-desktop|claude-code|cursor>|revoke <id>
+grai update [--check|--apply] [--version vX.Y.Z] [--url <manifest-or-release-url>] [--force]
+grai version
+```
+
+## Security Model
+
+- **Vault & storage:** XChaCha20-Poly1305 encrypted secrets with AAD `secret:<id>:v<version>`, HMAC-SHA256 Row MACs on endpoints/connections/tool pairs/approvals, and keyring generation rollback protection in SQLite WAL (`0600`).
+- **Response protection:** 6-stage `Masker` (per-call `Taint` + process-wide `SecretFingerprints` + secret rules + entropy + PII + `‹masked›`) and `ResultLimiter`.
+- **External MCP rug-pull protection:** Canonical definition hash and `_meta.ui` pinning verified before every external MCP call; drift automatically resets the tool to `APPROVAL` and logs an audited setup change.
+- **Audit integrity:** Append-only SQLite triggers + SHA-256 hash chain + vault HMAC head anchor verified via `grai activity --verify-chain` or `verify_audit_chain`.
+
+## Building from Source
+
+Requirements: Go 1.27+ (`CGO_ENABLED=0`), Java 25+, Maven 3.9+.
+
+```bash
+# Build local binary, JVM plugin-host + 22 connector modules, and client bundles
+./scripts/build.sh
+
+# Build 6-platform release archives, .mcpb bundles, checksums.txt, and manifest.json
+VERSION=1.0.0 ./scripts/release.sh
+```

@@ -1,0 +1,12 @@
+{
+  "name": "grai",
+  "version": "1.0.0",
+  "description": "GRAI (GateRook AI Development Kit): connect 53 infrastructure connector types and 71 compatible services with approval-gated mutations, encrypted credential forms, and hash-chained audit logs.",
+  "author": {
+    "name": "GateRook",
+    "url": "https://gaterook.com"
+  },
+  "homepage": "https://gaterook.com",
+  "mcpServers": "./.mcp.json",
+  "skills": "./skills/"
+}

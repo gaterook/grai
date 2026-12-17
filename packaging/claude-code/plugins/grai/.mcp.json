@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "grai": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/server/grai",
+      "args": ["mcp", "--client", "claude-code"]
+    }
+  }
+}
