@@ -1,0 +1,5 @@
+# GRAI public documentation and connector references are open to search and AI crawlers.
+User-agent: *
+Allow: /
+
+Sitemap: https://grai.gaterook.com/sitemap.xml
