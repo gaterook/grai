@@ -809,34 +809,6 @@ func (e *Engine) stageDirectSubmission(ctx context.Context, sub DirectConnection
 	return e.store.GetConnectionDraft(ctx, d.ID)
 }
 
-// DeleteConnection removes a connection (cascading its secrets & tool pairs) and logs an audit row.
-func (e *Engine) DeleteConnection(ctx context.Context, idOrName, actor string) error {
-	conn, err := e.resolveConnection(ctx, idOrName)
-	if err != nil {
-		return err
-	}
-	e.extmcp.Invalidate(conn.ID)
-	e.deleteConnectionHealth(conn.ID)
-	if err := e.store.DeleteConnection(ctx, conn.ID); err != nil {
-		return err
-	}
-	if actor == "" {
-		actor = "local-user"
-	}
-	_ = e.store.AppendSetupChange(ctx, &audit.SetupChangeRow{
-		What:           "delete-connection",
-		Subject:        conn.Name,
-		ChangeFrom:     conn.Type + " (" + conn.Env + ")",
-		ChangeTo:       "deleted",
-		ByActor:        actor,
-		Env:            conn.Env,
-		ConnectionName: conn.Name,
-	})
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
-	e.emitToolsChanged()
-	return nil
-}
-
 // ── Tool Pair Registration & Helpers ────────────────────────────────────────────────────────────
 
 func (e *Engine) registerConnectionToolPairs(ctx context.Context, conn store.Connection, ep store.Endpoint) (int, error) {

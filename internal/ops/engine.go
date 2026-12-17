@@ -1361,7 +1361,7 @@ func (e *Engine) DisableConnection(ctx context.Context, idOrName, actor, reason 
 	if err := e.store.UpdateConnection(ctx, &conn); err != nil {
 		return store.Connection{}, err
 	}
-	e.extmcp.Invalidate(conn.ID)
+	e.invalidateConnectionCache(conn.ID)
 	e.setConnectionHealth(conn.ID, ConnectionHealth{
 		State:     "disabled",
 		CheckedAt: e.store.Now().UTC(),
@@ -1397,12 +1397,13 @@ func (e *Engine) EnableConnection(ctx context.Context, idOrName, actor, reason s
 	if err := e.store.UpdateConnection(ctx, &conn); err != nil {
 		return store.Connection{}, err
 	}
+	e.invalidateConnectionCache(conn.ID)
 	e.deleteConnectionHealth(conn.ID)
 	if actor == "" {
 		actor = "local-user"
 	}
 	_ = e.store.AppendSetupChange(ctx, &audit.SetupChangeRow{
-		What:           "enable-connection",
+		What:           "connection_enabled",
 		Subject:        conn.Name,
 		ChangeFrom:     "disabled",
 		ChangeTo:       "enabled",

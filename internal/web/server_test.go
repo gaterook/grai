@@ -580,3 +580,260 @@ func jsonNumber(n int64) string {
 	b, _ := json.Marshal(n)
 	return string(b)
 }
+
+func TestConnectionEditAndHelperEndpoints(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	eng, err := ops.Open(ops.Config{HomeDir: t.TempDir(), DisableSandbox: true})
+	if err != nil {
+		t.Fatalf("ops.Open: %v", err)
+	}
+	defer eng.Close(ctx)
+
+	srv, err := New(eng)
+	if err != nil {
+		t.Fatalf("web.New: %v", err)
+	}
+	defer srv.Close(ctx)
+
+	baseURL, err := srv.EnsureStarted()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Seed a connection (postgres on dev with stored secret).
+	initPW := "WebEditInitialPass_4242!"
+	d, err := eng.CreateDraft(ctx, ops.CreateDraftRequest{
+		Name: "web-edit-pg",
+		Type: "postgres",
+		Env:  "dev",
+		Config: map[string]any{
+			"connection":  map[string]any{"host": "127.0.0.1", "port": 5432, "database": "app"},
+			"credentials": map[string]any{"user": "devuser"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.SetDraftSecretDirect(ctx, d.ID, "/credentials/password", []byte(initPW), "cli-direct"); err != nil {
+		t.Fatal(err)
+	}
+	committed, err := eng.CommitDraft(ctx, ops.CommitDraftRequest{DraftID: d.ID, DirectHuman: true, Actor: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	connID := committed.Connection.ID
+
+	// 2. Unauthenticated GET /connections/{id} and POST /api/connections/suggest return 401.
+	if resp, err := http.Get(baseURL + "/connections/" + connID); err != nil {
+		t.Fatal(err)
+	} else {
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected 401 on unauthenticated /connections/{id}, got %d", resp.StatusCode)
+		}
+	}
+
+	// 3. Authenticate loopback browser client.
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	consoleURL, err := srv.ConsoleURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := client.Get(consoleURL); err != nil {
+		t.Fatal(err)
+	} else {
+		resp.Body.Close()
+	}
+
+	doJSON := func(method, path string, payload any, withCSRF bool) (int, []byte) {
+		t.Helper()
+		var body io.Reader
+		if payload != nil {
+			b, _ := json.Marshal(payload)
+			body = bytes.NewReader(b)
+		}
+		req, err := http.NewRequest(method, baseURL+path, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if withCSRF {
+			req.Header.Set(csrfHeaderName, srv.csrfToken)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, raw
+	}
+
+	// 4. GET /connections/{id} returns connection-edit HTML with zero-secret bootstrap JSON; unknown ID returns 404 HTML.
+	status, pageBytes := doJSON(http.MethodGet, "/connections/"+connID, nil, false)
+	if status != http.StatusOK {
+		t.Fatalf("GET /connections/{id} status=%d", status)
+	}
+	pageHTML := string(pageBytes)
+	if !strings.Contains(pageHTML, `id="connection-edit-page"`) || !strings.Contains(pageHTML, `"web-edit-pg"`) {
+		t.Fatalf("expected connection-edit HTML with bootstrap for web-edit-pg")
+	}
+	if strings.Contains(pageHTML, initPW) {
+		t.Fatalf("SECURITY FAILURE: /connections/{id} HTML leaked stored password!")
+	}
+	status404, notFoundBytes := doJSON(http.MethodGet, "/connections/cn_does_not_exist", nil, false)
+	if status404 != http.StatusNotFound || !strings.Contains(string(notFoundBytes), `"notFound":true`) {
+		t.Fatalf("expected 404 notFound page for unknown connection, got status=%d", status404)
+	}
+
+	// 5. GET /api/connections/{id} works both with and without optional X-GRAI-CSRF header.
+	status, detBytes := doJSON(http.MethodGet, "/api/connections/"+connID, nil, true)
+	if status != http.StatusOK || strings.Contains(string(detBytes), initPW) {
+		t.Fatalf("GET /api/connections/{id} failed: status=%d", status)
+	}
+	var det ops.ConnectionEditView
+	if err := json.Unmarshal(detBytes, &det); err != nil || det.Name != "web-edit-pg" {
+		t.Fatalf("unexpected detail JSON: err=%v det=%+v", err, det)
+	}
+
+	// 6. Mutations without CSRF return 403.
+	for _, ep := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPut, "/api/connections/" + connID},
+		{http.MethodPost, "/api/connections/" + connID + "/test-edit"},
+		{http.MethodPost, "/api/connections/" + connID + "/secrets"},
+		{http.MethodPost, "/api/connections/" + connID + "/enable"},
+		{http.MethodPost, "/api/connections/" + connID + "/tools/mode"},
+		{http.MethodDelete, "/api/connections/" + connID},
+		{http.MethodPost, "/api/connections/suggest"},
+		{http.MethodPost, "/api/connections/databases"},
+		{http.MethodPost, "/api/connections/projects"},
+		{http.MethodPost, "/api/connections/browse-files"},
+	} {
+		st, _ := doJSON(ep.method, ep.path, map[string]any{}, false)
+		if st != http.StatusForbidden {
+			t.Fatalf("expected 403 without CSRF on %s %s, got %d", ep.method, ep.path, st)
+		}
+	}
+
+	// 7. PUT /api/connections/{id} updates connection settings.
+	status, putBytes := doJSON(http.MethodPut, "/api/connections/"+connID, map[string]any{
+		"name": "web-edit-pg-renamed",
+		"env":  "stage",
+		"config": map[string]any{
+			"connection":  map[string]any{"host": "127.0.0.1", "port": 5433, "database": "app_stage"},
+			"credentials": map[string]any{"user": "stageuser"},
+		},
+	}, true)
+	if status != http.StatusOK || !strings.Contains(string(putBytes), `"web-edit-pg-renamed"`) {
+		t.Fatalf("PUT /api/connections/{id} failed: status=%d body=%s", status, string(putBytes))
+	}
+
+	// 8. POST /api/connections/{id}/secrets replaces secret in place.
+	status, secBytes := doJSON(http.MethodPost, "/api/connections/"+connID+"/secrets", map[string]any{
+		"field":  "/credentials/password",
+		"value":  "WebReplacedPass_7777!",
+		"source": "loopback",
+	}, true)
+	if status != http.StatusOK || !strings.Contains(string(secBytes), `"version":2`) || strings.Contains(string(secBytes), "WebReplacedPass_7777!") {
+		t.Fatalf("POST /api/connections/{id}/secrets failed: status=%d body=%s", status, string(secBytes))
+	}
+
+	// 9. POST /api/connections/{id}/disable & /enable.
+	status, _ = doJSON(http.MethodPost, "/api/connections/"+connID+"/disable", map[string]any{}, true)
+	if status != http.StatusOK {
+		t.Fatalf("POST disable status=%d", status)
+	}
+	status, enBytes := doJSON(http.MethodPost, "/api/connections/"+connID+"/enable", map[string]any{}, true)
+	if status != http.StatusOK || !strings.Contains(string(enBytes), `"enabled":true`) {
+		t.Fatalf("POST enable failed: status=%d body=%s", status, string(enBytes))
+	}
+
+	// 10. POST /api/connections/{id}/tools/mode (single & bulk).
+	status, tmBytes := doJSON(http.MethodPost, "/api/connections/"+connID+"/tools/mode", map[string]any{
+		"tool": "sql_query",
+		"mode": "APPROVAL",
+	}, true)
+	if status != http.StatusOK || !strings.Contains(string(tmBytes), `"mode":"APPROVAL"`) {
+		t.Fatalf("POST tools/mode single failed: status=%d body=%s", status, string(tmBytes))
+	}
+	status, bulkBytes := doJSON(http.MethodPost, "/api/connections/"+connID+"/tools/mode", map[string]any{
+		"tool": "*",
+		"mode": "DEFAULT",
+	}, true)
+	if status != http.StatusOK || !strings.Contains(string(bulkBytes), `"tools"`) {
+		t.Fatalf("POST tools/mode bulk failed: status=%d body=%s", status, string(bulkBytes))
+	}
+
+	// 11. POST /api/connections/{id}/test-edit returns clean JSON TestResult (even when unreachable).
+	status, testEditBytes := doJSON(http.MethodPost, "/api/connections/"+connID+"/test-edit", map[string]any{
+		"env": "stage",
+		"config": map[string]any{
+			"connection": map[string]any{"host": "127.0.0.1", "port": 1, "database": "app_stage"},
+		},
+	}, true)
+	if status != http.StatusOK || !strings.Contains(string(testEditBytes), `"ok":`) {
+		t.Fatalf("POST test-edit failed: status=%d body=%s", status, string(testEditBytes))
+	}
+
+	// 12. Helper APIs: /api/connections/{suggest,databases,projects,browse-files}.
+	status, suggBytes := doJSON(http.MethodPost, "/api/connections/suggest", map[string]any{
+		"type":   "http",
+		"env":    "dev",
+		"scope":  "local",
+		"config": map[string]any{"baseUrls": []any{"https://api.anthropic.com"}, "auth": map[string]any{"type": "apiKeyHeader"}},
+	}, true)
+	if status != http.StatusOK || !strings.Contains(string(suggBytes), `"fields"`) || !strings.Contains(string(suggBytes), `"notes"`) {
+		t.Fatalf("POST /api/connections/suggest failed: status=%d body=%s", status, string(suggBytes))
+	}
+
+	status, dbBytes := doJSON(http.MethodPost, "/api/connections/databases", map[string]any{
+		"type":   "mcp-server",
+		"env":    "dev",
+		"config": map[string]any{},
+	}, true)
+	if status != http.StatusOK || !strings.Contains(string(dbBytes), `"databases":[]`) {
+		t.Fatalf("POST /api/connections/databases failed: status=%d body=%s", status, string(dbBytes))
+	}
+
+	status, projBytes := doJSON(http.MethodPost, "/api/connections/projects", map[string]any{
+		"type":   "mcp-server",
+		"env":    "dev",
+		"config": map[string]any{},
+	}, true)
+	if status != http.StatusOK || !strings.Contains(string(projBytes), `"projects":[]`) {
+		t.Fatalf("POST /api/connections/projects failed: status=%d body=%s", status, string(projBytes))
+	}
+
+	status, badBrowse := doJSON(http.MethodPost, "/api/connections/browse-files", map[string]any{
+		"type": "ssh-logs",
+		"path": "relative/not-allowed",
+	}, true)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 on relative browse-files path, got status=%d body=%s", status, string(badBrowse))
+	}
+	status, okBrowse := doJSON(http.MethodPost, "/api/connections/browse-files", map[string]any{
+		"type": "mcp-server",
+		"path": "/var/log",
+	}, true)
+	if status != http.StatusOK || !strings.Contains(string(okBrowse), `"entries":[]`) {
+		t.Fatalf("POST /api/connections/browse-files failed: status=%d body=%s", status, string(okBrowse))
+	}
+
+	// 13. DELETE /api/connections/{id} deletes cleanly and subsequent GET returns 404.
+	status, delBytes := doJSON(http.MethodDelete, "/api/connections/"+connID, nil, true)
+	if status != http.StatusOK || !strings.Contains(string(delBytes), `"deleted":true`) {
+		t.Fatalf("DELETE /api/connections/{id} failed: status=%d body=%s", status, string(delBytes))
+	}
+	status, _ = doJSON(http.MethodGet, "/api/connections/"+connID, nil, false)
+	if status != http.StatusNotFound {
+		t.Fatalf("expected 404 after DELETE, got %d", status)
+	}
+}

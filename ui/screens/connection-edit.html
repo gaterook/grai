@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="{{CSP}}">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GRAI · Edit connection</title>
+  <style>{{KIT_CSS}}</style>
+</head>
+<body>
+  <main class="gw-page gw-page--narrow gw-form--sticky-actions" id="connection-edit-page">
+    <header class="gw-page-header">
+      <nav class="gw-breadcrumb gw-page-header__breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a id="breadcrumb-connections">Connections</a></li>
+          <li>
+            <svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"></path></svg>
+            <span aria-current="page" id="breadcrumb-name">Connection</span>
+          </li>
+        </ol>
+      </nav>
+
+      <div class="gw-page-header__row">
+        <div class="gw-page-header__heading">
+          <h1 class="gw-page-header__title" id="page-title">
+            <span id="edit-connector-logo" hidden></span>
+            <span>Edit connection</span>
+            <span class="gw-mono" id="edit-name-heading"></span>
+          </h1>
+          <p class="gw-page-header__description" id="edit-subtitle">Saved changes apply from the next call; calls in flight finish with old settings.</p>
+
+          <div class="gw-page-header__meta" id="edit-header-meta">
+            <label class="gw-switch" id="access-switch">
+              <input class="gw-switch__input" type="checkbox" id="access-switch-input" role="switch" checked>
+              <span class="gw-switch__control" aria-hidden="true"></span>
+              <span class="gw-switch__label" id="access-switch-label">On</span>
+            </label>
+            <span class="gw-sr-only">environment</span>
+            <span class="gw-env gw-env--dev" id="edit-env-badge">DEV</span>
+            <button class="gw-status gw-status--neutral grai-status-btn" type="button" id="edit-health-pill" title="Click to run health check">
+              <span class="gw-status__dot" id="edit-health-dot" aria-hidden="true"></span>
+              <span class="gw-spinner gw-spinner--sm" id="edit-health-spinner" aria-hidden="true" hidden></span>
+              <span class="gw-status__label" id="edit-health-label">Unknown</span>
+            </button>
+            <span class="gw-text-small gw-fg-muted" id="edit-checked-at" hidden></span>
+          </div>
+        </div>
+
+        <div class="gw-page-header__actions">
+          <a class="gw-btn gw-btn--ghost gw-btn--sm" id="view-activity-link">View activity</a>
+          <button class="gw-btn gw-btn--ghost gw-btn--sm" id="theme-toggle-button" type="button" aria-pressed="false">Dark mode</button>
+          <button class="gw-btn gw-btn--ghost gw-btn--sm" id="contrast-toggle-button" type="button" aria-pressed="false">High contrast</button>
+        </div>
+      </div>
+    </header>
+
+    <div class="gw-alert gw-alert--neutral gw-alert--compact" id="disabled-alert" role="status" hidden>
+      <svg class="gw-icon gw-alert__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="m4.9 4.9 14.2 14.2"></path></svg>
+      <div class="gw-alert__content">
+        <p class="gw-alert__title">Access is off across all endpoints.</p>
+        <p class="gw-alert__body">AI apps can still see this connection and ask you to enable it. Tool modes and credentials are kept.</p>
+      </div>
+    </div>
+
+    <div class="gw-alert gw-alert--danger gw-alert--compact" id="edit-error" role="alert" hidden>
+      <svg class="gw-icon gw-alert__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="12" x2="12" y1="8" y2="12"></line><line x1="12" x2="12.01" y1="16" y2="16"></line></svg>
+      <div class="gw-alert__content">
+        <p class="gw-alert__title" id="edit-error-title">Could not update connection</p>
+        <p class="gw-alert__body" id="edit-error-message"></p>
+      </div>
+    </div>
+
+    <div class="gw-card" id="not-found-card" hidden>
+      <div class="gw-empty">
+        <p class="gw-empty__title" id="not-found-title">Connection not found</p>
+        <p class="gw-empty__text">It was deleted, or the link is old. Its past calls stay in Activity.</p>
+        <div class="gw-empty__actions">
+          <a class="gw-btn" id="not-found-back-link">Back to Connections</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="gw-stack gw-stack--lg" id="edit-ready-body">
+      <dl class="gw-grid gw-grid--3" id="edit-stats">
+        <div class="gw-stat">
+          <dt class="gw-stat__label">Health</dt>
+          <dd class="gw-stat__value" id="stat-health-value">Unknown</dd>
+          <dd class="gw-stat__meta" id="stat-health-meta">Click health status above to check</dd>
+        </div>
+        <div class="gw-stat">
+          <dt class="gw-stat__label">Tools</dt>
+          <dd class="gw-stat__value" id="stat-tools-value">0</dd>
+          <dd class="gw-stat__meta" id="stat-tools-meta">0 read-only · 0 approval · 0 off</dd>
+        </div>
+        <div class="gw-stat">
+          <dt class="gw-stat__label">Credentials</dt>
+          <dd class="gw-stat__value" id="stat-creds-value">0</dd>
+          <dd class="gw-stat__meta" id="stat-creds-meta">No secrets stored</dd>
+        </div>
+      </dl>
+
+      <div class="gw-tabs__list" role="tablist" aria-label="Connection details">
+        <button class="gw-tabs__tab" type="button" role="tab" id="tab-settings" aria-controls="panel-settings" aria-selected="true" tabindex="0">Settings</button>
+        <button class="gw-tabs__tab" type="button" role="tab" id="tab-tools" aria-controls="panel-tools" aria-selected="false" tabindex="-1">
+          Tools <span class="gw-tabs__count" id="tools-tab-count">0</span>
+        </button>
+      </div>
+
+      <!-- Tab 1: Settings (remains mounted via [hidden] so switching tabs preserves unsaved edits) -->
+      <div class="gw-tabs__panel gw-stack gw-stack--lg" id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" tabindex="0">
+        <div id="edit-helper-notes"></div>
+        <form class="gw-form" id="edit-settings-form" novalidate>
+          <!-- Section 1: Connection -->
+          <section class="gw-form__section" id="section-connection" aria-labelledby="section-connection-title">
+            <header class="gw-form__section-header">
+              <h2 class="gw-form__legend" id="section-connection-title">Connection</h2>
+              <p class="gw-form__description">Name and target settings. Agents reach this connection using its slug name.</p>
+            </header>
+            <div class="gw-form__rows">
+              <div class="grai-quick-paste" id="edit-quick-paste-bar">
+                <label class="gw-field__label" for="edit-quick-paste-input">
+                  Paste connection URL / DSN <span class="gw-field__optional">Optional</span>
+                </label>
+                <div class="grai-row">
+                  <input class="gw-input gw-input--sm gw-input--mono grai-grow" id="edit-quick-paste-input" type="text" autocomplete="off" spellcheck="false" placeholder="Paste URL to fill host, port, database, or credentials…">
+                  <button class="gw-btn gw-btn--secondary gw-btn--sm" id="edit-quick-paste-apply-btn" type="button">Apply</button>
+                </div>
+                <p class="gw-field__hint" id="edit-quick-paste-status" hidden></p>
+              </div>
+              <div class="gw-field">
+                <label class="gw-field__label" for="edit-name">
+                  Name <span class="gw-field__required">Required</span>
+                </label>
+                <input class="gw-input gw-input--mono" id="edit-name" type="text" autocomplete="off" spellcheck="false" maxlength="64" required>
+                <p class="gw-field__error" id="edit-name-error" role="alert" hidden></p>
+                <p class="gw-field__hint" id="edit-name-hint">Lowercase letters, digits, and dashes. Renaming applies from the next call; past calls keep the old name.</p>
+              </div>
+              <div class="gw-form__rows" id="connection-dynamic-fields"></div>
+            </div>
+          </section>
+
+          <!-- Section 2: Credentials -->
+          <section class="gw-form__section gw-connection-form__credentials" id="section-credentials" aria-labelledby="section-credentials-title" hidden>
+            <header class="gw-form__section-header">
+              <h2 class="gw-form__legend" id="section-credentials-title">Credentials</h2>
+              <p class="gw-form__description">Stored encrypted in your local vault. Existing secret values are never revealed; replace individual secrets in place without losing unsaved edits.</p>
+            </header>
+            <div class="gw-form__rows" id="credentials-fields"></div>
+          </section>
+
+          <!-- Section 2b: Resource Discovery (x-database-selection / x-project-selection / x-file-selection) -->
+          <section class="gw-form__section" id="section-discovery" aria-labelledby="section-discovery-title" hidden>
+            <header class="gw-form__section-header">
+              <h2 class="gw-form__legend" id="section-discovery-title">Resources</h2>
+              <p class="gw-form__description" id="section-discovery-desc">Choose which databases, projects, or log files agents can reach through this connection.</p>
+            </header>
+            <div class="gw-form__rows" id="edit-discovery-fields"></div>
+          </section>
+
+          <!-- Section 3: Environment and safety -->
+          <section class="gw-form__section gw-connection-form__safety" id="section-safety" aria-labelledby="section-safety-title">
+            <header class="gw-form__section-header">
+              <h2 class="gw-form__legend" id="section-safety-title">Environment and safety</h2>
+              <p class="gw-form__description">Sets policy defaults and the marker approvers and agents see next to this connection. Prod is always red and always stricter.</p>
+            </header>
+            <div class="gw-form__rows">
+              <fieldset class="gw-field">
+                <legend class="gw-field__label">Environment</legend>
+                <div class="gw-form__row" id="env-choice-cards">
+                  <label class="gw-choice-card gw-choice-card--compact">
+                    <input class="gw-choice-card__input" type="radio" name="edit-env" value="dev" id="env-radio-dev">
+                    <span class="gw-choice-card__title"><span class="gw-env gw-env--dev">DEV</span> Development</span>
+                    <span class="gw-choice-card__description">Local or shared dev data. Reads run immediately; writes ask approval.</span>
+                  </label>
+                  <label class="gw-choice-card gw-choice-card--compact">
+                    <input class="gw-choice-card__input" type="radio" name="edit-env" value="stage" id="env-radio-stage">
+                    <span class="gw-choice-card__title"><span class="gw-env gw-env--stage">STAGE</span> Staging</span>
+                    <span class="gw-choice-card__description">Pre-production data. Stricter DDL guards and 10 min approval window.</span>
+                  </label>
+                  <label class="gw-choice-card gw-choice-card--compact">
+                    <input class="gw-choice-card__input" type="radio" name="edit-env" value="prod" id="env-radio-prod">
+                    <span class="gw-choice-card__title"><span class="gw-env gw-env--prod">PROD</span> Production</span>
+                    <span class="gw-choice-card__description">Live production data. Stricter limits, PII masking, and required approval comments.</span>
+                  </label>
+                </div>
+              </fieldset>
+
+              <div class="gw-alert gw-alert--info gw-connection-form__prod-defaults" id="prod-defaults-alert" hidden>
+                <svg class="gw-icon gw-alert__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
+                <div class="gw-alert__content">
+                  <p class="gw-alert__title">Prod turns on stricter defaults</p>
+                  <ul class="gw-alert__body gw-connection-form__defaults">
+                    <li>Tool modes clamp to safer production defaults when switching to PROD.</li>
+                    <li>PII masking (email, phone, card, IBAN) and lower row/timeout limits apply automatically.</li>
+                    <li>Approval requests require a reviewer comment before executing.</li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Section 4: SSH tunnel -->
+          <section class="gw-form__section" id="section-ssh-tunnel" aria-labelledby="section-ssh-tunnel-title" hidden>
+            <header class="gw-form__section-header">
+              <h2 class="gw-form__legend" id="section-ssh-tunnel-title">SSH tunnel</h2>
+              <p class="gw-form__description">Optional bastion or jump host for reaching private networks. Leave SSH host empty to connect directly.</p>
+            </header>
+            <div class="gw-form__rows">
+              <button class="gw-btn gw-btn--ghost gw-btn--sm gw-connection-form__toggle" type="button" id="ssh-tunnel-toggle" aria-expanded="false" aria-controls="ssh-tunnel-body">
+                <svg class="gw-icon gw-icon--sm gw-connection-form__when-closed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
+                <svg class="gw-icon gw-icon--sm gw-connection-form__when-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 15-6-6-6 6"></path></svg>
+                <span id="ssh-tunnel-toggle-label">Configure SSH tunnel</span>
+              </button>
+              <div class="gw-form__rows" id="ssh-tunnel-body" hidden></div>
+            </div>
+          </section>
+
+          <!-- Section 5: Advanced -->
+          <section class="gw-form__section" id="section-advanced" aria-labelledby="section-advanced-title" hidden>
+            <header class="gw-form__section-header">
+              <h2 class="gw-form__legend" id="section-advanced-title">Advanced</h2>
+              <p class="gw-form__description">Optional protocol tuning, certificates, and connector-specific overrides.</p>
+            </header>
+            <div class="gw-form__rows">
+              <button class="gw-btn gw-btn--ghost gw-btn--sm gw-connection-form__toggle" type="button" id="advanced-toggle" aria-expanded="false" aria-controls="advanced-body">
+                <svg class="gw-icon gw-icon--sm gw-connection-form__when-closed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
+                <svg class="gw-icon gw-icon--sm gw-connection-form__when-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 15-6-6-6 6"></path></svg>
+                <span>Show advanced settings</span>
+              </button>
+              <div class="gw-form__rows" id="advanced-body" hidden></div>
+            </div>
+          </section>
+        </form>
+
+        <!-- Delete connection -->
+        <section class="gw-section" id="delete-connection" aria-labelledby="delete-title">
+          <header class="gw-section__header">
+            <h2 class="gw-section__title" id="delete-title">Delete connection</h2>
+            <p class="gw-section__description">Agents lose its tools on their next call and pending approvals for it are denied. Past calls stay in Activity.</p>
+            <div class="gw-section__actions">
+              <button class="gw-btn gw-btn--danger-ghost" type="button" id="open-delete-dialog-btn" aria-haspopup="dialog">Delete connection</button>
+            </div>
+          </header>
+        </section>
+      </div>
+
+      <!-- Tab 2: Tools (remains mounted via [hidden]) -->
+      <section class="gw-section gw-tabs__panel gw-stack" id="panel-tools" role="tabpanel" aria-labelledby="tab-tools" tabindex="0" hidden>
+        <header class="gw-section__header">
+          <h2 class="gw-section__title" id="tools-section-title">Tools</h2>
+          <p class="gw-section__description">Choose a mode for each tool on the unified <span class="gw-mono">default</span> endpoint, or use Set all to… for bulk updates. Changes apply from the next call.</p>
+        </header>
+
+        <div class="gw-toolbar" id="tools-toolbar">
+          <div class="gw-toolbar__start">
+            <span class="gw-text-small gw-fg-muted" id="tools-toolbar-summary">0 tools configured</span>
+          </div>
+          <div class="gw-toolbar__end">
+            <label class="gw-sr-only" for="tools-bulk-select">Set all tools to mode</label>
+            <select class="gw-select gw-select--sm" id="tools-bulk-select" aria-label="Set all tools to mode">
+              <option value="">Set all to…</option>
+              <option value="OFF">Off — disable all tools</option>
+              <option value="READ_ONLY">Read only — eligible read tools</option>
+              <option value="APPROVAL">Approval — require human confirmation</option>
+              <option value="BYPASS">Bypass — run without approval</option>
+              <option value="DEFAULT">Restore defaults</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="gw-card gw-card--flush" id="tools-table-card">
+          <div class="gw-card__body">
+            <div class="gw-table-wrap" id="tools-table-wrap" hidden>
+              <table class="gw-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Tool</th>
+                    <th scope="col">Current mode</th>
+                    <th scope="col" class="gw-table__cell--actions">Mode</th>
+                  </tr>
+                </thead>
+                <tbody id="tools-tbody"></tbody>
+              </table>
+            </div>
+            <div class="gw-empty gw-empty--compact" id="tools-empty">
+              <p class="gw-empty__title">No tools registered yet</p>
+              <p class="gw-empty__text">Tools appear automatically once the connector module is loaded or the MCP server connects.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Sticky bottom action bar (remains active from either Settings or Tools tab) -->
+    <div class="gw-form__actions" id="edit-connection-actions">
+      <p class="gw-form__note" id="edit-dirty-note">Connection settings apply from the next call</p>
+      <button class="gw-btn" type="button" id="discard-button">Discard</button>
+      <button class="gw-btn" type="button" id="test-edit-button">Test connection</button>
+      <button class="gw-btn gw-btn--primary" type="button" id="save-changes-button">Save changes</button>
+    </div>
+  </main>
+
+  <!-- Host-key trust confirmation dialog -->
+  <dialog class="gw-dialog gw-dialog--md gw-dialog--warning" id="dlg-trust" aria-labelledby="dlg-trust-t" aria-describedby="dlg-trust-d">
+    <header class="gw-dialog__header">
+      <h2 class="gw-dialog__title" id="dlg-trust-t">Confirm SSH host key</h2>
+      <p class="gw-dialog__description" id="dlg-trust-d">Compare the SSH fingerprint shown by the server before trusting it.</p>
+      <button class="gw-btn gw-btn--ghost gw-btn--icon gw-btn--sm gw-dialog__close" type="button" id="dlg-trust-close" aria-label="Close">×</button>
+    </header>
+    <div class="gw-dialog__body">
+      <dl class="gw-kv gw-kv--dense" id="dlg-trust-kv"></dl>
+    </div>
+    <footer class="gw-dialog__footer">
+      <button class="gw-btn" type="button" id="dlg-trust-cancel">Cancel</button>
+      <button class="gw-btn gw-btn--primary" type="button" id="dlg-trust-confirm">Trust host key &amp; re-test</button>
+    </footer>
+  </dialog>
+
+  <!-- Delete connection confirmation dialog -->
+  <dialog class="gw-dialog gw-dialog--md gw-dialog--danger" id="dlg-delete-connection" aria-labelledby="dlg-del-title" aria-describedby="dlg-del-desc">
+    <header class="gw-dialog__header">
+      <h2 class="gw-dialog__title" id="dlg-del-title">Delete connection?</h2>
+      <p class="gw-dialog__description" id="dlg-del-desc">Agents lose this connection on their next call. This cannot be undone.</p>
+      <button class="gw-btn gw-btn--ghost gw-btn--icon gw-btn--sm gw-dialog__close" type="button" id="dlg-del-close" aria-label="Close">×</button>
+    </header>
+    <div class="gw-dialog__body">
+      <div class="gw-stack gw-stack--sm">
+        <p class="gw-text-small" id="dlg-del-secrets-note">Stored encrypted credentials are permanently erased from your local vault.</p>
+        <div class="gw-alert gw-alert--warning gw-alert--compact" id="dlg-del-pending-alert" hidden>
+          <div class="gw-alert__content">
+            <p class="gw-alert__title" id="dlg-del-pending-title">Pending approvals will be denied</p>
+            <p class="gw-alert__body">Any pending approvals waiting on this connection are automatically rejected when it is deleted.</p>
+          </div>
+        </div>
+        <p class="gw-text-small gw-fg-muted">Past calls stay in Activity: the audit log is append-only.</p>
+        <p class="gw-field__error" id="dlg-del-error" role="alert" hidden></p>
+      </div>
+    </div>
+    <footer class="gw-dialog__footer">
+      <button class="gw-btn" type="button" id="dlg-del-cancel">Cancel</button>
+      <button class="gw-btn gw-btn--danger" type="button" id="confirm-delete-button">Delete connection</button>
+    </footer>
+  </dialog>
+
+  <div class="gw-toast-region" id="toast-region" role="status" aria-live="polite"></div>
+
+  {{BOOTSTRAP_TAG}}
+  <script type="module">{{APP_JS}}</script>
+</body>
+</html>

@@ -79,15 +79,24 @@ func (t *taintWithFingerprints) Clear() {
 
 func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionConfig, provider gpp.SecretProvider, isDraft bool) (gpp.TestResult, error) {
 	if connCfg.Type == "mcp-server" {
+		var callTaint *taintWithFingerprints
+		if isDraft {
+			callTaint = newDraftCallTaint()
+		} else {
+			callTaint = newConnectionCallTaint(connCfg.Name, connCfg.Type, connCfg.Config)
+		}
+		defer callTaint.Clear()
+
 		cfg, err := parseExtMCPConfig(connCfg.Name, connCfg.Config, connCfg.SecretFields)
 		if err != nil {
-			return gpp.TestResult{OK: false, Error: &gpp.TestError{Code: "INVALID_CONFIG", Message: err.Error()}}, nil
+			return gpp.TestResult{OK: false, Error: &gpp.TestError{Code: "INVALID_CONFIG", Message: e.masker.Text(err.Error(), callTaint.taint, mask.SecretsOnly).Text}}, nil
 		}
 		secRes := extmcp.SecretResolverFunc(func(ctx context.Context, field string) ([]byte, error) {
 			s, err := provider.GetSecret(ctx, connCfg.ID, normalizePointer(field))
 			if err != nil {
 				return nil, err
 			}
+			callTaint.AddBytes(s.Text)
 			if !isDraft {
 				learnConnectionSecret(connCfg.Name, connCfg.Type, connCfg.Config, s.Text)
 			}
@@ -95,13 +104,20 @@ func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionCon
 		})
 		cl, err := extmcp.NewClient(cfg, secRes)
 		if err != nil {
-			return gpp.TestResult{OK: false, Error: &gpp.TestError{Code: "INVALID_CONFIG", Message: err.Error()}}, nil
+			return gpp.TestResult{OK: false, Error: &gpp.TestError{Code: "INVALID_CONFIG", Message: e.masker.Text(err.Error(), callTaint.taint, mask.SecretsOnly).Text}}, nil
 		}
 		defer cl.Close()
+		var res gpp.TestResult
 		if isDraft {
-			return cl.TestConnection(ctx), nil
+			res = cl.TestConnection(ctx)
+		} else {
+			res = e.testSavedMCP(ctx, cl, connCfg.ID, connCfg.Version)
 		}
-		return e.testSavedMCP(ctx, cl, connCfg.ID, connCfg.Version), nil
+		if res.Error != nil {
+			res.Error.Message = e.masker.Text(res.Error.Message, callTaint.taint, mask.SecretsOnly).Text
+			res.Error.Technical = e.masker.Text(res.Error.Technical, callTaint.taint, mask.SecretsOnly).Text
+		}
+		return res, nil
 	}
 
 	mod, hp, err := e.getJVMHostForType(ctx, connCfg.Type, localDBWriteDirs(connCfg, e.homeDir)...)
@@ -461,116 +477,23 @@ func (e *Engine) HealthCheckConnection(ctx context.Context, idOrName string) (gp
 	}, nil
 }
 
-// DiscoverDatabases invokes connector/discoverDatabases for a SQL/database connection.
-func (e *Engine) DiscoverDatabases(ctx context.Context, idOrName string) (gpp.TestResult, error) {
-	conn, err := e.resolveConnection(ctx, idOrName)
-	if err != nil {
-		return gpp.TestResult{}, err
-	}
-	mod, hp, err := e.getJVMHostForType(ctx, conn.Type)
-	if err != nil {
-		return gpp.TestResult{}, err
-	}
-	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
-	callTaint := newConnectionCallTaint(conn.Name, conn.Type, conn.ConfigJSON)
-	defer callTaint.Clear()
-	callID, _ := randomPrefixedID("disc_")
-	permit, err := e.hosts.Registry().Open(
-		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
-		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "discover", conn.ConfigJSON), true,
-	)
-	if err != nil {
-		return gpp.TestResult{}, err
-	}
-	defer permit.Close()
-	cfg, _ := gpp.ConnectionConfig{
-		ID: conn.ID, Name: conn.Name, Type: conn.Type, Env: gpp.ParseEnv(conn.Env),
-		Version: conn.ConfigVersion, Config: conn.ConfigJSON, SecretFields: fields,
-	}.WithComputedHash()
-	return hp.DiscoverDatabases(ctx, gpp.TestParams{
-		Generation: mod.Generation, CallID: callID, CallToken: permit.Token(),
-		Connection: cfg, TimeoutMs: 15000, Egress: e.egressGrantFor(cfg),
-	})
-}
-
-// DiscoverProjects invokes connector/discoverProjects on a JVM connection.
-func (e *Engine) DiscoverProjects(ctx context.Context, idOrName string) (json.RawMessage, error) {
-	conn, err := e.resolveConnection(ctx, idOrName)
-	if err != nil {
-		return nil, err
-	}
-	mod, hp, err := e.getJVMHostForType(ctx, conn.Type)
-	if err != nil {
-		return nil, err
-	}
-	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
-	callTaint := newConnectionCallTaint(conn.Name, conn.Type, conn.ConfigJSON)
-	defer callTaint.Clear()
-	callID, _ := randomPrefixedID("proj_")
-	permit, err := e.hosts.Registry().Open(
-		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
-		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "discover", conn.ConfigJSON), true,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer permit.Close()
-	cfg, _ := gpp.ConnectionConfig{
-		ID: conn.ID, Name: conn.Name, Type: conn.Type, Env: gpp.ParseEnv(conn.Env),
-		Version: conn.ConfigVersion, Config: conn.ConfigJSON, SecretFields: fields,
-	}.WithComputedHash()
-	raw, err := hp.DiscoverProjects(ctx, gpp.TestParams{
-		Generation: mod.Generation, CallID: callID, CallToken: permit.Token(),
-		Connection: cfg, TimeoutMs: 15000, Egress: e.egressGrantFor(cfg),
-	})
-	if err != nil {
-		return nil, err
-	}
-	masked, _, err := e.masker.TreeJSON(raw, callTaint.taint, mask.SecretsOnly)
-	if err != nil {
-		return raw, nil
-	}
-	return masked, nil
-}
-
-// BrowseFiles invokes connector/browseFiles on a JVM connection.
+// BrowseFiles invokes connector/browseFiles on a committed JVM connection.
 func (e *Engine) BrowseFiles(ctx context.Context, idOrName, remotePath string) (json.RawMessage, error) {
-	conn, err := e.resolveConnection(ctx, idOrName)
-	if err != nil {
-		return nil, err
+	if strings.TrimSpace(remotePath) == "" {
+		remotePath = "/"
 	}
-	mod, hp, err := e.getJVMHostForType(ctx, conn.Type)
-	if err != nil {
-		return nil, err
-	}
-	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
-	callTaint := newConnectionCallTaint(conn.Name, conn.Type, conn.ConfigJSON)
-	defer callTaint.Clear()
-	callID, _ := randomPrefixedID("file_")
-	permit, err := e.hosts.Registry().Open(
-		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
-		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "browse", conn.ConfigJSON), true,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer permit.Close()
-	cfg, _ := gpp.ConnectionConfig{
-		ID: conn.ID, Name: conn.Name, Type: conn.Type, Env: gpp.ParseEnv(conn.Env),
-		Version: conn.ConfigVersion, Config: conn.ConfigJSON, SecretFields: fields,
-	}.WithComputedHash()
-	raw, err := hp.BrowseFiles(ctx, gpp.BrowseFilesParams{
-		Generation: mod.Generation, CallToken: permit.Token(), Connection: cfg,
-		Path: remotePath, TimeoutMs: 15000,
+	res, err := e.BrowseRemoteFiles(ctx, HelperRequest{
+		Existing: idOrName,
+		Path:     remotePath,
 	})
 	if err != nil {
 		return nil, err
 	}
-	masked, _, err := e.masker.TreeJSON(raw, callTaint.taint, mask.SecretsOnly)
+	b, err := json.Marshal(res)
 	if err != nil {
-		return raw, nil
+		return nil, err
 	}
-	return masked, nil
+	return json.RawMessage(b), nil
 }
 
 // ListConnectorResources invokes connector/resources on a JVM connection (or resources/list on mcp-server).
@@ -677,9 +600,10 @@ func (e *Engine) ReadConnectorResource(ctx context.Context, idOrName, uri string
 		ID: conn.ID, Name: conn.Name, Type: conn.Type, Env: gpp.ParseEnv(conn.Env),
 		Version: conn.ConfigVersion, Config: conn.ConfigJSON, SecretFields: fields,
 	}.WithComputedHash()
+	lim := policy.LimitsFrom(policy.DefaultSchemas().DefaultsFor(cfg.Env), cfg.Env, policy.DefaultSchemas().SectionOf(cfg.Type))
 	raw, err := hp.ReadResource(ctx, gpp.ReadResourceParams{
-		Generation: mod.Generation, CallToken: permit.Token(), Connection: cfg,
-		URI: uri, TimeoutMs: 15000,
+		Generation: mod.Generation, CallID: callID, CallToken: permit.Token(), Connection: cfg,
+		URI: uri, TimeoutMs: 15000, Limits: lim, Egress: e.egressGrantFor(cfg),
 	})
 	if err != nil {
 		return nil, err

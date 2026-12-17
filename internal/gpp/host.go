@@ -260,14 +260,14 @@ func (h *HostProcess) Health(ctx context.Context, p TestParams) (HealthResult, e
 	return out, err
 }
 
-func (h *HostProcess) DiscoverProjects(ctx context.Context, p TestParams) (json.RawMessage, error) {
-	var out json.RawMessage
+func (h *HostProcess) DiscoverProjects(ctx context.Context, p TestParams) (TestResult, error) {
+	var out TestResult
 	err := h.callJSON(ctx, MethodConnectorDiscoverProjects, p, &out)
 	return out, err
 }
 
-func (h *HostProcess) BrowseFiles(ctx context.Context, p BrowseFilesParams) (json.RawMessage, error) {
-	var out json.RawMessage
+func (h *HostProcess) BrowseFiles(ctx context.Context, p BrowseFilesParams) (TestResult, error) {
+	var out TestResult
 	err := h.callJSON(ctx, MethodConnectorBrowseFiles, p, &out)
 	return out, err
 }
@@ -661,6 +661,25 @@ func (m *HostManager) RunningHostIDs() []string {
 	}
 	sort.Strings(ids)
 	return ids
+}
+
+// InvalidateConnection sends connection/invalidate notifications to all currently alive
+// JVM hosts without starting any idle host.
+func (m *HostManager) InvalidateConnection(connectionID string) {
+	if m == nil || strings.TrimSpace(connectionID) == "" {
+		return
+	}
+	m.mu.Lock()
+	alive := make([]*HostProcess, 0, len(m.hosts))
+	for _, h := range m.hosts {
+		if h.Alive() {
+			alive = append(alive, h)
+		}
+	}
+	m.mu.Unlock()
+	for _, h := range alive {
+		_ = h.InvalidateConnection(connectionID)
+	}
 }
 
 // GetOrStart returns a running HostProcess for spec, lazily launching it if needed.
