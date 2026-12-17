@@ -1,4 +1,0 @@
-interface:
-  display_name: "Install GRAI"
-  short_description: "Set up GRAI in Codex or a local MCP client"
-  default_prompt: "Use $grai-install to install GRAI for this IDE and check the connection without indexing a project."

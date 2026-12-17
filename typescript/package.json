@@ -1,8 +1,0 @@
-{
-  "name": "grai-typescript-analyzer",
-  "private": true,
-  "description": "Pinned compiler for local TypeScript analysis",
-  "dependencies": {
-    "typescript": "5.9.3"
-  }
-}

@@ -4,6 +4,4 @@
 /target/
 /dist/
 __pycache__/
-/tests/tools/node_modules/
 
-/typescript/node_modules/

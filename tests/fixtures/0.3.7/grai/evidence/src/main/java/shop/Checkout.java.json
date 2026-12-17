@@ -1,6 +1,0 @@
-[
-{"key":"shop.Checkout","fingerprint":"52fe701921b7a2183fe9c895f3ec93f590ff7be0662b8626e6017142bcb653a8","host":"codex","model":"gpt-6-luna","facts":[{"hash":"cab855ddeda5","lines":[0]}],"purpose":null,"unknown":[]},
-{"key":"shop.Checkout#addOrder(shop.Order)","fingerprint":"39cb4bc6d18ed1e99e27f6e2d5dd9b96e97b0cc2821299e5e3f88a07d2c44512","host":"codex","model":"gpt-6-luna","facts":[{"hash":"3416a01cab31","lines":[0]},{"hash":"2acb3fff53f9","sites":["s207"]}],"purpose":null,"unknown":[]},
-{"key":"shop.Checkout#remaining()","fingerprint":"e0314b199e309e5db8843e0e8efe276146f0d9e55cae8e325387cb2be77a5f8f","host":"codex","model":"gpt-6-luna","facts":[{"hash":"b31fd8fb0326","lines":[0]}],"purpose":null,"unknown":[]},
-{"key":"shop.Checkout#reserve(int)","fingerprint":"d51337ff3cafb5503fb344d9b3c34c7f519a866000017c62dd142cb898bc6572","host":"codex","model":"gpt-6-luna","facts":[{"hash":"1919e8e9f801","lines":[0]}],"purpose":null,"unknown":[]},
-{"schema":"java-v2","language":"en"}]

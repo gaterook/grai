@@ -1,7 +1,0 @@
-# `shop.Basket` class
-Passes each non-null \`Order\` to the \`OrderManager\` it was built with.
-- `Basket(OrderManager)`
-- `buy(Order)` — Ignores a missing order and passes the rest to the order manager.
-  - `buy` -> [`OrderManager.addOrder(Order)`](OrderManager.java.grai) — Hands the order to the configured manager.
-
-<!-- grai-md/3 97e59818a223 -->

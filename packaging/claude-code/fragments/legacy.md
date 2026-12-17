@@ -1,1 +1,0 @@
-Without direct support, leave descriptions pending and explain how to update the plugin and resume. The `grai-worker` agent needs direct assignments, and the main conversation never drafts descriptions. Never send drafts between agents.
