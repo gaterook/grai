@@ -6,8 +6,20 @@ import {
   isRecord,
   pickIconSrc,
 } from './transport.js';
+import {
+  applyEnvDefaultsToMap,
+  compileFormSchemaFields,
+  createDatabasePicker,
+  createFileBrowser,
+  createProjectPicker,
+  createSuggestionController,
+  getDiscoveryOwnedPointers,
+  parseConnectionString,
+  pointerOfPath,
+  validateConnectionName,
+  validateSchemaFields,
+} from './form-helpers.js';
 
-const EDIT_CONN_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const EDIT_OPTIONAL_HOST_SECTIONS = new Set(['sshTunnel', 'jump']);
 const EDIT_TEST_TIMEOUT_MS = 25_000;
 const EDIT_HEALTH_TIMEOUT_MS = 20_000;
@@ -19,8 +31,7 @@ const MODE_META = Object.freeze({
   BYPASS: { label: 'Bypass', cls: 'gw-mode--bypass' },
 });
 
-const editEscapePtr = seg => String(seg).replace(/~/g, '~0').replace(/\//g, '~1');
-const editPointerOf = path => path.map(p => `/${editEscapePtr(p)}`).join('');
+const editPointerOf = pointerOfPath;
 
 function editClearNode(node) {
   if (!node) return;
@@ -36,26 +47,6 @@ function editSetByPath(obj, path, value) {
     cur = cur[k];
   }
   cur[path[path.length - 1]] = value;
-}
-
-function editReadAtPath(rootValuesObj, path) {
-  let cur = rootValuesObj;
-  for (const seg of path) {
-    if (!isRecord(cur) || !Object.hasOwn(cur, seg)) return undefined;
-    cur = cur[seg];
-  }
-  return cur;
-}
-
-function editValuesMapToObject(valuesMap) {
-  const out = {};
-  if (!(valuesMap instanceof Map)) return isRecord(valuesMap) ? valuesMap : out;
-  for (const [ptr, val] of valuesMap.entries()) {
-    if (typeof ptr !== 'string' || !ptr.startsWith('/')) continue;
-    const parts = ptr.slice(1).split('/').map(s => s.replace(/~1/g, '/').replace(/~0/g, '~'));
-    editSetByPath(out, parts, val);
-  }
-  return out;
 }
 
 function editDeepMerge(target, patch) {
@@ -91,132 +82,6 @@ function editIsEmptyVal(val) {
   if (val === undefined || val === null || val === '') return true;
   if (Array.isArray(val) && val.length === 0) return true;
   return false;
-}
-
-function editResolveLocalRef(root, ref) {
-  if (!isRecord(root) || typeof ref !== 'string' || !ref.startsWith('#/')) return null;
-  let cur = root;
-  for (const rawPart of ref.slice(2).split('/')) {
-    const part = rawPart.replace(/~1/g, '/').replace(/~0/g, '~');
-    if (!isRecord(cur) || !Object.hasOwn(cur, part)) return null;
-    cur = cur[part];
-  }
-  return isRecord(cur) ? cur : null;
-}
-
-function editMergeSchemas(base, overlay) {
-  if (!isRecord(base)) return isRecord(overlay) ? { ...overlay } : overlay;
-  if (!isRecord(overlay)) return { ...base };
-  const merged = { ...base, ...overlay };
-  if (isRecord(base.properties) || isRecord(overlay.properties)) {
-    const props = {};
-    if (isRecord(base.properties)) {
-      for (const [k, v] of Object.entries(base.properties)) props[k] = v;
-    }
-    if (isRecord(overlay.properties)) {
-      for (const [k, v] of Object.entries(overlay.properties)) {
-        props[k] = isRecord(props[k]) && isRecord(v) ? editMergeSchemas(props[k], v) : v;
-      }
-    }
-    merged.properties = props;
-  }
-  if (Array.isArray(base.required) || Array.isArray(overlay.required)) {
-    merged.required = [...new Set([...(Array.isArray(base.required) ? base.required : []), ...(Array.isArray(overlay.required) ? overlay.required : [])])];
-  }
-  if (Array.isArray(base.allOf) || Array.isArray(overlay.allOf)) {
-    merged.allOf = [...(Array.isArray(base.allOf) ? base.allOf : []), ...(Array.isArray(overlay.allOf) ? overlay.allOf : [])];
-  }
-  delete merged.$ref;
-  return merged;
-}
-
-function editResolveNodeRef(node, root, visitedRefs) {
-  if (!isRecord(node)) return node;
-  const ref = typeof node.$ref === 'string' ? node.$ref : null;
-  if (!ref || !ref.startsWith('#/') || visitedRefs.has(ref)) return node;
-  const target = editResolveLocalRef(root, ref);
-  if (!target) return node;
-  const nextVisited = new Set(visitedRefs);
-  nextVisited.add(ref);
-  return editMergeSchemas(editResolveNodeRef(target, root, nextVisited), node);
-}
-
-function editBuildEffectiveObj(node, path, env, rootValuesObj) {
-  const cur = editReadAtPath(rootValuesObj, path);
-  const obj = isRecord(cur) ? { ...cur } : {};
-  if (isRecord(node?.properties)) {
-    for (const [k, prop] of Object.entries(node.properties)) {
-      if (!isRecord(prop)) continue;
-      if (obj[k] === undefined) {
-        const envDef = isRecord(prop['x-env-default']) && Object.hasOwn(prop['x-env-default'], env)
-          ? prop['x-env-default'][env]
-          : undefined;
-        if (envDef !== undefined) obj[k] = envDef;
-        else if (prop.default !== undefined) obj[k] = prop.default;
-      }
-    }
-  }
-  return obj;
-}
-
-function editEvalCondition(cond, obj) {
-  if (!isRecord(cond)) return true;
-  const target = isRecord(obj) ? obj : {};
-  if (Array.isArray(cond.required)) {
-    for (const reqKey of cond.required) {
-      if (!Object.hasOwn(target, reqKey) || editIsEmptyVal(target[reqKey])) return false;
-    }
-  }
-  if (isRecord(cond.properties)) {
-    for (const [k, subCond] of Object.entries(cond.properties)) {
-      if (!isRecord(subCond)) continue;
-      const val = target[k];
-      if (Object.hasOwn(subCond, 'const') && val !== subCond.const) return false;
-      if (Array.isArray(subCond.enum) && !subCond.enum.includes(val)) return false;
-      if (typeof subCond.minLength === 'number' && (typeof val !== 'string' || val.trim().length < subCond.minLength)) return false;
-      if (typeof subCond.minItems === 'number' && (!Array.isArray(val) || val.length < subCond.minItems)) return false;
-      if (subCond.type === 'string' && val !== undefined && typeof val !== 'string') return false;
-      if (subCond.type === 'array' && val !== undefined && !Array.isArray(val)) return false;
-      if ((isRecord(subCond.properties) || Array.isArray(subCond.required)) && (!isRecord(val) || !editEvalCondition(subCond, val))) return false;
-    }
-  }
-  if (Array.isArray(cond.anyOf) && !cond.anyOf.some(sub => editEvalCondition(sub, target))) return false;
-  if (Array.isArray(cond.allOf) && !cond.allOf.every(sub => editEvalCondition(sub, target))) return false;
-  if (isRecord(cond.not) && editEvalCondition(cond.not, target)) return false;
-  return true;
-}
-
-function editResolveEffectiveNode(rawNode, root, path, env, rootValuesObj, visitedRefs) {
-  const effective = editResolveNodeRef(rawNode, root, visitedRefs);
-  if (!isRecord(effective)) return effective;
-  const allOfList = Array.isArray(effective.allOf) ? effective.allOf : [];
-  if (allOfList.length === 0) return effective;
-  const evalObj = editBuildEffectiveObj(effective, path, env, rootValuesObj);
-  let merged = { ...effective };
-  delete merged.allOf;
-  for (const rawItem of allOfList) {
-    const item = editResolveNodeRef(rawItem, root, visitedRefs);
-    if (!isRecord(item)) continue;
-    if (isRecord(item.if)) {
-      const branch = editEvalCondition(item.if, evalObj) ? item.then : item.else;
-      if (isRecord(branch)) {
-        merged = editMergeSchemas(merged, editResolveEffectiveNode(branch, root, path, env, rootValuesObj, visitedRefs));
-      }
-    } else {
-      merged = editMergeSchemas(merged, editResolveEffectiveNode(item, root, path, env, rootValuesObj, visitedRefs));
-    }
-  }
-  return merged;
-}
-
-function editIsSecretProp(prop, pointer, secretSet) {
-  if (!isRecord(prop)) return false;
-  if (prop['x-gateway-secret'] === 'login') return false;
-  if (prop.type === 'object' && (isRecord(prop.properties) || typeof prop.$ref === 'string' || Array.isArray(prop.allOf))) return false;
-  if (prop.writeOnly === true || prop['x-secret'] === true || prop.format === 'password') return true;
-  if (prop['x-gateway-secret'] !== undefined && prop['x-gateway-secret'] !== false) return true;
-  if (prop['x-gateway-credential'] !== undefined && prop['x-gateway-credential'] !== false) return true;
-  return Boolean(secretSet && secretSet.has(pointer));
 }
 
 function editFallbackSchema(type) {
@@ -342,89 +207,7 @@ function editFallbackSchema(type) {
 }
 
 export function compileEditSchemaFields(schema, env = 'dev', secretFields = [], currentValues = null) {
-  const secretSet = new Set(Array.isArray(secretFields) ? secretFields.map(f => (isRecord(f) ? f.pointer : f)) : []);
-  const rootValuesObj = editValuesMapToObject(currentValues);
-  const fields = [];
-
-  function walk(rawNode, path, sectionInfo, inheritedAdvanced, depth, visitedRefs, optionalSectionRoot) {
-    if (!isRecord(rawNode) || depth > 24) return;
-    const node = editResolveEffectiveNode(rawNode, schema, path, env, rootValuesObj, visitedRefs);
-    if (!isRecord(node) || !isRecord(node.properties)) return;
-
-    const reqSet = new Set(Array.isArray(node.required) ? node.required : []);
-    for (const [key, rawProp] of Object.entries(node.properties)) {
-      if (!isRecord(rawProp)) continue;
-      const nextPath = [...path, key];
-      const pointer = editPointerOf(nextPath);
-      const nextVisited = new Set(visitedRefs);
-      if (typeof rawProp.$ref === 'string' && rawProp.$ref.startsWith('#/') && nextVisited.has(rawProp.$ref)) continue;
-
-      const prop = editResolveEffectiveNode(rawProp, schema, nextPath, env, rootValuesObj, nextVisited);
-      if (!isRecord(prop)) continue;
-
-      const advanced = inheritedAdvanced || prop['x-advanced'] === true || prop['x-section'] === '/advanced';
-      const isObj = (prop.type === 'object' || isRecord(prop.properties)) && !editIsSecretProp(prop, pointer, secretSet);
-      if (isObj && isRecord(prop.properties)) {
-        const isTopOptionalHost = path.length === 0 && EDIT_OPTIONAL_HOST_SECTIONS.has(key) && !reqSet.has(key);
-        const nextOptionalRoot = optionalSectionRoot || (isTopOptionalHost ? key : null);
-        const nextSection = path.length === 0
-          ? { key, title: prop.title || key, description: typeof prop.description === 'string' ? prop.description : '', collapsed: prop['x-collapsed'] === true }
-          : (sectionInfo || { key, title: prop.title || key, description: typeof prop.description === 'string' ? prop.description : '', collapsed: false });
-        walk(rawProp, nextPath, nextSection, advanced && !isTopOptionalHost, depth + 1, nextVisited, nextOptionalRoot);
-        continue;
-      }
-
-      const secret = editIsSecretProp(prop, pointer, secretSet);
-      const envDefaults = isRecord(prop['x-env-default']) ? prop['x-env-default'] : null;
-      const defaultValue = envDefaults && Object.hasOwn(envDefaults, env) ? envDefaults[env] : prop.default;
-      const enumTitles = Array.isArray(prop['x-enumTitles']) ? prop['x-enumTitles'] : null;
-      const enumOptions = Array.isArray(prop.enum)
-        ? prop.enum.map((v, idx) => ({
-          value: v,
-          label: (enumTitles && typeof enumTitles[idx] === 'string' && enumTitles[idx]) ? enumTitles[idx] : String(v),
-        }))
-        : Array.isArray(prop.oneOf)
-          ? prop.oneOf.filter(o => isRecord(o) && Object.hasOwn(o, 'const')).map(o => ({ value: o.const, label: o.title || String(o.const) }))
-          : [];
-      const forbiddenEnv = Array.isArray(prop['x-forbidden-env']) && prop['x-forbidden-env'].includes(env);
-      const multiline = prop['x-widget'] === 'textarea' || prop['x-widget'] === 'code' || prop['x-gateway-secret'] === 'pem';
-
-      let required = reqSet.has(key) || (Array.isArray(prop['x-required-env']) && prop['x-required-env'].includes(env));
-      if (optionalSectionRoot && nextPath.length === 2 && nextPath[0] === optionalSectionRoot && key === 'host') {
-        required = false;
-      }
-      let placeholder = typeof prop.placeholder === 'string' ? prop.placeholder : '';
-      if (!placeholder && prop['x-file-picker'] === 'ssh-private-key') placeholder = '~/.ssh/id_ed25519';
-
-      const fieldType = Array.isArray(prop.type)
-        ? (prop.type.find(t => t !== 'null') || 'string')
-        : (prop.type || 'string');
-
-      const sectionKey = sectionInfo?.key || 'connection';
-      fields.push({
-        key,
-        path: nextPath,
-        pointer,
-        sectionKey,
-        section: sectionInfo?.title || 'Connection',
-        optionalSectionRoot,
-        title: prop.title || key,
-        description: typeof prop.description === 'string' ? prop.description : '',
-        placeholder,
-        type: fieldType,
-        required,
-        advanced: advanced && !optionalSectionRoot,
-        secret,
-        multiline,
-        readOnly: prop.readOnly === true || forbiddenEnv,
-        defaultValue,
-        options: enumOptions,
-      });
-    }
-  }
-
-  walk(schema, [], null, false, 0, new Set(), null);
-  return fields;
+  return compileFormSchemaFields(schema, env, secretFields, currentValues);
 }
 
 function relativeTimeText(isoStr, nowMs = Date.now()) {
@@ -499,11 +282,17 @@ export function mountConnectionEdit(win, options = {}) {
   let currentName = '';
   let currentEnv = 'dev';
   let compiledFields = [];
+  let ownedDiscoveryPointers = new Set();
   const fieldValues = new Map();
+  const dirtyFields = new Set();
   const storedSecrets = new Map(); // pointer -> { field, version, source, updatedAt }
   const secretUiState = new Map(); // pointer -> { state: 'stored'|'editing'|'empty', value, source, path, selector, key, ref, revealed, saving }
+  let validationErrors = {};
+  let suggestionCtrl = null;
+  let activePickers = [];
   let configPatchOverlay = {};
   let pendingConfirmation = null;
+  let pendingTrustRetry = null;
   let sshTunnelExpanded = false;
   let advancedExpanded = false;
   let dirty = false;
@@ -839,6 +628,384 @@ export function mountConnectionEdit(win, options = {}) {
     return { secrets, secretSources };
   };
 
+  const collectHelperSecrets = () => {
+    const { secrets, secretSources } = collectOverriddenSecrets();
+    return { ...secrets, ...secretSources };
+  };
+
+  const setEditNameError = errMsg => {
+    const nameEl = byId('edit-name');
+    const errEl = byId('edit-name-error');
+    if (errEl) {
+      errEl.textContent = errMsg || '';
+      errEl.hidden = !errMsg;
+    }
+    if (nameEl) {
+      if (errMsg) nameEl.setAttribute('aria-invalid', 'true');
+      else nameEl.removeAttribute('aria-invalid');
+    }
+  };
+
+  const clearEditFieldError = pointer => {
+    if (!Object.hasOwn(validationErrors, pointer)) return;
+    delete validationErrors[pointer];
+    const scope = byId('panel-settings') || doc;
+    const errEl = scope.querySelector(`[data-field-error-for="${pointer}"]`);
+    if (errEl) {
+      errEl.textContent = '';
+      errEl.hidden = true;
+    }
+    const ctrlEl = scope.querySelector(`[data-field-pointer="${pointer}"]`);
+    ctrlEl?.removeAttribute?.('aria-invalid');
+    for (const p of activePickers) {
+      if (p.kind === 'database' && p.picker.path === pointer) p.picker.setError('');
+      else if (p.kind === 'project' && p.picker.path === pointer) p.picker.setError('');
+      else if (p.kind === 'file' && (p.picker.rootPath === pointer || p.picker.path === pointer)) p.picker.setError(pointer, '');
+    }
+  };
+
+  const syncEditInlineErrorsDom = () => {
+    const scope = byId('panel-settings') || doc;
+    const allErrEls = scope.querySelectorAll('[data-field-error-for]');
+    for (const el of allErrEls) {
+      const ptr = el.getAttribute('data-field-error-for');
+      const msg = ptr && Object.hasOwn(validationErrors, ptr) ? validationErrors[ptr] : '';
+      el.textContent = msg;
+      el.hidden = !msg;
+    }
+    const allCtrls = scope.querySelectorAll('[data-field-pointer]');
+    for (const el of allCtrls) {
+      const ptr = el.getAttribute('data-field-pointer');
+      if (ptr && Object.hasOwn(validationErrors, ptr)) el.setAttribute('aria-invalid', 'true');
+      else el.removeAttribute('aria-invalid');
+    }
+    for (const p of activePickers) {
+      if (p.kind === 'database') p.picker.setError(validationErrors[p.picker.path] || '');
+      else if (p.kind === 'project') p.picker.setError(validationErrors[p.picker.path] || '');
+      else if (p.kind === 'file') {
+        p.picker.setError(p.picker.rootPath, validationErrors[p.picker.rootPath] || '');
+        p.picker.setError(p.picker.path, validationErrors[p.picker.path] || '');
+      }
+    }
+  };
+
+  const applyEditValidationFeedback = (valRes, nameErr) => {
+    validationErrors = { ...(valRes?.errorsByPointer || {}) };
+    setEditNameError(nameErr || null);
+
+    // Always switch back to Settings tab if submitted from Tools tab!
+    selectTab('settings');
+
+    // Auto-expand any collapsed sections containing errors!
+    const toExpand = Array.isArray(valRes?.collapsedSectionsToExpand) ? valRes.collapsedSectionsToExpand : [];
+    for (const secKey of toExpand) {
+      if (secKey === 'sshTunnel' || secKey === 'jump') sshTunnelExpanded = true;
+      else if (secKey === 'advanced') advancedExpanded = true;
+    }
+    syncDisclosures();
+    syncEditInlineErrorsDom();
+
+    const firstMsg = nameErr || valRes?.firstError || 'Fix the highlighted fields before saving.';
+    const extraCount = Object.keys(validationErrors).length + (nameErr ? 1 : 0) - 1;
+    const summaryText = extraCount > 0 ? `${firstMsg} (+${extraCount} more)` : firstMsg;
+    showError(summaryText, 'Check the connection settings');
+
+    if (nameErr) {
+      byId('edit-name')?.focus?.();
+    } else if (valRes?.firstInvalidPointer) {
+      const target = (byId('panel-settings') || doc).querySelector(`[data-field-pointer="${valRes.firstInvalidPointer}"]`);
+      target?.focus?.();
+    }
+  };
+
+  const notifyEditFieldMutated = pointer => {
+    dirtyFields.add(pointer);
+    suggestionCtrl?.clearAutoFilled(pointer);
+    clearEditFieldError(pointer);
+    markDirty(true);
+    suggestionCtrl?.schedule('both');
+  };
+
+  const updateEditSuggestionsInPlace = snapshot => {
+    if (destroyed || !suggestionCtrl) return;
+    const scope = byId('panel-settings') || doc;
+
+    const notesSlot = byId('edit-helper-notes');
+    if (notesSlot) {
+      const alertEl = suggestionCtrl.renderHelperNotes(snapshot.notes, snapshot.loadingService);
+      editClearNode(notesSlot);
+      notesSlot.appendChild(alertEl);
+    }
+
+    if (Array.isArray(snapshot.newlyFilled) && snapshot.newlyFilled.length > 0) {
+      for (const ptr of snapshot.newlyFilled) {
+        const val = fieldValues.get(ptr);
+        const ctrl = scope.querySelector(`[data-field-pointer="${ptr}"]`);
+        if (ctrl && typeof ctrl.value !== 'undefined') {
+          if (ctrl.type === 'checkbox') ctrl.checked = Boolean(val);
+          else ctrl.value = Array.isArray(val) ? val.join(', ') : (val !== undefined && val !== null ? String(val) : '');
+        }
+      }
+      syncReactiveFields();
+    }
+
+    const slots = scope.querySelectorAll('[data-suggestion-slot]');
+    for (const slot of slots) {
+      const ptr = slot.getAttribute('data-suggestion-slot');
+      if (!ptr) continue;
+      const field = compiledFields.find(f => f.pointer === ptr);
+      if (!field || field.secret) continue;
+      const isTags = field.type === 'array';
+      const curVal = fieldValues.get(ptr);
+      editClearNode(slot);
+      const suggEl = suggestionCtrl.renderFieldSuggestions(ptr, curVal, isTags, pickedVal => {
+        if (isTags) {
+          const prev = Array.isArray(fieldValues.get(ptr)) ? fieldValues.get(ptr) : [];
+          const next = [...new Set([...prev, pickedVal])];
+          fieldValues.set(ptr, next);
+          const ctrl = scope.querySelector(`[data-field-pointer="${ptr}"]`);
+          if (ctrl) ctrl.value = next.join(', ');
+        } else {
+          const nextVal = (field.type === 'integer' || field.type === 'number') ? Number(pickedVal) : pickedVal;
+          fieldValues.set(ptr, nextVal);
+          const ctrl = scope.querySelector(`[data-field-pointer="${ptr}"]`);
+          if (ctrl) ctrl.value = String(nextVal);
+        }
+        notifyEditFieldMutated(ptr);
+        syncReactiveFields(ptr);
+        updateEditSuggestionsInPlace(suggestionCtrl.getState());
+      });
+      const ctrl = scope.querySelector(`[data-field-pointer="${ptr}"]`);
+      if (suggEl) {
+        slot.appendChild(suggEl);
+        if (ctrl && suggEl.datalistId && ctrl.tagName === 'INPUT') {
+          ctrl.setAttribute('list', suggEl.datalistId);
+        }
+      } else if (ctrl && ctrl.tagName === 'INPUT') {
+        ctrl.removeAttribute('list');
+      }
+    }
+
+    const hints = scope.querySelectorAll('[data-autofill-hint]');
+    for (const hEl of hints) {
+      const ptr = hEl.getAttribute('data-autofill-hint');
+      const meta = ptr ? snapshot.autoFilledMeta?.[ptr] : null;
+      if (meta?.source) {
+        hEl.textContent = `Filled in from ${meta.source}.`;
+        hEl.hidden = false;
+      } else {
+        hEl.textContent = '';
+        hEl.hidden = true;
+      }
+    }
+  };
+
+  const destroyEditPickers = () => {
+    for (const p of activePickers) p.picker.destroy?.();
+    activePickers = [];
+    const slot = byId('edit-discovery-fields');
+    if (slot) editClearNode(slot);
+    if (byId('section-discovery')) byId('section-discovery').hidden = true;
+  };
+
+  const mountEditDiscoveryPickers = () => {
+    destroyEditPickers();
+    const schema = effectiveSchema();
+    const slot = byId('edit-discovery-fields');
+    const sec = byId('section-discovery');
+    if (!isRecord(schema) || !slot || !sec) return;
+
+    const existingGetter = () => detail?.id || detail?.name || '';
+    const typeGetter = () => detail?.type || '';
+    const envGetter = () => currentEnv;
+    const onTofuPatch = patch => {
+      configPatchOverlay = editDeepMerge(configPatchOverlay, patch);
+      editFlattenConfigToMap(fieldValues, patch);
+      markDirty(true);
+      renderAllFieldSections();
+    };
+
+    const titles = [];
+    if (isRecord(schema['x-database-selection'])) {
+      const spec = schema['x-database-selection'];
+      const picker = createDatabasePicker({
+        win,
+        doc,
+        mode: 'edit',
+        spec,
+        transport,
+        getType: typeGetter,
+        getEnv: envGetter,
+        getConfig: buildEditConfigPayload,
+        getSecrets: collectHelperSecrets,
+        getExisting: existingGetter,
+        getSelected: () => fieldValues.get(spec.path),
+        getLegacyValue: lp => fieldValues.get(lp),
+        onChange: (nextList, info) => {
+          fieldValues.set(spec.path, nextList);
+          if (spec.legacyPath) fieldValues.delete(spec.legacyPath);
+          if (!info?.migratedFromLegacy) {
+            dirtyFields.add(spec.path);
+            clearEditFieldError(spec.path);
+            markDirty(true);
+          }
+        },
+        onConfigPatch: onTofuPatch,
+        onNeedsConfirmation: (conf, retryFn) => openTrustDialog(conf, retryFn),
+      });
+      slot.appendChild(picker.element);
+      activePickers.push({ kind: 'database', picker });
+      titles.push(spec.title || 'Databases');
+    }
+
+    if (isRecord(schema['x-project-selection'])) {
+      const spec = schema['x-project-selection'];
+      const targetField = compiledFields.find(f => f.pointer === spec.path);
+      const picker = createProjectPicker({
+        win,
+        doc,
+        spec,
+        fieldTitle: targetField?.title || 'Projects',
+        transport,
+        getType: typeGetter,
+        getEnv: envGetter,
+        getConfig: buildEditConfigPayload,
+        getSecrets: collectHelperSecrets,
+        getExisting: existingGetter,
+        getTags: () => fieldValues.get(spec.path),
+        onChange: nextList => {
+          fieldValues.set(spec.path, nextList);
+          dirtyFields.add(spec.path);
+          clearEditFieldError(spec.path);
+          markDirty(true);
+        },
+      });
+      slot.appendChild(picker.element);
+      activePickers.push({ kind: 'project', picker });
+      titles.push(spec.title || targetField?.title || 'Projects');
+    }
+
+    if (isRecord(schema['x-file-selection'])) {
+      const spec = schema['x-file-selection'];
+      const picker = createFileBrowser({
+        win,
+        doc,
+        spec,
+        transport,
+        getType: typeGetter,
+        getEnv: envGetter,
+        getConfig: buildEditConfigPayload,
+        getSecrets: collectHelperSecrets,
+        getExisting: existingGetter,
+        getRootPath: () => fieldValues.get(spec.rootPath),
+        getAllowedFiles: () => fieldValues.get(spec.path),
+        onRootChange: nextRoot => {
+          fieldValues.set(spec.rootPath, nextRoot);
+          dirtyFields.add(spec.rootPath);
+          clearEditFieldError(spec.rootPath);
+          markDirty(true);
+        },
+        onFilesChange: nextFiles => {
+          fieldValues.set(spec.path, nextFiles);
+          dirtyFields.add(spec.path);
+          clearEditFieldError(spec.path);
+          markDirty(true);
+        },
+        onConfigPatch: onTofuPatch,
+        onNeedsConfirmation: (conf, retryFn) => openTrustDialog(conf, retryFn),
+      });
+      slot.appendChild(picker.element);
+      activePickers.push({ kind: 'file', picker });
+      titles.push(spec.title || 'Remote log files');
+    }
+
+    if (titles.length > 0 && byId('section-discovery-title')) {
+      byId('section-discovery-title').textContent = titles[0];
+    }
+    sec.hidden = activePickers.length === 0;
+  };
+
+  const applyEditQuickPaste = rawText => {
+    const qpIn = byId('edit-quick-paste-input');
+    const qpSt = byId('edit-quick-paste-status');
+    const text = String(rawText ?? qpIn?.value ?? '').trim();
+    if (!text || !detail) return;
+    const parsed = parseConnectionString(text, detail.type || '');
+    if (!parsed.matched) {
+      if (qpSt) {
+        qpSt.textContent = 'Not a recognized connection URL (supports postgres://, mysql://, mongodb+srv://, redis://, clickhouse://, sqlserver://, jdbc:, and https://).';
+        qpSt.className = 'gw-field__error';
+        qpSt.hidden = false;
+      }
+      return;
+    }
+
+    if (qpIn) qpIn.value = '';
+    const schema = effectiveSchema();
+    const dbSel = schema?.['x-database-selection'];
+    const hasDbPicker = isRecord(dbSel) && typeof dbSel.path === 'string';
+
+    const applyMatching = () => {
+      const knownPtrs = new Set(compiledFields.filter(f => !f.secret).map(f => f.pointer));
+      for (const op of ownedDiscoveryPointers) knownPtrs.add(op);
+      for (const [ptr, val] of Object.entries(parsed.configPatch || {})) {
+        if (!knownPtrs.has(ptr)) continue;
+        if (hasDbPicker && dbSel.legacyPath && ptr === dbSel.legacyPath && Object.hasOwn(parsed.configPatch, dbSel.path)) {
+          fieldValues.delete(dbSel.legacyPath);
+          continue;
+        }
+        const field = compiledFields.find(f => f.pointer === ptr);
+        let adapted = Array.isArray(val) ? [...val] : val;
+        if (field?.type === 'array' && typeof adapted === 'string') adapted = [adapted];
+        else if (field && field.type !== 'array' && Array.isArray(adapted)) adapted = adapted[0] || '';
+        fieldValues.set(ptr, adapted);
+        dirtyFields.add(ptr);
+        suggestionCtrl?.clearAutoFilled(ptr);
+        clearEditFieldError(ptr);
+      }
+    };
+
+    applyMatching();
+    syncReactiveFields();
+    applyMatching();
+
+    // CRITICAL: NEVER overwrite stored encrypted secrets unless the pasted URL actually contains a password!
+    if (parsed.hadPassword) {
+      const secretPtrSet = new Set(compiledFields.filter(f => f.secret).map(f => f.pointer));
+      for (const [ptr, secVal] of Object.entries(parsed.secretPatch || {})) {
+        if (!secretPtrSet.has(ptr) || typeof secVal !== 'string' || !secVal) continue;
+        const prev = secretUiState.get(ptr) || {
+          state: storedSecrets.has(ptr) ? 'stored' : 'empty',
+          value: '',
+          source: 'direct',
+          path: '',
+          selector: 'raw',
+          key: '',
+          ref: '',
+          revealed: false,
+          saving: false,
+        };
+        prev.state = storedSecrets.has(ptr) ? 'editing' : 'empty';
+        prev.source = 'direct';
+        prev.value = secVal;
+        secretUiState.set(ptr, prev);
+        dirtyFields.add(ptr);
+        clearEditFieldError(ptr);
+      }
+    }
+
+    markDirty(true);
+    renderAllFieldSections();
+    for (const p of activePickers) p.picker.sync?.();
+    suggestionCtrl?.schedule('both');
+
+    if (qpSt) {
+      qpSt.textContent = `Applied ${parsed.label}: ${parsed.summary}.${parsed.hadPassword ? '' : ' Stored credentials were kept untouched.'}`;
+      qpSt.className = 'gw-field__hint grai-autofill-hint';
+      qpSt.hidden = false;
+    }
+  };
+
   const saveSingleSecret = async (field, st) => {
     if (!detail || st.saving || destroyed) return;
     showError('');
@@ -1103,7 +1270,7 @@ export function mountConnectionEdit(win, options = {}) {
         area.setAttribute('data-field-pointer', field.pointer);
         area.addEventListener('input', () => {
           st.value = area.value;
-          markDirty(true);
+          notifyEditFieldMutated(field.pointer);
         });
         secretEl.appendChild(area);
       } else {
@@ -1120,7 +1287,7 @@ export function mountConnectionEdit(win, options = {}) {
         input.setAttribute('data-field-pointer', field.pointer);
         input.addEventListener('input', () => {
           st.value = input.value;
-          markDirty(true);
+          notifyEditFieldMutated(field.pointer);
         });
 
         const revealBtn = doc.createElement('button');
@@ -1146,6 +1313,15 @@ export function mountConnectionEdit(win, options = {}) {
       wrap.appendChild(secretEl);
     }
 
+    const secErrEl = doc.createElement('p');
+    secErrEl.className = 'gw-field__error';
+    secErrEl.setAttribute('data-field-error-for', field.pointer);
+    secErrEl.setAttribute('role', 'alert');
+    const secErrMsg = validationErrors[field.pointer] || '';
+    secErrEl.textContent = secErrMsg;
+    secErrEl.hidden = !secErrMsg;
+    wrap.appendChild(secErrEl);
+
     if (field.description) {
       const hint = doc.createElement('p');
       hint.className = 'gw-field__hint';
@@ -1155,7 +1331,7 @@ export function mountConnectionEdit(win, options = {}) {
     return wrap;
   };
 
-  const fieldsSignature = list => list.map(f => `${f.pointer}|${f.required ? 1 : 0}|${f.secret ? 1 : 0}|${f.sectionKey}|${f.options.map(o => o.value).join(',')}`).join(';');
+  const fieldsSignature = list => list.map(f => `${f.pointer}|${f.required ? 1 : 0}|${f.secret ? 1 : 0}|${f.readOnly ? 1 : 0}|${f.sectionKey}|${f.options.map(o => `${o.value}:${o.forbidden ? 1 : 0}`).join(',')}`).join(';');
 
   const syncReactiveFields = (focusedPointer = null, selStart = null, selEnd = null) => {
     if (!detail) return;
@@ -1196,8 +1372,9 @@ export function mountConnectionEdit(win, options = {}) {
     wrap.className = 'gw-field';
     const current = fieldValues.get(field.pointer);
     const inputId = `ed-${field.pointer.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+    const hasErr = Object.hasOwn(validationErrors, field.pointer);
 
-    if (field.type === 'boolean') {
+    if (field.type === 'boolean' && field.options.length === 0) {
       const label = doc.createElement('label');
       label.className = 'gw-checkbox';
       const input = doc.createElement('input');
@@ -1207,9 +1384,10 @@ export function mountConnectionEdit(win, options = {}) {
       input.checked = Boolean(current);
       input.disabled = field.readOnly;
       input.setAttribute('data-field-pointer', field.pointer);
+      if (hasErr) input.setAttribute('aria-invalid', 'true');
       input.addEventListener('change', () => {
         fieldValues.set(field.pointer, input.checked);
-        markDirty(true);
+        notifyEditFieldMutated(field.pointer);
         syncReactiveFields(field.pointer);
       });
       const ctrl = doc.createElement('span');
@@ -1221,20 +1399,33 @@ export function mountConnectionEdit(win, options = {}) {
       label.appendChild(input);
       label.appendChild(ctrl);
       label.appendChild(txt);
-      if (field.description) {
+      if (field.forbiddenEnv) {
+        const lockHint = doc.createElement('p');
+        lockHint.className = 'gw-checkbox__hint';
+        lockHint.textContent = `${field.title} isn't allowed on ${currentEnv}.`;
+        label.appendChild(lockHint);
+      } else if (field.description) {
         const hint = doc.createElement('p');
         hint.className = 'gw-checkbox__hint';
         hint.textContent = field.description;
         label.appendChild(hint);
       }
       wrap.appendChild(label);
+
+      const errEl = doc.createElement('p');
+      errEl.className = 'gw-field__error';
+      errEl.setAttribute('data-field-error-for', field.pointer);
+      errEl.setAttribute('role', 'alert');
+      errEl.textContent = validationErrors[field.pointer] || '';
+      errEl.hidden = !hasErr;
+      wrap.appendChild(errEl);
       return wrap;
     }
 
     const label = doc.createElement('label');
     label.className = 'gw-field__label';
     label.setAttribute('for', inputId);
-    label.textContent = field.title;
+    label.textContent = field.unit ? `${field.title} (${field.unit})` : field.title;
     if (field.required) {
       const req = doc.createElement('span');
       req.className = 'gw-field__required';
@@ -1243,25 +1434,29 @@ export function mountConnectionEdit(win, options = {}) {
     }
     wrap.appendChild(label);
 
+    let controlEl = null;
     if (field.options.length > 0) {
       const select = doc.createElement('select');
       select.className = 'gw-select';
       select.id = inputId;
       select.disabled = field.readOnly;
       select.setAttribute('data-field-pointer', field.pointer);
+      if (hasErr) select.setAttribute('aria-invalid', 'true');
       for (const optDef of field.options) {
         const opt = doc.createElement('option');
         opt.value = String(optDef.value);
-        opt.textContent = optDef.label;
+        opt.textContent = optDef.forbidden ? `${optDef.label} (not allowed on ${currentEnv})` : optDef.label;
+        if (optDef.forbidden) opt.disabled = true;
         if (String(optDef.value) === String(current ?? field.defaultValue ?? '')) opt.selected = true;
         select.appendChild(opt);
       }
       select.addEventListener('change', () => {
         const matched = field.options.find(o => String(o.value) === select.value);
         fieldValues.set(field.pointer, matched ? matched.value : select.value);
-        markDirty(true);
+        notifyEditFieldMutated(field.pointer);
         syncReactiveFields(field.pointer);
       });
+      controlEl = select;
       wrap.appendChild(select);
     } else if (field.type === 'array') {
       const input = doc.createElement('input');
@@ -1272,12 +1467,14 @@ export function mountConnectionEdit(win, options = {}) {
       input.placeholder = field.placeholder || 'Comma-separated values';
       input.value = Array.isArray(current) ? current.join(', ') : '';
       input.setAttribute('data-field-pointer', field.pointer);
+      if (hasErr) input.setAttribute('aria-invalid', 'true');
       input.addEventListener('input', () => {
         const parsed = input.value.split(',').map(s => s.trim()).filter(Boolean);
         fieldValues.set(field.pointer, parsed);
-        markDirty(true);
+        notifyEditFieldMutated(field.pointer);
         syncReactiveFields(field.pointer, input.selectionStart, input.selectionEnd);
       });
+      controlEl = input;
       wrap.appendChild(input);
     } else if (field.multiline) {
       const area = doc.createElement('textarea');
@@ -1288,11 +1485,13 @@ export function mountConnectionEdit(win, options = {}) {
       area.placeholder = field.placeholder;
       area.value = current !== undefined && current !== null ? String(current) : '';
       area.setAttribute('data-field-pointer', field.pointer);
+      if (hasErr) area.setAttribute('aria-invalid', 'true');
       area.addEventListener('input', () => {
         fieldValues.set(field.pointer, area.value);
-        markDirty(true);
+        notifyEditFieldMutated(field.pointer);
         syncReactiveFields(field.pointer, area.selectionStart, area.selectionEnd);
       });
+      controlEl = area;
       wrap.appendChild(area);
     } else {
       const input = doc.createElement('input');
@@ -1305,17 +1504,68 @@ export function mountConnectionEdit(win, options = {}) {
       input.placeholder = field.placeholder;
       input.value = current !== undefined && current !== null ? String(current) : '';
       input.setAttribute('data-field-pointer', field.pointer);
+      if (hasErr) input.setAttribute('aria-invalid', 'true');
       input.addEventListener('input', () => {
         if (field.type === 'integer' || field.type === 'number') {
-          const n = Number(input.value);
-          fieldValues.set(field.pointer, input.value === '' || !Number.isFinite(n) ? '' : n);
+          const trimmed = input.value.trim();
+          const n = Number(trimmed);
+          fieldValues.set(field.pointer, trimmed === '' ? '' : (Number.isFinite(n) ? n : trimmed));
         } else {
           fieldValues.set(field.pointer, input.value);
         }
-        markDirty(true);
+        notifyEditFieldMutated(field.pointer);
         syncReactiveFields(field.pointer, input.selectionStart, input.selectionEnd);
       });
+      input.addEventListener('blur', () => {
+        suggestionCtrl?.applySchemeCompletionOnBlur(field.pointer);
+      });
+      controlEl = input;
       wrap.appendChild(input);
+    }
+
+    const errEl = doc.createElement('p');
+    errEl.className = 'gw-field__error';
+    errEl.setAttribute('data-field-error-for', field.pointer);
+    errEl.setAttribute('role', 'alert');
+    errEl.textContent = validationErrors[field.pointer] || '';
+    errEl.hidden = !hasErr;
+    wrap.appendChild(errEl);
+
+    const autoHint = doc.createElement('p');
+    autoHint.className = 'gw-field__hint grai-autofill-hint';
+    autoHint.setAttribute('data-autofill-hint', field.pointer);
+    const autoMeta = suggestionCtrl?.getAutoFilled(field.pointer);
+    autoHint.textContent = autoMeta?.source ? `Filled in from ${autoMeta.source}.` : '';
+    autoHint.hidden = !autoMeta?.source;
+    wrap.appendChild(autoHint);
+
+    if (field.options.length === 0) {
+      const suggSlot = doc.createElement('div');
+      suggSlot.setAttribute('data-suggestion-slot', field.pointer);
+      if (suggestionCtrl) {
+        const suggEl = suggestionCtrl.renderFieldSuggestions(field.pointer, current, field.type === 'array', pickedVal => {
+          if (field.type === 'array') {
+            const prev = Array.isArray(fieldValues.get(field.pointer)) ? fieldValues.get(field.pointer) : [];
+            const next = [...new Set([...prev, pickedVal])];
+            fieldValues.set(field.pointer, next);
+            if (controlEl) controlEl.value = next.join(', ');
+          } else {
+            const nextVal = (field.type === 'integer' || field.type === 'number') ? Number(pickedVal) : pickedVal;
+            fieldValues.set(field.pointer, nextVal);
+            if (controlEl) controlEl.value = String(nextVal);
+          }
+          notifyEditFieldMutated(field.pointer);
+          syncReactiveFields(field.pointer);
+          updateEditSuggestionsInPlace(suggestionCtrl.getState());
+        });
+        if (suggEl) {
+          suggSlot.appendChild(suggEl);
+          if (controlEl && suggEl.datalistId && controlEl.tagName === 'INPUT') {
+            controlEl.setAttribute('list', suggEl.datalistId);
+          }
+        }
+      }
+      wrap.appendChild(suggSlot);
     }
 
     if (field.description) {
@@ -1364,6 +1614,7 @@ export function mountConnectionEdit(win, options = {}) {
     const advList = [];
 
     for (const field of compiledFields) {
+      if (ownedDiscoveryPointers.has(field.pointer)) continue;
       if (field.optionalSectionRoot && EDIT_OPTIONAL_HOST_SECTIONS.has(field.optionalSectionRoot)) {
         sshList.push(field);
       } else if (field.advanced) {
@@ -1462,10 +1713,13 @@ export function mountConnectionEdit(win, options = {}) {
   const resetFormFromDetail = (nextDetail) => {
     detail = nextDetail;
     fieldValues.clear();
+    dirtyFields.clear();
     storedSecrets.clear();
     secretUiState.clear();
+    validationErrors = {};
     configPatchOverlay = {};
     pendingConfirmation = null;
+    pendingTrustRetry = null;
 
     currentName = detail.name || '';
     currentEnv = (detail.env || 'dev').toLowerCase();
@@ -1473,7 +1727,11 @@ export function mountConnectionEdit(win, options = {}) {
 
     const nameIn = byId('edit-name');
     if (nameIn) nameIn.value = currentName;
-    if (byId('edit-name-error')) byId('edit-name-error').hidden = true;
+    setEditNameError(null);
+    const qpIn = byId('edit-quick-paste-input');
+    const qpSt = byId('edit-quick-paste-status');
+    if (qpIn) qpIn.value = '';
+    if (qpSt) { qpSt.textContent = ''; qpSt.hidden = true; }
 
     if (Array.isArray(detail.secrets)) {
       for (const s of detail.secrets) {
@@ -1486,6 +1744,7 @@ export function mountConnectionEdit(win, options = {}) {
     }
 
     const schema = effectiveSchema();
+    ownedDiscoveryPointers = getDiscoveryOwnedPointers(schema);
     const secretList = Array.isArray(detail.secretFields) ? detail.secretFields : [];
 
     // Two-pass compile so initial schema values & defaults reveal conditional branches (like SSH tunnel auth).
@@ -1505,11 +1764,37 @@ export function mountConnectionEdit(win, options = {}) {
     sshTunnelExpanded = isNonEmptyString(sshHost, 255);
     advancedExpanded = compiledFields.some(f => f.advanced && !f.secret && !editIsEmptyVal(fieldValues.get(f.pointer)) && fieldValues.get(f.pointer) !== f.defaultValue);
 
+    suggestionCtrl?.destroy();
+    suggestionCtrl = createSuggestionController({
+      win,
+      doc,
+      mode: 'edit',
+      transport,
+      getType: () => detail?.type || '',
+      getEnv: () => currentEnv,
+      getConfig: buildEditConfigPayload,
+      getSecrets: collectHelperSecrets,
+      getExisting: () => detail?.id || detail?.name || '',
+      isDirty: () => dirty,
+      isFieldDirty: ptr => dirtyFields.has(ptr),
+      getFieldValue: ptr => fieldValues.get(ptr),
+      getFieldDefault: ptr => compiledFields.find(f => f.pointer === ptr)?.defaultValue,
+      setFieldValue: (ptr, val) => {
+        fieldValues.set(ptr, val);
+      },
+      onUpdate: updateEditSuggestionsInPlace,
+    });
+    const notesSlot = byId('edit-helper-notes');
+    if (notesSlot) editClearNode(notesSlot);
+
     syncHeaderAndStats();
     syncEnvCards();
     renderAllFieldSections();
+    mountEditDiscoveryPickers();
     renderToolsTab();
     markDirty(false);
+    // In edit mode, only schedule LOCAL suggestions on open; SERVICE never fires until dirty === true!
+    suggestionCtrl?.schedule('local');
   };
 
   const applyInitialData = data => {
@@ -1595,8 +1880,9 @@ export function mountConnectionEdit(win, options = {}) {
     }
   };
 
-  const openTrustDialog = conf => {
+  const openTrustDialog = (conf, retryFn = null) => {
     pendingConfirmation = conf;
+    pendingTrustRetry = retryFn;
     const dlg = byId('dlg-trust');
     byId('dlg-trust-t').textContent = conf.kind === 'host-key' ? 'Confirm SSH host key' : 'Confirmation required';
     byId('dlg-trust-d').textContent = conf.text || 'Compare the fingerprint shown by the server before trusting it.';
@@ -1626,6 +1912,23 @@ export function mountConnectionEdit(win, options = {}) {
   const runTestEdit = async (trustHostKey = false) => {
     if (!detail || testing || busy || destroyed) return;
     showError('');
+
+    const valRes = validateSchemaFields({
+      schema: effectiveSchema(),
+      fields: compiledFields,
+      values: fieldValues,
+      secretState: secretUiState,
+      storedSecrets,
+      env: currentEnv,
+      mode: 'edit',
+    });
+    if (!valRes.valid) {
+      applyEditValidationFeedback(valRes, null);
+      return;
+    }
+    validationErrors = {};
+    syncEditInlineErrorsDom();
+
     testing = true;
     const testBtn = byId('test-edit-button');
     if (testBtn) {
@@ -1694,17 +1997,25 @@ export function mountConnectionEdit(win, options = {}) {
     if (!detail || busy || testing || destroyed) return;
     showError('');
 
-    const nameVal = (byId('edit-name')?.value || '').trim().toLowerCase();
-    const nameErrEl = byId('edit-name-error');
-    if (!EDIT_CONN_NAME_RE.test(nameVal)) {
-      if (nameErrEl) {
-        nameErrEl.textContent = 'Name must start with a lowercase letter or digit and use only lowercase letters, digits, hyphens, or underscores.';
-        nameErrEl.hidden = false;
-      }
-      selectTab('settings');
+    const rawNameVal = (byId('edit-name')?.value || '').trim();
+    const nameErr = validateConnectionName(rawNameVal);
+    const valRes = validateSchemaFields({
+      schema: effectiveSchema(),
+      fields: compiledFields,
+      values: fieldValues,
+      secretState: secretUiState,
+      storedSecrets,
+      env: currentEnv,
+      mode: 'edit',
+    });
+    if (nameErr || !valRes.valid) {
+      applyEditValidationFeedback(valRes, nameErr);
       return;
     }
-    if (nameErrEl) nameErrEl.hidden = true;
+    validationErrors = {};
+    setEditNameError(null);
+    syncEditInlineErrorsDom();
+    const nameVal = rawNameVal;
 
     setBusy(true);
     try {
@@ -1863,8 +2174,22 @@ export function mountConnectionEdit(win, options = {}) {
   // Event listeners
   const onNameInput = () => {
     currentName = byId('edit-name').value;
-    if (byId('edit-name-error')) byId('edit-name-error').hidden = true;
+    setEditNameError(validateConnectionName(currentName));
     markDirty(true);
+  };
+  const onEditQuickPasteApply = () => applyEditQuickPaste();
+  const onEditQuickPasteKeyDown = ev => {
+    if (ev?.key === 'Enter') {
+      ev.preventDefault?.();
+      applyEditQuickPaste();
+    }
+  };
+  const onEditQuickPasteEvent = ev => {
+    const pasted = ev?.clipboardData?.getData?.('text') || '';
+    if (pasted && parseConnectionString(pasted, detail?.type || '').matched) {
+      ev.preventDefault?.();
+      applyEditQuickPaste(pasted);
+    }
   };
   const onEnvRadio = envVal => () => {
     currentEnv = envVal;
@@ -1874,8 +2199,18 @@ export function mountConnectionEdit(win, options = {}) {
       envBadge.className = `gw-env gw-env--${envVal}`;
       envBadge.textContent = envVal.toUpperCase();
     }
+    const schema = effectiveSchema();
+    applyEnvDefaultsToMap(schema, fieldValues, envVal, dirtyFields);
+    const secretList = Array.isArray(detail?.secretFields) ? detail.secretFields : [];
+    compiledFields = compileEditSchemaFields(schema, currentEnv, secretList, fieldValues);
+    for (const f of compiledFields) {
+      if (f.secret || fieldValues.has(f.pointer)) continue;
+      if (f.defaultValue !== undefined) fieldValues.set(f.pointer, f.defaultValue);
+    }
     markDirty(true);
-    syncReactiveFields();
+    renderAllFieldSections();
+    for (const p of activePickers) p.picker.sync?.();
+    suggestionCtrl?.schedule('both');
   };
   const onSshToggle = () => { sshTunnelExpanded = !sshTunnelExpanded; syncDisclosures(); };
   const onAdvToggle = () => { advancedExpanded = !advancedExpanded; syncDisclosures(); };
@@ -1889,6 +2224,7 @@ export function mountConnectionEdit(win, options = {}) {
   };
   const onTestClick = () => void runTestEdit(false);
   const onTrustConfirm = () => {
+    const retryFn = pendingTrustRetry;
     if (pendingConfirmation && isRecord(pendingConfirmation.configPatch)) {
       configPatchOverlay = editDeepMerge(configPatchOverlay, pendingConfirmation.configPatch);
       editFlattenConfigToMap(fieldValues, pendingConfirmation.configPatch);
@@ -1897,9 +2233,11 @@ export function mountConnectionEdit(win, options = {}) {
     }
     closeDialog(byId('dlg-trust'));
     pendingConfirmation = null;
-    void runTestEdit(true);
+    pendingTrustRetry = null;
+    if (typeof retryFn === 'function') retryFn();
+    else void runTestEdit(true);
   };
-  const onTrustClose = () => { closeDialog(byId('dlg-trust')); pendingConfirmation = null; };
+  const onTrustClose = () => { closeDialog(byId('dlg-trust')); pendingConfirmation = null; pendingTrustRetry = null; };
   const onDelClose = () => closeDialog(byId('dlg-delete-connection'));
   const onThemeToggle = () => {
     const { resolved } = transport.theme.get();
@@ -1913,6 +2251,9 @@ export function mountConnectionEdit(win, options = {}) {
   };
 
   byId('edit-name')?.addEventListener('input', onNameInput);
+  byId('edit-quick-paste-apply-btn')?.addEventListener('click', onEditQuickPasteApply);
+  byId('edit-quick-paste-input')?.addEventListener('keydown', onEditQuickPasteKeyDown);
+  byId('edit-quick-paste-input')?.addEventListener('paste', onEditQuickPasteEvent);
   const envHandlers = ['dev', 'stage', 'prod'].map(v => {
     const el = byId(`env-radio-${v}`);
     const fn = onEnvRadio(v);
@@ -1949,8 +2290,14 @@ export function mountConnectionEdit(win, options = {}) {
     destroyed = true;
     for (const tid of toastTimers) win.clearTimeout(tid);
     toastTimers.clear();
+    suggestionCtrl?.destroy();
+    suggestionCtrl = null;
+    destroyEditPickers();
     transport.destroy();
     byId('edit-name')?.removeEventListener('input', onNameInput);
+    byId('edit-quick-paste-apply-btn')?.removeEventListener('click', onEditQuickPasteApply);
+    byId('edit-quick-paste-input')?.removeEventListener('keydown', onEditQuickPasteKeyDown);
+    byId('edit-quick-paste-input')?.removeEventListener('paste', onEditQuickPasteEvent);
     for (const [el, fn] of envHandlers) el?.removeEventListener('change', fn);
     byId('access-switch-input')?.removeEventListener('change', onAccessToggle);
     byId('edit-health-pill')?.removeEventListener('click', onHealthClick);

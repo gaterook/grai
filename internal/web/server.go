@@ -362,11 +362,20 @@ func (s *Server) handleConnectPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	types, cards := s.engine.ListConnectorTypes("")
+	existingNames := []string{}
+	if conns, cerr := s.engine.ListConnections(r.Context()); cerr == nil {
+		for _, c := range conns {
+			if c.Name != "" {
+				existingNames = append(existingNames, c.Name)
+			}
+		}
+	}
 	initial := map[string]any{
 		"ticket":             ft.Ticket,
 		"ephemeralPublicKey": ft.EphemeralPublicKey,
 		"connectors":         types,
 		"cards":              cards,
+		"existingNames":      existingNames,
 	}
 	if pt := strings.TrimSpace(r.URL.Query().Get("type")); pt != "" {
 		initial["preselectType"] = pt

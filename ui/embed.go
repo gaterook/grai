@@ -19,13 +19,14 @@ var AssetsFS embed.FS
 
 // ScreensFS holds the single-file GRAI screen templates, shared dual-transport helper, and layout CSS.
 //
-//go:embed screens/grai-screens.css screens/transport.js screens/approval-card.html screens/approval-card.js screens/connection-form.html screens/connection-form.js screens/connection-edit.html screens/connection-edit.js screens/console.html screens/console.js
+//go:embed screens/grai-screens.css screens/transport.js screens/form-helpers.js screens/approval-card.html screens/approval-card.js screens/connection-form.html screens/connection-form.js screens/connection-edit.html screens/connection-edit.js screens/console.html screens/console.js
 var ScreensFS embed.FS
 
 var (
 	reFontFace       = regexp.MustCompile(`(?s)@font-face\s*\{[^}]*\}`)
 	reCharset        = regexp.MustCompile(`@charset\s+"[^"]+";`)
 	reTransportImp   = regexp.MustCompile(`(?ms)^import\s+\{[^}]*\}\s+from\s+['"]\.\/transport\.js['"];?\s*\n?`)
+	reFormHelpersImp = regexp.MustCompile(`(?ms)^import\s+\{[^}]*\}\s+from\s+['"]\.\/form-helpers\.js['"];?\s*\n?`)
 	reExportPrefix   = regexp.MustCompile(`(?m)^export\s+`)
 	reCloseStyleTag  = regexp.MustCompile(`(?i)</style`)
 	reCloseScriptTag = regexp.MustCompile(`(?i)</script`)
@@ -148,8 +149,22 @@ func assembleAssets(name string) (templateHTML string, css string, script string
 
 	transportInline := reExportPrefix.ReplaceAllString(string(transportBytes), "")
 	screenInline := reTransportImp.ReplaceAllString(string(screenJSBytes), "")
+	screenInline = reFormHelpersImp.ReplaceAllString(screenInline, "")
 	screenInline = reExportPrefix.ReplaceAllString(screenInline, "")
-	script = strings.TrimSpace(transportInline) + "\n\n" + strings.TrimSpace(screenInline) + "\n"
+
+	var parts []string
+	parts = append(parts, strings.TrimSpace(transportInline))
+	if name == "connection-form" || name == "connection-edit" {
+		formHelpersBytes, err := ScreensFS.ReadFile("screens/form-helpers.js")
+		if err != nil {
+			return "", "", "", "", "", fmt.Errorf("ui: read form-helpers.js: %w", err)
+		}
+		fhInline := reTransportImp.ReplaceAllString(string(formHelpersBytes), "")
+		fhInline = reExportPrefix.ReplaceAllString(fhInline, "")
+		parts = append(parts, strings.TrimSpace(fhInline))
+	}
+	parts = append(parts, strings.TrimSpace(screenInline))
+	script = strings.Join(parts, "\n\n") + "\n"
 	if reCloseScriptTag.MatchString(script) {
 		return "", "", "", "", "", errors.New("ui: script contains unescaped </script tag")
 	}

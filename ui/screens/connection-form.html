@@ -22,8 +22,9 @@
       </header>
 
       <div class="gw-card__body gw-stack">
-        <div class="gw-alert gw-alert--danger" id="form-error" role="alert" hidden>
+        <div class="gw-alert gw-alert--danger gw-alert--compact" id="form-error" role="alert" hidden>
           <div class="gw-alert__content">
+            <p class="gw-alert__title" id="form-error-title" hidden></p>
             <p class="gw-alert__body" id="form-error-message"></p>
           </div>
         </div>
@@ -42,8 +43,21 @@
           </div>
 
           <div class="gw-field">
-            <label class="gw-field__label" for="connector-search">Search services</label>
-            <input class="gw-input" id="connector-search" type="search" autocomplete="off" placeholder="Search PostgreSQL, Supabase, Redis, Kubernetes, S3, Stripe…">
+            <label class="gw-field__label" for="connector-search">Search services or paste a connection URL</label>
+            <input class="gw-input" id="connector-search" type="search" autocomplete="off" placeholder="Search PostgreSQL, Supabase, Redis… or paste postgres://, mysql://, mongodb+srv://, redis://">
+          </div>
+
+          <div class="grai-paste-card" id="paste-detect-card" hidden>
+            <div class="grai-row grai-row--between">
+              <div class="gw-stack gw-stack--sm">
+                <div class="grai-row">
+                  <strong class="grai-section-title">From your paste</strong>
+                  <span class="gw-badge gw-badge--brand gw-badge--sm" id="paste-detect-type"></span>
+                </div>
+                <p class="grai-muted" id="paste-detect-summary"></p>
+              </div>
+              <button class="gw-btn gw-btn--primary gw-btn--sm" id="paste-detect-use-btn" type="button">Use settings →</button>
+            </div>
           </div>
 
           <div class="grai-chips" id="category-chips" role="group" aria-label="Filter by category"></div>
@@ -70,13 +84,25 @@
             <button class="gw-btn gw-btn--ghost gw-btn--sm" id="change-connector-button" type="button">Change connector</button>
           </div>
 
+          <div class="grai-quick-paste" id="quick-paste-bar">
+            <label class="gw-field__label" for="quick-paste-input">
+              Paste connection URL / DSN <span class="gw-field__optional">Optional</span>
+            </label>
+            <div class="grai-row">
+              <input class="gw-input gw-input--sm gw-input--mono grai-grow" id="quick-paste-input" type="text" autocomplete="off" spellcheck="false" placeholder="postgres://user:pass@host:5432/db?sslmode=require">
+              <button class="gw-btn gw-btn--secondary gw-btn--sm" id="quick-paste-apply-btn" type="button">Apply</button>
+            </div>
+            <p class="gw-field__hint" id="quick-paste-status" hidden></p>
+          </div>
+
           <div class="grai-field-grid">
             <div class="gw-field">
               <label class="gw-field__label" for="conn-name">
                 Connection name <span class="gw-field__required">Required</span>
               </label>
               <input class="gw-input gw-input--mono" id="conn-name" type="text" required maxlength="64" placeholder="e.g. orders-dev">
-              <p class="gw-field__hint">Lowercase letters, digits, hyphens, or underscores.</p>
+              <p class="gw-field__error" id="conn-name-error" role="alert" hidden></p>
+              <p class="gw-field__hint" id="conn-name-hint">Lowercase letters, digits, and dashes.</p>
             </div>
 
             <div class="gw-field">
@@ -97,7 +123,11 @@
             </div>
           </div>
 
+          <div id="helper-notes-slot"></div>
+
           <div class="gw-stack" id="dynamic-fields"></div>
+
+          <div class="gw-stack" id="discovery-fields" hidden></div>
 
           <details class="grai-details" id="advanced-section" hidden>
             <summary>Advanced settings</summary>

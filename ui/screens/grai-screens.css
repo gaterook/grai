@@ -1032,3 +1032,104 @@ html, body {
     gap: var(--gw-space-1);
   }
 }
+
+/* ── Quick-Paste Bar, Suggestion Chips, Discovery Pickers & Inline Validation ── */
+
+.grai-paste-card {
+  padding: var(--gw-space-3) var(--gw-space-4);
+  border-radius: var(--gw-radius-md);
+  border: var(--gw-border-width-default) solid var(--gw-color-brand-border);
+  border-inline-start-width: 4px;
+  border-inline-start-color: var(--gw-color-brand-solid);
+  background: var(--gw-color-brand-subtle);
+}
+
+.grai-quick-paste {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gw-space-1-5);
+  padding: var(--gw-space-3);
+  border-radius: var(--gw-radius-md);
+  border: var(--gw-border-width-default) dashed var(--gw-color-border-default);
+  background: var(--gw-color-bg-sunken);
+}
+
+.grai-suggestions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gw-space-1);
+  margin-block-start: var(--gw-space-1);
+}
+
+.grai-suggestion-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--gw-space-1) var(--gw-space-2);
+}
+
+.grai-suggestion-chip {
+  padding: 2px var(--gw-space-1-5);
+  min-block-size: auto;
+  font-size: var(--gw-type-caption-size);
+  line-height: 1.35;
+  border-radius: var(--gw-radius-xs, 4px);
+  background: var(--gw-color-bg-sunken);
+  border: var(--gw-border-width-default) solid var(--gw-color-border-subtle);
+  text-decoration: none;
+}
+
+.grai-suggestion-chip:hover:not(:disabled) {
+  background: var(--gw-color-brand-subtle);
+  border-color: var(--gw-color-brand-border);
+  text-decoration: underline;
+}
+
+.grai-helper-notes__loading {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--gw-space-2);
+}
+
+.grai-discovery-box {
+  padding: var(--gw-space-3);
+  border-radius: var(--gw-radius-md);
+  border: var(--gw-border-width-default) solid var(--gw-color-border-default);
+  background: var(--gw-color-bg-sunken);
+}
+
+.grai-db-checkbox-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: var(--gw-space-1-5) var(--gw-space-3);
+  max-block-size: 240px;
+  overflow-y: auto;
+  padding: var(--gw-space-2);
+  border-radius: var(--gw-radius-sm);
+  border: var(--gw-border-width-default) solid var(--gw-color-border-subtle);
+  background: var(--gw-color-bg-surface);
+}
+
+.grai-db-checkbox {
+  min-inline-size: 0;
+}
+
+.grai-file-toolbar {
+  padding: var(--gw-space-2);
+  border-radius: var(--gw-radius-sm);
+  background: var(--gw-color-bg-surface);
+  border: var(--gw-border-width-default) solid var(--gw-color-border-subtle);
+}
+
+.grai-file-table-wrap {
+  max-block-size: 260px;
+  overflow-y: auto;
+  background: var(--gw-color-bg-surface);
+  border-radius: var(--gw-radius-sm);
+  border: var(--gw-border-width-default) solid var(--gw-color-border-subtle);
+}
+
+.grai-autofill-hint {
+  color: var(--gw-color-info-fg, var(--gw-color-text-secondary));
+}
+

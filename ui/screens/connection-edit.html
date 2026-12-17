@@ -108,6 +108,7 @@
 
       <!-- Tab 1: Settings (remains mounted via [hidden] so switching tabs preserves unsaved edits) -->
       <div class="gw-tabs__panel gw-stack gw-stack--lg" id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" tabindex="0">
+        <div id="edit-helper-notes"></div>
         <form class="gw-form" id="edit-settings-form" novalidate>
           <!-- Section 1: Connection -->
           <section class="gw-form__section" id="section-connection" aria-labelledby="section-connection-title">
@@ -116,13 +117,23 @@
               <p class="gw-form__description">Name and target settings. Agents reach this connection using its slug name.</p>
             </header>
             <div class="gw-form__rows">
+              <div class="grai-quick-paste" id="edit-quick-paste-bar">
+                <label class="gw-field__label" for="edit-quick-paste-input">
+                  Paste connection URL / DSN <span class="gw-field__optional">Optional</span>
+                </label>
+                <div class="grai-row">
+                  <input class="gw-input gw-input--sm gw-input--mono grai-grow" id="edit-quick-paste-input" type="text" autocomplete="off" spellcheck="false" placeholder="Paste URL to fill host, port, database, or credentials…">
+                  <button class="gw-btn gw-btn--secondary gw-btn--sm" id="edit-quick-paste-apply-btn" type="button">Apply</button>
+                </div>
+                <p class="gw-field__hint" id="edit-quick-paste-status" hidden></p>
+              </div>
               <div class="gw-field">
                 <label class="gw-field__label" for="edit-name">
                   Name <span class="gw-field__required">Required</span>
                 </label>
                 <input class="gw-input gw-input--mono" id="edit-name" type="text" autocomplete="off" spellcheck="false" maxlength="64" required>
-                <p class="gw-field__error" id="edit-name-error" hidden></p>
-                <p class="gw-field__hint" id="edit-name-hint">Lowercase letters, digits, hyphens, or underscores. Renaming applies from the next call; past calls keep the old name.</p>
+                <p class="gw-field__error" id="edit-name-error" role="alert" hidden></p>
+                <p class="gw-field__hint" id="edit-name-hint">Lowercase letters, digits, and dashes. Renaming applies from the next call; past calls keep the old name.</p>
               </div>
               <div class="gw-form__rows" id="connection-dynamic-fields"></div>
             </div>
@@ -135,6 +146,15 @@
               <p class="gw-form__description">Stored encrypted in your local vault. Existing secret values are never revealed; replace individual secrets in place without losing unsaved edits.</p>
             </header>
             <div class="gw-form__rows" id="credentials-fields"></div>
+          </section>
+
+          <!-- Section 2b: Resource Discovery (x-database-selection / x-project-selection / x-file-selection) -->
+          <section class="gw-form__section" id="section-discovery" aria-labelledby="section-discovery-title" hidden>
+            <header class="gw-form__section-header">
+              <h2 class="gw-form__legend" id="section-discovery-title">Resources</h2>
+              <p class="gw-form__description" id="section-discovery-desc">Choose which databases, projects, or log files agents can reach through this connection.</p>
+            </header>
+            <div class="gw-form__rows" id="edit-discovery-fields"></div>
           </section>
 
           <!-- Section 3: Environment and safety -->

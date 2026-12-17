@@ -64,6 +64,13 @@ func TestRenderMcpAppAllScreens(t *testing.T) {
 			if strings.Contains(scriptBody, "from './transport.js'") {
 				t.Fatalf("relative transport.js import was not stripped in %q", name)
 			}
+			if strings.Contains(scriptBody, "from './form-helpers.js'") {
+				t.Fatalf("relative form-helpers.js import was not stripped in %q", name)
+			}
+			wantHelpers := name == "connection-form" || name == "connection-edit"
+			if gotHelpers := strings.Contains(scriptBody, "window.GraiFormHelpers"); gotHelpers != wantHelpers {
+				t.Fatalf("screen %q form-helpers embed=%v, want %v", name, gotHelpers, wantHelpers)
+			}
 		})
 	}
 }

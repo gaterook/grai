@@ -25,9 +25,25 @@ import {
 } from '../screens/connection-form.js';
 import { mountConsole } from '../screens/console.js';
 import { mountConnectionEdit } from '../screens/connection-edit.js';
+import {
+  GraiFormHelpers,
+  applyEnvDefaults,
+  createDatabasePicker,
+  createFileBrowser,
+  createProjectPicker,
+  createSuggestionController,
+  isEnvForbidden,
+  mergeSuggestions,
+  parseConnectionString,
+  proposeConnectionName,
+  slugifyName,
+  validateConnectionName,
+  validateSchemaFields,
+} from '../screens/form-helpers.js';
 
 const screensDir = new URL('../screens/', import.meta.url);
 const transportSrc = await readFile(new URL('transport.js', screensDir), 'utf8');
+const formHelpersSrc = await readFile(new URL('form-helpers.js', screensDir), 'utf8');
 const approvalHtml = await readFile(new URL('approval-card.html', screensDir), 'utf8');
 const approvalJs = await readFile(new URL('approval-card.js', screensDir), 'utf8');
 const connHtml = await readFile(new URL('connection-form.html', screensDir), 'utf8');
@@ -168,6 +184,9 @@ class FakeElement extends FakeNode {
   click() {
     if (this.disabled) return;
     this.dispatchEvent(new FakeEvent('click', { target: this }));
+  }
+  focus() {
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
   }
   getBoundingClientRect() {
     return { width: 640, height: 420 };
@@ -422,6 +441,14 @@ function createWindow(html, { bootstrap = null, origin = 'https://host.example',
 // ── 1. Static Template, Security, and Bundling Checks ──
 
 test('all single-file templates obey strict CSP placeholders, zero inline handlers, zero innerHTML, and zero PIN/unlock prompts', () => {
+  assert.doesNotMatch(formHelpersSrc, /\.innerHTML|\beval\(|new Function\(/, 'form-helpers.js must never use innerHTML/eval');
+  assert.doesNotMatch(formHelpersSrc, /<\/script/i, 'form-helpers.js must not contain closing script tag');
+
+  const transportInline = transportSrc.replace(/^export\s+/gm, '');
+  const formHelpersInline = formHelpersSrc
+    .replace(/^import\s+\{[^}]*\}\s+from\s+['"]\.\/transport\.js['"];?\s*\n?/ms, '')
+    .replace(/^export\s+/gm, '');
+
   for (const [name, html, js] of [
     ['approval-card', approvalHtml, approvalJs],
     ['connection-form', connHtml, connJs],
@@ -436,12 +463,15 @@ test('all single-file templates obey strict CSP placeholders, zero inline handle
     assert.doesNotMatch(js, /\.innerHTML|\beval\(|new Function\(/, `${name} js must never use innerHTML/eval`);
     assert.doesNotMatch(html.toLowerCase(), /touchid|touch id|enter pin|owner pin|unlock vault|master passphrase/, `${name} must have no PIN/unlock`);
 
-    // Simulate Go ui/embed.go inline bundling and verify valid JS syntax.
-    const transportInline = transportSrc.replace(/^export\s+/gm, '');
+    // Simulate Go ui/embed.go inline bundling (prepending form-helpers.js for connection-form & connection-edit) and verify valid JS syntax.
     const screenInline = js
       .replace(/^import\s+\{[^}]*\}\s+from\s+['"]\.\/transport\.js['"];?\s*\n?/ms, '')
+      .replace(/^import\s+\{[^}]*\}\s+from\s+['"]\.\/form-helpers\.js['"];?\s*\n?/ms, '')
       .replace(/^export\s+/gm, '');
-    const bundled = `${transportInline.trim()}\n\n${screenInline.trim()}\n`;
+    const parts = [transportInline.trim()];
+    if (name === 'connection-form' || name === 'connection-edit') parts.push(formHelpersInline.trim());
+    parts.push(screenInline.trim());
+    const bundled = `${parts.join('\n\n')}\n`;
     assert.doesNotMatch(bundled, /<\/script/i, `${name} bundled script must not contain closing script tag`);
     assert.doesNotThrow(() => new vm.Script(bundled, { filename: `${name}.bundled.js` }), `${name} bundle must parse cleanly`);
   }
@@ -2264,6 +2294,767 @@ test('connection-edit renders GateRook sections, in-place secret replace, Test +
   assert.ok(calls.some(c => c.method === 'DELETE' && c.url === '/api/connections/cn_orders_1'));
   assert.equal(assignedUrl, '/console');
 });
+
+// ── 13. Shared Form Helpers, Discovery Pickers, Schema Validators & Form Integration (Step B) ──
+
+test('parseConnectionString parses PostgreSQL, MySQL, MongoDB+SRV, Redis/Rediss, ClickHouse, SQL Server, JDBC, and HTTP without leaking passwords into configPatch', () => {
+  assert.equal(typeof GraiFormHelpers.parseConnectionString, 'function');
+
+  // PostgreSQL
+  const pg = parseConnectionString('postgres://alice:s%40cretPW@db.dev.internal:5432/orders?sslmode=require');
+  assert.equal(pg.matched, true);
+  assert.equal(pg.type, 'postgres');
+  assert.equal(pg.hadPassword, true);
+  assert.equal(pg.configPatch['/connection/host'], 'db.dev.internal');
+  assert.equal(pg.configPatch['/connection/port'], 5432);
+  assert.deepEqual(pg.configPatch['/connection/databases'], ['orders']);
+  assert.equal(pg.configPatch['/connection/database'], 'orders');
+  assert.equal(pg.configPatch['/credentials/user'], 'alice');
+  assert.equal(pg.configPatch['/connection/sslMode'], 'require');
+  assert.equal(pg.configPatch['/advanced/sslMode'], 'require');
+  assert.equal(pg.secretPatch['/credentials/password'], 's@cretPW');
+  assert.ok(!JSON.stringify(pg.configPatch).includes('s@cretPW'), 'password must NEVER leak into configPatch');
+  assert.ok(!pg.summary.includes('s@cretPW'), 'password must NEVER leak into summary');
+
+  // MySQL & MariaDB
+  const my = parseConnectionString('mysql://reader:mySecret1@mysql.acme.internal:3307/shop?ssl-mode=VERIFY_IDENTITY');
+  assert.equal(my.matched, true);
+  assert.equal(my.type, 'mysql');
+  assert.equal(my.configPatch['/connection/port'], 3307);
+  assert.equal(my.configPatch['/connection/sslMode'], 'verify-full');
+  assert.equal(my.secretPatch['/credentials/password'], 'mySecret1');
+  assert.ok(!JSON.stringify(my.configPatch).includes('mySecret1'));
+
+  const maria = parseConnectionString('mariadb://u:p@maria.local:3306/app');
+  assert.equal(maria.matched, true);
+  assert.equal(maria.type, 'mysql');
+  assert.equal(maria.variant, 'mariadb');
+
+  // MongoDB + SRV (must strip password from /connection/uri!)
+  const mongoSrv = parseConnectionString('mongodb+srv://atlasAdmin:TOP_SECRET_MONGO@cluster0.acme.mongodb.net/billing?authSource=admin');
+  assert.equal(mongoSrv.matched, true);
+  assert.equal(mongoSrv.type, 'mongodb');
+  assert.equal(mongoSrv.configPatch['/connection/mode'], 'uri');
+  assert.equal(mongoSrv.configPatch['/connection/tls'], true);
+  assert.deepEqual(mongoSrv.configPatch['/connection/databases'], ['billing']);
+  assert.equal(mongoSrv.configPatch['/credentials/user'], 'atlasAdmin');
+  assert.equal(mongoSrv.configPatch['/credentials/authSource'], 'admin');
+  assert.equal(mongoSrv.secretPatch['/credentials/password'], 'TOP_SECRET_MONGO');
+  assert.ok(!JSON.stringify(mongoSrv.configPatch).includes('TOP_SECRET_MONGO'), 'SRV password must be stripped from /connection/uri');
+  assert.match(mongoSrv.configPatch['/connection/uri'], /^mongodb\+srv:\/\/cluster0\.acme\.mongodb\.net\/billing/);
+
+  // Redis & Rediss
+  const r1 = parseConnectionString('redis://:RedisAuthToken@cache.internal:6379/2');
+  assert.equal(r1.matched, true);
+  assert.equal(r1.type, 'redis');
+  assert.equal(r1.configPatch['/connection/host'], 'cache.internal');
+  assert.equal(r1.configPatch['/connection/tls'], false);
+  assert.equal(r1.configPatch['/connection/database'], 2);
+  assert.equal(r1.configPatch['/credentials/user'], undefined);
+  assert.equal(r1.secretPatch['/credentials/password'], 'RedisAuthToken');
+  assert.ok(!JSON.stringify(r1.configPatch).includes('RedisAuthToken'));
+
+  const r2 = parseConnectionString('rediss://default:UpstashKey@fly.upstash.io:6380/0');
+  assert.equal(r2.matched, true);
+  assert.equal(r2.configPatch['/connection/tls'], true);
+  assert.equal(r2.configPatch['/credentials/user'], 'default');
+  assert.equal(r2.secretPatch['/credentials/password'], 'UpstashKey');
+
+  // JDBC PostgreSQL & MySQL & SQL Server
+  const jdbcPg = parseConnectionString('jdbc:postgresql://pg.prod.internal:5432/ledger?user=ro&password=JdbcSecret!&sslmode=verify-full');
+  assert.equal(jdbcPg.matched, true);
+  assert.equal(jdbcPg.type, 'postgres');
+  assert.equal(jdbcPg.configPatch['/credentials/user'], 'ro');
+  assert.equal(jdbcPg.configPatch['/connection/sslMode'], 'verify-full');
+  assert.equal(jdbcPg.secretPatch['/credentials/password'], 'JdbcSecret!');
+  assert.ok(!JSON.stringify(jdbcPg.configPatch).includes('JdbcSecret!'));
+
+  const jdbcMy = parseConnectionString('jdbc:mysql://my.local:3306/crm?user=crm_ro&password=MyJdbcPw');
+  assert.equal(jdbcMy.matched, true);
+  assert.equal(jdbcMy.type, 'mysql');
+  assert.equal(jdbcMy.secretPatch['/credentials/password'], 'MyJdbcPw');
+  assert.ok(!JSON.stringify(jdbcMy.configPatch).includes('MyJdbcPw'));
+
+  const ch = parseConnectionString('clickhouses://analyst:ChSecret@ch.cloud.internal:8443/events');
+  assert.equal(ch.matched, true);
+  assert.equal(ch.type, 'clickhouse');
+  assert.equal(ch.configPatch['/host'], 'ch.cloud.internal');
+  assert.equal(ch.configPatch['/options/tls'], true);
+  assert.equal(ch.secretPatch['/password'], 'ChSecret');
+  assert.ok(!JSON.stringify(ch.configPatch).includes('ChSecret'));
+
+  const mssql = parseConnectionString('sqlserver://sa:MsPw99@sql.corp.internal:1433/erp');
+  assert.equal(mssql.matched, true);
+  assert.equal(mssql.type, 'sqlserver');
+  assert.equal(mssql.secretPatch['/credentials/password'], 'MsPw99');
+  assert.ok(!JSON.stringify(mssql.configPatch).includes('MsPw99'));
+
+  // HTTP with preferredType + stripped creds
+  const httpRes = parseConnectionString('https://bot:ApiPass@prom.internal:9090/api', 'prometheus');
+  assert.equal(httpRes.matched, true);
+  assert.equal(httpRes.type, 'prometheus');
+  assert.equal(httpRes.configPatch['/url'], 'https://prom.internal:9090/api');
+  assert.ok(!JSON.stringify(httpRes.configPatch).includes('ApiPass'));
+  assert.equal(httpRes.secretPatch['/auth/password'], 'ApiPass');
+
+  // Non-URL search text must not match
+  assert.equal(parseConnectionString('postgresql').matched, false);
+  assert.equal(parseConnectionString('my local postgres').matched, false);
+});
+
+test('slugifyName, validateConnectionName, and proposeConnectionName enforce GateRook slug rules, precedence, deduplication, and loopback-over-SSH tunnel rule', () => {
+  assert.equal(slugifyName('Orders DB (Prod)'), 'orders-db-prod');
+  assert.equal(slugifyName('123_Billing'), 'billing');
+  assert.equal(validateConnectionName('orders-prod-1'), null);
+  assert.equal(validateConnectionName(''), 'Name the connection, for example dev-db.');
+  assert.equal(
+    validateConnectionName('Orders_DB'),
+    'Orders_DB is not a slug. Use lowercase letters, digits and dashes, for example orders-db.',
+  );
+
+  // Precedence 1: single selected database + deduplication
+  assert.equal(
+    proposeConnectionName({ type: 'postgres', selectedDatabases: ['orders'], takenNames: ['orders', 'orders-2'] }),
+    'orders-3',
+  );
+
+  // Precedence 2: DB file stem (`x-file-picker` ending `-database`)
+  const sqliteSchema = {
+    type: 'object',
+    properties: {
+      connection: {
+        type: 'object',
+        properties: {
+          file: { type: 'string', 'x-file-picker': 'sqlite-database' },
+        },
+      },
+    },
+  };
+  assert.equal(
+    proposeConnectionName({ type: 'sqlite', schema: sqliteSchema, config: { connection: { file: '/data/pb_data/Inventory_App.db' } } }),
+    'inventory-app',
+  );
+
+  // Precedence 3: Kubernetes context
+  assert.equal(
+    proposeConnectionName({ type: 'kubernetes', config: { context: 'gke_acme_prod_eu', server: 'https://10.0.0.1:6443' } }),
+    'gke-acme-prod-eu',
+  );
+
+  // Precedence 5: first tag strips projects/ prefix
+  assert.equal(
+    proposeConnectionName({ type: 'gcp', config: { scopes: ['projects/acme-stage'] } }),
+    'acme-stage',
+  );
+
+  // Precedence 7: non-generic DNS label
+  assert.equal(
+    proposeConnectionName({ type: 'postgres', config: { connection: { host: 'db.payments.internal' } } }),
+    'payments',
+  );
+
+  // Loopback without SSH tunnel -> <type>-local
+  assert.equal(
+    proposeConnectionName({ type: 'postgres', config: { connection: { host: '127.0.0.1' } } }),
+    'postgres-local',
+  );
+
+  // Loopback WITH SSH tunnel -> uses SSH tunnel host label!
+  assert.equal(
+    proposeConnectionName({
+      type: 'postgres',
+      config: {
+        connection: { host: '127.0.0.1', port: 5432 },
+        sshTunnel: { host: 'bastion.payments.internal', port: 22 },
+      },
+    }),
+    'bastion',
+  );
+});
+
+test('validateSchemaFields & applyEnvDefaults enforce required, pattern, port bounds, x-unit, x-forbidden-env on PROD, non-referable vault://, JSON syntax, and auto-expand collapsed sections', () => {
+  const richSchema = {
+    type: 'object',
+    properties: {
+      connection: {
+        type: 'object',
+        title: 'Connection',
+        required: ['host', 'port'],
+        properties: {
+          host: { type: 'string', title: 'Host', minLength: 1, maxLength: 253 },
+          port: { type: 'integer', title: 'Port', minimum: 1, maximum: 65535, default: 5432 },
+          sslMode: {
+            type: 'string',
+            title: 'SSL mode',
+            enum: ['disable', 'require', 'verify-full'],
+            default: 'require',
+            'x-env-default': { prod: 'verify-full' },
+            'x-forbidden-env-values': { prod: ['disable'] },
+          },
+          insecureSkipTlsVerify: {
+            type: 'boolean',
+            title: 'Skip TLS verification',
+            default: false,
+            'x-forbidden-env': ['prod'],
+          },
+          tags: {
+            type: 'array',
+            title: 'Tables',
+            maxItems: 2,
+            uniqueItems: true,
+            items: { type: 'string', maxLength: 16, pattern: '^[a-z0-9_]+$' },
+          },
+        },
+      },
+      sshTunnel: {
+        type: 'object',
+        title: 'SSH tunnel',
+        'x-collapsed': true,
+        required: ['host'],
+        properties: {
+          host: { type: 'string', title: 'SSH host' },
+          port: { type: 'integer', title: 'SSH port', minimum: 1, maximum: 65535, default: 22 },
+          username: { type: 'string', title: 'SSH user' },
+        },
+        allOf: [
+          {
+            if: { properties: { host: { minLength: 1 } }, required: ['host'] },
+            then: { required: ['username'] },
+          },
+        ],
+      },
+      advanced: {
+        type: 'object',
+        title: 'Advanced',
+        'x-collapsed': true,
+        'x-advanced': true,
+        properties: {
+          connectTimeoutMs: { type: 'integer', title: 'Connect timeout', minimum: 1000, maximum: 30000, 'x-unit': 'ms', default: 5000 },
+          extraJson: { type: 'string', title: 'Extra options', 'x-widget': 'json' },
+        },
+      },
+    },
+  };
+
+  // 1. applyEnvDefaults moves untouched sslMode -> verify-full on prod, preserves user-dirty values, and locks x-forbidden-env booleans!
+  const prodCfg = applyEnvDefaults(
+    richSchema,
+    { connection: { host: 'db.prod.internal', port: 5432, sslMode: 'require', insecureSkipTlsVerify: true } },
+    'prod',
+    new Set(),
+  );
+  assert.equal(prodCfg.connection.sslMode, 'verify-full');
+  assert.equal(prodCfg.connection.insecureSkipTlsVerify, false);
+
+  const dirtyPreserved = applyEnvDefaults(
+    richSchema,
+    { connection: { host: 'db.prod.internal', port: 5432, sslMode: 'require' } },
+    'prod',
+    new Set(['/connection/sslMode']),
+  );
+  assert.equal(dirtyPreserved.connection.sslMode, 'require', 'dirty field must not be overwritten by x-env-default');
+
+  // 2. Empty optional sshTunnel MUST NOT produce a required error!
+  const cleanRes = validateSchemaFields({
+    schema: richSchema,
+    env: 'dev',
+    config: { connection: { host: 'db.dev.internal', port: 5432, sslMode: 'require' } },
+  });
+  assert.equal(cleanRes.valid, true);
+
+  // 3. Rejects vault:// on non-referable host, out-of-range port, x-forbidden-env on prod, timeout with x-unit ms, invalid JSON, and active sshTunnel missing username -> auto-expands BOTH sshTunnel and advanced!
+  const badRes = validateSchemaFields({
+    schema: richSchema,
+    env: 'prod',
+    config: {
+      connection: {
+        host: 'vault://secret/data/db#host',
+        port: 70000,
+        sslMode: 'disable',
+        insecureSkipTlsVerify: true,
+        tags: ['valid_1', 'valid_1'],
+      },
+      sshTunnel: { host: 'bastion.prod.internal', port: 22 },
+      advanced: { connectTimeoutMs: 500, extraJson: '{not-valid-json' },
+    },
+  });
+  assert.equal(badRes.valid, false);
+  assert.match(badRes.errorsByPointer['/connection/host'], /cannot use a secret store reference/);
+  assert.match(badRes.errorsByPointer['/connection/port'], /between 1 and 65535/);
+  assert.equal(badRes.errorsByPointer['/connection/sslMode'], "SSL mode isn't allowed on prod.");
+  assert.equal(badRes.errorsByPointer['/connection/insecureSkipTlsVerify'], "Skip TLS verification isn't allowed on prod.");
+  assert.match(badRes.errorsByPointer['/connection/tags'], /duplicate/);
+  assert.match(badRes.errorsByPointer['/sshTunnel/username'], /Enter SSH user/);
+  assert.match(badRes.errorsByPointer['/advanced/connectTimeoutMs'], /between 1000 ms and 30000 ms/);
+  assert.match(badRes.errorsByPointer['/advanced/extraJson'], /valid JSON/);
+  assert.ok(badRes.collapsedSectionsToExpand.includes('sshTunnel'));
+  assert.ok(badRes.collapsedSectionsToExpand.includes('advanced'));
+  assert.equal(isEnvForbidden({ title: 'Skip TLS', 'x-forbidden-env': ['prod'] }, 'prod', true).forbidden, true);
+});
+
+test('createSuggestionController merges local + service, drops stale responses, auto-prefills untouched fields only, caps chips at 8, and gates service in edit mode', async t => {
+  // Pure merge preserves local.value when service.value is empty
+  const merged = mergeSuggestions(
+    { fields: { '/connection/host': { value: '127.0.0.1', source: 'local env', options: [{ value: '127.0.0.1' }, { value: 'db.local' }] } }, notes: ['Found PGHOST'] },
+    { fields: { '/connection/host': { value: '', options: [{ value: 'db.remote' }, { value: '127.0.0.1' }] } }, notes: ['Server reachable'] },
+  );
+  assert.equal(merged.fields['/connection/host'].value, '127.0.0.1');
+  assert.deepEqual(merged.fields['/connection/host'].options.map(o => o.value), ['db.remote', '127.0.0.1', 'db.local']);
+  assert.deepEqual(merged.notes, ['Found PGHOST', 'Server reachable']);
+
+  const h = createWindow(connHtml, { mode: 'loopback', bootstrap: { mode: 'loopback' } });
+  const values = new Map([['/connection/host', ''], ['/credentials/user', 'manual_user'], ['/url', 'api.example.com']]);
+  const dirtySet = new Set(['/credentials/user', '/url']);
+  const calls = [];
+  let resolveStaleLocal = null;
+  let editDirty = false;
+
+  const ctrl = createSuggestionController({
+    win: h.win,
+    doc: h.document,
+    mode: 'edit',
+    localDelayMs: 350,
+    serviceDelayMs: 900,
+    isDirty: () => editDirty,
+    getType: () => 'postgres',
+    getEnv: () => 'dev',
+    getConfig: () => ({ host: values.get('/connection/host'), user: values.get('/credentials/user'), url: values.get('/url') }),
+    getSecrets: () => ({}),
+    isFieldDirty: ptr => dirtySet.has(ptr),
+    getFieldValue: ptr => values.get(ptr),
+    getFieldDefault: () => '',
+    setFieldValue: (ptr, val) => values.set(ptr, val),
+    requestSuggest: body => {
+      calls.push(body);
+      if (calls.length === 1) {
+        // Hold first response so we can test fingerprint staleness drop!
+        return new Promise(r => { resolveStaleLocal = r; });
+      }
+      if (body.scope === 'local') {
+        const tenOpts = Array.from({ length: 10 }, (_, i) => ({ value: `host-${i + 1}.internal`, detail: `Discovered #${i + 1}` }));
+        return Promise.resolve({
+          fields: {
+            '/connection/host': { value: 'host-1.internal', source: 'local .env', options: tenOpts },
+            '/credentials/user': { value: 'should_not_overwrite', source: 'local .env', options: [] },
+            '/url': { value: 'https://api.example.com', source: 'scheme-probe', options: [{ value: 'https://api.example.com' }] },
+          },
+          notes: ['Detected settings from .env'],
+        });
+      }
+      return Promise.resolve({
+        fields: { '/connection/host': { value: '', options: [{ value: 'live-cluster.internal' }] } },
+        notes: ['Checked live service'],
+      });
+    },
+  });
+  t.after(() => ctrl.destroy());
+
+  // 1. In edit mode with isDirty()===false, only LOCAL runs; SERVICE must NOT fire!
+  ctrl.schedule('both');
+  await h.advance(1000);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].scope, 'local');
+
+  // Change config while first request is still in-flight -> stale response MUST be dropped!
+  values.set('/connection/host', 'fresh-typing');
+  resolveStaleLocal({ fields: { '/connection/host': { value: 'stale.internal', source: 'stale' } }, notes: ['STALE'] });
+  await settle();
+  assert.equal(values.get('/connection/host'), 'fresh-typing', 'stale response must be dropped');
+  assert.equal(ctrl.getState().notes.length, 0);
+
+  // 2. Reset host to empty, mark editDirty=true -> both LOCAL (350ms) and SERVICE (900ms) run cleanly!
+  values.set('/connection/host', '');
+  editDirty = true;
+  ctrl.schedule('both');
+  await h.advance(350);
+  assert.equal(values.get('/connection/host'), 'host-1.internal', 'untouched empty field auto-prefilled');
+  assert.equal(ctrl.getAutoFilled('/connection/host')?.source, 'local .env');
+  assert.equal(values.get('/credentials/user'), 'manual_user', 'user-dirty field NEVER overwritten');
+
+  // 3. Scheme completion on blur completes bare host -> https:// even though /url was user-dirty!
+  assert.equal(ctrl.applySchemeCompletionOnBlur('/url'), true);
+  assert.equal(values.get('/url'), 'https://api.example.com');
+
+  await h.advance(600); // crosses 900ms -> SERVICE fires
+  assert.ok(calls.some(c => c.scope === 'service'), 'SERVICE suggestion must fire once edit form is dirty');
+
+  // 4. renderFieldSuggestions caps clickable .gw-btn.gw-btn--link.gw-mono chips at 8 + populates <datalist>
+  const picked = [];
+  const suggEl = ctrl.renderFieldSuggestions('/connection/host', 'host-1.internal', false, v => picked.push(v));
+  const chips = suggEl.querySelectorAll('button.gw-btn.gw-btn--link.gw-mono');
+  assert.equal(chips.length, 8, 'chips must be capped at 8');
+  assert.equal(suggEl.querySelector('datalist').querySelectorAll('option').length, 11, 'datalist includes all merged options');
+  chips[0].click();
+  assert.equal(picked[0], 'live-cluster.internal');
+
+  // 5. renderHelperNotes renders .gw-alert.gw-alert--info.gw-alert--compact lightbulb alert
+  const notesEl = ctrl.renderHelperNotes(['Detected settings from .env'], true);
+  assert.equal(notesEl.hidden, false);
+  assert.match(notesEl.className, /gw-alert--info/);
+  assert.match(notesEl.className, /gw-alert--compact/);
+  assert.match(notesEl.textContent, /Detected settings from \.env/);
+  assert.match(notesEl.textContent, /Checking service/);
+});
+
+test('createDatabasePicker, createProjectPicker, and createFileBrowser handle discovery, search > 8 DBs, legacy migration, partial warnings, and selection', async t => {
+  const h = createWindow(connHtml, { mode: 'loopback', bootstrap: { mode: 'loopback' } });
+
+  // 1. Database Picker: migrates legacy /connection/database -> /connection/databases, preserves previously selected DB, shows search when > 8 DBs!
+  let selectedDbs = [];
+  let legacyDb = 'legacy_orders';
+  let tofuPatched = null;
+  const dbPicker = createDatabasePicker({
+    win: h.win,
+    doc: h.document,
+    mode: 'create',
+    spec: { path: '/connection/databases', legacyPath: '/connection/database', required: true },
+    getType: () => 'postgres',
+    getEnv: () => 'dev',
+    getConfig: () => ({ connection: { host: 'db.local' }, credentials: { user: 'postgres' } }),
+    getSecrets: () => ({}),
+    getSelected: () => selectedDbs,
+    getLegacyValue: () => legacyDb,
+    onChange: next => { selectedDbs = next; legacyDb = ''; },
+    onConfigPatch: p => { tofuPatched = p; },
+    requestDatabases: async () => ({
+      ok: true,
+      databases: ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta', 'theta', 'iota'],
+      discoveryComplete: false,
+      autoTrustedConfigPatch: { sshTunnel: { hostKeys: { pinned: ['ssh-ed25519 AAAA'] } } },
+    }),
+  });
+  t.after(() => dbPicker.destroy());
+
+  assert.deepEqual(selectedDbs, ['legacy_orders'], 'must migrate legacy /connection/database immediately');
+  await dbPicker.load();
+  assert.deepEqual(tofuPatched, { sshTunnel: { hostKeys: { pinned: ['ssh-ed25519 AAAA'] } } });
+  assert.equal(dbPicker.element.querySelector('[data-db-picker-partial]').hidden, false, 'partial list warning shown when discoveryComplete=false');
+
+  // Search box visible because 9 discovered + 1 preserved legacy = 10 > 8!
+  const searchIn = dbPicker.element.querySelector('[data-db-picker-search]');
+  assert.equal(searchIn.hidden, false);
+  assert.equal(dbPicker.element.querySelectorAll('[data-db-checkbox]').length, 10);
+  assert.equal(dbPicker.element.querySelector('[data-db-checkbox="legacy_orders"]').checked, true, 'previously selected DB preserved');
+
+  // Filter narrows checkboxes to matching entries
+  searchIn.value = 'gam';
+  searchIn.dispatchEvent(new FakeEvent('input'));
+  assert.equal(dbPicker.element.querySelectorAll('[data-db-checkbox]').length, 1);
+  const gammaCb = dbPicker.element.querySelector('[data-db-checkbox="gamma"]');
+  gammaCb.checked = true;
+  gammaCb.dispatchEvent(new FakeEvent('change'));
+  assert.deepEqual(selectedDbs, ['legacy_orders', 'gamma']);
+
+  // 2. Cloud Project Picker
+  let scopes = [];
+  const projPicker = createProjectPicker({
+    win: h.win,
+    doc: h.document,
+    spec: { path: '/scopes', title: 'Projects, folders or organizations' },
+    getType: () => 'gcp',
+    getEnv: () => 'dev',
+    getConfig: () => ({}),
+    getSecrets: () => ({}),
+    getTags: () => scopes,
+    onChange: next => { scopes = next; },
+    requestProjects: async () => ({
+      ok: true,
+      projects: [{ projectId: 'acme-prod-1', displayName: 'Acme Production' }],
+      discoveryComplete: true,
+    }),
+  });
+  t.after(() => projPicker.destroy());
+  await projPicker.load();
+  const projSel = projPicker.element.querySelector('[data-project-picker-select]');
+  assert.equal(projSel.hidden, false);
+  assert.equal(projSel.children[1].textContent, 'Acme Production (acme-prod-1)');
+  projSel.value = 'projects/acme-prod-1';
+  projSel.dispatchEvent(new FakeEvent('change'));
+  assert.deepEqual(scopes, ['projects/acme-prod-1']);
+
+  // 3. Remote File Browser
+  let logRoot = '';
+  let allowedFiles = [];
+  const fileBrowser = createFileBrowser({
+    win: h.win,
+    doc: h.document,
+    spec: { rootPath: '/logs/root', path: '/logs/allowedFiles', required: true },
+    getType: () => 'ssh-logs',
+    getEnv: () => 'dev',
+    getConfig: () => ({}),
+    getSecrets: () => ({}),
+    getRootPath: () => logRoot,
+    getAllowedFiles: () => allowedFiles,
+    onRootChange: r => { logRoot = r; },
+    onFilesChange: f => { allowedFiles = f; },
+    requestBrowse: async req => ({
+      ok: true,
+      path: req.path,
+      parent: '/var',
+      entries: [
+        { name: 'nginx', path: '/var/log/nginx', type: 'dir', size: 0 },
+        { name: 'app.log', path: '/var/log/app.log', type: 'file', size: 2048 },
+      ],
+    }),
+  });
+  t.after(() => fileBrowser.destroy());
+  await fileBrowser.browse('/var/log');
+  fileBrowser.element.querySelector('[data-file-browser-action="use-folder"]').click();
+  assert.equal(logRoot, '/var/log');
+  const allowCb = fileBrowser.element.querySelector('[data-file-browser-check="app.log"]');
+  allowCb.checked = true;
+  allowCb.dispatchEvent(new FakeEvent('change'));
+  assert.deepEqual(allowedFiles, ['app.log']);
+  assert.match(fileBrowser.element.querySelector('[data-file-browser-tags]').textContent, /app\.log/);
+});
+
+test('connection-form wires Step 1 URL paste quick-card, x-database-selection picker, auto-proposed slug, x-env-default, and inline validation auto-expanding collapsed sections', async t => {
+  const DISCOVERY_PG_SCHEMA = {
+    type: 'object',
+    'x-database-selection': { path: '/connection/databases', legacyPath: '/connection/database', required: true },
+    properties: {
+      connection: {
+        type: 'object',
+        title: 'Connection',
+        required: ['host', 'port'],
+        properties: {
+          host: { type: 'string', title: 'Host' },
+          port: { type: 'integer', title: 'Port', minimum: 1, maximum: 65535, default: 5432 },
+          database: { type: 'string', title: 'Database' },
+          databases: { type: 'array', title: 'Databases', items: { type: 'string' } },
+          sslMode: {
+            type: 'string',
+            title: 'SSL mode',
+            enum: ['auto', 'disable', 'require', 'verify-full'],
+            default: 'auto',
+            'x-env-default': { prod: 'verify-full' },
+            'x-forbidden-env-values': { prod: ['disable'] },
+            'x-section': '/advanced',
+          },
+        },
+      },
+      credentials: {
+        type: 'object',
+        title: 'Credentials',
+        'x-gateway-secret': 'login',
+        required: ['user'],
+        properties: {
+          user: { type: 'string', title: 'User' },
+          password: { type: 'string', title: 'Password', writeOnly: true, format: 'password' },
+        },
+      },
+      advanced: {
+        type: 'object',
+        title: 'Advanced',
+        'x-collapsed': true,
+        'x-advanced': true,
+        properties: {
+          connectTimeoutMs: { type: 'integer', title: 'Connect timeout', minimum: 1000, maximum: 30000, 'x-unit': 'ms', default: 5000 },
+        },
+      },
+    },
+  };
+
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    calls.push({ url, method: init.method, body });
+    if (url.startsWith('/api/connector-types/postgres/form')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ schema: DISCOVERY_PG_SCHEMA, secretFields: ['/credentials/password'], ticket: 'tk_b1' }) };
+    }
+    if (url === '/api/connections/suggest') {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ fields: {}, notes: ['Local Postgres detected'] }) };
+    }
+    if (url === '/api/connections/databases') {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, databases: ['orders', 'analytics'], discoveryComplete: true }) };
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+  };
+
+  const h = createWindow(connHtml, {
+    mode: 'loopback',
+    bootstrap: { mode: 'loopback', csrfToken: 'csrf_b', ticket: 'tk_b0', initialData: { existingNames: ['orders'] } },
+    fetchImpl,
+  });
+  const form = mountConnectionForm(h.win);
+  t.after(() => form.destroy());
+  await settle();
+
+  // 1. Pasting postgres:// URL into Step 1 search reveals 1-click "From your paste" quick-card!
+  h.el('connector-search').value = 'postgres://alice:PastedPass99@db.dev.internal:5432/orders?sslmode=require';
+  h.el('connector-search').dispatchEvent(new FakeEvent('input'));
+  assert.equal(h.el('paste-detect-card').hidden, false);
+  assert.match(h.el('paste-detect-use-btn').textContent, /Use PostgreSQL settings/);
+  assert.ok(!h.el('paste-detect-summary').textContent.includes('PastedPass99'));
+
+  // Clicking quick-card jumps to Step 2, pre-fills host/user/password/databases, deduplicates proposed slug ('orders' -> 'orders-2'), and hides raw owned database fields!
+  h.el('paste-detect-use-btn').click();
+  await settle();
+  assert.equal(h.el('config-step').hidden, false);
+  assert.equal(h.document.querySelector('[data-field-pointer="/connection/host"]').value, 'db.dev.internal');
+  assert.equal(h.document.querySelector('[data-field-pointer="/credentials/user"]').value, 'alice');
+  assert.equal(h.document.querySelector('[data-field-pointer="/credentials/password"]').value, 'PastedPass99');
+  assert.equal(h.el('conn-name').value, 'orders-2', 'auto-proposed slug must deduplicate against existingNames');
+  assert.match(h.el('conn-name-hint').textContent, /Filled in from/);
+  assert.equal(h.document.querySelector('[data-discovery-kind="database"]')?.hidden, false);
+  assert.equal(h.el('dynamic-fields').querySelector('[data-field-pointer="/connection/database"]'), null);
+  assert.equal(h.el('dynamic-fields').querySelector('[data-field-pointer="/connection/databases"]'), null);
+
+  // 2. Invalid value inside collapsed Advanced section triggers top "Check the connection settings" banner, auto-expands #advanced-section, and focuses invalid input!
+  const timeoutIn = h.document.querySelector('[data-field-pointer="/advanced/connectTimeoutMs"]');
+  timeoutIn.value = '200';
+  timeoutIn.dispatchEvent(new FakeEvent('input'));
+  h.el('save-connection-button').click();
+  await settle();
+  assert.equal(h.el('form-error').hidden, false);
+  assert.equal(h.el('form-error-title').textContent, 'Check the connection settings');
+  assert.match(h.el('form-error-message').textContent, /between 1000 ms and 30000 ms/);
+  assert.equal(h.el('advanced-section').open, true, 'collapsed Advanced section must auto-expand on error');
+  assert.equal(h.document.activeElement, timeoutIn, 'must focus first invalid control');
+});
+
+test('connection-edit wires Quick-Paste secret safety, discovery picker with existing ID, LOCAL/SERVICE gating, and switches from Tools tab back to Settings on validation error', async t => {
+  const EDIT_SCHEMA = {
+    type: 'object',
+    'x-database-selection': { path: '/connection/databases', legacyPath: '/connection/database', required: true },
+    properties: {
+      connection: {
+        type: 'object',
+        title: 'Connection',
+        required: ['host', 'port'],
+        properties: {
+          host: { type: 'string', title: 'Host' },
+          port: { type: 'integer', title: 'Port', minimum: 1, maximum: 65535, default: 5432 },
+          databases: { type: 'array', title: 'Databases', items: { type: 'string' } },
+          sslMode: {
+            type: 'string',
+            title: 'SSL mode',
+            enum: ['auto', 'disable', 'require', 'verify-full'],
+            default: 'auto',
+            'x-env-default': { prod: 'verify-full' },
+            'x-forbidden-env-values': { prod: ['disable'] },
+            'x-section': '/advanced',
+          },
+        },
+      },
+      credentials: {
+        type: 'object',
+        title: 'Credentials',
+        'x-gateway-secret': 'login',
+        required: ['user'],
+        properties: {
+          user: { type: 'string', title: 'User' },
+          password: { type: 'string', title: 'Password', writeOnly: true, format: 'password' },
+        },
+      },
+      advanced: {
+        type: 'object',
+        title: 'Advanced',
+        'x-collapsed': true,
+        'x-advanced': true,
+        properties: {
+          connectTimeoutMs: { type: 'integer', title: 'Connect timeout', minimum: 1000, maximum: 30000, 'x-unit': 'ms', default: 5000 },
+        },
+      },
+    },
+  };
+
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    calls.push({ url, method: init.method, body });
+    if (url === '/api/connections/suggest') {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          fields: { '/connection/host': { value: '', options: [{ value: 'db-replica.internal' }] } },
+          notes: body.scope === 'service' ? ['Live cluster checked'] : ['Read local defaults'],
+        }),
+      };
+    }
+    if (url === '/api/connections/databases') {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, databases: ['orders', 'billing'], discoveryComplete: true }) };
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+  };
+
+  const h = createWindow(connEditHtml, {
+    mode: 'loopback',
+    bootstrap: {
+      mode: 'loopback',
+      csrfToken: 'csrf_edit_b',
+      initialData: {
+        id: 'cn_pg_edit_b',
+        name: 'orders-pg',
+        type: 'postgres',
+        typeName: 'PostgreSQL',
+        env: 'dev',
+        enabled: true,
+        config: { connection: { host: 'db.dev.internal', port: 5432, databases: ['orders'] }, credentials: { user: 'app_ro' } },
+        secrets: [{ field: '/credentials/password', version: 1, source: 'loopback', updatedAt: '2026-12-17T20:00:00Z' }],
+        secretFields: ['/credentials/password'],
+        health: { state: 'healthy', latencyMs: 5 },
+        schema: EDIT_SCHEMA,
+        tools: [{ toolName: 'sql_query', mode: 'READ_ONLY', defaultMode: 'READ_ONLY', readOnlyAllowed: true }],
+      },
+    },
+    fetchImpl,
+  });
+
+  const edit = mountConnectionEdit(h.win);
+  t.after(() => edit.destroy());
+  await settle();
+
+  // 1. On open (not dirty), LOCAL suggest runs after 350ms, SERVICE does NOT run even after 1000ms!
+  await h.advance(1000);
+  const suggestCallsInitial = calls.filter(c => c.url === '/api/connections/suggest');
+  assert.equal(suggestCallsInitial.length, 1);
+  assert.equal(suggestCallsInitial[0].body.scope, 'local');
+  assert.equal(suggestCallsInitial[0].body.existing, 'cn_pg_edit_b');
+
+  // 2. Database picker passes existing: 'cn_pg_edit_b' to /api/connections/databases!
+  h.el('edit-discovery-fields').querySelector('[data-db-picker-action="load"]').click();
+  await settle();
+  const dbCall = calls.find(c => c.url === '/api/connections/databases');
+  assert.ok(dbCall);
+  assert.equal(dbCall.body.existing, 'cn_pg_edit_b');
+
+  // 3. Quick-Paste URL WITHOUT password updates host/port/db while keeping stored password in data-state="stored"!
+  h.el('edit-quick-paste-input').value = 'postgres://app_ro@db-new.internal:5433/billing';
+  h.el('edit-quick-paste-apply-btn').click();
+  assert.equal(h.document.querySelector('[data-field-pointer="/connection/host"]').value, 'db-new.internal');
+  assert.equal(h.document.querySelector('[data-field-pointer="/connection/port"]').value, '5433');
+  assert.equal(h.document.querySelector('[data-secret-pointer="/credentials/password"]').getAttribute('data-state'), 'stored', 'stored password must stay untouched when URL has no password');
+
+  // Now dirty -> SERVICE suggest fires after 900ms!
+  await h.advance(950);
+  assert.ok(calls.some(c => c.url === '/api/connections/suggest' && c.body.scope === 'service'));
+
+  // 4. Quick-Paste URL WITH password moves stored secret into editing override cleanly!
+  h.el('edit-quick-paste-input').value = 'postgres://app_ro:RotatedSecret7@db-new.internal:5433/billing';
+  h.el('edit-quick-paste-apply-btn').click();
+  const secBox = h.document.querySelector('[data-secret-pointer="/credentials/password"]');
+  assert.equal(secBox.getAttribute('data-state'), 'editing');
+  assert.equal(secBox.querySelector('[data-field-pointer="/credentials/password"]').value, 'RotatedSecret7');
+
+  // 5. Invalid Advanced timeout + switch to Tools tab -> clicking Save switches back to Settings, expands Advanced, shows "Check the connection settings", and focuses invalid control!
+  const timeoutIn = h.document.querySelector('[data-field-pointer="/advanced/connectTimeoutMs"]');
+  timeoutIn.value = '100';
+  timeoutIn.dispatchEvent(new FakeEvent('input'));
+  h.el('tab-tools').click();
+  assert.equal(h.el('panel-tools').hidden, false);
+  assert.equal(h.el('panel-settings').hidden, true);
+
+  h.el('save-changes-button').click();
+  await settle();
+  assert.equal(h.el('panel-settings').hidden, false, 'must switch back to Settings tab on validation error');
+  assert.equal(h.el('advanced-body').hidden, false, 'must auto-expand collapsed Advanced section');
+  assert.equal(h.el('edit-error-title').textContent, 'Check the connection settings');
+  assert.match(h.el('edit-error-message').textContent, /between 1000 ms and 30000 ms/);
+  assert.equal(h.document.activeElement, timeoutIn, 'must focus first invalid control');
+});
+
 
 
 
