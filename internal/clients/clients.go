@@ -122,6 +122,11 @@ func ConnectClaudeDesktop(opts Options) (Result, error) {
 			return res, err
 		}
 		res.Preview = preview
+		if !opts.DryRun {
+			if err := appendSyncedRuntimeNote(&res, opts.HomeDir, opts.BinaryPath); err != nil {
+				return res, err
+			}
+		}
 		res.Notes = append(res.Notes, "Restart Claude Desktop to load GRAI from claude_desktop_config.json.")
 		return res, nil
 	}
@@ -153,6 +158,9 @@ func ConnectClaudeDesktop(opts Options) (Result, error) {
 		return res, err
 	}
 
+	if err := appendSyncedRuntimeNote(&res, opts.HomeDir, opts.BinaryPath); err != nil {
+		return res, err
+	}
 	res.Notes = append(res.Notes, fmt.Sprintf("Built %s (%d bytes). Double-click or open in Claude Desktop to install.", outPath, len(archiveBytes)))
 	if !opts.NoOpen {
 		if err := openLocalFile(outPath); err == nil {
@@ -254,14 +262,20 @@ func ConnectCodex(opts Options) (Result, error) {
 		if err != nil {
 			return Result{Client: "codex", Mode: "toml", DryRun: opts.DryRun, ConfigPath: cfgPath}, err
 		}
-		return Result{
+		res := Result{
 			Client:     "codex",
 			Mode:       "toml",
 			DryRun:     opts.DryRun,
 			ConfigPath: cfgPath,
 			Preview:    preview,
-			Notes:      []string{"Restart Codex to connect to GRAI via [mcp_servers.grai]."},
-		}, nil
+		}
+		if !opts.DryRun {
+			if err := appendSyncedRuntimeNote(&res, opts.HomeDir, opts.BinaryPath); err != nil {
+				return res, err
+			}
+		}
+		res.Notes = append(res.Notes, "Restart Codex to connect to GRAI via [mcp_servers.grai].")
+		return res, nil
 	}
 
 	stageDir := strings.TrimSpace(opts.OutputPath)
@@ -285,6 +299,9 @@ func ConnectCodex(opts Options) (Result, error) {
 	}
 
 	if err := stagePluginMarketplace("codex", stageDir, opts.BinaryPath, opts.TargetOS, false); err != nil {
+		return res, err
+	}
+	if err := appendSyncedRuntimeNote(&res, opts.HomeDir, opts.BinaryPath); err != nil {
 		return res, err
 	}
 	res.Notes = append(res.Notes, "Staged Codex local marketplace at "+stageDir)
@@ -386,6 +403,9 @@ func ConnectClaudeCode(opts Options) (Result, error) {
 	if err := stagePluginMarketplace("claude-code", stageDir, opts.BinaryPath, opts.TargetOS, true); err != nil {
 		return res, err
 	}
+	if err := appendSyncedRuntimeNote(&res, opts.HomeDir, opts.BinaryPath); err != nil {
+		return res, err
+	}
 	res.Notes = append(res.Notes, "Staged Claude Code local marketplace at "+stageDir+" (no top-level bin/ directory).")
 
 	if !opts.NoCLI {
@@ -420,17 +440,167 @@ func ConnectCursor(opts Options) (Result, error) {
 	if err != nil {
 		return Result{Client: "cursor", Mode: "mcp-json", DryRun: opts.DryRun, ConfigPath: cfgPath}, err
 	}
-	return Result{
+	res := Result{
 		Client:     "cursor",
 		Mode:       "mcp-json",
 		DryRun:     opts.DryRun,
 		ConfigPath: cfgPath,
 		Preview:    preview,
-		Notes:      []string{"Reload MCP servers in Cursor to activate GRAI."},
-	}, nil
+	}
+	if !opts.DryRun {
+		if err := appendSyncedRuntimeNote(&res, opts.HomeDir, opts.BinaryPath); err != nil {
+			return res, err
+		}
+	}
+	res.Notes = append(res.Notes, "Reload MCP servers in Cursor to activate GRAI.")
+	return res, nil
 }
 
 // ── Shared Staging & Config Merge Helpers ───────────────────────────────────────────────────────
+
+func appendSyncedRuntimeNote(res *Result, homeDir, binaryPath string) error {
+	synced, err := syncRuntimeIfPresent(homeDir, binaryPath)
+	if err != nil {
+		return err
+	}
+	if synced > 0 {
+		res.Notes = append(res.Notes, fmt.Sprintf("Synced %d JVM runtime JAR(s) into %s.", synced, filepath.Join(homeDir, "runtime")))
+	}
+	return nil
+}
+
+// syncRuntimeIfPresent copies a sibling JVM runtime bundle (<dir(binaryPath)>/runtime/plugin-host.jar
+// and <dir(binaryPath)>/runtime/modules/*.jar) into <homeDir>/runtime/ so staged clients always
+// discover plugin-host.jar and connector modules via <homeDir>/runtime/.
+// Unchanged files (matching size and modification time) are skipped without rewriting.
+func syncRuntimeIfPresent(homeDir, binaryPath string) (int, error) {
+	if strings.TrimSpace(homeDir) == "" || strings.TrimSpace(binaryPath) == "" {
+		return 0, nil
+	}
+	srcRuntime := filepath.Join(filepath.Dir(binaryPath), "runtime")
+	srcHost := filepath.Join(srcRuntime, "plugin-host.jar")
+	hostInfo, err := os.Stat(srcHost)
+	if err != nil || hostInfo.IsDir() {
+		return 0, nil
+	}
+
+	dstRuntime := filepath.Join(homeDir, "runtime")
+	if sameDirPath(srcRuntime, dstRuntime) {
+		return 0, nil
+	}
+	if err := os.MkdirAll(dstRuntime, 0o700); err != nil {
+		return 0, fmt.Errorf("clients: create runtime dir %s: %w", dstRuntime, err)
+	}
+
+	synced := 0
+	if _, err := copyFileAtomicIfChanged(srcHost, filepath.Join(dstRuntime, "plugin-host.jar"), 0o644); err != nil {
+		return synced, fmt.Errorf("clients: sync plugin-host.jar: %w", err)
+	}
+	synced++
+
+	srcModulesDir := filepath.Join(srcRuntime, "modules")
+	entries, err := os.ReadDir(srcModulesDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return synced, nil
+		}
+		return synced, fmt.Errorf("clients: read runtime modules dir %s: %w", srcModulesDir, err)
+	}
+	dstModulesDir := filepath.Join(dstRuntime, "modules")
+	if err := os.MkdirAll(dstModulesDir, 0o700); err != nil {
+		return synced, fmt.Errorf("clients: create runtime modules dir %s: %w", dstModulesDir, err)
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasSuffix(strings.ToLower(name), ".jar") || strings.HasPrefix(name, "original-") {
+			continue
+		}
+		if _, err := copyFileAtomicIfChanged(filepath.Join(srcModulesDir, name), filepath.Join(dstModulesDir, name), 0o644); err != nil {
+			return synced, fmt.Errorf("clients: sync runtime module %s: %w", name, err)
+		}
+		synced++
+	}
+	return synced, nil
+}
+
+func sameDirPath(a, b string) bool {
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	if errA == nil && errB == nil {
+		if runtime.GOOS == "windows" {
+			if strings.EqualFold(filepath.Clean(absA), filepath.Clean(absB)) {
+				return true
+			}
+		} else if filepath.Clean(absA) == filepath.Clean(absB) {
+			return true
+		}
+	}
+	fiA, errA := os.Stat(a)
+	fiB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(fiA, fiB)
+}
+
+func copyFileAtomicIfChanged(src, dst string, perm os.FileMode) (bool, error) {
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return false, err
+	}
+	if dstInfo, err := os.Stat(dst); err == nil && !dstInfo.IsDir() {
+		if dstInfo.Size() == srcInfo.Size() && sameModTime(srcInfo.ModTime(), dstInfo.ModTime()) {
+			return false, nil
+		}
+	}
+
+	in, err := os.Open(src)
+	if err != nil {
+		return false, err
+	}
+	defer in.Close()
+
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".grai-rt-*")
+	if err != nil {
+		return false, err
+	}
+	tmpPath := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := io.Copy(tmp, in); err != nil {
+		return false, err
+	}
+	if runtime.GOOS != "windows" {
+		if err := tmp.Chmod(perm); err != nil {
+			return false, err
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		return false, err
+	}
+	if err := tmp.Close(); err != nil {
+		return false, err
+	}
+	modTime := srcInfo.ModTime()
+	_ = os.Chtimes(tmpPath, modTime, modTime)
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return false, err
+	}
+	ok = true
+	return true, nil
+}
+
+func sameModTime(a, b time.Time) bool {
+	if a.Equal(b) {
+		return true
+	}
+	return b.Nanosecond() == 0 && a.Truncate(time.Second).Equal(b.Truncate(time.Second))
+}
 
 func stagePluginMarketplace(embedRoot, destDir, binaryPath, targetOS string, claudeRootVar bool) error {
 	if err := os.MkdirAll(destDir, 0o700); err != nil {

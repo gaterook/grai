@@ -159,3 +159,121 @@ func TestConnectCodexClaudeCodeAndCursor(t *testing.T) {
 		t.Fatalf("unexpected Cursor mcp.json: %s", string(cursorRaw))
 	}
 }
+
+func TestSyncRuntimeIfPresentOnClientConnect(t *testing.T) {
+	distDir := t.TempDir()
+	bin := createDummyBinary(t, distDir, "grai")
+	srcRuntime := filepath.Join(distDir, "runtime")
+	srcModules := filepath.Join(srcRuntime, "modules")
+	if err := os.MkdirAll(srcModules, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hostBytes := []byte("fake-plugin-host-jar-v1")
+	sqlBytes := []byte("fake-sql-module-jar-v1")
+	redisBytes := []byte("fake-redis-module-jar-v1")
+	if err := os.WriteFile(filepath.Join(srcRuntime, "plugin-host.jar"), hostBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcModules, "sql-2.1.1.jar"), sqlBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcModules, "redis-2.1.1.jar"), redisBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// original-* and non-JAR files must be skipped.
+	if err := os.WriteFile(filepath.Join(srcModules, "original-sql-2.1.1.jar"), []byte("skip"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcModules, "README.txt"), []byte("skip"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// DryRun must not create or populate <home>/runtime.
+	dryHome := t.TempDir()
+	if _, err := ConnectCodex(Options{HomeDir: dryHome, BinaryPath: bin, Mode: "plugin", NoCLI: true, DryRun: true}); err != nil {
+		t.Fatalf("ConnectCodex dry-run: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dryHome, "runtime")); err == nil {
+		t.Fatalf("DryRun must not create runtime directory")
+	}
+
+	// 1. ConnectCodex syncs plugin-host.jar + 2 module JARs into <home>/runtime.
+	home := t.TempDir()
+	codexRes, err := ConnectCodex(Options{HomeDir: home, BinaryPath: bin, Mode: "plugin", NoCLI: true})
+	if err != nil {
+		t.Fatalf("ConnectCodex: %v", err)
+	}
+	dstHost := filepath.Join(home, "runtime", "plugin-host.jar")
+	dstSQL := filepath.Join(home, "runtime", "modules", "sql-2.1.1.jar")
+	dstRedis := filepath.Join(home, "runtime", "modules", "redis-2.1.1.jar")
+	gotHost, err := os.ReadFile(dstHost)
+	if err != nil || !bytes.Equal(gotHost, hostBytes) {
+		t.Fatalf("expected synced plugin-host.jar, err=%v got=%q", err, gotHost)
+	}
+	gotSQL, err := os.ReadFile(dstSQL)
+	if err != nil || !bytes.Equal(gotSQL, sqlBytes) {
+		t.Fatalf("expected synced sql-2.1.1.jar, err=%v got=%q", err, gotSQL)
+	}
+	gotRedis, err := os.ReadFile(dstRedis)
+	if err != nil || !bytes.Equal(gotRedis, redisBytes) {
+		t.Fatalf("expected synced redis-2.1.1.jar, err=%v got=%q", err, gotRedis)
+	}
+	if _, err := os.Stat(filepath.Join(home, "runtime", "modules", "original-sql-2.1.1.jar")); err == nil {
+		t.Fatalf("original-*.jar should not be copied into runtime/modules")
+	}
+	if _, err := os.Stat(filepath.Join(home, "runtime", "modules", "README.txt")); err == nil {
+		t.Fatalf("non-jar files should not be copied into runtime/modules")
+	}
+	if !strings.Contains(strings.Join(codexRes.Notes, "\n"), filepath.Join(home, "runtime")) {
+		t.Fatalf("expected runtime sync note in ConnectCodex notes, got %v", codexRes.Notes)
+	}
+
+	// 2. Unchanged JARs are skipped (same underlying inode) on repeat sync via ConnectCursor.
+	fiBefore, err := os.Stat(dstHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursorRes, err := ConnectCursor(Options{HomeDir: home, BinaryPath: bin, ConfigPath: filepath.Join(t.TempDir(), "mcp.json")})
+	if err != nil {
+		t.Fatalf("ConnectCursor: %v", err)
+	}
+	if !strings.Contains(strings.Join(cursorRes.Notes, "\n"), filepath.Join(home, "runtime")) {
+		t.Fatalf("expected runtime sync note in ConnectCursor notes, got %v", cursorRes.Notes)
+	}
+	fiAfter, err := os.Stat(dstHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(fiBefore, fiAfter) {
+		t.Fatalf("expected unchanged plugin-host.jar to be skipped without rewriting")
+	}
+
+	// 3. Updated source JAR triggers atomic update via ConnectClaudeCode and ConnectClaudeDesktop.
+	hostBytesV2 := []byte("fake-plugin-host-jar-v2-updated")
+	if err := os.WriteFile(filepath.Join(srcRuntime, "plugin-host.jar"), hostBytesV2, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ccRes, err := ConnectClaudeCode(Options{HomeDir: home, BinaryPath: bin, NoCLI: true})
+	if err != nil {
+		t.Fatalf("ConnectClaudeCode: %v", err)
+	}
+	if !strings.Contains(strings.Join(ccRes.Notes, "\n"), filepath.Join(home, "runtime")) {
+		t.Fatalf("expected runtime sync note in ConnectClaudeCode notes, got %v", ccRes.Notes)
+	}
+	gotHostV2, _ := os.ReadFile(dstHost)
+	if !bytes.Equal(gotHostV2, hostBytesV2) {
+		t.Fatalf("expected updated plugin-host.jar bytes, got %q", gotHostV2)
+	}
+
+	cdHome := t.TempDir()
+	cdRes, err := ConnectClaudeDesktop(Options{HomeDir: cdHome, BinaryPath: bin, OutputPath: filepath.Join(t.TempDir(), "grai.mcpb"), NoOpen: true})
+	if err != nil {
+		t.Fatalf("ConnectClaudeDesktop: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cdHome, "runtime", "plugin-host.jar")); err != nil {
+		t.Fatalf("expected ConnectClaudeDesktop to sync plugin-host.jar: %v", err)
+	}
+	if !strings.Contains(strings.Join(cdRes.Notes, "\n"), filepath.Join(cdHome, "runtime")) {
+		t.Fatalf("expected runtime sync note in ConnectClaudeDesktop notes, got %v", cdRes.Notes)
+	}
+}
