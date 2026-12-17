@@ -383,6 +383,20 @@ func TestMCPSingleEndpointProdAndDevFlow(t *testing.T) {
 			t.Fatalf("call_read_tool on PROD connection through default failed: %+v", readRes)
 		}
 
+		// A small catalog also advertises the native name and accepts the same SQL directly.
+		list := rpc(20, "tools/list", map[string]any{})
+		listRaw, _ := json.Marshal(list)
+		if !strings.Contains(string(listRaw), `"name":"sql_query"`) {
+			t.Fatal("missing direct sql_query on the small endpoint")
+		}
+		direct := rpc(21, "tools/call", map[string]any{
+			"name": "sql_query", "arguments": map[string]any{"connection": "pb-sqlite-prod", "sql": "SELECT 802 AS marker"},
+		})
+		raw, _ := json.Marshal(direct)
+		if direct["isError"] == true || !strings.Contains(string(raw), "802") {
+			t.Fatalf("direct SQL read failed: %s", raw)
+		}
+
 		// 5. call_tool DML mutation on PROD returns pending approval with PROD environment, and completes after approve!
 		mutRes := rpc(8, "tools/call", map[string]any{
 			"name": "call_tool",

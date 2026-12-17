@@ -607,27 +607,55 @@ func (s *Store) GetToolPair(ctx context.Context, endpointID, connectionID, toolN
 		endpointID, connectionID, toolName))
 }
 
+// ToolCounts avoids loading external tool definitions when listing connections.
+func (s *Store) ToolCounts(ctx context.Context, endpointID string) (map[string]int, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT connection_id, COUNT(*) FROM tool_pairs
+		WHERE endpoint_id = ? AND mode <> 'OFF' GROUP BY connection_id`, endpointID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := make(map[string]int)
+	for rows.Next() {
+		var id string
+		var count int
+		if err := rows.Scan(&id, &count); err != nil {
+			return nil, err
+		}
+		counts[id] = count
+	}
+	return counts, rows.Err()
+}
+
 func (s *Store) ListToolPairs(ctx context.Context, endpointID string) ([]ToolPair, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, endpoint_id, connection_id, tool_name, mode, prod_mode, limits_json, definition_hash, reviewed_definition_json, temp_bypass_until, updated_at, row_mac
-		 FROM tool_pairs WHERE endpoint_id=? ORDER BY connection_id ASC, tool_name ASC`, endpointID)
+	return s.FilterToolPairs(ctx, endpointID, "", nil)
+}
+
+// FilterToolPairs reads only the requested definitions for scoped or exact lookups.
+func (s *Store) FilterToolPairs(ctx context.Context, endpointID, connectionID string, names []string) ([]ToolPair, error) {
+	query := `SELECT id, endpoint_id, connection_id, tool_name, mode, prod_mode, limits_json, definition_hash, reviewed_definition_json, temp_bypass_until, updated_at, row_mac
+		 FROM tool_pairs WHERE endpoint_id=?`
+	args := []any{endpointID}
+	if connectionID != "" {
+		query += " AND connection_id=?"
+		args = append(args, connectionID)
+	}
+	if len(names) > 0 {
+		query += " AND tool_name IN (?" + strings.Repeat(",?", len(names)-1) + ")"
+		for _, name := range names {
+			args = append(args, name)
+		}
+	}
+	rows, err := s.db.QueryContext(ctx, query+" ORDER BY connection_id, tool_name", args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []ToolPair
 	for rows.Next() {
-		var p ToolPair
-		var lim string
-		var bypass sql.NullInt64
-		if err := rows.Scan(&p.ID, &p.EndpointID, &p.ConnectionID, &p.ToolName, &p.Mode, &p.ProdMode,
-			&lim, &p.DefinitionHash, &p.ReviewedDefinitionJSON, &bypass, &p.UpdatedAt, &p.RowMAC); err != nil {
+		p, err := scanToolPair(rows)
+		if err != nil {
 			return nil, err
-		}
-		p.LimitsJSON = json.RawMessage(lim)
-		if bypass.Valid {
-			v := bypass.Int64
-			p.TempBypassUntil = &v
 		}
 		out = append(out, p)
 	}
@@ -647,7 +675,7 @@ func (s *Store) DeleteToolPair(ctx context.Context, endpointID, connectionID, to
 	return nil
 }
 
-func scanToolPair(row *sql.Row) (ToolPair, error) {
+func scanToolPair(row interface{ Scan(...any) error }) (ToolPair, error) {
 	var p ToolPair
 	var lim string
 	var bypass sql.NullInt64

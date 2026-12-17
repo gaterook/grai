@@ -409,6 +409,12 @@ func (c *Client) GetPrompt(ctx context.Context, name string, args map[string]str
 
 // TestConnection connects, performs the MCP handshake, lists tools, and reports a gpp.TestResult.
 func (c *Client) TestConnection(ctx context.Context) gpp.TestResult {
+	result, _ := c.TestConnectionWithSnapshots(ctx)
+	return result
+}
+
+// TestConnectionWithSnapshots also returns the declarations fetched during the probe.
+func (c *Client) TestConnectionWithSnapshots(ctx context.Context) (gpp.TestResult, []ReviewedToolSnapshot) {
 	start := time.Now()
 	var checks []gpp.TestCheck
 
@@ -425,7 +431,7 @@ func (c *Client) TestConnection(ctx context.Context) gpp.TestResult {
 				Code:    "CONNECT_FAILED",
 				Message: err.Error(),
 			},
-		}
+		}, nil
 	}
 	checks = append(checks, gpp.TestCheck{
 		Name:   "initialize",
@@ -435,7 +441,7 @@ func (c *Client) TestConnection(ctx context.Context) gpp.TestResult {
 	})
 
 	listStart := time.Now()
-	tools, err := c.ListTools(ctx)
+	tools, err := c.ListToolSnapshots(ctx)
 	if err != nil {
 		return gpp.TestResult{
 			OK:            false,
@@ -451,7 +457,7 @@ func (c *Client) TestConnection(ctx context.Context) gpp.TestResult {
 				Code:    "TOOLS_LIST_FAILED",
 				Message: err.Error(),
 			},
-		}
+		}, nil
 	}
 	checks = append(checks, gpp.TestCheck{
 		Name:   "tools/list",
@@ -482,7 +488,7 @@ func (c *Client) TestConnection(ctx context.Context) gpp.TestResult {
 		Identity:      initRes.ServerInfo.Name,
 		Checks:        checks,
 		Hints:         hints,
-	}
+	}, tools
 }
 
 func serverVersionString(info ServerInfo) string {

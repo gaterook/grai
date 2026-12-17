@@ -98,7 +98,10 @@ func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionCon
 			return gpp.TestResult{OK: false, Error: &gpp.TestError{Code: "INVALID_CONFIG", Message: err.Error()}}, nil
 		}
 		defer cl.Close()
-		return cl.TestConnection(ctx), nil
+		if isDraft {
+			return cl.TestConnection(ctx), nil
+		}
+		return e.testSavedMCP(ctx, cl, connCfg.ID, connCfg.Version), nil
 	}
 
 	mod, hp, err := e.getJVMHostForType(ctx, connCfg.Type, localDBWriteDirs(connCfg, e.homeDir)...)
@@ -280,7 +283,7 @@ func (e *Engine) CheckConnectionHealth(ctx context.Context, idOrName string) (Co
 			return h, nil
 		}
 		defer cl.Close()
-		tr := cl.TestConnection(hctx)
+		tr := e.testSavedMCP(hctx, cl, conn.ID, conn.ConfigVersion)
 		h := e.healthFromTestResult(tr, callTaint.taint)
 		e.setConnectionHealth(conn.ID, h)
 		return h, nil
@@ -818,8 +821,9 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 		argsRaw = json.RawMessage(`{}`)
 	}
 
-	// Pre-call rug-pull check for external MCP servers!
-	if conn.Type == "mcp-server" {
+	// OFF is denied and audited locally by the policy engine. Never refresh a
+	// disabled tool from upstream or reset its mode to APPROVAL on a drift.
+	if conn.Type == "mcp-server" && gpp.Mode(tp.Mode) != gpp.ModeOff {
 		if resp, blocked := e.checkExtMCPRugPull(ctx, ep, conn, &tp, grant.ClientName); blocked {
 			if resp.Status == "denied" {
 				callID, _ := randomPrefixedID("call_")
@@ -1274,6 +1278,12 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 		Tool:         toolDef,
 		ConfigSchema: configSchema,
 	})
+	if err == nil && conn.Type == "mcp-server" {
+		// A reviewed declaration may have changed while the approval was pending.
+		if refusal, blocked := e.checkExtMCPRugPull(ctx, verified.Endpoint, conn, verified.ToolPair, ap.ClientLabel); blocked {
+			err = fmt.Errorf("%w: %s", approval.ErrVerifyRefused, refusal.Reason)
+		}
+	}
 	if err != nil {
 		e.recordToolCallDetail(ctx, toolCallDetailInput{
 			CallID:         ap.ID,
@@ -1592,6 +1602,10 @@ func (e *Engine) RequestPolicyChange(ctx context.Context, req RequestPolicyChang
 // ── Internal Execution & Classification Helpers ─────────────────────────────────────────────────
 
 func (e *Engine) checkExtMCPRugPull(ctx context.Context, ep store.Endpoint, conn store.Connection, tp *store.ToolPair, clientLabel string) (ToolCallResponse, bool) {
+	// The generic wrappers must not give the model access to hidden app actions.
+	if snap, ok := reviewedTool(*tp); !ok || !snap.UI.ModelVisible() {
+		return ToolCallResponse{Status: "denied", RuleID: "core.unknown-tool", Reason: "Tool is not available to the model."}, true
+	}
 	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
 	cfg, err := parseExtMCPConfig(conn.Name, conn.ConfigJSON, fields)
 	if err != nil {

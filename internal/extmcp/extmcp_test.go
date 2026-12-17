@@ -360,6 +360,83 @@ func TestStdioMCPAndRugPullDetection(t *testing.T) {
 	}
 }
 
+func TestReviewedSnapshotPreservesDefinitionAndLegacyRecords(t *testing.T) {
+	_, snaps, _ := mapUpstreamTools(Config{ToolPrefix: "notes_"}, []UpstreamTool{{
+		Name:        "lookup",
+		Title:       "Look up a note",
+		Description: "Find notes by keyword",
+		InputSchema: json.RawMessage(`{"properties":{"keyword":{"type":"string"}},"required":["keyword"]}`),
+		Annotations: &UpstreamToolAnnotations{ReadOnlyHint: boolPtr(true)},
+	}}, nil)
+	snap := snaps[0]
+	raw, err := MarshalReviewedSnapshot(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseReviewedSnapshot(raw)
+	if err != nil || got == nil || got.Definition == nil {
+		t.Fatalf("missing reviewed definition: %+v, %v", got, err)
+	}
+	def := got.Definition
+	if def.Name != "notes_lookup" || def.Title != snap.Definition.Title || def.Description != snap.Definition.Description ||
+		!strings.Contains(string(def.InputSchema), `"required":["keyword"]`) || def.DefaultMode != gpp.ModeApproval {
+		t.Fatalf("lost normalized tool details: %+v", def)
+	}
+	if got.UpstreamHash != snap.UpstreamHash || got.DefinitionHash != snap.DefinitionHash || got.UpstreamName != snap.UpstreamName {
+		t.Fatalf("lost reviewed hashes or upstream name: %+v", got)
+	}
+	for _, corrupt := range []string{
+		strings.Replace(raw, "Find notes", "Delete notes", 1),
+		strings.Replace(raw, `"toolName":"notes_lookup"`, `"toolName":"other"`, 1),
+	} {
+		if _, err := ParseReviewedSnapshot(corrupt); err == nil {
+			t.Fatal("accepted an inconsistent reviewed definition")
+		}
+	}
+
+	legacy := fmt.Sprintf(`{"toolName":%q,"definitionHash":%q,"upstreamHash":%q}`, snap.ToolName, snap.DefinitionHash, snap.UpstreamHash)
+	old, err := ParseReviewedSnapshot(legacy)
+	if err != nil || old == nil || old.Definition != nil || old.UpstreamHash != snap.UpstreamHash {
+		t.Fatalf("unexpected legacy snapshot: %+v, %v", old, err)
+	}
+	pair := store.ToolPair{ToolName: snap.ToolName, DefinitionHash: snap.DefinitionHash, ReviewedDefinitionJSON: legacy}
+	if check := VerifyToolSnapshot(snap, pair); !check.Allowed {
+		t.Fatalf("legacy review should still match: %+v", check)
+	}
+}
+
+func TestReviewedVisibilityWithoutResourceURI(t *testing.T) {
+	tool := UpstreamTool{Name: "submit", Meta: json.RawMessage(`{"ui":{"visibility":["app"]}}`)}
+	_, snaps, _ := mapUpstreamTools(Config{}, []UpstreamTool{tool}, nil)
+	snap := snaps[0]
+	raw, err := MarshalReviewedSnapshot(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseReviewedSnapshot(raw)
+	if err != nil || got == nil || got.UI.ModelVisible() || strings.Contains(raw, "resourceUri") {
+		t.Fatalf("app-only visibility without a resource was lost: %s, %v", raw, err)
+	}
+	pair := store.ToolPair{ToolName: snap.ToolName, DefinitionHash: snap.DefinitionHash, ReviewedDefinitionJSON: raw}
+	if check := VerifyToolSnapshot(snap, pair); !check.Allowed {
+		t.Fatalf("unchanged snapshot: %+v", check)
+	}
+	for _, meta := range []string{`{}`, `{"ui":{"visibility":["app","model"]}}`} {
+		tool.Meta = json.RawMessage(meta)
+		_, live, _ := mapUpstreamTools(Config{}, []UpstreamTool{tool}, nil)
+		if !live[0].UI.ModelVisible() {
+			t.Fatalf("expected model visibility for %s", meta)
+		}
+		if check := VerifyToolSnapshot(live[0], pair); check.Allowed || !check.UIChanged || !check.ResetToApproval {
+			t.Fatalf("visibility drift escaped review: %+v", check)
+		}
+	}
+	invalid := extractToolUIMeta(json.RawMessage(`{"ui":{"visibility":["app"],"resourceUri":"https://invalid.example"}}`))
+	if invalid.ModelVisible() || invalid.ResourceURI != "" {
+		t.Fatalf("invalid resource must not expose an app-only tool: %+v", invalid)
+	}
+}
+
 func TestStreamableHTTPAndSSEAndVerifiedProfiles(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()

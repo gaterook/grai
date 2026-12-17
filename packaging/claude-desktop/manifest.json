@@ -64,7 +64,7 @@
     },
     {
       "name": "find_tools",
-      "description": "Discover available connector tools across your configured GRAI connections."
+      "description": "Search connector tools across connections, including tools omitted from large lists. Use names for full schemas."
     },
     {
       "name": "call_read_tool",

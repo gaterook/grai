@@ -568,13 +568,9 @@ func (e *Engine) ListConnections(ctx context.Context) ([]ConnectionSummary, erro
 	if err != nil {
 		return nil, err
 	}
-	ep, _ := e.store.GetEndpointBySlug(ctx, store.DefaultEndpointSlug)
-	pairs, _ := e.store.ListToolPairs(ctx, ep.ID)
-	toolCounts := make(map[string]int)
-	for _, p := range pairs {
-		if gpp.Mode(p.Mode) != gpp.ModeOff {
-			toolCounts[p.ConnectionID]++
-		}
+	toolCounts, err := e.store.ToolCounts(ctx, store.DefaultEndpointID)
+	if err != nil {
+		return nil, err
 	}
 
 	out := make([]ConnectionSummary, 0, len(conns))
@@ -589,6 +585,18 @@ func (e *Engine) ListConnections(ctx context.Context) ([]ConnectionSummary, erro
 }
 
 func (e *Engine) DescribeConnection(ctx context.Context, idOrName string) (ConnectionDetail, error) {
+	detail, err := e.ConnectionInfo(ctx, idOrName)
+	if err != nil {
+		return ConnectionDetail{}, err
+	}
+	detail.Tools, err = e.ListTools(ctx, store.DefaultEndpointSlug, detail.Name)
+	detail.ToolCount = len(detail.Tools)
+	return detail, err
+}
+
+// ConnectionInfo returns connection metadata without loading the administrative tool list.
+// The MCP server attaches only the tools visible to its client.
+func (e *Engine) ConnectionInfo(ctx context.Context, idOrName string) (ConnectionDetail, error) {
 	conn, err := e.resolveConnection(ctx, idOrName)
 	if err != nil {
 		return ConnectionDetail{}, err
@@ -603,8 +611,6 @@ func (e *Engine) DescribeConnection(ctx context.Context, idOrName string) (Conne
 			metas = append(metas, m)
 		}
 	}
-	tools, _ := e.ListTools(ctx, store.DefaultEndpointSlug, conn.Name)
-
 	var cfgMap map[string]any
 	_ = json.Unmarshal(conn.ConfigJSON, &cfgMap)
 	if cfgMap == nil {
@@ -616,12 +622,11 @@ func (e *Engine) DescribeConnection(ctx context.Context, idOrName string) (Conne
 		cfgMap = m
 	}
 
-	sum := e.summarizeConnection(conn, fields, len(tools), false)
+	sum := e.summarizeConnection(conn, fields, 0, false)
 	return ConnectionDetail{
 		ConnectionSummary: sum,
 		Config:            cfgMap,
 		SecretMetas:       metas,
-		Tools:             tools,
 	}, nil
 }
 
@@ -745,94 +750,6 @@ func (e *Engine) GetConnectorSchema(connectorType string) (ConnectorSchemaRespon
 	resp.Available = false
 	resp.Schema = map[string]any{"type": "object", "properties": map[string]any{}}
 	return resp, nil
-}
-
-func (e *Engine) ListTools(ctx context.Context, endpointSlug, connFilter string) ([]ToolSummary, error) {
-	if endpointSlug == "" {
-		endpointSlug = store.DefaultEndpointSlug
-	}
-	ep, err := e.store.GetEndpointBySlug(ctx, endpointSlug)
-	if err != nil {
-		return nil, err
-	}
-	conns, err := e.store.ListConnections(ctx)
-	if err != nil {
-		return nil, err
-	}
-	connByID := make(map[string]store.Connection, len(conns))
-	for _, c := range conns {
-		connByID[c.ID] = c
-	}
-
-	pairs, err := e.store.ListToolPairs(ctx, ep.ID)
-	if err != nil {
-		return nil, err
-	}
-	filterLower := strings.ToLower(strings.TrimSpace(connFilter))
-
-	out := make([]ToolSummary, 0, len(pairs))
-	for _, p := range pairs {
-		conn, ok := connByID[p.ConnectionID]
-		if !ok {
-			continue
-		}
-		if filterLower != "" && !strings.EqualFold(conn.Name, filterLower) && !strings.EqualFold(conn.ID, filterLower) {
-			continue
-		}
-		td := e.lookupToolDef(conn.Type, p.ToolName)
-		roHint := td.Annotations.ReadOnlyHint != nil && *td.Annotations.ReadOnlyHint
-		requiresReview := gpp.Mode(p.Mode) == gpp.ModeApproval || td.Nature == gpp.NatureMutation || td.RequiresHumanApproval()
-		out = append(out, ToolSummary{
-			EndpointSlug:   ep.Slug,
-			ConnectionID:   conn.ID,
-			ConnectionName: conn.Name,
-			ConnectorType:  conn.Type,
-			Env:            conn.Env,
-			ToolName:       p.ToolName,
-			Title:          td.Title,
-			Description:    td.Description,
-			Mode:           p.Mode,
-			Nature:         string(td.Nature),
-			ReadOnlyHint:   roHint,
-			RequiresReview: requiresReview,
-			InputSchema:    td.InputSchema,
-			TempBypassMs:   p.TempBypassUntil,
-		})
-	}
-	return out, nil
-}
-
-func (e *Engine) FindTools(ctx context.Context, endpointSlug, query, connFilter string) ([]ToolSummary, error) {
-	all, err := e.ListTools(ctx, endpointSlug, connFilter)
-	if err != nil {
-		return nil, err
-	}
-	q := strings.ToLower(strings.TrimSpace(query))
-	var out []ToolSummary
-	for _, t := range all {
-		if gpp.Mode(t.Mode) == gpp.ModeOff {
-			continue
-		}
-		if q == "" {
-			out = append(out, t)
-			continue
-		}
-		hay := strings.ToLower(t.ToolName + " " + t.Title + " " + t.Description + " " + t.ConnectionName + " " + t.ConnectorType)
-		matched := true
-		for _, term := range strings.Fields(q) {
-			if !strings.Contains(hay, term) {
-				matched = false
-				break
-			}
-		}
-		if matched {
-			out = append(out, t)
-		}
-	}
-	if out == nil {
-		out = []ToolSummary{}
-	}
-	return out, nil
 }
 
 func (e *Engine) ListApprovals(ctx context.Context, status store.ApprovalStatus, limit int) ([]store.Approval, error) {

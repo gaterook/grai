@@ -868,7 +868,15 @@ func (e *Engine) registerConnectionToolPairs(ctx context.Context, conn store.Con
 				continue
 			}
 			mode := policy.InitialMode(*snap.Definition, "mcp-server", declaredBy, connEnv, ep.ReadOnly)
-			revJSON, _ := extmcp.MarshalReviewedSnapshot(snap)
+			revJSON, ok := safeToolReview(snap)
+			if !ok {
+				// Preserve only the hashes and UI restrictions when the definition echoes a secret.
+				metadata := snap
+				metadata.Definition = nil
+				if revJSON, ok = safeToolReview(metadata); !ok {
+					continue
+				}
+			}
 			tp := store.ToolPair{
 				EndpointID:             ep.ID,
 				ConnectionID:           conn.ID,

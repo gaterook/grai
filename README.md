@@ -69,6 +69,17 @@ GRAI handles onboarding without ever exposing secrets to the model:
 2. The AI stages non-secret config via `create_connection_draft`, runs `grai secret import --draft <id> --from-file <abs-path> --dotenv DATABASE_URL --parse-dsn` (or opens `open_connection_import` for encrypted WebCrypto entry), verifies connectivity via `test_connection_draft`, and calls `commit_connection_draft`.
 3. You review the exact target & secret source metadata in the **1-click approval card** and click **Approve**.
 
+### 3. Find and call connector tools
+
+GRAI lists eligible connector tools directly until there are more than **40 distinct tool names** or their definitions exceed **100 KiB (102,400 bytes)**. The budget counts UTF-8 names, titles, descriptions and canonical JSON input schemas. In larger catalogs, `tools/list` keeps the gateway tools and up to ten frequently called connector tools from the last 30 days within the same budget. A tool with conflicting schemas across connections stays available through search.
+
+- Use `find_tools({"query":"search error logs"})` to search across enabled connections. The search ranks names, titles, connection names and types, descriptions and arguments. Add `connection` to narrow the search or browse a connection without a query.
+- Search returns eight matches by default. Set `limit` up to 20 and pass `nextOffset` as `offset` for the next page. Previews include up to three schemas and 600 characters per description.
+- Request full definitions with `find_tools({"names":["sql_query"],"connection":"shop-db"})`. Up to ten distinct names are accepted. An explicit lookup can return a single schema larger than the automatic budget.
+- Use `call_read_tool` for immediate reads and `call_tool` for other calls with the returned `connectionName`, `toolName` and arguments. Listed tools also accept direct calls. The same connection policies and approval checks apply to both paths.
+
+Discovery uses locally reviewed definitions and never contacts upstream servers. Older external MCP connections gain searchable descriptions and schemas during their next successful connection test or health check if the live definitions still match their reviewed hashes.
+
 ## CLI Reference
 
 ```bash

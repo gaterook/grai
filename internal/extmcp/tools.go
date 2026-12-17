@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -23,8 +24,13 @@ const (
 
 // ToolUIMeta captures an external MCP tool's pinned MCP App metadata (_meta.ui).
 type ToolUIMeta struct {
-	ResourceURI string   `json:"resourceUri"`
+	ResourceURI string   `json:"resourceUri,omitempty"`
 	Visibility  []string `json:"visibility,omitempty"`
+}
+
+// ModelVisible reports whether a model can discover the tool. Missing visibility defaults to both audiences.
+func (ui *ToolUIMeta) ModelVisible() bool {
+	return ui == nil || len(ui.Visibility) == 0 || slices.Contains(ui.Visibility, "model")
 }
 
 // ReviewedToolSnapshot captures the canonical definition hash, raw upstream hash,
@@ -77,47 +83,29 @@ type RugPullCheckResult struct {
 	UIChanged       bool   `json:"uiChanged,omitempty"`
 }
 
-type storedReviewedRecord struct {
-	ToolName       string      `json:"toolName,omitempty"`
-	UpstreamName   string      `json:"upstreamName,omitempty"`
-	DefinitionHash string      `json:"definitionHash"`
-	UpstreamHash   string      `json:"upstreamHash,omitempty"`
-	UI             *ToolUIMeta `json:"ui,omitempty"`
-}
-
-// MarshalReviewedSnapshot encodes a snapshot for storage in store.ToolPair.ReviewedDefinitionJSON.
+// MarshalReviewedSnapshot keeps the reviewed definition available for offline discovery.
 func MarshalReviewedSnapshot(snap ReviewedToolSnapshot) (string, error) {
-	rec := storedReviewedRecord{
-		ToolName:       snap.ToolName,
-		UpstreamName:   snap.UpstreamName,
-		DefinitionHash: snap.DefinitionHash,
-		UpstreamHash:   snap.UpstreamHash,
-		UI:             snap.UI,
-	}
-	b, err := canonical.Marshal(rec)
-	if err != nil {
-		return "", err
-	}
-	return string(b), nil
+	return canonical.MarshalString(snap)
 }
 
 // ParseReviewedSnapshot parses store.ToolPair.ReviewedDefinitionJSON back into a ReviewedToolSnapshot.
+// Records created before offline discovery have hashes and UI metadata but no definition.
 func ParseReviewedSnapshot(raw string) (*ReviewedToolSnapshot, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil, nil
 	}
-	var rec storedReviewedRecord
-	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+	var snap ReviewedToolSnapshot
+	if err := json.Unmarshal([]byte(raw), &snap); err != nil {
 		return nil, err
 	}
-	return &ReviewedToolSnapshot{
-		ToolName:       rec.ToolName,
-		UpstreamName:   rec.UpstreamName,
-		DefinitionHash: rec.DefinitionHash,
-		UpstreamHash:   rec.UpstreamHash,
-		UI:             rec.UI,
-	}, nil
+	if def := snap.Definition; def != nil {
+		hash, err := gpp.DefinitionHash(*def)
+		if err != nil || def.Name != snap.ToolName || hash != snap.DefinitionHash {
+			return nil, fmt.Errorf("extmcp: stored definition does not match the reviewed tool")
+		}
+	}
+	return &snap, nil
 }
 
 // DetectToolDiff compares reviewed snapshots against live snapshots from an upstream server.
@@ -488,7 +476,11 @@ func extractToolUIMeta(rawMeta json.RawMessage) *ToolUIMeta {
 		}
 	}
 	if !strings.HasPrefix(uri, "ui://") || len(uri) > maxUIRefLen || hasInvisibleRunes(uri) {
-		return nil
+		// An app-only tool need not declare its own resource. Never drop its visibility restriction.
+		if len(visibility) == 0 {
+			return nil
+		}
+		uri = ""
 	}
 	return &ToolUIMeta{
 		ResourceURI: uri,

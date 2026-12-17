@@ -15,6 +15,7 @@ import (
 
 type mcpToolDef struct {
 	Name        string         `json:"name"`
+	Title       string         `json:"title,omitempty"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"inputSchema"`
 	Annotations map[string]any `json:"annotations,omitempty"`
@@ -32,9 +33,15 @@ func objSchema(props map[string]any, required ...string) map[string]any {
 	return s
 }
 
-func strProp(desc string) map[string]any  { return map[string]any{"type": "string", "description": desc} }
-func intProp(desc string) map[string]any  { return map[string]any{"type": "integer", "description": desc} }
-func boolProp(desc string) map[string]any { return map[string]any{"type": "boolean", "description": desc} }
+func strProp(desc string) map[string]any {
+	return map[string]any{"type": "string", "description": desc}
+}
+func intProp(desc string) map[string]any {
+	return map[string]any{"type": "integer", "description": desc}
+}
+func boolProp(desc string) map[string]any {
+	return map[string]any{"type": "boolean", "description": desc}
+}
 func anyObjProp(desc string) map[string]any {
 	return map[string]any{"type": "object", "description": desc, "additionalProperties": true}
 }
@@ -60,8 +67,10 @@ func widgetMeta(resourceURI string) map[string]any {
 	}
 }
 
-func (s *Session) handleToolsList() map[string]any {
-	tools := []mcpToolDef{
+var gatewayTools = coreTools()
+
+func coreTools() []mcpToolDef {
+	return []mcpToolDef{
 		// ── Model-visible GRAI tools ──
 		{
 			Name:        "grai_status",
@@ -77,7 +86,7 @@ func (s *Session) handleToolsList() map[string]any {
 		},
 		{
 			Name:        "describe_connection",
-			Description: "Show non-secret configuration, secret metadata (never values), and configured tool modes for one connection.",
+			Description: "Show non-secret configuration and tool count for one connection. Use find_tools to browse large catalogs.",
 			InputSchema: objSchema(map[string]any{"connection": strProp("Connection name or ID")}, "connection"),
 			Annotations: roAnn(),
 		},
@@ -159,10 +168,13 @@ func (s *Session) handleToolsList() map[string]any {
 		},
 		{
 			Name:        "find_tools",
-			Description: "Discover available connector tools across your configured GRAI connections (DEV, STAGE, and PROD on the unified default endpoint) by keyword or connection name.",
+			Description: "Search available connector tools across connections by task or keyword. Browse one connection or use names for full definitions. Results include approval requirements and up to three preview schemas. Run matches with call_read_tool or call_tool.",
 			InputSchema: objSchema(map[string]any{
-				"query":      strProp("Search terms (e.g. 'sql', 'query', 'logs', 'pods')"),
-				"connection": strProp("Optional connection name filter"),
+				"query":      map[string]any{"type": "string", "minLength": 1, "maxLength": 200, "description": "What you want to do, e.g. 'search error logs'."},
+				"names":      map[string]any{"type": "array", "items": map[string]any{"type": "string", "minLength": 1, "maxLength": maxExactNameRunes}, "minItems": 1, "maxItems": maxToolNames, "uniqueItems": true, "description": "Exact tool names instead of a query."},
+				"connection": strProp("Optional connection name or ID filter"),
+				"limit":      map[string]any{"type": "integer", "minimum": 1, "maximum": maxToolHits, "default": defaultToolHits},
+				"offset":     map[string]any{"type": "integer", "minimum": 0, "description": "Use nextOffset to get the next page."},
 			}),
 			Annotations: roAnn(),
 		},
@@ -369,7 +381,6 @@ func (s *Session) handleToolsList() map[string]any {
 			Meta: appOnlyMeta(),
 		},
 	}
-	return map[string]any{"tools": tools}
 }
 
 func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (any, *rpcError) {
@@ -411,11 +422,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		}
 		_ = json.Unmarshal(args, &a)
 		target := firstNonEmpty(a.Connection, a.Name)
-		det, err := s.engine.DescribeConnection(ctx, target)
-		if err != nil {
-			return toolErrorResult(err.Error()), nil
-		}
-		return jsonToolResult(det), nil
+		return s.describeConnection(ctx, target), nil
 
 	case "list_connector_types":
 		var a struct {
@@ -424,10 +431,10 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		_ = json.Unmarshal(args, &a)
 		types, cards := s.engine.ListConnectorTypes(a.Query)
 		return jsonToolResult(map[string]any{
-			"connectorTypes": types,
+			"connectorTypes":  types,
 			"compatibleCards": cards,
-			"typeCount":      len(types),
-			"cardCount":      len(cards),
+			"typeCount":       len(types),
+			"cardCount":       len(cards),
 		}), nil
 
 	case "get_connector_schema":
@@ -578,20 +585,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		return structuredToolResult(summary, data), nil
 
 	case "find_tools":
-		var a struct {
-			Query      string `json:"query"`
-			Connection string `json:"connection"`
-		}
-		_ = json.Unmarshal(args, &a)
-		items, err := s.engine.FindTools(ctx, s.endpointSlug, a.Query, a.Connection)
-		if err != nil {
-			return toolErrorResult(err.Error()), nil
-		}
-		out := map[string]any{"tools": items, "count": len(items)}
-		if len(items) == 0 {
-			out["quickActions"] = buildDiscoveryQuickActions(a.Connection, "No matching tools found in GRAI.")
-		}
-		return jsonToolResult(out), nil
+		return s.findTools(ctx, args), nil
 
 	case "call_read_tool", "call_tool":
 		var a struct {
@@ -602,63 +596,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		if err := json.Unmarshal(args, &a); err != nil {
 			return toolErrorResult("invalid arguments: " + err.Error()), nil
 		}
-		resp, err := s.engine.CallTool(ctx, ops.ToolCallRequest{
-			EndpointSlug: s.endpointSlug,
-			ClientName:   s.clientName,
-			Connection:   a.Connection,
-			ToolName:     a.Tool,
-			Arguments:    a.Arguments,
-			ReadOnlyCall: p.Name == "call_read_tool",
-		})
-		if err != nil {
-			return toolErrorResult(err.Error()), nil
-		}
-		if resp.Status == "ok" && resp.Result != nil {
-			mcpRes := convertToolResultToMCP(*resp.Result)
-			if resp.Result.IsError {
-				if actions := s.quickActionsForCallFailure(ctx, a.Connection, extractMCPText(mcpRes)); len(actions) > 0 {
-					attachQuickActionsToMCPResult(mcpRes, actions)
-				}
-			}
-			return mcpRes, nil
-		}
-		if resp.Status == "pending" && resp.Approval != nil {
-			approvalsURL := firstNonEmpty(resp.ApprovalsURL, s.approvalsURL())
-			pendingCount := resp.PendingCount
-			if pendingCount == 0 {
-				pendingCount = s.engine.PendingApprovalCount(ctx)
-			}
-			whatToConfirm := fmt.Sprintf("Execute %s on %s (%s)", a.Tool, a.Connection, strings.ToUpper(resp.Approval.Env))
-			if resp.ApprovalCard != nil && resp.ApprovalCard.WhatToConfirm != "" {
-				whatToConfirm = resp.ApprovalCard.WhatToConfirm
-			}
-			userInstr := ops.FormatInlineApprovalInstructions(resp.Approval.ID, whatToConfirm, resp.ReviewURL, approvalsURL, pendingCount)
-			return jsonToolResult(map[string]any{
-				"status":            "pending_approval",
-				"actionRequired":    true,
-				"handle":            resp.Approval.ID,
-				"approvalHandle":    resp.Approval.Handle,
-				"digest":            resp.Approval.Digest,
-				"reason":            resp.Reason,
-				"ruleId":            resp.RuleID,
-				"reused":            resp.Reused,
-				"reviewUrl":         resp.ReviewURL,
-				"fallbackReviewUrl": resp.ReviewURL,
-				"approvalsUrl":      approvalsURL,
-				"pendingCount":      pendingCount,
-				"whatToConfirm":     whatToConfirm,
-				"supportsInlineUi":  s.supportsUI,
-				"userInstructions":  userInstr,
-				"nextStep":          userInstr,
-				"inspection":        resp.Inspection,
-				"nextAction":        userInstr,
-			}), nil
-		}
-		errMsg := fmt.Sprintf("%s (%s)", resp.Reason, resp.RuleID)
-		if actions := s.quickActionsForCallFailure(ctx, a.Connection, resp.Reason); len(actions) > 0 {
-			return toolErrorWithQuickActions(errMsg, actions), nil
-		}
-		return toolErrorResult(errMsg), nil
+		return s.callConnector(ctx, a.Connection, a.Tool, a.Arguments, p.Name == "call_read_tool")
 
 	case "approval_card":
 		var a struct {
@@ -834,6 +772,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
+		tp.ReviewedDefinitionJSON = "" // Keep the full external schema out of mode updates.
 		return jsonToolResult(tp), nil
 
 	case "disable_connection":
@@ -1085,8 +1024,68 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		return structuredToolResult("Activity detail loaded", det), nil
 
 	default:
-		return nil, &rpcError{Code: -32602, Message: "Unknown tool: " + p.Name}
+		return s.callDirect(ctx, p.Name, args)
 	}
+}
+
+func (s *Session) callConnector(ctx context.Context, connection, tool string, args json.RawMessage, readOnly bool) (any, *rpcError) {
+	resp, err := s.engine.CallTool(ctx, ops.ToolCallRequest{
+		EndpointSlug: s.endpointSlug,
+		ClientName:   s.clientName,
+		Connection:   connection,
+		ToolName:     tool,
+		Arguments:    args,
+		ReadOnlyCall: readOnly,
+	})
+	if err != nil {
+		return toolErrorResult(err.Error()), nil
+	}
+	if resp.Status == "ok" && resp.Result != nil {
+		mcpRes := convertToolResultToMCP(*resp.Result)
+		if resp.Result.IsError {
+			if actions := s.quickActionsForCallFailure(ctx, connection, extractMCPText(mcpRes)); len(actions) > 0 {
+				attachQuickActionsToMCPResult(mcpRes, actions)
+			}
+		}
+		return mcpRes, nil
+	}
+	if resp.Status == "pending" && resp.Approval != nil {
+		approvalsURL := firstNonEmpty(resp.ApprovalsURL, s.approvalsURL())
+		pendingCount := resp.PendingCount
+		if pendingCount == 0 {
+			pendingCount = s.engine.PendingApprovalCount(ctx)
+		}
+		whatToConfirm := fmt.Sprintf("Execute %s on %s (%s)", tool, connection, strings.ToUpper(resp.Approval.Env))
+		if resp.ApprovalCard != nil && resp.ApprovalCard.WhatToConfirm != "" {
+			whatToConfirm = resp.ApprovalCard.WhatToConfirm
+		}
+		userInstr := ops.FormatInlineApprovalInstructions(resp.Approval.ID, whatToConfirm, resp.ReviewURL, approvalsURL, pendingCount)
+		return jsonToolResult(map[string]any{
+			"status":            "pending_approval",
+			"actionRequired":    true,
+			"handle":            resp.Approval.ID,
+			"approvalHandle":    resp.Approval.Handle,
+			"digest":            resp.Approval.Digest,
+			"reason":            resp.Reason,
+			"ruleId":            resp.RuleID,
+			"reused":            resp.Reused,
+			"reviewUrl":         resp.ReviewURL,
+			"fallbackReviewUrl": resp.ReviewURL,
+			"approvalsUrl":      approvalsURL,
+			"pendingCount":      pendingCount,
+			"whatToConfirm":     whatToConfirm,
+			"supportsInlineUi":  s.supportsUI,
+			"userInstructions":  userInstr,
+			"nextStep":          userInstr,
+			"inspection":        resp.Inspection,
+			"nextAction":        userInstr,
+		}), nil
+	}
+	errMsg := fmt.Sprintf("%s (%s)", resp.Reason, resp.RuleID)
+	if actions := s.quickActionsForCallFailure(ctx, connection, resp.Reason); len(actions) > 0 {
+		return toolErrorWithQuickActions(errMsg, actions), nil
+	}
+	return toolErrorResult(errMsg), nil
 }
 
 func jsonToolResult(v any) map[string]any {
@@ -1172,7 +1171,7 @@ func (s *Session) quickActionsForCallFailure(ctx context.Context, connName, errT
 		targetHint := connName
 		hasTunnel := false
 		isPrivate := false
-		if det, err := s.engine.DescribeConnection(ctx, connName); err == nil {
+		if det, err := s.engine.ConnectionInfo(ctx, connName); err == nil {
 			if det.Target != "" {
 				targetHint = det.Target
 			}
