@@ -328,17 +328,27 @@ func fileSHA256Hex(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// ExtractSecretPointers walks a connector JSON Schema (including allOf/oneOf/anyOf/$defs)
-// and returns sorted unique RFC 6901 JSON pointers for fields marked as secret/password.
+// ExtractSecretPointers walks a connector JSON Schema (including local $ref, items,
+// and allOf/oneOf/anyOf/then/else branches) and returns sorted unique RFC 6901 JSON
+// pointers for leaf fields marked as secret/password/writeOnly.
 func ExtractSecretPointers(schema map[string]any) []string {
 	if len(schema) == 0 {
 		return nil
 	}
 	seen := make(map[string]struct{})
+	visitedRefs := make(map[string]bool)
+
 	var walk func(node map[string]any, prefix string, depth int)
 	walk = func(node map[string]any, prefix string, depth int) {
-		if node == nil || depth > 10 {
+		if node == nil || depth > 24 {
 			return
+		}
+		if ref, ok := node["$ref"].(string); ok && strings.HasPrefix(ref, "#/") && !visitedRefs[ref] {
+			if target := resolveLocalSchemaRef(schema, ref); target != nil {
+				visitedRefs[ref] = true
+				walk(target, prefix, depth+1)
+				delete(visitedRefs, ref)
+			}
 		}
 		if props, ok := node["properties"].(map[string]any); ok {
 			for k, raw := range props {
@@ -352,6 +362,13 @@ func ExtractSecretPointers(schema map[string]any) []string {
 				}
 				walk(prop, ptr, depth+1)
 			}
+		}
+		if items, ok := node["items"].(map[string]any); ok {
+			itemPtr := prefix + "/*"
+			if isSchemaPropSecret(items) {
+				seen[itemPtr] = struct{}{}
+			}
+			walk(items, itemPtr, depth+1)
 		}
 		for _, comb := range []string{"allOf", "anyOf", "oneOf"} {
 			if list, ok := node[comb].([]any); ok {
@@ -381,7 +398,50 @@ func ExtractSecretPointers(schema map[string]any) []string {
 	return out
 }
 
+func resolveLocalSchemaRef(root map[string]any, ref string) map[string]any {
+	if !strings.HasPrefix(ref, "#/") || root == nil {
+		return nil
+	}
+	var cur any = root
+	for _, rawPart := range strings.Split(ref[2:], "/") {
+		part := strings.ReplaceAll(strings.ReplaceAll(rawPart, "~1", "/"), "~0", "~")
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return nil
+		}
+		next, exists := m[part]
+		if !exists {
+			return nil
+		}
+		cur = next
+	}
+	res, _ := cur.(map[string]any)
+	return res
+}
+
 func isSchemaPropSecret(prop map[string]any) bool {
+	if len(prop) == 0 {
+		return false
+	}
+	// Never treat container object schemas (e.g. {"type":"object","x-gateway-secret":"login","properties":{...}})
+	// as a single leaf secret pointer; descend into their children instead.
+	if gs, ok := prop["x-gateway-secret"].(string); ok && strings.EqualFold(gs, "login") {
+		return false
+	}
+	if t, ok := prop["type"].(string); ok && strings.EqualFold(t, "object") {
+		if _, hasProps := prop["properties"].(map[string]any); hasProps {
+			return false
+		}
+		if _, hasRef := prop["$ref"].(string); hasRef {
+			return false
+		}
+		if _, hasAllOf := prop["allOf"]; hasAllOf {
+			return false
+		}
+	}
+	if b, ok := prop["writeOnly"].(bool); ok && b {
+		return true
+	}
 	if b, ok := prop["x-secret"].(bool); ok && b {
 		return true
 	}

@@ -70,6 +70,14 @@
             <button class="gw-btn gw-btn--primary gw-btn--sm" id="add-connection-button" type="button">Add connection</button>
           </div>
         </div>
+        <div class="grai-quick-actions" id="connections-quick-actions" role="region" aria-label="Quick actions"></div>
+        <div class="grai-detail-banner grai-detail-banner--warning" id="connections-unhealthy-callout" role="status" hidden>
+          <div class="grai-row grai-row--between">
+            <strong class="grai-detail-banner__title" id="connections-unhealthy-title">Unreachable connection detected</strong>
+            <div class="grai-row" id="connections-unhealthy-actions"></div>
+          </div>
+          <p class="grai-detail-banner__body" id="connections-unhealthy-body"></p>
+        </div>
         <div class="gw-card gw-card--flush">
           <div class="gw-card__body">
             <div class="gw-table-wrap" id="connections-table-wrap" hidden>
@@ -90,7 +98,8 @@
             </div>
             <div class="gw-empty gw-empty--compact" id="connections-empty">
               <p class="gw-empty__title">No connections yet</p>
-              <p class="gw-empty__text">Add any of 53 connector types or 71 compatible services without putting credentials into chat.</p>
+              <p class="gw-empty__text">Add any of 53 connector types or 71 compatible services (with built-in SSH tunnels &amp; TOFU auto-trust) without putting credentials into chat.</p>
+              <div class="grai-prompt-chips" id="connections-prompt-chips" aria-label="Copyable AI prompts"></div>
             </div>
           </div>
         </div>
@@ -213,6 +222,22 @@
                 <span class="gw-text-small">Claude Desktop (.mcpb)</span>
                 <div class="grai-command-box"><code>grai clients connect claude-desktop</code></div>
               </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="gw-card" id="setup-quick-actions-card">
+          <header class="gw-card__header">
+            <div class="gw-card__heading">
+              <h2 class="gw-card__title">Quick Actions &amp; AI Prompts</h2>
+              <p class="gw-card__description">One-click console actions and copyable prompts to ask Codex, Claude, or Cursor right now.</p>
+            </div>
+          </header>
+          <div class="gw-card__body gw-stack">
+            <div class="grai-quick-actions" id="setup-quick-actions" role="region" aria-label="Setup quick actions"></div>
+            <div class="gw-stack gw-stack--sm">
+              <span class="grai-muted">Click any prompt to copy it for your AI assistant:</span>
+              <div class="grai-prompt-chips" id="setup-prompt-chips" aria-label="Copyable AI prompts"></div>
             </div>
           </div>
         </div>

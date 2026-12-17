@@ -418,12 +418,23 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 		_ = json.Unmarshal(params, &p)
 		return d.engine.GetDraft(ctx, p.DraftID)
 
+	case "drafts/patch":
+		var p struct {
+			DraftID     string         `json:"draftId"`
+			ConfigPatch map[string]any `json:"configPatch"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		return d.engine.PatchDraft(ctx, p.DraftID, p.ConfigPatch)
+
 	case "drafts/test":
 		var p struct {
 			DraftID string `json:"draftId"`
+			Trust   bool   `json:"trust"`
 		}
 		_ = json.Unmarshal(params, &p)
-		return d.engine.TestDraft(ctx, p.DraftID)
+		return d.engine.TestDraftWithOptions(ctx, p.DraftID, p.Trust)
 
 	case "drafts/commit":
 		var p ops.CommitDraftRequest
@@ -434,13 +445,14 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 
 	case "connections/test":
 		var p struct {
-			Name string `json:"name"`
+			Name  string `json:"name"`
+			Trust bool   `json:"trust"`
 		}
 		_ = json.Unmarshal(params, &p)
 		if strings.HasPrefix(p.Name, "dr_") {
-			return d.engine.TestDraft(ctx, p.Name)
+			return d.engine.TestDraftWithOptions(ctx, p.Name, p.Trust)
 		}
-		return d.engine.TestConnection(ctx, p.Name)
+		return d.engine.TestConnectionWithOptions(ctx, p.Name, p.Trust)
 
 	case "connections/health":
 		var p struct {

@@ -70,8 +70,9 @@ type Engine struct {
 	hosts     *gpp.HostManager
 	extmcp    *extmcp.Manager
 	updater   *updater.Updater
-	javaPath  string
-	javaMajor int
+	javaPath    string
+	javaMajor   int
+	corePortsFn func() []int
 
 	mu             sync.RWMutex
 	webURLFn       func(ticketID string) (string, error)
@@ -152,6 +153,7 @@ func Open(cfg Config) (*Engine, error) {
 		updater:   upd,
 		javaPath:         javaExe,
 		javaMajor:        javaMajor,
+		corePortsFn:      cfg.CorePorts,
 		waiters:          make(map[string][]chan struct{}),
 		healthCache:      make(map[string]ConnectionHealth),
 		draftHealthCache: make(map[string]ConnectionHealth),
@@ -264,12 +266,31 @@ func extractNonSecretIdentifiers(connName, connType string, configJSON json.RawM
 	}
 
 	collectFromMap(root)
-	for _, section := range []string{"connection", "credentials", "auth", "advanced"} {
+	for _, section := range []string{"connection", "credentials", "auth", "advanced", "sshTunnel", "jump"} {
 		if sub, ok := root[section].(map[string]any); ok {
 			collectFromMap(sub)
+			if nestedCred, ok := sub["credentials"].(map[string]any); ok {
+				collectFromMap(nestedCred)
+			}
+			if nestedDocker, ok := sub["docker"].(map[string]any); ok {
+				if netName, ok := nestedDocker["network"].(string); ok {
+					add(netName)
+				}
+			}
 		}
 	}
 	return ids
+}
+
+func (e *Engine) corePorts() []int {
+	if e == nil || e.corePortsFn == nil {
+		return []int{}
+	}
+	ports := e.corePortsFn()
+	if ports == nil {
+		return []int{}
+	}
+	return ports
 }
 
 // Close gracefully stops JVM hosts, external MCP sessions, SQLite store, and zeroes Vault keys.
@@ -451,7 +472,7 @@ func (e *Engine) Status(ctx context.Context) (StatusReport, error) {
 	upd := e.lastUpdate
 	e.mu.RUnlock()
 
-	return StatusReport{
+	rep := StatusReport{
 		Running:           true,
 		PID:               os.Getpid(),
 		Version:           version.Version,
@@ -472,7 +493,13 @@ func (e *Engine) Status(ctx context.Context) (StatusReport, error) {
 		PendingApprovals:  len(pending),
 		ActiveClients:     activeClients,
 		Update:            upd,
-	}, nil
+	}
+	connSums := make([]ConnectionSummary, 0, len(conns))
+	for _, c := range conns {
+		connSums = append(connSums, e.summarizeConnection(c, nil, 0, false))
+	}
+	rep.QuickActions = BuildStatusQuickActions(rep, connSums, e.ApprovalsURL())
+	return rep, nil
 }
 
 func (e *Engine) Doctor(ctx context.Context) (DoctorReport, error) {
@@ -944,6 +971,11 @@ func (e *Engine) BuildApprovalCard(ctx context.Context, a store.Approval) Approv
 		userInstructions = FormatInlineApprovalInstructions(a.ID, whatToConfirm, reviewURL, approvalsURL, pendingCount)
 	}
 
+	var whatNow []QuickAction
+	if a.Kind == store.ApprovalKindChangeRequest && changeType == "new_connection" && a.Status == store.ApprovalStatusCompleted {
+		whatNow = WhatYouCanDoNowForConnector(connType, connLabel)
+	}
+
 	return ApprovalCardView{
 		Kind:           "grai.approval-card",
 		Version:        1,
@@ -985,6 +1017,7 @@ func (e *Engine) BuildApprovalCard(ctx context.Context, a store.Approval) Approv
 		UserInstructions:  userInstructions,
 		Result:            a.ResultJSON,
 		ErrorText:         a.ErrorText,
+		WhatYouCanDoNow:   whatNow,
 	}
 }
 
@@ -1103,16 +1136,164 @@ func (e *Engine) ScanRepo(repoPath string) (*RepoScanResult, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	existing, _ := e.store.ListConnections(context.Background())
+	configuredCount := 0
+	unconfiguredCount := 0
+	missing := []string{}
+	var quickActions []QuickAction
+
+	for i := range report.Connectors {
+		dc := &report.Connectors[i]
+		if matched, ok := matchDetectedConnector(dc, existing); ok {
+			dc.AlreadyConfigured = true
+			dc.MatchedConnection = matched.Name
+			configuredCount++
+		} else {
+			unconfiguredCount++
+			missing = append(missing, dc.SuggestedName)
+			cmd := ""
+			if len(dc.SecretHints) > 0 {
+				cmd = dc.SecretHints[0].CLITemplate
+			}
+			quickActions = append(quickActions, QuickAction{
+				Label:   fmt.Sprintf("Connect %s (%s)", dc.SuggestedName, dc.Type),
+				Action:  "connect_detected_service",
+				Tool:    "create_connection_draft",
+				Command: cmd,
+				Prompt:  fmt.Sprintf("Connect %s (%s) found in this repo to GRAI without reading raw secrets", dc.SuggestedName, dc.Type),
+				Reason:  fmt.Sprintf("Detected in %s and not yet configured in GRAI.", strings.Join(dc.EvidenceFiles, ", ")),
+			})
+		}
+	}
+
+	if unconfiguredCount > 0 {
+		quickActions = append(quickActions, QuickAction{
+			Label:  fmt.Sprintf("Open Connection Form for %d missing service(s)", unconfiguredCount),
+			Action: "open_connection_form",
+			Tool:   "open_connection_import",
+			Prompt: "Open the encrypted GRAI Connection Form to add the missing services (supports SSH tunnels with TOFU host-key auto-trust)",
+			Reason: fmt.Sprintf("%d service(s) already configured, %d more found in this repo ready to connect via GRAI.", configuredCount, unconfiguredCount),
+		})
+	} else if configuredCount > 0 {
+		quickActions = append(quickActions,
+			QuickAction{
+				Label:   "Check GRAI connection health",
+				Action:  "check_health",
+				Tool:    "list_connections",
+				Command: "grai connections health",
+				Prompt:  "Check GRAI connection health for all configured services",
+				Reason:  fmt.Sprintf("All %d detected repo service(s) are already configured in GRAI.", configuredCount),
+			},
+			QuickAction{
+				Label:  "Discover available tools",
+				Action: "find_tools",
+				Tool:   "find_tools",
+				Prompt: "List available tools for this repository's GRAI connections",
+			},
+		)
+	}
+
 	res := &RepoScanResult{
-		RepoScanReport: report,
+		RepoScanReport:    report,
+		ConfiguredCount:   configuredCount,
+		UnconfiguredCount: unconfiguredCount,
+		MissingConnectors: missing,
+		QuickActions:      quickActions,
 		NextSteps: []string{
-			"1. Call create_connection_draft with nonSecretConfig for each service to add.",
+			"1. Call create_connection_draft with nonSecretConfig for each unconfigured service to add (add sshTunnel if the host is private/remote — SSH host keys auto-trust on first use).",
 			"2. Run the printed `grai secret import --draft <draft_id> ...` command (including `--parse-dsn` for DSN URLs) — secrets go straight into ~/.grai/vault without entering chat.",
 			"3. Call test_connection_draft(draft_id) to verify reachability and permissions.",
-			"4. Call commit_connection_draft(draft_id) to show a 1-click approval card to the user.",
+			"4. Call commit_connection_draft(draft_id) and IMMEDIATELY call approval_card(handle) inline in chat so the user can approve in 1 click.",
 		},
 	}
 	return res, nil
+}
+
+func matchDetectedConnector(dc *secretimport.DetectedConnector, existing []store.Connection) (store.Connection, bool) {
+	if dc == nil || len(existing) == 0 {
+		return store.Connection{}, false
+	}
+	// 1. Exact name match (case-insensitive)
+	for _, c := range existing {
+		if strings.EqualFold(c.Name, dc.SuggestedName) {
+			return c, true
+		}
+	}
+
+	dcHost, dcPort, dcDB, dcFile := extractEndpointFromMap(dc.NonSecretConfig)
+	// 2. Same connector type + matching endpoint/file (or type-only when detected entry has no endpoint)
+	for _, c := range existing {
+		if !strings.EqualFold(c.Type, dc.Type) {
+			continue
+		}
+		if dcHost == "" && dcPort == 0 && dcDB == "" && dcFile == "" {
+			return c, true
+		}
+		var cfg map[string]any
+		_ = json.Unmarshal(c.ConfigJSON, &cfg)
+		cHost, cPort, cDB, cFile := extractEndpointFromMap(cfg)
+		if dcFile != "" && cFile != "" && dcFile == cFile {
+			return c, true
+		}
+		hostMatch := dcHost == "" || cHost == "" || strings.EqualFold(dcHost, cHost) || isLocalHostAlias(dcHost, cHost)
+		portMatch := dcPort == 0 || cPort == 0 || dcPort == cPort
+		dbMatch := dcDB == "" || cDB == "" || strings.EqualFold(dcDB, cDB)
+		if hostMatch && portMatch && dbMatch && (dcHost != "" || dcPort > 0 || dcDB != "") {
+			return c, true
+		}
+	}
+	return store.Connection{}, false
+}
+
+func extractEndpointFromMap(cfg map[string]any) (host string, port int, db, file string) {
+	if cfg == nil {
+		return "", 0, "", ""
+	}
+	conn, _ := cfg["connection"].(map[string]any)
+	for _, src := range []map[string]any{conn, cfg} {
+		if src == nil {
+			continue
+		}
+		if host == "" {
+			for _, k := range []string{"host", "endpoint", "baseUrl", "url"} {
+				if s, ok := src[k].(string); ok && strings.TrimSpace(s) != "" {
+					host = strings.TrimSpace(s)
+					break
+				}
+			}
+		}
+		if port == 0 {
+			switch p := src["port"].(type) {
+			case float64:
+				port = int(p)
+			case int:
+				port = p
+			}
+		}
+		if db == "" {
+			if s, ok := src["database"].(string); ok && strings.TrimSpace(s) != "" {
+				db = strings.TrimSpace(s)
+			}
+		}
+		if file == "" {
+			for _, k := range []string{"file", "path"} {
+				if s, ok := src[k].(string); ok && strings.TrimSpace(s) != "" {
+					file = strings.TrimSpace(s)
+					break
+				}
+			}
+		}
+	}
+	return host, port, db, file
+}
+
+func isLocalHostAlias(a, b string) bool {
+	isLoc := func(h string) bool {
+		h = strings.ToLower(strings.TrimSpace(h))
+		return h == "localhost" || h == "127.0.0.1" || h == "::1"
+	}
+	return isLoc(a) && isLoc(b)
 }
 
 func (e *Engine) ConsoleSnapshot(ctx context.Context) (ConsoleSnapshot, error) {
@@ -1810,6 +1991,51 @@ func extractHostTarget(raw json.RawMessage) (string, string) {
 	}
 	if target != "" && db != "" {
 		target = target + "/" + db
+	}
+
+	pickPort := func(src map[string]any, fallback int) int {
+		if src == nil {
+			return fallback
+		}
+		switch pv := src["port"].(type) {
+		case float64:
+			if int(pv) > 0 && int(pv) <= 65535 {
+				return int(pv)
+			}
+		case int:
+			if pv > 0 && pv <= 65535 {
+				return pv
+			}
+		}
+		return fallback
+	}
+
+	if tunnel, ok := m["sshTunnel"].(map[string]any); ok {
+		if th, _ := tunnel["host"].(string); strings.TrimSpace(th) != "" {
+			th = mask.Standard().URL(strings.TrimSpace(th))
+			tp := pickPort(tunnel, 22)
+			via := fmt.Sprintf(" via %s:%d", th, tp)
+			if docker, ok := tunnel["docker"].(map[string]any); ok {
+				mode, _ := docker["mode"].(string)
+				netName, _ := docker["network"].(string)
+				mode = strings.TrimSpace(mode)
+				netName = strings.TrimSpace(netName)
+				if mode != "" && !strings.EqualFold(mode, "off") {
+					if netName != "" {
+						via += fmt.Sprintf(" (docker:%s)", netName)
+					} else {
+						via += " (docker)"
+					}
+				}
+			}
+			target += via
+		}
+	} else if jump, ok := m["jump"].(map[string]any); ok {
+		if jh, _ := jump["host"].(string); strings.TrimSpace(jh) != "" {
+			jh = mask.Standard().URL(strings.TrimSpace(jh))
+			jp := pickPort(jump, 22)
+			target += fmt.Sprintf(" via %s:%d", jh, jp)
+		}
 	}
 	return host, target
 }

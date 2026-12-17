@@ -18,8 +18,8 @@ const (
 	MaxSecretReads = 16
 	// MaxTaints is the maximum number of taint/add values a single call may send.
 	MaxTaints = 64
-	// MaxTaintChars is the maximum rune/char length of a single taint/add value.
-	MaxTaintChars = 8 * 1024
+	// MaxTaintChars is the maximum rune/char length of a single taint/add value (24 KiB for PEM private keys).
+	MaxTaintChars = 24 * 1024
 )
 
 // ResolvedSecret is returned by a SecretProvider for secrets/get.
@@ -96,7 +96,7 @@ type CallPermit struct {
 // Token returns the 128-bit "ct_<base64url>" call token passed to the plugin host.
 func (p *CallPermit) Token() string { return p.token }
 
-// TaintOverLimit reports whether the host exceeded MaxTaints (64) or MaxTaintChars (8192).
+// TaintOverLimit reports whether the host exceeded MaxTaints (64) or MaxTaintChars (24576).
 // Callers MUST fail closed and withhold the call's answer when true.
 func (p *CallPermit) TaintOverLimit() bool {
 	return p.scope.taintOver.Load() || int(p.scope.taints.Load()) > MaxTaints
@@ -510,6 +510,15 @@ func (h *hostInboundHandler) handleCallerScope(raw json.RawMessage) (any, error)
 	return map[string]any{"scope": scopeVal}, nil
 }
 
+func checkSSHCertField(field string) error {
+	switch field {
+	case "/credentials/vault", "/jump/credentials/vault", "/sshTunnel/credentials/vault":
+		return nil
+	default:
+		return &RPCError{Code: ErrCodeSecretDenied, Message: "Vault SSH CA signing is not permitted for field " + field + "."}
+	}
+}
+
 func (h *hostInboundHandler) handleSecretsSSHCertificate(ctx context.Context, raw json.RawMessage) (any, error) {
 	var p SecretSSHCertParams
 	if err := json.Unmarshal(raw, &p); err != nil {
@@ -519,7 +528,7 @@ func (h *hostInboundHandler) handleSecretsSSHCertificate(ctx context.Context, ra
 	if err != nil {
 		return nil, err
 	}
-	if err := checkField(scope, p.Field); err != nil {
+	if err := checkSSHCertField(p.Field); err != nil {
 		return nil, err
 	}
 	if err := countRead(scope); err != nil {

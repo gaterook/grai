@@ -47,14 +47,16 @@ type SecretHint struct {
 
 // DetectedConnector is one deduplicated service/database discovered in a repository.
 type DetectedConnector struct {
-	SuggestedName    string         `json:"suggestedName"`
-	Type             string         `json:"type"`
-	CompatibleCardID string         `json:"compatibleCardId,omitempty"`
-	Env              string         `json:"env"`
-	NonSecretConfig  map[string]any `json:"nonSecretConfig"`
-	SecretHints      []SecretHint   `json:"secretHints"`
-	EvidenceFiles    []string       `json:"evidenceFiles"`
-	Confidence       string         `json:"confidence"` // "high" | "medium" | "low"
+	SuggestedName     string         `json:"suggestedName"`
+	Type              string         `json:"type"`
+	CompatibleCardID  string         `json:"compatibleCardId,omitempty"`
+	Env               string         `json:"env"`
+	NonSecretConfig   map[string]any `json:"nonSecretConfig"`
+	SecretHints       []SecretHint   `json:"secretHints"`
+	EvidenceFiles     []string       `json:"evidenceFiles"`
+	Confidence        string         `json:"confidence"` // "high" | "medium" | "low"
+	AlreadyConfigured bool           `json:"alreadyConfigured"`
+	MatchedConnection string         `json:"matchedConnection,omitempty"`
 }
 
 // RepoScanReport summarizes all connectors safely discovered in a repository.

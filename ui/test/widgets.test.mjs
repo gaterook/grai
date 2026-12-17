@@ -1653,4 +1653,354 @@ test('console Activity rows expand on click to show executed query, result previ
   assert.match(errDrawer.querySelector('[data-detail-field="action"]').textContent, /nonexistent_tbl/);
 });
 
+// ── 11. SSH Tunnel Dynamic Schema ($ref / allOf / if-then), Container Login Descent, Host-Key Trust UI & Console Quick Actions ──
+
+const REAL_TUNNEL_POSTGRES_SCHEMA = {
+  type: 'object',
+  required: ['connection'],
+  properties: {
+    connection: {
+      type: 'object',
+      title: 'Connection',
+      required: ['host', 'database'],
+      properties: {
+        host: { type: 'string', title: 'Host', default: '127.0.0.1' },
+        port: { type: 'integer', title: 'Port', default: 5432 },
+        database: { type: 'string', title: 'Database' },
+      },
+    },
+    credentials: {
+      type: 'object',
+      title: 'Credentials',
+      'x-gateway-secret': 'login',
+      properties: {
+        user: { type: 'string', title: 'User', default: 'postgres' },
+        password: { type: 'string', title: 'Password', format: 'password', writeOnly: true },
+      },
+    },
+    sshTunnel: {
+      type: 'object',
+      title: 'SSH tunnel',
+      'x-collapsed': true,
+      required: ['host'],
+      description: 'Optional SSH tunnel. Empty: connect directly.',
+      properties: {
+        host: { type: 'string', title: 'SSH host' },
+      },
+      allOf: [
+        {
+          if: { required: ['host'], properties: { host: { type: 'string', minLength: 1 } } },
+          then: {
+            required: ['username', 'credentials'],
+            properties: {
+              port: { type: 'integer', title: 'SSH port', default: 22 },
+              username: { type: 'string', title: 'SSH user' },
+              credentials: {
+                $ref: '#/$defs/sshTunnelCredentials',
+                title: 'SSH sign-in',
+                properties: {
+                  method: {
+                    title: 'Authentication',
+                    enum: ['privateKeyFile', 'privateKey', 'password', 'vaultSshCa'],
+                    default: 'privateKeyFile',
+                    'x-enumTitles': ['Private key file', 'Private key', 'Password', 'Vault SSH CA'],
+                  },
+                },
+              },
+              hostKeys: {
+                type: 'object',
+                title: 'SSH host key',
+                properties: {
+                  pinned: { type: 'array', title: 'Trusted SSH host keys', items: { type: 'string' } },
+                },
+              },
+              legacyAlgorithms: { type: 'boolean', title: 'Allow legacy SSH algorithms', default: false },
+            },
+          },
+        },
+      ],
+    },
+  },
+  $defs: {
+    sshTunnelCredentials: {
+      type: 'object',
+      required: ['method'],
+      properties: {
+        method: true,
+        privateKeyPath: true,
+        privateKey: true,
+        passphrase: true,
+        password: true,
+        vault: true,
+      },
+      allOf: [
+        {
+          if: { properties: { method: { const: 'privateKeyFile' } } },
+          then: {
+            required: ['privateKeyPath'],
+            properties: {
+              privateKeyPath: { type: 'string', title: 'Private key file', 'x-file-picker': 'ssh-private-key' },
+            },
+          },
+        },
+        {
+          if: { properties: { method: { const: 'privateKey' } } },
+          then: {
+            required: ['privateKey'],
+            properties: {
+              privateKey: { type: 'string', title: 'Private key', writeOnly: true, 'x-gateway-secret': 'pem', 'x-widget': 'textarea' },
+            },
+          },
+        },
+        {
+          if: { properties: { method: { enum: ['privateKey', 'privateKeyFile'] } } },
+          then: {
+            properties: {
+              passphrase: { type: 'string', title: 'Key passphrase', writeOnly: true, 'x-gateway-secret': 'value', format: 'password' },
+            },
+          },
+        },
+        {
+          if: { properties: { method: { const: 'password' } } },
+          then: {
+            required: ['password'],
+            properties: {
+              password: { type: 'string', title: 'SSH Password', writeOnly: true, 'x-gateway-secret': 'value', format: 'password' },
+            },
+          },
+        },
+        {
+          if: { properties: { method: { const: 'vaultSshCa' } } },
+          then: {
+            required: ['vault'],
+            properties: {
+              vault: {
+                type: 'object',
+                title: 'Vault SSH CA',
+                required: ['store'],
+                properties: {
+                  store: { type: 'string', title: 'Vault store' },
+                  mount: { type: 'string', title: 'SSH mount', default: 'ssh-client-signer' },
+                },
+              },
+            },
+          },
+        },
+      ],
+    },
+  },
+};
+
+test('connection-form descends into x-gateway-secret:login, omits empty sshTunnel on direct connections, expands $ref + allOf/if/then reactively, and handles Host-Key Trust UI', async t => {
+  const posted = [];
+  let testCallCount = 0;
+  const fetchImpl = async (url, init) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    posted.push({ url, method: init.method, body });
+    if (url.startsWith('/api/connector-types/postgres/form')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          type: 'postgres',
+          schema: REAL_TUNNEL_POSTGRES_SCHEMA,
+          secretFields: ['/credentials/password', '/sshTunnel/credentials/privateKey', '/sshTunnel/credentials/passphrase', '/sshTunnel/credentials/password'],
+          ticket: 'tk_ssh_1',
+        }),
+      };
+    }
+    if (url === '/api/connections/test') {
+      testCallCount++;
+      if (testCallCount === 1) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            ok: true,
+            latencyMs: 9,
+            serverVersion: 'PostgreSQL 16.4',
+            nextTicket: 'tk_ssh_2',
+          }),
+        };
+      }
+      if (testCallCount === 2) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            ok: false,
+            needsConfirmation: {
+              kind: 'host-key',
+              text: 'First connection to bastion.example.com:22. Confirm fingerprint.',
+              data: {
+                host: 'bastion.example.com',
+                port: 22,
+                keyType: 'ssh-ed25519',
+                fingerprint: 'SHA256:testFingerprint123456',
+              },
+              configPatch: {
+                sshTunnel: {
+                  hostKeys: {
+                    pinned: ['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey'],
+                  },
+                },
+              },
+            },
+            nextTicket: 'tk_ssh_3',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          ok: true,
+          latencyMs: 22,
+          serverVersion: 'PostgreSQL 16.4 (via SSH tunnel)',
+          nextTicket: 'tk_ssh_4',
+        }),
+      };
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify({ ticket: 'tk_fresh' }) };
+  };
+
+  const h = createWindow(connHtml, {
+    mode: 'loopback',
+    bootstrap: { mode: 'loopback', ticket: 'tk_init', csrfToken: 'csrf_ssh' },
+    fetchImpl,
+  });
+  const form = mountConnectionForm(h.win);
+  t.after(() => form.destroy());
+  await settle();
+
+  const pgCard = buildConnectorCatalog().flatMap(g => g.cards).find(c => c.type === 'postgres' && !c.variant);
+  await form.selectConnector(pgCard);
+  await settle();
+
+  // 1. Container x-gateway-secret: "login" MUST descend into /credentials/user and /credentials/password (NOT /credentials)!
+  assert.ok(h.document.querySelector('[data-field-pointer="/credentials/user"]'), 'must render /credentials/user');
+  assert.ok(h.document.querySelector('[data-field-pointer="/credentials/password"]'), 'must render /credentials/password');
+  assert.equal(h.document.querySelector('[data-secret-pointer="/credentials"]'), null, 'must NOT treat container /credentials as leaf secret');
+
+  // 2. sshTunnel renders as collapsible <details> and leaves conditional fields hidden while sshTunnel.host is empty.
+  const tunnelDetails = h.document.querySelector('details[data-section-key="sshTunnel"]');
+  assert.ok(tunnelDetails, 'sshTunnel must render as collapsible <details>');
+  assert.ok(tunnelDetails.querySelector('[data-field-pointer="/sshTunnel/host"]'), 'must show sshTunnel.host inside details');
+  assert.equal(h.document.querySelector('[data-field-pointer="/sshTunnel/username"]'), null, 'sshTunnel.username hidden while host is empty');
+
+  // 3. Direct connection test succeeds WITHOUT requiring sshTunnel.host AND omits config.sshTunnel!
+  const dbInput = h.document.querySelector('[data-field-pointer="/connection/database"]');
+  dbInput.value = 'orders';
+  dbInput.dispatchEvent(new FakeEvent('input'));
+  h.el('test-connection-button').click();
+  await settle();
+  const directTestPost = posted.find(p => p.url === '/api/connections/test');
+  assert.ok(directTestPost, 'direct connection test must submit cleanly without requiring sshTunnel.host');
+  assert.equal(directTestPost.body.config.sshTunnel, undefined, 'direct connection must omit empty sshTunnel');
+  assert.equal(h.el('form-error').hidden, true);
+
+  // 4. Typing into sshTunnel.host reactively expands $ref + allOf/if/then fields (with x-enumTitles & ~/.ssh/id_ed25519 placeholder)!
+  const sshHostInput = h.document.querySelector('[data-field-pointer="/sshTunnel/host"]');
+  sshHostInput.value = 'bastion.example.com';
+  sshHostInput.dispatchEvent(new FakeEvent('input'));
+
+  const sshUserInput = h.document.querySelector('[data-field-pointer="/sshTunnel/username"]');
+  const methodSelect = h.document.querySelector('[data-field-pointer="/sshTunnel/credentials/method"]');
+  const keyPathInput = h.document.querySelector('[data-field-pointer="/sshTunnel/credentials/privateKeyPath"]');
+  assert.ok(sshUserInput, 'typing sshTunnel.host must reveal /sshTunnel/username');
+  assert.ok(methodSelect, 'typing sshTunnel.host must reveal /sshTunnel/credentials/method');
+  assert.equal(methodSelect.children[0].textContent, 'Private key file', 'must honor x-enumTitles');
+  assert.equal(keyPathInput?.placeholder, '~/.ssh/id_ed25519', 'must set ~/.ssh/id_ed25519 placeholder for ssh-private-key');
+
+  // Switching method to privateKey swaps privateKeyPath -> privateKey secret textarea!
+  methodSelect.value = 'privateKey';
+  methodSelect.dispatchEvent(new FakeEvent('change'));
+  assert.equal(h.document.querySelector('[data-field-pointer="/sshTunnel/credentials/privateKeyPath"]'), null);
+  assert.ok(h.document.querySelector('[data-field-pointer="/sshTunnel/credentials/privateKey"]'), 'switching to privateKey must reveal privateKey textarea');
+
+  // Switching method to vaultSshCa reveals Vault store + mount!
+  const methodSelect2 = h.document.querySelector('[data-field-pointer="/sshTunnel/credentials/method"]');
+  methodSelect2.value = 'vaultSshCa';
+  methodSelect2.dispatchEvent(new FakeEvent('change'));
+  assert.ok(h.document.querySelector('[data-field-pointer="/sshTunnel/credentials/vault/store"]'));
+
+  // Switch back to password, fill ssh user + password, test -> gets needsConfirmation -> click Trust host key & re-test!
+  const methodSelect3 = h.document.querySelector('[data-field-pointer="/sshTunnel/credentials/method"]');
+  methodSelect3.value = 'password';
+  methodSelect3.dispatchEvent(new FakeEvent('change'));
+  const userIn = h.document.querySelector('[data-field-pointer="/sshTunnel/username"]');
+  userIn.value = 'ops';
+  userIn.dispatchEvent(new FakeEvent('input'));
+  const sshPwIn = h.document.querySelector('[data-field-pointer="/sshTunnel/credentials/password"]');
+  sshPwIn.value = 'bastion-pw';
+  sshPwIn.dispatchEvent(new FakeEvent('input'));
+
+  h.el('test-connection-button').click();
+  await settle();
+  assert.equal(h.el('host-key-confirm-box').hidden, false, 'must render Host-Key Confirmation UI on needsConfirmation');
+  assert.match(h.el('host-key-confirm-kv').textContent, /SHA256:testFingerprint123456/);
+
+  // Clicking "Trust host key & re-test" merges configPatch and immediately re-runs Test!
+  h.el('trust-host-key-button').click();
+  await settle();
+  const testPosts = posted.filter(p => p.url === '/api/connections/test');
+  assert.equal(testPosts.length, 3, 'Trust button must immediately re-run test');
+  assert.deepEqual(testPosts[2].body.config.sshTunnel.hostKeys.pinned, ['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey']);
+  assert.equal(h.el('host-key-confirm-box').hidden, true);
+  assert.match(h.el('test-result-summary').textContent, /via SSH tunnel/);
+});
+
+test('console renders contextual Quick Actions strip, unhealthy private-host SSH tunnel callout, and copyable AI prompt chips', async t => {
+  const copied = [];
+  const h = createWindow(consoleHtml, {
+    mode: 'loopback',
+    bootstrap: {
+      mode: 'loopback',
+      csrfToken: 'csrf_qa',
+      initialData: {
+        status: { running: true, pid: 777, version: '0.6.0' },
+        connections: [
+          { id: 'cn_1', name: 'priv-pg', type: 'postgres', typeName: 'PostgreSQL', env: 'dev', target: '10.128.0.2:5432/app', enabled: true, health: { state: 'unhealthy', message: 'dial tcp 10.128.0.2:5432: i/o timeout' } },
+        ],
+        approvals: [
+          { handle: 'ap_qa000000001', tool: 'sql_execute', connection: 'priv-pg', environment: 'dev', status: 'pending', digest: DIGEST, request: { text: 'UPDATE t SET x=1' } },
+        ],
+        activity: [],
+        auditChain: { valid: true, entries: 0 },
+        clients: [],
+      },
+    },
+  });
+  h.win.navigator = { clipboard: { writeText: async txt => { copied.push(txt); } } };
+  const con = mountConsole(h.win);
+  t.after(() => con.destroy());
+  await settle();
+
+  // 1. Contextual Quick Actions strip shows Review 1 pending approval, Check all health, Add connection (supports SSH tunnel)!
+  const qaBar = h.el('connections-quick-actions');
+  assert.match(qaBar.textContent, /Review 1 pending approval/);
+  assert.match(qaBar.textContent, /Check all health/);
+  assert.match(qaBar.textContent, /Add connection \(supports SSH tunnel\)/);
+
+  // Clicking "Review 1 pending approval" switches to Approvals tab!
+  qaBar.querySelector('[data-quick-action="review-approvals"]').click();
+  assert.equal(h.el('panel-approvals').hidden, false);
+  h.el('tab-connections').click();
+
+  // 2. Unhealthy private-host callout renders with Re-check unhealthy + Add SSH tunnel actions!
+  assert.equal(h.el('connections-unhealthy-callout').hidden, false);
+  assert.match(h.el('connections-unhealthy-body').textContent, /SSH tunnel/);
+  assert.ok(h.el('connections-unhealthy-actions').querySelector('[data-quick-action="recheck-unhealthy"]'));
+  assert.ok(h.el('connections-unhealthy-actions').querySelector('[data-quick-action="add-ssh-tunnel"]'));
+
+  // 3. Setup / Status tab renders 1-click copyable AI prompt chips!
+  h.el('tab-setup').click();
+  const chips = h.el('setup-prompt-chips').querySelectorAll('.grai-prompt-chip');
+  assert.equal(chips.length, 3);
+  chips[0].click();
+  await settle();
+  assert.equal(copied[0], 'Analyze this repo and connect missing services in GRAI');
+  assert.equal(chips[0].getAttribute('data-copied'), 'true');
+});
+
 

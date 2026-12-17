@@ -590,3 +590,160 @@ func TestMCPInlineApprovalCardPrimaryInstructionsAndActivityDetail(t *testing.T)
 		t.Fatalf("ServeSession returned error: %v", err)
 	}
 }
+
+func TestMCPUpdateDraftRepoDeltaAndQuickActions(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	eng, err := ops.Open(ops.Config{HomeDir: t.TempDir(), DisableSandbox: true})
+	if err != nil {
+		t.Fatalf("ops.Open: %v", err)
+	}
+	defer eng.Close(ctx)
+
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- ServeSession(ctx, eng, nil, c2sR, s2cW, SessionOptions{
+			ClientName:   "codex",
+			EndpointSlug: "default",
+		})
+	}()
+
+	reader := bufio.NewReader(s2cR)
+	rpc := func(id int, method string, params any) map[string]any {
+		t.Helper()
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+		if _, err := c2sW.Write(append(b, '\n')); err != nil {
+			t.Fatalf("write %s: %v", method, err)
+		}
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			t.Fatalf("read %s: %v", method, err)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(line, &resp); err != nil {
+			t.Fatalf("decode %s: %v", method, err)
+		}
+		if resp["error"] != nil {
+			t.Fatalf("rpc error on %s: %v", method, resp["error"])
+		}
+		return resp["result"].(map[string]any)
+	}
+
+	initRes := rpc(1, "initialize", map[string]any{
+		"protocolVersion": "2026-07-28",
+		"clientInfo":      map[string]any{"name": "codex", "version": "1.0.0"},
+	})
+	instr, _ := initRes["instructions"].(string)
+	if !strings.Contains(instr, "TOFU") || !strings.Contains(instr, "Quick Actions") {
+		t.Fatalf("expected TOFU and Quick Actions guidance in serverInstructions, got %q", instr)
+	}
+
+	// 1. grai_status with 0 connections includes proactive scan/connect quickActions.
+	stSC := rpc(2, "tools/call", map[string]any{"name": "grai_status", "arguments": map[string]any{}})["structuredContent"].(map[string]any)
+	if qa, ok := stSC["quickActions"].([]any); !ok || len(qa) == 0 {
+		t.Fatalf("expected quickActions on grai_status, got %+v", stSC)
+	}
+
+	// 2. find_tools with 0 connections returns discovery quickActions.
+	findSC := rpc(3, "tools/call", map[string]any{"name": "find_tools", "arguments": map[string]any{"query": "redis"}})["structuredContent"].(map[string]any)
+	if qa, ok := findSC["quickActions"].([]any); !ok || len(qa) == 0 {
+		t.Fatalf("expected discovery quickActions on empty find_tools, got %+v", findSC)
+	}
+
+	// 3. call_read_tool on missing connection returns error with structured quickActions.
+	missCall := rpc(4, "tools/call", map[string]any{
+		"name":      "call_read_tool",
+		"arguments": map[string]any{"connection": "nonexistent-db", "tool": "sql_query", "arguments": map[string]any{}},
+	})
+	if missCall["isError"] != true {
+		t.Fatalf("expected isError on missing connection, got %+v", missCall)
+	}
+	if missSC, ok := missCall["structuredContent"].(map[string]any); !ok || len(missSC["quickActions"].([]any)) == 0 {
+		t.Fatalf("expected quickActions in structuredContent on missing connection error, got %+v", missCall)
+	}
+
+	// 4. create_connection_draft -> update_connection_draft adds sshTunnel cleanly!
+	drSC := rpc(5, "tools/call", map[string]any{
+		"name": "create_connection_draft",
+		"arguments": map[string]any{
+			"name":   "priv-redis-dev",
+			"type":   "redis",
+			"env":    "dev",
+			"config": map[string]any{"connection": map[string]any{"host": "10.128.0.5", "port": 6379}},
+		},
+	})["structuredContent"].(map[string]any)
+	draftID := drSC["id"].(string)
+
+	updSC := rpc(6, "tools/call", map[string]any{
+		"name": "update_connection_draft",
+		"arguments": map[string]any{
+			"draft_id": draftID,
+			"config_patch": map[string]any{
+				"sshTunnel": map[string]any{
+					"host":        "bastion.internal",
+					"port":        22,
+					"username":    "ops",
+					"credentials": map[string]any{"method": "privateKey"},
+				},
+			},
+		},
+	})["structuredContent"].(map[string]any)
+	updCfg := updSC["config"].(map[string]any)
+	if _, ok := updCfg["sshTunnel"].(map[string]any); !ok {
+		t.Fatalf("expected sshTunnel merged into draft via update_connection_draft, got %+v", updSC)
+	}
+
+	// 5. Commit & approve -> approval_card_action AND approval_status return tailored Redis whatYouCanDoNow quick actions!
+	commitSC := rpc(7, "tools/call", map[string]any{
+		"name":      "commit_connection_draft",
+		"arguments": map[string]any{"draft_id": draftID},
+	})["structuredContent"].(map[string]any)
+	apID := commitSC["handle"].(string)
+	cardSC := rpc(8, "tools/call", map[string]any{
+		"name":      "approval_card",
+		"arguments": map[string]any{"handle": apID},
+	})["structuredContent"].(map[string]any)
+	digest := cardSC["digest"].(string)
+
+	doneCard := rpc(9, "tools/call", map[string]any{
+		"name": "approval_card_action",
+		"arguments": map[string]any{
+			"handle": apID,
+			"action": "approve",
+			"digest": digest[:12],
+		},
+	})["structuredContent"].(map[string]any)
+	if w, ok := doneCard["whatYouCanDoNow"].([]any); !ok || len(w) == 0 {
+		t.Fatalf("expected tailored whatYouCanDoNow on completed create_connection approval_card_action, got %+v", doneCard)
+	}
+
+	stApSC := rpc(10, "tools/call", map[string]any{
+		"name":      "approval_status",
+		"arguments": map[string]any{"handle": apID},
+	})["structuredContent"].(map[string]any)
+	if w, ok := stApSC["whatYouCanDoNow"].([]any); !ok || len(w) == 0 {
+		t.Fatalf("expected tailored whatYouCanDoNow on completed create_connection approval_status, got %+v", stApSC)
+	}
+
+	// 6. scan_repo_connectors shows delta: redis already configured, postgres missing!
+	repo := t.TempDir()
+	_ = os.WriteFile(filepath.Join(repo, ".env"), []byte("REDIS_URL=redis://:SecRed1!@10.128.0.5:6379/0\nDATABASE_URL=postgres://u:SecPg2!@10.128.0.6:5432/app\n"), 0o600)
+	scanSC := rpc(11, "tools/call", map[string]any{
+		"name":      "scan_repo_connectors",
+		"arguments": map[string]any{"path": repo},
+	})["structuredContent"].(map[string]any)
+	if int(scanSC["configuredCount"].(float64)) != 1 || int(scanSC["unconfiguredCount"].(float64)) != 1 {
+		t.Fatalf("expected 1 configured + 1 unconfigured in scan_repo_connectors, got %+v", scanSC)
+	}
+	if qa, ok := scanSC["quickActions"].([]any); !ok || len(qa) == 0 {
+		t.Fatalf("expected quickActions on scan_repo_connectors, got %+v", scanSC)
+	}
+
+	_ = c2sW.Close()
+	if err := <-errCh; err != nil {
+		t.Fatalf("ServeSession returned error: %v", err)
+	}
+}

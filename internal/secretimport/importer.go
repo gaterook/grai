@@ -176,18 +176,38 @@ func normalizeSelectorType(st SelectorType) SelectorType {
 	}
 }
 
+// expandTildePath expands a leading "~/" (or "~\") to the current user's home directory.
+func expandTildePath(path string) (string, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
+		home, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(home) == "" {
+			return "", fmt.Errorf("%w: cannot resolve user home directory for %q", ErrRelativePath, path)
+		}
+		if trimmed == "~" {
+			return home, nil
+		}
+		return filepath.Join(home, trimmed[2:]), nil
+	}
+	return trimmed, nil
+}
+
 // ReadSecretFile reads a local secret file while strictly enforcing:
-//   - absolute path only
+//   - absolute path only (after expanding leading ~/ or ~\)
 //   - rejects symlinks on the target file and user-controlled symlinked parent directories
 //   - rejects non-regular files (directories, FIFOs, sockets, devices)
 //   - rejects files > 64 KiB (65536 bytes)
 //   - rejects any file inside graiHome (checked both raw and symlink-resolved)
 //   - opens with O_NOFOLLOW on Unix (reparse-point checked on Windows)
 func ReadSecretFile(path, graiHome string) ([]byte, error) {
-	if strings.TrimSpace(path) == "" || !filepath.IsAbs(path) {
+	expanded, err := expandTildePath(path)
+	if err != nil {
+		return nil, err
+	}
+	if expanded == "" || !filepath.IsAbs(expanded) {
 		return nil, fmt.Errorf("%w: %q", ErrRelativePath, path)
 	}
-	cleanPath := filepath.Clean(path)
+	cleanPath := filepath.Clean(expanded)
 
 	if graiHome != "" && isInsideDir(cleanPath, graiHome) {
 		return nil, fmt.Errorf("%w: %s", ErrInsideGraiHome, cleanPath)

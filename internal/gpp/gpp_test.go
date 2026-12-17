@@ -449,3 +449,75 @@ func TestMacSandboxProfileAlwaysDeniesVault(t *testing.T) {
 		}
 	}
 }
+
+func TestTaint24KiBCapAndSSHCertVaultFieldValidation(t *testing.T) {
+	if MaxTaintChars != 24*1024 {
+		t.Fatalf("expected MaxTaintChars=24576, got %d", MaxTaintChars)
+	}
+	reg := NewSecretCallbackRegistry()
+	taint := &recordingTaint{}
+	var gotParams SecretSSHCertParams
+	services := &CallServices{
+		SignSSHCert: func(_ context.Context, _ string, p SecretSSHCertParams) (SecretSSHCertResult, error) {
+			gotParams = p
+			return SecretSSHCertResult{Certificate: "ssh-ed25519-cert-v01@openssh.com AAAA", Serial: "42"}, nil
+		},
+	}
+	permit, err := reg.Open(1, "ssh@2.1.1", "c1", "call1", []string{"/credentials/privateKey"}, nil, nil, taint, services, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer permit.Close()
+
+	h := reg.HandlerForHost(1, nil, nil)
+
+	// 20 KiB PEM key taint must NOT trip TaintOverLimit().
+	pem20K := strings.Repeat("K", 20*1024)
+	taintRaw, _ := json.Marshal(TaintAddParams{CallToken: permit.Token(), Value: pem20K})
+	h.HandleNotification(MethodTaintAdd, taintRaw)
+	if permit.TaintOverLimit() {
+		t.Fatalf("20 KiB taint must NOT trip TaintOverLimit()")
+	}
+
+	// Vault SSH CA allowed fields succeed even when not in secretFields (they are non-secret vault config objects).
+	for _, field := range []string{"/credentials/vault", "/jump/credentials/vault", "/sshTunnel/credentials/vault"} {
+		reqRaw, _ := json.Marshal(SecretSSHCertParams{
+			CallToken:  permit.Token(),
+			Field:      field,
+			PublicKey:  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5",
+			Algorithm:  "Ed25519",
+			Principal:  "deploy",
+			TTLSeconds: 300,
+			KeyID:      "gw:prod-vm:call1",
+			Extensions: map[string]string{"permit-port-forwarding": ""},
+		})
+		res, err := h.HandleRequest(context.Background(), MethodSecretsSSHCertificate, reqRaw)
+		if err != nil {
+			t.Fatalf("expected %s to be allowed for secrets/sshCertificate, got %v", field, err)
+		}
+		certRes := res.(SecretSSHCertResult)
+		if certRes.Serial != "42" || gotParams.KeyID != "gw:prod-vm:call1" {
+			t.Fatalf("unexpected cert result=%+v params=%+v", certRes, gotParams)
+		}
+	}
+
+	// Disallowed field must fail with ErrCodeSecretDenied.
+	badRaw, _ := json.Marshal(SecretSSHCertParams{
+		CallToken: permit.Token(),
+		Field:     "/credentials/privateKey",
+		PublicKey: "ssh-ed25519 AAAA",
+		Algorithm: "Ed25519",
+	})
+	_, err = h.HandleRequest(context.Background(), MethodSecretsSSHCertificate, badRaw)
+	var rpcErr *RPCError
+	if !errors.As(err, &rpcErr) || rpcErr.Code != ErrCodeSecretDenied {
+		t.Fatalf("expected SECRET_DENIED for non-vault field, got %v", err)
+	}
+
+	// Over 24 KiB taint MUST trip TaintOverLimit().
+	overRaw, _ := json.Marshal(TaintAddParams{CallToken: permit.Token(), Value: strings.Repeat("Z", 25*1024)})
+	h.HandleNotification(MethodTaintAdd, overRaw)
+	if !permit.TaintOverLimit() {
+		t.Fatalf("expected 25 KiB taint to trip TaintOverLimit()")
+	}
+}

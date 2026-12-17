@@ -1,6 +1,6 @@
 ---
 name: approvals
-description: Review pending GRAI tool approvals and change requests, show 1-click approval cards with exact action inspection and SHA-256 digests, and verify the tamper-evident audit hash chain.
+description: Review pending GRAI tool approvals and change requests, show 1-click inline approval cards with exact action inspection and SHA-256 digests, verify the tamper-evident audit hash chain, and finish with Quick Actions.
 ---
 
 # Review approvals and activity in GRAI
@@ -21,8 +21,9 @@ GRAI protects mutating connector tool calls (`call_tool`) and privilege-expandin
 2. **NEVER repeat the original mutating `call_tool`** while an approval is pending or running, and never fabricate or assume an approval outcome.
 3. Every approval binds to the canonical **SHA-256 digest** (`digestPrefix >= 8` verified on Approve), live Row MACs, connection config version, and expiry deadline. If anything changes, a fresh approval is required.
 4. Highlight any `ActionInspector` warnings prominently if the action text contains invisible/bidi control characters or confusable (look-alike) Unicode letters.
+5. **Finish with 2–4 effortless Quick Actions:** when an approval completes (especially a `create_connection` approval returning `whatYouCanDoNow`), present 2–4 concise next steps the user can ask or run immediately!
 
 ## Reviewing activity and verifying the audit chain
 
-1. Call `list_activity(limit=50, verify_chain=true)` or `verify_audit_chain()` to inspect masked tool call & setup change history and verify cryptographic continuity of both SHA-256 hash chains and the vault HMAC head anchor.
+1. Call `list_activity(limit=50, verify_chain=true)` or `verify_audit_chain()` to inspect masked tool call & setup change history (including `ssh_host_key_auto_trusted` TOFU pinning events) and verify cryptographic continuity of both SHA-256 hash chains and the vault HMAC head anchor.
 2. Use `list_approvals(status="PENDING")` to inspect any waiting requests.

@@ -326,6 +326,35 @@ func TestReadSecretFileSecurityChecks(t *testing.T) {
 	if _, err := ReadSecretFile(vaultKey, graiHome); !errors.Is(err, ErrInsideGraiHome) {
 		t.Fatalf("expected ErrInsideGraiHome, got %v", err)
 	}
+
+	// 7. Leading ~/ expands to user home BEFORE abs/symlink/graiHome checks!
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	sshDir := filepath.Join(fakeHome, ".ssh")
+	_ = os.MkdirAll(sshDir, 0o700)
+	keyPath := filepath.Join(sshDir, "id_ed25519_test")
+	_ = os.WriteFile(keyPath, []byte("-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----\n"), 0o600)
+	gotKey, err := ReadSecretFile("~/.ssh/id_ed25519_test", filepath.Join(fakeHome, ".grai"))
+	if err != nil || !strings.Contains(string(gotKey), "OPENSSH PRIVATE KEY") {
+		t.Fatalf("expected ~/ path to expand and read cleanly, got err=%v data=%q", err, string(gotKey))
+	}
+
+	// ~/.grai/... is STILL rejected by ErrInsideGraiHome after expansion!
+	fakeGraiHome := filepath.Join(fakeHome, ".grai")
+	_ = os.MkdirAll(filepath.Join(fakeGraiHome, "vault"), 0o700)
+	_ = os.WriteFile(filepath.Join(fakeGraiHome, "vault", "master.key"), make([]byte, 32), 0o600)
+	if _, err := ReadSecretFile("~/.grai/vault/master.key", fakeGraiHome); !errors.Is(err, ErrInsideGraiHome) {
+		t.Fatalf("expected ~/.grai/vault/master.key to be rejected with ErrInsideGraiHome, got %v", err)
+	}
+
+	// Symlink under ~/ is STILL rejected by ErrSymlink after expansion!
+	symHomeKey := filepath.Join(sshDir, "id_sym")
+	if err := os.Symlink(keyPath, symHomeKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadSecretFile("~/.ssh/id_sym", fakeGraiHome); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("expected ~/.ssh/id_sym symlink to be rejected with ErrSymlink, got %v", err)
+	}
 }
 
 func TestScanRepoStrictZeroDisclosure(t *testing.T) {

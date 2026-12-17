@@ -11,6 +11,20 @@ import {
 const TABS = ['connections', 'approvals', 'activity', 'clients', 'setup'];
 const HEALTH_CHECK_ALL_TIMEOUT_MS = 35_000;
 const HEALTH_CHECK_ONE_TIMEOUT_MS = 20_000;
+const CONSOLE_AI_PROMPTS = Object.freeze([
+  'Analyze this repo and connect missing services in GRAI',
+  'Check GRAI connection health and fix unreachable services',
+  'Connect a private database through an SSH tunnel',
+]);
+
+function isPrivateOrInternalTarget(target) {
+  const raw = String(target || '').split(' via ')[0].trim().toLowerCase();
+  if (!raw) return false;
+  const host = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//, '').split(/[/?#]/)[0].split('@').pop().replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+  if (!host) return false;
+  if (/^10\./.test(host) || /^192\.168\./.test(host) || /^172\.(?:1[6-9]|2\d|3[01])\./.test(host)) return true;
+  return ['.internal', '.local', '.corp', '.lan', '.private', '.home.arpa', '.svc.cluster.local'].some(s => host.endsWith(s));
+}
 
 function clearNode(node) {
   if (typeof node.replaceChildren === 'function') node.replaceChildren();
@@ -76,6 +90,135 @@ export function mountConsole(win, options = {}) {
     darkBtn.setAttribute('aria-pressed', String(resolved.theme === 'dark'));
     darkBtn.textContent = resolved.theme === 'dark' ? 'Light mode' : 'Dark mode';
     contrastBtn.setAttribute('aria-pressed', String(resolved.contrast === 'more'));
+  };
+
+  const copyPromptToClipboard = async (promptText, chipBtn) => {
+    try {
+      const clip = win.navigator?.clipboard;
+      if (clip && typeof clip.writeText === 'function') {
+        await clip.writeText(promptText);
+      }
+    } catch {
+      // Clipboard may be unavailable in restricted sandboxes; still indicate selection.
+    }
+    if (!chipBtn || destroyed) return;
+    chipBtn.setAttribute('data-copied', 'true');
+    const orig = chipBtn.getAttribute('data-prompt-text') || promptText;
+    chipBtn.textContent = `Copied: ${orig}`;
+    win.setTimeout(() => {
+      if (destroyed) return;
+      chipBtn.removeAttribute('data-copied');
+      chipBtn.textContent = orig;
+    }, 1800);
+  };
+
+  const renderPromptChips = container => {
+    if (!container) return;
+    clearNode(container);
+    for (const promptText of CONSOLE_AI_PROMPTS) {
+      const chip = doc.createElement('button');
+      chip.type = 'button';
+      chip.className = 'grai-prompt-chip';
+      chip.setAttribute('data-prompt-text', promptText);
+      chip.setAttribute('title', 'Click to copy prompt for your AI assistant');
+      chip.textContent = promptText;
+      chip.addEventListener('click', () => void copyPromptToClipboard(promptText, chip));
+      container.appendChild(chip);
+    }
+  };
+
+  const renderQuickActions = () => {
+    const pendingList = approvals.filter(a => a.status === 'pending');
+    const unhealthyList = connections.filter(c => c.enabled !== false && normalizeUiHealthState(c.health?.state, c.enabled) === 'unhealthy');
+    const privateUnhealthy = unhealthyList.filter(c => !String(c.target || '').includes(' via ') && isPrivateOrInternalTarget(c.target || c.host));
+
+    const buildButtons = (container, includeVerify) => {
+      if (!container) return;
+      clearNode(container);
+
+      if (pendingList.length > 0) {
+        const revBtn = doc.createElement('button');
+        revBtn.type = 'button';
+        revBtn.className = 'gw-btn gw-btn--approve gw-btn--sm';
+        revBtn.setAttribute('data-quick-action', 'review-approvals');
+        revBtn.textContent = `Review ${pendingList.length} pending approval${pendingList.length === 1 ? '' : 's'}`;
+        revBtn.addEventListener('click', () => selectTab('approvals'));
+        container.appendChild(revBtn);
+      }
+
+      if (connections.length > 0) {
+        const healthBtn = doc.createElement('button');
+        healthBtn.type = 'button';
+        healthBtn.className = 'gw-btn gw-btn--secondary gw-btn--sm';
+        healthBtn.setAttribute('data-quick-action', 'check-all-health');
+        healthBtn.disabled = checkingAll;
+        healthBtn.textContent = checkingAll ? 'Checking health…' : 'Check all health';
+        healthBtn.addEventListener('click', () => void checkAllHealth());
+        container.appendChild(healthBtn);
+      }
+
+      const addBtn = doc.createElement('button');
+      addBtn.type = 'button';
+      addBtn.className = 'gw-btn gw-btn--ghost gw-btn--sm';
+      addBtn.setAttribute('data-quick-action', 'add-connection');
+      addBtn.textContent = 'Add connection (supports SSH tunnel)';
+      addBtn.addEventListener('click', () => onAddConnection());
+      container.appendChild(addBtn);
+
+      if (includeVerify) {
+        const verBtn = doc.createElement('button');
+        verBtn.type = 'button';
+        verBtn.className = 'gw-btn gw-btn--ghost gw-btn--sm';
+        verBtn.setAttribute('data-quick-action', 'verify-chain');
+        verBtn.textContent = 'Verify audit chain';
+        verBtn.addEventListener('click', () => {
+          selectTab('activity');
+          void verifyAuditChain();
+        });
+        container.appendChild(verBtn);
+      }
+    };
+
+    buildButtons(byId('connections-quick-actions'), false);
+    buildButtons(byId('setup-quick-actions'), true);
+
+    const callout = byId('connections-unhealthy-callout');
+    if (callout) {
+      callout.hidden = unhealthyList.length === 0;
+      if (unhealthyList.length > 0) {
+        const names = unhealthyList.map(c => c.name || c.id).filter(Boolean).join(', ');
+        byId('connections-unhealthy-title').textContent = `${unhealthyList.length} unhealthy connection${unhealthyList.length === 1 ? '' : 's'}: ${names}`;
+        byId('connections-unhealthy-body').textContent = privateUnhealthy.length > 0
+          ? `Private host unreachable directly (${privateUnhealthy.map(c => c.target || c.host).join(', ')}). Configure an SSH tunnel in Add connection (SSH host keys auto-trust on first use) or check your VPN.`
+          : 'Re-check health or inspect credentials/network settings in Add connection.';
+        const actWrap = byId('connections-unhealthy-actions');
+        if (actWrap) {
+          clearNode(actWrap);
+          const recheckBtn = doc.createElement('button');
+          recheckBtn.type = 'button';
+          recheckBtn.className = 'gw-btn gw-btn--secondary gw-btn--sm';
+          recheckBtn.setAttribute('data-quick-action', 'recheck-unhealthy');
+          recheckBtn.textContent = 'Re-check unhealthy';
+          recheckBtn.addEventListener('click', () => {
+            for (const c of unhealthyList) void checkSingleHealth(c);
+          });
+          actWrap.appendChild(recheckBtn);
+
+          if (privateUnhealthy.length > 0) {
+            const tunBtn = doc.createElement('button');
+            tunBtn.type = 'button';
+            tunBtn.className = 'gw-btn gw-btn--primary gw-btn--sm';
+            tunBtn.setAttribute('data-quick-action', 'add-ssh-tunnel');
+            tunBtn.textContent = 'Add SSH tunnel';
+            tunBtn.addEventListener('click', () => onAddConnection());
+            actWrap.appendChild(tunBtn);
+          }
+        }
+      }
+    }
+
+    renderPromptChips(byId('connections-prompt-chips'));
+    renderPromptChips(byId('setup-prompt-chips'));
   };
 
   const renderConnections = () => {
@@ -200,6 +343,7 @@ export function mountConsole(win, options = {}) {
 
       tbody.appendChild(tr);
     }
+    renderQuickActions();
   };
 
   const renderApprovals = () => {
@@ -322,6 +466,7 @@ export function mountConsole(win, options = {}) {
 
       listEl.appendChild(card);
     }
+    renderQuickActions();
   };
 
   const renderAuditChainBadge = () => {
@@ -1229,6 +1374,7 @@ export function mountConsole(win, options = {}) {
   byId('add-connection-button').addEventListener('click', onAddConnection);
 
   syncThemeButtons();
+  renderQuickActions();
   selectTab('connections');
 
   function destroy() {

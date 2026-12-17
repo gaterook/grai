@@ -1,11 +1,11 @@
 ---
 name: setup
-description: Set up GRAI (GateRook AI Development Kit), scan a repository for needed connectors with zero secret disclosure, verify daemon health, and activate connections with 1-click approval.
+description: Set up GRAI (GateRook AI Development Kit), proactively discover missing repo connectors with zero secret disclosure, configure SSH tunnels (TOFU auto-trust), verify daemon health, and activate connections with 1-click inline approval.
 ---
 
 # Set up GRAI & onboard a repository
 
-Guide the user through checking their local GRAI daemon and onboarding repository connectors cleanly without ever placing secrets into chat.
+Guide the user through checking their local GRAI daemon, proactively discovering unconfigured services in their repository, configuring SSH tunnels when hosts are private, and onboarding connectors cleanly without ever placing secrets into chat.
 
 ## 1. Check daemon & existing connections
 
@@ -13,27 +13,31 @@ Guide the user through checking their local GRAI daemon and onboarding repositor
    - Shared local daemon health (`~/.grai/run/daemon.sock` on macOS/Linux, owner-only Named Pipe on Windows).
    - Auto-opened file vault (`~/.grai/vault/master.key`, 0600 — **no PIN, TouchID, or master-key passphrase required**).
    - Discovered JVM connector modules (52 JVM types + native `mcp-server` = 53 types, 124 catalog cards).
-   - Existing connections, active client grants, and whether an update is available (`grai update --apply`).
+   - Existing connections, health status, `quickActions`, active client grants, and whether an update is available (`grai update --apply`).
    - **Single unified endpoint:** GRAI uses ONE single endpoint (`default`) for ALL connections (`DEV`, `STAGE`, and `PROD`). Never create or ask for a separate PROD endpoint — policies, tool modes, limits, masking, and approval badges are separated per connection by its name, type, and `env` (`dev`/`stage`/`prod`).
 
-## 2. Zero-secret repository onboarding (first-try flow)
+## 2. Proactive zero-secret repository onboarding
 
-When the user asks to analyze a repository and add the needed connectors to GRAI:
+Whenever the user asks to analyze a repository — or whenever you notice databases, caches, search clusters, or APIs in repo config that are not yet in GRAI:
 
 1. **Scan safely in the daemon:** call `scan_repo_connectors(path="<abs-repo-path>")`.
    - GRAI scans `docker-compose.yml`, `.env*`, `application.yml`/`.properties`, `prisma/schema.prisma`, `package.json`, `pom.xml`, `go.mod`, `requirements.txt`, `pyproject.toml`, SQLite files, and `kubeconfig` locally inside the daemon.
-   - It returns **ZERO secret values** — only non-secret config (`host`, `port`, `database`, `user`) plus ready-to-run `grai secret import` CLI commands in `secretHints[].cliTemplate`.
-2. **Verify schemas if needed:** use `list_connector_types(query)` and `get_connector_schema(type)` to confirm config keys and secret pointers.
-3. **Stage each draft:** call `create_connection_draft(name, type, env, config)` with non-secret config only. (Never pass passwords/tokens in `config`.)
+   - GRAI automatically cross-checks against existing GRAI connections and returns `configuredCount`, `unconfiguredCount`, `missingConnectors`, per-connector `alreadyConfigured`/`matchedConnection`, `quickActions`, non-secret config, and ready-to-run `grai secret import` CLI commands (`secretHints[].cliTemplate`) — **ZERO secret values ever returned**.
+   - Proactively highlight how many services are already connected vs. missing and offer to connect the missing services right now via GRAI!
+2. **Verify schemas if needed:** use `list_connector_types(query)` and `get_connector_schema(type)` to confirm config keys, `sshTunnel` options, and secret pointers.
+3. **Stage or patch each draft:** call `create_connection_draft(name, type, env, config)` with non-secret config only. Use `update_connection_draft(draft_id, config_patch)` to add an `sshTunnel` or adjust non-secret config without losing already-imported vault secrets. (Never pass passwords/tokens/keys in `config`.)
 4. **Import credentials without reading them:**
    - **Preferred CLI import:** run the exact command from `secretHints[].cliTemplate`, e.g.:
      ```bash
      grai secret import --draft <draft_id> --from-file /abs/path/.env --dotenv DATABASE_URL --parse-dsn
+     grai secret import --draft <draft_id> --field /sshTunnel/credentials/privateKey --from-file ~/.ssh/id_ed25519 --whole
      ```
-     (`--parse-dsn` automatically merges host/port/db/user into the draft and encrypts the password directly into `~/.grai/vault`!)
-   - **Interactive widget / loopback form:** or call `open_connection_import(type)` so the human enters or picks secrets via WebCrypto ECDH P-256 + AES-256-GCM encryption.
+     (`--parse-dsn` merges host/port/db/user into the draft and encrypts the password directly into `~/.grai/vault`; `~/` paths are expanded cleanly inside the daemon!)
+   - **Interactive widget / loopback form:** or call `open_connection_import(type)` so the human enters or picks secrets via WebCrypto ECDH P-256 + AES-256-GCM encryption (with collapsible **SSH tunnel** section!).
    - **Hidden terminal entry:** or have the human run `grai secret set --draft <draft_id> --field /credentials/password`.
-5. **Test before activating:** call `test_connection_draft(draft_id)` to verify reachability, TLS, and permissions.
+5. **Test before activating (TOFU SSH auto-trust by default):** call `test_connection_draft(draft_id)` to verify reachability, TLS, and permissions.
+   - If the connection uses an SSH tunnel or SSH host, GRAI **automatically trusts & pins the SSH host key on first use (TOFU)** by default (recording an `ssh_host_key_auto_trusted` audit entry and returning `autoTrustedHostKeys`). If a previously pinned host key changed (possible MITM or rebuilt server) or `GRAI_SSH_STRICT_HOST_KEY=1` is set, GRAI surfaces `needsConfirmation` instead of silently overwriting.
+   - If a private host (`10.*`, `172.16-31.*`, `192.168.*`, `.internal`, `.local`) times out or is unreachable directly, proactively offer to add an `sshTunnel` bastion via `update_connection_draft` or `open_connection_import`!
 6. **Commit via 1-click inline approval:** call `commit_connection_draft(draft_id)`. **IMMEDIATELY** call `approval_card(handle)` **once** (passing the canonical `ap_...` `handle`) so the user sees the interactive Approve/Decline confirmation card **INLINE IN CHAT**, then poll `approval_status(handle, wait_seconds=15)`.
 
 ### Inline Chat Confirmation Rule (Primary Flow)
@@ -44,6 +48,10 @@ When the user asks to analyze a repository and add the needed connectors to GRAI
 - **Browser links are FALLBACK ONLY** (for terminal-only CLI hosts without inline widgets, or when reviewing a batch of multiple setup approvals at once):
   - When falling back to browser links (or batch-confirming N > 1 setup connections), NEVER hide links inside compact inline word lists like `DEV — MySQL · MongoDB · Redis · OpenSearch`. Put `👉 [Open GRAI Approvals Queue & Confirm All (N pending)](<approvalsUrl>)` first, followed by one clear bullet per item (`name`, `type`, `DEV`/`PROD`, target host:port, expiry, and `→ [Open & Confirm <name>](<reviewUrl>)`).
 
-## 3. Verify available tools
+## 3. Finish with effortless Quick Actions
 
-After activation, call `find_tools(connection="<name>")` to inspect read-only vs. approval-gated tools. Use `call_read_tool` for reads and `call_tool` for writes/mutations.
+After activating connections, resolving an issue, or completing a scan, **always finish with 2–4 short, clickable/askable Quick Actions** (using `whatYouCanDoNow` / `quickActions` returned by GRAI), e.g.:
+- *"List tables & schemas on `<db>`"*
+- *"Check Redis server info & key counts"*
+- *"Connect `<missing-service>` through an SSH tunnel"*
+- *"Run a read-only query or inspect cluster health"*

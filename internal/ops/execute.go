@@ -118,7 +118,7 @@ func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionCon
 	callID, _ := randomPrefixedID("test_")
 	permit, err := e.hosts.Registry().Open(
 		hp.Instance, mod.Generation, connCfg.ID, callID, allowedFields,
-		provider, e.vault, callTaint, e.callServices(callTaint, "test"), true,
+		provider, e.vault, callTaint, e.callServices(callTaint, "test", connCfg.Config), true,
 	)
 	if err != nil {
 		return gpp.TestResult{}, err
@@ -195,7 +195,17 @@ func (e *Engine) healthFromTestResult(res gpp.TestResult, taint *mask.Taint) Con
 		}
 	}
 	msg := "connection check failed"
-	if res.Error != nil && strings.TrimSpace(res.Error.Message) != "" {
+	if res.NeedsConfirmation != nil {
+		tk := parseAutoTrustedHostKey(res.NeedsConfirmation)
+		if strings.TrimSpace(res.NeedsConfirmation.Text) != "" {
+			msg = "Host key confirmation required: " + strings.TrimSpace(res.NeedsConfirmation.Text)
+		} else {
+			msg = "Host key confirmation required"
+		}
+		if tk.Fingerprint != "" && !strings.Contains(msg, tk.Fingerprint) {
+			msg += " (" + tk.Fingerprint + ")"
+		}
+	} else if res.Error != nil && strings.TrimSpace(res.Error.Message) != "" {
 		msg = res.Error.Message
 	}
 	msg = strings.TrimSpace(e.masker.Text(msg, taint, mask.SecretsOnly).Text)
@@ -276,6 +286,23 @@ func (e *Engine) CheckConnectionHealth(ctx context.Context, idOrName string) (Co
 		return h, nil
 	}
 
+	// If the connection uses an unpinned SSH host/tunnel and TOFU auto-trust is enabled,
+	// run TestConnection first so TOFU pins the host key cleanly before probing health!
+	if hasUnpinnedSSHHost(conn.Type, conn.ConfigJSON) {
+		var cfgMap map[string]any
+		_ = json.Unmarshal(conn.ConfigJSON, &cfgMap)
+		if autoTrustHostKeyEnabled(cfgMap) {
+			tCtx, cancelT := context.WithTimeout(ctx, healthHostStartTimeout)
+			tr, terr := e.TestConnection(tCtx, conn.ID)
+			cancelT()
+			if terr == nil {
+				h := e.healthFromTestResult(tr, callTaint.taint)
+				e.setConnectionHealth(conn.ID, h)
+				return h, nil
+			}
+		}
+	}
+
 	connCfg, _ := gpp.ConnectionConfig{
 		ID:           conn.ID,
 		Name:         conn.Name,
@@ -302,7 +329,7 @@ func (e *Engine) CheckConnectionHealth(ctx context.Context, idOrName string) (Co
 	callID, _ := randomPrefixedID("hlth_")
 	permit, err := e.hosts.Registry().Open(
 		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
-		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "health"), true,
+		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "health", connCfg.Config), true,
 	)
 	if err != nil {
 		h := ConnectionHealth{
@@ -447,7 +474,7 @@ func (e *Engine) DiscoverDatabases(ctx context.Context, idOrName string) (gpp.Te
 	callID, _ := randomPrefixedID("disc_")
 	permit, err := e.hosts.Registry().Open(
 		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
-		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "discover"), true,
+		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "discover", conn.ConfigJSON), true,
 	)
 	if err != nil {
 		return gpp.TestResult{}, err
@@ -479,7 +506,7 @@ func (e *Engine) DiscoverProjects(ctx context.Context, idOrName string) (json.Ra
 	callID, _ := randomPrefixedID("proj_")
 	permit, err := e.hosts.Registry().Open(
 		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
-		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "discover"), true,
+		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "discover", conn.ConfigJSON), true,
 	)
 	if err != nil {
 		return nil, err
@@ -519,7 +546,7 @@ func (e *Engine) BrowseFiles(ctx context.Context, idOrName, remotePath string) (
 	callID, _ := randomPrefixedID("file_")
 	permit, err := e.hosts.Registry().Open(
 		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
-		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "browse"), true,
+		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "browse", conn.ConfigJSON), true,
 	)
 	if err != nil {
 		return nil, err
@@ -576,7 +603,7 @@ func (e *Engine) ListConnectorResources(ctx context.Context, idOrName string) (j
 	callID, _ := randomPrefixedID("res_")
 	permit, err := e.hosts.Registry().Open(
 		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
-		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "resources"), true,
+		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "resources", conn.ConfigJSON), true,
 	)
 	if err != nil {
 		return nil, err
@@ -637,7 +664,7 @@ func (e *Engine) ReadConnectorResource(ctx context.Context, idOrName, uri string
 	callID, _ := randomPrefixedID("rres_")
 	permit, err := e.hosts.Registry().Open(
 		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
-		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "readResource"), true,
+		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "readResource", conn.ConfigJSON), true,
 	)
 	if err != nil {
 		return nil, err
@@ -690,7 +717,7 @@ func (e *Engine) FetchLiveConnectorTools(ctx context.Context, endpointSlug, conn
 	defer callTaint.Clear()
 	callID, _ := randomPrefixedID("tools_")
 	permit, err := e.hosts.Registry().Open(
-		hp.Instance, mod.Generation, "", callID, nil, nil, e.vault, callTaint, e.callServices(callTaint, "tools"), true,
+		hp.Instance, mod.Generation, "", callID, nil, nil, e.vault, callTaint, e.callServices(callTaint, "tools", nil), true,
 	)
 	if err != nil {
 		return nil, err
@@ -1727,7 +1754,7 @@ func (e *Engine) classifyAndDescribe(
 			defer callTaint.Clear()
 			permit, perr := e.hosts.Registry().Open(
 				hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(connCfg.SecretFields, mod.SecretPointers),
-				&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "prepare"), true,
+				&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "prepare", conn.ConfigJSON), true,
 			)
 			if perr == nil {
 				defer permit.Close()
@@ -1794,7 +1821,7 @@ func (e *Engine) executeConnectorTool(
 		}
 		permit, err := e.hosts.Registry().Open(
 			hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(connCfg.SecretFields, mod.SecretPointers),
-			&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, callerScope), true,
+			&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, callerScope, connCfg.Config), true,
 		)
 		if err != nil {
 			return gpp.ToolResult{}, 0, err
@@ -1898,7 +1925,7 @@ func localDBWriteDirs(connCfg gpp.ConnectionConfig, graiHome string) []string {
 	return []string{dir}
 }
 
-func (e *Engine) callServices(callTaint *taintWithFingerprints, callerScope string) *gpp.CallServices {
+func (e *Engine) callServices(callTaint *taintWithFingerprints, callerScope string, configJSON json.RawMessage) *gpp.CallServices {
 	return &gpp.CallServices{
 		AcquireQuota: func(_ string, _ int) bool { return true },
 		MaskPreview: func(tree json.RawMessage) (json.RawMessage, error) {
@@ -1906,59 +1933,102 @@ func (e *Engine) callServices(callTaint *taintWithFingerprints, callerScope stri
 			return masked, err
 		},
 		CallerScope: func() string { return callerScope },
+		SignSSHCert: func(ctx context.Context, _ string, params gpp.SecretSSHCertParams) (gpp.SecretSSHCertResult, error) {
+			return signVaultSSHCertificate(ctx, configJSON, params)
+		},
 	}
 }
 
 func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 	var hosts []string
 	var tcp []string
+	hostSeen := make(map[string]struct{})
+	tcpSeen := make(map[string]struct{})
+	addHost := func(h string) {
+		h = strings.TrimSpace(h)
+		if h == "" {
+			return
+		}
+		if _, ok := hostSeen[h]; !ok {
+			hostSeen[h] = struct{}{}
+			hosts = append(hosts, h)
+		}
+	}
+	addTCP := func(host string, port int) {
+		host = strings.TrimSpace(host)
+		if host == "" || port <= 0 || port > 65535 {
+			return
+		}
+		var entry string
+		if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+			entry = fmt.Sprintf("[%s]:%d", host, port)
+		} else {
+			entry = fmt.Sprintf("%s:%d", host, port)
+		}
+		if _, ok := tcpSeen[entry]; !ok {
+			tcpSeen[entry] = struct{}{}
+			tcp = append(tcp, entry)
+		}
+	}
+	extractFromSection := func(src map[string]any, defaultPort int) {
+		if src == nil {
+			return
+		}
+		host, _ := src["host"].(string)
+		host = strings.TrimSpace(host)
+		port := 0
+		switch p := src["port"].(type) {
+		case float64:
+			port = int(p)
+		case int:
+			port = p
+		}
+		if port == 0 && host != "" && defaultPort > 0 {
+			port = defaultPort
+		}
+		if host != "" {
+			addHost(host)
+			addTCP(host, port)
+		}
+		for _, ukey := range []string{"url", "baseUrl", "endpoint"} {
+			if rawU, ok := src[ukey].(string); ok && strings.Contains(rawU, "://") {
+				if idx := strings.Index(rawU, "://"); idx >= 0 {
+					rest := rawU[idx+3:]
+					if slash := strings.IndexAny(rest, "/?#"); slash >= 0 {
+						rest = rest[:slash]
+					}
+					if at := strings.LastIndexByte(rest, '@'); at >= 0 {
+						rest = rest[at+1:]
+					}
+					h := rest
+					if colon := strings.LastIndexByte(rest, ':'); colon > 0 && !strings.Contains(rest, "]") {
+						h = rest[:colon]
+						if _, ok := tcpSeen[rest]; !ok {
+							tcpSeen[rest] = struct{}{}
+							tcp = append(tcp, rest)
+						}
+					}
+					addHost(h)
+				}
+			}
+		}
+	}
+
 	var m map[string]any
 	if err := json.Unmarshal(connCfg.Config, &m); err == nil {
 		connObj, _ := m["connection"].(map[string]any)
-		for _, src := range []map[string]any{connObj, m} {
-			if src == nil {
-				continue
-			}
-			host, _ := src["host"].(string)
-			host = strings.TrimSpace(host)
-			port := 0
-			switch p := src["port"].(type) {
-			case float64:
-				port = int(p)
-			case int:
-				port = p
-			}
-			if host != "" {
-				hosts = append(hosts, host)
-				if port > 0 && port <= 65535 {
-					if strings.Contains(host, ":") {
-						tcp = append(tcp, fmt.Sprintf("[%s]:%d", host, port))
-					} else {
-						tcp = append(tcp, fmt.Sprintf("%s:%d", host, port))
-					}
-				}
-			}
-			for _, ukey := range []string{"url", "baseUrl", "endpoint"} {
-				if rawU, ok := src[ukey].(string); ok && strings.Contains(rawU, "://") {
-					if idx := strings.Index(rawU, "://"); idx >= 0 {
-						rest := rawU[idx+3:]
-						if slash := strings.IndexAny(rest, "/?#"); slash >= 0 {
-							rest = rest[:slash]
-						}
-						if at := strings.LastIndexByte(rest, '@'); at >= 0 {
-							rest = rest[at+1:]
-						}
-						h := rest
-						if colon := strings.LastIndexByte(rest, ':'); colon > 0 && !strings.Contains(rest, "]") {
-							h = rest[:colon]
-							tcp = append(tcp, rest)
-						}
-						if h != "" {
-							hosts = append(hosts, h)
-						}
-					}
-				}
-			}
+		extractFromSection(connObj, 0)
+		extractFromSection(m, 0)
+		if st, ok := m["sshTunnel"].(map[string]any); ok {
+			extractFromSection(st, 22)
+		}
+		if jmp, ok := m["jump"].(map[string]any); ok {
+			extractFromSection(jmp, 22)
+		}
+		if proxy, ok := m["proxy"].(map[string]any); ok {
+			extractFromSection(proxy, 0)
+		} else if proxyURL, ok := m["proxy"].(string); ok && strings.Contains(proxyURL, "://") {
+			extractFromSection(map[string]any{"url": proxyURL}, 0)
 		}
 	}
 
@@ -1977,7 +2047,7 @@ func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 	return gpp.EgressGrant{
 		Hosts:        hosts,
 		AllowPrivate: allowPrivate,
-		CorePorts:    []int{},
+		CorePorts:    e.corePorts(),
 		TCP:          tcp,
 	}
 }

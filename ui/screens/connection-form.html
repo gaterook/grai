@@ -110,6 +110,17 @@
                 <p class="gw-alert__body" id="test-result-summary"></p>
               </div>
             </div>
+            <div class="grai-hostkey-confirm gw-stack gw-stack--sm" id="host-key-confirm-box" hidden>
+              <div class="grai-row grai-row--between">
+                <strong class="grai-section-title" id="host-key-confirm-title">SSH host key verification required</strong>
+                <span class="gw-badge gw-badge--warning">Host key</span>
+              </div>
+              <p class="grai-muted" id="host-key-confirm-text"></p>
+              <dl class="gw-kv gw-kv--dense" id="host-key-confirm-kv"></dl>
+              <div class="grai-row">
+                <button class="gw-btn gw-btn--primary gw-btn--sm" id="trust-host-key-button" type="button">Trust host key &amp; re-test</button>
+              </div>
+            </div>
             <dl class="gw-kv gw-kv--dense" id="test-result-details" hidden></dl>
           </section>
         </section>

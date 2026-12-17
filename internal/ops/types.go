@@ -36,6 +36,7 @@ type StatusReport struct {
 	PendingApprovals  int                  `json:"pendingApprovals"`
 	ActiveClients     int                  `json:"activeClients"`
 	Update            *updater.CheckResult `json:"update,omitempty"`
+	QuickActions      []QuickAction        `json:"quickActions,omitempty"`
 }
 
 // DoctorCheck is one diagnostic check item in DoctorReport.
@@ -355,6 +356,7 @@ type ApprovalCardView struct {
 	UserInstructions  string                   `json:"userInstructions,omitempty"`
 	Result            json.RawMessage          `json:"result,omitempty"`
 	ErrorText         string                   `json:"errorText,omitempty"`
+	WhatYouCanDoNow   []QuickAction            `json:"whatYouCanDoNow,omitempty"`
 }
 
 // ActivityEntry is a unified activity row rendered by CLI, MCP, and Console UI.
@@ -474,8 +476,12 @@ type ConsoleSnapshot struct {
 	Clients     []ClientSummary     `json:"clients"`
 }
 
-// RepoScanResult wraps secretimport.RepoScanReport with onboarding instructions.
+// RepoScanResult wraps secretimport.RepoScanReport with configured delta and onboarding quick actions.
 type RepoScanResult struct {
 	*secretimport.RepoScanReport
-	NextSteps []string `json:"nextSteps,omitempty"`
+	ConfiguredCount   int           `json:"configuredCount"`
+	UnconfiguredCount int           `json:"unconfiguredCount"`
+	MissingConnectors []string      `json:"missingConnectors"`
+	QuickActions      []QuickAction `json:"quickActions,omitempty"`
+	NextSteps         []string      `json:"nextSteps,omitempty"`
 }

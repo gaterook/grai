@@ -579,19 +579,31 @@ type TestConfirmation struct {
 	ConfigPatch json.RawMessage `json:"configPatch,omitempty"`
 }
 
+// AutoTrustedHostKey records an SSH host key automatically pinned on first use (TOFU).
+type AutoTrustedHostKey struct {
+	Host        string `json:"host"`
+	Port        int    `json:"port,omitempty"`
+	KeyType     string `json:"keyType,omitempty"`
+	Fingerprint string `json:"fingerprint"`
+	Bastion     bool   `json:"bastion,omitempty"`
+	Tunnel      bool   `json:"tunnel,omitempty"`
+}
+
 type TestResult struct {
-	OK                    bool              `json:"ok"`
-	LatencyMs             int64             `json:"latencyMs"`
-	ServerVersion         string            `json:"serverVersion,omitempty"`
-	Identity              string            `json:"identity,omitempty"`
-	Permissions           *TestPermissions  `json:"permissions,omitempty"`
-	Hints                 []TestHint        `json:"hints"`
-	Checks                []TestCheck       `json:"checks"`
-	Error                 *TestError        `json:"error,omitempty"`
-	NeedsConfirmation     *TestConfirmation `json:"needsConfirmation,omitempty"`
-	MetadataUpdate        json.RawMessage   `json:"metadataUpdate,omitempty"`
-	SuggestedPolicyChange json.RawMessage   `json:"suggestedPolicyChange,omitempty"`
-	Details               json.RawMessage   `json:"details,omitempty"`
+	OK                     bool                 `json:"ok"`
+	LatencyMs              int64                `json:"latencyMs"`
+	ServerVersion          string               `json:"serverVersion,omitempty"`
+	Identity               string               `json:"identity,omitempty"`
+	Permissions            *TestPermissions     `json:"permissions,omitempty"`
+	Hints                  []TestHint           `json:"hints"`
+	Checks                 []TestCheck          `json:"checks"`
+	Error                  *TestError           `json:"error,omitempty"`
+	NeedsConfirmation      *TestConfirmation    `json:"needsConfirmation,omitempty"`
+	MetadataUpdate         json.RawMessage      `json:"metadataUpdate,omitempty"`
+	SuggestedPolicyChange  json.RawMessage      `json:"suggestedPolicyChange,omitempty"`
+	Details                json.RawMessage      `json:"details,omitempty"`
+	AutoTrustedHostKeys    []AutoTrustedHostKey `json:"autoTrustedHostKeys,omitempty"`
+	AutoTrustedConfigPatch json.RawMessage      `json:"autoTrustedConfigPatch,omitempty"`
 }
 
 func (r TestResult) MarshalJSON() ([]byte, error) {
@@ -962,6 +974,7 @@ type SecretSSHCertParams struct {
 	Algorithm  string            `json:"algorithm"`
 	Principal  string            `json:"principal,omitempty"`
 	TTLSeconds int64             `json:"ttlSeconds"`
+	KeyID      string            `json:"keyId,omitempty"`
 	Extensions map[string]string `json:"extensions"`
 }
 

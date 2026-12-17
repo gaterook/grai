@@ -500,9 +500,186 @@ export function fallbackSchemaForType(type) {
 
 const escapePointer = segment => String(segment).replace(/~/g, '~0').replace(/\//g, '~1');
 const pointerOf = path => path.map(p => `/${escapePointer(p)}`).join('');
+const OPTIONAL_HOST_SECTIONS = new Set(['sshTunnel', 'jump']);
+
+function resolveLocalSchemaRef(root, ref) {
+  if (!isRecord(root) || typeof ref !== 'string' || !ref.startsWith('#/')) return null;
+  let cur = root;
+  for (const rawPart of ref.slice(2).split('/')) {
+    const part = rawPart.replace(/~1/g, '/').replace(/~0/g, '~');
+    if (!isRecord(cur) || !Object.hasOwn(cur, part)) return null;
+    cur = cur[part];
+  }
+  return isRecord(cur) ? cur : null;
+}
+
+function mergePropertySchemas(base, overlay) {
+  if (!isRecord(base)) return isRecord(overlay) ? { ...overlay } : overlay;
+  if (!isRecord(overlay)) return { ...base };
+  const merged = { ...base, ...overlay };
+  if (isRecord(base.properties) || isRecord(overlay.properties)) {
+    const props = {};
+    if (isRecord(base.properties)) {
+      for (const [k, v] of Object.entries(base.properties)) props[k] = v;
+    }
+    if (isRecord(overlay.properties)) {
+      for (const [k, v] of Object.entries(overlay.properties)) {
+        props[k] = isRecord(props[k]) && isRecord(v) ? mergePropertySchemas(props[k], v) : v;
+      }
+    }
+    merged.properties = props;
+  }
+  if (Array.isArray(base.required) || Array.isArray(overlay.required)) {
+    merged.required = [...new Set([...(Array.isArray(base.required) ? base.required : []), ...(Array.isArray(overlay.required) ? overlay.required : [])])];
+  }
+  if (Array.isArray(base.allOf) || Array.isArray(overlay.allOf)) {
+    merged.allOf = [...(Array.isArray(base.allOf) ? base.allOf : []), ...(Array.isArray(overlay.allOf) ? overlay.allOf : [])];
+  }
+  delete merged.$ref;
+  return merged;
+}
+
+function resolveNodeWithRef(node, root, visitedRefs) {
+  if (!isRecord(node)) return node;
+  const ref = typeof node.$ref === 'string' ? node.$ref : null;
+  if (!ref || !ref.startsWith('#/') || visitedRefs.has(ref)) return node;
+  const target = resolveLocalSchemaRef(root, ref);
+  if (!target) return node;
+  const nextVisited = new Set(visitedRefs);
+  nextVisited.add(ref);
+  const resolvedTarget = resolveNodeWithRef(target, root, nextVisited);
+  return mergePropertySchemas(resolvedTarget, node);
+}
+
+function isEmptyFormValue(val) {
+  if (val === undefined || val === null || val === '') return true;
+  if (Array.isArray(val) && val.length === 0) return true;
+  return false;
+}
+
+function valuesMapToObject(valuesMap) {
+  const out = {};
+  if (!(valuesMap instanceof Map)) return isRecord(valuesMap) ? valuesMap : out;
+  for (const [ptr, val] of valuesMap.entries()) {
+    if (typeof ptr !== 'string' || !ptr.startsWith('/')) continue;
+    const parts = ptr.slice(1).split('/').map(s => s.replace(/~1/g, '/').replace(/~0/g, '~'));
+    setByPath(out, parts, val);
+  }
+  return out;
+}
+
+function readValueAtPath(rootValuesObj, path) {
+  let cur = rootValuesObj;
+  for (const seg of path) {
+    if (!isRecord(cur) || !Object.hasOwn(cur, seg)) return undefined;
+    cur = cur[seg];
+  }
+  return cur;
+}
+
+function buildEffectiveObject(node, path, env, rootValuesObj) {
+  const cur = readValueAtPath(rootValuesObj, path);
+  const obj = isRecord(cur) ? { ...cur } : {};
+  if (isRecord(node?.properties)) {
+    for (const [k, prop] of Object.entries(node.properties)) {
+      if (!isRecord(prop)) continue;
+      if (obj[k] === undefined) {
+        const envDef = isRecord(prop['x-env-default']) && Object.hasOwn(prop['x-env-default'], env)
+          ? prop['x-env-default'][env]
+          : undefined;
+        if (envDef !== undefined) obj[k] = envDef;
+        else if (prop.default !== undefined) obj[k] = prop.default;
+      }
+    }
+  }
+  return obj;
+}
+
+function evaluateSchemaCondition(cond, obj) {
+  if (!isRecord(cond)) return true;
+  const target = isRecord(obj) ? obj : {};
+
+  if (Array.isArray(cond.required)) {
+    for (const reqKey of cond.required) {
+      if (!Object.hasOwn(target, reqKey) || isEmptyFormValue(target[reqKey])) {
+        return false;
+      }
+    }
+  }
+
+  if (isRecord(cond.properties)) {
+    for (const [k, subCond] of Object.entries(cond.properties)) {
+      if (!isRecord(subCond)) continue;
+      const val = target[k];
+      if (Object.hasOwn(subCond, 'const')) {
+        if (val !== subCond.const) return false;
+      }
+      if (Array.isArray(subCond.enum)) {
+        if (!subCond.enum.includes(val)) return false;
+      }
+      if (typeof subCond.minLength === 'number') {
+        if (typeof val !== 'string' || val.trim().length < subCond.minLength) return false;
+      }
+      if (typeof subCond.minItems === 'number') {
+        if (!Array.isArray(val) || val.length < subCond.minItems) return false;
+      }
+      if (subCond.type === 'string' && val !== undefined && typeof val !== 'string') return false;
+      if (subCond.type === 'array' && val !== undefined && !Array.isArray(val)) return false;
+      if (isRecord(subCond.properties) || Array.isArray(subCond.required)) {
+        if (!isRecord(val) || !evaluateSchemaCondition(subCond, val)) return false;
+      }
+    }
+  }
+
+  if (Array.isArray(cond.anyOf)) {
+    if (!cond.anyOf.some(sub => evaluateSchemaCondition(sub, target))) return false;
+  }
+  if (Array.isArray(cond.allOf)) {
+    if (!cond.allOf.every(sub => evaluateSchemaCondition(sub, target))) return false;
+  }
+  if (isRecord(cond.not)) {
+    if (evaluateSchemaCondition(cond.not, target)) return false;
+  }
+  return true;
+}
+
+function resolveEffectiveObjectNode(rawNode, root, path, env, rootValuesObj, visitedRefs) {
+  let effective = resolveNodeWithRef(rawNode, root, visitedRefs);
+  if (!isRecord(effective)) return effective;
+  const allOfList = Array.isArray(effective.allOf) ? effective.allOf : [];
+  if (allOfList.length === 0) return effective;
+
+  const evalObj = buildEffectiveObject(effective, path, env, rootValuesObj);
+  let merged = { ...effective };
+  delete merged.allOf;
+
+  for (const rawItem of allOfList) {
+    const item = resolveNodeWithRef(rawItem, root, visitedRefs);
+    if (!isRecord(item)) continue;
+    if (isRecord(item.if)) {
+      const matched = evaluateSchemaCondition(item.if, evalObj);
+      const branch = matched ? item.then : item.else;
+      if (isRecord(branch)) {
+        const resolvedBranch = resolveEffectiveObjectNode(branch, root, path, env, rootValuesObj, visitedRefs);
+        merged = mergePropertySchemas(merged, resolvedBranch);
+      }
+    } else {
+      const resolvedItem = resolveEffectiveObjectNode(item, root, path, env, rootValuesObj, visitedRefs);
+      merged = mergePropertySchemas(merged, resolvedItem);
+    }
+  }
+  return merged;
+}
 
 export function isSecretSchema(prop, pointer, declaredSecretPointers) {
   if (!isRecord(prop)) return false;
+  // Never treat container object schemas (e.g. {"type":"object","x-gateway-secret":"login","properties":{...}})
+  // as a single password input; descend into child properties instead.
+  if (prop['x-gateway-secret'] === 'login') return false;
+  if (prop.type === 'object' && (isRecord(prop.properties) || typeof prop.$ref === 'string' || Array.isArray(prop.allOf))) {
+    return false;
+  }
+  if (prop.writeOnly === true) return true;
   if (prop['x-secret'] === true) return true;
   if (prop['x-gateway-secret'] !== undefined && prop['x-gateway-secret'] !== false) return true;
   if (prop['x-gateway-credential'] !== undefined && prop['x-gateway-credential'] !== false) return true;
@@ -511,44 +688,110 @@ export function isSecretSchema(prop, pointer, declaredSecretPointers) {
   return false;
 }
 
-export function compileSchemaFields(schema, env = 'dev', secretFields = []) {
+export function compileSchemaFields(schema, env = 'dev', secretFields = [], currentValues = null) {
   const secretSet = new Set(Array.isArray(secretFields) ? secretFields.map(f => (isRecord(f) ? f.pointer : f)) : []);
+  const rootValuesObj = valuesMapToObject(currentValues);
   const fields = [];
 
-  function walk(node, path, sectionTitle, parentRequired, inheritedAdvanced) {
+  function walk(rawNode, path, sectionInfo, parentRequired, inheritedAdvanced, depth, visitedRefs, optionalSectionRoot) {
+    if (!isRecord(rawNode) || depth > 24) return;
+    const node = resolveEffectiveObjectNode(rawNode, schema, path, env, rootValuesObj, visitedRefs);
     if (!isRecord(node) || !isRecord(node.properties)) return;
+
     const reqSet = new Set(Array.isArray(node.required) ? node.required : []);
-    for (const [key, prop] of Object.entries(node.properties)) {
-      if (!isRecord(prop)) continue;
+    for (const [key, rawProp] of Object.entries(node.properties)) {
+      if (!isRecord(rawProp)) continue; // skips boolean `true` property placeholders from allOf schemas
       const nextPath = [...path, key];
       const pointer = pointerOf(nextPath);
-      const advanced = inheritedAdvanced || prop['x-advanced'] === true;
+      const nextVisited = new Set(visitedRefs);
+      if (typeof rawProp.$ref === 'string' && rawProp.$ref.startsWith('#/')) {
+        if (nextVisited.has(rawProp.$ref)) continue;
+      }
+      const prop = resolveEffectiveObjectNode(rawProp, schema, nextPath, env, rootValuesObj, nextVisited);
+      if (!isRecord(prop)) continue;
+
+      const advanced = inheritedAdvanced || prop['x-advanced'] === true || prop['x-section'] === '/advanced';
       const isObj = (prop.type === 'object' || isRecord(prop.properties)) && !isSecretSchema(prop, pointer, secretSet);
       if (isObj && isRecord(prop.properties)) {
-        walk(prop, nextPath, prop.title || key, reqSet.has(key), advanced);
+        const isTopOptionalHostSection = path.length === 0 && OPTIONAL_HOST_SECTIONS.has(key) && !reqSet.has(key);
+        const nextOptionalRoot = optionalSectionRoot || (isTopOptionalHostSection ? key : null);
+        const isCollapsed = sectionInfo?.collapsed || prop['x-collapsed'] === true;
+        const nextSection = path.length === 0
+          ? {
+            key,
+            title: prop.title || key,
+            description: typeof prop.description === 'string' ? prop.description : '',
+            collapsed: prop['x-collapsed'] === true,
+          }
+          : (sectionInfo || {
+            key,
+            title: prop.title || key,
+            description: typeof prop.description === 'string' ? prop.description : '',
+            collapsed: isCollapsed,
+          });
+        walk(
+          rawProp,
+          nextPath,
+          nextSection,
+          reqSet.has(key),
+          advanced && !isTopOptionalHostSection,
+          depth + 1,
+          nextVisited,
+          nextOptionalRoot,
+        );
         continue;
       }
+
       const secret = isSecretSchema(prop, pointer, secretSet);
       const envDefaults = isRecord(prop['x-env-default']) ? prop['x-env-default'] : null;
       const defaultValue = envDefaults && Object.hasOwn(envDefaults, env) ? envDefaults[env] : prop.default;
+      const enumTitles = Array.isArray(prop['x-enumTitles']) ? prop['x-enumTitles'] : null;
       const enumOptions = Array.isArray(prop.enum)
-        ? prop.enum.map(v => ({ value: v, label: String(v) }))
+        ? prop.enum.map((v, idx) => ({
+          value: v,
+          label: (enumTitles && typeof enumTitles[idx] === 'string' && enumTitles[idx]) ? enumTitles[idx] : String(v),
+        }))
         : Array.isArray(prop.oneOf)
           ? prop.oneOf.filter(o => isRecord(o) && Object.hasOwn(o, 'const')).map(o => ({ value: o.const, label: o.title || String(o.const) }))
           : [];
       const forbiddenEnv = Array.isArray(prop['x-forbidden-env']) && prop['x-forbidden-env'].includes(env);
       const multiline = prop['x-widget'] === 'textarea' || prop['x-widget'] === 'code' || prop['x-gateway-secret'] === 'pem';
+
+      // CRITICAL: Optional sshTunnel/jump sections declare `"required": ["host"]` inside themselves,
+      // but leaving sshTunnel.host / jump.host empty means "connect directly" — NEVER block direct connections!
+      let required = reqSet.has(key) || (Array.isArray(prop['x-required-env']) && prop['x-required-env'].includes(env));
+      if (optionalSectionRoot && nextPath.length === 2 && nextPath[0] === optionalSectionRoot && key === 'host') {
+        required = false;
+      }
+
+      let placeholder = typeof prop.placeholder === 'string' ? prop.placeholder : '';
+      if (!placeholder && prop['x-file-picker'] === 'ssh-private-key') {
+        placeholder = '~/.ssh/id_ed25519';
+      }
+
+      const fieldType = Array.isArray(prop.type)
+        ? (prop.type.find(t => t !== 'null') || 'string')
+        : (prop.type || (enumOptions.length > 0 ? 'string' : 'string'));
+
+      const effectiveSection = advanced && !optionalSectionRoot
+        ? { key: 'advanced', title: 'Advanced', description: '', collapsed: true }
+        : (sectionInfo || { key: 'configuration', title: 'Configuration', description: '', collapsed: false });
+
       fields.push({
         key,
         path: nextPath,
         pointer,
-        section: sectionTitle || 'Configuration',
+        sectionKey: effectiveSection.key,
+        section: effectiveSection.title,
+        sectionDescription: effectiveSection.description || '',
+        sectionCollapsed: Boolean(effectiveSection.collapsed),
+        optionalSectionRoot,
         title: prop.title || key,
         description: typeof prop.description === 'string' ? prop.description : '',
-        placeholder: typeof prop.placeholder === 'string' ? prop.placeholder : '',
-        type: Array.isArray(prop.type) ? (prop.type.find(t => t !== 'null') || 'string') : (prop.type || 'string'),
-        required: reqSet.has(key) || (Array.isArray(prop['x-required-env']) && prop['x-required-env'].includes(env)),
-        advanced,
+        placeholder,
+        type: fieldType,
+        required,
+        advanced: advanced && !optionalSectionRoot,
         secret,
         multiline,
         readOnly: prop.readOnly === true || forbiddenEnv,
@@ -558,7 +801,7 @@ export function compileSchemaFields(schema, env = 'dev', secretFields = []) {
     }
   }
 
-  walk(schema, [], null, false, false);
+  walk(schema, [], null, true, false, 0, new Set(), null);
   return fields;
 }
 
@@ -581,6 +824,35 @@ function setByPath(obj, path, value) {
   cur[path[path.length - 1]] = value;
 }
 
+function deepMergeConfig(target, patch) {
+  const out = isRecord(target) ? { ...target } : {};
+  if (!isRecord(patch)) return out;
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === null) {
+      delete out[k];
+    } else if (isRecord(v)) {
+      out[k] = deepMergeConfig(isRecord(out[k]) ? out[k] : {}, v);
+    } else if (Array.isArray(v)) {
+      out[k] = [...v];
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function applyConfigPatchToValuesMap(valuesMap, patch, prefix = []) {
+  if (!isRecord(patch)) return;
+  for (const [k, v] of Object.entries(patch)) {
+    const nextPath = [...prefix, k];
+    if (isRecord(v)) {
+      applyConfigPatchToValuesMap(valuesMap, v, nextPath);
+    } else {
+      valuesMap.set(pointerOf(nextPath), Array.isArray(v) ? [...v] : v);
+    }
+  }
+}
+
 /**
  * Collect non-secret config + encrypted/referenced secret payloads.
  * In MCP Apps widget mode, direct secret values are ALWAYS encrypted via
@@ -593,13 +865,26 @@ export async function buildSubmissionPayload({
   mode,
   daemonPublicKeyJwk,
   ticketId,
+  configPatchOverlay = null,
   cryptoImpl = globalThis.crypto,
 }) {
-  const config = {};
+  let config = {};
   const secrets = {};
   const missingRequired = [];
 
+  // Determine which optional host sections (sshTunnel / jump) are inactive (empty host).
+  const inactiveOptionalRoots = new Set();
+  for (const rootKey of OPTIONAL_HOST_SECTIONS) {
+    const hostVal = values.get(`/${rootKey}/host`);
+    if (typeof hostVal !== 'string' || hostVal.trim() === '') {
+      inactiveOptionalRoots.add(rootKey);
+    }
+  }
+
   for (const field of fields) {
+    if (field.optionalSectionRoot && inactiveOptionalRoots.has(field.optionalSectionRoot)) {
+      continue;
+    }
     if (field.secret) {
       const entry = secretState.get(field.pointer) || { source: 'direct', value: '', path: '', selector: 'raw', key: '', ref: '' };
       if (entry.source === 'direct') {
@@ -654,6 +939,15 @@ export async function buildSubmissionPayload({
     setByPath(config, field.path, val);
   }
 
+  if (isRecord(configPatchOverlay) && Object.keys(configPatchOverlay).length > 0) {
+    config = deepMergeConfig(config, configPatchOverlay);
+  }
+
+  // Final guard: omit inactive empty optional sshTunnel / jump blocks completely for direct connections!
+  for (const rootKey of inactiveOptionalRoots) {
+    delete config[rootKey];
+  }
+
   return { config, secrets, missingRequired };
 }
 
@@ -671,6 +965,9 @@ export function mountConnectionForm(win, options = {}) {
   const fieldValues = new Map();
   const secretState = new Map();
   const secretInputs = new Map();
+  const sectionOpenState = new Map();
+  let configPatchOverlay = {};
+  let pendingConfirmation = null;
   let busy = false;
   let destroyed = false;
 
@@ -900,6 +1197,51 @@ export function mountConnectionForm(win, options = {}) {
     return box;
   };
 
+  const fieldsSignature = list => list.map(f => `${f.pointer}|${f.required ? 1 : 0}|${f.secret ? 1 : 0}|${f.sectionKey}|${f.options.map(o => o.value).join(',')}`).join(';');
+
+  const syncReactiveFields = (focusedPointer = null, selStart = null, selEnd = null) => {
+    if (!currentSpec || !selectedCard) return;
+    const env = byId('conn-env').value || 'dev';
+    const nextFields = compileSchemaFields(currentSpec.schema, env, currentSpec.secretFields, fieldValues);
+    if (fieldsSignature(nextFields) === fieldsSignature(compiledFields)) return;
+
+    // Apply defaults for any newly revealed fields (without overwriting existing user values!).
+    for (const f of nextFields) {
+      if (f.secret || fieldValues.has(f.pointer)) continue;
+      const presetVal = isRecord(selectedCard.presetConfig) ? getByPath(selectedCard.presetConfig, f.path) : undefined;
+      if (presetVal !== undefined) fieldValues.set(f.pointer, presetVal);
+      else if (f.defaultValue !== undefined) fieldValues.set(f.pointer, f.defaultValue);
+    }
+
+    // Recompile once after applying newly revealed defaults (e.g. sshTunnel.credentials.method default -> privateKeyPath!).
+    compiledFields = compileSchemaFields(currentSpec.schema, env, currentSpec.secretFields, fieldValues);
+    for (const f of compiledFields) {
+      if (f.secret || fieldValues.has(f.pointer)) continue;
+      const presetVal = isRecord(selectedCard.presetConfig) ? getByPath(selectedCard.presetConfig, f.path) : undefined;
+      if (presetVal !== undefined) fieldValues.set(f.pointer, presetVal);
+      else if (f.defaultValue !== undefined) fieldValues.set(f.pointer, f.defaultValue);
+    }
+
+    // Keep collapsible section open if the user just typed into it.
+    if (focusedPointer) {
+      const targetField = compiledFields.find(f => f.pointer === focusedPointer);
+      if (targetField?.sectionCollapsed) sectionOpenState.set(targetField.sectionKey, true);
+    }
+
+    renderCompiledFieldSections();
+
+    if (focusedPointer) {
+      const nextEl = doc.querySelector(`[data-field-pointer="${focusedPointer}"]`);
+      if (nextEl && typeof nextEl.focus === 'function') {
+        nextEl.focus();
+        if (typeof nextEl.setSelectionRange === 'function' && typeof selStart === 'number') {
+          try { nextEl.setSelectionRange(selStart, selEnd ?? selStart); } catch { /* ignore non-text inputs */ }
+        }
+      }
+    }
+    transport.reportSize?.(byId('connection-form'));
+  };
+
   const renderStandardField = field => {
     const wrap = doc.createElement('div');
     wrap.className = 'gw-field';
@@ -913,12 +1255,21 @@ export function mountConnectionForm(win, options = {}) {
       input.checked = Boolean(current);
       input.disabled = field.readOnly;
       input.setAttribute('data-field-pointer', field.pointer);
-      input.addEventListener('change', () => fieldValues.set(field.pointer, input.checked));
+      input.addEventListener('change', () => {
+        fieldValues.set(field.pointer, input.checked);
+        syncReactiveFields(field.pointer);
+      });
       const text = doc.createElement('span');
       text.textContent = field.title;
       row.appendChild(input);
       row.appendChild(text);
       wrap.appendChild(row);
+      if (field.description) {
+        const hint = doc.createElement('p');
+        hint.className = 'gw-field__hint';
+        hint.textContent = field.description;
+        wrap.appendChild(hint);
+      }
       return wrap;
     }
 
@@ -945,19 +1296,24 @@ export function mountConnectionForm(win, options = {}) {
         if (String(optDef.value) === String(current ?? field.defaultValue ?? '')) opt.selected = true;
         select.appendChild(opt);
       }
-      select.addEventListener('change', () => fieldValues.set(field.pointer, select.value));
+      select.addEventListener('change', () => {
+        const matched = field.options.find(o => String(o.value) === select.value);
+        fieldValues.set(field.pointer, matched ? matched.value : select.value);
+        syncReactiveFields(field.pointer);
+      });
       wrap.appendChild(select);
     } else if (field.type === 'array') {
       const input = doc.createElement('input');
       input.className = 'gw-input gw-input--mono';
       input.type = 'text';
       input.disabled = field.readOnly;
-      input.placeholder = 'Comma-separated values';
+      input.placeholder = field.placeholder || 'Comma-separated values';
       input.value = Array.isArray(current) ? current.join(', ') : '';
       input.setAttribute('data-field-pointer', field.pointer);
       input.addEventListener('input', () => {
         const parsed = input.value.split(',').map(s => s.trim()).filter(Boolean);
         fieldValues.set(field.pointer, parsed);
+        syncReactiveFields(field.pointer, input.selectionStart, input.selectionEnd);
       });
       wrap.appendChild(input);
     } else if (field.multiline) {
@@ -965,9 +1321,13 @@ export function mountConnectionForm(win, options = {}) {
       area.className = 'gw-textarea gw-textarea--code';
       area.rows = 3;
       area.disabled = field.readOnly;
+      area.placeholder = field.placeholder;
       area.value = current !== undefined && current !== null ? String(current) : '';
       area.setAttribute('data-field-pointer', field.pointer);
-      area.addEventListener('input', () => fieldValues.set(field.pointer, area.value));
+      area.addEventListener('input', () => {
+        fieldValues.set(field.pointer, area.value);
+        syncReactiveFields(field.pointer, area.selectionStart, area.selectionEnd);
+      });
       wrap.appendChild(area);
     } else {
       const input = doc.createElement('input');
@@ -984,6 +1344,7 @@ export function mountConnectionForm(win, options = {}) {
         } else {
           fieldValues.set(field.pointer, input.value);
         }
+        syncReactiveFields(field.pointer, input.selectionStart, input.selectionEnd);
       });
       wrap.appendChild(input);
     }
@@ -997,28 +1358,78 @@ export function mountConnectionForm(win, options = {}) {
     return wrap;
   };
 
-  const renderSchemaForm = (schema, secretFields, presetConfig) => {
-    const env = byId('conn-env').value || 'dev';
-    compiledFields = compileSchemaFields(schema, env, secretFields);
-    fieldValues.clear();
+  const renderCompiledFieldSections = () => {
     secretInputs.clear();
-
-    for (const f of compiledFields) {
-      if (f.secret) continue;
-      const presetVal = isRecord(presetConfig) ? getByPath(presetConfig, f.path) : undefined;
-      if (presetVal !== undefined) fieldValues.set(f.pointer, presetVal);
-      else if (f.defaultValue !== undefined) fieldValues.set(f.pointer, f.defaultValue);
-    }
-
     const mainContainer = byId('dynamic-fields');
     const advContainer = byId('advanced-fields');
-    const mainNodes = [];
+    const mainSections = new Map();
     const advNodes = [];
 
     for (const field of compiledFields) {
-      const el = field.secret ? renderSecretField(field) : renderStandardField(field);
-      if (field.advanced) advNodes.push(el);
-      else mainNodes.push(el);
+      if (field.advanced) {
+        advNodes.push(field.secret ? renderSecretField(field) : renderStandardField(field));
+        continue;
+      }
+      const key = field.sectionKey || 'configuration';
+      if (!mainSections.has(key)) {
+        mainSections.set(key, {
+          key,
+          title: field.section || 'Configuration',
+          description: field.sectionDescription || '',
+          collapsed: Boolean(field.sectionCollapsed),
+          fields: [],
+        });
+      }
+      mainSections.get(key).fields.push(field);
+    }
+
+    const mainNodes = [];
+    for (const sec of mainSections.values()) {
+      if (sec.collapsed) {
+        const details = doc.createElement('details');
+        details.className = 'grai-details';
+        details.setAttribute('data-section-key', sec.key);
+        const isActiveHostSection = OPTIONAL_HOST_SECTIONS.has(sec.key)
+          && isNonEmptyString(fieldValues.get(`/${sec.key}/host`), 255);
+        const shouldOpen = sectionOpenState.get(sec.key) === true || isActiveHostSection;
+        details.open = shouldOpen;
+        if (shouldOpen) details.setAttribute('open', '');
+        details.addEventListener('toggle', () => {
+          sectionOpenState.set(sec.key, Boolean(details.open));
+        });
+
+        const summary = doc.createElement('summary');
+        summary.textContent = sec.title;
+        details.appendChild(summary);
+
+        const body = doc.createElement('div');
+        body.className = 'gw-stack';
+        if (sec.description) {
+          const desc = doc.createElement('p');
+          desc.className = 'grai-muted';
+          desc.textContent = sec.description;
+          body.appendChild(desc);
+        }
+        for (const f of sec.fields) {
+          body.appendChild(f.secret ? renderSecretField(f) : renderStandardField(f));
+        }
+        details.appendChild(body);
+        mainNodes.push(details);
+      } else {
+        const group = doc.createElement('section');
+        group.className = 'grai-section-group gw-stack gw-stack--sm';
+        group.setAttribute('data-section-key', sec.key);
+        if (mainSections.size > 1 && sec.title) {
+          const heading = doc.createElement('h3');
+          heading.className = 'grai-section-title';
+          heading.textContent = sec.title;
+          group.appendChild(heading);
+        }
+        for (const f of sec.fields) {
+          group.appendChild(f.secret ? renderSecretField(f) : renderStandardField(f));
+        }
+        mainNodes.push(group);
+      }
     }
 
     if (typeof mainContainer.replaceChildren === 'function') mainContainer.replaceChildren(...mainNodes);
@@ -1028,6 +1439,33 @@ export function mountConnectionForm(win, options = {}) {
     else { advContainer.textContent = ''; for (const n of advNodes) advContainer.appendChild(n); }
 
     byId('advanced-section').hidden = advNodes.length === 0;
+  };
+
+  const renderSchemaForm = (schema, secretFields, presetConfig) => {
+    const env = byId('conn-env').value || 'dev';
+    fieldValues.clear();
+    secretInputs.clear();
+    sectionOpenState.clear();
+    configPatchOverlay = {};
+    pendingConfirmation = null;
+
+    if (isRecord(presetConfig)) {
+      applyConfigPatchToValuesMap(fieldValues, presetConfig);
+    }
+
+    // Two-pass compile so initial schema defaults (like credentials.method) activate their conditional branches.
+    compiledFields = compileSchemaFields(schema, env, secretFields, fieldValues);
+    for (const f of compiledFields) {
+      if (f.secret || fieldValues.has(f.pointer)) continue;
+      if (f.defaultValue !== undefined) fieldValues.set(f.pointer, f.defaultValue);
+    }
+    compiledFields = compileSchemaFields(schema, env, secretFields, fieldValues);
+    for (const f of compiledFields) {
+      if (f.secret || fieldValues.has(f.pointer)) continue;
+      if (f.defaultValue !== undefined) fieldValues.set(f.pointer, f.defaultValue);
+    }
+
+    renderCompiledFieldSections();
   };
 
   const ensureTicket = async () => {
@@ -1117,17 +1555,69 @@ export function mountConnectionForm(win, options = {}) {
     const alert = byId('test-result-alert');
     const summary = byId('test-result-summary');
     const details = byId('test-result-details');
+    const confirmBox = byId('host-key-confirm-box');
+    const confirmText = byId('host-key-confirm-text');
+    const confirmKv = byId('host-key-confirm-kv');
     box.hidden = false;
+
+    // Persist any TOFU auto-trusted host-key patch into form state so Save & Connect pins it automatically!
+    if (isRecord(outcome?.autoTrustedConfigPatch)) {
+      configPatchOverlay = deepMergeConfig(configPatchOverlay, outcome.autoTrustedConfigPatch);
+      applyConfigPatchToValuesMap(fieldValues, outcome.autoTrustedConfigPatch);
+    }
+
     const ok = outcome?.ok === true;
-    alert.className = `gw-alert ${ok ? 'gw-alert--success' : 'gw-alert--danger'}`;
+    const needsConfirm = !ok && isRecord(outcome?.needsConfirmation);
+    pendingConfirmation = needsConfirm ? outcome.needsConfirmation : null;
+
+    alert.className = `gw-alert ${ok ? 'gw-alert--success' : (needsConfirm ? 'gw-alert--warning' : 'gw-alert--danger')}`;
     summary.textContent = ok
       ? `Connection succeeded${outcome.latencyMs !== undefined ? ` in ${outcome.latencyMs} ms` : ''}${outcome.serverVersion ? ` (${outcome.serverVersion})` : ''}.`
-      : (outcome?.error?.message || outcome?.message || 'Connection test failed.');
+      : needsConfirm
+        ? (outcome.needsConfirmation.text || 'SSH host key verification required before connecting.')
+        : (outcome?.error?.message || outcome?.message || 'Connection test failed.');
+
+    if (confirmBox) {
+      confirmBox.hidden = !needsConfirm;
+      if (needsConfirm) {
+        const conf = outcome.needsConfirmation;
+        const data = isRecord(conf.data) ? conf.data : {};
+        if (confirmText) confirmText.textContent = conf.text || 'Compare this host key fingerprint with your SSH server, then click Trust host key & re-test.';
+        const hkRows = [];
+        if (data.host) hkRows.push(['Host', data.port ? `${data.host}:${data.port}` : String(data.host)]);
+        if (data.keyType) hkRows.push(['Key type', String(data.keyType)]);
+        if (data.fingerprint) hkRows.push(['SHA-256 fingerprint', String(data.fingerprint)]);
+        const hkNodes = hkRows.map(([k, v]) => {
+          const row = doc.createElement('div');
+          row.className = 'gw-kv__row';
+          const dt = doc.createElement('dt');
+          dt.className = 'gw-kv__key';
+          dt.textContent = k;
+          const dd = doc.createElement('dd');
+          dd.className = 'gw-kv__value gw-mono';
+          dd.textContent = v;
+          row.appendChild(dt);
+          row.appendChild(dd);
+          return row;
+        });
+        if (confirmKv) {
+          if (typeof confirmKv.replaceChildren === 'function') confirmKv.replaceChildren(...hkNodes);
+          else { confirmKv.textContent = ''; for (const n of hkNodes) confirmKv.appendChild(n); }
+        }
+      }
+    }
 
     const rows = [];
     if (outcome?.identity) rows.push(['Identity', outcome.identity]);
     if (outcome?.serverVersion) rows.push(['Server version', outcome.serverVersion]);
     if (outcome?.permissions?.level) rows.push(['Permissions', outcome.permissions.level]);
+    if (Array.isArray(outcome?.autoTrustedHostKeys)) {
+      for (const tk of outcome.autoTrustedHostKeys) {
+        if (!isRecord(tk)) continue;
+        const hostLabel = tk.host ? (tk.port ? `${tk.host}:${tk.port}` : tk.host) : 'SSH server';
+        rows.push(['Auto-trusted SSH host key (TOFU)', `${hostLabel}${tk.keyType ? ` · ${tk.keyType}` : ''}${tk.fingerprint ? ` · ${tk.fingerprint}` : ''}`]);
+      }
+    }
     if (Array.isArray(outcome?.checks)) {
       for (const c of outcome.checks) {
         rows.push([c.name || 'Check', `${c.ok ? 'OK' : 'Failed'}${c.detail ? ` — ${c.detail}` : ''}`]);
@@ -1149,6 +1639,7 @@ export function mountConnectionForm(win, options = {}) {
     });
     if (typeof details.replaceChildren === 'function') details.replaceChildren(...nodes);
     else { details.textContent = ''; for (const n of nodes) details.appendChild(n); }
+    transport.reportSize?.(byId('connection-form'));
   };
 
   const clearDirectSecretsFromDom = () => {
@@ -1181,6 +1672,7 @@ export function mountConnectionForm(win, options = {}) {
         mode: transport.mode,
         daemonPublicKeyJwk: transport.getEphemeralPublicKey(),
         ticketId: transport.getTicket(),
+        configPatchOverlay,
         cryptoImpl: win.crypto ?? globalThis.crypto,
       });
       if (missingRequired.length > 0) {
@@ -1296,6 +1788,16 @@ export function mountConnectionForm(win, options = {}) {
   };
   const onTest = () => void submit('test');
   const onSave = () => void submit('save');
+  const onTrustHostKey = () => {
+    if (!pendingConfirmation || !isRecord(pendingConfirmation.configPatch)) return;
+    const patch = pendingConfirmation.configPatch;
+    configPatchOverlay = deepMergeConfig(configPatchOverlay, patch);
+    applyConfigPatchToValuesMap(fieldValues, patch);
+    pendingConfirmation = null;
+    if (byId('host-key-confirm-box')) byId('host-key-confirm-box').hidden = true;
+    renderCompiledFieldSections();
+    void submit('test');
+  };
 
   byId('connector-search').addEventListener('input', onSearch);
   byId('change-connector-button').addEventListener('click', onBack);
@@ -1303,6 +1805,7 @@ export function mountConnectionForm(win, options = {}) {
   byId('conn-env').addEventListener('change', onEnvChange);
   byId('test-connection-button').addEventListener('click', onTest);
   byId('save-connection-button').addEventListener('click', onSave);
+  byId('trust-host-key-button')?.addEventListener('click', onTrustHostKey);
 
   renderPicker();
   updateSecurityBadge();
@@ -1317,6 +1820,7 @@ export function mountConnectionForm(win, options = {}) {
     byId('conn-env').removeEventListener('change', onEnvChange);
     byId('test-connection-button').removeEventListener('click', onTest);
     byId('save-connection-button').removeEventListener('click', onSave);
+    byId('trust-host-key-button')?.removeEventListener('click', onTrustHostKey);
   }
 
   return { destroy, transport, selectConnector };

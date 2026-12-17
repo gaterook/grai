@@ -85,6 +85,37 @@ func (e *Engine) GetDraft(ctx context.Context, draftID string) (DraftSummary, er
 	return e.summarizeDraft(ctx, d), nil
 }
 
+// PatchDraft deep-merges a non-secret config patch (e.g. adding sshTunnel or trusting a rebuilt host key)
+// into an existing connection draft without disturbing already-imported draft secrets.
+// Refuses any plaintext secret values in configPatch.
+func (e *Engine) PatchDraft(ctx context.Context, draftID string, configPatch map[string]any) (DraftSummary, error) {
+	d, err := e.store.GetConnectionDraft(ctx, strings.TrimSpace(draftID))
+	if err != nil {
+		return DraftSummary{}, err
+	}
+	if len(configPatch) == 0 {
+		return e.summarizeDraft(ctx, d), nil
+	}
+	if err := e.rejectPlaintextSecretsInConfig(d.Type, configPatch); err != nil {
+		return DraftSummary{}, err
+	}
+	var cfgMap map[string]any
+	_ = json.Unmarshal(d.ConfigJSON, &cfgMap)
+	merged := deepMergeMap(cfgMap, configPatch)
+	cfgBytes, err := json.Marshal(merged)
+	if err != nil {
+		return DraftSummary{}, fmt.Errorf("%w: invalid patched config JSON: %v", ErrInvalidInput, err)
+	}
+	d.ConfigJSON = json.RawMessage(cfgBytes)
+	if d.Status == "tested" {
+		d.Status = "draft"
+	}
+	if err := e.store.UpdateConnectionDraft(ctx, &d); err != nil {
+		return DraftSummary{}, err
+	}
+	return e.summarizeDraft(ctx, d), nil
+}
+
 // ImportDraftSecret reads a secret directly in the daemon from a local file, env var,
 // or external secret store ref, optionally parsing a DSN to merge non-secret fields,
 // encrypts the secret(s) into SQLite draft_secrets, zeroes all plaintext, and returns metadata only.
@@ -212,7 +243,14 @@ func (e *Engine) SetDraftSecretDirect(ctx context.Context, draftID, field string
 }
 
 // TestDraft tests connectivity & permissions of a staged draft using its encrypted draft secrets.
+// By default, first-time SSH host keys are automatically pinned via TOFU (unless GRAI_SSH_STRICT_HOST_KEY=1
+// or strictHostKey: true or a conflicting key was already pinned).
 func (e *Engine) TestDraft(ctx context.Context, draftID string) (gpp.TestResult, error) {
+	return e.TestDraftWithOptions(ctx, draftID, false)
+}
+
+// TestDraftWithOptions tests a staged draft, optionally forcing explicit trust of a host-key confirmation patch.
+func (e *Engine) TestDraftWithOptions(ctx context.Context, draftID string, forceTrust bool) (gpp.TestResult, error) {
 	d, err := e.store.GetConnectionDraft(ctx, strings.TrimSpace(draftID))
 	if err != nil {
 		return gpp.TestResult{}, err
@@ -222,49 +260,167 @@ func (e *Engine) TestDraft(ctx context.Context, draftID string) (gpp.TestResult,
 	for _, m := range metas {
 		storedFields = append(storedFields, m.Field)
 	}
-	connCfg := gpp.ConnectionConfig{
-		ID:           d.ID,
-		Name:         d.Name,
-		Type:         d.Type,
-		Env:          gpp.ParseEnv(d.Env),
-		Version:      1,
-		Config:       d.ConfigJSON,
-		SecretFields: storedFields,
-	}
 	provider := &draftSecretProvider{store: e.store, draftID: d.ID}
-	res, err := e.runConnectorTest(ctx, connCfg, provider, true)
-	if err == nil {
-		e.setDraftHealth(d.ID, e.healthFromTestResult(res, nil))
-		if res.OK {
-			d.Status = "tested"
-			_ = e.store.UpdateConnectionDraft(ctx, &d)
+
+	var trustedKeys []gpp.AutoTrustedHostKey
+	var mergedPatch map[string]any
+	var res gpp.TestResult
+
+	for hop := 0; hop <= maxSSHAutoTrustHops; hop++ {
+		connCfg := gpp.ConnectionConfig{
+			ID:           d.ID,
+			Name:         d.Name,
+			Type:         d.Type,
+			Env:          gpp.ParseEnv(d.Env),
+			Version:      int64(hop + 1),
+			Config:       d.ConfigJSON,
+			SecretFields: storedFields,
+		}
+		res, err = e.runConnectorTest(ctx, connCfg, provider, true)
+		if err != nil {
+			return res, err
+		}
+		if res.OK || res.NeedsConfirmation == nil || res.NeedsConfirmation.Kind != "host-key" || len(res.NeedsConfirmation.ConfigPatch) == 0 {
+			break
+		}
+		if hop == maxSSHAutoTrustHops {
+			break
+		}
+
+		var cfgMap, patchMap map[string]any
+		_ = json.Unmarshal(d.ConfigJSON, &cfgMap)
+		if err := json.Unmarshal(res.NeedsConfirmation.ConfigPatch, &patchMap); err != nil || len(patchMap) == 0 {
+			break
+		}
+		allowTOFU := autoTrustHostKeyEnabled(cfgMap) && !hasExistingPinnedHostKey(cfgMap, patchMap)
+		if !forceTrust && !allowTOFU {
+			break
+		}
+
+		updatedCfg := deepMergeMap(cfgMap, patchMap)
+		cfgBytes, merr := json.Marshal(updatedCfg)
+		if merr != nil {
+			break
+		}
+		d.ConfigJSON = json.RawMessage(cfgBytes)
+		if uerr := e.store.UpdateConnectionDraft(ctx, &d); uerr != nil {
+			return res, uerr
+		}
+		mergedPatch = deepMergeMap(mergedPatch, patchMap)
+
+		tk := parseAutoTrustedHostKey(res.NeedsConfirmation)
+		trustedKeys = append(trustedKeys, tk)
+		what := "ssh_host_key_auto_trusted"
+		actor := "grai:tofu"
+		reason := "TOFU auto-trusted SSH host key on first connection (draft)"
+		if forceTrust && !allowTOFU {
+			what = "ssh_host_key_trusted"
+			actor = "local-user"
+			reason = "Explicitly trusted SSH host key via --trust (draft)"
+		}
+		e.recordSSHHostKeyTrustAudit(ctx, what, d.Name, d.Env, actor, reason, tk)
+	}
+
+	if len(trustedKeys) > 0 {
+		res.AutoTrustedHostKeys = trustedKeys
+		if b, merr := json.Marshal(mergedPatch); merr == nil {
+			res.AutoTrustedConfigPatch = json.RawMessage(b)
 		}
 	}
-	return res, err
+
+	e.setDraftHealth(d.ID, e.healthFromTestResult(res, nil))
+	if res.OK {
+		d.Status = "tested"
+		_ = e.store.UpdateConnectionDraft(ctx, &d)
+	}
+	return res, nil
 }
 
 // TestConnection tests an already-committed connection by ID or name.
+// By default, first-time SSH host keys are automatically pinned via TOFU (bumping ConfigVersion,
+// re-signing RowMAC, and auditing ssh_host_key_auto_trusted).
 func (e *Engine) TestConnection(ctx context.Context, idOrName string) (gpp.TestResult, error) {
+	return e.TestConnectionWithOptions(ctx, idOrName, false)
+}
+
+// TestConnectionWithOptions tests a committed connection, optionally forcing explicit trust of a host-key confirmation patch.
+func (e *Engine) TestConnectionWithOptions(ctx context.Context, idOrName string, forceTrust bool) (gpp.TestResult, error) {
 	conn, err := e.resolveConnection(ctx, idOrName)
 	if err != nil {
 		return gpp.TestResult{}, err
 	}
 	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
-	connCfg := gpp.ConnectionConfig{
-		ID:           conn.ID,
-		Name:         conn.Name,
-		Type:         conn.Type,
-		Env:          gpp.ParseEnv(conn.Env),
-		Version:      conn.ConfigVersion,
-		Config:       conn.ConfigJSON,
-		SecretFields: fields,
-	}
 	provider := &connSecretProvider{store: e.store, connID: conn.ID}
-	res, err := e.runConnectorTest(ctx, connCfg, provider, false)
-	if err == nil {
-		e.setConnectionHealth(conn.ID, e.healthFromTestResult(res, nil))
+
+	var trustedKeys []gpp.AutoTrustedHostKey
+	var mergedPatch map[string]any
+	var res gpp.TestResult
+
+	for hop := 0; hop <= maxSSHAutoTrustHops; hop++ {
+		connCfg := gpp.ConnectionConfig{
+			ID:           conn.ID,
+			Name:         conn.Name,
+			Type:         conn.Type,
+			Env:          gpp.ParseEnv(conn.Env),
+			Version:      conn.ConfigVersion,
+			Config:       conn.ConfigJSON,
+			SecretFields: fields,
+		}
+		res, err = e.runConnectorTest(ctx, connCfg, provider, false)
+		if err != nil {
+			return res, err
+		}
+		if res.OK || res.NeedsConfirmation == nil || res.NeedsConfirmation.Kind != "host-key" || len(res.NeedsConfirmation.ConfigPatch) == 0 {
+			break
+		}
+		if hop == maxSSHAutoTrustHops {
+			break
+		}
+
+		var cfgMap, patchMap map[string]any
+		_ = json.Unmarshal(conn.ConfigJSON, &cfgMap)
+		if err := json.Unmarshal(res.NeedsConfirmation.ConfigPatch, &patchMap); err != nil || len(patchMap) == 0 {
+			break
+		}
+		allowTOFU := autoTrustHostKeyEnabled(cfgMap) && !hasExistingPinnedHostKey(cfgMap, patchMap)
+		if !forceTrust && !allowTOFU {
+			break
+		}
+
+		updatedCfg := deepMergeMap(cfgMap, patchMap)
+		cfgBytes, merr := json.Marshal(updatedCfg)
+		if merr != nil {
+			break
+		}
+		conn.ConfigJSON = json.RawMessage(cfgBytes)
+		// UpdateConnection increments ConfigVersion and re-signs RowMAC atomically!
+		if uerr := e.store.UpdateConnection(ctx, &conn); uerr != nil {
+			return res, uerr
+		}
+		mergedPatch = deepMergeMap(mergedPatch, patchMap)
+
+		tk := parseAutoTrustedHostKey(res.NeedsConfirmation)
+		trustedKeys = append(trustedKeys, tk)
+		what := "ssh_host_key_auto_trusted"
+		actor := "grai:tofu"
+		reason := "TOFU auto-trusted SSH host key on first connection"
+		if forceTrust && !allowTOFU {
+			what = "ssh_host_key_trusted"
+			actor = "local-user"
+			reason = "Explicitly trusted SSH host key via --trust"
+		}
+		e.recordSSHHostKeyTrustAudit(ctx, what, conn.Name, conn.Env, actor, reason, tk)
 	}
-	return res, err
+
+	if len(trustedKeys) > 0 {
+		res.AutoTrustedHostKeys = trustedKeys
+		if b, merr := json.Marshal(mergedPatch); merr == nil {
+			res.AutoTrustedConfigPatch = json.RawMessage(b)
+		}
+	}
+
+	e.setConnectionHealth(conn.ID, e.healthFromTestResult(res, nil))
+	return res, nil
 }
 
 // CommitDraft commits a connection draft:

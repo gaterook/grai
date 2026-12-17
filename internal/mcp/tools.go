@@ -95,13 +95,13 @@ func (s *Session) handleToolsList() map[string]any {
 		},
 		{
 			Name:        "scan_repo_connectors",
-			Description: "Safely scan a local repository (docker-compose, .env, application.yml/properties, Prisma, go.mod, package.json, pom.xml, requirements.txt, kubeconfig) in the GRAI daemon. Returns ONLY non-secret config plus ready-to-run `grai secret import` CLI commands (ZERO secret values ever returned!).",
+			Description: "Safely scan a local repository (docker-compose, .env, application.yml/properties, Prisma, go.mod, package.json, pom.xml, requirements.txt, kubeconfig) in the GRAI daemon and cross-check against existing GRAI connections. Returns ONLY non-secret config, alreadyConfigured/matchedConnection delta, missingConnectors, quickActions, and ready-to-run `grai secret import` CLI commands (ZERO secret values ever returned!).",
 			InputSchema: objSchema(map[string]any{"path": strProp("Absolute path to the repository directory to scan")}, "path"),
 			Annotations: roAnn(),
 		},
 		{
 			Name:        "create_connection_draft",
-			Description: "Stage a non-secret connection draft before importing secrets via `grai secret import --draft <id> ...` (or open_connection_import) and testing/committing. Refuses plaintext secrets in config.",
+			Description: "Stage a non-secret connection draft before importing secrets via `grai secret import --draft <id> ...` (or open_connection_import) and testing/committing. Supports sshTunnel on database/cache/search connectors. Refuses plaintext secrets in config.",
 			InputSchema: objSchema(map[string]any{
 				"name":   strProp("Lowercase connection name (e.g. 'shop-pg-dev')"),
 				"type":   strProp("Connector type (e.g. 'postgres', 'redis', 'mysql', 'mongodb', 'sqlite', 'mcp-server')"),
@@ -111,9 +111,21 @@ func (s *Session) handleToolsList() map[string]any {
 			Annotations: writeAnn(false),
 		},
 		{
+			Name:        "update_connection_draft",
+			Description: "Deep-merge a non-secret config patch into an existing connection draft (e.g. adding sshTunnel to reach a private host, updating port/options, or applying a host-key configPatch) without losing already-imported vault secrets. Refuses plaintext secrets.",
+			InputSchema: objSchema(map[string]any{
+				"draft_id":     strProp("Draft ID returned by create_connection_draft (e.g. dr_...)"),
+				"config_patch": anyObjProp("Non-secret JSON Merge Patch object to merge into draft config"),
+			}, "draft_id", "config_patch"),
+			Annotations: writeAnn(false),
+		},
+		{
 			Name:        "test_connection_draft",
-			Description: "Test reachability, TLS, and permissions of a staged connection draft using its vault-encrypted secrets (never discloses secrets).",
-			InputSchema: objSchema(map[string]any{"draft_id": strProp("Draft ID returned by create_connection_draft (e.g. dr_...)")}, "draft_id"),
+			Description: "Test reachability, TLS, and permissions of a staged connection draft using its vault-encrypted secrets (never discloses secrets). Automatically trusts and pins first-time SSH host keys (TOFU) by default unless GRAI_SSH_STRICT_HOST_KEY=1 or a conflicting key is already pinned.",
+			InputSchema: objSchema(map[string]any{
+				"draft_id": strProp("Draft ID returned by create_connection_draft (e.g. dr_...)"),
+				"trust":    boolProp("Optional: explicitly trust and pin an SSH host key if confirmation is requested (e.g. in strict mode or after a server rebuild)"),
+			}, "draft_id"),
 			Annotations: roAnn(),
 		},
 		{
@@ -386,7 +398,11 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
-		return jsonToolResult(map[string]any{"connections": items, "count": len(items)}), nil
+		return jsonToolResult(map[string]any{
+			"connections":  items,
+			"count":        len(items),
+			"quickActions": ops.BuildConnectionQuickActions(items, s.engine.PendingApprovalCount(ctx), s.approvalsURL()),
+		}), nil
 
 	case "describe_connection":
 		var a struct {
@@ -447,13 +463,38 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		}
 		return jsonToolResult(draft), nil
 
+	case "update_connection_draft":
+		var a struct {
+			DraftID     string         `json:"draft_id"`
+			ID          string         `json:"draftId"`
+			ConfigPatch map[string]any `json:"config_patch"`
+			PatchCamel  map[string]any `json:"configPatch"`
+			Config      map[string]any `json:"config"`
+		}
+		if err := json.Unmarshal(args, &a); err != nil {
+			return toolErrorResult("invalid arguments: " + err.Error()), nil
+		}
+		patch := a.ConfigPatch
+		if len(patch) == 0 {
+			patch = a.PatchCamel
+		}
+		if len(patch) == 0 {
+			patch = a.Config
+		}
+		draft, err := s.engine.PatchDraft(ctx, firstNonEmpty(a.DraftID, a.ID), patch)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return jsonToolResult(draft), nil
+
 	case "test_connection_draft":
 		var a struct {
 			DraftID string `json:"draft_id"`
 			ID      string `json:"draftId"`
+			Trust   bool   `json:"trust"`
 		}
 		_ = json.Unmarshal(args, &a)
-		res, err := s.engine.TestDraft(ctx, firstNonEmpty(a.DraftID, a.ID))
+		res, err := s.engine.TestDraftWithOptions(ctx, firstNonEmpty(a.DraftID, a.ID), a.Trust)
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
@@ -546,7 +587,11 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
-		return jsonToolResult(map[string]any{"tools": items, "count": len(items)}), nil
+		out := map[string]any{"tools": items, "count": len(items)}
+		if len(items) == 0 {
+			out["quickActions"] = buildDiscoveryQuickActions(a.Connection, "No matching tools found in GRAI.")
+		}
+		return jsonToolResult(out), nil
 
 	case "call_read_tool", "call_tool":
 		var a struct {
@@ -569,7 +614,13 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			return toolErrorResult(err.Error()), nil
 		}
 		if resp.Status == "ok" && resp.Result != nil {
-			return convertToolResultToMCP(*resp.Result), nil
+			mcpRes := convertToolResultToMCP(*resp.Result)
+			if resp.Result.IsError {
+				if actions := s.quickActionsForCallFailure(ctx, a.Connection, extractMCPText(mcpRes)); len(actions) > 0 {
+					attachQuickActionsToMCPResult(mcpRes, actions)
+				}
+			}
+			return mcpRes, nil
 		}
 		if resp.Status == "pending" && resp.Approval != nil {
 			approvalsURL := firstNonEmpty(resp.ApprovalsURL, s.approvalsURL())
@@ -603,7 +654,11 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 				"nextAction":        userInstr,
 			}), nil
 		}
-		return toolErrorResult(fmt.Sprintf("%s (%s)", resp.Reason, resp.RuleID)), nil
+		errMsg := fmt.Sprintf("%s (%s)", resp.Reason, resp.RuleID)
+		if actions := s.quickActionsForCallFailure(ctx, a.Connection, resp.Reason); len(actions) > 0 {
+			return toolErrorWithQuickActions(errMsg, actions), nil
+		}
+		return toolErrorResult(errMsg), nil
 
 	case "approval_card":
 		var a struct {
@@ -676,6 +731,10 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			instr := ops.FormatInlineApprovalInstructions(ap.ID, card.WhatToConfirm, card.ReviewURL, approvalsURL, card.PendingCount)
 			out["userInstructions"] = instr
 			out["nextStep"] = instr
+		}
+		if len(card.WhatYouCanDoNow) > 0 {
+			out["whatYouCanDoNow"] = card.WhatYouCanDoNow
+			out["quickActions"] = card.WhatYouCanDoNow
 		}
 		if len(ap.ResultJSON) > 0 {
 			var resObj any
@@ -984,6 +1043,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			if det, derr := s.engine.DescribeConnection(ctx, target); derr == nil {
 				det.ConnectionSummary.IconDataURI = ui.IconDataURI(det.Type, det.Mark)
 				out["connection"] = det.ConnectionSummary
+				out["quickActions"] = ops.BuildConnectionQuickActions([]ops.ConnectionSummary{det.ConnectionSummary}, s.engine.PendingApprovalCount(ctx), s.approvalsURL())
 			}
 			return structuredToolResult("Connection health checked", out), nil
 		}
@@ -996,8 +1056,9 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			conns[i].IconDataURI = ui.IconDataURI(conns[i].Type, conns[i].Mark)
 		}
 		return structuredToolResult("Connections health checked", map[string]any{
-			"health":      healthMap,
-			"connections": conns,
+			"health":       healthMap,
+			"connections":  conns,
+			"quickActions": ops.BuildConnectionQuickActions(conns, s.engine.PendingApprovalCount(ctx), s.approvalsURL()),
 		}), nil
 
 	case "enable_connection":
@@ -1055,6 +1116,109 @@ func toolErrorResult(msg string) map[string]any {
 			{"type": "text", "text": msg},
 		},
 		"isError": true,
+	}
+}
+
+func toolErrorWithQuickActions(msg string, actions []ops.QuickAction) map[string]any {
+	return map[string]any{
+		"content": []map[string]any{
+			{"type": "text", "text": msg},
+		},
+		"structuredContent": map[string]any{
+			"error":        msg,
+			"quickActions": actions,
+		},
+		"isError": true,
+	}
+}
+
+func buildDiscoveryQuickActions(connName, reason string) []ops.QuickAction {
+	labelConnect := "Open GRAI Connection Form"
+	if strings.TrimSpace(connName) != "" {
+		labelConnect = fmt.Sprintf("Connect %q in GRAI (supports SSH tunnel)", strings.TrimSpace(connName))
+	}
+	return []ops.QuickAction{
+		{
+			Label:  "Scan this repository for services",
+			Action: "scan_repo",
+			Tool:   "scan_repo_connectors",
+			Prompt: "Analyze this repository and connect missing services in GRAI",
+			Reason: reason,
+		},
+		{
+			Label:  labelConnect,
+			Action: "open_connection_form",
+			Tool:   "open_connection_import",
+			Prompt: "Open the encrypted GRAI Connection Form to add the missing connection (supports SSH tunnel with TOFU host-key auto-trust)",
+		},
+		{
+			Label:  "List existing GRAI connections",
+			Action: "list_connections",
+			Tool:   "list_connections",
+			Prompt: "List all configured GRAI connections and their health status",
+		},
+	}
+}
+
+func (s *Session) quickActionsForCallFailure(ctx context.Context, connName, errText string) []ops.QuickAction {
+	lower := strings.ToLower(strings.TrimSpace(errText))
+	if strings.Contains(lower, "not found") || strings.Contains(lower, "unknown connection") {
+		return buildDiscoveryQuickActions(connName, errText)
+	}
+	if strings.Contains(lower, "timeout") || strings.Contains(lower, "timed out") ||
+		strings.Contains(lower, "unreachable") || strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "no route") || strings.Contains(lower, "dial tcp") ||
+		strings.Contains(lower, "connect timed out") {
+		targetHint := connName
+		hasTunnel := false
+		isPrivate := false
+		if det, err := s.engine.DescribeConnection(ctx, connName); err == nil {
+			if det.Target != "" {
+				targetHint = det.Target
+			}
+			hasTunnel = strings.Contains(det.Target, " via ")
+			isPrivate = ops.IsPrivateOrInternalHost(det.Host) || ops.IsPrivateOrInternalHost(det.Target)
+		}
+		if !hasTunnel && (isPrivate || strings.Contains(lower, "timeout") || strings.Contains(lower, "unreachable")) {
+			return []ops.QuickAction{
+				{
+					Label:  fmt.Sprintf("Add SSH tunnel for %s", connName),
+					Action: "add_ssh_tunnel",
+					Tool:   "open_connection_import",
+					Prompt: fmt.Sprintf("Configure an sshTunnel for %s (%s) via update_connection_draft or open_connection_import — or check VPN (SSH host keys auto-trust on first use)", connName, targetHint),
+					Reason: errText,
+				},
+				{
+					Label:   "Check connection health",
+					Action:  "check_health",
+					Tool:    "list_connections",
+					Command: fmt.Sprintf("grai connections test %s", connName),
+					Prompt:  fmt.Sprintf("Diagnose connectivity for %s in GRAI", connName),
+				},
+			}
+		}
+	}
+	return nil
+}
+
+func extractMCPText(res map[string]any) string {
+	blocks, _ := res["content"].([]map[string]any)
+	var parts []string
+	for _, blk := range blocks {
+		if t, ok := blk["text"].(string); ok && strings.TrimSpace(t) != "" {
+			parts = append(parts, t)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func attachQuickActionsToMCPResult(res map[string]any, actions []ops.QuickAction) {
+	if sc, ok := res["structuredContent"].(map[string]any); ok {
+		sc["quickActions"] = actions
+		return
+	}
+	res["structuredContent"] = map[string]any{
+		"quickActions": actions,
 	}
 }
 

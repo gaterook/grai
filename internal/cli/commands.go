@@ -168,20 +168,44 @@ func (a *App) cmdScan(args []string) error {
 	if err != nil {
 		return err
 	}
-	rep, err := secretimport.ScanRepo(absPath, a.HomeDir)
-	if err != nil {
-		return err
+	var scanRes ops.RepoScanResult
+	usedDaemon := false
+	if derr := daemon.CallCLIIfRunning(context.Background(), a.HomeDir, "scan", map[string]string{"path": absPath}, &scanRes); derr == nil && scanRes.RepoScanReport != nil {
+		usedDaemon = true
+	} else {
+		rep, serr := secretimport.ScanRepo(absPath, a.HomeDir)
+		if serr != nil {
+			return serr
+		}
+		scanRes = ops.RepoScanResult{
+			RepoScanReport:    rep,
+			UnconfiguredCount: len(rep.Connectors),
+			MissingConnectors: []string{},
+		}
+		for _, c := range rep.Connectors {
+			scanRes.MissingConnectors = append(scanRes.MissingConnectors, c.SuggestedName)
+		}
 	}
 	if *asJSON {
-		return a.writeJSON(rep)
+		if usedDaemon {
+			return a.writeJSON(scanRes)
+		}
+		return a.writeJSON(scanRes.RepoScanReport)
 	}
-	fmt.Fprintf(a.Stdout, "Scanned %s (%d files, zero secret values disclosed):\n", rep.RepoPath, rep.FilesScanned)
-	if len(rep.Connectors) == 0 {
+	fmt.Fprintf(a.Stdout, "Scanned %s (%d files, zero secret values disclosed):\n", scanRes.RepoPath, scanRes.FilesScanned)
+	if usedDaemon && len(scanRes.Connectors) > 0 {
+		fmt.Fprintf(a.Stdout, "Status: %d already configured in GRAI, %d ready to connect.\n", scanRes.ConfiguredCount, scanRes.UnconfiguredCount)
+	}
+	if len(scanRes.Connectors) == 0 {
 		fmt.Fprintf(a.Stdout, "  No supported database/service definitions detected.\n")
 		return nil
 	}
-	for _, c := range rep.Connectors {
-		fmt.Fprintf(a.Stdout, "\n- %s (%s, confidence=%s)\n", c.SuggestedName, c.Type, c.Confidence)
+	for _, c := range scanRes.Connectors {
+		statusTag := "new"
+		if c.AlreadyConfigured {
+			statusTag = "already configured: " + c.MatchedConnection
+		}
+		fmt.Fprintf(a.Stdout, "\n- %s (%s, confidence=%s, %s)\n", c.SuggestedName, c.Type, c.Confidence, statusTag)
 		fmt.Fprintf(a.Stdout, "  Evidence: %s\n", strings.Join(c.EvidenceFiles, ", "))
 		for _, h := range c.SecretHints {
 			fmt.Fprintf(a.Stdout, "  Import secret (%s): %s\n", h.Pointer, h.CLITemplate)
@@ -284,23 +308,41 @@ func (a *App) cmdConnections(ctx context.Context, args []string) error {
 
 	case "test":
 		fs := a.newFlagSet("connections test")
+		trust := fs.Bool("trust", false, "Explicitly trust and pin an SSH host key if confirmation is requested")
 		asJSON := fs.Bool("json", false, "Output JSON")
 		if err := parseFlags(fs, rest); err != nil {
 			return err
 		}
 		if fs.NArg() < 1 {
-			return errors.New("usage: grai connections test <name-or-draft-id>")
+			return errors.New("usage: grai connections test <name-or-draft-id> [--trust]")
 		}
 		var res gpp.TestResult
-		if err := a.callDaemon(ctx, "connections/test", map[string]string{"name": fs.Arg(0)}, &res); err != nil {
+		if err := a.callDaemon(ctx, "connections/test", map[string]any{"name": fs.Arg(0), "trust": *trust}, &res); err != nil {
 			return err
 		}
 		if *asJSON {
 			return a.writeJSON(res)
 		}
+		for _, tk := range res.AutoTrustedHostKeys {
+			fmt.Fprintf(a.Stdout, "Auto-trusted SSH host key: %s:%d (%s %s)\n", tk.Host, tk.Port, tk.KeyType, tk.Fingerprint)
+		}
 		if res.OK {
 			fmt.Fprintf(a.Stdout, "OK (%d ms) %s\n", res.LatencyMs, res.ServerVersion)
 			return nil
+		}
+		if res.NeedsConfirmation != nil {
+			fmt.Fprintf(a.Stdout, "Host key confirmation required: %s\n", res.NeedsConfirmation.Text)
+			var data struct {
+				Host        string `json:"host"`
+				Port        int    `json:"port"`
+				KeyType     string `json:"keyType"`
+				Fingerprint string `json:"fingerprint"`
+			}
+			if json.Unmarshal(res.NeedsConfirmation.Data, &data) == nil && data.Fingerprint != "" {
+				fmt.Fprintf(a.Stdout, "  Host: %s:%d  Type: %s  Fingerprint: %s\n", data.Host, data.Port, data.KeyType, data.Fingerprint)
+			}
+			fmt.Fprintf(a.Stdout, "  Re-run with: grai connections test %s --trust\n", fs.Arg(0))
+			return errors.New("SSH host key confirmation required")
 		}
 		msg := "connection test failed"
 		if res.Error != nil && res.Error.Message != "" {

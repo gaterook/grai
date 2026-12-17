@@ -821,3 +821,65 @@ html, body {
   align-items: center;
   gap: var(--gw-space-1);
 }
+
+/* ── Contextual Quick Actions, Prompt Chips, and SSH Host-Key Confirmation ── */
+
+.grai-quick-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--gw-space-2);
+}
+
+.grai-prompt-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--gw-space-2);
+  margin-top: var(--gw-space-2);
+}
+
+.grai-prompt-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--gw-space-1-5);
+  padding: var(--gw-space-1-5, 6px) var(--gw-space-3);
+  border-radius: var(--gw-radius-full);
+  border: var(--gw-border-width-default) solid var(--gw-color-border-default);
+  background: var(--gw-color-bg-surface);
+  color: var(--gw-color-text-primary);
+  font-size: var(--gw-type-caption-size);
+  line-height: var(--gw-type-caption-line);
+  cursor: pointer;
+  transition: border-color var(--gw-motion-duration-fast) var(--gw-motion-ease-standard),
+    background-color var(--gw-motion-duration-fast) var(--gw-motion-ease-standard);
+}
+
+.grai-prompt-chip:hover {
+  background: var(--gw-color-brand-subtle);
+  border-color: var(--gw-color-brand-border);
+  color: var(--gw-color-brand-fg);
+}
+
+.grai-prompt-chip:focus-visible {
+  outline: var(--gw-focus-width) solid var(--gw-color-border-focus);
+  outline-offset: var(--gw-focus-offset);
+}
+
+.grai-prompt-chip[data-copied="true"] {
+  background: var(--gw-color-success-subtle);
+  border-color: var(--gw-color-success-border);
+  color: var(--gw-color-success-fg);
+}
+
+.grai-section-group {
+  padding-top: var(--gw-space-2);
+}
+
+.grai-hostkey-confirm {
+  padding: var(--gw-space-3);
+  border-radius: var(--gw-radius-md);
+  border: var(--gw-border-width-default) solid var(--gw-color-warning-border);
+  border-inline-start-width: 4px;
+  border-inline-start-color: var(--gw-color-warning-solid);
+  background: var(--gw-color-warning-subtle);
+}
