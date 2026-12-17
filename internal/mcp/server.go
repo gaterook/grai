@@ -35,6 +35,10 @@ const (
 
 const serverInstructions = `You are connected to GRAI (GateRook AI Development Kit), a local gateway to databases, clouds, Kubernetes, SSH, HTTP APIs, and external MCP servers.
 
+Single-endpoint model:
+- GRAI uses ONE single unified endpoint ('default') for ALL connections (DEV, STAGE, and PROD). Never ask the user to create or switch to a separate PROD endpoint.
+- All policies, tool modes, row/timeout limits, masking rules, and human approval requirements are separated per connection by its name, connector type, and environment (dev / stage / prod).
+
 Security & data rules:
 - Secrets are NEVER placed in chat or tool arguments. Never ask the user to paste passwords, tokens, API keys, or private keys into chat.
 - ‹masked› marks a secret or sensitive value removed by GRAI. Never attempt to recover it.
@@ -295,7 +299,7 @@ func (s *Session) handleInitialize(ctx context.Context, params json.RawMessage) 
 		s.supportsUI = true
 	}
 
-	// Best-effort touch/auto-grant on DEV endpoint at initialize time (never fails initialize on prod).
+	// Best-effort touch/auto-grant on the unified endpoint at initialize time.
 	_, _, _ = s.engine.EnsureClientGrant(ctx, s.clientName, s.endpointSlug)
 
 	return map[string]any{

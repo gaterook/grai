@@ -38,7 +38,7 @@ type Store struct {
 
 // Open opens or initializes <homeDir>/grai.db using modernc.org/sqlite (CGO_ENABLED=0),
 // enables WAL mode and foreign keys, enforces 0600 file permissions, runs migrations,
-// verifies/records the vault keyring generation MAC, and ensures the default DEV endpoint exists.
+// verifies/records the vault keyring generation MAC, and ensures the unified default endpoint exists.
 func Open(homeDir string, v *vault.Vault) (*Store, error) {
 	return openWithClock(homeDir, v, time.Now)
 }
@@ -113,13 +113,14 @@ func (s *Store) init() error {
 		return ErrKeyringRollback
 	}
 
-	// Auto-create default DEV endpoint if missing.
-	if _, err := s.GetEndpointBySlug(ctx, DefaultEndpointSlug); errors.Is(err, ErrNotFound) {
-		ep := Endpoint{
+	// Auto-create unified default endpoint (env = "") if missing, or migrate legacy env='dev' default endpoint atomically.
+	ep, err := s.GetEndpointBySlug(ctx, DefaultEndpointSlug)
+	if errors.Is(err, ErrNotFound) {
+		ep = Endpoint{
 			ID:         DefaultEndpointID,
 			Slug:       DefaultEndpointSlug,
 			Name:       "Default",
-			Env:        "dev",
+			Env:        "",
 			ReadOnly:   false,
 			Enabled:    true,
 			LimitsJSON: json.RawMessage(`{}`),
@@ -129,8 +130,36 @@ func (s *Store) init() error {
 		if err := s.CreateEndpoint(ctx, &ep); err != nil {
 			return fmt.Errorf("store: create default endpoint: %w", err)
 		}
+		if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, ?)`, nowMs); err != nil {
+			return fmt.Errorf("store: record migration v2: %w", err)
+		}
 	} else if err != nil {
 		return err
+	} else if ep.ID == DefaultEndpointID && strings.EqualFold(strings.TrimSpace(ep.Env), "dev") && VerifyEndpoint(s.vault, ep) {
+		// Upgrade pre-unified default endpoint ('dev' -> '') atomically, re-signing its Row MAC.
+		ep.Env = ""
+		ep.UpdatedAt = nowMs
+		if len(ep.LimitsJSON) == 0 {
+			ep.LimitsJSON = json.RawMessage(`{}`)
+		}
+		if err := SignEndpoint(s.vault, &ep); err != nil {
+			return fmt.Errorf("store: sign migrated default endpoint: %w", err)
+		}
+		if err := s.WithTx(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE endpoints SET env=?, updated_at=?, row_mac=? WHERE id=?`,
+				ep.Env, ep.UpdatedAt, ep.RowMAC, ep.ID); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, ?)`, nowMs)
+			return err
+		}); err != nil {
+			return fmt.Errorf("store: migrate default endpoint to unified: %w", err)
+		}
+	} else {
+		if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, ?)`, nowMs); err != nil {
+			return fmt.Errorf("store: record migration v2: %w", err)
+		}
 	}
 
 	// Ensure initial empty audit anchor exists if audit tables are empty and no anchor yet.

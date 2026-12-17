@@ -558,13 +558,17 @@ func (a *App) cmdTools(ctx context.Context, args []string) error {
 	case "list":
 		fs := a.newFlagSet("tools list")
 		conn := fs.String("connection", "", "Filter by connection name")
-		ep := fs.String("endpoint", "default", "Endpoint slug")
+		ep := fs.String("endpoint", "default", "Endpoint slug (default: unified 'default' endpoint)")
 		asJSON := fs.Bool("json", false, "Output JSON")
 		if err := parseFlags(fs, rest); err != nil {
 			return err
 		}
+		connFilter := strings.TrimSpace(*conn)
+		if connFilter == "" && fs.NArg() > 0 {
+			connFilter = strings.TrimSpace(fs.Arg(0))
+		}
 		var items []ops.ToolSummary
-		if err := a.callDaemon(ctx, "tools/list", map[string]string{"endpoint": *ep, "connection": *conn}, &items); err != nil {
+		if err := a.callDaemon(ctx, "tools/list", map[string]string{"endpoint": *ep, "connection": connFilter}, &items); err != nil {
 			return err
 		}
 		if *asJSON {

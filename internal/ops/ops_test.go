@@ -2,6 +2,7 @@ package ops
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -658,5 +659,140 @@ func TestCheckConnectionHealthAndCheckAllConnectionsHealth(t *testing.T) {
 	}
 	if c := byName["disabled-sqlite"]; c.Health == nil || c.Health.State != "disabled" {
 		t.Fatalf("unexpected disabled-sqlite summary: %+v", c)
+	}
+}
+
+func TestSingleEndpointProdAndDevCoexistence(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	eng := newTestEngine(t)
+	if eng.javaPath == "" || eng.Runtime().PluginHostJar == "" {
+		t.Skip("Java 25+ or plugin-host.jar unavailable")
+	}
+
+	devDB := filepath.Join(t.TempDir(), "dev.sqlite")
+	prodDB := filepath.Join(t.TempDir(), "prod.sqlite")
+	for _, p := range []string{devDB, prodDB} {
+		db, err := sql.Open("sqlite", p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL); INSERT INTO notes (body) VALUES ('seed');`); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		_ = db.Close()
+	}
+
+	// Stage and commit BOTH a DEV connection and a PROD connection on the single unified `default` endpoint!
+	for _, spec := range []struct {
+		name string
+		env  string
+		file string
+	}{
+		{"app-sqlite-dev", "dev", devDB},
+		{"app-sqlite-prod", "prod", prodDB},
+	} {
+		d, err := eng.CreateDraft(ctx, CreateDraftRequest{
+			Name:   spec.name,
+			Type:   "sqlite",
+			Env:    spec.env,
+			Config: map[string]any{"connection": map[string]any{"file": spec.file}},
+		})
+		if err != nil {
+			t.Fatalf("CreateDraft %s: %v", spec.name, err)
+		}
+		if res, err := eng.CommitDraft(ctx, CommitDraftRequest{DraftID: d.ID, DirectHuman: true, Actor: "test"}); err != nil || res.Status != "committed" {
+			t.Fatalf("CommitDraft %s: err=%v res=%+v", spec.name, err, res)
+		}
+	}
+
+	// 1. find_tools lists tools for BOTH dev and prod connections on the unified default endpoint!
+	prodTools, err := eng.FindTools(ctx, "default", "sql", "app-sqlite-prod")
+	if err != nil || len(prodTools) == 0 {
+		t.Fatalf("FindTools prod failed: err=%v tools=%+v", err, prodTools)
+	}
+	for _, tool := range prodTools {
+		if tool.Env != "prod" || tool.EndpointSlug != "default" {
+			t.Fatalf("expected prod tool on default endpoint, got %+v", tool)
+		}
+	}
+
+	// 2. call_read_tool on PROD connection runs immediately through default with ZERO prod-isolation error!
+	for _, connName := range []string{"app-sqlite-dev", "app-sqlite-prod"} {
+		resp, err := eng.CallTool(ctx, ToolCallRequest{
+			ClientName:   "codex",
+			Connection:   connName,
+			ToolName:     "sql_query",
+			Arguments:    json.RawMessage(`{"connection":"` + connName + `","sql":"SELECT 77 AS n"}`),
+			ReadOnlyCall: true,
+		})
+		if err != nil {
+			t.Fatalf("CallTool read on %s: %v", connName, err)
+		}
+		if resp.Status != "ok" || resp.Result == nil {
+			t.Fatalf("expected ok read on %s through unified default endpoint, got %+v", connName, resp)
+		}
+	}
+
+	// 3. DDL on PROD connection is STILL blocked by PROD policy (prod.sql.block_ddl) even on unified default endpoint!
+	ddlResp, err := eng.CallTool(ctx, ToolCallRequest{
+		ClientName: "codex",
+		Connection: "app-sqlite-prod",
+		ToolName:   "sql_execute",
+		Arguments:  json.RawMessage(`{"connection":"app-sqlite-prod","sql":"CREATE TABLE audit_check (id INTEGER PRIMARY KEY)"}`),
+	})
+	if err != nil {
+		t.Fatalf("CallTool prod DDL: %v", err)
+	}
+	if ddlResp.Status != "denied" || ddlResp.RuleID != "prod.sql.block_ddl" {
+		t.Fatalf("expected prod.sql.block_ddl denial on PROD DDL, got %+v", ddlResp)
+	}
+
+	// 4. DML mutation on PROD connection requires human approval with env="prod", commentRequired=true,
+	//    and executes cleanly through default after approval!
+	mutResp, err := eng.CallTool(ctx, ToolCallRequest{
+		ClientName: "codex",
+		Connection: "app-sqlite-prod",
+		ToolName:   "sql_execute",
+		Arguments:  json.RawMessage(`{"connection":"app-sqlite-prod","sql":"INSERT INTO notes (body) VALUES ('prod-ok')"}`),
+	})
+	if err != nil {
+		t.Fatalf("CallTool prod mutation: %v", err)
+	}
+	if mutResp.Status != "pending" || mutResp.Approval == nil || mutResp.ApprovalCard == nil {
+		t.Fatalf("expected pending approval on prod mutation, got %+v", mutResp)
+	}
+	if mutResp.Approval.Env != "prod" || mutResp.ApprovalCard.Environment != "prod" || !mutResp.ApprovalCard.CommentRequired {
+		t.Fatalf("expected PROD approval badge & commentRequired, got ap.Env=%q card=%+v", mutResp.Approval.Env, mutResp.ApprovalCard)
+	}
+	if mutResp.RuleID != "prod.sql.write-approval" {
+		t.Fatalf("expected rule prod.sql.write-approval, got %q", mutResp.RuleID)
+	}
+
+	// Approving PROD mutation without a comment fails with ErrCommentRequired.
+	if _, err := eng.DecideApproval(ctx, DecideApprovalRequest{
+		IDOrHandle:   mutResp.Approval.ID,
+		Decision:     "approve",
+		DigestPrefix: mutResp.Approval.Digest[:10],
+		Via:          "app",
+	}); !errors.Is(err, approval.ErrCommentRequired) {
+		t.Fatalf("expected ErrCommentRequired for PROD approval without comment, got %v", err)
+	}
+
+	// Approving PROD mutation with digest + comment completes through unified default endpoint!
+	doneAp, err := eng.DecideApproval(ctx, DecideApprovalRequest{
+		IDOrHandle:   mutResp.Approval.ID,
+		Decision:     "approve",
+		DigestPrefix: mutResp.Approval.Digest[:10],
+		Comment:      "Approved prod schema check",
+		Via:          "app",
+	})
+	if err != nil {
+		t.Fatalf("DecideApproval prod: %v", err)
+	}
+	if doneAp.Status != store.ApprovalStatusCompleted {
+		t.Fatalf("expected COMPLETED for prod mutation on default endpoint, got %s (err=%s)", doneAp.Status, doneAp.ErrorText)
 	}
 }

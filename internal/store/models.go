@@ -8,9 +8,9 @@ import (
 )
 
 const (
-	// DefaultEndpointID is the primary key of the auto-created default DEV endpoint.
+	// DefaultEndpointID is the primary key of the auto-created unified default endpoint.
 	DefaultEndpointID = "ep_default"
-	// DefaultEndpointSlug is the slug of the auto-created default DEV endpoint.
+	// DefaultEndpointSlug is the slug of the auto-created unified default endpoint.
 	DefaultEndpointSlug = "default"
 	// KeyringGenerationMetaKey tracks the vault's keyring generation MAC in SQLite meta.
 	KeyringGenerationMetaKey = "vault.keyring-generation-mac"
@@ -42,7 +42,7 @@ func (s ApprovalStatus) IsTerminal() bool {
 	return s != ApprovalStatusPending && s != ApprovalStatusRunning
 }
 
-// Endpoint is one MCP endpoint (e.g. "default" in dev).
+// Endpoint is one MCP endpoint (GRAI uses a single unified "default" endpoint with env = "").
 type Endpoint struct {
 	ID         string          `json:"id"`
 	Slug       string          `json:"slug"`

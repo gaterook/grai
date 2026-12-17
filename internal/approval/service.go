@@ -867,7 +867,7 @@ func (s *Service) VerifyBeforeExecute(ctx context.Context, id string, opts Verif
 	pv := policy.PairView{
 		EndpointID:       ep.ID,
 		EndpointSlug:     ep.Slug,
-		EndpointEnv:      gpp.ParseEnv(ep.Env),
+		EndpointEnv:      gpp.ParseEndpointEnv(ep.Env),
 		EndpointReadOnly: ep.ReadOnly,
 		ConnectionID:     conn.ID,
 		ConnectionName:   conn.Name,

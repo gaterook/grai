@@ -701,7 +701,8 @@ func (e *Engine) FetchLiveConnectorTools(ctx context.Context, endpointSlug, conn
 		CallToken:  permit.Token(),
 		Type:       connType,
 		Endpoint: gpp.EndpointView{
-			Slug:        ep.Slug,
+			Slug: ep.Slug,
+			// GPP/1 JVM WireCodec expects dev|stage|prod on EndpointView; each connection carries its own Env.
 			Env:         gpp.ParseEnv(ep.Env),
 			Connections: viewConns,
 		},
@@ -1156,36 +1157,6 @@ func (e *Engine) executeApprovedChangeRequest(ctx context.Context, ap store.Appr
 		e.emitToolsChanged()
 		resultObj = map[string]any{"toolPair": tp}
 
-	case "grant_prod":
-		epSlug, _ := cr["endpointSlug"].(string)
-		clientName, _ := cr["clientName"].(string)
-		ep, err := e.store.GetEndpointBySlug(ctx, epSlug)
-		if err != nil {
-			applyErr = err
-			break
-		}
-		id, _ := randomPrefixedID("cg_")
-		g := store.ClientGrant{
-			ID:         id,
-			ClientName: clientName,
-			EndpointID: ep.ID,
-			Status:     "active",
-		}
-		if err := e.store.CreateClientGrant(ctx, &g); err != nil {
-			applyErr = err
-			break
-		}
-		_ = e.store.AppendSetupChange(ctx, &audit.SetupChangeRow{
-			What:         "grant-prod-client",
-			Subject:      clientName,
-			ChangeTo:     "active on " + ep.Slug,
-			Reason:       "approved " + ap.ID,
-			ByActor:      actor,
-			Env:          ep.Env,
-			EndpointSlug: ep.Slug,
-		})
-		resultObj = map[string]any{"grant": g}
-
 	default:
 		applyErr = fmt.Errorf("unsupported changeType %q", changeType)
 	}
@@ -1208,7 +1179,7 @@ func (e *Engine) executeApprovedChangeRequest(ctx context.Context, ap store.Appr
 }
 
 // RequestPolicyChange creates a 1-click change_request approval for widening a tool mode,
-// enabling temporary bypass, adjusting policy limits, or granting access to a prod endpoint.
+// enabling temporary bypass, or adjusting per-connection policy limits.
 func (e *Engine) RequestPolicyChange(ctx context.Context, req RequestPolicyChangeRequest) (ApprovalCardView, store.Approval, error) {
 	epSlug := strings.TrimSpace(req.EndpointSlug)
 	if epSlug == "" {
@@ -1234,19 +1205,17 @@ func (e *Engine) RequestPolicyChange(ctx context.Context, req RequestPolicyChang
 		}
 	}
 
-	var clientID string
-	if changeType != "grant_prod" {
-		g, _, gerr := e.EnsureClientGrant(ctx, clientName, ep.Slug)
-		if gerr != nil {
-			return ApprovalCardView{}, store.Approval{}, gerr
-		}
-		clientID = g.ID
-	} else {
-		clientID = "pending:" + clientName
+	g, _, gerr := e.EnsureClientGrant(ctx, clientName, ep.Slug)
+	if gerr != nil {
+		return ApprovalCardView{}, store.Approval{}, gerr
 	}
+	clientID := g.ID
 
 	var changes []map[string]any
-	env := gpp.ParseEnv(ep.Env)
+	env := gpp.EnvDev
+	if epEnv := gpp.ParseEndpointEnv(ep.Env); epEnv != "" {
+		env = epEnv
+	}
 	connID := ""
 	connName := req.Connection
 	if req.Connection != "" {
@@ -1269,13 +1238,6 @@ func (e *Engine) RequestPolicyChange(ctx context.Context, req RequestPolicyChang
 		changes = append(changes, map[string]any{
 			"field": "tempBypass",
 			"to":    fmt.Sprintf("%d minutes", req.TempBypassMinutes),
-		})
-	}
-	if changeType == "grant_prod" {
-		changes = append(changes, map[string]any{
-			"field": "clientGrant",
-			"from":  "none",
-			"to":    fmt.Sprintf("%s -> %s (PROD)", clientName, ep.Slug),
 		})
 	}
 
@@ -1418,7 +1380,7 @@ func (e *Engine) buildPairView(ctx context.Context, ep store.Endpoint, conn stor
 	pv := policy.PairView{
 		EndpointID:       ep.ID,
 		EndpointSlug:     ep.Slug,
-		EndpointEnv:      gpp.ParseEnv(ep.Env),
+		EndpointEnv:      gpp.ParseEndpointEnv(ep.Env),
 		EndpointReadOnly: ep.ReadOnly,
 		ConnectionID:     conn.ID,
 		ConnectionName:   conn.Name,

@@ -286,7 +286,7 @@ type RequestPolicyChangeRequest struct {
 	ClientName        string         `json:"clientName"`
 	Connection        string         `json:"connection,omitempty"`
 	ToolName          string         `json:"toolName,omitempty"`
-	ChangeType        string         `json:"changeType"` // "mode_weakening" | "bypass" | "policy_change" | "grant_prod"
+	ChangeType        string         `json:"changeType"` // "mode_weakening" | "bypass" | "policy_change"
 	TargetMode        string         `json:"targetMode,omitempty"`
 	TempBypassMinutes int            `json:"tempBypassMinutes,omitempty"`
 	LimitsOverride    map[string]any `json:"limitsOverride,omitempty"`

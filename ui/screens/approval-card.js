@@ -31,7 +31,6 @@ const CHANGE_TYPE_LABELS = Object.freeze({
   external_mcp_server: 'External MCP server',
   trust_host_key: 'Trust host key / certificate',
   secret_import: 'Secret import',
-  grant_prod: 'Production endpoint grant',
   unsigned_module: 'Unsigned connector module',
 });
 

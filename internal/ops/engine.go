@@ -42,9 +42,8 @@ var (
 	ErrInvalidInput      = errors.New("ops: invalid input")
 	ErrNotFound          = errors.New("ops: not found")
 	ErrAccessDenied      = errors.New("ops: access denied")
-	ErrSecretInConfig    = errors.New("ops: secret values must not be passed in non-secret config; use grai secret import or the encrypted form widget")
-	ErrCannotWeaken      = errors.New("ops: tighten_tool_mode only allows strictly tighter transitions (BYPASS -> READ_ONLY -> APPROVAL -> OFF); use request_policy_change to widen access")
-	ErrProdGrantRequired = errors.New("ops: prod endpoints require an explicit human-approved client grant via request_policy_change")
+	ErrSecretInConfig = errors.New("ops: secret values must not be passed in non-secret config; use grai secret import or the encrypted form widget")
+	ErrCannotWeaken   = errors.New("ops: tighten_tool_mode only allows strictly tighter transitions (BYPASS -> READ_ONLY -> APPROVAL -> OFF); use request_policy_change to widen access")
 
 	connNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 )
@@ -1447,7 +1446,7 @@ func (e *Engine) RevokeClientGrant(ctx context.Context, idOrName, actor, reason 
 }
 
 // EnsureClientGrant ensures clientName has an active grant for endpointSlug.
-// Auto-grants DEV/STAGE endpoints on first contact; refuses revoked grants and PROD endpoints without prior approval.
+// Auto-grants on first contact for the unified default endpoint; refuses disabled endpoints and revoked grants.
 func (e *Engine) EnsureClientGrant(ctx context.Context, clientName, endpointSlug string) (store.ClientGrant, store.Endpoint, error) {
 	if strings.TrimSpace(endpointSlug) == "" {
 		endpointSlug = store.DefaultEndpointSlug
@@ -1478,11 +1477,6 @@ func (e *Engine) EnsureClientGrant(ctx context.Context, clientName, endpointSlug
 			_ = e.store.TouchClientGrant(ctx, g.ID)
 			return g, ep, nil
 		}
-	}
-
-	// PROD endpoints never auto-grant!
-	if gpp.ParseEnv(ep.Env) == gpp.EnvProd {
-		return store.ClientGrant{}, store.Endpoint{}, fmt.Errorf("%w (client=%s, endpoint=%s)", ErrProdGrantRequired, clientName, ep.Slug)
 	}
 
 	id, err := randomPrefixedID("cg_")

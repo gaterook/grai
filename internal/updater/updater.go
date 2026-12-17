@@ -833,6 +833,7 @@ func parseSemver(raw string) semver {
 	if plus := strings.IndexByte(s, '+'); plus >= 0 {
 		s = s[:plus] // ignore build metadata per SemVer 2.0.0
 	}
+	s = stripGitDescribeSuffix(s)
 	var pre []string
 	if dash := strings.IndexByte(s, '-'); dash >= 0 {
 		preStr := s[dash+1:]
@@ -849,4 +850,29 @@ func parseSemver(raw string) semver {
 		}
 	}
 	return semver{core: core, pre: pre}
+}
+
+// stripGitDescribeSuffix removes git-describe post-tag build suffixes such as
+// "-2-gf3c5cca", "-2-gf3c5cca-dirty", or "-dirty" so commits built ahead of a
+// release tag are never misinterpreted as pre-releases older than that tag.
+func stripGitDescribeSuffix(s string) string {
+	trimmed := strings.TrimSuffix(s, "-dirty")
+	if trimmed != s && !strings.Contains(trimmed, "-") {
+		return trimmed
+	}
+	// Check for trailing "-<commits>-g<hex>" (with optional "-dirty" already stripped above).
+	gIdx := strings.LastIndex(trimmed, "-g")
+	if gIdx > 0 {
+		hash := trimmed[gIdx+2:]
+		if len(hash) >= 4 && isHexString(strings.ToLower(hash)) {
+			beforeG := trimmed[:gIdx]
+			if dash := strings.LastIndexByte(beforeG, '-'); dash > 0 {
+				numStr := beforeG[dash+1:]
+				if n, err := strconv.Atoi(numStr); err == nil && n > 0 {
+					return beforeG[:dash]
+				}
+			}
+		}
+	}
+	return s
 }

@@ -3,6 +3,7 @@ package mcp
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"os"
@@ -248,6 +249,177 @@ func TestMCPInitializeResourcesPromptsAndZeroSecretFlow(t *testing.T) {
 	approveSC := approveRes["structuredContent"].(map[string]any)
 	if approveSC["status"] != "completed" {
 		t.Fatalf("expected approval_card_action approve to complete, got %+v", approveSC)
+	}
+
+	_ = c2sW.Close()
+	if err := <-errCh; err != nil {
+		t.Fatalf("ServeSession returned error: %v", err)
+	}
+}
+
+func TestMCPSingleEndpointProdAndDevFlow(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	eng, err := ops.Open(ops.Config{HomeDir: t.TempDir(), DisableSandbox: true})
+	if err != nil {
+		t.Fatalf("ops.Open: %v", err)
+	}
+	defer eng.Close(ctx)
+
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- ServeSession(ctx, eng, nil, c2sR, s2cW, SessionOptions{
+			ClientName:   "codex",
+			EndpointSlug: "default",
+		})
+	}()
+
+	reader := bufio.NewReader(s2cR)
+	rpc := func(id int, method string, params any) map[string]any {
+		t.Helper()
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+		if _, err := c2sW.Write(append(b, '\n')); err != nil {
+			t.Fatalf("write %s: %v", method, err)
+		}
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			t.Fatalf("read %s: %v", method, err)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(line, &resp); err != nil {
+			t.Fatalf("decode %s: %v", method, err)
+		}
+		if resp["error"] != nil {
+			t.Fatalf("rpc error on %s: %v", method, resp["error"])
+		}
+		return resp["result"].(map[string]any)
+	}
+
+	// 1. Initialize instructions document GRAI's single unified endpoint model.
+	initRes := rpc(1, "initialize", map[string]any{
+		"protocolVersion": "2026-07-28",
+		"clientInfo":      map[string]any{"name": "codex", "version": "1.0.0"},
+	})
+	instr, _ := initRes["instructions"].(string)
+	if !strings.Contains(instr, "ONE single unified endpoint") {
+		t.Fatalf("expected single-endpoint guidance in instructions, got %q", instr)
+	}
+
+	// 2. Stage & approve a PROD SQLite connection on the single default endpoint!
+	prodDB := filepath.Join(t.TempDir(), "prod.sqlite")
+	db, err := sql.Open("sqlite", prodDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE prod_events (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)`); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	draftRes := rpc(2, "tools/call", map[string]any{
+		"name": "create_connection_draft",
+		"arguments": map[string]any{
+			"name":   "pb-sqlite-prod",
+			"type":   "sqlite",
+			"env":    "prod",
+			"config": map[string]any{"connection": map[string]any{"file": prodDB}},
+		},
+	})
+	draftID := draftRes["structuredContent"].(map[string]any)["id"].(string)
+
+	commitRes := rpc(3, "tools/call", map[string]any{
+		"name":      "commit_connection_draft",
+		"arguments": map[string]any{"draft_id": draftID},
+	})
+	commitSC := commitRes["structuredContent"].(map[string]any)
+	apID := commitSC["handle"].(string)
+
+	cardRes := rpc(4, "tools/call", map[string]any{
+		"name":      "approval_card",
+		"arguments": map[string]any{"handle": apID},
+	})
+	cardSC := cardRes["structuredContent"].(map[string]any)
+	if cardSC["environment"] != "prod" || cardSC["commentRequired"] != true {
+		t.Fatalf("expected prod approval card with commentRequired=true, got %+v", cardSC)
+	}
+	digest := cardSC["digest"].(string)
+	approveRes := rpc(5, "tools/call", map[string]any{
+		"name": "approval_card_action",
+		"arguments": map[string]any{
+			"handle":  apID,
+			"action":  "approve",
+			"digest":  digest[:12],
+			"comment": "approve prod connection",
+		},
+	})
+	if approveRes["structuredContent"].(map[string]any)["status"] != "completed" {
+		t.Fatalf("expected prod connection approval completed, got %+v", approveRes)
+	}
+
+	// 3. find_tools returns PROD connection tools on default endpoint.
+	findRes := rpc(6, "tools/call", map[string]any{
+		"name":      "find_tools",
+		"arguments": map[string]any{"connection": "pb-sqlite-prod"},
+	})
+	findSC := findRes["structuredContent"].(map[string]any)
+	if int(findSC["count"].(float64)) == 0 {
+		t.Fatalf("expected prod tools from find_tools, got %+v", findSC)
+	}
+
+	// 4. call_read_tool executes cleanly on PROD connection through default (NO prod-isolation error!).
+	if eng.Runtime().PluginHostJar != "" {
+		readRes := rpc(7, "tools/call", map[string]any{
+			"name": "call_read_tool",
+			"arguments": map[string]any{
+				"connection": "pb-sqlite-prod",
+				"tool":       "sql_query",
+				"arguments":  map[string]any{"connection": "pb-sqlite-prod", "sql": "SELECT 101 AS ok"},
+			},
+		})
+		if readRes["isError"] == true {
+			t.Fatalf("call_read_tool on PROD connection through default failed: %+v", readRes)
+		}
+
+		// 5. call_tool DML mutation on PROD returns pending approval with PROD environment, and completes after approve!
+		mutRes := rpc(8, "tools/call", map[string]any{
+			"name": "call_tool",
+			"arguments": map[string]any{
+				"connection": "pb-sqlite-prod",
+				"tool":       "sql_execute",
+				"arguments":  map[string]any{"connection": "pb-sqlite-prod", "sql": "INSERT INTO prod_events (body) VALUES ('ok')"},
+			},
+		})
+		if mutRes["isError"] == true {
+			t.Fatalf("unexpected error on PROD DML mutation: %+v", mutRes)
+		}
+		mutSC := mutRes["structuredContent"].(map[string]any)
+		if mutSC["status"] != "pending_approval" {
+			t.Fatalf("expected pending_approval for PROD mutation, got %+v", mutSC)
+		}
+		mutHandle := mutSC["handle"].(string)
+		mutDigest := mutSC["digest"].(string)
+		mutCard := rpc(9, "tools/call", map[string]any{
+			"name":      "approval_card",
+			"arguments": map[string]any{"handle": mutHandle},
+		})["structuredContent"].(map[string]any)
+		if mutCard["environment"] != "prod" || mutCard["commentRequired"] != true {
+			t.Fatalf("expected PROD approval card on mutation, got %+v", mutCard)
+		}
+		mutDone := rpc(10, "tools/call", map[string]any{
+			"name": "approval_card_action",
+			"arguments": map[string]any{
+				"handle":  mutHandle,
+				"action":  "approve",
+				"digest":  mutDigest[:12],
+				"comment": "authorized prod migration",
+			},
+		})["structuredContent"].(map[string]any)
+		if mutDone["status"] != "completed" {
+			t.Fatalf("expected PROD mutation completed on default endpoint, got %+v", mutDone)
+		}
 	}
 
 	_ = c2sW.Close()

@@ -46,13 +46,80 @@ func TestStoreInitPermissionsWALAndDefaultEndpoint(t *testing.T) {
 		t.Fatalf("journal_mode = %q, want wal", mode)
 	}
 
-	// Default DEV endpoint auto-created & MAC verified.
+	// Default unified endpoint auto-created & MAC verified.
 	ep, err := st.GetEndpointBySlug(context.Background(), DefaultEndpointSlug)
 	if err != nil {
 		t.Fatalf("default endpoint missing: %v", err)
 	}
-	if ep.Env != "dev" || !ep.Enabled || ep.ReadOnly || !VerifyEndpoint(v, ep) {
+	if ep.Env != "" || !ep.Enabled || ep.ReadOnly || !VerifyEndpoint(v, ep) {
 		t.Fatalf("unexpected default endpoint: %+v", ep)
+	}
+}
+
+func TestDefaultEndpointMigrationFromLegacyDevToUnified(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	v, err := vault.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	// Create DB and simulate a pre-upgrade legacy default endpoint with env='dev' and a valid RowMAC.
+	st1, err := Open(home, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := st1.GetEndpointBySlug(ctx, DefaultEndpointSlug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy.Env = "dev"
+	if err := st1.UpdateEndpoint(ctx, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st1.DB().ExecContext(ctx, `DELETE FROM schema_migrations WHERE version >= 2`); err != nil {
+		t.Fatal(err)
+	}
+	_ = st1.Close()
+
+	// Re-opening must atomically migrate env 'dev' -> '' and re-sign row_mac.
+	st2, err := Open(home, v)
+	if err != nil {
+		t.Fatalf("re-open migrated store: %v", err)
+	}
+	ep, err := st2.GetEndpointBySlug(ctx, DefaultEndpointSlug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ep.Env != "" {
+		t.Fatalf("expected migrated default endpoint env='', got %q", ep.Env)
+	}
+	if !VerifyEndpoint(v, ep) {
+		t.Fatalf("migrated default endpoint failed RowMAC verification")
+	}
+	var v2 int
+	if err := st2.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 2`).Scan(&v2); err != nil || v2 != 1 {
+		t.Fatalf("expected schema_migrations v2 recorded, got count=%d err=%v", v2, err)
+	}
+
+	// Verify tampered legacy endpoint (bad row_mac) is NOT silently re-signed on reopen!
+	if _, err := st2.DB().ExecContext(ctx, `UPDATE endpoints SET env='dev', row_mac='tampered-mac' WHERE id=?`, DefaultEndpointID); err != nil {
+		t.Fatal(err)
+	}
+	_ = st2.Close()
+
+	st3, err := Open(home, v)
+	if err != nil {
+		t.Fatalf("re-open tampered store: %v", err)
+	}
+	defer st3.Close()
+	tampered, err := st3.GetEndpointBySlug(ctx, DefaultEndpointSlug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tampered.Env != "dev" || VerifyEndpoint(v, tampered) {
+		t.Fatalf("tampered endpoint must NOT be silently re-signed on migration: %+v", tampered)
 	}
 }
 

@@ -89,6 +89,13 @@ func TestCompareSemver(t *testing.T) {
 		{"1.0.0-alpha.2", "1.0.0-alpha.10", -1},
 		{"1.0.0-alpha", "1.0.0-beta", -1},
 		{"1.0.0+build1", "1.0.0+build2", 0},
+		{"0.6.0", "0.6.0-2-gf3c5cca", 0},
+		{"0.6.0", "0.6.0+2.gf3c5cca", 0},
+		{"0.6.0", "0.6.0-2-gf3c5cca-dirty", 0},
+		{"0.6.0", "0.6.0-dirty", 0},
+		{"0.6.1", "0.6.0-2-gf3c5cca", 1},
+		{"0.6.1", "0.6.0+2.gf3c5cca", 1},
+		{"0.6.0-rc.1-2-gf3c5cca", "0.6.0", -1},
 	}
 	for _, tc := range cases {
 		if got := CompareSemver(tc.a, tc.b); got != tc.want {

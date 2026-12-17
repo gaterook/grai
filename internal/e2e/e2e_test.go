@@ -1483,3 +1483,114 @@ func TestAutoUpdateCLIE2E(t *testing.T) {
 		t.Fatalf("replaced binary did not execute cleanly: err=%v out=%q", err, string(runOut))
 	}
 }
+
+// ── Test 7: Single Unified Endpoint (DEV + PROD Coexistence E2E) ────────────────────────────────
+
+func TestSingleEndpointProdAndDevCoexistenceE2E(t *testing.T) {
+	binPath, _ := getBuiltBinary(t)
+	home := newIsolatedHome(t, binPath)
+
+	devDB := filepath.Join(t.TempDir(), "dev.db")
+	prodDB := filepath.Join(t.TempDir(), "prod.db")
+	createNotesSQLiteDB(t, devDB)
+	createNotesSQLiteDB(t, prodDB)
+
+	mc := startLiveMCP(t, binPath, home, "codex")
+	mc.Initialize("codex")
+
+	// Add BOTH a DEV and a PROD connection on GRAI's single unified `default` endpoint.
+	for _, spec := range []struct {
+		name string
+		env  string
+		path string
+	}{
+		{"coexist-dev", "dev", devDB},
+		{"coexist-prod", "prod", prodDB},
+	} {
+		dSC := toolStructured(t, mc.CallTool("create_connection_draft", map[string]any{
+			"name":   spec.name,
+			"type":   "sqlite",
+			"env":    spec.env,
+			"config": map[string]any{"connection": map[string]any{"file": spec.path}},
+		}))
+		crSC := toolStructured(t, mc.CallTool("commit_connection_draft", map[string]any{"draft_id": dSC["id"]}))
+		crHandle := crSC["changeRequestHandle"].(string)
+		approveArgs := []string{"approvals", "approve", crHandle, "--yes"}
+		if spec.env == "prod" {
+			approveArgs = append(approveArgs, "--comment", "enable prod connection on unified default endpoint")
+		}
+		code, out, errStr := runCLI(t, binPath, home, "", nil, approveArgs...)
+		if code != 0 {
+			t.Fatalf("approve %s failed: code=%d out=%s err=%s", spec.name, code, out, errStr)
+		}
+	}
+
+	// CLI `grai tools list <prod-connection>` (positional argument) lists PROD tools on default!
+	code, toolsOut, toolsErr := runCLI(t, binPath, home, "", nil, "tools", "list", "coexist-prod")
+	if code != 0 || !strings.Contains(toolsOut, "sql_query") || strings.Contains(toolsOut, "coexist-dev") {
+		t.Fatalf("grai tools list coexist-prod unexpected: code=%d out=%q err=%q", code, toolsOut, toolsErr)
+	}
+
+	// MCP find_tools + call_read_tool work cleanly on BOTH DEV and PROD connections through default!
+	for _, connName := range []string{"coexist-dev", "coexist-prod"} {
+		findSC := toolStructured(t, mc.CallTool("find_tools", map[string]any{"query": "sql", "connection": connName}))
+		if int(findSC["count"].(float64)) == 0 {
+			t.Fatalf("expected tools for %s, got %+v", connName, findSC)
+		}
+		readResp := mc.CallTool("call_read_tool", map[string]any{
+			"connection": connName,
+			"tool":       "sql_query",
+			"arguments":  map[string]any{"connection": connName, "sql": "SELECT body FROM notes"},
+		})
+		if readResp["isError"] == true {
+			t.Fatalf("call_read_tool on %s failed: %+v", connName, readResp)
+		}
+		raw, _ := json.Marshal(readResp)
+		if !strings.Contains(string(raw), "seed-note") {
+			t.Fatalf("expected seed-note from %s, got %s", connName, string(raw))
+		}
+	}
+
+	// Mutation on PROD connection queues approval with env="prod" & commentRequired=true,
+	// rejects approve without comment, and executes cleanly after approve with digest + comment!
+	mutSC := toolStructured(t, mc.CallTool("call_tool", map[string]any{
+		"connection": "coexist-prod",
+		"tool":       "sql_execute",
+		"arguments":  map[string]any{"connection": "coexist-prod", "sql": "INSERT INTO notes (body) VALUES ('prod-approved-note')"},
+	}))
+	if mutSC["status"] != "pending_approval" {
+		t.Fatalf("expected pending_approval for prod mutation, got %+v", mutSC)
+	}
+	apHandle := mutSC["handle"].(string)
+	apDigest := mutSC["digest"].(string)
+	cardSC := toolStructured(t, mc.CallTool("approval_card", map[string]any{"handle": apHandle}))
+	if cardSC["environment"] != "prod" || cardSC["commentRequired"] != true {
+		t.Fatalf("expected prod approval card with commentRequired=true, got %+v", cardSC)
+	}
+
+	// Approve without comment must fail on PROD!
+	if badCode, _, _ := runCLI(t, binPath, home, "", nil, "approvals", "approve", apHandle, "--digest", apDigest[:12]); badCode == 0 {
+		t.Fatalf("expected PROD approval without --comment to fail")
+	}
+
+	// Approve with digest + comment completes and writes to prodDB!
+	okCode, okOut, okErr := runCLI(t, binPath, home, "", nil,
+		"approvals", "approve", apHandle, "--digest", apDigest[:12], "--comment", "approved prod insert")
+	if okCode != 0 {
+		t.Fatalf("PROD approval with comment failed: code=%d out=%s err=%s", okCode, okOut, okErr)
+	}
+	stSC := toolStructured(t, mc.CallTool("approval_status", map[string]any{"handle": apHandle}))
+	if stSC["status"] != "completed" {
+		t.Fatalf("expected completed PROD approval, got %+v", stSC)
+	}
+
+	checkDB, err := sql.Open("sqlite", prodDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer checkDB.Close()
+	var cnt int
+	if err := checkDB.QueryRow(`SELECT COUNT(*) FROM notes WHERE body = 'prod-approved-note'`).Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("expected 1 prod-approved-note row in prodDB, got count=%d err=%v", cnt, err)
+	}
+}

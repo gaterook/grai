@@ -271,3 +271,77 @@ func TestVerifyBeforeExecuteRefusesTamperConfigDriftAndRevokedGrant(t *testing.T
 		t.Fatalf("expected ErrVerifyRefused after client grant revoked, got %v", err)
 	}
 }
+
+func TestVerifyBeforeExecuteProdConnectionOnUnifiedDefaultEndpoint(t *testing.T) {
+	st, svc, _ := setupApprovalTest(t)
+	ctx := context.Background()
+
+	prodConn := store.Connection{
+		ID:         "cn_prod_1",
+		Name:       "pb-mongodb-prod",
+		Type:       "postgres",
+		Env:        "prod",
+		ConfigJSON: json.RawMessage(`{"host":"10.128.0.24"}`),
+		Enabled:    true,
+	}
+	if err := st.CreateConnection(ctx, &prodConn); err != nil {
+		t.Fatal(err)
+	}
+	prodTP := store.ToolPair{
+		EndpointID:   store.DefaultEndpointID,
+		ConnectionID: prodConn.ID,
+		ToolName:     "sql_execute",
+		Mode:         string(gpp.ModeApproval),
+	}
+	if err := st.UpsertToolPair(ctx, &prodTP); err != nil {
+		t.Fatal(err)
+	}
+
+	tk, err := svc.RequestOrReuse(ctx, NewRequest{
+		Kind:          store.ApprovalKindToolCall,
+		EndpointID:    store.DefaultEndpointID,
+		EndpointSlug:  store.DefaultEndpointSlug,
+		ClientID:      "cli_1",
+		ClientLabel:   "codex",
+		ConnectionID:  prodConn.ID,
+		Connection:    prodConn.Name,
+		ConfigVersion: 1,
+		Env:           gpp.EnvProd,
+		ToolName:      "sql_execute",
+		Arguments:     json.RawMessage(`{"sql":"UPDATE items SET ok=1 WHERE id=1"}`),
+		Preview:       gpp.ActionPreview{Kind: "TEXT", Language: "sql", Text: "UPDATE items SET ok=1 WHERE id=1"},
+		RuleID:        "prod.sql.write-approval",
+	})
+	if err != nil {
+		t.Fatalf("RequestOrReuse prod: %v", err)
+	}
+	if tk.Approval.CommentPolicy != "required" {
+		t.Fatalf("expected CommentPolicy=required for PROD, got %q", tk.Approval.CommentPolicy)
+	}
+
+	// Approving PROD without a comment must fail with ErrCommentRequired.
+	if _, err := svc.Decide(ctx, DecideRequest{
+		ID: tk.Approval.ID, Action: DecisionApprove, Via: "app", DigestPrefix: tk.Approval.Digest[:8],
+	}); !errors.Is(err, ErrCommentRequired) {
+		t.Fatalf("expected ErrCommentRequired for PROD approval without comment, got %v", err)
+	}
+
+	// Approving PROD with digest + comment transitions to RUNNING and VerifyBeforeExecute succeeds on unified default endpoint!
+	approved, err := svc.Decide(ctx, DecideRequest{
+		ID: tk.Approval.ID, Action: DecisionApprove, Via: "app", DigestPrefix: tk.Approval.Digest[:8], Comment: "ticket #42",
+	})
+	if err != nil || approved.Status != store.ApprovalStatusRunning {
+		t.Fatalf("Decide prod failed: %+v err=%v", approved, err)
+	}
+
+	verified, err := svc.VerifyBeforeExecute(ctx, approved.ID, VerifyOptions{
+		Tool:          gpp.ToolDefinition{Name: "sql_execute", Nature: gpp.NatureMutation},
+		PolicySection: "sql",
+	})
+	if err != nil {
+		t.Fatalf("VerifyBeforeExecute on PROD connection through unified default endpoint failed: %v", err)
+	}
+	if verified.Decision == nil || verified.Decision.View.Env != gpp.EnvProd || verified.Decision.Limits.MaxRows != 100 {
+		t.Fatalf("expected PROD policy decision after re-verify, got %+v", verified.Decision)
+	}
+}

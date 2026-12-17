@@ -5,6 +5,22 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST="$ROOT/dist"
 VERSION="${VERSION:-$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo "0.6.0")}"
 VERSION="${VERSION#v}"
+# Convert git-describe post-tag suffixes (e.g. 0.6.0-2-gf3c5cca[-dirty] or 0.6.0-dirty)
+# into valid SemVer 2.0.0 build metadata (+2.gf3c5cca) so builds ahead of a tag are never
+# treated as pre-releases older than that tag.
+if [[ "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)-([0-9]+)-g([0-9a-f]+)(-dirty)?$ ]]; then
+  base="${BASH_REMATCH[1]}"
+  ahead="${BASH_REMATCH[3]}"
+  hash="${BASH_REMATCH[4]}"
+  dirty="${BASH_REMATCH[5]}"
+  if [[ -n "$dirty" ]]; then
+    VERSION="${base}+${ahead}.g${hash}.dirty"
+  else
+    VERSION="${base}+${ahead}.g${hash}"
+  fi
+elif [[ "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-dirty$ ]]; then
+  VERSION="${BASH_REMATCH[1]}+dirty"
+fi
 COMMIT="${COMMIT:-$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo "dev")}"
 BUILD_DATE="${BUILD_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 

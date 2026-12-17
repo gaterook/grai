@@ -218,3 +218,69 @@ func TestLimitsAndMaskingNarrowing(t *testing.T) {
 		t.Fatalf("mask narrowing failed: %+v", d.Mask)
 	}
 }
+
+func TestUnifiedEndpointServesDevStageAndProdWithConnectionEnvRules(t *testing.T) {
+	eng := NewEngine(NewStaticPolicySource())
+
+	for _, epEnv := range []gpp.Env{"", gpp.Env("ALL"), gpp.Env("UNIFIED")} {
+		// 1. PROD read on unified endpoint -> ALLOW with PROD limits, PROD PII masking, and View.Env == prod!
+		prodReadPair := PairView{
+			EndpointID: "ep_default", EndpointSlug: "default", EndpointEnv: epEnv,
+			ConnectionID: "cn_prod", ConnectionName: "pb-mongodb-prod", ConnectionEnv: gpp.EnvProd,
+			ConnectorType: "postgres", PolicySection: "sql",
+			Tool: gpp.ToolDefinition{Name: "sql_query", Nature: gpp.NatureRead},
+			Mode: gpp.ModeReadOnly,
+		}
+		prodRead := eng.Decide(prodReadPair, &gpp.ConnectionConfig{ID: "cn_prod", Name: "pb-mongodb-prod", Type: "postgres", Env: gpp.EnvProd}, &gpp.Classification{Kind: gpp.ClassificationRead})
+		if prodRead.Outcome != OutcomeAllow || prodRead.RuleID != "" {
+			t.Fatalf("unified epEnv=%q prod read denied: %+v", epEnv, prodRead)
+		}
+		if prodRead.View.Env != gpp.EnvProd || prodRead.Limits.MaxRows != 100 || prodRead.Limits.ToolTimeoutMs != 5000 || prodRead.RatePerToken != 60 || prodRead.RatePerTool != 20 {
+			t.Fatalf("unified epEnv=%q prod read did not get PROD limits/view: view=%+v limits=%+v rate=%d/%d", epEnv, prodRead.View, prodRead.Limits, prodRead.RatePerToken, prodRead.RatePerTool)
+		}
+		if !prodRead.Mask.HasPII(mask.PiiEmail) || !prodRead.Mask.HasPII(mask.PiiPhone) || !prodRead.Mask.HasPII(mask.PiiCard) {
+			t.Fatalf("unified epEnv=%q prod read missing PROD PII masking: %+v", epEnv, prodRead.Mask)
+		}
+
+		// 2. PROD mutation on unified endpoint -> APPROVAL with prod rule prefix!
+		prodMutPair := prodReadPair
+		prodMutPair.Tool = gpp.ToolDefinition{Name: "sql_execute", Nature: gpp.NatureMutation}
+		prodMutPair.Mode = gpp.ModeApproval
+		prodMut := eng.Decide(prodMutPair, &gpp.ConnectionConfig{ID: "cn_prod", Name: "pb-mongodb-prod", Type: "postgres", Env: gpp.EnvProd}, &gpp.Classification{Kind: gpp.ClassificationMutation, Reason: "DELETE"})
+		if prodMut.Outcome != OutcomeApproval || prodMut.RuleID != "prod.sql.write-approval" {
+			t.Fatalf("unified epEnv=%q prod mutation unexpected decision: %+v", epEnv, prodMut)
+		}
+
+		// 3. DEV read on the exact same unified endpoint -> ALLOW with DEV limits & no default PII!
+		devReadPair := PairView{
+			EndpointID: "ep_default", EndpointSlug: "default", EndpointEnv: epEnv,
+			ConnectionID: "cn_dev", ConnectionName: "pb-mongodb-dev", ConnectionEnv: gpp.EnvDev,
+			ConnectorType: "postgres", PolicySection: "sql",
+			Tool: gpp.ToolDefinition{Name: "sql_query", Nature: gpp.NatureRead},
+			Mode: gpp.ModeReadOnly,
+		}
+		devRead := eng.Decide(devReadPair, &gpp.ConnectionConfig{ID: "cn_dev", Name: "pb-mongodb-dev", Type: "postgres", Env: gpp.EnvDev}, &gpp.Classification{Kind: gpp.ClassificationRead})
+		if devRead.Outcome != OutcomeAllow || devRead.View.Env != gpp.EnvDev || devRead.Limits.MaxRows != 1000 || devRead.Limits.ToolTimeoutMs != 30000 || devRead.RatePerToken != 120 {
+			t.Fatalf("unified epEnv=%q dev read unexpected: %+v", epEnv, devRead)
+		}
+		if devRead.Mask.HasPII(mask.PiiEmail) {
+			t.Fatalf("unified epEnv=%q dev read should not have prod default PII: %+v", epEnv, devRead.Mask)
+		}
+
+		// 4. STAGE read on unified endpoint -> ALLOW with STAGE view!
+		stagePair := devReadPair
+		stagePair.ConnectionEnv = gpp.EnvStage
+		stageRead := eng.Decide(stagePair, &gpp.ConnectionConfig{ID: "cn_stage", Name: "pb-stage", Type: "postgres", Env: gpp.EnvStage}, &gpp.Classification{Kind: gpp.ClassificationRead})
+		if stageRead.Outcome != OutcomeAllow || stageRead.View.Env != gpp.EnvStage {
+			t.Fatalf("unified epEnv=%q stage read unexpected: %+v", epEnv, stageRead)
+		}
+
+		// 5. Read-only unified endpoint uses connection env for rule ID (never empty prefix).
+		roProd := prodMutPair
+		roProd.EndpointReadOnly = true
+		roDec := eng.Decide(roProd, nil, &gpp.Classification{Kind: gpp.ClassificationMutation})
+		if roDec.Outcome != OutcomeDeny || roDec.RuleID != "prod.endpoint.read-only" {
+			t.Fatalf("unified read-only epEnv=%q unexpected decision: %+v", epEnv, roDec)
+		}
+	}
+}

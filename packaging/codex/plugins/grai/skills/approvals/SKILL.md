@@ -5,7 +5,7 @@ description: Review pending GRAI tool approvals and change requests, show 1-clic
 
 # Review approvals and activity in GRAI
 
-GRAI protects mutating connector tool calls (`call_tool`) and privilege-expanding configuration changes (`commit_connection_draft`, `request_policy_change`) with exact-action inspection, canonical SHA-256 digest verification, and a tamper-evident hash-chained audit log. Approvals use **1-click Approve / Decline** (no PIN, TouchID, or passphrase prompt).
+GRAI protects mutating connector tool calls (`call_tool`) and privilege-expanding configuration changes (`commit_connection_draft`, `request_policy_change`) with exact-action inspection, canonical SHA-256 digest verification, and a tamper-evident hash-chained audit log. Approvals use **1-click Approve / Decline** (no PIN, TouchID, or passphrase prompt). All `DEV`, `STAGE`, and `PROD` connections run through GRAI's single unified `default` endpoint, while each approval card enforces the connection's own environment rules (`DEV`/`STAGE`/`PROD` banner, limits, masking, and required comment on `PROD` approvals).
 
 ## Handling pending approvals (`ap_...`)
 

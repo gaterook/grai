@@ -33,6 +33,33 @@ func ParseEnv(s string) Env {
 	}
 }
 
+// ParseEndpointEnv normalizes an endpoint's environment scope.
+// Empty, "all", or "unified" returns "" (GRAI's unified single endpoint serving DEV, STAGE, and PROD connections).
+func ParseEndpointEnv(s string) Env {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "all", "unified":
+		return ""
+	case "prod", "production":
+		return EnvProd
+	case "stage", "staging":
+		return EnvStage
+	case "dev", "development":
+		return EnvDev
+	default:
+		return ""
+	}
+}
+
+// IsUnified reports whether an endpoint environment scope is unified (serves DEV, STAGE, and PROD connections).
+func (e Env) IsUnified() bool {
+	switch strings.ToLower(strings.TrimSpace(string(e))) {
+	case "", "all", "unified":
+		return true
+	default:
+		return false
+	}
+}
+
 // Mode is the execution mode of a tool × connection pair on an endpoint.
 type Mode string
 

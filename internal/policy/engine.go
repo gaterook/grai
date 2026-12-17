@@ -283,8 +283,12 @@ func (e *Engine) Decide(pair PairView, cfg *gpp.ConnectionConfig, cls *gpp.Class
 	perTool := RatePerTool(sections, env)
 	limits := *view.Limits
 
-	// Step 0: Policy integrity check (connection env, then endpoint env).
-	for _, checkEnv := range []gpp.Env{env, pair.EndpointEnv} {
+	// Step 0: Policy integrity check (connection env, plus explicit endpoint env if scoped).
+	checkEnvs := []gpp.Env{env}
+	if !pair.EndpointEnv.IsUnified() {
+		checkEnvs = append(checkEnvs, pair.EndpointEnv)
+	}
+	for _, checkEnv := range checkEnvs {
 		if checkEnv != "" && !e.source.Verified(checkEnv) {
 			return Decision{
 				Outcome: OutcomeDeny, RuleID: IntegrityRule, Reason: IntegrityReason(checkEnv),
@@ -324,8 +328,11 @@ func (e *Engine) Decide(pair PairView, cfg *gpp.ConnectionConfig, cls *gpp.Class
 		}
 	}
 
-	// Step 4: Prod isolation — prod connections only on prod endpoints, and vice versa.
-	if (pair.EndpointEnv == gpp.EnvProd) != (pair.ConnectionEnv == gpp.EnvProd) {
+	// Step 4: Prod isolation — enforced only when an endpoint is explicitly scoped to a single
+	// environment (DEV/STAGE/PROD). GRAI's single unified endpoint (EndpointEnv == "" / "ALL" / "UNIFIED")
+	// serves DEV, STAGE, and PROD connections together, applying each connection's own env policy,
+	// limits, masking, tool modes, and approval badges.
+	if !pair.EndpointEnv.IsUnified() && (pair.EndpointEnv == gpp.EnvProd) != (pair.ConnectionEnv == gpp.EnvProd) {
 		return Decision{
 			Outcome: OutcomeDeny, RuleID: "core.prod-isolation",
 			Reason: "Prod connections are used only through prod endpoints.",
@@ -337,8 +344,12 @@ func (e *Engine) Decide(pair PairView, cfg *gpp.ConnectionConfig, cls *gpp.Class
 
 	// Step 5: Read-only endpoint denies any mutation and any BYPASS.
 	if pair.EndpointReadOnly && (mutation || mode == gpp.ModeBypass) {
+		ruleEnv := pair.EndpointEnv
+		if ruleEnv.IsUnified() {
+			ruleEnv = pair.ConnectionEnv
+		}
 		return Decision{
-			Outcome: OutcomeDeny, RuleID: string(pair.EndpointEnv) + ".endpoint.read-only",
+			Outcome: OutcomeDeny, RuleID: string(ruleEnv) + ".endpoint.read-only",
 			Reason: pair.EndpointSlug + " is read only: it doesn't allow Bypass or anything that changes data.",
 			View: view, Limits: limits, RatePerToken: perToken, RatePerTool: perTool, Mask: maskPol,
 		}
@@ -535,11 +546,11 @@ func factBool(facts json.RawMessage, key string) bool {
 
 // ── Tool Pair Mode Derivation (matching ToolPairs.java) ─────────────────────────────────────────
 
-// InitialMode computes the starting mode of a tool on an endpoint.
+// InitialMode computes the starting mode of a tool for a connection environment on an endpoint.
 // kind is "built-in", "plugin", or "mcp-server"; declaredBy is non-empty when unverified.
-func InitialMode(tool gpp.ToolDefinition, kind, declaredBy string, endpointEnv gpp.Env, readOnlyEndpoint bool) gpp.Mode {
+func InitialMode(tool gpp.ToolDefinition, kind, declaredBy string, connEnv gpp.Env, readOnlyEndpoint bool) gpp.Mode {
 	mode := tool.DefaultMode
-	if endpointEnv == gpp.EnvProd {
+	if connEnv == gpp.EnvProd {
 		mode = tool.ProdDefaultMode
 	}
 	if kind != "built-in" || declaredBy != "" {

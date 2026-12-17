@@ -14,6 +14,7 @@ Guide the user through checking their local GRAI daemon and onboarding repositor
    - Auto-opened file vault (`~/.grai/vault/master.key`, 0600 — **no PIN, TouchID, or master-key passphrase required**).
    - Discovered JVM connector modules (52 JVM types + native `mcp-server` = 53 types, 124 catalog cards).
    - Existing connections, active client grants, and whether an update is available (`grai update --apply`).
+   - **Single unified endpoint:** GRAI uses ONE single endpoint (`default`) for ALL connections (`DEV`, `STAGE`, and `PROD`). Never create or ask for a separate PROD endpoint — policies, tool modes, limits, masking, and approval badges are separated per connection by its name, type, and `env` (`dev`/`stage`/`prod`).
 
 ## 2. Zero-secret repository onboarding (first-try flow)
 

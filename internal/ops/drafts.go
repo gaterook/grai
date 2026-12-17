@@ -672,7 +672,7 @@ func (e *Engine) DeleteConnection(ctx context.Context, idOrName, actor string) e
 // ── Tool Pair Registration & Helpers ────────────────────────────────────────────────────────────
 
 func (e *Engine) registerConnectionToolPairs(ctx context.Context, conn store.Connection, ep store.Endpoint) (int, error) {
-	epEnv := gpp.ParseEnv(ep.Env)
+	connEnv := gpp.ParseEnv(conn.Env)
 
 	if conn.Type == "mcp-server" {
 		fields, _ := e.store.ListSecretFields(ctx, conn.ID)
@@ -699,7 +699,7 @@ func (e *Engine) registerConnectionToolPairs(ctx context.Context, conn store.Con
 			if snap.Definition == nil {
 				continue
 			}
-			mode := policy.InitialMode(*snap.Definition, "mcp-server", declaredBy, epEnv, ep.ReadOnly)
+			mode := policy.InitialMode(*snap.Definition, "mcp-server", declaredBy, connEnv, ep.ReadOnly)
 			revJSON, _ := extmcp.MarshalReviewedSnapshot(snap)
 			tp := store.ToolPair{
 				EndpointID:             ep.ID,
@@ -724,7 +724,7 @@ func (e *Engine) registerConnectionToolPairs(ctx context.Context, conn store.Con
 	}
 	count := 0
 	for _, td := range mod.ToolDefs {
-		mode := policy.InitialMode(td, "built-in", "", epEnv, ep.ReadOnly)
+		mode := policy.InitialMode(td, "built-in", "", connEnv, ep.ReadOnly)
 		prodMode := policy.InitialMode(td, "built-in", "", gpp.EnvProd, false)
 		hash, _ := gpp.DefinitionHash(td)
 		tp := store.ToolPair{

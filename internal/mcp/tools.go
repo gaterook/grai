@@ -118,10 +118,10 @@ func (s *Session) handleToolsList() map[string]any {
 		},
 		{
 			Name:        "commit_connection_draft",
-			Description: "Request human approval to save a tested connection draft into GRAI and register its tools. Returns a 1-click change-request approval handle; show approval_card(handle) once and poll approval_status(handle).",
+			Description: "Request human approval to save a tested connection draft into GRAI on the unified default endpoint (serves DEV, STAGE, and PROD) and register its tools. Returns a 1-click change-request approval handle; show approval_card(handle) once and poll approval_status(handle).",
 			InputSchema: objSchema(map[string]any{
 				"draft_id": strProp("Draft ID (dr_...)"),
-				"endpoint": strProp("Target endpoint slug (default: 'default')"),
+				"endpoint": strProp("Optional endpoint slug (default: 'default'; GRAI uses one unified endpoint for all DEV/STAGE/PROD connections)"),
 			}, "draft_id"),
 			Annotations: writeAnn(false),
 		},
@@ -147,7 +147,7 @@ func (s *Session) handleToolsList() map[string]any {
 		},
 		{
 			Name:        "find_tools",
-			Description: "Discover available connector tools across your configured GRAI connections by keyword or connection name.",
+			Description: "Discover available connector tools across your configured GRAI connections (DEV, STAGE, and PROD on the unified default endpoint) by keyword or connection name.",
 			InputSchema: objSchema(map[string]any{
 				"query":      strProp("Search terms (e.g. 'sql', 'query', 'logs', 'pods')"),
 				"connection": strProp("Optional connection name filter"),
@@ -156,7 +156,7 @@ func (s *Session) handleToolsList() map[string]any {
 		},
 		{
 			Name:        "call_read_tool",
-			Description: "Execute a read-only connector tool immediately with automatic secret masking and response size limiting. Refuses mutations or approval-mode tools (use call_tool for those).",
+			Description: "Execute a read-only connector tool immediately on any DEV, STAGE, or PROD connection (with per-connection environment limits and automatic secret/PII masking). Refuses mutations or approval-mode tools (use call_tool for those).",
 			InputSchema: objSchema(map[string]any{
 				"connection": strProp("Connection name or ID"),
 				"tool":       strProp("Tool name from find_tools (e.g. 'sql_query', 'sql_list_schemas')"),
@@ -166,7 +166,7 @@ func (s *Session) handleToolsList() map[string]any {
 		},
 		{
 			Name:        "call_tool",
-			Description: "Execute any connector tool. Read-only calls run immediately; mutating or approval-gated calls return a pending approval handle (show approval_card once and poll approval_status — NEVER repeat the call while pending).",
+			Description: "Execute any connector tool on any DEV, STAGE, or PROD connection through GRAI's unified default endpoint. Read-only calls run immediately with connection-scoped limits and masking; mutating or approval-gated calls return a pending approval handle (show approval_card once and poll approval_status — NEVER repeat the call while pending).",
 			InputSchema: objSchema(map[string]any{
 				"connection": strProp("Connection name or ID"),
 				"tool":       strProp("Tool name from find_tools"),
@@ -252,14 +252,14 @@ func (s *Session) handleToolsList() map[string]any {
 		},
 		{
 			Name:        "request_policy_change",
-			Description: "Queue a 1-click human approval change request for widening a tool mode, enabling temporary bypass, modifying policy limits, or granting access to a prod endpoint.",
+			Description: "Queue a 1-click human approval change request for widening a tool mode, enabling temporary bypass, or modifying per-connection policy limits.",
 			InputSchema: objSchema(map[string]any{
-				"change_type":         strProp("mode_weakening | bypass | policy_change | grant_prod"),
+				"change_type":         strProp("mode_weakening | bypass | policy_change"),
 				"connection":          strProp("Connection name or ID"),
 				"tool":                strProp("Tool name"),
 				"target_mode":         strProp("Requested mode (READ_ONLY, APPROVAL, BYPASS)"),
 				"temp_bypass_minutes": intProp("Duration in minutes for temporary bypass"),
-				"endpoint":            strProp("Endpoint slug (default 'default')"),
+				"endpoint":            strProp("Optional endpoint slug (default 'default')"),
 				"reason":              strProp("Clear explanation for the human reviewer"),
 			}, "change_type"),
 			Annotations: writeAnn(false),

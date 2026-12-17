@@ -67,7 +67,7 @@ func TestConformancePolicyTruthTable(t *testing.T) {
 			pair := PairView{
 				EndpointID:       "ep_1",
 				EndpointSlug:     "ep",
-				EndpointEnv:      gpp.ParseEnv(tc.EndpointEnv),
+				EndpointEnv:      gpp.ParseEndpointEnv(tc.EndpointEnv),
 				EndpointReadOnly: tc.EndpointReadOnly,
 				ConnectionID:     "cn_1",
 				ConnectionName:   "db",
