@@ -336,6 +336,7 @@ export function createTransport(win, options = {}) {
         return Promise.reject(new Error('MCP Apps tool bridge is not active in loopback mode.'));
       },
       observeSize() {},
+      reportSize() {},
       destroy() {
         if (destroyed) return;
         destroyed = true;
@@ -375,16 +376,17 @@ export function createTransport(win, options = {}) {
   };
   const notify = (method, params = {}) => send({ jsonrpc: '2.0', method, params });
 
-  const rpcRequest = (method, params, initializing = false) => new Promise((resolve, reject) => {
+  const rpcRequest = (method, params, initializing = false, reqTimeoutMs = timeoutMs) => new Promise((resolve, reject) => {
     if (destroyed || (!ready && !initializing)) {
       reject(new Error('The chat connection is unavailable. Reopen the card or use GRAI.'));
       return;
     }
+    const effectiveTimeout = Number.isFinite(reqTimeoutMs) && reqTimeoutMs > 0 ? reqTimeoutMs : timeoutMs;
     const id = ++sequence;
     const timer = win.setTimeout(() => {
       pending.delete(id);
       reject(new Error('The chat host did not respond in time. Refresh or try again.'));
-    }, timeoutMs);
+    }, effectiveTimeout);
     pending.set(id, { resolve, reject, timer, initializing });
     send({ jsonrpc: '2.0', id, method, params });
   });
@@ -440,22 +442,40 @@ export function createTransport(win, options = {}) {
     }
   };
 
+  let observedElement = null;
+
+  function emitSizeNow(element) {
+    const target = element || observedElement;
+    if (!target || destroyed || !ready) return;
+    const rect = typeof target.getBoundingClientRect === 'function'
+      ? target.getBoundingClientRect()
+      : { width: 0, height: 0 };
+    const width = Math.ceil(Math.max(rect.width || 0, target.scrollWidth || 0));
+    const height = Math.ceil(Math.max(rect.height || 0, target.scrollHeight || 0));
+    if (width <= 0 && height <= 0) return;
+    const key = `${width}:${height}`;
+    if (key !== lastSize) {
+      lastSize = key;
+      notify('ui/notifications/size-changed', { width, height });
+    }
+  }
+
+  function reportSize(element) {
+    if (element) observedElement = element;
+    win.clearTimeout(resizeTimer);
+    resizeTimer = undefined;
+    emitSizeNow(element);
+  }
+
   function observeSize(element) {
-    if (!element || typeof win.ResizeObserver !== 'function') return;
+    if (!element) return;
+    observedElement = element;
+    reportSize(element);
+    if (typeof win.ResizeObserver !== 'function') return;
     observer?.disconnect();
     observer = new win.ResizeObserver(() => {
       win.clearTimeout(resizeTimer);
-      resizeTimer = win.setTimeout(() => {
-        if (destroyed || !ready) return;
-        const rect = element.getBoundingClientRect();
-        const width = Math.ceil(rect.width);
-        const height = Math.ceil(rect.height);
-        const key = `${width}:${height}`;
-        if (key !== lastSize) {
-          lastSize = key;
-          notify('ui/notifications/size-changed', { width, height });
-        }
-      }, 50);
+      resizeTimer = win.setTimeout(() => emitSizeNow(element), 50);
     });
     observer.observe(element);
   }
@@ -486,7 +506,7 @@ export function createTransport(win, options = {}) {
   }, true).then(result => {
     if (destroyed) return;
     ready = true;
-    serverTools = isRecord(result.hostCapabilities.serverTools);
+    serverTools = isRecord(result.hostCapabilities.serverTools) || result.hostCapabilities.serverTools === true;
     if (isRecord(result.hostContext)) applyTheme(doc, result.hostContext);
     notify('ui/notifications/initialized');
     options.onReady?.({ mode: 'mcp-app', serverTools, hostContext: result.hostContext });
@@ -506,11 +526,12 @@ export function createTransport(win, options = {}) {
     setEphemeralPublicKey(jwk) { ephemeralPublicKey = isRecord(jwk) ? jwk : null; },
     theme: themeController,
     notify,
-    callTool: (name, args = {}) => rpcRequest('tools/call', { name, arguments: args }),
+    callTool: (name, args = {}, reqTimeoutMs = timeoutMs) => rpcRequest('tools/call', { name, arguments: args }, false, reqTimeoutMs),
     requestHttp() {
       return Promise.reject(new Error('Loopback HTTP is disabled in MCP Apps widget mode.'));
     },
     observeSize,
+    reportSize,
     destroy,
   };
 }

@@ -257,3 +257,28 @@ CREATE TABLE IF NOT EXISTS draft_secrets (
 	FOREIGN KEY(draft_id) REFERENCES connection_drafts(id) ON DELETE CASCADE
 );
 `
+
+const schemaV3SQL = `
+CREATE TABLE IF NOT EXISTS audit_call_details (
+	call_id          TEXT PRIMARY KEY,
+	connection_type  TEXT NOT NULL DEFAULT '',
+	connection_env   TEXT NOT NULL DEFAULT '',
+	client_name      TEXT NOT NULL DEFAULT '',
+	action_language  TEXT NOT NULL DEFAULT '',
+	action_text      TEXT NOT NULL DEFAULT '',
+	arguments_json   TEXT NOT NULL DEFAULT '',
+	result_preview   TEXT NOT NULL DEFAULT '',
+	policy_reason    TEXT NOT NULL DEFAULT '',
+	error_detail     TEXT NOT NULL DEFAULT '',
+	approval_id      TEXT NOT NULL DEFAULT '',
+	created_at_ms    INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_call_details_approval ON audit_call_details(approval_id);
+
+CREATE TABLE IF NOT EXISTS audit_setup_details (
+	change_id        TEXT PRIMARY KEY,
+	detail_json      TEXT NOT NULL DEFAULT '',
+	error_detail     TEXT NOT NULL DEFAULT ''
+);
+`

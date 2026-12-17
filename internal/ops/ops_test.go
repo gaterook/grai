@@ -796,3 +796,167 @@ func TestSingleEndpointProdAndDevCoexistence(t *testing.T) {
 		t.Fatalf("expected COMPLETED for prod mutation on default endpoint, got %s (err=%s)", doneAp.Status, doneAp.ErrorText)
 	}
 }
+
+func TestAuditCallDetailsAllowedBlockedErroredCanaryAndChainValidity(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	eng := newTestEngine(t)
+	if eng.javaPath == "" || eng.Runtime().PluginHostJar == "" {
+		t.Skip("Java 25+ or plugin-host.jar unavailable")
+	}
+
+	// Register a connection with a strong canary password so ProcessFingerprints protects it!
+	canarySecret := "CanaryAuditSecret884422!"
+	pgDraft, err := eng.CreateDraft(ctx, CreateDraftRequest{
+		Name: "canary-pg",
+		Type: "postgres",
+		Env:  "dev",
+		Config: map[string]any{
+			"connection": map[string]any{"host": "127.0.0.1", "port": 5432, "database": "canarydb"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.SetDraftSecretDirect(ctx, pgDraft.ID, "/credentials/password", []byte(canarySecret), "cli-direct"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CommitDraft(ctx, CommitDraftRequest{DraftID: pgDraft.ID, DirectHuman: true, Actor: "test"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a live SQLite connection on dev.
+	dbPath := filepath.Join(t.TempDir(), "audit-details.sqlite")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL); INSERT INTO users (id, email) VALUES (469, 'alice@example.com');`); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	sqDraft, err := eng.CreateDraft(ctx, CreateDraftRequest{
+		Name:   "audit-sqlite",
+		Type:   "sqlite",
+		Env:    "dev",
+		Config: map[string]any{"connection": map[string]any{"file": dbPath}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CommitDraft(ctx, CommitDraftRequest{DraftID: sqDraft.ID, DirectHuman: true, Actor: "test"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Allowed query (embedding the canary secret as a literal to prove audit_call_details NEVER persists raw secrets!).
+	okResp, err := eng.CallTool(ctx, ToolCallRequest{
+		ClientName:   "codex",
+		Connection:   "audit-sqlite",
+		ToolName:     "sql_query",
+		Arguments:    json.RawMessage(`{"connection":"audit-sqlite","sql":"SELECT id, email, '` + canarySecret + `' AS tok FROM users WHERE id = 469"}`),
+		ReadOnlyCall: true,
+	})
+	if err != nil || okResp.Status != "ok" {
+		t.Fatalf("allowed query failed: err=%v resp=%+v", err, okResp)
+	}
+
+	// 2. Errored query (missing table -> connector tool returns error!).
+	_, err = eng.CallTool(ctx, ToolCallRequest{
+		ClientName:   "codex",
+		Connection:   "audit-sqlite",
+		ToolName:     "sql_query",
+		Arguments:    json.RawMessage(`{"connection":"audit-sqlite","sql":"SELECT * FROM missing_audit_table_999"}`),
+		ReadOnlyCall: true,
+	})
+	if err != nil {
+		t.Fatalf("errored query returned unexpected Go err: %v", err)
+	}
+
+	// 3. Blocked call (tighten sql_execute to OFF, then call it!).
+	if _, err := eng.TightenToolMode(ctx, "default", "audit-sqlite", "sql_execute", "OFF", "test", "lock down writes"); err != nil {
+		t.Fatalf("TightenToolMode OFF: %v", err)
+	}
+	blockedResp, err := eng.CallTool(ctx, ToolCallRequest{
+		ClientName: "codex",
+		Connection: "audit-sqlite",
+		ToolName:   "sql_execute",
+		Arguments:  json.RawMessage(`{"connection":"audit-sqlite","sql":"DELETE FROM users WHERE id = 469"}`),
+	})
+	if err != nil || blockedResp.Status != "denied" {
+		t.Fatalf("expected denied for OFF tool, got err=%v resp=%+v", err, blockedResp)
+	}
+
+	// Inspect ListActivity and GetActivityDetail for every tool_call row!
+	act, err := eng.ListActivity(ctx, 50, true)
+	if err != nil {
+		t.Fatalf("ListActivity: %v", err)
+	}
+	if act.Chain == nil || !act.Chain.Valid {
+		t.Fatalf("expected valid audit chain after migration v3 and audit_call_details writes, got %+v", act.Chain)
+	}
+
+	var foundAllowed, foundBlocked, foundError bool
+	for _, entry := range act.Items {
+		if entry.Kind != "tool_call" {
+			continue
+		}
+		if entry.IconURL != "/assets/integrations/sqlite.svg" || !entry.HasDetails {
+			t.Fatalf("expected sqlite iconUrl & hasDetails on activity entry: %+v", entry)
+		}
+		det, err := eng.GetActivityDetail(ctx, entry.Kind, entry.ID)
+		if err != nil {
+			t.Fatalf("GetActivityDetail(%s, %d): %v", entry.Kind, entry.ID, err)
+		}
+		rawDet, _ := json.Marshal(det)
+		if strings.Contains(string(rawDet), canarySecret) {
+			t.Fatalf("SECURITY FAILURE: canary secret leaked into GetActivityDetail: %s", string(rawDet))
+		}
+		switch det.Outcome {
+		case "allowed":
+			foundAllowed = true
+			if !strings.Contains(det.ActionText, "FROM users WHERE id = 469") || !strings.Contains(det.ResultPreview, "alice@example.com") {
+				t.Fatalf("allowed detail missing query or result: %+v", det)
+			}
+			if !strings.Contains(det.ActionText, "‹masked›") {
+				t.Fatalf("expected canary secret masked in ActionText, got %q", det.ActionText)
+			}
+		case "denied":
+			foundBlocked = true
+			if !strings.Contains(det.ActionText, "DELETE FROM users") || det.PolicyReason == "" || det.ResultPreview != "" {
+				t.Fatalf("blocked detail missing exact query or policy reason: %+v", det)
+			}
+		case "error":
+			foundError = true
+			if !strings.Contains(det.ActionText, "missing_audit_table_999") || det.ErrorDetail == "" {
+				t.Fatalf("errored detail missing query or exact error detail: %+v", det)
+			}
+		}
+	}
+	if !foundAllowed || !foundBlocked || !foundError {
+		t.Fatalf("missing expected audit outcomes: allowed=%v blocked=%v error=%v", foundAllowed, foundBlocked, foundError)
+	}
+
+	// Verify raw SQLite table audit_call_details NEVER contains the canary secret!
+	var leakCount int
+	if err := eng.Store().DB().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM audit_call_details WHERE action_text LIKE ? OR arguments_json LIKE ? OR result_preview LIKE ? OR error_detail LIKE ?`,
+		"%"+canarySecret+"%", "%"+canarySecret+"%", "%"+canarySecret+"%", "%"+canarySecret+"%").Scan(&leakCount); err != nil {
+		t.Fatal(err)
+	}
+	if leakCount != 0 {
+		t.Fatalf("SECURITY FAILURE: canary secret stored raw in audit_call_details (%d rows)", leakCount)
+	}
+
+	// Verify schema_migrations v3 is recorded and VerifyAuditChain stays 100% valid.
+	var v3 int
+	if err := eng.Store().DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 3`).Scan(&v3); err != nil || v3 != 1 {
+		t.Fatalf("expected schema_migrations v3 recorded, got count=%d err=%v", v3, err)
+	}
+	chain, err := eng.VerifyAuditChain(ctx)
+	if err != nil || !chain.Valid {
+		t.Fatalf("expected VerifyAuditChain valid, got err=%v chain=%+v", err, chain)
+	}
+}

@@ -738,7 +738,43 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 		return ToolCallResponse{Status: "denied", RuleID: "core.integrity", Reason: "Connection failed integrity verification."}, nil
 	}
 	if !conn.Enabled {
-		return ToolCallResponse{Status: "denied", RuleID: "core.connection-disabled", Reason: fmt.Sprintf("Connection %q is disabled.", conn.Name)}, nil
+		reason := fmt.Sprintf("Connection %q is disabled.", conn.Name)
+		callID, _ := randomPrefixedID("call_")
+		argsRaw := req.Arguments
+		if len(argsRaw) == 0 || string(argsRaw) == "null" {
+			argsRaw = json.RawMessage(`{}`)
+		}
+		maskedArgs, _, _ := e.masker.TreeJSON(argsRaw, nil, mask.SecretsOnly)
+		_ = e.store.AppendToolCall(ctx, &audit.ToolCallRow{
+			CallID:         callID,
+			Phase:          "completed",
+			EndpointSlug:   ep.Slug,
+			ToolName:       strings.TrimSpace(req.ToolName),
+			ToolKey:        strings.TrimSpace(req.ToolName),
+			ConnectionName: conn.Name,
+			Env:            conn.Env,
+			Client:         grant.ID,
+			TokenLabel:     grant.ClientName,
+			ArgsMaskedJSON: maskedArgs,
+			Decision:       "denied",
+			RuleID:         "core.connection-disabled",
+			ErrorKind:      "POLICY_DENIED",
+			ErrorMessage:   reason,
+		})
+		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+		e.recordToolCallDetail(ctx, toolCallDetailInput{
+			CallID:         callID,
+			ConnectionType: conn.Type,
+			ConnectionEnv:  conn.Env,
+			ClientName:     grant.ClientName,
+			ToolName:       strings.TrimSpace(req.ToolName),
+			ArgsRaw:        argsRaw,
+			MaskedArgs:     maskedArgs,
+			PolicyReason:   formatPolicyReason("core.connection-disabled", reason, ""),
+			ErrorDetail:    reason,
+			MaskMode:       mask.SecretsOnly,
+		})
+		return ToolCallResponse{Status: "denied", RuleID: "core.connection-disabled", Reason: reason}, nil
 	}
 
 	toolName := strings.TrimSpace(req.ToolName)
@@ -758,6 +794,39 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 	// Pre-call rug-pull check for external MCP servers!
 	if conn.Type == "mcp-server" {
 		if resp, blocked := e.checkExtMCPRugPull(ctx, ep, conn, &tp, grant.ClientName); blocked {
+			if resp.Status == "denied" {
+				callID, _ := randomPrefixedID("call_")
+				maskedArgs, _, _ := e.masker.TreeJSON(argsRaw, nil, mask.SecretsOnly)
+				_ = e.store.AppendToolCall(ctx, &audit.ToolCallRow{
+					CallID:         callID,
+					Phase:          "completed",
+					EndpointSlug:   ep.Slug,
+					ToolName:       toolName,
+					ToolKey:        toolName,
+					ConnectionName: conn.Name,
+					Env:            conn.Env,
+					Client:         grant.ID,
+					TokenLabel:     grant.ClientName,
+					ArgsMaskedJSON: maskedArgs,
+					Decision:       "denied",
+					RuleID:         resp.RuleID,
+					ErrorKind:      "POLICY_DENIED",
+					ErrorMessage:   resp.Reason,
+				})
+				_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+				e.recordToolCallDetail(ctx, toolCallDetailInput{
+					CallID:         callID,
+					ConnectionType: conn.Type,
+					ConnectionEnv:  conn.Env,
+					ClientName:     grant.ClientName,
+					ToolName:       toolName,
+					ArgsRaw:        argsRaw,
+					MaskedArgs:     maskedArgs,
+					PolicyReason:   formatPolicyReason(resp.RuleID, resp.Reason, ""),
+					ErrorDetail:    resp.Reason,
+					MaskMode:       mask.SecretsOnly,
+				})
+			}
 			return resp, nil
 		}
 	}
@@ -770,17 +839,81 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 	callID, _ := randomPrefixedID("call_")
 	cls, preview, preparedState, err := e.classifyAndDescribe(ctx, conn, connCfg, pv, mod, callID, toolName, argsRaw, false)
 	if err != nil {
-		return ToolCallResponse{Status: "denied", RuleID: "core.classify-error", Reason: err.Error()}, nil
+		maskedErr := e.masker.Text(err.Error(), nil, mask.SecretsOnly).Text
+		maskedArgs, _, _ := e.masker.TreeJSON(argsRaw, nil, mask.SecretsOnly)
+		_ = e.store.AppendToolCall(ctx, &audit.ToolCallRow{
+			CallID:         callID,
+			Phase:          "completed",
+			EndpointSlug:   ep.Slug,
+			ToolName:       toolName,
+			ToolKey:        toolName,
+			ConnectionName: conn.Name,
+			Env:            conn.Env,
+			Client:         grant.ID,
+			TokenLabel:     grant.ClientName,
+			ArgsMaskedJSON: maskedArgs,
+			Decision:       "denied",
+			RuleID:         "core.classify-error",
+			ErrorKind:      "CLASSIFY_ERROR",
+			ErrorMessage:   maskedErr,
+		})
+		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+		e.recordToolCallDetail(ctx, toolCallDetailInput{
+			CallID:         callID,
+			ConnectionType: conn.Type,
+			ConnectionEnv:  conn.Env,
+			ClientName:     grant.ClientName,
+			ToolName:       toolName,
+			ArgsRaw:        argsRaw,
+			MaskedArgs:     maskedArgs,
+			PolicyReason:   formatPolicyReason("core.classify-error", maskedErr, ""),
+			ErrorDetail:    maskedErr,
+			MaskMode:       mask.SecretsOnly,
+		})
+		return ToolCallResponse{Status: "denied", RuleID: "core.classify-error", Reason: maskedErr}, nil
 	}
 
 	dec := e.policy.Decide(pv, connCfg, cls)
 
 	// If caller specifically invoked call_read_tool, refuse mutations cleanly.
 	if req.ReadOnlyCall && (cls.Kind == gpp.ClassificationMutation || dec.Outcome == policy.OutcomeApproval) {
+		reason := fmt.Sprintf("%s on %s requires approval or changes data; invoke call_tool instead of call_read_tool.", toolName, conn.Name)
+		maskedArgs, _, _ := e.masker.TreeJSON(argsRaw, nil, dec.Mask)
+		_ = e.store.AppendToolCall(ctx, &audit.ToolCallRow{
+			CallID:         callID,
+			Phase:          "completed",
+			EndpointSlug:   ep.Slug,
+			ToolName:       toolName,
+			ToolKey:        toolName,
+			ConnectionName: conn.Name,
+			Env:            conn.Env,
+			Client:         grant.ID,
+			TokenLabel:     grant.ClientName,
+			ArgsMaskedJSON: maskedArgs,
+			Classification: string(cls.Kind),
+			Decision:       "denied",
+			RuleID:         "core.read-tool-only",
+			ErrorKind:      "POLICY_DENIED",
+			ErrorMessage:   reason,
+		})
+		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+		e.recordToolCallDetail(ctx, toolCallDetailInput{
+			CallID:         callID,
+			ConnectionType: conn.Type,
+			ConnectionEnv:  conn.Env,
+			ClientName:     grant.ClientName,
+			ToolName:       toolName,
+			ArgsRaw:        argsRaw,
+			MaskedArgs:     maskedArgs,
+			Preview:        preview,
+			PolicyReason:   formatPolicyReason("core.read-tool-only", reason, ""),
+			ErrorDetail:    reason,
+			MaskMode:       dec.Mask,
+		})
 		return ToolCallResponse{
 			Status: "denied",
 			RuleID: "core.read-tool-only",
-			Reason: fmt.Sprintf("%s on %s requires approval or changes data; invoke call_tool instead of call_read_tool.", toolName, conn.Name),
+			Reason: reason,
 		}, nil
 	}
 
@@ -805,6 +938,19 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 			ErrorMessage:   dec.Reason,
 		})
 		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+		e.recordToolCallDetail(ctx, toolCallDetailInput{
+			CallID:         callID,
+			ConnectionType: conn.Type,
+			ConnectionEnv:  conn.Env,
+			ClientName:     grant.ClientName,
+			ToolName:       toolName,
+			ArgsRaw:        argsRaw,
+			MaskedArgs:     maskedArgs,
+			Preview:        preview,
+			PolicyReason:   formatPolicyReason(dec.RuleID, dec.Reason, dec.Hint),
+			ErrorDetail:    dec.Reason,
+			MaskMode:       dec.Mask,
+		})
 		return ToolCallResponse{
 			Status: "denied",
 			RuleID: dec.RuleID,
@@ -838,11 +984,34 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 				ErrorMessage:   maskedErr,
 			})
 			_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+			e.recordToolCallDetail(ctx, toolCallDetailInput{
+				CallID:         callID,
+				ConnectionType: conn.Type,
+				ConnectionEnv:  conn.Env,
+				ClientName:     grant.ClientName,
+				ToolName:       toolName,
+				ArgsRaw:        argsRaw,
+				MaskedArgs:     maskedArgs,
+				Preview:        preview,
+				PolicyReason:   dec.RuleID,
+				ErrorDetail:    maskedErr,
+				MaskMode:       dec.Mask,
+			})
 			return ToolCallResponse{Status: "error", Reason: maskedErr}, nil
 		}
 
 		resBytes := limit.Size(res)
 		trunc := res.Truncated
+		toolErrText := extractToolErrorText(res)
+		errKind := ""
+		errMsg := ""
+		if res.IsError {
+			errKind = "TOOL_ERROR"
+			errMsg = compactOneLine(toolErrText, 300)
+			if errMsg == "" {
+				errMsg = "Connector tool returned an error."
+			}
+		}
 		_ = e.store.AppendToolCall(ctx, &audit.ToolCallRow{
 			CallID:         callID,
 			Phase:          "completed",
@@ -863,8 +1032,24 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 			ResultPreview:  limit.Preview(res, 240),
 			MaskedCount:    &maskedCnt,
 			Truncated:      &trunc,
+			ErrorKind:      errKind,
+			ErrorMessage:   errMsg,
 		})
 		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+		e.recordToolCallDetail(ctx, toolCallDetailInput{
+			CallID:         callID,
+			ConnectionType: conn.Type,
+			ConnectionEnv:  conn.Env,
+			ClientName:     grant.ClientName,
+			ToolName:       toolName,
+			ArgsRaw:        argsRaw,
+			MaskedArgs:     maskedArgs,
+			Preview:        preview,
+			Result:         &res,
+			PolicyReason:   dec.RuleID,
+			ErrorDetail:    toolErrText,
+			MaskMode:       dec.Mask,
+		})
 		return ToolCallResponse{
 			Status:      "ok",
 			Result:      &res,
@@ -882,8 +1067,8 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 				preparedState = ps2
 			}
 		}
+		maskedArgs, _, _ := e.masker.TreeJSON(argsRaw, nil, dec.Mask)
 		if preview.Text == "" {
-			maskedArgs, _, _ := e.masker.TreeJSON(argsRaw, nil, dec.Mask)
 			preview = gpp.ActionPreview{
 				Kind:     "tool_call",
 				Language: "json",
@@ -917,6 +1102,23 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 			return ToolCallResponse{Status: "error", Reason: err.Error()}, nil
 		}
 		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+		policyReason := formatPolicyReason(dec.RuleID, dec.Reason, dec.Hint)
+		// Store masked action & args under BOTH callID (received row) and approval ID (resolved/completed rows).
+		for _, cid := range []string{callID, ticket.Approval.ID} {
+			e.recordToolCallDetail(ctx, toolCallDetailInput{
+				CallID:         cid,
+				ConnectionType: conn.Type,
+				ConnectionEnv:  conn.Env,
+				ClientName:     grant.ClientName,
+				ToolName:       toolName,
+				ArgsRaw:        argsRaw,
+				MaskedArgs:     maskedArgs,
+				Preview:        preview,
+				PolicyReason:   policyReason,
+				ApprovalID:     ticket.Approval.ID,
+				MaskMode:       dec.Mask,
+			})
+		}
 		card := e.BuildApprovalCard(ctx, ticket.Approval)
 		return ToolCallResponse{
 			Status:       "pending",
@@ -978,6 +1180,27 @@ func (e *Engine) DecideApproval(ctx context.Context, req DecideApprovalRequest) 
 	e.notifyApproval(decided.ID, decided.Handle)
 
 	if action == approval.DecisionDeny {
+		if decided.Kind == store.ApprovalKindToolCall {
+			declineMsg := fmt.Sprintf("Declined by %s via %s", actor, via)
+			if strings.TrimSpace(req.Comment) != "" {
+				declineMsg += ": " + strings.TrimSpace(req.Comment)
+			}
+			connType := ""
+			if c, cerr := e.store.GetConnection(ctx, decided.ConnectionID); cerr == nil {
+				connType = c.Type
+			}
+			e.recordToolCallDetail(ctx, toolCallDetailInput{
+				CallID:         decided.ID,
+				ConnectionType: connType,
+				ConnectionEnv:  decided.Env,
+				ClientName:     decided.ClientLabel,
+				ToolName:       decided.ToolName,
+				PolicyReason:   declineMsg,
+				ErrorDetail:    declineMsg,
+				ApprovalID:     decided.ID,
+				MaskMode:       mask.SecretsOnly,
+			})
+		}
 		return decided, nil
 	}
 
@@ -991,7 +1214,17 @@ func (e *Engine) DecideApproval(ctx context.Context, req DecideApprovalRequest) 
 func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval) (store.Approval, error) {
 	conn, err := e.store.GetConnection(ctx, ap.ConnectionID)
 	if err != nil {
-		failed, _ := e.approvals.Fail(ctx, ap.ID, ap.Version, "Connection was deleted: "+err.Error(), false)
+		errMsg := "Connection was deleted: " + err.Error()
+		e.recordToolCallDetail(ctx, toolCallDetailInput{
+			CallID:        ap.ID,
+			ConnectionEnv: ap.Env,
+			ClientName:    ap.ClientLabel,
+			ToolName:      ap.ToolName,
+			ErrorDetail:   errMsg,
+			ApprovalID:    ap.ID,
+			MaskMode:      mask.SecretsOnly,
+		})
+		failed, _ := e.approvals.Fail(ctx, ap.ID, ap.Version, errMsg, false)
 		e.notifyApproval(ap.ID, ap.Handle)
 		return failed, nil
 	}
@@ -1015,6 +1248,17 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 		ConfigSchema: configSchema,
 	})
 	if err != nil {
+		e.recordToolCallDetail(ctx, toolCallDetailInput{
+			CallID:         ap.ID,
+			ConnectionType: conn.Type,
+			ConnectionEnv:  conn.Env,
+			ClientName:     ap.ClientLabel,
+			ToolName:       ap.ToolName,
+			PolicyReason:   err.Error(),
+			ErrorDetail:    err.Error(),
+			ApprovalID:     ap.ID,
+			MaskMode:       mask.SecretsOnly,
+		})
 		failed, _ := e.approvals.Fail(ctx, ap.ID, ap.Version, err.Error(), false)
 		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 		e.notifyApproval(ap.ID, ap.Handle)
@@ -1041,13 +1285,42 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 		SecretFields: fields,
 	}
 
+	var preview gpp.ActionPreview
+	_ = json.Unmarshal(ap.ActionPreviewJSON, &preview)
+
 	res, _, execErr := e.executeConnectorTool(ctx, conn, connCfg, mod, ap.ClientLabel, ap.ID, ap.ToolName, callDoc.Arguments, true, ap.ID, ap.PreparedStateJSON, *verified.Decision)
 	if execErr != nil {
+		e.recordToolCallDetail(ctx, toolCallDetailInput{
+			CallID:         ap.ID,
+			ConnectionType: conn.Type,
+			ConnectionEnv:  conn.Env,
+			ClientName:     ap.ClientLabel,
+			ToolName:       ap.ToolName,
+			ArgsRaw:        callDoc.Arguments,
+			Preview:        preview,
+			ErrorDetail:    execErr.Error(),
+			ApprovalID:     ap.ID,
+			MaskMode:       verified.Decision.Mask,
+		})
 		failed, _ := e.approvals.Fail(ctx, ap.ID, ap.Version, execErr.Error(), false)
 		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 		e.notifyApproval(ap.ID, ap.Handle)
 		return failed, nil
 	}
+
+	e.recordToolCallDetail(ctx, toolCallDetailInput{
+		CallID:         ap.ID,
+		ConnectionType: conn.Type,
+		ConnectionEnv:  conn.Env,
+		ClientName:     ap.ClientLabel,
+		ToolName:       ap.ToolName,
+		ArgsRaw:        callDoc.Arguments,
+		Preview:        preview,
+		Result:         &res,
+		ErrorDetail:    extractToolErrorText(res),
+		ApprovalID:     ap.ID,
+		MaskMode:       verified.Decision.Mask,
+	})
 
 	resJSON, _ := json.Marshal(res)
 	completed, err := e.approvals.Complete(ctx, ap.ID, ap.Version, json.RawMessage(resJSON), ap.ActionSHA256)

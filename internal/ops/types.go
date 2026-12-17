@@ -238,10 +238,12 @@ type CommitDraftResult struct {
 	ApprovalCard        *ApprovalCardView  `json:"approvalCard,omitempty"`
 	ChangeRequestHandle string             `json:"changeRequestHandle,omitempty"`
 	ReviewURL           string             `json:"reviewUrl,omitempty"`
+	FallbackReviewURL   string             `json:"fallbackReviewUrl,omitempty"`
 	ApprovalsURL        string             `json:"approvalsUrl,omitempty"`
 	PendingCount        int                `json:"pendingCount,omitempty"`
 	WhatToConfirm       string             `json:"whatToConfirm,omitempty"`
 	UserInstructions    string             `json:"userInstructions,omitempty"`
+	NextStep            string             `json:"nextStep,omitempty"`
 	ToolCount           int                `json:"toolCount,omitempty"`
 }
 
@@ -344,32 +346,94 @@ type ApprovalCardView struct {
 	Request          ApprovalCardRequestView  `json:"request"`
 	Changes          []ApprovalCardChangeItem `json:"changes"`
 	CommentRequired  bool                     `json:"commentRequired"`
-	CanApprove       bool                     `json:"canApprove"`
-	CanDecline       bool                     `json:"canDecline"`
-	ReviewURL        string                   `json:"reviewUrl,omitempty"`
-	ApprovalsURL     string                   `json:"approvalsUrl,omitempty"`
-	PendingCount     int                      `json:"pendingCount,omitempty"`
-	UserInstructions string                   `json:"userInstructions,omitempty"`
-	Result           json.RawMessage          `json:"result,omitempty"`
-	ErrorText        string                   `json:"errorText,omitempty"`
+	CanApprove        bool                     `json:"canApprove"`
+	CanDecline        bool                     `json:"canDecline"`
+	ReviewURL         string                   `json:"reviewUrl,omitempty"`
+	FallbackReviewURL string                   `json:"fallbackReviewUrl,omitempty"`
+	ApprovalsURL      string                   `json:"approvalsUrl,omitempty"`
+	PendingCount      int                      `json:"pendingCount,omitempty"`
+	UserInstructions  string                   `json:"userInstructions,omitempty"`
+	Result            json.RawMessage          `json:"result,omitempty"`
+	ErrorText         string                   `json:"errorText,omitempty"`
 }
 
 // ActivityEntry is a unified activity row rendered by CLI, MCP, and Console UI.
 type ActivityEntry struct {
-	ID         int64  `json:"id"`
-	Kind       string `json:"kind"` // "tool_call" | "setup_change"
-	Timestamp  string `json:"timestamp"`
-	CreatedMs  int64  `json:"createdAt"`
-	Tool       string `json:"tool,omitempty"`
-	Event      string `json:"event,omitempty"`
-	Connection string `json:"connection,omitempty"`
-	Env        string `json:"env,omitempty"`
-	Client     string `json:"client,omitempty"`
-	Outcome    string `json:"outcome"`
-	RuleID     string `json:"ruleId,omitempty"`
-	ApprovalID string `json:"approvalId,omitempty"`
-	Hash       string `json:"hash"`
-	Detail     string `json:"detail,omitempty"`
+	ID             int64  `json:"id"`
+	Kind           string `json:"kind"` // "tool_call" | "setup_change"
+	CallID         string `json:"callId,omitempty"`
+	Timestamp      string `json:"timestamp"`
+	CreatedMs      int64  `json:"createdAt"`
+	Tool           string `json:"tool,omitempty"`
+	Event          string `json:"event,omitempty"`
+	Connection     string `json:"connection,omitempty"`
+	ConnectionType string `json:"connectionType,omitempty"`
+	ConnectionEnv  string `json:"connectionEnv,omitempty"`
+	IconURL        string `json:"iconUrl,omitempty"`
+	IconDataURI    string `json:"iconDataUri,omitempty"`
+	Env            string `json:"env,omitempty"`
+	Client         string `json:"client,omitempty"`
+	Decision       string `json:"decision,omitempty"`
+	Outcome        string `json:"outcome"`
+	RuleID         string `json:"ruleId,omitempty"`
+	ApprovalID     string `json:"approvalId,omitempty"`
+	DurationMs     *int64 `json:"durationMs,omitempty"`
+	Hash           string `json:"hash"`
+	Detail         string `json:"detail,omitempty"`
+	SummaryReason  string `json:"summaryReason,omitempty"`
+	HasDetails     bool   `json:"hasDetails"`
+}
+
+// SetupDetailView captures structured metadata for setup_change audit entries.
+type SetupDetailView struct {
+	What         string `json:"what"`
+	Subject      string `json:"subject"`
+	ChangeFrom   string `json:"changeFrom,omitempty"`
+	ChangeTo     string `json:"changeTo,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	ByActor      string `json:"byActor,omitempty"`
+	EndpointSlug string `json:"endpointSlug,omitempty"`
+	DetailsJSON  string `json:"detailsJson,omitempty"`
+}
+
+// ActivityDetail is returned by GetActivityDetail / GET /api/activity/{id} when expanding an audit row.
+type ActivityDetail struct {
+	ID             int64            `json:"id"`
+	Kind           string           `json:"kind"` // "tool_call" | "setup_change"
+	CallID         string           `json:"callId,omitempty"`
+	Phase          string           `json:"phase,omitempty"`
+	Timestamp      string           `json:"timestamp"`
+	CreatedMs      int64            `json:"createdAt"`
+	Client         string           `json:"client,omitempty"`
+	Connection     string           `json:"connection,omitempty"`
+	ConnectionType string           `json:"connectionType,omitempty"`
+	ConnectionEnv  string           `json:"connectionEnv,omitempty"`
+	IconURL        string           `json:"iconUrl,omitempty"`
+	IconDataURI    string           `json:"iconDataUri,omitempty"`
+	Tool           string           `json:"tool,omitempty"`
+	Event          string           `json:"event,omitempty"`
+	Decision       string           `json:"decision,omitempty"`
+	Outcome        string           `json:"outcome"`
+	Classification string           `json:"classification,omitempty"`
+	RuleID         string           `json:"ruleId,omitempty"`
+	ActionLanguage string           `json:"actionLanguage,omitempty"`
+	ActionText     string           `json:"actionText,omitempty"`
+	Arguments      string           `json:"arguments,omitempty"`
+	ResultPreview  string           `json:"resultPreview,omitempty"`
+	PolicyReason   string           `json:"policyReason,omitempty"`
+	ErrorKind      string           `json:"errorKind,omitempty"`
+	ErrorDetail    string           `json:"errorDetail,omitempty"`
+	ApprovalID     string           `json:"approvalId,omitempty"`
+	ApprovalStatus string           `json:"approvalStatus,omitempty"`
+	DecidedVia     string           `json:"decidedVia,omitempty"`
+	DurationMs     *int64           `json:"durationMs,omitempty"`
+	ResultBytes    *int64           `json:"resultBytes,omitempty"`
+	MaskedCount    *int             `json:"maskedCount,omitempty"`
+	Truncated      *bool            `json:"truncated,omitempty"`
+	ResultSHA256   string           `json:"resultSha256,omitempty"`
+	RowSHA256      string           `json:"rowSha256"`
+	PrevSHA256     string           `json:"prevSha256"`
+	SetupDetail    *SetupDetailView `json:"setupDetail,omitempty"`
 }
 
 // ActivityReport bundles recent activity entries and optional audit chain verification summary.

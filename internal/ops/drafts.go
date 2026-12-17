@@ -395,10 +395,12 @@ func (e *Engine) CommitDraft(ctx context.Context, req CommitDraftRequest) (Commi
 		ApprovalCard:        &card,
 		ChangeRequestHandle: ticket.Approval.ID,
 		ReviewURL:           card.ReviewURL,
+		FallbackReviewURL:   card.ReviewURL,
 		ApprovalsURL:        card.ApprovalsURL,
 		PendingCount:        card.PendingCount,
 		WhatToConfirm:       card.WhatToConfirm,
 		UserInstructions:    card.UserInstructions,
+		NextStep:            card.UserInstructions,
 	}, nil
 }
 
@@ -473,7 +475,7 @@ func (e *Engine) commitDraftDirect(ctx context.Context, d store.ConnectionDraft,
 	if isUpdate {
 		what = "update-connection"
 	}
-	_ = e.store.AppendSetupChange(ctx, &audit.SetupChangeRow{
+	scRow := &audit.SetupChangeRow{
 		What:           what,
 		Subject:        conn.Name,
 		ChangeTo:       fmt.Sprintf("%s (%s, %d tools)", conn.Type, conn.Env, toolCount),
@@ -481,8 +483,18 @@ func (e *Engine) commitDraftDirect(ctx context.Context, d store.ConnectionDraft,
 		Env:            conn.Env,
 		EndpointSlug:   ep.Slug,
 		ConnectionName: conn.Name,
-	})
+	}
+	_ = e.store.AppendSetupChange(ctx, scRow)
 	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+	e.recordSetupDetail(ctx, scRow.ID, map[string]any{
+		"action":       what,
+		"connection":   conn.Name,
+		"type":         conn.Type,
+		"env":          conn.Env,
+		"endpoint":     ep.Slug,
+		"toolCount":    toolCount,
+		"secretFields": secretFields,
+	}, "")
 	e.emitToolsChanged()
 
 	return e.summarizeConnection(conn, secretFields, toolCount, false), toolCount, nil

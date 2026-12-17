@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -196,8 +197,10 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/approvals/{id}/decide", s.apiGuard(true, s.apiDecideApproval))
 
 	mux.HandleFunc("GET /api/activity", s.apiGuard(false, s.apiActivity))
+	mux.HandleFunc("GET /api/activity/{id}", s.apiGuard(false, s.apiActivityDetail))
 	mux.HandleFunc("GET /api/audit", s.apiGuard(false, s.apiActivity))
 	mux.HandleFunc("GET /api/audit/verify", s.apiGuard(false, s.apiVerifyAudit))
+	mux.HandleFunc("GET /api/audit/{id}", s.apiGuard(false, s.apiActivityDetail))
 
 	mux.HandleFunc("GET /api/clients", s.apiGuard(false, s.apiListClients))
 	mux.HandleFunc("POST /api/clients/{id}/revoke", s.apiGuard(true, s.apiRevokeClient))
@@ -693,6 +696,32 @@ func (s *Server) apiActivity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) apiActivityDetail(w http.ResponseWriter, r *http.Request) {
+	rawID := strings.TrimSpace(r.PathValue("id"))
+	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
+	if parts := strings.SplitN(rawID, ":", 2); len(parts) == 2 {
+		if kind == "" {
+			kind = strings.TrimSpace(parts[0])
+		}
+		rawID = strings.TrimSpace(parts[1])
+	}
+	id, err := strconv.ParseInt(rawID, 10, 64)
+	if err != nil || id <= 0 {
+		writeJSONError(w, http.StatusBadRequest, "Invalid activity id.")
+		return
+	}
+	det, err := s.engine.GetActivityDetail(r.Context(), kind, id)
+	if err != nil {
+		if errors.Is(err, ops.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "Activity record not found.")
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, det)
 }
 
 func (s *Server) apiVerifyAudit(w http.ResponseWriter, r *http.Request) {

@@ -395,3 +395,188 @@ func TestIntegrationIconsAndHealthEndpoints(t *testing.T) {
 		t.Fatalf("expected live SQLite healthy, got %+v", oneDoc.Health)
 	}
 }
+
+func TestActivityDetailEndpointAllowedBlockedAndError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	eng, err := ops.Open(ops.Config{HomeDir: t.TempDir(), DisableSandbox: true})
+	if err != nil {
+		t.Fatalf("ops.Open: %v", err)
+	}
+	defer eng.Close(ctx)
+
+	if eng.Runtime().PluginHostJar == "" {
+		t.Skip("plugin-host.jar unavailable")
+	}
+
+	srv, err := New(eng)
+	if err != nil {
+		t.Fatalf("web.New: %v", err)
+	}
+	defer srv.Close(ctx)
+
+	baseURL, err := srv.EnsureStarted()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	consoleURL, err := srv.ConsoleURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := client.Get(consoleURL); err != nil {
+		t.Fatal(err)
+	} else {
+		resp.Body.Close()
+	}
+
+	// Stage a live SQLite connection.
+	dbPath := filepath.Join(t.TempDir(), "web-act.sqlite")
+	if err := os.WriteFile(dbPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d, err := eng.CreateDraft(ctx, ops.CreateDraftRequest{
+		Name:   "act-sqlite",
+		Type:   "sqlite",
+		Env:    "dev",
+		Config: map[string]any{"connection": map[string]any{"file": dbPath}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CommitDraft(ctx, ops.CommitDraftRequest{DraftID: d.ID, DirectHuman: true, Actor: "test"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Allowed query
+	if _, err := eng.CallTool(ctx, ops.ToolCallRequest{
+		ClientName:   "codex",
+		Connection:   "act-sqlite",
+		ToolName:     "sql_query",
+		Arguments:    json.RawMessage(`{"connection":"act-sqlite","sql":"SELECT 9001 AS answer"}`),
+		ReadOnlyCall: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Blocked query (OFF mode)
+	if _, err := eng.TightenToolMode(ctx, "default", "act-sqlite", "sql_execute", "OFF", "test", "block"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CallTool(ctx, ops.ToolCallRequest{
+		ClientName: "codex",
+		Connection: "act-sqlite",
+		ToolName:   "sql_execute",
+		Arguments:  json.RawMessage(`{"connection":"act-sqlite","sql":"DROP TABLE nope"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Errored query
+	if _, err := eng.CallTool(ctx, ops.ToolCallRequest{
+		ClientName:   "codex",
+		Connection:   "act-sqlite",
+		ToolName:     "sql_query",
+		Arguments:    json.RawMessage(`{"connection":"act-sqlite","sql":"SELECT * FROM missing_tbl_web"}`),
+		ReadOnlyCall: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// GET /api/activity returns enriched rows with iconUrl & summaryReason.
+	actResp, err := client.Get(baseURL + "/api/activity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	actBytes, _ := io.ReadAll(actResp.Body)
+	actResp.Body.Close()
+	if actResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/activity status %d: %s", actResp.StatusCode, string(actBytes))
+	}
+	var rep ops.ActivityReport
+	if err := json.Unmarshal(actBytes, &rep); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotAllowed, gotBlocked, gotError, gotSetup bool
+	for _, item := range rep.Items {
+		u := baseURL + "/api/activity/" + strings.TrimSpace(jsonNumber(item.ID)) + "?kind=" + item.Kind
+		detResp, err := client.Get(u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		detBytes, _ := io.ReadAll(detResp.Body)
+		detResp.Body.Close()
+		if detResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status %d: %s", u, detResp.StatusCode, string(detBytes))
+		}
+		var det ops.ActivityDetail
+		if err := json.Unmarshal(detBytes, &det); err != nil {
+			t.Fatal(err)
+		}
+		if item.Kind == "setup_change" {
+			gotSetup = true
+			if det.SetupDetail == nil || det.SetupDetail.What == "" {
+				t.Fatalf("expected setupDetail for setup_change: %+v", det)
+			}
+			continue
+		}
+		switch det.Outcome {
+		case "allowed":
+			gotAllowed = true
+			if !strings.Contains(det.ActionText, "SELECT 9001") || !strings.Contains(det.ResultPreview, "9001") {
+				t.Fatalf("unexpected allowed detail: %+v", det)
+			}
+		case "denied":
+			gotBlocked = true
+			if !strings.Contains(det.ActionText, "DROP TABLE nope") || det.PolicyReason == "" {
+				t.Fatalf("unexpected blocked detail: %+v", det)
+			}
+		case "error":
+			gotError = true
+			if !strings.Contains(det.ActionText, "missing_tbl_web") || det.ErrorDetail == "" {
+				t.Fatalf("unexpected errored detail: %+v", det)
+			}
+		}
+	}
+	if !gotAllowed || !gotBlocked || !gotError || !gotSetup {
+		t.Fatalf("missing expected /api/activity/{id} results: allowed=%v blocked=%v error=%v setup=%v", gotAllowed, gotBlocked, gotError, gotSetup)
+	}
+
+	// Verify /api/audit/verify STILL resolves cleanly (not shadowed by /api/audit/{id}).
+	verResp, err := client.Get(baseURL + "/api/audit/verify")
+	if err != nil {
+		t.Fatal(err)
+	}
+	verBytes, _ := io.ReadAll(verResp.Body)
+	verResp.Body.Close()
+	if verResp.StatusCode != http.StatusOK || !strings.Contains(string(verBytes), `"valid":true`) {
+		t.Fatalf("GET /api/audit/verify failed: status=%d body=%s", verResp.StatusCode, string(verBytes))
+	}
+
+	// Unknown ID -> 404, invalid ID -> 400.
+	if r404, err := client.Get(baseURL + "/api/activity/999999?kind=tool_call"); err != nil {
+		t.Fatal(err)
+	} else {
+		r404.Body.Close()
+		if r404.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 for unknown activity id, got %d", r404.StatusCode)
+		}
+	}
+	if r400, err := client.Get(baseURL + "/api/activity/not-a-number"); err != nil {
+		t.Fatal(err)
+	} else {
+		r400.Body.Close()
+		if r400.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid activity id, got %d", r400.StatusCode)
+		}
+	}
+}
+
+func jsonNumber(n int64) string {
+	b, _ := json.Marshal(n)
+	return string(b)
+}

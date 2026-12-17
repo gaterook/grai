@@ -427,3 +427,166 @@ func TestMCPSingleEndpointProdAndDevFlow(t *testing.T) {
 		t.Fatalf("ServeSession returned error: %v", err)
 	}
 }
+
+func TestMCPInlineApprovalCardPrimaryInstructionsAndActivityDetail(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	eng, err := ops.Open(ops.Config{HomeDir: t.TempDir(), DisableSandbox: true})
+	if err != nil {
+		t.Fatalf("ops.Open: %v", err)
+	}
+	defer eng.Close(ctx)
+	eng.SetWebURLFunc(func(ticketID string) (string, error) {
+		return "http://127.0.0.1:41999/t/" + ticketID, nil
+	})
+	eng.SetApprovalsURLFunc(func() (string, error) {
+		return "http://127.0.0.1:41999/approvals?token=tok", nil
+	})
+
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- ServeSession(ctx, eng, nil, c2sR, s2cW, SessionOptions{
+			ClientName:   "codex",
+			EndpointSlug: "default",
+		})
+	}()
+
+	reader := bufio.NewReader(s2cR)
+	rpc := func(id int, method string, params any) map[string]any {
+		t.Helper()
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+		if _, err := c2sW.Write(append(b, '\n')); err != nil {
+			t.Fatalf("write %s: %v", method, err)
+		}
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			t.Fatalf("read %s: %v", method, err)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(line, &resp); err != nil {
+			t.Fatalf("decode %s: %v", method, err)
+		}
+		if resp["error"] != nil {
+			t.Fatalf("rpc error on %s: %v", method, resp["error"])
+		}
+		return resp["result"].(map[string]any)
+	}
+
+	// 1. Initialize instructions prioritize inline approval_card and forbid shelling out to grai mcp.
+	initRes := rpc(1, "initialize", map[string]any{
+		"protocolVersion": "2026-07-28",
+		"clientInfo":      map[string]any{"name": "codex", "version": "1.0.0"},
+		"capabilities": map[string]any{
+			"extensions": map[string]any{UIExtensionKey: map[string]any{}},
+		},
+	})
+	instr, _ := initRes["instructions"].(string)
+	if !strings.Contains(instr, "INLINE APPROVAL CARD IS ALWAYS PRIMARY") || !strings.Contains(instr, "NEVER shell out to 'grai mcp'") {
+		t.Fatalf("expected inline approval & no-shell-out instructions, got %q", instr)
+	}
+
+	// 2. Stage & commit a dev SQLite connection directly for live call_tool approval test.
+	dbPath := filepath.Join(t.TempDir(), "inline.sqlite")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL); INSERT INTO users (id, email) VALUES (469, 'user_469@example.com');`); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	d, err := eng.CreateDraft(ctx, ops.CreateDraftRequest{
+		Name:   "pb-sqlite-dev",
+		Type:   "sqlite",
+		Env:    "dev",
+		Config: map[string]any{"connection": map[string]any{"file": dbPath}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CommitDraft(ctx, ops.CommitDraftRequest{DraftID: d.ID, DirectHuman: true, Actor: "test"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if eng.Runtime().PluginHostJar != "" {
+		// 3. Mutating call_tool returns pending_approval instructing IMMEDIATE inline approval_card(handle)!
+		mutSC := rpc(2, "tools/call", map[string]any{
+			"name": "call_tool",
+			"arguments": map[string]any{
+				"connection": "pb-sqlite-dev",
+				"tool":       "sql_execute",
+				"arguments": map[string]any{
+					"connection": "pb-sqlite-dev",
+					"sql":        "UPDATE users SET email = 'user_469_UPD@example.com' WHERE id = 469",
+				},
+			},
+		})["structuredContent"].(map[string]any)
+
+		handle, _ := mutSC["handle"].(string)
+		userInstr, _ := mutSC["userInstructions"].(string)
+		nextStep, _ := mutSC["nextStep"].(string)
+		if !strings.Contains(userInstr, `IMMEDIATELY call the MCP tool approval_card(handle: "`+handle+`") ONCE right now`) {
+			t.Fatalf("expected immediate inline approval_card instruction in userInstructions, got %q", userInstr)
+		}
+		if nextStep != userInstr || mutSC["fallbackReviewUrl"] == "" || mutSC["supportsInlineUi"] != true {
+			t.Fatalf("unexpected inline approval metadata: %+v", mutSC)
+		}
+
+		// 4. approval_card -> approval_card_action(approve) -> approval_status end-to-end!
+		cardSC := rpc(3, "tools/call", map[string]any{
+			"name":      "approval_card",
+			"arguments": map[string]any{"handle": handle},
+		})["structuredContent"].(map[string]any)
+		digest, _ := cardSC["digest"].(string)
+		if cardSC["fallbackReviewUrl"] == "" || !strings.Contains(cardSC["request"].(map[string]any)["text"].(string), "UPDATE users SET email") {
+			t.Fatalf("unexpected approval_card payload: %+v", cardSC)
+		}
+
+		doneSC := rpc(4, "tools/call", map[string]any{
+			"name": "approval_card_action",
+			"arguments": map[string]any{
+				"handle": handle,
+				"action": "approve",
+				"digest": digest[:12],
+			},
+		})["structuredContent"].(map[string]any)
+		if doneSC["status"] != "completed" {
+			t.Fatalf("expected completed after approval_card_action approve, got %+v", doneSC)
+		}
+
+		// 5. Verify list_activity + app-only activity_detail return exact query & iconDataUri!
+		actSC := rpc(5, "tools/call", map[string]any{
+			"name":      "list_activity",
+			"arguments": map[string]any{"limit": 10, "verify_chain": true},
+		})["structuredContent"].(map[string]any)
+		items := actSC["items"].([]any)
+		var toolCallID float64
+		for _, it := range items {
+			m := it.(map[string]any)
+			if m["kind"] == "tool_call" {
+				toolCallID = m["id"].(float64)
+				break
+			}
+		}
+		if toolCallID == 0 {
+			t.Fatalf("expected at least one tool_call in list_activity: %+v", actSC)
+		}
+		detSC := rpc(6, "tools/call", map[string]any{
+			"name":      "activity_detail",
+			"arguments": map[string]any{"id": int(toolCallID), "kind": "tool_call"},
+		})["structuredContent"].(map[string]any)
+		if !strings.Contains(detSC["actionText"].(string), "UPDATE users SET email") || !strings.HasPrefix(detSC["iconDataUri"].(string), "data:image/") {
+			t.Fatalf("unexpected activity_detail response: %+v", detSC)
+		}
+	}
+
+	_ = c2sW.Close()
+	if err := <-errCh; err != nil {
+		t.Fatalf("ServeSession returned error: %v", err)
+	}
+}

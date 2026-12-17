@@ -52,20 +52,17 @@ Zero-secret repository onboarding (when the user asks to analyze a repo and add 
 5. Call test_connection_draft(draft_id) to verify reachability and permissions.
 6. Call commit_connection_draft(draft_id) — this creates a 1-click approval card for the human user. Show approval_card(handle) once and poll approval_status(handle, waitSeconds).
 
-Using connector tools & approvals:
+Using connector tools & INLINE chat approvals:
 - Call find_tools(query, connection) to discover available connector tools.
 - Call call_read_tool(connection, tool, arguments) for read-only calls, and call_tool(connection, tool, arguments) for any tool (mutating calls return a pending approval handle).
-- When any call returns a pending approval handle: call approval_card(handle) ONCE with the canonical ap_... handle, present a clear Action Required confirmation block (following the presentation rule below), then poll approval_status(handle, waitSeconds).
-- NEVER repeat a mutating tool call while an approval is pending or running. Approvals work with 1-click Approve/Decline (no PIN or password required).
-
-Mandatory presentation rule whenever 1+ approvals are pending:
-- NEVER bury confirmation links inside compact inline word lists like "DEV — MySQL · MongoDB · Redis · OpenSearch".
-- ALWAYS render a prominent **Action Required / Требуется подтверждение** section (in the user's language) containing:
-  1. A bold callout telling the user explicitly to **open the link below and click Approve** (or click **Approve** in the inline card).
-  2. When multiple approvals are pending, put the single unified queue link FIRST:
-     👉 [Open GRAI Approvals Queue & Confirm All (N pending)](<approvalsUrl>)
-  3. A clear bulleted list where every pending item states WHAT is being confirmed (connection name, connector type, DEV/PROD environment, target host:port or action, and expiry time) plus an explicit action link:
-     → [Open & Confirm <name>](<reviewUrl>)`
+- NEVER shell out to 'grai mcp' via bash, python, or subprocess — ALWAYS invoke GRAI MCP tools directly over this MCP session (the 'grai mcp' shim reconnects automatically if the daemon restarts).
+- INLINE APPROVAL CARD IS ALWAYS PRIMARY: whenever call_tool, commit_connection_draft, or request_policy_change returns status "pending_approval" with a handle (ap_...):
+  1. IMMEDIATELY call the MCP tool approval_card(handle: "<ap_...>") ONCE right now so the user sees the interactive Approve/Decline confirmation card INLINE IN CHAT with the exact action, SHA-256 digest, and Approve/Decline buttons.
+  2. Do NOT send the user to an external browser link instead of calling approval_card(handle).
+  3. After calling approval_card(handle), poll approval_status(handle, wait_seconds: 15) until decided.
+  4. NEVER repeat a mutating tool call while an approval is pending or running. Approvals work with 1-click Approve/Decline directly inside the chat widget (no PIN or password required).
+- Browser links (fallbackReviewUrl / reviewUrl / approvalsUrl) are FALLBACK ONLY for non-widget CLI hosts (e.g. terminal-only Claude Code CLI / Codex CLI) or when reviewing many batch setup approvals together:
+  - Only when inline widgets are unavailable or multiple batch setup approvals are pending, provide a clear Action Required section with the unified queue link (👉 [Open GRAI Approvals Queue & Confirm All (N pending)](<approvalsUrl>)) or single fallback link (→ [Open & Confirm <name>](<reviewUrl>)) — never bury links inside terse word lists.`
 
 // SessionOptions configures a single MCP client connection inside grai daemon.
 type SessionOptions struct {
@@ -442,7 +439,7 @@ func (s *Session) handlePromptsGet(params json.RawMessage) (any, *rpcError) {
    - Run the exact CLI command returned in secretHints[].cliTemplate (for example: grai secret import --draft <draft_id> --from-file <abs-path> --dotenv DATABASE_URL --parse-dsn), OR
    - Call open_connection_import to let the user enter credentials via the encrypted WebCrypto widget / loopback page.
 5. Call test_connection_draft(draft_id) to confirm connectivity and permissions.
-6. Call commit_connection_draft(draft_id) and display approval_card(handle) once using the canonical ap_... handle. Present an unmistakable **Action Required** confirmation section: do NOT hide links in compact word lists — if multiple approvals are pending, put "👉 [Open GRAI Approvals Queue & Confirm All (N pending)](<approvalsUrl>)" first, followed by a bullet per item stating name, type, DEV/PROD, target host:port, expiry, and "→ [Open & Confirm <name>](<reviewUrl>)". Then poll approval_status(handle).`, repoPath, repoPath)
+6. Call commit_connection_draft(draft_id) and IMMEDIATELY call approval_card(handle) ONCE using the canonical ap_... handle so the user sees the interactive Approve/Decline card INLINE IN CHAT (NEVER run grai mcp through bash/python and do NOT replace approval_card with an external browser link). Poll approval_status(handle, wait_seconds=15). Only as a secondary fallback on non-widget CLI hosts or when confirming multiple pending setup approvals at once, include "👉 [Open GRAI Approvals Queue & Confirm All (N pending)](<approvalsUrl>)" and per-item "→ [Open & Confirm <name>](<reviewUrl>)" links.`, repoPath, repoPath)
 		return map[string]any{
 			"description": "Zero-secret repository connector onboarding in GRAI",
 			"messages": []map[string]any{
@@ -461,7 +458,7 @@ func (s *Session) handlePromptsGet(params json.RawMessage) (any, *rpcError) {
 					"role": "user",
 					"content": map[string]any{
 						"type": "text",
-						"text": "Call list_approvals(status='PENDING') and verify_audit_chain(). If any approvals are pending, show approval_card(handle) once and present a clear Action Required section with the unified queue link (`👉 [Open GRAI Approvals Queue & Confirm All (N pending)](<approvalsUrl>)`) plus one bullet per pending item clearly stating what is being confirmed and its `→ [Open & Confirm <name>](<reviewUrl>)` link.",
+						"text": "Call list_approvals(status='PENDING') and verify_audit_chain(). If any approvals are pending, IMMEDIATELY call approval_card(handle) ONCE for the pending ap_... handle so the user can review and click Approve or Decline INLINE IN CHAT (do NOT replace approval_card with an external browser link; never run grai mcp via shell/python). Include `approvalsUrl` / `reviewUrl` only as a secondary fallback on CLI-only hosts or for multi-item batch confirmation.",
 					},
 				},
 			},

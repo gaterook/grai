@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -942,7 +941,7 @@ func (e *Engine) BuildApprovalCard(ctx context.Context, a store.Approval) Approv
 	whatToConfirm := formatWhatToConfirm(a, preview, changeType, toolLabel, connLabel, envStr)
 	userInstructions := ""
 	if a.Status == store.ApprovalStatusPending {
-		userInstructions = FormatApprovalUserInstructions(whatToConfirm, reviewURL, approvalsURL, pendingCount)
+		userInstructions = FormatInlineApprovalInstructions(a.ID, whatToConfirm, reviewURL, approvalsURL, pendingCount)
 	}
 
 	return ApprovalCardView{
@@ -975,35 +974,51 @@ func (e *Engine) BuildApprovalCard(ctx context.Context, a store.Approval) Approv
 			HiddenChars: insp.HiddenChars,
 			Confusables: insp.Confusables,
 		},
-		Changes:          changes,
-		CommentRequired:  a.CommentPolicy == "required",
-		CanApprove:       a.Status == store.ApprovalStatusPending,
-		CanDecline:       a.Status == store.ApprovalStatusPending,
-		ReviewURL:        reviewURL,
-		ApprovalsURL:     approvalsURL,
-		PendingCount:     pendingCount,
-		UserInstructions: userInstructions,
-		Result:           a.ResultJSON,
-		ErrorText:        a.ErrorText,
+		Changes:           changes,
+		CommentRequired:   a.CommentPolicy == "required",
+		CanApprove:        a.Status == store.ApprovalStatusPending,
+		CanDecline:        a.Status == store.ApprovalStatusPending,
+		ReviewURL:         reviewURL,
+		FallbackReviewURL: reviewURL,
+		ApprovalsURL:      approvalsURL,
+		PendingCount:      pendingCount,
+		UserInstructions:  userInstructions,
+		Result:            a.ResultJSON,
+		ErrorText:         a.ErrorText,
 	}
 }
 
-// FormatApprovalUserInstructions builds explicit presentation guidance for AI hosts
-// whenever one or more human approvals are pending in GRAI.
-func FormatApprovalUserInstructions(whatToConfirm, reviewURL, approvalsURL string, pendingCount int) string {
+// FormatInlineApprovalInstructions returns unmistakable widget-first confirmation guidance
+// instructing AI hosts to immediately invoke approval_card(handle) INLINE IN CHAT, keeping
+// loopback browser URLs strictly as secondary fallbacks for non-widget CLI hosts or batch setup.
+func FormatInlineApprovalInstructions(handle, whatToConfirm, reviewURL, approvalsURL string, pendingCount int) string {
+	h := strings.TrimSpace(handle)
+	if h == "" {
+		h = "<ap_...>"
+	}
 	var b strings.Builder
-	b.WriteString("ACTION REQUIRED — Tell the user clearly that they must open the confirmation link and click Approve (or click Approve in the inline card). ")
-	b.WriteString("Do NOT bury approval links inside a compact word list like 'MySQL · MongoDB · Redis'. ")
+	fmt.Fprintf(&b, `IMMEDIATELY call the MCP tool approval_card(handle: %q) ONCE right now so the user sees the interactive Approve/Decline confirmation card INLINE IN CHAT with the exact action. Do NOT ask the user to click an external browser link instead of showing approval_card. NEVER run grai mcp through shell/python — always call GRAI MCP tools directly. After showing approval_card, poll approval_status(handle) until decided.`, h)
+	if strings.TrimSpace(whatToConfirm) != "" {
+		fmt.Fprintf(&b, " Action to confirm: %s.", strings.TrimSpace(whatToConfirm))
+	}
 	if pendingCount > 1 && approvalsURL != "" {
-		fmt.Fprintf(&b, "There are %d pending confirmations: put the single unified queue link FIRST as `👉 [Open GRAI Approvals Queue & Confirm All (%d pending)](%s)`, then list each item on its own bullet with what is being confirmed (name, type, DEV/PROD, target, expiry) and an explicit `→ [Open & Confirm <name>](<reviewUrl>)` link.", pendingCount, pendingCount, approvalsURL)
+		fmt.Fprintf(&b, " Fallback ONLY for non-widget CLI hosts or batch setup (%d pending): unified queue %s", pendingCount, approvalsURL)
+		if reviewURL != "" {
+			fmt.Fprintf(&b, " (single request: %s)", reviewURL)
+		}
+		b.WriteByte('.')
 	} else if reviewURL != "" {
-		fmt.Fprintf(&b, "Show what is being confirmed (%s) and provide an explicit link: `👉 [Open & Confirm in GRAI](%s)` instructing the user to click Approve.", whatToConfirm, reviewURL)
+		fmt.Fprintf(&b, " Fallback ONLY if this host cannot render inline MCP widgets (CLI-only): %s.", reviewURL)
 	} else if approvalsURL != "" {
-		fmt.Fprintf(&b, "Show what is being confirmed (%s) and provide an explicit link: `👉 [Open GRAI Approvals Queue](%s)` instructing the user to click Approve.", whatToConfirm, approvalsURL)
-	} else {
-		fmt.Fprintf(&b, "Show what is being confirmed (%s) and call approval_card(handle) once with the canonical ap_... handle.", whatToConfirm)
+		fmt.Fprintf(&b, " Fallback ONLY if this host cannot render inline MCP widgets (CLI-only): %s.", approvalsURL)
 	}
 	return b.String()
+}
+
+// FormatApprovalUserInstructions builds explicit confirmation guidance for AI hosts
+// whenever one or more human approvals are pending in GRAI.
+func FormatApprovalUserInstructions(whatToConfirm, reviewURL, approvalsURL string, pendingCount int) string {
+	return FormatInlineApprovalInstructions("", whatToConfirm, reviewURL, approvalsURL, pendingCount)
 }
 
 func formatWhatToConfirm(a store.Approval, preview gpp.ActionPreview, changeType, toolLabel, connLabel, envStr string) string {
@@ -1018,81 +1033,6 @@ func formatWhatToConfirm(a store.Approval, preview gpp.ActionPreview, changeType
 		return fmt.Sprintf("Approve %s on %s (%s)", changeType, connLabel, envUpper)
 	}
 	return fmt.Sprintf("Execute %s on %s (%s)", toolLabel, connLabel, envUpper)
-}
-
-func (e *Engine) ListActivity(ctx context.Context, limit int, includeVerify bool) (ActivityReport, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 100
-	}
-	calls, err := e.store.ListToolCalls(ctx, 0)
-	if err != nil {
-		return ActivityReport{}, err
-	}
-	changes, err := e.store.ListSetupChanges(ctx, 0)
-	if err != nil {
-		return ActivityReport{}, err
-	}
-
-	items := make([]ActivityEntry, 0, len(calls)+len(changes))
-	for _, r := range calls {
-		outcome := r.Decision
-		if r.ErrorKind != "" {
-			outcome = "error"
-		}
-		if outcome == "" {
-			outcome = r.Phase
-		}
-		items = append(items, ActivityEntry{
-			ID:         r.ID,
-			Kind:       "tool_call",
-			Timestamp:  time.UnixMilli(r.CreatedAtMs).UTC().Format(time.RFC3339),
-			CreatedMs:  r.CreatedAtMs,
-			Tool:       r.ToolName,
-			Connection: r.ConnectionName,
-			Env:        r.Env,
-			Client:     r.TokenLabel,
-			Outcome:    outcome,
-			RuleID:     r.RuleID,
-			ApprovalID: r.ApprovalID,
-			Hash:       r.RowSHA256,
-			Detail:     r.ErrorMessage,
-		})
-	}
-	for _, r := range changes {
-		items = append(items, ActivityEntry{
-			ID:         r.ID,
-			Kind:       "setup_change",
-			Timestamp:  time.UnixMilli(r.CreatedAtMs).UTC().Format(time.RFC3339),
-			CreatedMs:  r.CreatedAtMs,
-			Event:      r.What,
-			Connection: r.ConnectionName,
-			Env:        r.Env,
-			Client:     r.ByActor,
-			Outcome:    r.ChangeTo,
-			Hash:       r.RowSHA256,
-			Detail:     r.Reason,
-		})
-	}
-
-	// Newest first.
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].CreatedMs != items[j].CreatedMs {
-			return items[i].CreatedMs > items[j].CreatedMs
-		}
-		return items[i].ID > items[j].ID
-	})
-	if len(items) > limit {
-		items = items[:limit]
-	}
-
-	rep := ActivityReport{Items: items}
-	if includeVerify {
-		chain, err := e.VerifyAuditChain(ctx)
-		if err == nil {
-			rep.Chain = &chain
-		}
-	}
-	return rep, nil
 }
 
 func (e *Engine) VerifyAuditChain(ctx context.Context) (AuditChainUI, error) {
@@ -1200,6 +1140,11 @@ func (e *Engine) ConsoleSnapshot(ctx context.Context) (ConsoleSnapshot, error) {
 	act, err := e.ListActivity(ctx, 100, true)
 	if err != nil {
 		return ConsoleSnapshot{}, err
+	}
+	for i := range act.Items {
+		if act.Items[i].IconDataURI == "" && act.Items[i].ConnectionType != "" {
+			act.Items[i].IconDataURI = ui.IconDataURI(act.Items[i].ConnectionType, "")
+		}
 	}
 	clients, err := e.ListClients(ctx)
 	if err != nil {

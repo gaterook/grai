@@ -8,7 +8,7 @@
   <style>{{KIT_CSS}}</style>
 </head>
 <body>
-  <div class="grai-shell">
+  <div class="grai-shell" id="approval-shell">
     <nav class="grai-queue-bar" id="queue-bar" aria-label="Pending confirmations" hidden>
       <div class="grai-queue-bar__header">
         <p class="grai-queue-bar__title" id="queue-title">Pending confirmations</p>
@@ -89,6 +89,35 @@
             <ul class="grai-changes-list" id="change-items"></ul>
           </section>
 
+          <section class="gw-stack gw-stack--sm" aria-labelledby="request-label">
+            <div class="grai-row grai-row--between">
+              <h2 class="grai-section-title" id="request-label">Exact action</h2>
+              <button class="gw-btn gw-btn--ghost gw-btn--sm" id="arguments-toggle" type="button" aria-expanded="true" aria-controls="request-arguments">
+                Hide action
+              </button>
+            </div>
+            <div class="gw-stack gw-stack--sm" id="request-arguments">
+              <div class="gw-code-block gw-code-block--wrap gw-code-block--scroll">
+                <div class="gw-code-block__header">
+                  <span class="gw-code-block__lang" id="request-language"></span>
+                </div>
+                <div class="gw-code-block__body" tabindex="0" role="region" aria-label="Exact action preview">
+                  <pre class="gw-code-block__pre"><code id="request-text"></code></pre>
+                </div>
+              </div>
+              <p class="gw-text-small grai-muted" id="request-truncated" hidden>Preview shortened to fit card budget. Check the canonical SHA-256 digest before approving.</p>
+            </div>
+          </section>
+
+          <section class="gw-stack gw-stack--sm" id="execution-result-section" hidden aria-labelledby="execution-result-label">
+            <h2 class="grai-section-title" id="execution-result-label">Result (masked)</h2>
+            <div class="gw-code-block gw-code-block--wrap gw-code-block--scroll">
+              <div class="gw-code-block__body" tabindex="0" role="region" aria-label="Execution result summary">
+                <pre class="gw-code-block__pre"><code id="execution-result-text"></code></pre>
+              </div>
+            </div>
+          </section>
+
           <dl class="gw-kv gw-kv--dense">
             <div class="gw-kv__row" id="change-type-row" hidden>
               <dt class="gw-kv__key">Change</dt>
@@ -126,26 +155,6 @@
               <dd class="gw-kv__value gw-tabular" id="request-expiry" role="timer" aria-live="off"></dd>
             </div>
           </dl>
-
-          <section class="gw-stack gw-stack--sm" aria-labelledby="request-label">
-            <div class="grai-row grai-row--between">
-              <h2 class="grai-section-title" id="request-label">Exact action</h2>
-              <button class="gw-btn gw-btn--ghost gw-btn--sm" id="arguments-toggle" type="button" aria-expanded="true" aria-controls="request-arguments">
-                Hide action
-              </button>
-            </div>
-            <div class="gw-stack gw-stack--sm" id="request-arguments">
-              <div class="gw-code-block gw-code-block--wrap gw-code-block--scroll">
-                <div class="gw-code-block__header">
-                  <span class="gw-code-block__lang" id="request-language"></span>
-                </div>
-                <div class="gw-code-block__body" tabindex="0" role="region" aria-label="Exact action preview">
-                  <pre class="gw-code-block__pre"><code id="request-text"></code></pre>
-                </div>
-              </div>
-              <p class="gw-text-small grai-muted" id="request-truncated" hidden>Preview shortened to fit card budget. Check the canonical SHA-256 digest before approving.</p>
-            </div>
-          </section>
 
           <div class="grai-browser-links" id="external-links-bar" hidden>
             <span class="grai-muted" id="external-links-label">Need a larger view or multiple pending requests?</span>

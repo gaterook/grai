@@ -47,6 +47,8 @@ export function mountConsole(win, options = {}) {
   let statusInfo = null;
   let checkingAll = false;
   const checkingIds = new Set();
+  const expandedActivity = new Set();
+  const activityDetails = new Map();
   let autoHealthTriggered = false;
   let destroyed = false;
 
@@ -339,13 +341,479 @@ export function mountConsole(win, options = {}) {
     }
   };
 
+  const activityKeyFor = (entry, idx) => {
+    const kind = entry.kind || 'tool_call';
+    if (entry.id !== undefined && entry.id !== null && String(entry.id) !== '') {
+      return `${kind}:${entry.id}`;
+    }
+    return `${kind}:idx:${idx}:${entry.hash || entry.timestamp || ''}`;
+  };
+
+  const fallbackDetailFromEntry = entry => ({
+    id: entry.id ?? 0,
+    kind: entry.kind || 'tool_call',
+    callId: entry.callId || '',
+    timestamp: entry.timestamp || '',
+    client: entry.client || '',
+    connection: entry.connection || '',
+    connectionType: entry.connectionType || '',
+    connectionEnv: entry.connectionEnv || entry.env || '',
+    iconUrl: entry.iconUrl || '',
+    iconDataUri: entry.iconDataUri || '',
+    tool: entry.tool || '',
+    event: entry.event || '',
+    decision: entry.decision || '',
+    outcome: entry.outcome || '',
+    ruleId: entry.ruleId || '',
+    approvalId: entry.approvalId || '',
+    durationMs: entry.durationMs,
+    policyReason: ['denied', 'blocked'].includes(String(entry.outcome || '').toLowerCase())
+      ? (entry.summaryReason || entry.detail || '')
+      : '',
+    errorDetail: ['error', 'failed', 'rejected'].includes(String(entry.outcome || '').toLowerCase())
+      ? (entry.detail || entry.summaryReason || '')
+      : '',
+    rowSha256: entry.hash || '',
+  });
+
+  const loadActivityDetail = async (entry, rowKey, force = false) => {
+    const existing = activityDetails.get(rowKey);
+    if (!force && existing && (existing.loading || existing.data)) return;
+
+    if (isRecord(entry.detailData)) {
+      activityDetails.set(rowKey, { loading: false, data: entry.detailData, error: '' });
+      renderActivity();
+      return;
+    }
+
+    const numericId = Number(entry.id);
+    if (!Number.isInteger(numericId) || numericId <= 0 || !transport.hasServerTools() || !canFetchLoopback()) {
+      activityDetails.set(rowKey, { loading: false, data: fallbackDetailFromEntry(entry), error: '' });
+      renderActivity();
+      return;
+    }
+
+    activityDetails.set(rowKey, { loading: true, data: null, error: '' });
+    renderActivity();
+    try {
+      const kind = entry.kind || 'tool_call';
+      const data = transport.mode === 'loopback'
+        ? await transport.requestHttp('GET', `/api/activity/${encodeURIComponent(numericId)}?kind=${encodeURIComponent(kind)}`)
+        : unwrap(await transport.callTool('activity_detail', { id: numericId, kind }));
+      if (destroyed) return;
+      activityDetails.set(rowKey, { loading: false, data: isRecord(data) ? data : fallbackDetailFromEntry(entry), error: '' });
+    } catch (err) {
+      if (destroyed) return;
+      activityDetails.set(rowKey, { loading: false, data: null, error: err?.message || 'Could not load activity details.' });
+    }
+    renderActivity();
+    transport.reportSize?.(byId('grai-console'));
+  };
+
+  const toggleActivityRow = (entry, rowKey) => {
+    if (expandedActivity.has(rowKey)) {
+      expandedActivity.delete(rowKey);
+      renderActivity();
+      transport.reportSize?.(byId('grai-console'));
+      return;
+    }
+    expandedActivity.add(rowKey);
+    void loadActivityDetail(entry, rowKey);
+  };
+
+  const buildActivityDetailDrawer = (entry, rowKey) => {
+    const detailTr = doc.createElement('tr');
+    detailTr.className = 'grai-activity-detail-row';
+    detailTr.setAttribute('data-activity-detail-for', rowKey);
+    const td = doc.createElement('td');
+    td.setAttribute('colspan', '6');
+
+    const drawer = doc.createElement('div');
+    drawer.className = 'grai-activity-drawer gw-stack gw-stack--sm';
+
+    const state = activityDetails.get(rowKey);
+    if (!state || state.loading) {
+      const loadingP = doc.createElement('p');
+      loadingP.className = 'grai-muted';
+      loadingP.textContent = 'Loading audit details…';
+      drawer.appendChild(loadingP);
+      td.appendChild(drawer);
+      detailTr.appendChild(td);
+      return detailTr;
+    }
+
+    if (state.error) {
+      const errWrap = doc.createElement('div');
+      errWrap.className = 'grai-detail-banner grai-detail-banner--danger';
+      const errTop = doc.createElement('div');
+      errTop.className = 'grai-row grai-row--between';
+      const errTitle = doc.createElement('strong');
+      errTitle.textContent = 'Could not load details';
+      const retryBtn = doc.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'gw-btn gw-btn--secondary gw-btn--sm';
+      retryBtn.textContent = 'Retry';
+      retryBtn.addEventListener('click', () => void loadActivityDetail(entry, rowKey, true));
+      errTop.appendChild(errTitle);
+      errTop.appendChild(retryBtn);
+      const errBody = doc.createElement('p');
+      errBody.className = 'grai-detail-banner__body';
+      errBody.textContent = state.error;
+      errWrap.appendChild(errTop);
+      errWrap.appendChild(errBody);
+      drawer.appendChild(errWrap);
+      td.appendChild(drawer);
+      detailTr.appendChild(td);
+      return detailTr;
+    }
+
+    const d = state.data || fallbackDetailFromEntry(entry);
+    const kind = d.kind || entry.kind || 'tool_call';
+    const outcome = String(d.outcome || entry.outcome || 'ok').toLowerCase();
+    const isBlocked = outcome === 'denied' || outcome === 'blocked';
+    const isRejected = outcome === 'rejected';
+    const isError = outcome === 'error' || outcome === 'failed' || (!isBlocked && !isRejected && Boolean(d.errorDetail));
+    const isPending = outcome === 'pending';
+
+    // 1. Outcome / Block / Error Banner
+    if (isBlocked || isRejected || isError) {
+      const banner = doc.createElement('div');
+      banner.className = `grai-detail-banner ${isRejected ? 'grai-detail-banner--warning' : 'grai-detail-banner--danger'}`;
+      banner.setAttribute('data-detail-banner', isBlocked ? 'blocked' : (isRejected ? 'rejected' : 'error'));
+
+      const top = doc.createElement('div');
+      top.className = 'grai-row';
+      const title = doc.createElement('strong');
+      title.className = 'grai-detail-banner__title';
+      title.textContent = isBlocked
+        ? 'Blocked by policy'
+        : (isRejected ? 'Declined by reviewer' : 'Execution error');
+      top.appendChild(title);
+
+      if (d.ruleId) {
+        const ruleBadge = doc.createElement('code');
+        ruleBadge.className = 'gw-code';
+        ruleBadge.textContent = d.ruleId;
+        top.appendChild(ruleBadge);
+      }
+      if (d.errorKind && !isBlocked) {
+        const kindBadge = doc.createElement('span');
+        kindBadge.className = 'gw-badge gw-badge--danger';
+        kindBadge.textContent = d.errorKind;
+        top.appendChild(kindBadge);
+      }
+      banner.appendChild(top);
+
+      const reasonText = isBlocked
+        ? (d.policyReason || d.errorDetail || 'Blocked by GRAI policy.')
+        : (d.errorDetail || d.policyReason || 'Action did not complete.');
+      const body = doc.createElement('p');
+      body.className = 'grai-detail-banner__body';
+      body.textContent = reasonText;
+      banner.appendChild(body);
+      drawer.appendChild(banner);
+    } else if (isPending) {
+      const banner = doc.createElement('div');
+      banner.className = 'grai-detail-banner grai-detail-banner--warning';
+      banner.setAttribute('data-detail-banner', 'pending');
+      const title = doc.createElement('strong');
+      title.className = 'grai-detail-banner__title';
+      title.textContent = 'Waiting for human approval';
+      banner.appendChild(title);
+      if (d.policyReason || d.approvalId) {
+        const body = doc.createElement('p');
+        body.className = 'grai-detail-banner__body';
+        body.textContent = [d.policyReason, d.approvalId ? `Approval handle: ${d.approvalId}` : ''].filter(Boolean).join(' · ');
+        banner.appendChild(body);
+      }
+      drawer.appendChild(banner);
+    } else if (['ok', 'allowed', 'approved', 'completed'].includes(outcome)) {
+      const banner = doc.createElement('div');
+      banner.className = 'grai-detail-banner grai-detail-banner--success';
+      banner.setAttribute('data-detail-banner', 'success');
+      const top = doc.createElement('div');
+      top.className = 'grai-row';
+      const pill = doc.createElement('span');
+      pill.className = 'gw-badge gw-badge--success';
+      pill.textContent = kind === 'setup_change' ? (d.outcome || 'applied') : outcome;
+      top.appendChild(pill);
+      if (typeof d.durationMs === 'number' && Number.isFinite(d.durationMs)) {
+        const dur = doc.createElement('span');
+        dur.className = 'grai-muted gw-mono';
+        dur.textContent = `${d.durationMs} ms`;
+        top.appendChild(dur);
+      }
+      if (typeof d.maskedCount === 'number' && d.maskedCount > 0) {
+        const masked = doc.createElement('span');
+        masked.className = 'gw-badge gw-badge--neutral';
+        masked.textContent = `${d.maskedCount} masked`;
+        top.appendChild(masked);
+      }
+      if (d.resultSha256) {
+        const sha = doc.createElement('code');
+        sha.className = 'grai-digest';
+        sha.setAttribute('title', `result_sha256: ${d.resultSha256}`);
+        sha.textContent = `result sha256:${String(d.resultSha256).slice(0, 16)}`;
+        top.appendChild(sha);
+      }
+      banner.appendChild(top);
+      drawer.appendChild(banner);
+    }
+
+    // 2. Main Detail Body (tool_call vs setup_change)
+    if (kind === 'setup_change') {
+      const setup = isRecord(d.setupDetail) ? d.setupDetail : {};
+      const kv = doc.createElement('dl');
+      kv.className = 'gw-kv gw-kv--dense';
+      const addKV = (label, valNodeOrText, mono = false) => {
+        if (!valNodeOrText) return;
+        const row = doc.createElement('div');
+        row.className = 'gw-kv__row';
+        const dt = doc.createElement('dt');
+        dt.className = 'gw-kv__key';
+        dt.textContent = label;
+        const dd = doc.createElement('dd');
+        dd.className = mono ? 'gw-kv__value gw-mono' : 'gw-kv__value';
+        if (typeof valNodeOrText === 'string') dd.textContent = valNodeOrText;
+        else dd.appendChild(valNodeOrText);
+        row.appendChild(dt);
+        row.appendChild(dd);
+        kv.appendChild(row);
+      };
+      addKV('Action', setup.what || d.event || '—', true);
+      addKV('Subject', setup.subject || '—', true);
+      addKV('Actor', setup.byActor || d.client || '—');
+      if (setup.endpointSlug) addKV('Endpoint', setup.endpointSlug, true);
+      if (setup.changeFrom || setup.changeTo) {
+        const diffWrap = doc.createElement('span');
+        if (setup.changeFrom) {
+          const fromEl = doc.createElement('span');
+          fromEl.className = 'grai-change-item__from';
+          fromEl.textContent = setup.changeFrom;
+          diffWrap.appendChild(fromEl);
+        }
+        if (setup.changeTo) {
+          const toEl = doc.createElement('span');
+          toEl.className = 'grai-change-item__to';
+          toEl.textContent = setup.changeTo;
+          diffWrap.appendChild(toEl);
+        }
+        addKV('Change', diffWrap);
+      }
+      if (setup.reason) addKV('Reason', setup.reason);
+      drawer.appendChild(kv);
+
+      if (setup.detailsJson) {
+        const sec = doc.createElement('div');
+        sec.className = 'gw-stack gw-stack--sm';
+        const lbl = doc.createElement('h3');
+        lbl.className = 'grai-section-title';
+        lbl.textContent = 'Change details (masked)';
+        sec.appendChild(lbl);
+        const block = doc.createElement('div');
+        block.className = 'gw-code-block gw-code-block--wrap gw-code-block--scroll';
+        const body = doc.createElement('div');
+        body.className = 'gw-code-block__body';
+        const pre = doc.createElement('pre');
+        pre.className = 'gw-code-block__pre';
+        const code = doc.createElement('code');
+        code.textContent = setup.detailsJson;
+        pre.appendChild(code);
+        body.appendChild(pre);
+        block.appendChild(body);
+        sec.appendChild(block);
+        drawer.appendChild(sec);
+      }
+    } else {
+      const grid = doc.createElement('div');
+      grid.className = 'grai-detail-grid';
+
+      // Left / Top: Executed Request / Query
+      const reqSec = doc.createElement('section');
+      reqSec.className = 'gw-stack gw-stack--sm';
+      const reqHdr = doc.createElement('div');
+      reqHdr.className = 'grai-row grai-row--between';
+      const reqTitle = doc.createElement('h3');
+      reqTitle.className = 'grai-section-title';
+      reqTitle.textContent = 'Executed Request / Query';
+      reqHdr.appendChild(reqTitle);
+      if (d.actionLanguage) {
+        const langBadge = doc.createElement('span');
+        langBadge.className = 'gw-badge gw-badge--neutral';
+        langBadge.textContent = String(d.actionLanguage).toUpperCase();
+        reqHdr.appendChild(langBadge);
+      }
+      reqSec.appendChild(reqHdr);
+
+      const reqText = String(d.actionText || d.arguments || '').trim();
+      if (reqText) {
+        const reqBlock = doc.createElement('div');
+        reqBlock.className = 'gw-code-block gw-code-block--wrap gw-code-block--scroll';
+        const reqBody = doc.createElement('div');
+        reqBody.className = 'gw-code-block__body';
+        const reqPre = doc.createElement('pre');
+        reqPre.className = 'gw-code-block__pre';
+        const reqCode = doc.createElement('code');
+        reqCode.setAttribute('data-detail-field', 'action');
+        renderInspectedText(doc, reqCode, reqText);
+        reqPre.appendChild(reqCode);
+        reqBody.appendChild(reqPre);
+        reqBlock.appendChild(reqBody);
+        reqSec.appendChild(reqBlock);
+      } else {
+        const emptyReq = doc.createElement('p');
+        emptyReq.className = 'grai-detail-empty';
+        emptyReq.textContent = 'No request payload recorded for this entry.';
+        reqSec.appendChild(emptyReq);
+      }
+
+      const argsText = String(d.arguments || '').trim();
+      if (argsText && argsText !== reqText) {
+        const argsDetails = doc.createElement('details');
+        argsDetails.className = 'grai-details';
+        const summary = doc.createElement('summary');
+        summary.textContent = 'Arguments (masked JSON)';
+        argsDetails.appendChild(summary);
+        const argsPre = doc.createElement('pre');
+        argsPre.className = 'gw-code-block__pre';
+        const argsCode = doc.createElement('code');
+        argsCode.setAttribute('data-detail-field', 'arguments');
+        argsCode.textContent = argsText;
+        argsPre.appendChild(argsCode);
+        argsDetails.appendChild(argsPre);
+        reqSec.appendChild(argsDetails);
+      }
+      grid.appendChild(reqSec);
+
+      // Right / Bottom: Result Preview
+      const resSec = doc.createElement('section');
+      resSec.className = 'gw-stack gw-stack--sm';
+      const resHdr = doc.createElement('div');
+      resHdr.className = 'grai-row grai-row--between';
+      const resTitle = doc.createElement('h3');
+      resTitle.className = 'grai-section-title';
+      resTitle.textContent = 'Result Preview';
+      resHdr.appendChild(resTitle);
+      const resMeta = doc.createElement('div');
+      resMeta.className = 'grai-row';
+      if (typeof d.resultBytes === 'number' && d.resultBytes > 0) {
+        const sz = doc.createElement('span');
+        sz.className = 'grai-muted gw-mono';
+        sz.textContent = `${d.resultBytes} B`;
+        resMeta.appendChild(sz);
+      }
+      if (d.truncated === true) {
+        const trBadge = doc.createElement('span');
+        trBadge.className = 'gw-badge gw-badge--warning';
+        trBadge.textContent = 'Truncated';
+        resMeta.appendChild(trBadge);
+      }
+      resHdr.appendChild(resMeta);
+      resSec.appendChild(resHdr);
+
+      const resultText = String(d.resultPreview || '').trim();
+      if (resultText) {
+        const resBlock = doc.createElement('div');
+        resBlock.className = 'gw-code-block gw-code-block--wrap gw-code-block--scroll';
+        const resBody = doc.createElement('div');
+        resBody.className = 'gw-code-block__body';
+        const resPre = doc.createElement('pre');
+        resPre.className = 'gw-code-block__pre';
+        const resCode = doc.createElement('code');
+        resCode.setAttribute('data-detail-field', 'result');
+        resCode.textContent = resultText;
+        resPre.appendChild(resCode);
+        resBody.appendChild(resPre);
+        resBlock.appendChild(resBody);
+        resSec.appendChild(resBlock);
+      } else {
+        const emptyRes = doc.createElement('p');
+        emptyRes.className = 'grai-detail-empty';
+        emptyRes.setAttribute('data-detail-field', 'result-empty');
+        emptyRes.textContent = isBlocked
+          ? 'Not executed (blocked by policy)'
+          : (isRejected
+            ? 'Not executed (declined by reviewer)'
+            : (isPending
+              ? 'Awaiting human approval — not executed yet'
+              : (isError ? 'No output returned (execution failed)' : 'No output returned')));
+        resSec.appendChild(emptyRes);
+      }
+      grid.appendChild(resSec);
+      drawer.appendChild(grid);
+    }
+
+    // 3. Metadata Footer
+    const footer = doc.createElement('div');
+    footer.className = 'grai-detail-meta';
+    const addMetaItem = (label, nodeOrText) => {
+      if (!nodeOrText) return;
+      const item = doc.createElement('span');
+      item.className = 'grai-detail-meta__item';
+      const k = doc.createElement('span');
+      k.className = 'grai-muted';
+      k.textContent = `${label}: `;
+      item.appendChild(k);
+      if (typeof nodeOrText === 'string') {
+        const v = doc.createElement('code');
+        v.className = 'gw-code';
+        v.textContent = nodeOrText;
+        item.appendChild(v);
+      } else {
+        item.appendChild(nodeOrText);
+      }
+      footer.appendChild(item);
+    };
+
+    if (d.connection) {
+      const connWrap = doc.createElement('span');
+      connWrap.className = 'grai-conn-name';
+      const iconSrc = pickIconSrc(
+        transport.mode,
+        d.iconUrl || fallbackIconUrlForType(d.connectionType),
+        d.iconDataUri,
+      );
+      const logo = createLogoBadge(doc, iconSrc, 'grai-logo-badge--sm');
+      if (logo) connWrap.appendChild(logo);
+      const cname = doc.createElement('code');
+      cname.className = 'gw-code';
+      cname.textContent = d.connection;
+      connWrap.appendChild(cname);
+      const envVal = String(d.connectionEnv || entry.env || '').toLowerCase();
+      if (['dev', 'stage', 'prod'].includes(envVal)) {
+        const envBadge = doc.createElement('span');
+        envBadge.className = `gw-env gw-env--${envVal}`;
+        envBadge.textContent = envVal.toUpperCase();
+        connWrap.appendChild(envBadge);
+      }
+      addMetaItem('Connection', connWrap);
+    }
+    if (d.tool || d.event) addMetaItem(kind === 'setup_change' ? 'Event' : 'Tool', d.tool || d.event);
+    if (d.client) addMetaItem('Client', d.client);
+    if (d.approvalId) {
+      addMetaItem('Approval', d.approvalStatus ? `${d.approvalId} (${d.approvalStatus})` : d.approvalId);
+    }
+    if (d.rowSha256) {
+      const hashEl = doc.createElement('code');
+      hashEl.className = 'grai-digest';
+      hashEl.setAttribute('title', d.rowSha256);
+      hashEl.textContent = String(d.rowSha256).slice(0, 20);
+      addMetaItem('Audit hash', hashEl);
+    }
+    drawer.appendChild(footer);
+
+    td.appendChild(drawer);
+    detailTr.appendChild(td);
+    return detailTr;
+  };
+
   const renderActivity = () => {
     renderAuditChainBadge();
     const q = (byId('audit-filter').value || '').trim().toLowerCase();
     const visible = !q
       ? activity
       : activity.filter(e =>
-        [e.tool, e.event, e.connection, e.client, e.outcome, e.hash]
+        [e.tool, e.event, e.connection, e.client, e.outcome, e.hash, e.summaryReason, e.detail, e.ruleId]
           .filter(Boolean)
           .some(v => String(v).toLowerCase().includes(q)));
 
@@ -357,14 +825,76 @@ export function mountConsole(win, options = {}) {
     wrap.hidden = visible.length === 0;
     empty.hidden = visible.length > 0;
 
-    for (const entry of visible) {
+    for (let idx = 0; idx < visible.length; idx++) {
+      const entry = visible[idx];
+      const rowKey = activityKeyFor(entry, idx);
+      const isExpanded = expandedActivity.has(rowKey);
+
       const tr = doc.createElement('tr');
-      tr.appendChild(makeCell(doc, entry.timestamp || '—', 'gw-table__cell--mono'));
+      tr.className = isExpanded ? 'grai-activity-row grai-activity-row--expanded' : 'grai-activity-row';
+      tr.setAttribute('tabindex', '0');
+      tr.setAttribute('role', 'button');
+      tr.setAttribute('aria-expanded', String(isExpanded));
+      tr.setAttribute('data-activity-key', rowKey);
+      if (entry.id !== undefined && entry.id !== null) tr.setAttribute('data-activity-id', String(entry.id));
+      tr.setAttribute('data-activity-kind', entry.kind || 'tool_call');
+      tr.addEventListener('click', () => toggleActivityRow(entry, rowKey));
+      tr.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault?.();
+          toggleActivityRow(entry, rowKey);
+        }
+      });
+
+      const timeTd = doc.createElement('td');
+      timeTd.className = 'gw-table__cell--mono';
+      const timeWrap = doc.createElement('span');
+      timeWrap.className = 'grai-conn-name';
+      const chev = doc.createElement('span');
+      chev.className = 'grai-chevron';
+      chev.setAttribute('aria-hidden', 'true');
+      chev.textContent = isExpanded ? '▾' : '▸';
+      const timeSpan = doc.createElement('span');
+      timeSpan.textContent = entry.timestamp || '—';
+      timeWrap.appendChild(chev);
+      timeWrap.appendChild(timeSpan);
+      timeTd.appendChild(timeWrap);
+      tr.appendChild(timeTd);
+
       tr.appendChild(makeCell(doc, entry.tool || entry.event || '—', 'gw-table__cell--mono'));
-      tr.appendChild(makeCell(doc, entry.connection ? `${entry.connection}${entry.env ? ` (${entry.env})` : ''}` : '—'));
+
+      const connTd = doc.createElement('td');
+      if (entry.connection) {
+        const connWrap = doc.createElement('span');
+        connWrap.className = 'grai-conn-name';
+        const iconSrc = pickIconSrc(
+          transport.mode,
+          entry.iconUrl || fallbackIconUrlForType(entry.connectionType),
+          entry.iconDataUri,
+        );
+        const logo = createLogoBadge(doc, iconSrc, 'grai-logo-badge--sm');
+        if (logo) connWrap.appendChild(logo);
+        const cSpan = doc.createElement('span');
+        cSpan.textContent = entry.connection;
+        connWrap.appendChild(cSpan);
+        const envVal = String(entry.connectionEnv || entry.env || '').toLowerCase();
+        if (['dev', 'stage', 'prod'].includes(envVal)) {
+          const envBadge = doc.createElement('span');
+          envBadge.className = `gw-env gw-env--${envVal}`;
+          envBadge.textContent = envVal.toUpperCase();
+          connWrap.appendChild(envBadge);
+        }
+        connTd.appendChild(connWrap);
+      } else {
+        connTd.textContent = '—';
+      }
+      tr.appendChild(connTd);
+
       tr.appendChild(makeCell(doc, entry.client || '—'));
 
       const outTd = doc.createElement('td');
+      const outWrap = doc.createElement('div');
+      outWrap.className = 'grai-outcome-cell';
       const outcome = String(entry.outcome || 'ok').toLowerCase();
       const tone = ['ok', 'approved', 'allowed', 'completed'].includes(outcome) ? 'success'
         : ['pending', 'masked'].includes(outcome) ? 'warning'
@@ -373,12 +903,29 @@ export function mountConsole(win, options = {}) {
       const badge = doc.createElement('span');
       badge.className = `gw-badge gw-badge--${tone}`;
       badge.textContent = outcome;
-      outTd.appendChild(badge);
+      outWrap.appendChild(badge);
+
+      const inlineReason = String(entry.summaryReason || entry.detail || '').trim();
+      if (inlineReason) {
+        const reasonEl = doc.createElement('span');
+        const reasonTone = ['denied', 'rejected', 'error', 'failed', 'blocked'].includes(outcome)
+          ? ' grai-activity-reason--danger'
+          : (outcome === 'pending' ? ' grai-activity-reason--warning' : '');
+        reasonEl.className = `grai-activity-reason${reasonTone}`;
+        reasonEl.textContent = inlineReason;
+        reasonEl.setAttribute('title', inlineReason);
+        outWrap.appendChild(reasonEl);
+      }
+      outTd.appendChild(outWrap);
       tr.appendChild(outTd);
 
       const hashShort = entry.hash ? String(entry.hash).slice(0, 14) : '—';
       tr.appendChild(makeCell(doc, hashShort, 'gw-table__cell--mono'));
       tbody.appendChild(tr);
+
+      if (isExpanded) {
+        tbody.appendChild(buildActivityDetailDrawer(entry, rowKey));
+      }
     }
   };
 
@@ -521,6 +1068,7 @@ export function mountConsole(win, options = {}) {
 
   const loadAll = async () => {
     if (destroyed || !transport.hasServerTools()) return;
+    activityDetails.clear();
     showError('');
     try {
       if (transport.mode === 'loopback') {

@@ -1459,4 +1459,198 @@ test('approval-card renders vendor logo from iconDataUri in widget mode and icon
   assert.equal(hLoop.el('card-connector-logo').querySelector('img')?.getAttribute('src'), '/assets/integrations/mysql.svg');
 });
 
+// ── 10. Inline Chat Approval Polish & Clickable Console Activity Details ──
+
+test('approval-card expands Exact action by default for tool_call, renders masked execution result on Approve, and sends size-changed', async t => {
+  const h = createWindow(approvalHtml);
+  const app = mountApprovalCard(h.win);
+  t.after(() => app.destroy());
+  await h.initialize({ serverTools: true });
+
+  assert.match(h.el('approval-shell').className, /grai-shell--widget/);
+
+  h.notify('ui/notifications/tool-result', sampleApproval({
+    requestKind: 'tool_call',
+    tool: 'sql_execute',
+    connection: 'pb-mysql-dev',
+    environment: 'dev',
+    request: {
+      language: 'sql',
+      text: "UPDATE users SET email = 'u469_UPD@example.com' WHERE id = 469",
+      truncated: false,
+    },
+  }));
+
+  // Exact action is expanded by default and visible immediately without extra clicks!
+  assert.equal(h.el('arguments-toggle').getAttribute('aria-expanded'), 'true');
+  assert.equal(h.el('request-arguments').hidden, false);
+  assert.match(h.el('request-text').textContent, /UPDATE users SET email/);
+  assert.equal(h.el('execution-result-section').hidden, true);
+  assert.ok(h.sent.some(m => m.method === 'ui/notifications/size-changed'), 'must emit size-changed on render');
+
+  // Approve -> transitions to green Approved & executed banner and shows masked result summary!
+  h.el('approve-button').click();
+  assert.equal(h.el('approve-button').textContent, 'Approving…');
+  assert.equal(h.calls().length, 1);
+  await h.reply(h.calls()[0], sampleApproval({
+    requestKind: 'tool_call',
+    status: 'completed',
+    canApprove: false,
+    canDecline: false,
+    serverTime: new Date(BASE_TIME + 4_000).toISOString(),
+    result: { content: [{ type: 'text', text: '1 row affected · 8 ms' }] },
+  }));
+
+  assert.equal(h.el('status-badge').textContent, 'Completed');
+  assert.match(h.el('action-banner-title').textContent, /Approved & executed/);
+  assert.equal(h.el('execution-result-section').hidden, false);
+  assert.match(h.el('execution-result-text').textContent, /1 row affected/);
+});
+
+test('console Activity rows expand on click to show executed query, result preview, and exact blocked/error reasons', async t => {
+  const detailCalls = [];
+  const fetchImpl = async (url, init) => {
+    detailCalls.push({ url, method: init.method });
+    if (url === '/api/activity/101?kind=tool_call' && init.method === 'GET') {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          id: 101,
+          kind: 'tool_call',
+          timestamp: '2026-12-17T21:10:00Z',
+          client: 'codex',
+          connection: 'pb-mysql-dev',
+          connectionType: 'mysql',
+          connectionEnv: 'dev',
+          iconUrl: '/assets/integrations/mysql.svg',
+          tool: 'sql_query',
+          decision: 'allowed',
+          outcome: 'allowed',
+          actionLanguage: 'sql',
+          actionText: 'SELECT id, email FROM users WHERE id = 469',
+          arguments: '{\n  "connection": "pb-mysql-dev",\n  "sql": "SELECT id, email FROM users WHERE id = 469"\n}',
+          resultPreview: '1 row · 6 ms\nid   email\n469  u469@example.com',
+          durationMs: 6,
+          resultSha256: 'deadbeef0123456789abcdef',
+          rowSha256: 'aa11bb22cc33dd44ee55ff66',
+        }),
+      };
+    }
+    if (url === '/api/activity/102?kind=tool_call' && init.method === 'GET') {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          id: 102,
+          kind: 'tool_call',
+          timestamp: '2026-12-17T21:11:00Z',
+          client: 'codex',
+          connection: 'pb-mysql-prod',
+          connectionType: 'mysql',
+          connectionEnv: 'prod',
+          iconUrl: '/assets/integrations/mysql.svg',
+          tool: 'sql_execute',
+          decision: 'denied',
+          outcome: 'denied',
+          ruleId: 'prod.sql.block_ddl',
+          actionLanguage: 'sql',
+          actionText: 'DROP TABLE users',
+          policyReason: '[prod.sql.block_ddl] DDL statements are blocked on production databases.',
+          resultPreview: '',
+          rowSha256: '11223344556677889900aabb',
+        }),
+      };
+    }
+    if (url === '/api/activity/103?kind=tool_call' && init.method === 'GET') {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          id: 103,
+          kind: 'tool_call',
+          timestamp: '2026-12-17T21:12:00Z',
+          client: 'codex',
+          connection: 'pb-mysql-dev',
+          connectionType: 'mysql',
+          connectionEnv: 'dev',
+          iconUrl: '/assets/integrations/mysql.svg',
+          tool: 'sql_query',
+          decision: 'error',
+          outcome: 'error',
+          errorKind: 'TOOL_ERROR',
+          actionLanguage: 'sql',
+          actionText: 'SELECT * FROM nonexistent_tbl',
+          errorDetail: "Table 'provenbase.nonexistent_tbl' doesn't exist",
+          rowSha256: 'ffeeddccbbaa998877665544',
+        }),
+      };
+    }
+    throw new Error(`unexpected fetch ${init.method} ${url}`);
+  };
+
+  const h = createWindow(consoleHtml, {
+    mode: 'loopback',
+    bootstrap: {
+      mode: 'loopback',
+      csrfToken: 'csrf_act',
+      initialData: {
+        status: { running: true, pid: 2222, version: '0.6.0' },
+        connections: [],
+        approvals: [],
+        activity: [
+          { id: 101, kind: 'tool_call', timestamp: '2026-12-17T21:10:00Z', tool: 'sql_query', connection: 'pb-mysql-dev', connectionType: 'mysql', connectionEnv: 'dev', iconUrl: '/assets/integrations/mysql.svg', env: 'dev', client: 'codex', outcome: 'allowed', hash: 'aa11bb22cc33dd44', summaryReason: 'SELECT id, email FROM users WHERE id = 469', hasDetails: true },
+          { id: 102, kind: 'tool_call', timestamp: '2026-12-17T21:11:00Z', tool: 'sql_execute', connection: 'pb-mysql-prod', connectionType: 'mysql', connectionEnv: 'prod', iconUrl: '/assets/integrations/mysql.svg', env: 'prod', client: 'codex', outcome: 'denied', ruleId: 'prod.sql.block_ddl', hash: '1122334455667788', summaryReason: 'DDL statements are blocked on production databases.', hasDetails: true },
+          { id: 103, kind: 'tool_call', timestamp: '2026-12-17T21:12:00Z', tool: 'sql_query', connection: 'pb-mysql-dev', connectionType: 'mysql', connectionEnv: 'dev', iconUrl: '/assets/integrations/mysql.svg', env: 'dev', client: 'codex', outcome: 'error', hash: 'ffeeddccbbaa9988', summaryReason: "Table 'provenbase.nonexistent_tbl' doesn't exist", hasDetails: true },
+        ],
+        auditChain: { valid: true, entries: 3, headHash: 'ffeeddccbbaa9988' },
+        clients: [],
+      },
+    },
+    fetchImpl,
+  });
+  const con = mountConsole(h.win);
+  t.after(() => con.destroy());
+  await settle();
+
+  h.el('tab-activity').click();
+  const initialRows = h.el('activity-tbody').querySelectorAll('.grai-activity-row');
+  assert.equal(initialRows.length, 3);
+  assert.equal(initialRows[0].getAttribute('role'), 'button');
+  assert.equal(initialRows[0].getAttribute('aria-expanded'), 'false');
+
+  // 1. Click allowed row -> fetches detail & shows executed SQL + masked result preview!
+  initialRows[0].click();
+  await settle();
+  assert.ok(detailCalls.some(c => c.url === '/api/activity/101?kind=tool_call'));
+  const allowedDrawer = h.el('activity-tbody').querySelector('[data-activity-detail-for="tool_call:101"]');
+  assert.ok(allowedDrawer, 'must render detail drawer below clicked allowed row');
+  assert.match(allowedDrawer.querySelector('[data-detail-field="action"]').textContent, /SELECT id, email FROM users WHERE id = 469/);
+  assert.match(allowedDrawer.querySelector('[data-detail-field="result"]').textContent, /u469@example\.com/);
+
+  // Clicking again collapses it!
+  h.el('activity-tbody').querySelector('[data-activity-key="tool_call:101"]').click();
+  await settle();
+  assert.equal(h.el('activity-tbody').querySelector('[data-activity-detail-for="tool_call:101"]'), null);
+
+  // 2. Click blocked row -> shows prominent red Blocked by policy banner with exact rule & reason!
+  h.el('activity-tbody').querySelector('[data-activity-key="tool_call:102"]').click();
+  await settle();
+  const blockedDrawer = h.el('activity-tbody').querySelector('[data-activity-detail-for="tool_call:102"]');
+  assert.ok(blockedDrawer);
+  assert.equal(blockedDrawer.querySelector('[data-detail-banner="blocked"]')?.textContent.includes('prod.sql.block_ddl'), true);
+  assert.match(blockedDrawer.textContent, /DDL statements are blocked on production databases/);
+  assert.match(blockedDrawer.querySelector('[data-detail-field="action"]').textContent, /DROP TABLE users/);
+  assert.match(blockedDrawer.querySelector('[data-detail-field="result-empty"]').textContent, /Not executed \(blocked by policy\)/);
+
+  // 3. Click errored row -> shows prominent Execution error banner with exact DB error!
+  h.el('activity-tbody').querySelector('[data-activity-key="tool_call:103"]').click();
+  await settle();
+  const errDrawer = h.el('activity-tbody').querySelector('[data-activity-detail-for="tool_call:103"]');
+  assert.ok(errDrawer);
+  assert.ok(errDrawer.querySelector('[data-detail-banner="error"]'));
+  assert.match(errDrawer.textContent, /doesn't exist/);
+  assert.match(errDrawer.querySelector('[data-detail-field="action"]').textContent, /nonexistent_tbl/);
+});
+
 

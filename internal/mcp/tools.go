@@ -118,7 +118,7 @@ func (s *Session) handleToolsList() map[string]any {
 		},
 		{
 			Name:        "commit_connection_draft",
-			Description: "Request human approval to save a tested connection draft into GRAI on the unified default endpoint (serves DEV, STAGE, and PROD) and register its tools. Returns a 1-click change-request approval handle; show approval_card(handle) once and poll approval_status(handle).",
+			Description: "Request human approval to save a tested connection draft into GRAI on the unified default endpoint (serves DEV, STAGE, and PROD) and register its tools. Returns a pending approval handle; IMMEDIATELY call approval_card(handle) ONCE INLINE IN CHAT so the user can approve directly, then poll approval_status(handle).",
 			InputSchema: objSchema(map[string]any{
 				"draft_id": strProp("Draft ID (dr_...)"),
 				"endpoint": strProp("Optional endpoint slug (default: 'default'; GRAI uses one unified endpoint for all DEV/STAGE/PROD connections)"),
@@ -166,7 +166,7 @@ func (s *Session) handleToolsList() map[string]any {
 		},
 		{
 			Name:        "call_tool",
-			Description: "Execute any connector tool on any DEV, STAGE, or PROD connection through GRAI's unified default endpoint. Read-only calls run immediately with connection-scoped limits and masking; mutating or approval-gated calls return a pending approval handle (show approval_card once and poll approval_status — NEVER repeat the call while pending).",
+			Description: "Execute any connector tool on any DEV, STAGE, or PROD connection through GRAI's unified default endpoint. Read-only calls run immediately with connection-scoped limits and masking; mutating or approval-gated calls return a pending approval handle — IMMEDIATELY call approval_card(handle) ONCE INLINE IN CHAT so the user sees the interactive Approve/Decline card, then poll approval_status(handle). NEVER repeat the call while pending and NEVER run grai mcp through shell/python.",
 			InputSchema: objSchema(map[string]any{
 				"connection": strProp("Connection name or ID"),
 				"tool":       strProp("Tool name from find_tools"),
@@ -176,7 +176,7 @@ func (s *Session) handleToolsList() map[string]any {
 		},
 		{
 			Name:        "approval_card",
-			Description: "Render the interactive 1-click approval card widget (with ActionInspector highlights and SHA-256 digest) for a pending tool approval or change request handle. Call ONCE per pending handle.",
+			Description: "PRIMARY inline chat confirmation widget: render the interactive 1-click Approve/Decline card (with exact SQL/action preview, ActionInspector highlights, and SHA-256 digest) INLINE IN CHAT for any pending tool approval or change request handle. ALWAYS call this ONCE immediately when call_tool, commit_connection_draft, or request_policy_change returns status pending_approval.",
 			InputSchema: objSchema(map[string]any{"handle": strProp("Approval ID (ap_..., preferred) or handle (ah_...)")}, "handle"),
 			Annotations: roAnn(),
 			Meta:        widgetMeta(URIApprovalCard),
@@ -347,6 +347,15 @@ func (s *Session) handleToolsList() map[string]any {
 			InputSchema: objSchema(map[string]any{"grantId": strProp("Grant ID")}, "grantId"),
 			Meta:        appOnlyMeta(),
 		},
+		{
+			Name:        "activity_detail",
+			Description: "Widget-only activity/audit row detail loader.",
+			InputSchema: objSchema(map[string]any{
+				"id":   intProp("Activity row numeric ID"),
+				"kind": strProp("Activity row kind: tool_call | setup_change"),
+			}, "id"),
+			Meta: appOnlyMeta(),
+		},
 	}
 	return map[string]any{"tools": tools}
 }
@@ -474,12 +483,16 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			if res.PendingCount == 0 {
 				res.PendingCount = s.engine.PendingApprovalCount(ctx)
 			}
+			res.FallbackReviewURL = res.ReviewURL
 			if res.ApprovalCard != nil && res.ApprovalCard.ApprovalsURL == "" {
 				res.ApprovalCard.ApprovalsURL = res.ApprovalsURL
 			}
-			res.UserInstructions = ops.FormatApprovalUserInstructions(res.WhatToConfirm, res.ReviewURL, res.ApprovalsURL, res.PendingCount)
+			instr := ops.FormatInlineApprovalInstructions(res.Handle, res.WhatToConfirm, res.ReviewURL, res.ApprovalsURL, res.PendingCount)
+			res.UserInstructions = instr
+			res.NextStep = instr
 			if res.ApprovalCard != nil {
-				res.ApprovalCard.UserInstructions = res.UserInstructions
+				res.ApprovalCard.UserInstructions = instr
+				res.ApprovalCard.FallbackReviewURL = res.ReviewURL
 			}
 		}
 		return jsonToolResult(res), nil
@@ -568,23 +581,26 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			if resp.ApprovalCard != nil && resp.ApprovalCard.WhatToConfirm != "" {
 				whatToConfirm = resp.ApprovalCard.WhatToConfirm
 			}
-			userInstr := ops.FormatApprovalUserInstructions(whatToConfirm, resp.ReviewURL, approvalsURL, pendingCount)
+			userInstr := ops.FormatInlineApprovalInstructions(resp.Approval.ID, whatToConfirm, resp.ReviewURL, approvalsURL, pendingCount)
 			return jsonToolResult(map[string]any{
-				"status":           "pending_approval",
-				"actionRequired":   true,
-				"handle":           resp.Approval.ID,
-				"approvalHandle":   resp.Approval.Handle,
-				"digest":           resp.Approval.Digest,
-				"reason":           resp.Reason,
-				"ruleId":           resp.RuleID,
-				"reused":           resp.Reused,
-				"reviewUrl":        resp.ReviewURL,
-				"approvalsUrl":     approvalsURL,
-				"pendingCount":     pendingCount,
-				"whatToConfirm":    whatToConfirm,
-				"userInstructions": userInstr,
-				"inspection":       resp.Inspection,
-				"nextAction":       fmt.Sprintf("Display a clear Action Required confirmation block explaining %q with explicit clickable link(s) to open and click Approve, call approval_card(handle=%q) once, then poll approval_status(handle=%q). Do NOT repeat the tool call.", whatToConfirm, resp.Approval.ID, resp.Approval.ID),
+				"status":            "pending_approval",
+				"actionRequired":    true,
+				"handle":            resp.Approval.ID,
+				"approvalHandle":    resp.Approval.Handle,
+				"digest":            resp.Approval.Digest,
+				"reason":            resp.Reason,
+				"ruleId":            resp.RuleID,
+				"reused":            resp.Reused,
+				"reviewUrl":         resp.ReviewURL,
+				"fallbackReviewUrl": resp.ReviewURL,
+				"approvalsUrl":      approvalsURL,
+				"pendingCount":      pendingCount,
+				"whatToConfirm":     whatToConfirm,
+				"supportsInlineUi":  s.supportsUI,
+				"userInstructions":  userInstr,
+				"nextStep":          userInstr,
+				"inspection":        resp.Inspection,
+				"nextAction":        userInstr,
 			}), nil
 		}
 		return toolErrorResult(fmt.Sprintf("%s (%s)", resp.Reason, resp.RuleID)), nil
@@ -603,22 +619,23 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		if card.ApprovalsURL == "" {
 			card.ApprovalsURL = s.approvalsURL()
 		}
+		card.FallbackReviewURL = card.ReviewURL
 		if card.ActionRequired {
-			card.UserInstructions = ops.FormatApprovalUserInstructions(card.WhatToConfirm, card.ReviewURL, card.ApprovalsURL, card.PendingCount)
+			card.UserInstructions = ops.FormatInlineApprovalInstructions(card.Handle, card.WhatToConfirm, card.ReviewURL, card.ApprovalsURL, card.PendingCount)
 		}
 		digestShort := card.Digest
 		if len(digestShort) > 12 {
 			digestShort = digestShort[:12]
 		}
-		summary := fmt.Sprintf("Confirmation required (%s): %s — status: %s, digest: %s", strings.ToUpper(card.Environment), card.WhatToConfirm, card.Status, digestShort)
+		summary := fmt.Sprintf("Inline approval card shown (%s): %s — click Approve or Decline directly in the card (status: %s, digest: %s).", strings.ToUpper(card.Environment), card.WhatToConfirm, card.Status, digestShort)
 		if !card.ActionRequired {
-			summary = fmt.Sprintf("Approval card for %s on %s (%s) — status: %s, digest: %s", card.Tool, card.Connection, strings.ToUpper(card.Environment), card.Status, digestShort)
+			summary = fmt.Sprintf("Approval card for %s on %s (%s) — status: %s, digest: %s.", card.Tool, card.Connection, strings.ToUpper(card.Environment), card.Status, digestShort)
 		}
 		if card.ReviewURL != "" {
-			summary += " · Open & Confirm: " + card.ReviewURL
+			summary += " Browser fallback: " + card.ReviewURL
 		}
 		if card.ActionRequired && card.PendingCount > 1 && card.ApprovalsURL != "" {
-			summary += fmt.Sprintf(" · All Pending (%d): %s", card.PendingCount, card.ApprovalsURL)
+			summary += fmt.Sprintf(" · All pending (%d): %s", card.PendingCount, card.ApprovalsURL)
 		}
 		return structuredToolResult(summary, card), nil
 
@@ -642,20 +659,23 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		approvalsURL := firstNonEmpty(card.ApprovalsURL, s.approvalsURL())
 		isPending := ap.Status == store.ApprovalStatusPending
 		out := map[string]any{
-			"handle":         ap.ID,
-			"approvalHandle": ap.Handle,
-			"status":         strings.ToLower(string(ap.Status)),
-			"actionRequired": isPending,
-			"digest":         ap.Digest,
-			"whatToConfirm":  card.WhatToConfirm,
-			"reviewUrl":      card.ReviewURL,
-			"approvalsUrl":   approvalsURL,
-			"pendingCount":   card.PendingCount,
-			"errorText":      ap.ErrorText,
-			"decidedVia":     ap.DecidedVia,
+			"handle":            ap.ID,
+			"approvalHandle":    ap.Handle,
+			"status":            strings.ToLower(string(ap.Status)),
+			"actionRequired":    isPending,
+			"digest":            ap.Digest,
+			"whatToConfirm":     card.WhatToConfirm,
+			"reviewUrl":         card.ReviewURL,
+			"fallbackReviewUrl": card.ReviewURL,
+			"approvalsUrl":      approvalsURL,
+			"pendingCount":      card.PendingCount,
+			"errorText":         ap.ErrorText,
+			"decidedVia":        ap.DecidedVia,
 		}
 		if isPending {
-			out["userInstructions"] = ops.FormatApprovalUserInstructions(card.WhatToConfirm, card.ReviewURL, approvalsURL, card.PendingCount)
+			instr := ops.FormatInlineApprovalInstructions(ap.ID, card.WhatToConfirm, card.ReviewURL, approvalsURL, card.PendingCount)
+			out["userInstructions"] = instr
+			out["nextStep"] = instr
 		}
 		if len(ap.ResultJSON) > 0 {
 			var resObj any
@@ -682,8 +702,9 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			if c.ApprovalsURL == "" {
 				c.ApprovalsURL = approvalsURL
 			}
+			c.FallbackReviewURL = c.ReviewURL
 			if c.ActionRequired {
-				c.UserInstructions = ops.FormatApprovalUserInstructions(c.WhatToConfirm, c.ReviewURL, c.ApprovalsURL, c.PendingCount)
+				c.UserInstructions = ops.FormatInlineApprovalInstructions(c.Handle, c.WhatToConfirm, c.ReviewURL, c.ApprovalsURL, c.PendingCount)
 			}
 			cards = append(cards, c)
 		}
@@ -697,17 +718,22 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		}
 		if pendingCount > 0 {
 			what := fmt.Sprintf("%d pending confirmation(s)", pendingCount)
+			firstHandle := ""
 			firstReview := ""
 			for _, c := range cards {
 				if c.Status == "pending" {
 					what = c.WhatToConfirm
+					firstHandle = c.Handle
 					firstReview = c.ReviewURL
 					break
 				}
 			}
 			out["whatToConfirm"] = what
 			out["reviewUrl"] = firstReview
-			out["userInstructions"] = ops.FormatApprovalUserInstructions(what, firstReview, approvalsURL, pendingCount)
+			out["fallbackReviewUrl"] = firstReview
+			instr := ops.FormatInlineApprovalInstructions(firstHandle, what, firstReview, approvalsURL, pendingCount)
+			out["userInstructions"] = instr
+			out["nextStep"] = instr
 		}
 		return jsonToolResult(out), nil
 
@@ -804,20 +830,24 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		}
 		approvalsURL := firstNonEmpty(card.ApprovalsURL, s.approvalsURL())
 		card.ApprovalsURL = approvalsURL
-		userInstr := ops.FormatApprovalUserInstructions(card.WhatToConfirm, card.ReviewURL, approvalsURL, card.PendingCount)
+		card.FallbackReviewURL = card.ReviewURL
+		userInstr := ops.FormatInlineApprovalInstructions(ap.ID, card.WhatToConfirm, card.ReviewURL, approvalsURL, card.PendingCount)
 		card.UserInstructions = userInstr
 		return jsonToolResult(map[string]any{
-			"status":           "pending_approval",
-			"actionRequired":   true,
-			"handle":           ap.ID,
-			"approvalHandle":   ap.Handle,
-			"digest":           ap.Digest,
-			"reviewUrl":        card.ReviewURL,
-			"approvalsUrl":     approvalsURL,
-			"pendingCount":     card.PendingCount,
-			"whatToConfirm":    card.WhatToConfirm,
-			"userInstructions": userInstr,
-			"card":             card,
+			"status":            "pending_approval",
+			"actionRequired":    true,
+			"handle":            ap.ID,
+			"approvalHandle":    ap.Handle,
+			"digest":            ap.Digest,
+			"reviewUrl":         card.ReviewURL,
+			"fallbackReviewUrl": card.ReviewURL,
+			"approvalsUrl":      approvalsURL,
+			"pendingCount":      card.PendingCount,
+			"whatToConfirm":     card.WhatToConfirm,
+			"supportsInlineUi":  s.supportsUI,
+			"userInstructions":  userInstr,
+			"nextStep":          userInstr,
+			"card":              card,
 		}), nil
 
 	// ── App-only widget tools ──
@@ -980,6 +1010,18 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			return toolErrorResult(err.Error()), nil
 		}
 		return jsonToolResult(map[string]any{"id": conn.ID, "name": conn.Name, "enabled": conn.Enabled}), nil
+
+	case "activity_detail":
+		var a struct {
+			ID   int64  `json:"id"`
+			Kind string `json:"kind"`
+		}
+		_ = json.Unmarshal(args, &a)
+		det, err := s.engine.GetActivityDetail(ctx, a.Kind, a.ID)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return structuredToolResult("Activity detail loaded", det), nil
 
 	default:
 		return nil, &rpcError{Code: -32602, Message: "Unknown tool: " + p.Name}

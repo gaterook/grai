@@ -162,6 +162,14 @@ func (s *Store) init() error {
 		}
 	}
 
+	// Apply schema v3 (non-breaking companion audit detail tables).
+	if _, err := s.db.ExecContext(ctx, schemaV3SQL); err != nil {
+		return fmt.Errorf("store: apply schema v3: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, ?)`, nowMs); err != nil {
+		return fmt.Errorf("store: record migration v3: %w", err)
+	}
+
 	// Ensure initial empty audit anchor exists if audit tables are empty and no anchor yet.
 	if _, err := s.GetMeta(ctx, audit.HeadAnchorMetaKey); errors.Is(err, ErrNotFound) {
 		heads, err := s.currentAuditHeads(ctx, s.db)
@@ -1172,6 +1180,199 @@ func (s *Store) ListSetupChanges(ctx context.Context, limit int) ([]audit.SetupC
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) GetToolCallByID(ctx context.Context, id int64) (audit.ToolCallRow, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT id, call_id, phase, created_at, hour_bucket, endpoint_slug, tool_name, tool_key,
+			connection_name, env, client, client_info_json, token_label, principal_kind,
+			ingress, caller_ip, protocol_version, approval_delivery, trace_id, span_id,
+			args_masked_json, args_sha256, request_bytes, classification, decision, rule_id,
+			approval_id, duration_ms, gateway_ms, resource_ms, approval_wait_ms, result_bytes,
+			result_sha256, result_preview, masked_count, truncated, error_kind, error_message,
+			facets_json, action_sha256, executed_sha256, outcome_unknown, decided_via,
+			comment_sha256, prev_sha256, row_sha256
+		 FROM audit_tool_calls WHERE id=?`, id)
+	var r audit.ToolCallRow
+	var clientInfo, argsMasked, facets sql.NullString
+	var reqBytes, durMs, gwMs, resMs, waitMs, resBytes sql.NullInt64
+	var maskedCnt, trunc, outUnk sql.NullInt64
+	err := row.Scan(
+		&r.ID, &r.CallID, &r.Phase, &r.CreatedAtMs, &r.HourBucket, &r.EndpointSlug, &r.ToolName, &r.ToolKey,
+		&r.ConnectionName, &r.Env, &r.Client, &clientInfo, &r.TokenLabel, &r.PrincipalKind,
+		&r.Ingress, &r.CallerIP, &r.ProtocolVersion, &r.ApprovalDelivery, &r.TraceID, &r.SpanID,
+		&argsMasked, &r.ArgsSHA256, &reqBytes, &r.Classification, &r.Decision, &r.RuleID,
+		&r.ApprovalID, &durMs, &gwMs, &resMs, &waitMs, &resBytes,
+		&r.ResultSHA256, &r.ResultPreview, &maskedCnt, &trunc, &r.ErrorKind, &r.ErrorMessage,
+		&facets, &r.ActionSHA256, &r.ExecutedSHA256, &outUnk, &r.DecidedVia,
+		&r.CommentSHA256, &r.PrevSHA256, &r.RowSHA256,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return audit.ToolCallRow{}, ErrNotFound
+	}
+	if err != nil {
+		return audit.ToolCallRow{}, err
+	}
+	if clientInfo.Valid {
+		r.ClientInfoJSON = json.RawMessage(clientInfo.String)
+	}
+	if argsMasked.Valid {
+		r.ArgsMaskedJSON = json.RawMessage(argsMasked.String)
+	}
+	if facets.Valid {
+		r.FacetsJSON = json.RawMessage(facets.String)
+	}
+	r.RequestBytes = nullInt64Ptr(reqBytes)
+	r.DurationMs = nullInt64Ptr(durMs)
+	r.GatewayMs = nullInt64Ptr(gwMs)
+	r.ResourceMs = nullInt64Ptr(resMs)
+	r.ApprovalWaitMs = nullInt64Ptr(waitMs)
+	r.ResultBytes = nullInt64Ptr(resBytes)
+	if maskedCnt.Valid {
+		v := int(maskedCnt.Int64)
+		r.MaskedCount = &v
+	}
+	r.Truncated = nullBoolPtr(trunc)
+	r.OutcomeUnknown = nullBoolPtr(outUnk)
+	return r, nil
+}
+
+func (s *Store) GetSetupChangeByID(ctx context.Context, id int64) (audit.SetupChangeRow, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT id, created_at, what, subject, change_from, change_to, reason, by_actor,
+			env, endpoint_slug, connection_name, details_json, prev_sha256, row_sha256
+		 FROM audit_setup_changes WHERE id=?`, id)
+	var r audit.SetupChangeRow
+	var details sql.NullString
+	err := row.Scan(
+		&r.ID, &r.CreatedAtMs, &r.What, &r.Subject, &r.ChangeFrom, &r.ChangeTo, &r.Reason, &r.ByActor,
+		&r.Env, &r.EndpointSlug, &r.ConnectionName, &details, &r.PrevSHA256, &r.RowSHA256,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return audit.SetupChangeRow{}, ErrNotFound
+	}
+	if err != nil {
+		return audit.SetupChangeRow{}, err
+	}
+	if details.Valid {
+		r.DetailsJSON = json.RawMessage(details.String)
+	}
+	return r, nil
+}
+
+// ── Companion Audit Detail Tables (Non-Hashed Enriched Previews) ────────────────────────────────
+
+func (s *Store) UpsertAuditCallDetail(ctx context.Context, d *AuditCallDetail) error {
+	if d == nil || strings.TrimSpace(d.CallID) == "" {
+		return nil
+	}
+	if d.CreatedAtMs == 0 {
+		d.CreatedAtMs = s.now().UnixMilli()
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO audit_call_details(
+			call_id, connection_type, connection_env, client_name, action_language, action_text,
+			arguments_json, result_preview, policy_reason, error_detail, approval_id, created_at_ms
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(call_id) DO UPDATE SET
+			connection_type = CASE WHEN excluded.connection_type != '' THEN excluded.connection_type ELSE audit_call_details.connection_type END,
+			connection_env  = CASE WHEN excluded.connection_env  != '' THEN excluded.connection_env  ELSE audit_call_details.connection_env  END,
+			client_name     = CASE WHEN excluded.client_name     != '' THEN excluded.client_name     ELSE audit_call_details.client_name     END,
+			action_language = CASE WHEN excluded.action_language != '' THEN excluded.action_language ELSE audit_call_details.action_language END,
+			action_text     = CASE WHEN excluded.action_text     != '' THEN excluded.action_text     ELSE audit_call_details.action_text     END,
+			arguments_json  = CASE WHEN excluded.arguments_json  != '' THEN excluded.arguments_json  ELSE audit_call_details.arguments_json  END,
+			result_preview  = CASE WHEN excluded.result_preview  != '' THEN excluded.result_preview  ELSE audit_call_details.result_preview  END,
+			policy_reason   = CASE WHEN excluded.policy_reason   != '' THEN excluded.policy_reason   ELSE audit_call_details.policy_reason   END,
+			error_detail    = CASE WHEN excluded.error_detail    != '' THEN excluded.error_detail    ELSE audit_call_details.error_detail    END,
+			approval_id     = CASE WHEN excluded.approval_id     != '' THEN excluded.approval_id     ELSE audit_call_details.approval_id     END`,
+		d.CallID, d.ConnectionType, d.ConnectionEnv, d.ClientName, d.ActionLanguage, d.ActionText,
+		d.ArgumentsJSON, d.ResultPreview, d.PolicyReason, d.ErrorDetail, d.ApprovalID, d.CreatedAtMs)
+	return err
+}
+
+func (s *Store) GetAuditCallDetail(ctx context.Context, callID string) (AuditCallDetail, error) {
+	var d AuditCallDetail
+	err := s.db.QueryRowContext(ctx,
+		`SELECT call_id, connection_type, connection_env, client_name, action_language, action_text,
+			arguments_json, result_preview, policy_reason, error_detail, approval_id, created_at_ms
+		 FROM audit_call_details WHERE call_id=?`, callID).
+		Scan(&d.CallID, &d.ConnectionType, &d.ConnectionEnv, &d.ClientName, &d.ActionLanguage, &d.ActionText,
+			&d.ArgumentsJSON, &d.ResultPreview, &d.PolicyReason, &d.ErrorDetail, &d.ApprovalID, &d.CreatedAtMs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AuditCallDetail{}, ErrNotFound
+	}
+	return d, err
+}
+
+func (s *Store) GetAuditCallDetailByApproval(ctx context.Context, approvalID string) (AuditCallDetail, error) {
+	var d AuditCallDetail
+	err := s.db.QueryRowContext(ctx,
+		`SELECT call_id, connection_type, connection_env, client_name, action_language, action_text,
+			arguments_json, result_preview, policy_reason, error_detail, approval_id, created_at_ms
+		 FROM audit_call_details WHERE approval_id=? ORDER BY created_at_ms DESC LIMIT 1`, approvalID).
+		Scan(&d.CallID, &d.ConnectionType, &d.ConnectionEnv, &d.ClientName, &d.ActionLanguage, &d.ActionText,
+			&d.ArgumentsJSON, &d.ResultPreview, &d.PolicyReason, &d.ErrorDetail, &d.ApprovalID, &d.CreatedAtMs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AuditCallDetail{}, ErrNotFound
+	}
+	return d, err
+}
+
+func (s *Store) ListAuditCallDetails(ctx context.Context) (map[string]AuditCallDetail, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT call_id, connection_type, connection_env, client_name, action_language, action_text,
+			arguments_json, result_preview, policy_reason, error_detail, approval_id, created_at_ms
+		 FROM audit_call_details`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]AuditCallDetail)
+	for rows.Next() {
+		var d AuditCallDetail
+		if err := rows.Scan(&d.CallID, &d.ConnectionType, &d.ConnectionEnv, &d.ClientName, &d.ActionLanguage, &d.ActionText,
+			&d.ArgumentsJSON, &d.ResultPreview, &d.PolicyReason, &d.ErrorDetail, &d.ApprovalID, &d.CreatedAtMs); err != nil {
+			return nil, err
+		}
+		out[d.CallID] = d
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertAuditSetupDetail(ctx context.Context, d *AuditSetupDetail) error {
+	if d == nil || strings.TrimSpace(d.ChangeID) == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO audit_setup_details(change_id, detail_json, error_detail)
+		 VALUES (?,?,?)
+		 ON CONFLICT(change_id) DO UPDATE SET
+		   detail_json  = CASE WHEN excluded.detail_json  != '' THEN excluded.detail_json  ELSE audit_setup_details.detail_json  END,
+		   error_detail = CASE WHEN excluded.error_detail != '' THEN excluded.error_detail ELSE audit_setup_details.error_detail END`,
+		d.ChangeID, d.DetailJSON, d.ErrorDetail)
+	return err
+}
+
+func (s *Store) GetAuditSetupDetail(ctx context.Context, changeID string) (AuditSetupDetail, error) {
+	var d AuditSetupDetail
+	err := s.db.QueryRowContext(ctx,
+		`SELECT change_id, detail_json, error_detail FROM audit_setup_details WHERE change_id=?`, changeID).
+		Scan(&d.ChangeID, &d.DetailJSON, &d.ErrorDetail)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AuditSetupDetail{}, ErrNotFound
+	}
+	return d, err
+}
+
+// FindApprovalForToolCall looks up the closest matching approval for historical audit rows
+// that predate audit_call_details or lack an explicit approval_id link.
+func (s *Store) FindApprovalForToolCall(ctx context.Context, connName, toolName string, createdAtMs int64) (Approval, error) {
+	const windowMs = int64(15 * 60 * 1000)
+	return scanApprovalRow(s.db.QueryRowContext(ctx,
+		`SELECT `+approvalSelectCols+` FROM approvals
+		 WHERE connection_name=? AND tool_name=? AND created_at BETWEEN ? AND ?
+		 ORDER BY ABS(created_at - ?) ASC LIMIT 1`,
+		connName, toolName, createdAtMs-windowMs, createdAtMs+windowMs, createdAtMs))
 }
 
 // UpdateAuditHeadAnchor computes and stores the HMAC-authenticated audit head anchor in meta.

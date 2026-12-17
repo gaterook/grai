@@ -172,6 +172,30 @@ type ConnectionDraft struct {
 	ExpiresAt        int64           `json:"expiresAt"`
 }
 
+// AuditCallDetail stores bounded, masked execution details alongside append-only audit_tool_calls
+// without altering any hashed column of the tamper-evident audit chain.
+type AuditCallDetail struct {
+	CallID         string `json:"callId"`
+	ConnectionType string `json:"connectionType"`
+	ConnectionEnv  string `json:"connectionEnv"`
+	ClientName     string `json:"clientName"`
+	ActionLanguage string `json:"actionLanguage"`
+	ActionText     string `json:"actionText"`
+	ArgumentsJSON  string `json:"argumentsJson"`
+	ResultPreview  string `json:"resultPreview"`
+	PolicyReason   string `json:"policyReason"`
+	ErrorDetail    string `json:"errorDetail"`
+	ApprovalID     string `json:"approvalId"`
+	CreatedAtMs    int64  `json:"createdAtMs"`
+}
+
+// AuditSetupDetail stores companion masked details alongside append-only audit_setup_changes.
+type AuditSetupDetail struct {
+	ChangeID    string `json:"changeId"`
+	DetailJSON  string `json:"detailJson"`
+	ErrorDetail string `json:"errorDetail"`
+}
+
 // ── Row MAC Helpers ─────────────────────────────────────────────────────────────────────────────
 
 func endpointMACPayload(e Endpoint) ([]byte, error) {
