@@ -167,6 +167,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /t/{ticketId}", s.handleTicketEntry)
 	mux.HandleFunc("GET /console", s.handleConsolePage)
 	mux.HandleFunc("GET /connect", s.handleConnectPage)
+	mux.HandleFunc("GET /connections/{id}", s.handleConnectionEditPage)
 	mux.HandleFunc("GET /approvals", s.handleApprovalsPage)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
@@ -187,6 +188,18 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/connections", s.apiGuard(true, s.apiSaveDirectConnection))
 	mux.HandleFunc("POST /api/connections/health", s.apiGuard(true, s.apiCheckAllConnectionsHealth))
 	mux.HandleFunc("POST /api/connections/test", s.apiGuard(true, s.apiTestDirectConnection))
+	mux.HandleFunc("POST /api/connections/suggest", s.apiGuard(true, s.apiSuggestConnection))
+	mux.HandleFunc("POST /api/connections/databases", s.apiGuard(true, s.apiDiscoverDatabases))
+	mux.HandleFunc("POST /api/connections/projects", s.apiGuard(true, s.apiDiscoverProjects))
+	mux.HandleFunc("POST /api/connections/browse-files", s.apiGuard(true, s.apiBrowseRemoteFiles))
+	mux.HandleFunc("GET /api/connections/{id}", s.apiGuard(false, s.apiGetConnectionDetail))
+	mux.HandleFunc("PUT /api/connections/{id}", s.apiGuard(true, s.apiUpdateConnection))
+	mux.HandleFunc("DELETE /api/connections/{id}", s.apiGuard(true, s.apiDeleteConnection))
+	mux.HandleFunc("POST /api/connections/{id}/update", s.apiGuard(true, s.apiUpdateConnection))
+	mux.HandleFunc("POST /api/connections/{id}/test-edit", s.apiGuard(true, s.apiTestConnectionEdit))
+	mux.HandleFunc("POST /api/connections/{id}/secrets", s.apiGuard(true, s.apiReplaceConnectionSecret))
+	mux.HandleFunc("POST /api/connections/{id}/tools/mode", s.apiGuard(true, s.apiSetConnectionToolMode))
+	mux.HandleFunc("POST /api/connections/{id}/delete", s.apiGuard(true, s.apiDeleteConnection))
 	mux.HandleFunc("POST /api/connections/{id}/health", s.apiGuard(true, s.apiCheckConnectionHealth))
 	mux.HandleFunc("POST /api/connections/{id}/test", s.apiGuard(true, s.apiTestConnectionByID))
 	mux.HandleFunc("POST /api/connections/{id}/disable", s.apiGuard(true, s.apiDisableConnection))
@@ -339,6 +352,10 @@ func (s *Server) handleConnectPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized. Open GRAI using `grai open connect` or a ticket link.", http.StatusUnauthorized)
 		return
 	}
+	if editID := strings.TrimSpace(r.URL.Query().Get("edit")); editID != "" {
+		http.Redirect(w, r, "/connections/"+url.PathEscape(editID), http.StatusFound)
+		return
+	}
 	ft, err := s.engine.CreateFormTicket(r.Context(), "loopback", "connection-form", r.URL.Query().Get("type"), "", 15*time.Minute)
 	if err != nil {
 		http.Error(w, "Could not create form ticket.", http.StatusInternalServerError)
@@ -363,7 +380,40 @@ func (s *Server) handleConnectPage(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleConnectionEditPage(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticatePage(w, r) {
+		http.Error(w, "Unauthorized. Open GRAI using `grai open` or a ticket link.", http.StatusUnauthorized)
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	detail, err := s.engine.GetConnectionDetail(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, ops.ErrNotFound) {
+			s.renderScreenStatus(w, http.StatusNotFound, "connection-edit", map[string]any{
+				"mode":      "loopback",
+				"csrfToken": s.csrfToken,
+				"initialData": map[string]any{
+					"notFound":    true,
+					"requestedId": id,
+				},
+			})
+			return
+		}
+		http.Error(w, "Could not load connection details.", http.StatusInternalServerError)
+		return
+	}
+	s.renderScreen(w, "connection-edit", map[string]any{
+		"mode":        "loopback",
+		"csrfToken":   s.csrfToken,
+		"initialData": detail,
+	})
+}
+
 func (s *Server) renderScreen(w http.ResponseWriter, name string, bootstrap map[string]any) {
+	s.renderScreenStatus(w, http.StatusOK, name, bootstrap)
+}
+
+func (s *Server) renderScreenStatus(w http.ResponseWriter, status int, name string, bootstrap map[string]any) {
 	raw, err := json.Marshal(bootstrap)
 	if err != nil {
 		http.Error(w, "Internal error", http.StatusInternalServerError)
@@ -375,7 +425,7 @@ func (s *Server) renderScreen(w http.ResponseWriter, name string, bootstrap map[
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(status)
 	_, _ = io.WriteString(w, page)
 }
 
@@ -573,7 +623,7 @@ func (s *Server) apiTestConnectionByID(w http.ResponseWriter, r *http.Request) {
 func (s *Server) apiDisableConnection(w http.ResponseWriter, r *http.Request) {
 	conn, err := s.engine.DisableConnection(r.Context(), r.PathValue("id"), "loopback-user", "disabled via loopback console")
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		writeOpsError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"id": conn.ID, "name": conn.Name, "enabled": conn.Enabled})
@@ -582,10 +632,194 @@ func (s *Server) apiDisableConnection(w http.ResponseWriter, r *http.Request) {
 func (s *Server) apiEnableConnection(w http.ResponseWriter, r *http.Request) {
 	conn, err := s.engine.EnableConnection(r.Context(), r.PathValue("id"), "loopback-user", "enabled via loopback console")
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		writeOpsError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"id": conn.ID, "name": conn.Name, "enabled": conn.Enabled})
+}
+
+func (s *Server) apiGetConnectionDetail(w http.ResponseWriter, r *http.Request) {
+	det, err := s.engine.GetConnectionDetail(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeOpsError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, det)
+}
+
+func (s *Server) apiUpdateConnection(w http.ResponseWriter, r *http.Request) {
+	var req ops.UpdateConnectionRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	det, err := s.engine.UpdateConnectionFromUI(r.Context(), r.PathValue("id"), req)
+	if err != nil {
+		writeOpsError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, det)
+}
+
+func (s *Server) apiTestConnectionEdit(w http.ResponseWriter, r *http.Request) {
+	var req ops.TestConnectionEditRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := s.engine.TestConnectionEdit(r.Context(), r.PathValue("id"), req)
+	if err != nil {
+		writeOpsError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) apiReplaceConnectionSecret(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Field    string `json:"field"`
+		Value    string `json:"value"`
+		Source   string `json:"source"`
+		Path     string `json:"path"`
+		Selector string `json:"selector"`
+		Key      string `json:"key"`
+		Ref      string `json:"ref"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var (
+		meta ops.SecretMetaView
+		err  error
+	)
+	srcLower := strings.ToLower(strings.TrimSpace(body.Source))
+	if srcLower == "file" || srcLower == "env" || srcLower == "store" {
+		meta, err = s.engine.ReplaceConnectionSecretFromSource(r.Context(), r.PathValue("id"), body.Field, ops.EditSecretSource{
+			Source:   srcLower,
+			Value:    body.Value,
+			Path:     body.Path,
+			Selector: body.Selector,
+			Key:      body.Key,
+			Ref:      body.Ref,
+		})
+	} else {
+		meta, err = s.engine.ReplaceConnectionSecret(r.Context(), r.PathValue("id"), body.Field, []byte(body.Value), body.Source)
+	}
+	if err != nil {
+		writeOpsError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, meta)
+}
+
+func (s *Server) apiSetConnectionToolMode(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Tool string `json:"tool"`
+		Mode string `json:"mode"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	id := r.PathValue("id")
+	toolName := strings.TrimSpace(body.Tool)
+	if toolName == "*" {
+		tools, err := s.engine.SetAllConnectionToolModes(r.Context(), id, body.Mode)
+		if err != nil {
+			writeOpsError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"tools": tools})
+		return
+	}
+	tpView, err := s.engine.SetConnectionToolMode(r.Context(), id, toolName, body.Mode)
+	if err != nil {
+		writeOpsError(w, err)
+		return
+	}
+	out := map[string]any{"tool": tpView}
+	if det, derr := s.engine.GetConnectionDetail(r.Context(), id); derr == nil {
+		out["tools"] = det.Tools
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) apiDeleteConnection(w http.ResponseWriter, r *http.Request) {
+	if err := s.engine.DeleteConnection(r.Context(), r.PathValue("id"), "loopback-user"); err != nil {
+		writeOpsError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) apiSuggestConnection(w http.ResponseWriter, r *http.Request) {
+	var req ops.HelperRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := s.engine.SuggestConnection(r.Context(), req)
+	if err != nil {
+		writeOpsError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) apiDiscoverDatabases(w http.ResponseWriter, r *http.Request) {
+	var req ops.HelperRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := s.engine.DiscoverDatabases(r.Context(), req)
+	if err != nil {
+		writeOpsError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) apiDiscoverProjects(w http.ResponseWriter, r *http.Request) {
+	var req ops.HelperRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := s.engine.DiscoverProjects(r.Context(), req)
+	if err != nil {
+		writeOpsError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) apiBrowseRemoteFiles(w http.ResponseWriter, r *http.Request) {
+	var req ops.HelperRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := s.engine.BrowseRemoteFiles(r.Context(), req)
+	if err != nil {
+		writeOpsError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func writeOpsError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ops.ErrNotFound), errors.Is(err, store.ErrNotFound):
+		writeJSONError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, ops.ErrAccessDenied):
+		writeJSONError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, store.ErrConflict):
+		writeJSONError(w, http.StatusConflict, err.Error())
+	default:
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+	}
 }
 
 func (s *Server) apiTestDirectConnection(w http.ResponseWriter, r *http.Request) {

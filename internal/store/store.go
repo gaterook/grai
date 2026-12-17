@@ -440,6 +440,27 @@ func (s *Store) DeleteConnection(ctx context.Context, id string) error {
 	return nil
 }
 
+// DeleteConnectionAtomic deletes all encrypted secrets, tool pairs, and the connection row
+// inside a single SQLite transaction while leaving append-only audit logs untouched.
+func (s *Store) DeleteConnectionAtomic(ctx context.Context, id string) error {
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM secrets WHERE connection_id=?`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tool_pairs WHERE connection_id=?`, id); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM connections WHERE id=?`, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
 func scanConnection(row *sql.Row) (Connection, error) {
 	var c Connection
 	var cfg, meta string
@@ -761,6 +782,34 @@ func (s *Store) ListRunningApprovals(ctx context.Context) ([]Approval, error) {
 	}
 	defer rows.Close()
 	return scanApprovals(rows)
+}
+
+func (s *Store) ListPendingApprovalsForConnection(ctx context.Context, connID, connName string) ([]Approval, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+approvalSelectCols+` FROM approvals
+		 WHERE status='PENDING' AND (connection_id=? OR (connection_id='' AND connection_name=?))
+		 ORDER BY created_at ASC`,
+		connID, connName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanApprovals(rows)
+}
+
+func (s *Store) CountRecentCallsForConnection(ctx context.Context, connName string, sinceMs int64) (int, error) {
+	var n int
+	var err error
+	if sinceMs > 0 {
+		err = s.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM audit_tool_calls WHERE connection_name=? AND created_at >= ?`,
+			connName, sinceMs).Scan(&n)
+	} else {
+		err = s.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM audit_tool_calls WHERE connection_name=?`,
+			connName).Scan(&n)
+	}
+	return n, err
 }
 
 // TransitionApprovalTx performs a versioned compare-and-set status transition.

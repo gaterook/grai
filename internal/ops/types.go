@@ -97,6 +97,80 @@ type ConnectionDetail struct {
 	Tools       []ToolSummary      `json:"tools"`
 }
 
+// SecretMetaView exposes write-only encrypted secret metadata for the Connection Edit screen (NEVER plaintext!).
+type SecretMetaView struct {
+	Field     string `json:"field"`
+	Version   int    `json:"version"`
+	Source    string `json:"source"`
+	UpdatedAt string `json:"updatedAt"`
+}
+
+// ToolPairView describes one tool mode configuration on the Connection Edit Tools tab.
+type ToolPairView struct {
+	ToolName              string `json:"toolName"`
+	Title                 string `json:"title,omitempty"`
+	Description           string `json:"description,omitempty"`
+	Mode                  string `json:"mode"`
+	DefaultMode           string `json:"defaultMode"`
+	ProdDefaultMode       string `json:"prodDefaultMode"`
+	Nature                string `json:"nature,omitempty"`
+	ReadOnlyAllowed       bool   `json:"readOnlyAllowed"`
+	RequiresHumanApproval bool   `json:"requiresHumanApproval,omitempty"`
+}
+
+// ConnectionEditView is the full zero-secret payload returned by GetConnectionDetail and PUT /api/connections/{id}.
+type ConnectionEditView struct {
+	ID                    string           `json:"id"`
+	Name                  string           `json:"name"`
+	Type                  string           `json:"type"`
+	TypeName              string           `json:"typeName"`
+	Env                   string           `json:"env"`
+	Enabled               bool             `json:"enabled"`
+	Host                  string           `json:"host,omitempty"`
+	Target                string           `json:"target,omitempty"`
+	IconURL               string           `json:"iconUrl,omitempty"`
+	IconDataURI           string           `json:"iconDataUri,omitempty"`
+	Config                map[string]any   `json:"config"`
+	ConfigVersion         int64            `json:"configVersion"`
+	Secrets               []SecretMetaView `json:"secrets"`
+	SecretFields          []string         `json:"secretFields"`
+	Health                ConnectionHealth `json:"health"`
+	Schema                map[string]any   `json:"schema"`
+	Tools                 []ToolPairView   `json:"tools"`
+	PendingApprovalsCount int              `json:"pendingApprovalsCount"`
+	RecentCallsCount      int              `json:"recentCallsCount"`
+	CreatedAt             int64            `json:"createdAt"`
+	UpdatedAt             int64            `json:"updatedAt"`
+}
+
+// EditSecretSource specifies an optional file, env, store, or direct secret override during edit/test/replace.
+type EditSecretSource struct {
+	Source   string `json:"source"` // "loopback_value" | "direct" | "file" | "env" | "store"
+	Value    string `json:"value,omitempty"`
+	Path     string `json:"path,omitempty"`
+	Selector string `json:"selector,omitempty"`
+	Key      string `json:"key,omitempty"`
+	Ref      string `json:"ref,omitempty"`
+}
+
+// TestConnectionEditRequest tests unsaved edits against an existing connection without mutating stored state.
+type TestConnectionEditRequest struct {
+	Env           string                      `json:"env,omitempty"`
+	Config        map[string]any              `json:"config,omitempty"`
+	Secrets       map[string]string           `json:"secrets,omitempty"`
+	SecretSources map[string]EditSecretSource `json:"secretSources,omitempty"`
+	TrustHostKey  bool                        `json:"trustHostKey,omitempty"`
+}
+
+// UpdateConnectionRequest updates an existing connection's name, env, non-secret config, and any overridden secrets.
+type UpdateConnectionRequest struct {
+	Name          string                      `json:"name,omitempty"`
+	Env           string                      `json:"env,omitempty"`
+	Config        map[string]any              `json:"config,omitempty"`
+	Secrets       map[string]string           `json:"secrets,omitempty"`
+	SecretSources map[string]EditSecretSource `json:"secretSources,omitempty"`
+}
+
 // ConnectorTypeSummary describes a connector type or compatible card.
 type ConnectorTypeSummary struct {
 	Type           string   `json:"type"`

@@ -1072,16 +1072,22 @@ type InvalidateParams struct {
 
 type BrowseFilesParams struct {
 	Generation string           `json:"generation"`
+	CallID     string           `json:"callId,omitempty"`
 	CallToken  string           `json:"callToken"`
 	Connection ConnectionConfig `json:"connection"`
 	Path       string           `json:"path,omitempty"`
 	TimeoutMs  int64            `json:"timeoutMs"`
+	Limits     Limits           `json:"limits"`
+	Egress     EgressGrant      `json:"egress"`
 }
 
 type ReadResourceParams struct {
 	Generation string           `json:"generation"`
+	CallID     string           `json:"callId,omitempty"`
 	CallToken  string           `json:"callToken"`
 	Connection ConnectionConfig `json:"connection"`
 	URI        string           `json:"uri"`
 	TimeoutMs  int64            `json:"timeoutMs"`
+	Limits     Limits           `json:"limits"`
+	Egress     EgressGrant      `json:"egress"`
 }

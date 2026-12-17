@@ -89,6 +89,18 @@ func TestRenderLoopbackPageEscapesScriptTagAndValidatesJSON(t *testing.T) {
 	if _, _, _, err := RenderMcpApp("does-not-exist"); err == nil {
 		t.Fatal("expected error for unknown screen")
 	}
+
+	// Verify connection-edit renders cleanly via RenderLoopbackPage with responsive & edit CSS embedded.
+	editHTML, err := RenderLoopbackPage("connection-edit", `{"mode":"loopback","csrfToken":"tok","initialData":{"id":"cn_1","name":"orders-db","type":"postgres","env":"dev"}}`)
+	if err != nil {
+		t.Fatalf("RenderLoopbackPage(connection-edit) error: %v", err)
+	}
+	if !strings.Contains(editHTML, `id="connection-edit-page"`) || !strings.Contains(editHTML, `connect-src 'self'`) {
+		t.Fatal("connection-edit loopback page missing expected root or CSP")
+	}
+	if !strings.Contains(editHTML, `.grai-connections-table`) || !strings.Contains(editHTML, `.grai-status-btn`) {
+		t.Fatal("expected responsive connections table and connection-edit CSS classes in StrippedKitCSS")
+	}
 }
 
 func TestNoPinOrUnlockPrompts(t *testing.T) {

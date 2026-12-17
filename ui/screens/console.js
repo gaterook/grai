@@ -239,13 +239,21 @@ export function mountConsole(win, options = {}) {
     for (const conn of connections) {
       const tr = doc.createElement('tr');
       const connKey = conn.id || conn.name || '';
+      const editHref = connKey ? `/connections/${encodeURIComponent(connKey)}` : '';
       const enabled = conn.enabled !== false;
       const isChecking = enabled && (checkingAll || checkingIds.has(connKey) || (conn.name && checkingIds.has(conn.name)));
+      const targetText = conn.target || conn.host || '—';
 
       const nameTd = doc.createElement('td');
-      nameTd.className = 'gw-table__cell--mono';
-      const nameWrap = doc.createElement('span');
-      nameWrap.className = 'grai-conn-name';
+      nameTd.className = 'gw-table__cell--mono grai-col-name';
+      const nameStack = doc.createElement('div');
+      nameStack.className = 'grai-conn-cell';
+      const nameWrap = editHref ? doc.createElement('a') : doc.createElement('span');
+      nameWrap.className = editHref ? 'grai-conn-name grai-conn-link' : 'grai-conn-name';
+      if (editHref) {
+        nameWrap.setAttribute('href', editHref);
+        nameWrap.setAttribute('data-action', 'edit-connection');
+      }
       const iconSrc = pickIconSrc(
         transport.mode,
         conn.iconUrl || fallbackIconUrlForType(conn.type, conn.mark),
@@ -254,14 +262,24 @@ export function mountConsole(win, options = {}) {
       const logo = createLogoBadge(doc, iconSrc);
       if (logo) nameWrap.appendChild(logo);
       const nameSpan = doc.createElement('span');
+      nameSpan.className = 'grai-conn-name__text';
       nameSpan.textContent = conn.name || '—';
       nameWrap.appendChild(nameSpan);
-      nameTd.appendChild(nameWrap);
+      nameStack.appendChild(nameWrap);
+      if (targetText && targetText !== '—') {
+        const subTarget = doc.createElement('span');
+        subTarget.className = 'grai-conn-subtarget';
+        subTarget.textContent = targetText;
+        subTarget.setAttribute('title', targetText);
+        nameStack.appendChild(subTarget);
+      }
+      nameTd.appendChild(nameStack);
       tr.appendChild(nameTd);
 
-      tr.appendChild(makeCell(doc, conn.typeName || conn.type || '—'));
+      tr.appendChild(makeCell(doc, conn.typeName || conn.type || '—', 'grai-col-type'));
 
       const envTd = doc.createElement('td');
+      envTd.className = 'grai-col-env';
       const env = (conn.env || 'dev').toLowerCase();
       const envBadge = doc.createElement('span');
       envBadge.className = `gw-env gw-env--${['dev', 'stage', 'prod'].includes(env) ? env : 'dev'}`;
@@ -269,9 +287,19 @@ export function mountConsole(win, options = {}) {
       envTd.appendChild(envBadge);
       tr.appendChild(envTd);
 
-      tr.appendChild(makeCell(doc, conn.target || conn.host || '—', 'gw-table__cell--mono'));
+      const targetTd = doc.createElement('td');
+      targetTd.className = 'gw-table__cell--mono grai-col-target';
+      const targetSpan = doc.createElement('span');
+      targetSpan.className = 'grai-target-text';
+      targetSpan.textContent = targetText;
+      if (targetText && targetText !== '—') {
+        targetSpan.setAttribute('title', targetText);
+      }
+      targetTd.appendChild(targetSpan);
+      tr.appendChild(targetTd);
 
       const healthTd = doc.createElement('td');
+      healthTd.className = 'grai-col-health';
       const healthWrap = doc.createElement('div');
       healthWrap.className = 'grai-health-cell';
       const healthBadge = doc.createElement('span');
@@ -314,13 +342,23 @@ export function mountConsole(win, options = {}) {
       tr.appendChild(healthTd);
 
       const credTd = doc.createElement('td');
+      credTd.className = 'grai-col-creds';
       credTd.textContent = conn.credentialsStatus || (conn.hasCredentials ? 'stored' : 'none');
       tr.appendChild(credTd);
 
       const actTd = doc.createElement('td');
-      actTd.className = 'gw-table__cell--actions';
+      actTd.className = 'gw-table__cell--actions grai-col-actions';
       const actRow = doc.createElement('div');
       actRow.className = 'grai-row-actions';
+
+      if (editHref) {
+        const editBtn = doc.createElement('a');
+        editBtn.className = 'gw-btn gw-btn--secondary gw-btn--sm';
+        editBtn.setAttribute('href', editHref);
+        editBtn.setAttribute('data-action', 'edit');
+        editBtn.textContent = 'Edit';
+        actRow.appendChild(editBtn);
+      }
 
       const checkBtn = doc.createElement('button');
       checkBtn.type = 'button';
@@ -334,6 +372,7 @@ export function mountConsole(win, options = {}) {
       const toggleBtn = doc.createElement('button');
       toggleBtn.type = 'button';
       toggleBtn.className = 'gw-btn gw-btn--ghost gw-btn--sm';
+      toggleBtn.setAttribute('data-action', 'toggle-enabled');
       toggleBtn.textContent = enabled ? 'Disable' : 'Enable';
       toggleBtn.addEventListener('click', () => void toggleConnection(conn.name, !enabled));
       actRow.appendChild(toggleBtn);
@@ -1365,6 +1404,15 @@ export function mountConsole(win, options = {}) {
     }
   };
 
+  const tabFromHash = () => {
+    const raw = String(win.location?.hash || '').replace(/^#/, '').trim().toLowerCase();
+    return TABS.includes(raw) ? raw : null;
+  };
+  const onHashChange = () => {
+    const nextTab = tabFromHash();
+    if (nextTab) selectTab(nextTab);
+  };
+
   byId('theme-toggle-button').addEventListener('click', onThemeToggle);
   byId('contrast-toggle-button').addEventListener('click', onContrastToggle);
   byId('refresh-all-button').addEventListener('click', onRefresh);
@@ -1372,10 +1420,11 @@ export function mountConsole(win, options = {}) {
   byId('verify-chain-button').addEventListener('click', onVerify);
   byId('audit-filter').addEventListener('input', onFilter);
   byId('add-connection-button').addEventListener('click', onAddConnection);
+  win.addEventListener?.('hashchange', onHashChange);
 
   syncThemeButtons();
   renderQuickActions();
-  selectTab('connections');
+  selectTab(tabFromHash() || 'connections');
 
   function destroy() {
     if (destroyed) return;
@@ -1389,6 +1438,7 @@ export function mountConsole(win, options = {}) {
     byId('verify-chain-button').removeEventListener('click', onVerify);
     byId('audit-filter').removeEventListener('input', onFilter);
     byId('add-connection-button').removeEventListener('click', onAddConnection);
+    win.removeEventListener?.('hashchange', onHashChange);
   }
 
   return { destroy, transport, selectTab, applySnapshot, checkAllHealth, checkSingleHealth };

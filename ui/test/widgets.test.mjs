@@ -24,6 +24,7 @@ import {
   mountConnectionForm,
 } from '../screens/connection-form.js';
 import { mountConsole } from '../screens/console.js';
+import { mountConnectionEdit } from '../screens/connection-edit.js';
 
 const screensDir = new URL('../screens/', import.meta.url);
 const transportSrc = await readFile(new URL('transport.js', screensDir), 'utf8');
@@ -31,6 +32,8 @@ const approvalHtml = await readFile(new URL('approval-card.html', screensDir), '
 const approvalJs = await readFile(new URL('approval-card.js', screensDir), 'utf8');
 const connHtml = await readFile(new URL('connection-form.html', screensDir), 'utf8');
 const connJs = await readFile(new URL('connection-form.js', screensDir), 'utf8');
+const connEditHtml = await readFile(new URL('connection-edit.html', screensDir), 'utf8');
+const connEditJs = await readFile(new URL('connection-edit.js', screensDir), 'utf8');
 const consoleHtml = await readFile(new URL('console.html', screensDir), 'utf8');
 const consoleJs = await readFile(new URL('console.js', screensDir), 'utf8');
 
@@ -422,6 +425,7 @@ test('all single-file templates obey strict CSP placeholders, zero inline handle
   for (const [name, html, js] of [
     ['approval-card', approvalHtml, approvalJs],
     ['connection-form', connHtml, connJs],
+    ['connection-edit', connEditHtml, connEditJs],
     ['console', consoleHtml, consoleJs],
   ]) {
     assert.match(html, /<meta http-equiv="Content-Security-Policy" content="\{\{CSP\}\}">/, name);
@@ -2002,5 +2006,264 @@ test('console renders contextual Quick Actions strip, unhealthy private-host SSH
   assert.equal(copied[0], 'Analyze this repo and connect missing services in GRAI');
   assert.equal(chips[0].getAttribute('data-copied'), 'true');
 });
+
+// ── 12. Connection Edit Page & Console Edit Links / #activity Hash ──
+
+test('console renders Edit button and clickable connection name link to /connections/{id}, target tooltip, and opens #activity hash directly', async t => {
+  const longTarget = 'very-long-private-database-hostname.internal.example.com:5432/analytics_prod via bastion.example.com:22';
+  const h = createWindow(consoleHtml, {
+    mode: 'loopback',
+    bootstrap: {
+      mode: 'loopback',
+      csrfToken: 'csrf_edit_links',
+      initialData: {
+        status: { running: true, pid: 555, version: '0.6.0' },
+        connections: [
+          {
+            id: 'cn_pg_123',
+            name: 'analytics-pg',
+            type: 'postgres',
+            typeName: 'PostgreSQL',
+            iconUrl: '/assets/integrations/postgresql.svg',
+            env: 'prod',
+            target: longTarget,
+            enabled: true,
+            health: { state: 'healthy', latencyMs: 7 },
+            credentialsStatus: 'stored (1)',
+          },
+        ],
+        approvals: [],
+        activity: [],
+        auditChain: { valid: true, entries: 0 },
+        clients: [],
+      },
+    },
+  });
+  h.win.location = { hash: '#activity', assign() {} };
+
+  const con = mountConsole(h.win);
+  t.after(() => con.destroy());
+  await settle();
+
+  // #activity hash opens straight to Activity / Audit tab!
+  assert.equal(h.el('panel-activity').hidden, false);
+  assert.equal(h.el('panel-connections').hidden, true);
+  assert.equal(h.el('tab-activity').getAttribute('aria-selected'), 'true');
+
+  // hashchange switches tabs dynamically too!
+  h.win.location.hash = '#connections';
+  h.win.dispatchEvent(new FakeEvent('hashchange'));
+  assert.equal(h.el('panel-connections').hidden, false);
+
+  const row = h.el('connections-tbody').children[0];
+  assert.ok(row, 'must render connection row');
+
+  // Clickable connection name link points to /connections/{id}
+  const nameLink = row.querySelector('a.grai-conn-link');
+  assert.ok(nameLink, 'connection name must be a clickable <a> link');
+  assert.equal(nameLink.getAttribute('href'), '/connections/cn_pg_123');
+  assert.match(nameLink.textContent, /analytics-pg/);
+
+  // Explicit Edit button on every row points to /connections/{id}
+  const editBtn = row.querySelector('[data-action="edit"]');
+  assert.ok(editBtn, 'must render Edit button in row actions');
+  assert.equal(editBtn.getAttribute('href'), '/connections/cn_pg_123');
+  assert.equal(editBtn.textContent, 'Edit');
+
+  // Long Target carries full title tooltip for truncation hover
+  const targetSpan = row.querySelector('.grai-target-text');
+  assert.equal(targetSpan?.getAttribute('title'), longTarget);
+  const subTarget = row.querySelector('.grai-conn-subtarget');
+  assert.equal(subTarget?.getAttribute('title'), longTarget);
+});
+
+test('connection-edit renders GateRook sections, in-place secret replace, Test + Host-Key dialog, Tools bulk mode, Save, and Delete', async t => {
+  const calls = [];
+  let testAttempts = 0;
+  let assignedUrl = '';
+
+  const initialDetail = {
+    id: 'cn_orders_1',
+    name: 'orders-pg',
+    type: 'postgres',
+    typeName: 'PostgreSQL',
+    env: 'dev',
+    enabled: true,
+    host: 'db.internal',
+    target: 'db.internal:5432/orders via bastion.example.com:22',
+    iconUrl: '/assets/integrations/postgresql.svg',
+    config: {
+      connection: { host: 'db.internal', port: 5432, database: 'orders' },
+      credentials: { user: 'app_ro' },
+      sshTunnel: { host: 'bastion.example.com', port: 22, username: 'ops', credentials: { method: 'password' } },
+    },
+    configVersion: 1,
+    secrets: [
+      { field: '/credentials/password', version: 1, source: 'loopback', updatedAt: '2026-12-17T20:00:00Z' },
+    ],
+    secretFields: ['/credentials/password', '/sshTunnel/credentials/password', '/sshTunnel/credentials/privateKey'],
+    health: { state: 'healthy', latencyMs: 11, serverVersion: 'PostgreSQL 16.4', checkedAt: '2026-12-17T21:00:00Z' },
+    schema: REAL_TUNNEL_POSTGRES_SCHEMA,
+    tools: [
+      { toolName: 'sql_query', description: 'Run read-only SQL', mode: 'READ_ONLY', defaultMode: 'READ_ONLY', prodDefaultMode: 'READ_ONLY', readOnlyAllowed: true },
+      { toolName: 'sql_execute', description: 'Run mutating SQL', mode: 'APPROVAL', defaultMode: 'APPROVAL', prodDefaultMode: 'APPROVAL', readOnlyAllowed: false },
+    ],
+    pendingApprovalsCount: 2,
+    recentCallsCount: 5,
+  };
+
+  const fetchImpl = async (url, init) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    calls.push({ method: init.method, url, body });
+
+    if (url === '/api/connections/cn_orders_1/secrets' && init.method === 'POST') {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ field: body.field, version: 2, source: 'loopback', updatedAt: '2026-12-17T22:00:00Z' }),
+      };
+    }
+    if (url === '/api/connections/cn_orders_1/test-edit' && init.method === 'POST') {
+      testAttempts++;
+      if (testAttempts === 1) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            ok: false,
+            needsConfirmation: {
+              kind: 'host-key',
+              text: 'Confirm host key for bastion.example.com:22',
+              data: { host: 'bastion.example.com', port: 22, keyType: 'ssh-ed25519', fingerprint: 'SHA256:editKey123' },
+              configPatch: { sshTunnel: { hostKeys: { pinned: ['ssh-ed25519 AAAAC3NzaEditKey'] } } },
+            },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ ok: true, latencyMs: 14, serverVersion: 'PostgreSQL 16.4' }),
+      };
+    }
+    if (url === '/api/connections/cn_orders_1/tools/mode' && init.method === 'POST') {
+      const updatedTools = initialDetail.tools.map(tl => (body.tool === '*' || tl.toolName === body.tool
+        ? { ...tl, mode: body.mode === 'DEFAULT' ? tl.defaultMode : body.mode }
+        : tl));
+      return { ok: true, status: 200, text: async () => JSON.stringify({ tools: updatedTools }) };
+    }
+    if (url === '/api/connections/cn_orders_1' && init.method === 'PUT') {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ ...initialDetail, name: body.name, env: body.env, config: body.config, configVersion: 2 }),
+      };
+    }
+    if (url === '/api/connections/cn_orders_1/health' && init.method === 'POST') {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ health: { state: 'healthy', latencyMs: 9, serverVersion: 'PostgreSQL 16.4', checkedAt: '2026-12-17T22:01:00Z' } }),
+      };
+    }
+    if (url === '/api/connections/cn_orders_1' && init.method === 'DELETE') {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ deleted: true }) };
+    }
+    throw new Error(`unexpected fetch ${init.method} ${url}`);
+  };
+
+  const h = createWindow(connEditHtml, {
+    mode: 'loopback',
+    bootstrap: { mode: 'loopback', csrfToken: 'csrf_edit', initialData: initialDetail },
+    fetchImpl,
+  });
+  h.win.location = { assign(u) { assignedUrl = u; } };
+
+  const edit = mountConnectionEdit(h.win);
+  t.after(() => edit.destroy());
+  await settle();
+
+  // 1. Header, breadcrumb, View activity link, KPI strip, auto-expanded SSH tunnel!
+  assert.equal(h.el('breadcrumb-connections').getAttribute('href'), '/console');
+  assert.equal(h.el('view-activity-link').getAttribute('href'), '/console#activity');
+  assert.equal(h.el('breadcrumb-name').textContent, 'orders-pg');
+  assert.equal(h.el('edit-connector-logo').querySelector('img')?.getAttribute('src'), '/assets/integrations/postgresql.svg');
+  assert.equal(h.el('stat-tools-value').textContent, '2');
+  assert.equal(h.el('stat-creds-value').textContent, '1 encrypted');
+  assert.equal(h.el('ssh-tunnel-body').hidden, false, 'SSH tunnel must auto-expand when sshTunnel.host is configured');
+
+  // 2. Stored secret renders as data-state="stored", Replace -> editing -> Save calls /secrets without losing unsaved edits!
+  const dbIn = h.document.querySelector('[data-field-pointer="/connection/database"]');
+  dbIn.value = 'orders_v2';
+  dbIn.dispatchEvent(new FakeEvent('input'));
+
+  const secretEl = h.document.querySelector('[data-secret-pointer="/credentials/password"]');
+  assert.equal(secretEl?.getAttribute('data-state'), 'stored');
+  secretEl.querySelector('[data-secret-action="replace"]').click();
+  const editingEl = h.document.querySelector('[data-secret-pointer="/credentials/password"]');
+  assert.equal(editingEl?.getAttribute('data-state'), 'editing');
+  const pwIn = editingEl.querySelector('[data-field-pointer="/credentials/password"]');
+  pwIn.value = 'NewEncryptedPass_99!';
+  pwIn.dispatchEvent(new FakeEvent('input'));
+  editingEl.querySelector('[data-secret-action="save"]').click();
+  await settle();
+
+  assert.ok(calls.some(c => c.url === '/api/connections/cn_orders_1/secrets' && c.body.value === 'NewEncryptedPass_99!'));
+  assert.equal(h.document.querySelector('[data-secret-pointer="/credentials/password"]')?.getAttribute('data-state'), 'stored');
+  assert.equal(h.document.querySelector('[data-field-pointer="/connection/database"]')?.value, 'orders_v2', 'unsaved config edit must survive in-place secret replacement');
+
+  // 3. Switching to PROD reveals prod defaults alert; switching tabs keeps Settings mounted!
+  h.el('env-radio-prod').checked = true;
+  h.el('env-radio-prod').dispatchEvent(new FakeEvent('change'));
+  assert.equal(h.el('prod-defaults-alert').hidden, false);
+
+  h.el('tab-tools').click();
+  assert.equal(h.el('panel-tools').hidden, false);
+  assert.equal(h.el('panel-settings').hidden, true);
+
+  // Bulk "Set all to…" calls POST /tools/mode with tool="*"
+  h.el('tools-bulk-select').value = 'OFF';
+  h.el('tools-bulk-select').dispatchEvent(new FakeEvent('change'));
+  await settle();
+  assert.ok(calls.some(c => c.url === '/api/connections/cn_orders_1/tools/mode' && c.body.tool === '*' && c.body.mode === 'OFF'));
+
+  h.el('tab-settings').click();
+  assert.equal(h.document.querySelector('[data-field-pointer="/connection/database"]')?.value, 'orders_v2');
+
+  // 4. Test connection -> opens #dlg-trust on host-key confirmation -> Trust & re-test passes!
+  h.el('test-edit-button').click();
+  await settle();
+  assert.equal(h.el('dlg-trust').getAttribute('open'), '');
+  assert.match(h.el('dlg-trust-kv').textContent, /SHA256:editKey123/);
+  h.el('dlg-trust-confirm').click();
+  await settle();
+  const testCalls = calls.filter(c => c.url === '/api/connections/cn_orders_1/test-edit');
+  assert.equal(testCalls.length, 2);
+  assert.equal(testCalls[1].body.trustHostKey, true);
+
+  // 5. Save changes sends PUT /api/connections/{id} with updated config + pinned host key!
+  h.el('save-changes-button').click();
+  await settle();
+  const putCall = calls.find(c => c.method === 'PUT' && c.url === '/api/connections/cn_orders_1');
+  assert.ok(putCall);
+  assert.equal(putCall.body.env, 'prod');
+  assert.equal(putCall.body.config.connection.database, 'orders_v2');
+  assert.deepEqual(putCall.body.config.sshTunnel.hostKeys.pinned, ['ssh-ed25519 AAAAC3NzaEditKey']);
+
+  // 6. Clickable health pill triggers live health check!
+  h.el('edit-health-pill').click();
+  await settle();
+  assert.ok(calls.some(c => c.url === '/api/connections/cn_orders_1/health'));
+
+  // 7. Delete connection dialog shows pending approval count and calls DELETE -> redirects to /console!
+  h.el('open-delete-dialog-btn').click();
+  assert.equal(h.el('dlg-delete-connection').getAttribute('open'), '');
+  assert.equal(h.el('dlg-del-pending-alert').hidden, false);
+  h.el('confirm-delete-button').click();
+  await settle();
+  assert.ok(calls.some(c => c.method === 'DELETE' && c.url === '/api/connections/cn_orders_1'));
+  assert.equal(assignedUrl, '/console');
+});
+
 
 

@@ -883,3 +883,152 @@ html, body {
   border-inline-start-color: var(--gw-color-warning-solid);
   background: var(--gw-color-warning-subtle);
 }
+
+/* ── Connection Edit page controls & Responsive Connections table ── */
+
+.grai-status-btn {
+  appearance: none;
+  border: var(--gw-border-width-default) solid transparent;
+  background: transparent;
+  padding: var(--gw-space-0-5) var(--gw-space-2);
+  border-radius: var(--gw-radius-full);
+  cursor: pointer;
+  font: inherit;
+  transition: background-color var(--gw-motion-duration-fast) var(--gw-motion-ease-standard),
+    border-color var(--gw-motion-duration-fast) var(--gw-motion-ease-standard);
+}
+
+.grai-status-btn:hover:not(:disabled) {
+  background: var(--gw-color-bg-raised);
+  border-color: var(--gw-color-border-default);
+}
+
+.grai-status-btn:focus-visible {
+  outline: var(--gw-focus-width) solid var(--gw-color-border-focus);
+  outline-offset: var(--gw-focus-offset);
+}
+
+.grai-status-btn:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+
+.grai-secret-textarea {
+  flex: 1 1 100%;
+  min-inline-size: 0;
+}
+
+.grai-secret-import-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--gw-space-2);
+  margin-block-start: var(--gw-space-1-5);
+}
+
+.grai-reveal-btn {
+  font-size: var(--gw-type-caption-size);
+  font-weight: var(--gw-font-weight-medium, 500);
+  padding-inline: var(--gw-space-2-5, 10px);
+  cursor: pointer;
+}
+
+.grai-tool-desc {
+  margin: var(--gw-space-0-5) 0 0;
+}
+
+.grai-conn-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-inline-size: 0;
+}
+
+.grai-conn-link {
+  color: var(--gw-color-text-primary);
+  text-decoration: none;
+  font-weight: var(--gw-font-weight-semibold);
+  border-radius: var(--gw-radius-xs, 4px);
+}
+
+.grai-conn-link:hover {
+  color: var(--gw-color-text-link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.grai-conn-link:focus-visible {
+  outline: var(--gw-focus-width) solid var(--gw-color-border-focus);
+  outline-offset: var(--gw-focus-offset);
+}
+
+.grai-conn-name__text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-inline-size: 200px;
+}
+
+.grai-conn-subtarget {
+  display: none;
+  font-size: var(--gw-type-caption-size);
+  line-height: 1.3;
+  color: var(--gw-color-text-muted);
+  max-inline-size: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.grai-target-text {
+  display: inline-block;
+  max-inline-size: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
+@media (max-width: 1024px) {
+  .grai-target-text {
+    max-inline-size: 180px;
+  }
+}
+
+@media (max-width: 760px) {
+  .grai-shell--console {
+    padding: var(--gw-space-3);
+  }
+
+  .grai-connections-table th,
+  .grai-connections-table td {
+    padding-inline: var(--gw-space-2);
+    padding-block: var(--gw-space-2);
+  }
+
+  .grai-connections-table .grai-col-type,
+  .grai-connections-table .grai-col-target,
+  .grai-connections-table .grai-col-creds {
+    display: none;
+  }
+
+  .grai-connections-table .grai-conn-subtarget {
+    display: block;
+  }
+
+  .grai-connections-table .grai-conn-name__text {
+    max-inline-size: 150px;
+  }
+
+  .grai-connections-table .grai-health-cell,
+  .grai-connections-table .grai-health-detail {
+    max-inline-size: 135px;
+  }
+
+  .grai-connections-table .grai-row-actions {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: var(--gw-space-1);
+  }
+}

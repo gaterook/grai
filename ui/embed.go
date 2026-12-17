@@ -19,7 +19,7 @@ var AssetsFS embed.FS
 
 // ScreensFS holds the single-file GRAI screen templates, shared dual-transport helper, and layout CSS.
 //
-//go:embed screens/grai-screens.css screens/transport.js screens/approval-card.html screens/approval-card.js screens/connection-form.html screens/connection-form.js screens/console.html screens/console.js
+//go:embed screens/grai-screens.css screens/transport.js screens/approval-card.html screens/approval-card.js screens/connection-form.html screens/connection-form.js screens/connection-edit.html screens/connection-edit.js screens/console.html screens/console.js
 var ScreensFS embed.FS
 
 var (
@@ -33,6 +33,7 @@ var (
 	validScreens = map[string]struct{}{
 		"approval-card":   {},
 		"connection-form": {},
+		"connection-edit": {},
 		"console":         {},
 	}
 
@@ -52,7 +53,7 @@ type mcpRendered struct {
 
 // ScreenNames returns the supported single-file GRAI screen identifiers.
 func ScreenNames() []string {
-	return []string{"approval-card", "connection-form", "console"}
+	return []string{"approval-card", "connection-form", "connection-edit", "console"}
 }
 
 // KitCSS returns the full bundled GateRook Design Kit stylesheet.
