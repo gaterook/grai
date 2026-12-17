@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gaterook/grai/internal/version"
 )
 
 func createDummyBinary(t *testing.T, dir, name string) string {
@@ -54,6 +56,9 @@ func TestConnectClaudeDesktopDeterministicMCPBAndConfigJSON(t *testing.T) {
 			_ = rc.Close()
 			if m["manifest_version"] != "0.3" {
 				t.Fatalf("unexpected manifest_version: %v", m["manifest_version"])
+			}
+			if m["version"] != version.Version {
+				t.Fatalf("unexpected manifest version: got %v, want %s", m["version"], version.Version)
 			}
 			compat := m["compatibility"].(map[string]any)
 			plats := compat["platforms"].([]any)

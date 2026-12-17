@@ -494,7 +494,10 @@ func parseChecksumsTxt(text string, out map[string]string) {
 
 func inferOSArchFromFilename(name string) (osName, archName string, ok bool) {
 	lower := strings.ToLower(name)
-	if strings.HasSuffix(lower, ".txt") || strings.HasSuffix(lower, ".sig") || strings.HasSuffix(lower, ".sha256") || strings.HasSuffix(lower, ".json") {
+	if strings.HasSuffix(lower, ".txt") || strings.HasSuffix(lower, ".sig") || strings.HasSuffix(lower, ".sha256") ||
+		strings.HasSuffix(lower, ".json") || strings.HasSuffix(lower, ".mcpb") ||
+		strings.HasSuffix(lower, ".sh") || strings.HasSuffix(lower, ".ps1") || strings.HasSuffix(lower, ".md") ||
+		strings.Contains(lower, "runtime") {
 		return "", "", false
 	}
 	switch {

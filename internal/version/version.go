@@ -3,7 +3,7 @@ package version
 
 // Build metadata (overridden via -ldflags at release time).
 var (
-	Version         = "1.0.0"
+	Version         = "0.6.0"
 	ProtocolVersion = 1
 	Commit          = "dev"
 	BuildDate       = ""

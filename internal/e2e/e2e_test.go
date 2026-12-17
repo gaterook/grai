@@ -27,6 +27,7 @@ import (
 
 	"github.com/gaterook/grai/internal/daemon"
 	"github.com/gaterook/grai/internal/vault"
+	"github.com/gaterook/grai/internal/version"
 	_ "modernc.org/sqlite"
 )
 
@@ -68,7 +69,7 @@ func getBuiltBinary(t *testing.T) (string, int64) {
 
 		cmd := exec.Command(goBin, "build",
 			"-trimpath",
-			"-ldflags", "-s -w -X github.com/gaterook/grai/internal/version.Version=1.0.0",
+			"-ldflags", "-s -w -X github.com/gaterook/grai/internal/version.Version="+version.Version,
 			"-o", binPath,
 			"./cmd/grai",
 		)

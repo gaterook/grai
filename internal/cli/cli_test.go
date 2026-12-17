@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gaterook/grai/internal/daemon"
+	"github.com/gaterook/grai/internal/version"
 )
 
 func shortHomeDir(t *testing.T) string {
@@ -52,7 +53,7 @@ func TestCLIVersionScanClientsAndDaemonLifecycle(t *testing.T) {
 
 	// 1. version --json
 	code, out, stderr := run("", "version", "--json")
-	if code != 0 || !strings.Contains(out, `"version"`) {
+	if code != 0 || !strings.Contains(out, `"version": "`+version.Version+`"`) {
 		t.Fatalf("version failed: code=%d out=%q err=%q", code, out, stderr)
 	}
 

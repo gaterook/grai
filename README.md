@@ -9,6 +9,34 @@ GRAI is a pure-Go (`CGO_ENABLED=0`) + JVM local MCP gateway connecting **53 conn
 - **Single shared local daemon:** Multiple MCP hosts (Codex + Claude Desktop + Claude Code + Cursor) multiplex cleanly onto one lightweight daemon (`~/.grai/run/daemon.sock` on macOS/Linux; owner-only Named Pipe on Windows). The JVM plugin host starts lazily only on the first JVM connector call and idles down automatically.
 - **Verified self-updater:** `grai update --check` / `grai update --apply` verifies SHA-256 checksums, atomically swaps the binary (with Windows `.old` cleanup), and triggers graceful daemon drain/restart handoff.
 
+## Quick Install (`v0.6.0`)
+
+Each installer downloads the platform binary archive + portable JVM connector runtime (`plugin-host.jar` and all 22 connector modules), verifies SHA-256 against `checksums.txt`, and installs `grai` and `~/.grai/runtime/`.
+
+### macOS & Linux
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/gaterook/grai/v0.6.0/scripts/install.sh | sh
+```
+
+To pin a specific version or custom directory:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/gaterook/grai/v0.6.0/scripts/install.sh | sh -s -- --version v0.6.0
+```
+
+### Windows (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/gaterook/grai/v0.6.0/scripts/install.ps1 | iex
+```
+
+### Manual Download (GitHub Releases)
+
+Download prebuilt archives, per-platform Claude Desktop `.mcpb` bundles, `grai-runtime-0.6.0.{tar.gz,zip}`, `checksums.txt`, and `manifest.json` from [GitHub Releases (`v0.6.0`)](https://github.com/gaterook/grai/releases/tag/v0.6.0).
+
+> **Note:** Native Go features and external MCP servers require no extra runtime. Running the 52 JVM connector modules requires **Java 25+** (e.g. Amazon Corretto 25 or Eclipse Temurin 25). Run `grai doctor` to verify your setup.
+
 ## Quick Start
 
 ### 1. Connect your AI client
@@ -76,6 +104,6 @@ Requirements: Go 1.27+ (`CGO_ENABLED=0`), Java 25+, Maven 3.9+.
 # Build local binary, JVM plugin-host + 22 connector modules, and client bundles
 ./scripts/build.sh
 
-# Build 6-platform release archives, .mcpb bundles, checksums.txt, and manifest.json
-VERSION=1.0.0 ./scripts/release.sh
+# Build 6-platform release archives, .mcpb bundles, JVM runtime archives, checksums.txt, and manifest.json
+VERSION=0.6.0 ./scripts/release.sh
 ```

@@ -242,8 +242,18 @@ func TestGitHubReleasesFormatZipAndZipSlipRejection(t *testing.T) {
 				"body":         "GitHub release notes",
 				"assets": []map[string]any{
 					{
-						"name":                 "grai_2.1.0_windows_amd64.zip",
-						"browser_download_url": srvURL + "/assets/grai_2.1.0_windows_amd64.zip",
+						"name":                 "grai-2.1.0-windows-amd64.mcpb",
+						"browser_download_url": srvURL + "/assets/grai-2.1.0-windows-amd64.mcpb",
+						"size":                 1024,
+					},
+					{
+						"name":                 "grai-runtime-2.1.0.zip",
+						"browser_download_url": srvURL + "/assets/grai-runtime-2.1.0.zip",
+						"size":                 2048,
+					},
+					{
+						"name":                 "grai-2.1.0-windows-amd64.zip",
+						"browser_download_url": srvURL + "/assets/grai-2.1.0-windows-amd64.zip",
 						"size":                 len(zipBytes),
 					},
 					{
@@ -254,8 +264,8 @@ func TestGitHubReleasesFormatZipAndZipSlipRejection(t *testing.T) {
 				},
 			})
 		case "/assets/checksums.txt":
-			fmt.Fprintf(w, "%s  grai_2.1.0_windows_amd64.zip\n", zipSHA)
-		case "/assets/grai_2.1.0_windows_amd64.zip":
+			fmt.Fprintf(w, "%s  grai-2.1.0-windows-amd64.zip\n", zipSHA)
+		case "/assets/grai-2.1.0-windows-amd64.zip":
 			w.Header().Set("Content-Type", "application/zip")
 			_, _ = w.Write(zipBytes)
 		default:

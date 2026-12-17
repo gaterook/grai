@@ -950,7 +950,7 @@ test('console renders all 5 tabs, hash-chain verification badge, inspected appro
       ticket: 'tk_console',
       csrfToken: 'csrf_console',
       initialData: {
-        status: { running: true, pid: 4242, version: '1.0.0', socketPath: '~/.grai/run/daemon.sock' },
+        status: { running: true, pid: 4242, version: '0.6.0', socketPath: '~/.grai/run/daemon.sock' },
         connections: [{ name: 'pg-dev', type: 'postgres', env: 'dev', host: '127.0.0.1:5432', health: { state: 'healthy', latencyMs: 4 }, hasCredentials: true }],
         approvals: [{
           handle: 'ap_console00001',

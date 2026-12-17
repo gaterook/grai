@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export COPYFILE_DISABLE=1
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="$ROOT/dist/release"
-VERSION="${VERSION:-1.0.0}"
+VERSION="${VERSION:-0.6.0}"
 VERSION="${VERSION#v}"
 COMMIT="${COMMIT:-$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo "dev")}"
 BUILD_DATE="${BUILD_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
@@ -50,18 +52,20 @@ for entry in "${TARGETS[@]}"; do
     "$ROOT/cmd/grai"
 
   if [[ "$GOOS" == "windows" ]]; then
-    ARCHIVE="grai_${VERSION}_${GOOS}_${GOARCH}.zip"
+    ARCHIVE="grai-${VERSION}-${GOOS}-${GOARCH}.zip"
     (cd "$STAGE_DIR" && zip -q -X "$OUT/$ARCHIVE" "$BIN_NAME")
   else
-    ARCHIVE="grai_${VERSION}_${GOOS}_${GOARCH}.tar.gz"
+    chmod 0755 "$STAGE_DIR/$BIN_NAME"
+    ARCHIVE="grai-${VERSION}-${GOOS}-${GOARCH}.tar.gz"
     tar -C "$STAGE_DIR" -czf "$OUT/$ARCHIVE" "$BIN_NAME"
   fi
 
   # Also build per-platform Claude Desktop .mcpb bundle
-  MCPB="grai_${VERSION}_${GOOS}_${GOARCH}.mcpb"
+  MCPB="grai-${VERSION}-${GOOS}-${GOARCH}.mcpb"
   MCPB_DIR="$STAGE_DIR/mcpb"
   mkdir -p "$MCPB_DIR/server"
   cp "$STAGE_DIR/$BIN_NAME" "$MCPB_DIR/server/$BIN_NAME"
+  [[ "$GOOS" != "windows" ]] && chmod 0755 "$MCPB_DIR/server/$BIN_NAME"
   python3 - "$ROOT/packaging/claude-desktop/manifest.json" "$MCPB_DIR/manifest.json" "$VERSION" "$BIN_NAME" <<'PY'
 import json, sys
 with open(sys.argv[1]) as f:
@@ -76,8 +80,8 @@ doc["server"] = {
         "args": ["mcp", "--client", "claude-desktop"],
     },
 }
-with open(sys.argv[2], "w") as f:
-    json.dump(doc, f, indent=2)
+with open(sys.argv[2], "w", encoding="utf-8") as f:
+    json.dump(doc, f, indent=2, ensure_ascii=False)
     f.write("\n")
 PY
   (cd "$MCPB_DIR" && zip -q -r -X "$OUT/$MCPB" manifest.json "server/$BIN_NAME")
@@ -102,13 +106,66 @@ JSON
 )
 done
 
+RUNTIME_JSON=""
+PLUGIN_HOST_JAR="$ROOT/jvm/plugin-host/target/plugin-host.jar"
+if [[ -f "$PLUGIN_HOST_JAR" ]]; then
+  echo "==> Packaging portable JVM connector runtime archives..."
+  RT_STAGE="$OUT/stage/runtime-pkg"
+  mkdir -p "$RT_STAGE/runtime/modules"
+  cp "$PLUGIN_HOST_JAR" "$RT_STAGE/runtime/plugin-host.jar"
+
+  MOD_COUNT=0
+  for jar in "$ROOT"/jvm/modules/*/target/*.jar; do
+    [[ -f "$jar" ]] || continue
+    base="$(basename "$jar")"
+    [[ "$base" == original-* ]] && continue
+    cp "$jar" "$RT_STAGE/runtime/modules/$base"
+    MOD_COUNT=$((MOD_COUNT + 1))
+  done
+  echo "  -> plugin-host.jar + ${MOD_COUNT} connector module JARs"
+
+  RT_TAR="grai-runtime-${VERSION}.tar.gz"
+  RT_ZIP="grai-runtime-${VERSION}.zip"
+  tar -C "$RT_STAGE" -czf "$OUT/$RT_TAR" runtime
+  (cd "$RT_STAGE" && zip -q -r -X "$OUT/$RT_ZIP" runtime)
+
+  RT_TAR_SHA="$(sha256_of "$OUT/$RT_TAR")"
+  RT_TAR_SIZE="$(wc -c < "$OUT/$RT_TAR" | tr -d ' ')"
+  RT_ZIP_SHA="$(sha256_of "$OUT/$RT_ZIP")"
+  RT_ZIP_SIZE="$(wc -c < "$OUT/$RT_ZIP" | tr -d ' ')"
+  echo "${RT_TAR_SHA}  ${RT_TAR}" >> "$OUT/checksums.txt"
+  echo "${RT_ZIP_SHA}  ${RT_ZIP}" >> "$OUT/checksums.txt"
+
+  RUNTIME_JSON=$(cat <<JSON
+,
+  "runtime": {
+    "modules": ${MOD_COUNT},
+    "tarGz": {
+      "name": "${RT_TAR}",
+      "url": "${BASE_URL}/${RT_TAR}",
+      "sha256": "${RT_TAR_SHA}",
+      "size": ${RT_TAR_SIZE}
+    },
+    "zip": {
+      "name": "${RT_ZIP}",
+      "url": "${BASE_URL}/${RT_ZIP}",
+      "sha256": "${RT_ZIP_SHA}",
+      "size": ${RT_ZIP_SIZE}
+    }
+  }
+JSON
+)
+else
+  echo "==> Note: $PLUGIN_HOST_JAR not found; skipping grai-runtime archives."
+fi
+
 cat > "$OUT/manifest.json" <<JSON
 {
   "version": "${VERSION}",
   "releasedAt": "${BUILD_DATE}",
   "assets": [
 ${ASSETS_JSON}
-  ]
+  ]${RUNTIME_JSON}
 }
 JSON
 
