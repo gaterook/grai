@@ -473,15 +473,17 @@ func (e *Engine) Status(ctx context.Context) (StatusReport, error) {
 	e.mu.RUnlock()
 
 	rep := StatusReport{
-		Running:           true,
-		PID:               os.Getpid(),
-		Version:           version.Version,
-		ProtocolVersion:   version.ProtocolVersion,
-		HomeDir:           e.homeDir,
-		SocketPath:        platform.DaemonAddress(e.homeDir),
-		VaultStatus:       "Local key file active (no unlock prompt)",
-		VaultID:           kr.VaultID,
-		VaultGeneration:   kr.Generation,
+		Running:             true,
+		PID:                 os.Getpid(),
+		Version:             version.Version,
+		ProtocolVersion:     version.ProtocolVersion,
+		HomeDir:             e.homeDir,
+		SocketPath:          platform.DaemonAddress(e.homeDir),
+		VaultStatus:         e.vault.StatusDescription(),
+		VaultProtection:     e.vault.Protection(),
+		VaultFallbackReason: e.vault.FallbackReason(),
+		VaultID:             kr.VaultID,
+		VaultGeneration:     kr.Generation,
 		JavaPath:          e.javaPath,
 		JavaMajor:         e.javaMajor,
 		PluginHostJar:     e.runtime.PluginHostJar,
@@ -519,7 +521,8 @@ func (e *Engine) Doctor(ctx context.Context) (DoctorReport, error) {
 	}
 
 	kr := e.vault.Keyring()
-	add("vault", kr.VaultID != "", fmt.Sprintf("File vault active (id=%s, gen=%d, no PIN/passphrase)", kr.VaultID, kr.Generation), "")
+	vaultDetail := fmt.Sprintf("%s (protection=%s, id=%s, gen=%d)", e.vault.StatusDescription(), e.vault.Protection(), kr.VaultID, kr.Generation)
+	add("vault", kr.VaultID != "", vaultDetail, "")
 
 	// 2. Audit hash chain integrity.
 	auditRep, err := e.store.VerifyAuditChain(ctx)

@@ -158,6 +158,10 @@ func EnsureOwnerDir(dir string) error {
 				return fmt.Errorf("platform: chmod dir %s: %w", dir, err)
 			}
 		}
+	} else {
+		if err := SetOwnerOnlyACL(dir, true); err != nil {
+			return fmt.Errorf("platform: set owner-only ACL on %s: %w", dir, err)
+		}
 	}
 	return CheckOwnerOnly(dir, true)
 }

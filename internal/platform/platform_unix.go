@@ -167,3 +167,19 @@ func CheckOwnerOnly(path string, isDir bool) error {
 	}
 	return nil
 }
+
+// SetOwnerOnlyACL enforces 0700 (dir) or 0600 (file) permissions on Unix after rejecting symlinks.
+func SetOwnerOnlyACL(path string, isDir bool) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: %s", ErrSymlink, path)
+	}
+	mode := os.FileMode(0o600)
+	if isDir {
+		mode = 0o700
+	}
+	return os.Chmod(path, mode)
+}

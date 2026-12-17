@@ -19,7 +19,7 @@ import (
 
 func TestOpenCreatesSecureFilesAndReopens(t *testing.T) {
 	home := t.TempDir()
-	v, err := Open(home)
+	v, err := OpenWithOptions(home, OpenOptions{DisableOSKeystore: true})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -45,7 +45,7 @@ func TestOpenCreatesSecureFilesAndReopens(t *testing.T) {
 	}
 
 	meta := v.Keyring()
-	if meta.FormatVersion != FormatVersion || meta.Mode != "file" || meta.Generation != 1 || meta.VaultID == "" {
+	if meta.FormatVersion != FormatVersion || meta.Mode != "file" || meta.KeyProtection != ProtectionFile || meta.Generation != 1 || meta.VaultID == "" {
 		t.Fatalf("unexpected keyring meta: %+v", meta)
 	}
 
@@ -60,7 +60,7 @@ func TestOpenCreatesSecureFilesAndReopens(t *testing.T) {
 	}
 
 	// Re-open from disk and decrypt.
-	v2, err := Open(home)
+	v2, err := OpenWithOptions(home, OpenOptions{DisableOSKeystore: true})
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestSymlinkAndPermissionRejection(t *testing.T) {
 
 	// 2. Reject insecure vault dir permissions (Unix).
 	home2 := t.TempDir()
-	v2, err := Open(home2)
+	v2, err := OpenWithOptions(home2, OpenOptions{DisableOSKeystore: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +127,7 @@ func TestSymlinkAndPermissionRejection(t *testing.T) {
 		if err := os.Chmod(filepath.Join(home2, "vault"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := Open(home2); !errors.Is(err, ErrBadPermissions) {
+		if _, err := OpenWithOptions(home2, OpenOptions{DisableOSKeystore: true}); !errors.Is(err, ErrBadPermissions) {
 			t.Fatalf("expected ErrBadPermissions for 0755 vault dir, got %v", err)
 		}
 		_ = os.Chmod(filepath.Join(home2, "vault"), 0o700)
@@ -136,7 +136,7 @@ func TestSymlinkAndPermissionRejection(t *testing.T) {
 		if err := os.Chmod(filepath.Join(home2, "vault", "master.key"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := Open(home2); !errors.Is(err, ErrBadPermissions) {
+		if _, err := OpenWithOptions(home2, OpenOptions{DisableOSKeystore: true}); !errors.Is(err, ErrBadPermissions) {
 			t.Fatalf("expected ErrBadPermissions for 0644 master.key, got %v", err)
 		}
 		_ = os.Chmod(filepath.Join(home2, "vault", "master.key"), 0o600)
@@ -149,7 +149,7 @@ func TestSymlinkAndPermissionRejection(t *testing.T) {
 	if err := os.Symlink(realKey, filepath.Join(home2, "vault", "master.key")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(home2); !errors.Is(err, ErrSymlink) {
+	if _, err := OpenWithOptions(home2, OpenOptions{DisableOSKeystore: true}); !errors.Is(err, ErrSymlink) {
 		t.Fatalf("expected ErrSymlink for symlinked master.key, got %v", err)
 	}
 }

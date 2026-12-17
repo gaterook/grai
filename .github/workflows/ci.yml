@@ -42,6 +42,30 @@ jobs:
             GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags "-s -w" -o "/tmp/grai_${GOOS}_${GOARCH}${EXT}" ./cmd/grai
           done
 
+  macos-cgo-vault-tests:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Vet and test macOS Security.framework CGO vault (arm64)
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          go vet ./internal/vault/...
+          go test -count=1 ./internal/vault/...
+      - name: Verify cross-arch darwin/amd64 CGO build
+        env:
+          CGO_ENABLED: "1"
+          GOOS: darwin
+          GOARCH: amd64
+          CC: "clang -arch x86_64"
+          CGO_CFLAGS: "-mmacosx-version-min=13.0"
+          CGO_LDFLAGS: "-mmacosx-version-min=13.0"
+        run: go build -trimpath -ldflags "-s -w" -o /tmp/grai_darwin_amd64 ./cmd/grai
+
   ui-tests:
     runs-on: ubuntu-latest
     steps:

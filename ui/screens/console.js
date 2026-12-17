@@ -1128,7 +1128,7 @@ export function mountConsole(win, options = {}) {
       : 'Stopped';
     byId('status-version').textContent = statusInfo.version || '0.6.0';
     byId('status-socket').textContent = statusInfo.socketPath || '~/.grai/run/daemon.sock';
-    byId('status-vault').textContent = statusInfo.vaultStatus || 'Local key file active (no unlock prompt)';
+    byId('status-vault').textContent = statusInfo.vaultStatus || 'Vault active (no unlock prompt)';
     byId('status-jvm').textContent = statusInfo.jvmHostStatus || 'Idle (starts on first connector call)';
   };
 

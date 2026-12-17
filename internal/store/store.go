@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gaterook/grai/internal/audit"
+	"github.com/gaterook/grai/internal/platform"
 	"github.com/gaterook/grai/internal/vault"
 	_ "modernc.org/sqlite"
 )
@@ -52,16 +53,27 @@ func openWithClock(homeDir string, v *vault.Vault, clock func() time.Time) (*Sto
 	}
 	dbPath := filepath.Join(homeDir, "grai.db")
 
-	// Pre-create with 0600 if not present so the file is never world-readable.
+	// Pre-create with 0600 (Unix) or owner-only NTFS DACL (Windows) so the file is never world-readable.
 	if _, err := os.Lstat(dbPath); errors.Is(err, os.ErrNotExist) {
 		f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600)
 		if err != nil {
 			return nil, fmt.Errorf("store: create db file: %w", err)
 		}
 		_ = f.Close()
-	} else if err == nil && runtime.GOOS != "windows" {
-		if err := os.Chmod(dbPath, 0o600); err != nil {
-			return nil, fmt.Errorf("store: chmod db file: %w", err)
+		if runtime.GOOS == "windows" {
+			if err := platform.SetOwnerOnlyACL(dbPath, false); err != nil {
+				return nil, fmt.Errorf("store: set owner-only ACL on db file: %w", err)
+			}
+		}
+	} else if err == nil {
+		if runtime.GOOS != "windows" {
+			if err := os.Chmod(dbPath, 0o600); err != nil {
+				return nil, fmt.Errorf("store: chmod db file: %w", err)
+			}
+		} else {
+			if err := platform.SetOwnerOnlyACL(dbPath, false); err != nil {
+				return nil, fmt.Errorf("store: set owner-only ACL on db file: %w", err)
+			}
 		}
 	}
 

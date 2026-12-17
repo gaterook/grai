@@ -11,7 +11,7 @@ Guide the user through checking their local GRAI daemon, proactively discovering
 
 1. Call `grai_status` and `list_connections` to inspect:
    - Shared local daemon health (`~/.grai/run/daemon.sock` on macOS/Linux, owner-only Named Pipe on Windows).
-   - Auto-opened file vault (`~/.grai/vault/master.key`, 0600 — **no PIN, TouchID, or master-key passphrase required**).
+   - Auto-opened vault using zero-prompt OS key protection where available (Windows DPAPI, Developer-ID-signed macOS Keychain, or unlocked Linux Secret Service) with automatic owner-only file fallback (`~/.grai/vault/master.key`, 0600 — **no PIN, TouchID, Windows Hello, or master-key passphrase required**).
    - Discovered JVM connector modules (52 JVM types + native `mcp-server` = 53 types, 124 catalog cards).
    - Existing connections, health status, `quickActions`, active client grants, and whether an update is available (`grai update --apply`).
    - **Single unified endpoint:** GRAI uses ONE single endpoint (`default`) for ALL connections (`DEV`, `STAGE`, and `PROD`). Never create or ask for a separate PROD endpoint — policies, tool modes, limits, masking, and approval badges are separated per connection by its name, type, and `env` (`dev`/`stage`/`prod`).

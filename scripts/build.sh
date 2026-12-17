@@ -96,8 +96,16 @@ fi
 
 mkdir -p "$DIST/runtime/modules"
 
-echo "==> Building pure-Go GRAI binary (CGO_ENABLED=0)..."
-CGO_ENABLED=0 "$GO_BIN" build \
+if [[ -z "${CGO_ENABLED:-}" ]]; then
+  if [[ "$(uname -s)" == "Darwin" ]] && command -v clang >/dev/null 2>&1; then
+    CGO_ENABLED=1
+  else
+    CGO_ENABLED=0
+  fi
+fi
+
+echo "==> Building GRAI binary (CGO_ENABLED=${CGO_ENABLED})..."
+CGO_ENABLED="$CGO_ENABLED" "$GO_BIN" build \
   -trimpath \
   -ldflags "-s -w -X github.com/gaterook/grai/internal/version.Version=$VERSION -X github.com/gaterook/grai/internal/version.Commit=$COMMIT -X github.com/gaterook/grai/internal/version.BuildDate=$BUILD_DATE" \
   -o "$DIST/grai" \

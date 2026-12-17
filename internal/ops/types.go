@@ -21,10 +21,12 @@ type StatusReport struct {
 	Version           string               `json:"version"`
 	ProtocolVersion   int                  `json:"protocolVersion"`
 	HomeDir           string               `json:"homeDir"`
-	SocketPath        string               `json:"socketPath"`
-	VaultStatus       string               `json:"vaultStatus"`
-	VaultID           string               `json:"vaultId"`
-	VaultGeneration   int64                `json:"vaultGeneration"`
+	SocketPath          string               `json:"socketPath"`
+	VaultStatus         string               `json:"vaultStatus"`
+	VaultProtection     string               `json:"vaultProtection"`
+	VaultFallbackReason string               `json:"vaultFallbackReason,omitempty"`
+	VaultID             string               `json:"vaultId"`
+	VaultGeneration     int64                `json:"vaultGeneration"`
 	JavaPath          string               `json:"javaPath,omitempty"`
 	JavaMajor         int                  `json:"javaMajor,omitempty"`
 	PluginHostJar     string               `json:"pluginHostJar,omitempty"`

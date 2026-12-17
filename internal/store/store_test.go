@@ -324,3 +324,87 @@ func TestAuditAppendOnlyTriggersAndChainVerification(t *testing.T) {
 		t.Fatal("DELETE on audit_setup_changes should have been rejected by trigger")
 	}
 }
+
+type memKeyProtector struct {
+	name string
+	keys map[string][]byte
+}
+
+func (m *memKeyProtector) Name() string               { return m.name }
+func (m *memKeyProtector) Available() (bool, string)  { return true, "in-memory test keystore" }
+func (m *memKeyProtector) Delete(_, acct string) error { delete(m.keys, acct); return nil }
+func (m *memKeyProtector) Store(_, acct string, key []byte) error {
+	cp := make([]byte, len(key))
+	copy(cp, key)
+	m.keys[acct] = cp
+	return nil
+}
+func (m *memKeyProtector) Load(_, acct string) ([]byte, error) {
+	k, ok := m.keys[acct]
+	if !ok {
+		return nil, vault.ErrKeystoreNotFound
+	}
+	cp := make([]byte, len(k))
+	copy(cp, k)
+	return cp, nil
+}
+
+func TestStoreOpensSeamlessKeyProtectionMigration(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+
+	// 1. Initialize vault + store in file mode and persist an encrypted secret.
+	v1, err := vault.OpenWithOptions(home, vault.OpenOptions{DisableOSKeystore: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st1, err := Open(home, v1)
+	if err != nil {
+		v1.Close()
+		t.Fatal(err)
+	}
+	conn := &Connection{
+		ID:         "c_mig",
+		Name:       "orders-db",
+		Type:       "postgresql",
+		Env:        "dev",
+		Enabled:    true,
+		ConfigJSON: json.RawMessage(`{"host":"localhost"}`),
+		CreatedAt:  time.Now().UnixMilli(),
+		UpdatedAt:  time.Now().UnixMilli(),
+	}
+	if err := st1.CreateConnection(ctx, conn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st1.PutSecret(ctx, conn.ID, "/credentials/password", []byte("s3cr3t-before-migration"), "manual", json.RawMessage(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	st1.Close()
+	v1.Close()
+
+	// 2. Reopen with an OS keystore available: vault migrates master.key -> OS keystore,
+	//    and store.Open must accept the existing keyring_generation_mac and decrypt secrets.
+	fakeOS := &memKeyProtector{name: vault.ProtectionMacOSKeychain, keys: map[string][]byte{}}
+	v2, err := vault.OpenWithOptions(home, vault.OpenOptions{Protector: fakeOS})
+	if err != nil {
+		t.Fatalf("OpenWithOptions migration: %v", err)
+	}
+	defer v2.Close()
+	if v2.Protection() != vault.ProtectionMacOSKeychain {
+		t.Fatalf("expected migrated protection %q, got %q", vault.ProtectionMacOSKeychain, v2.Protection())
+	}
+
+	st2, err := Open(home, v2)
+	if err != nil {
+		t.Fatalf("store.Open after vault migration failed: %v", err)
+	}
+	defer st2.Close()
+
+	got, _, err := st2.GetSecret(ctx, conn.ID, "/credentials/password")
+	if err != nil {
+		t.Fatalf("GetSecret after migration: %v", err)
+	}
+	if string(got) != "s3cr3t-before-migration" {
+		t.Fatalf("decrypted secret = %q, want %q", got, "s3cr3t-before-migration")
+	}
+}
