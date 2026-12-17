@@ -1,0 +1,905 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/ops"
+	"github.com/gaterook/grai/internal/store"
+)
+
+type mcpToolDef struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+	Annotations map[string]any `json:"annotations,omitempty"`
+	Meta        map[string]any `json:"_meta,omitempty"`
+}
+
+func objSchema(props map[string]any, required ...string) map[string]any {
+	s := map[string]any{
+		"type":       "object",
+		"properties": props,
+	}
+	if len(required) > 0 {
+		s["required"] = required
+	}
+	return s
+}
+
+func strProp(desc string) map[string]any  { return map[string]any{"type": "string", "description": desc} }
+func intProp(desc string) map[string]any  { return map[string]any{"type": "integer", "description": desc} }
+func boolProp(desc string) map[string]any { return map[string]any{"type": "boolean", "description": desc} }
+func anyObjProp(desc string) map[string]any {
+	return map[string]any{"type": "object", "description": desc, "additionalProperties": true}
+}
+
+func roAnn() map[string]any {
+	return map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+}
+
+func writeAnn(destructive bool) map[string]any {
+	return map[string]any{"readOnlyHint": false, "destructiveHint": destructive, "idempotentHint": false, "openWorldHint": true}
+}
+
+func appOnlyMeta() map[string]any {
+	return map[string]any{"ui": map[string]any{"visibility": []string{"app"}}}
+}
+
+func widgetMeta(resourceURI string) map[string]any {
+	return map[string]any{
+		"ui": map[string]any{
+			"resourceUri": resourceURI,
+			"visibility":  []string{"model", "app"},
+		},
+	}
+}
+
+func (s *Session) handleToolsList() map[string]any {
+	tools := []mcpToolDef{
+		// ── Model-visible GRAI tools ──
+		{
+			Name:        "grai_status",
+			Description: "Inspect local GRAI daemon status, vault readiness (auto-open file vault, no PIN), JVM runtime, discovered connector modules, active clients, and update availability.",
+			InputSchema: objSchema(map[string]any{}),
+			Annotations: roAnn(),
+		},
+		{
+			Name:        "list_connections",
+			Description: "List configured GRAI connections with environment, target host, tool count, health, and non-secret credential metadata (never secret values).",
+			InputSchema: objSchema(map[string]any{}),
+			Annotations: roAnn(),
+		},
+		{
+			Name:        "describe_connection",
+			Description: "Show non-secret configuration, secret metadata (never values), and configured tool modes for one connection.",
+			InputSchema: objSchema(map[string]any{"connection": strProp("Connection name or ID")}, "connection"),
+			Annotations: roAnn(),
+		},
+		{
+			Name:        "list_connector_types",
+			Description: "Search or list all 53 GRAI connector types and 71 compatible service cards (124 total, e.g. postgres, supabase, mysql, redis, valkey, mongodb, kubernetes, aws, gcp, azure, s3, duckdb, clickhouse, mcp-server).",
+			InputSchema: objSchema(map[string]any{"query": strProp("Optional search keywords (e.g. 'postgres', 'vector', 'supabase')")}),
+			Annotations: roAnn(),
+		},
+		{
+			Name:        "get_connector_schema",
+			Description: "Return the full JSON Schema, secret field pointers, capabilities, and tool names for a connector type.",
+			InputSchema: objSchema(map[string]any{"type": strProp("Connector type ID or compatible card key (e.g. 'postgres', 'postgres:supabase', 'redis', 'mcp-server')")}, "type"),
+			Annotations: roAnn(),
+		},
+		{
+			Name:        "scan_repo_connectors",
+			Description: "Safely scan a local repository (docker-compose, .env, application.yml/properties, Prisma, go.mod, package.json, pom.xml, requirements.txt, kubeconfig) in the GRAI daemon. Returns ONLY non-secret config plus ready-to-run `grai secret import` CLI commands (ZERO secret values ever returned!).",
+			InputSchema: objSchema(map[string]any{"path": strProp("Absolute path to the repository directory to scan")}, "path"),
+			Annotations: roAnn(),
+		},
+		{
+			Name:        "create_connection_draft",
+			Description: "Stage a non-secret connection draft before importing secrets via `grai secret import --draft <id> ...` (or open_connection_import) and testing/committing. Refuses plaintext secrets in config.",
+			InputSchema: objSchema(map[string]any{
+				"name":   strProp("Lowercase connection name (e.g. 'shop-pg-dev')"),
+				"type":   strProp("Connector type (e.g. 'postgres', 'redis', 'mysql', 'mongodb', 'sqlite', 'mcp-server')"),
+				"env":    strProp("Environment: 'dev' (default), 'stage', or 'prod'"),
+				"config": anyObjProp("Non-secret configuration object matching get_connector_schema(type)"),
+			}, "name", "type"),
+			Annotations: writeAnn(false),
+		},
+		{
+			Name:        "test_connection_draft",
+			Description: "Test reachability, TLS, and permissions of a staged connection draft using its vault-encrypted secrets (never discloses secrets).",
+			InputSchema: objSchema(map[string]any{"draft_id": strProp("Draft ID returned by create_connection_draft (e.g. dr_...)")}, "draft_id"),
+			Annotations: roAnn(),
+		},
+		{
+			Name:        "commit_connection_draft",
+			Description: "Request human approval to save a tested connection draft into GRAI and register its tools. Returns a 1-click change-request approval handle; show approval_card(handle) once and poll approval_status(handle).",
+			InputSchema: objSchema(map[string]any{
+				"draft_id": strProp("Draft ID (dr_...)"),
+				"endpoint": strProp("Target endpoint slug (default: 'default')"),
+			}, "draft_id"),
+			Annotations: writeAnn(false),
+		},
+		{
+			Name:        "open_connection_import",
+			Description: "Open the encrypted WebCrypto connection setup widget (and loopback URL fallback) so the human can enter or select secrets without ever placing credentials in chat.",
+			InputSchema: objSchema(map[string]any{
+				"type":    strProp("Optional connector type to preselect (e.g. 'postgres')"),
+				"variant": strProp("Optional compatible service variant (e.g. 'supabase')"),
+			}),
+			Annotations: roAnn(),
+			Meta:        widgetMeta(URIConnectionForm),
+		},
+		{
+			Name:        "open_connection_form",
+			Description: "Open the encrypted GRAI connection setup form covering 53 connector types and 71 compatible services.",
+			InputSchema: objSchema(map[string]any{
+				"type":    strProp("Optional connector type to preselect"),
+				"variant": strProp("Optional compatible service variant"),
+			}),
+			Annotations: roAnn(),
+			Meta:        widgetMeta(URIConnectionForm),
+		},
+		{
+			Name:        "find_tools",
+			Description: "Discover available connector tools across your configured GRAI connections by keyword or connection name.",
+			InputSchema: objSchema(map[string]any{
+				"query":      strProp("Search terms (e.g. 'sql', 'query', 'logs', 'pods')"),
+				"connection": strProp("Optional connection name filter"),
+			}),
+			Annotations: roAnn(),
+		},
+		{
+			Name:        "call_read_tool",
+			Description: "Execute a read-only connector tool immediately with automatic secret masking and response size limiting. Refuses mutations or approval-mode tools (use call_tool for those).",
+			InputSchema: objSchema(map[string]any{
+				"connection": strProp("Connection name or ID"),
+				"tool":       strProp("Tool name from find_tools (e.g. 'sql_query', 'sql_list_schemas')"),
+				"arguments":  anyObjProp("Tool arguments JSON object"),
+			}, "connection", "tool"),
+			Annotations: roAnn(),
+		},
+		{
+			Name:        "call_tool",
+			Description: "Execute any connector tool. Read-only calls run immediately; mutating or approval-gated calls return a pending approval handle (show approval_card once and poll approval_status — NEVER repeat the call while pending).",
+			InputSchema: objSchema(map[string]any{
+				"connection": strProp("Connection name or ID"),
+				"tool":       strProp("Tool name from find_tools"),
+				"arguments":  anyObjProp("Tool arguments JSON object"),
+			}, "connection", "tool"),
+			Annotations: writeAnn(true),
+		},
+		{
+			Name:        "approval_card",
+			Description: "Render the interactive 1-click approval card widget (with ActionInspector highlights and SHA-256 digest) for a pending tool approval or change request handle. Call ONCE per pending handle.",
+			InputSchema: objSchema(map[string]any{"handle": strProp("Approval ID (ap_...) or handle (ah_...)")}, "handle"),
+			Annotations: roAnn(),
+			Meta:        widgetMeta(URIApprovalCard),
+		},
+		{
+			Name:        "approval_status",
+			Description: "Poll the status and masked execution result of a pending approval or change request handle. Optionally long-polls up to wait_seconds (0-30s) until decided.",
+			InputSchema: objSchema(map[string]any{
+				"handle":       strProp("Approval ID (ap_...) or handle (ah_...)"),
+				"wait_seconds": intProp("Optional long-poll wait seconds (0-30, default 0)"),
+			}, "handle"),
+			Annotations: roAnn(),
+		},
+		{
+			Name:        "list_approvals",
+			Description: "List pending or recent approval requests and change requests.",
+			InputSchema: objSchema(map[string]any{
+				"status": strProp("Optional filter: PENDING, RUNNING, COMPLETED, REJECTED, EXPIRED, FAILED"),
+				"limit":  intProp("Max entries (default 50)"),
+			}),
+			Annotations: roAnn(),
+		},
+		{
+			Name:        "list_activity",
+			Description: "List masked audit activity entries across tool calls and setup changes.",
+			InputSchema: objSchema(map[string]any{
+				"limit":        intProp("Max entries (default 50)"),
+				"verify_chain": boolProp("If true, also verifies the cryptographic SHA-256 audit hash chain"),
+			}),
+			Annotations: roAnn(),
+		},
+		{
+			Name:        "verify_audit_chain",
+			Description: "Cryptographically verify the append-only SHA-256 audit hash chain and vault HMAC head anchor.",
+			InputSchema: objSchema(map[string]any{}),
+			Annotations: roAnn(),
+		},
+		{
+			Name:        "list_clients",
+			Description: "List MCP clients (codex, claude-desktop, claude-code, cursor) and their endpoint grants.",
+			InputSchema: objSchema(map[string]any{}),
+			Annotations: roAnn(),
+		},
+		{
+			Name:        "tighten_tool_mode",
+			Description: "Immediately tighten a tool's mode (BYPASS -> READ_ONLY -> APPROVAL -> OFF) and audit the change. Refuses widening access (use request_policy_change instead).",
+			InputSchema: objSchema(map[string]any{
+				"connection": strProp("Connection name or ID"),
+				"tool":       strProp("Tool name"),
+				"mode":       strProp("Strictly tighter target mode: READ_ONLY, APPROVAL, or OFF"),
+				"reason":     strProp("Optional reason for audit log"),
+			}, "connection", "tool", "mode"),
+			Annotations: writeAnn(false),
+		},
+		{
+			Name:        "disable_connection",
+			Description: "Immediately disable a connection (tightening operation, audited).",
+			InputSchema: objSchema(map[string]any{
+				"connection": strProp("Connection name or ID"),
+				"name":       strProp("Alias for connection name"),
+				"reason":     strProp("Optional reason for audit log"),
+			}),
+			Annotations: writeAnn(false),
+		},
+		{
+			Name:        "revoke_client",
+			Description: "Immediately revoke an MCP client's access grant (tightening operation, audited).",
+			InputSchema: objSchema(map[string]any{
+				"client": strProp("Client grant ID (cg_...) or client name"),
+				"reason": strProp("Optional reason for audit log"),
+			}, "client"),
+			Annotations: writeAnn(false),
+		},
+		{
+			Name:        "request_policy_change",
+			Description: "Queue a 1-click human approval change request for widening a tool mode, enabling temporary bypass, modifying policy limits, or granting access to a prod endpoint.",
+			InputSchema: objSchema(map[string]any{
+				"change_type":         strProp("mode_weakening | bypass | policy_change | grant_prod"),
+				"connection":          strProp("Connection name or ID"),
+				"tool":                strProp("Tool name"),
+				"target_mode":         strProp("Requested mode (READ_ONLY, APPROVAL, BYPASS)"),
+				"temp_bypass_minutes": intProp("Duration in minutes for temporary bypass"),
+				"endpoint":            strProp("Endpoint slug (default 'default')"),
+				"reason":              strProp("Clear explanation for the human reviewer"),
+			}, "change_type"),
+			Annotations: writeAnn(false),
+		},
+
+		// ── App-only widget tools (hidden from model, callable by MCP Apps iframe) ──
+		{
+			Name:        "approval_card_action",
+			Description: "Widget-only approval card action (status, approve, decline).",
+			InputSchema: objSchema(map[string]any{
+				"handle":  strProp("Approval ID or handle"),
+				"action":  strProp("status | approve | decline"),
+				"digest":  strProp("SHA-256 digest prefix (>= 8 chars) required on approve"),
+				"comment": strProp("Optional reviewer comment"),
+			}, "handle", "action"),
+			Meta: appOnlyMeta(),
+		},
+		{
+			Name:        "connection_form_ticket",
+			Description: "Widget-only one-time WebCrypto form ticket issuer.",
+			InputSchema: objSchema(map[string]any{"type": strProp("Connector type")}),
+			Meta:        appOnlyMeta(),
+		},
+		{
+			Name:        "connection_form_schema",
+			Description: "Widget-only schema + ticket loader for one connector type.",
+			InputSchema: objSchema(map[string]any{"type": strProp("Connector type"), "env": strProp("Environment")}, "type"),
+			Meta:        appOnlyMeta(),
+		},
+		{
+			Name:        "connection_form_test",
+			Description: "Widget-only connection test accepting WebCrypto encrypted secret envelopes.",
+			InputSchema: objSchema(map[string]any{
+				"name":     strProp("Connection name"),
+				"type":     strProp("Connector type"),
+				"env":      strProp("Environment"),
+				"endpoint": strProp("Endpoint slug"),
+				"config":   anyObjProp("Non-secret config"),
+				"secrets":  anyObjProp("Encrypted envelopes or file/env/store references"),
+				"ticket":   strProp("One-time form ticket ID"),
+			}, "name", "type"),
+			Meta: appOnlyMeta(),
+		},
+		{
+			Name:        "connection_form_save",
+			Description: "Widget-only connection save accepting WebCrypto encrypted secret envelopes.",
+			InputSchema: objSchema(map[string]any{
+				"name":     strProp("Connection name"),
+				"type":     strProp("Connector type"),
+				"env":      strProp("Environment"),
+				"endpoint": strProp("Endpoint slug"),
+				"config":   anyObjProp("Non-secret config"),
+				"secrets":  anyObjProp("Encrypted envelopes or file/env/store references"),
+				"ticket":   strProp("One-time form ticket ID"),
+			}, "name", "type"),
+			Meta: appOnlyMeta(),
+		},
+		{
+			Name:        "console_state",
+			Description: "Widget-only console state snapshot.",
+			InputSchema: objSchema(map[string]any{}),
+			Meta:        appOnlyMeta(),
+		},
+		{
+			Name:        "grai_console_snapshot",
+			Description: "Widget-only console state snapshot.",
+			InputSchema: objSchema(map[string]any{}),
+			Meta:        appOnlyMeta(),
+		},
+		{
+			Name:        "enable_connection",
+			Description: "Widget-only re-enable connection action.",
+			InputSchema: objSchema(map[string]any{"name": strProp("Connection name or ID")}, "name"),
+			Meta:        appOnlyMeta(),
+		},
+		{
+			Name:        "revoke_grant",
+			Description: "Widget-only client grant revoke action.",
+			InputSchema: objSchema(map[string]any{"grantId": strProp("Grant ID")}, "grantId"),
+			Meta:        appOnlyMeta(),
+		},
+	}
+	return map[string]any{"tools": tools}
+}
+
+func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (any, *rpcError) {
+	var p struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.Name) == "" {
+		return nil, &rpcError{Code: -32602, Message: "tools/call requires name and arguments"}
+	}
+	args := p.Arguments
+	if len(args) == 0 || string(args) == "null" {
+		args = json.RawMessage(`{}`)
+	}
+
+	switch p.Name {
+	case "grai_status":
+		st, err := s.engine.Status(ctx)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return jsonToolResult(st), nil
+
+	case "list_connections":
+		items, err := s.engine.ListConnections(ctx)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return jsonToolResult(map[string]any{"connections": items, "count": len(items)}), nil
+
+	case "describe_connection":
+		var a struct {
+			Connection string `json:"connection"`
+			Name       string `json:"name"`
+		}
+		_ = json.Unmarshal(args, &a)
+		target := firstNonEmpty(a.Connection, a.Name)
+		det, err := s.engine.DescribeConnection(ctx, target)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return jsonToolResult(det), nil
+
+	case "list_connector_types":
+		var a struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(args, &a)
+		types, cards := s.engine.ListConnectorTypes(a.Query)
+		return jsonToolResult(map[string]any{
+			"connectorTypes": types,
+			"compatibleCards": cards,
+			"typeCount":      len(types),
+			"cardCount":      len(cards),
+		}), nil
+
+	case "get_connector_schema":
+		var a struct {
+			Type string `json:"type"`
+		}
+		_ = json.Unmarshal(args, &a)
+		resp, err := s.engine.GetConnectorSchema(a.Type)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return jsonToolResult(resp), nil
+
+	case "scan_repo_connectors":
+		var a struct {
+			Path string `json:"path"`
+		}
+		_ = json.Unmarshal(args, &a)
+		res, err := s.engine.ScanRepo(a.Path)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return jsonToolResult(res), nil
+
+	case "create_connection_draft":
+		var a ops.CreateDraftRequest
+		if err := json.Unmarshal(args, &a); err != nil {
+			return toolErrorResult("invalid arguments: " + err.Error()), nil
+		}
+		draft, err := s.engine.CreateDraft(ctx, a)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return jsonToolResult(draft), nil
+
+	case "test_connection_draft":
+		var a struct {
+			DraftID string `json:"draft_id"`
+			ID      string `json:"draftId"`
+		}
+		_ = json.Unmarshal(args, &a)
+		res, err := s.engine.TestDraft(ctx, firstNonEmpty(a.DraftID, a.ID))
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return jsonToolResult(res), nil
+
+	case "commit_connection_draft":
+		var a struct {
+			DraftID  string `json:"draft_id"`
+			ID       string `json:"draftId"`
+			Endpoint string `json:"endpoint"`
+		}
+		_ = json.Unmarshal(args, &a)
+		res, err := s.engine.CommitDraft(ctx, ops.CommitDraftRequest{
+			DraftID:      firstNonEmpty(a.DraftID, a.ID),
+			EndpointSlug: firstNonEmpty(a.Endpoint, s.endpointSlug),
+			ClientName:   s.clientName,
+			DirectHuman:  false,
+		})
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return jsonToolResult(res), nil
+
+	case "open_connection_import", "open_connection_form":
+		var a struct {
+			Type    string `json:"type"`
+			Variant string `json:"variant"`
+		}
+		_ = json.Unmarshal(args, &a)
+		ft, err := s.engine.CreateFormTicket(ctx, s.clientName, "connection-form", a.Type, "", 15*time.Minute)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		types, _ := s.engine.ListConnectorTypes("")
+		data := map[string]any{
+			"ticket":             ft.Ticket,
+			"expiresAt":          ft.ExpiresAt,
+			"ephemeralPublicKey": ft.EphemeralPublicKey,
+			"url":                ft.URL,
+			"connectors":         types,
+			"preselectType":      a.Type,
+			"preselectVariant":   a.Variant,
+		}
+		summary := fmt.Sprintf("Connection setup form ready (ticket %s, expires %s).", ft.Ticket, ft.ExpiresAt)
+		if ft.URL != "" {
+			summary += " Loopback URL: " + ft.URL
+		}
+		return structuredToolResult(summary, data), nil
+
+	case "find_tools":
+		var a struct {
+			Query      string `json:"query"`
+			Connection string `json:"connection"`
+		}
+		_ = json.Unmarshal(args, &a)
+		items, err := s.engine.FindTools(ctx, s.endpointSlug, a.Query, a.Connection)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return jsonToolResult(map[string]any{"tools": items, "count": len(items)}), nil
+
+	case "call_read_tool", "call_tool":
+		var a struct {
+			Connection string          `json:"connection"`
+			Tool       string          `json:"tool"`
+			Arguments  json.RawMessage `json:"arguments"`
+		}
+		if err := json.Unmarshal(args, &a); err != nil {
+			return toolErrorResult("invalid arguments: " + err.Error()), nil
+		}
+		resp, err := s.engine.CallTool(ctx, ops.ToolCallRequest{
+			EndpointSlug: s.endpointSlug,
+			ClientName:   s.clientName,
+			Connection:   a.Connection,
+			ToolName:     a.Tool,
+			Arguments:    a.Arguments,
+			ReadOnlyCall: p.Name == "call_read_tool",
+		})
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		if resp.Status == "ok" && resp.Result != nil {
+			return convertToolResultToMCP(*resp.Result), nil
+		}
+		if resp.Status == "pending" && resp.Approval != nil {
+			return jsonToolResult(map[string]any{
+				"status":         "pending_approval",
+				"handle":         resp.Approval.ID,
+				"approvalHandle": resp.Approval.Handle,
+				"digest":         resp.Approval.Digest,
+				"reason":         resp.Reason,
+				"ruleId":         resp.RuleID,
+				"reused":         resp.Reused,
+				"reviewUrl":      resp.ReviewURL,
+				"inspection":     resp.Inspection,
+				"nextAction":     fmt.Sprintf("Explain what this call does and why, show approval_card(handle=%q) once, then poll approval_status(handle=%q). Do NOT repeat the tool call.", resp.Approval.ID, resp.Approval.ID),
+			}), nil
+		}
+		return toolErrorResult(fmt.Sprintf("%s (%s)", resp.Reason, resp.RuleID)), nil
+
+	case "approval_card":
+		var a struct {
+			Handle string `json:"handle"`
+			ID     string `json:"id"`
+		}
+		_ = json.Unmarshal(args, &a)
+		ap, err := s.engine.GetApproval(ctx, firstNonEmpty(a.Handle, a.ID))
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		card := s.engine.BuildApprovalCard(ctx, ap)
+		summary := fmt.Sprintf("Approval card for %s on %s (%s) — status: %s, digest: %s", card.Tool, card.Connection, strings.ToUpper(card.Environment), card.Status, card.Digest[:12])
+		if card.ReviewURL != "" {
+			summary += " · Review URL: " + card.ReviewURL
+		}
+		return structuredToolResult(summary, card), nil
+
+	case "approval_status":
+		var a struct {
+			Handle      string `json:"handle"`
+			ID          string `json:"id"`
+			WaitSeconds int    `json:"wait_seconds"`
+			WaitSecCam  int    `json:"waitSeconds"`
+		}
+		_ = json.Unmarshal(args, &a)
+		wait := a.WaitSeconds
+		if wait == 0 {
+			wait = a.WaitSecCam
+		}
+		ap, err := s.engine.WaitApproval(ctx, firstNonEmpty(a.Handle, a.ID), wait)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		card := s.engine.BuildApprovalCard(ctx, ap)
+		out := map[string]any{
+			"handle":     ap.ID,
+			"status":     strings.ToLower(string(ap.Status)),
+			"digest":     ap.Digest,
+			"reviewUrl":  card.ReviewURL,
+			"errorText":  ap.ErrorText,
+			"decidedVia": ap.DecidedVia,
+		}
+		if len(ap.ResultJSON) > 0 {
+			var resObj any
+			if err := json.Unmarshal(ap.ResultJSON, &resObj); err == nil {
+				out["result"] = resObj
+			}
+		}
+		return jsonToolResult(out), nil
+
+	case "list_approvals":
+		var a struct {
+			Status string `json:"status"`
+			Limit  int    `json:"limit"`
+		}
+		_ = json.Unmarshal(args, &a)
+		rows, err := s.engine.ListApprovals(ctx, store.ApprovalStatus(strings.ToUpper(strings.TrimSpace(a.Status))), a.Limit)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		cards := make([]ops.ApprovalCardView, 0, len(rows))
+		for _, r := range rows {
+			cards = append(cards, s.engine.BuildApprovalCard(ctx, r))
+		}
+		return jsonToolResult(map[string]any{"approvals": cards, "count": len(cards)}), nil
+
+	case "list_activity":
+		var a struct {
+			Limit       int  `json:"limit"`
+			VerifyChain bool `json:"verify_chain"`
+		}
+		_ = json.Unmarshal(args, &a)
+		rep, err := s.engine.ListActivity(ctx, a.Limit, a.VerifyChain)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return jsonToolResult(rep), nil
+
+	case "verify_audit_chain":
+		chain, err := s.engine.VerifyAuditChain(ctx)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return jsonToolResult(chain), nil
+
+	case "list_clients":
+		items, err := s.engine.ListClients(ctx)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return jsonToolResult(map[string]any{"clients": items, "count": len(items)}), nil
+
+	case "tighten_tool_mode":
+		var a struct {
+			Connection string `json:"connection"`
+			Tool       string `json:"tool"`
+			Mode       string `json:"mode"`
+			Reason     string `json:"reason"`
+		}
+		_ = json.Unmarshal(args, &a)
+		tp, err := s.engine.TightenToolMode(ctx, s.endpointSlug, a.Connection, a.Tool, a.Mode, "mcp:"+s.clientName, a.Reason)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return jsonToolResult(tp), nil
+
+	case "disable_connection":
+		var a struct {
+			Connection string `json:"connection"`
+			Name       string `json:"name"`
+			Reason     string `json:"reason"`
+		}
+		_ = json.Unmarshal(args, &a)
+		conn, err := s.engine.DisableConnection(ctx, firstNonEmpty(a.Connection, a.Name), "mcp:"+s.clientName, a.Reason)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return jsonToolResult(map[string]any{"id": conn.ID, "name": conn.Name, "enabled": conn.Enabled}), nil
+
+	case "revoke_client", "revoke_grant":
+		var a struct {
+			Client  string `json:"client"`
+			GrantID string `json:"grantId"`
+			Reason  string `json:"reason"`
+		}
+		_ = json.Unmarshal(args, &a)
+		if err := s.engine.RevokeClientGrant(ctx, firstNonEmpty(a.Client, a.GrantID), "mcp:"+s.clientName, a.Reason); err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return jsonToolResult(map[string]any{"revoked": true}), nil
+
+	case "request_policy_change":
+		var a struct {
+			ChangeType        string         `json:"change_type"`
+			Connection        string         `json:"connection"`
+			Tool              string         `json:"tool"`
+			TargetMode        string         `json:"target_mode"`
+			TempBypassMinutes int            `json:"temp_bypass_minutes"`
+			Endpoint          string         `json:"endpoint"`
+			LimitsOverride    map[string]any `json:"limits_override"`
+			Reason            string         `json:"reason"`
+		}
+		_ = json.Unmarshal(args, &a)
+		card, ap, err := s.engine.RequestPolicyChange(ctx, ops.RequestPolicyChangeRequest{
+			EndpointSlug:      firstNonEmpty(a.Endpoint, s.endpointSlug),
+			ClientName:        s.clientName,
+			Connection:        a.Connection,
+			ToolName:          a.Tool,
+			ChangeType:        a.ChangeType,
+			TargetMode:        a.TargetMode,
+			TempBypassMinutes: a.TempBypassMinutes,
+			LimitsOverride:    a.LimitsOverride,
+			Reason:            a.Reason,
+		})
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return jsonToolResult(map[string]any{
+			"status":    "pending_approval",
+			"handle":    ap.ID,
+			"digest":    ap.Digest,
+			"reviewUrl": card.ReviewURL,
+			"card":      card,
+		}), nil
+
+	// ── App-only widget tools ──
+	case "approval_card_action":
+		var a struct {
+			Handle  string `json:"handle"`
+			Action  string `json:"action"`
+			Digest  string `json:"digest"`
+			Comment string `json:"comment"`
+		}
+		_ = json.Unmarshal(args, &a)
+		switch strings.ToLower(strings.TrimSpace(a.Action)) {
+		case "status", "":
+			ap, err := s.engine.GetApproval(ctx, a.Handle)
+			if err != nil {
+				return toolErrorResult(err.Error()), nil
+			}
+			card := s.engine.BuildApprovalCard(ctx, ap)
+			return structuredToolResult("Status: "+card.Status, card), nil
+		case "approve", "decline", "deny":
+			ap, err := s.engine.DecideApproval(ctx, ops.DecideApprovalRequest{
+				IDOrHandle:   a.Handle,
+				Decision:     a.Action,
+				DigestPrefix: a.Digest,
+				Comment:      a.Comment,
+				Via:          "app",
+				Actor:        "widget-user",
+			})
+			if err != nil {
+				return toolErrorResult(err.Error()), nil
+			}
+			card := s.engine.BuildApprovalCard(ctx, ap)
+			return structuredToolResult("Updated status: "+card.Status, card), nil
+		default:
+			return toolErrorResult("Unsupported approval_card_action: " + a.Action), nil
+		}
+
+	case "connection_form_ticket":
+		var a struct {
+			Type string `json:"type"`
+		}
+		_ = json.Unmarshal(args, &a)
+		ft, err := s.engine.CreateFormTicket(ctx, s.clientName, "connection-form", a.Type, "", 15*time.Minute)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return structuredToolResult("Form ticket issued", ft), nil
+
+	case "connection_form_schema":
+		var a struct {
+			Type string `json:"type"`
+			Env  string `json:"env"`
+		}
+		_ = json.Unmarshal(args, &a)
+		schemaResp, err := s.engine.GetConnectorSchema(a.Type)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		ft, err := s.engine.CreateFormTicket(ctx, s.clientName, "connection-form", schemaResp.Type, "", 15*time.Minute)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return structuredToolResult("Schema loaded", map[string]any{
+			"type":               schemaResp.Type,
+			"name":               schemaResp.Name,
+			"schema":             schemaResp.Schema,
+			"secretFields":       schemaResp.SecretFields,
+			"ticket":             ft.Ticket,
+			"ephemeralPublicKey": ft.EphemeralPublicKey,
+		}), nil
+
+	case "connection_form_test":
+		var sub ops.DirectConnectionSubmission
+		if err := json.Unmarshal(args, &sub); err != nil {
+			return toolErrorResult("invalid test payload: " + err.Error()), nil
+		}
+		sub.ClientName = s.clientName
+		// Widget mode STRICTLY disallows plaintext loopback_value (WebCrypto envelope or local file/env/store only!).
+		res, nextTicket, err := s.engine.TestDirectSubmission(ctx, sub, false)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		raw, _ := json.Marshal(res)
+		var out map[string]any
+		_ = json.Unmarshal(raw, &out)
+		if out == nil {
+			out = map[string]any{}
+		}
+		if nextTicket.Ticket != "" {
+			out["nextTicket"] = nextTicket.Ticket
+			out["ephemeralPublicKey"] = nextTicket.EphemeralPublicKey
+		}
+		return structuredToolResult("Connection test finished", out), nil
+
+	case "connection_form_save":
+		var sub ops.DirectConnectionSubmission
+		if err := json.Unmarshal(args, &sub); err != nil {
+			return toolErrorResult("invalid save payload: " + err.Error()), nil
+		}
+		sub.ClientName = s.clientName
+		sub.DirectHuman = true // Human clicked Save inside the WebCrypto-encrypted widget!
+		res, err := s.engine.SaveDirectSubmission(ctx, sub, false)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return structuredToolResult("Connection saved", res), nil
+
+	case "console_state", "grai_console_snapshot":
+		snap, err := s.engine.ConsoleSnapshot(ctx)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return structuredToolResult("Console snapshot loaded", snap), nil
+
+	case "enable_connection":
+		var a struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(args, &a)
+		conn, err := s.engine.EnableConnection(ctx, a.Name, "widget-user", "enabled via widget")
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
+		}
+		return jsonToolResult(map[string]any{"id": conn.ID, "name": conn.Name, "enabled": conn.Enabled}), nil
+
+	default:
+		return nil, &rpcError{Code: -32602, Message: "Unknown tool: " + p.Name}
+	}
+}
+
+func jsonToolResult(v any) map[string]any {
+	b, _ := json.MarshalIndent(v, "", "  ")
+	return map[string]any{
+		"content": []map[string]any{
+			{"type": "text", "text": string(b)},
+		},
+		"structuredContent": v,
+		"isError":           false,
+	}
+}
+
+func structuredToolResult(summary string, v any) map[string]any {
+	return map[string]any{
+		"content": []map[string]any{
+			{"type": "text", "text": summary},
+		},
+		"structuredContent": v,
+		"isError":           false,
+	}
+}
+
+func toolErrorResult(msg string) map[string]any {
+	return map[string]any{
+		"content": []map[string]any{
+			{"type": "text", "text": msg},
+		},
+		"isError": true,
+	}
+}
+
+func convertToolResultToMCP(res gpp.ToolResult) map[string]any {
+	content := make([]map[string]any, 0, len(res.Content))
+	for _, c := range res.Content {
+		blk := map[string]any{"type": c.Type}
+		if c.Text != nil {
+			blk["text"] = *c.Text
+		}
+		if c.URI != nil {
+			blk["uri"] = *c.URI
+		}
+		if c.MimeType != nil {
+			blk["mimeType"] = *c.MimeType
+		}
+		if c.Name != nil {
+			blk["name"] = *c.Name
+		}
+		if c.Data != nil {
+			blk["data"] = *c.Data
+		}
+		content = append(content, blk)
+	}
+	out := map[string]any{
+		"content": content,
+		"isError": res.IsError,
+	}
+	if len(res.StructuredContent) > 0 {
+		var sc any
+		if err := json.Unmarshal(res.StructuredContent, &sc); err == nil {
+			out["structuredContent"] = sc
+		}
+	}
+	return out
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}

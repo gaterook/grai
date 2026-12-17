@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="{{CSP}}">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GRAI · Add connection</title>
+  <style>{{KIT_CSS}}</style>
+</head>
+<body>
+  <div class="grai-shell">
+    <main class="gw-card gw-connection-form" aria-labelledby="form-title" id="connection-form">
+      <header class="gw-card__header">
+        <div class="gw-card__heading">
+          <div class="grai-row">
+            <h1 class="gw-card__title" id="form-title">Connect a service</h1>
+            <span class="gw-badge gw-badge--neutral" id="catalog-count-badge">124 cards</span>
+          </div>
+          <p class="gw-card__description" id="form-status" role="status">Choose any of 53 connector types or 71 compatible services. Credentials never enter chat.</p>
+        </div>
+        <span class="gw-badge gw-badge--brand" id="security-badge">End-to-end encrypted</span>
+      </header>
+
+      <div class="gw-card__body gw-stack">
+        <div class="gw-alert gw-alert--danger" id="form-error" role="alert" hidden>
+          <div class="gw-alert__content">
+            <p class="gw-alert__body" id="form-error-message"></p>
+          </div>
+        </div>
+
+        <div class="gw-alert gw-alert--success" id="form-success" role="status" hidden>
+          <div class="gw-alert__content">
+            <p class="gw-alert__body" id="form-success-message"></p>
+          </div>
+        </div>
+
+        <!-- Step 1: Searchable 124-card Connector Picker -->
+        <section class="gw-stack" id="picker-step" aria-labelledby="picker-heading">
+          <div class="grai-row grai-row--between">
+            <h2 class="grai-section-title" id="picker-heading">Select connector or compatible service</h2>
+            <span class="grai-muted" id="picker-match-count"></span>
+          </div>
+
+          <div class="gw-field">
+            <label class="gw-field__label" for="connector-search">Search services</label>
+            <input class="gw-input" id="connector-search" type="search" autocomplete="off" placeholder="Search PostgreSQL, Supabase, Redis, Kubernetes, S3, Stripe…">
+          </div>
+
+          <div class="grai-chips" id="category-chips" role="group" aria-label="Filter by category"></div>
+
+          <div class="gw-stack grai-scroll-list" id="connector-groups"></div>
+
+          <div class="gw-empty gw-empty--compact" id="picker-empty" hidden>
+            <p class="gw-empty__title">No matching connectors</p>
+            <p class="gw-empty__text">Try searching by protocol (sql, nosql, cql, rest) or vendor name.</p>
+          </div>
+        </section>
+
+        <!-- Step 2: Dynamic JSON Schema Configuration Form -->
+        <section class="gw-stack" id="config-step" hidden aria-labelledby="selected-connector-title">
+          <div class="grai-row grai-row--between">
+            <div class="gw-stack gw-stack--sm">
+              <div class="grai-row">
+                <h2 class="grai-section-title" id="selected-connector-title"></h2>
+                <span class="gw-badge gw-badge--neutral" id="selected-connector-base" hidden></span>
+              </div>
+              <p class="grai-muted" id="selected-connector-desc"></p>
+            </div>
+            <button class="gw-btn gw-btn--ghost gw-btn--sm" id="change-connector-button" type="button">Change connector</button>
+          </div>
+
+          <div class="grai-field-grid">
+            <div class="gw-field">
+              <label class="gw-field__label" for="conn-name">
+                Connection name <span class="gw-field__required">Required</span>
+              </label>
+              <input class="gw-input gw-input--mono" id="conn-name" type="text" required maxlength="64" placeholder="e.g. orders-dev">
+              <p class="gw-field__hint">Lowercase letters, digits, hyphens, or underscores.</p>
+            </div>
+
+            <div class="gw-field">
+              <label class="gw-field__label" for="conn-env">Environment</label>
+              <select class="gw-select" id="conn-env">
+                <option value="dev">DEV — Development</option>
+                <option value="stage">STAGE — Staging</option>
+                <option value="prod">PROD — Production (stricter defaults)</option>
+              </select>
+            </div>
+
+            <div class="gw-field">
+              <label class="gw-field__label" for="conn-endpoint">
+                Endpoint <span class="gw-field__optional">Optional</span>
+              </label>
+              <input class="gw-input gw-input--mono" id="conn-endpoint" type="text" value="default" maxlength="64">
+            </div>
+          </div>
+
+          <div class="gw-stack" id="dynamic-fields"></div>
+
+          <details class="grai-details" id="advanced-section" hidden>
+            <summary>Advanced settings</summary>
+            <div class="gw-stack" id="advanced-fields"></div>
+          </details>
+
+          <section class="gw-stack gw-stack--sm" id="test-result-box" hidden aria-live="polite">
+            <div class="gw-alert" id="test-result-alert">
+              <div class="gw-alert__content">
+                <p class="gw-alert__body" id="test-result-summary"></p>
+              </div>
+            </div>
+            <dl class="gw-kv gw-kv--dense" id="test-result-details" hidden></dl>
+          </section>
+        </section>
+      </div>
+
+      <footer class="gw-card__footer gw-card__actions" id="form-footer" hidden>
+        <button class="gw-btn gw-btn--ghost" id="back-button" type="button">Back</button>
+        <button class="gw-btn gw-btn--secondary" id="test-connection-button" type="button">Test connection</button>
+        <button class="gw-btn gw-btn--primary" id="save-connection-button" type="button">Save &amp; Connect</button>
+      </footer>
+    </main>
+  </div>
+  {{BOOTSTRAP_TAG}}
+  <script type="module">{{APP_JS}}</script>
+</body>
+</html>

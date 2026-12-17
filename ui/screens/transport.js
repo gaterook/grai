@@ -1,0 +1,778 @@
+/**
+ * GRAI shared dual-transport, WebCrypto envelope encryption, theme controller,
+ * and ActionInspector Unicode segment renderer.
+ *
+ * Designed for single-file CSP-strict MCP Apps widgets AND authenticated
+ * 127.0.0.1 loopback HTTP pages. Zero external dependencies, zero innerHTML.
+ */
+
+export const PROTOCOL_VERSION = '2026-01-26';
+export const REQUEST_TIMEOUT_MS = 10_000;
+export const POLL_INTERVAL_MS = 5_000;
+
+export const WIDGET_SECRET_ALG = 'ECDH-P256-HKDF-AES256GCM';
+export const WIDGET_SECRET_SALT = 'grai-widget-secret-v1';
+
+export const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+export const isNonEmptyString = (value, max = 4096) =>
+  typeof value === 'string' && value.length > 0 && value.length <= max;
+
+const UTF8_ENCODER = new TextEncoder();
+
+export function base64UrlEncode(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  const b64 = typeof btoa === 'function'
+    ? btoa(binary)
+    : Buffer.from(bytes).toString('base64');
+  return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+export function base64UrlDecode(text) {
+  if (typeof text !== 'string' || !/^[A-Za-z0-9_-]*$/.test(text)) {
+    throw new Error('Invalid base64url encoding');
+  }
+  const padded = text.replace(/-/g, '+').replace(/_/g, '/')
+    + '='.repeat((4 - (text.length % 4)) % 4);
+  if (typeof atob === 'function') {
+    const binary = atob(padded);
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+    return out;
+  }
+  return new Uint8Array(Buffer.from(padded, 'base64'));
+}
+
+function validatePublicJwk(jwk) {
+  if (!isRecord(jwk) || jwk.kty !== 'EC' || jwk.crv !== 'P-256'
+      || !isNonEmptyString(jwk.x, 128) || !isNonEmptyString(jwk.y, 128)
+      || Object.hasOwn(jwk, 'd')) {
+    throw new Error('Invalid daemon ephemeral ECDH P-256 public JWK');
+  }
+  return { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y };
+}
+
+/**
+ * Encrypt a single secret field value in-browser for Go's
+ * `internal/vault.DecryptWidgetEnvelope`.
+ *
+ * Contract:
+ *   - ECDH P-256 ephemeral client keypair -> 32-byte raw shared secret X
+ *   - HKDF-SHA256:
+ *       salt = UTF-8("grai-widget-secret-v1")
+ *       info = UTF-8("ticket:<ticketId>:field:<fieldName>")
+ *       output = 256-bit AES-GCM key
+ *   - AES-256-GCM:
+ *       iv = 12 random bytes
+ *       aad = UTF-8("grai-v1:<ticketId>:<fieldName>")
+ *       tagLength = 128 bits (16-byte tag appended to ciphertext)
+ *   - Envelope:
+ *       { alg: "ECDH-P256-HKDF-AES256GCM", epk, iv, ct, ticket, field }
+ */
+export async function encryptSecretEnvelope({
+  plaintext,
+  daemonPublicKeyJwk,
+  ticketId,
+  fieldName,
+  cryptoImpl = globalThis.crypto,
+}) {
+  if (typeof plaintext !== 'string') {
+    throw new Error('Secret plaintext must be a string');
+  }
+  if (!isNonEmptyString(ticketId, 256)) {
+    throw new Error('Missing one-time form ticket ID');
+  }
+  if (!isNonEmptyString(fieldName, 256)) {
+    throw new Error('Missing secret field name');
+  }
+  if (!cryptoImpl?.subtle || typeof cryptoImpl.getRandomValues !== 'function') {
+    throw new Error('WebCrypto subtle API is unavailable in this environment');
+  }
+
+  const peerJwk = validatePublicJwk(daemonPublicKeyJwk);
+  const daemonPublicKey = await cryptoImpl.subtle.importKey(
+    'jwk',
+    peerJwk,
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    [],
+  );
+
+  const clientKeyPair = await cryptoImpl.subtle.generateKey(
+    { name: 'ECDH', namedCurve: 'P-256' },
+    true,
+    ['deriveBits'],
+  );
+
+  const exported = await cryptoImpl.subtle.exportKey('jwk', clientKeyPair.publicKey);
+  const epk = {
+    kty: 'EC',
+    crv: 'P-256',
+    x: exported.x,
+    y: exported.y,
+  };
+
+  const sharedBits = await cryptoImpl.subtle.deriveBits(
+    { name: 'ECDH', public: daemonPublicKey },
+    clientKeyPair.privateKey,
+    256,
+  );
+  const sharedBytes = new Uint8Array(sharedBits);
+  const plaintextBytes = UTF8_ENCODER.encode(plaintext);
+  const iv = new Uint8Array(12);
+  cryptoImpl.getRandomValues(iv);
+
+  try {
+    const hkdfKey = await cryptoImpl.subtle.importKey(
+      'raw',
+      sharedBytes,
+      'HKDF',
+      false,
+      ['deriveKey'],
+    );
+    const salt = UTF8_ENCODER.encode(WIDGET_SECRET_SALT);
+    const info = UTF8_ENCODER.encode(`ticket:${ticketId}:field:${fieldName}`);
+    const aesKey = await cryptoImpl.subtle.deriveKey(
+      { name: 'HKDF', hash: 'SHA-256', salt, info },
+      hkdfKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt'],
+    );
+    const additionalData = UTF8_ENCODER.encode(`grai-v1:${ticketId}:${fieldName}`);
+    const cipherBuf = await cryptoImpl.subtle.encrypt(
+      { name: 'AES-GCM', iv, additionalData, tagLength: 128 },
+      aesKey,
+      plaintextBytes,
+    );
+    return {
+      alg: WIDGET_SECRET_ALG,
+      epk,
+      iv: base64UrlEncode(iv),
+      ct: base64UrlEncode(new Uint8Array(cipherBuf)),
+      ticket: ticketId,
+      field: fieldName,
+    };
+  } finally {
+    sharedBytes.fill(0);
+    plaintextBytes.fill(0);
+  }
+}
+
+export function readBootstrap(doc) {
+  const el = doc?.getElementById?.('grai-bootstrap');
+  if (!el || typeof el.textContent !== 'string' || !el.textContent.trim()) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(el.textContent);
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Apply GateRook 4-theme attributes (`light` | `dark` x `normal` | `more`).
+ * Rejects arbitrary or hostile host-supplied values and never evaluates CSS.
+ */
+export function applyTheme(doc, context) {
+  if (!doc?.documentElement || !isRecord(context)) return;
+  const root = doc.documentElement;
+  if (context.theme === 'light' || context.theme === 'dark') {
+    root.setAttribute('data-theme', context.theme);
+  } else if (context.theme === 'system') {
+    root.removeAttribute('data-theme');
+  }
+  if (context.contrast === 'more' || context.highContrast === true) {
+    root.setAttribute('data-contrast', 'more');
+  } else if (context.contrast === 'normal' || context.highContrast === false) {
+    root.setAttribute('data-contrast', 'normal');
+  } else if (context.contrast === 'system') {
+    root.removeAttribute('data-contrast');
+  }
+}
+
+export function initTheme(win, initial = null) {
+  const doc = win.document;
+  const darkQuery = typeof win.matchMedia === 'function' ? win.matchMedia('(prefers-color-scheme: dark)') : null;
+  const moreQuery = typeof win.matchMedia === 'function' ? win.matchMedia('(prefers-contrast: more)') : null;
+  const state = {
+    theme: initial?.theme === 'light' || initial?.theme === 'dark' ? initial.theme : 'system',
+    contrast: initial?.contrast === 'more' || initial?.contrast === 'normal' ? initial.contrast : 'system',
+  };
+
+  function resolve() {
+    return {
+      theme: state.theme === 'system' ? (darkQuery?.matches ? 'dark' : 'light') : state.theme,
+      contrast: state.contrast === 'system' ? (moreQuery?.matches ? 'more' : 'normal') : state.contrast,
+    };
+  }
+
+  function apply() {
+    const r = resolve();
+    applyTheme(doc, { theme: r.theme, contrast: state.contrast === 'system' ? (r.contrast === 'more' ? 'more' : 'system') : r.contrast });
+    return r;
+  }
+
+  const onMediaChange = () => {
+    if (state.theme === 'system' || state.contrast === 'system') apply();
+  };
+  darkQuery?.addEventListener?.('change', onMediaChange);
+  moreQuery?.addEventListener?.('change', onMediaChange);
+  apply();
+
+  return {
+    get: () => ({ theme: state.theme, contrast: state.contrast, resolved: resolve() }),
+    set(next) {
+      if (isRecord(next)) {
+        if (next.theme === 'light' || next.theme === 'dark' || next.theme === 'system') state.theme = next.theme;
+        if (next.contrast === 'normal' || next.contrast === 'more' || next.contrast === 'system') state.contrast = next.contrast;
+      }
+      return apply();
+    },
+    destroy() {
+      darkQuery?.removeEventListener?.('change', onMediaChange);
+      moreQuery?.removeEventListener?.('change', onMediaChange);
+    },
+  };
+}
+
+/**
+ * Dual-transport abstraction:
+ *  - `mcp-app`: JSON-RPC 2.0 over `window.parent.postMessage` (protocol 2026-01-26)
+ *  - `loopback`: Same-origin authenticated HTTP fetch against ephemeral 127.0.0.1 server
+ */
+export function createTransport(win, options = {}) {
+  const doc = win.document;
+  const bootstrap = options.bootstrap ?? readBootstrap(doc);
+  const mode = options.mode
+    ?? (bootstrap?.mode === 'loopback' || (bootstrap && win.parent === win) ? 'loopback' : 'mcp-app');
+  const appInfo = options.appInfo ?? { name: 'GRAI', version: '1.0.0' };
+  const displayModes = options.displayModes ?? ['inline'];
+  const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+
+  const themeController = initTheme(win, bootstrap);
+  let destroyed = false;
+
+  if (mode === 'loopback') {
+    let ticket = typeof bootstrap?.ticket === 'string' ? bootstrap.ticket : '';
+    const csrfToken = typeof bootstrap?.csrfToken === 'string' ? bootstrap.csrfToken : '';
+    const apiBase = typeof bootstrap?.apiBase === 'string' ? bootstrap.apiBase.replace(/\/+$/, '') : '';
+    let ephemeralPublicKey = isRecord(bootstrap?.ephemeralPublicKey) ? bootstrap.ephemeralPublicKey : null;
+    const controllers = new Set();
+
+    const sanitizePath = path => {
+      if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//') || path.includes('://')) {
+        throw new Error('Loopback API path must be a same-origin relative path');
+      }
+      return `${apiBase}${path}`;
+    };
+
+    const requestHttp = async (method, path, body, extraHeaders = {}) => {
+      if (destroyed) throw new Error('The page has closed.');
+      const url = sanitizePath(path);
+      const headers = { Accept: 'application/json', ...extraHeaders };
+      if (csrfToken) headers['X-GRAI-CSRF'] = csrfToken;
+      if (ticket) headers['X-GRAI-Ticket'] = ticket;
+      const init = { method, credentials: 'same-origin', headers };
+      if (body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        init.body = JSON.stringify(body);
+      }
+      const AbortCtrl = win.AbortController ?? globalThis.AbortController;
+      const controller = typeof AbortCtrl === 'function' ? new AbortCtrl() : null;
+      if (controller) {
+        init.signal = controller.signal;
+        controllers.add(controller);
+      }
+      const timer = win.setTimeout(() => controller?.abort(), timeoutMs);
+      try {
+        const fetchFn = win.fetch ?? globalThis.fetch;
+        if (typeof fetchFn !== 'function') throw new Error('HTTP transport is unavailable.');
+        const response = await fetchFn(url, init);
+        const text = await response.text();
+        let data = null;
+        if (text) {
+          try { data = JSON.parse(text); } catch { data = { message: text }; }
+        }
+        if (isRecord(data)) {
+          if (typeof data.nextTicket === 'string' && data.nextTicket) ticket = data.nextTicket;
+          if (isRecord(data.ephemeralPublicKey)) ephemeralPublicKey = data.ephemeralPublicKey;
+        }
+        if (!response.ok) {
+          const message = (isRecord(data) && (data.detail || data.error || data.message))
+            || `Request failed (${response.status}).`;
+          throw new Error(String(message));
+        }
+        return data;
+      } catch (err) {
+        if (err?.name === 'AbortError') {
+          throw new Error('GRAI daemon did not respond in time.');
+        }
+        throw err;
+      } finally {
+        win.clearTimeout(timer);
+        if (controller) controllers.delete(controller);
+      }
+    };
+
+    const transport = {
+      mode: 'loopback',
+      isReady: () => !destroyed,
+      hasServerTools: () => !destroyed,
+      getBootstrap: () => bootstrap,
+      getTicket: () => ticket,
+      setTicket(next) { if (typeof next === 'string') ticket = next; },
+      getEphemeralPublicKey: () => ephemeralPublicKey,
+      setEphemeralPublicKey(jwk) { ephemeralPublicKey = isRecord(jwk) ? jwk : null; },
+      theme: themeController,
+      requestHttp,
+      callTool() {
+        return Promise.reject(new Error('MCP Apps tool bridge is not active in loopback mode.'));
+      },
+      observeSize() {},
+      destroy() {
+        if (destroyed) return;
+        destroyed = true;
+        for (const c of controllers) c.abort();
+        controllers.clear();
+        themeController.destroy();
+      },
+    };
+
+    Promise.resolve().then(() => {
+      if (destroyed) return;
+      options.onReady?.({ mode: 'loopback', serverTools: true, bootstrap });
+      if (bootstrap?.initialData !== undefined) {
+        options.onInitialData?.(bootstrap.initialData);
+      }
+    });
+    return transport;
+  }
+
+  // ── MCP Apps JSON-RPC 2.0 over postMessage transport ──
+  const parent = win.parent;
+  const pending = new Map();
+  let sequence = 0;
+  let origin;
+  let ready = false;
+  let serverTools = false;
+  let resizeTimer;
+  let lastSize = '';
+  let observer;
+  let ticket = '';
+  let ephemeralPublicKey = null;
+
+  const send = message => {
+    if (!destroyed && parent && typeof parent.postMessage === 'function') {
+      parent.postMessage(message, origin && origin !== 'null' ? origin : '*');
+    }
+  };
+  const notify = (method, params = {}) => send({ jsonrpc: '2.0', method, params });
+
+  const rpcRequest = (method, params, initializing = false) => new Promise((resolve, reject) => {
+    if (destroyed || (!ready && !initializing)) {
+      reject(new Error('The chat connection is unavailable. Reopen the card or use GRAI.'));
+      return;
+    }
+    const id = ++sequence;
+    const timer = win.setTimeout(() => {
+      pending.delete(id);
+      reject(new Error('The chat host did not respond in time. Refresh or try again.'));
+    }, timeoutMs);
+    pending.set(id, { resolve, reject, timer, initializing });
+    send({ jsonrpc: '2.0', id, method, params });
+  });
+
+  const onMessage = event => {
+    if (destroyed || event.source !== parent || (origin !== undefined && event.origin !== origin)) return;
+    const message = event.data;
+    if (!isRecord(message) || message.jsonrpc !== '2.0') return;
+
+    if (Object.hasOwn(message, 'id') && !Object.hasOwn(message, 'method')) {
+      const call = pending.get(message.id);
+      if (!call || (!Object.hasOwn(message, 'result') && !Object.hasOwn(message, 'error'))) return;
+      if (call.initializing) {
+        if (message.result?.protocolVersion !== PROTOCOL_VERSION || !isRecord(message.result?.hostCapabilities)) {
+          return;
+        }
+        origin = event.origin;
+      }
+      pending.delete(message.id);
+      win.clearTimeout(call.timer);
+      if (message.error) {
+        call.reject(new Error('The chat host could not complete this action. Refresh or try again.'));
+      } else {
+        call.resolve(message.result);
+      }
+      return;
+    }
+
+    if (!ready || typeof message.method !== 'string') return;
+
+    if (Object.hasOwn(message, 'id')) {
+      if (typeof message.id !== 'string' && !Number.isSafeInteger(message.id)) return;
+      if (message.method === 'ping' || message.method === 'ui/resource-teardown') {
+        send({ jsonrpc: '2.0', id: message.id, result: {} });
+        if (message.method === 'ui/resource-teardown') destroy();
+      } else {
+        send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } });
+      }
+      return;
+    }
+
+    if (message.method === 'ui/notifications/host-context-changed') {
+      if (isRecord(message.params)) {
+        applyTheme(doc, message.params);
+        options.onHostContextChanged?.(message.params);
+      }
+    } else if (message.method === 'ui/notifications/tool-input') {
+      options.onToolInput?.(message.params);
+    } else if (message.method === 'ui/notifications/tool-result') {
+      options.onToolResult?.(message.params);
+    } else if (message.method === 'ui/notifications/tool-cancelled') {
+      options.onToolCancelled?.(message.params);
+    }
+  };
+
+  function observeSize(element) {
+    if (!element || typeof win.ResizeObserver !== 'function') return;
+    observer?.disconnect();
+    observer = new win.ResizeObserver(() => {
+      win.clearTimeout(resizeTimer);
+      resizeTimer = win.setTimeout(() => {
+        if (destroyed || !ready) return;
+        const rect = element.getBoundingClientRect();
+        const width = Math.ceil(rect.width);
+        const height = Math.ceil(rect.height);
+        const key = `${width}:${height}`;
+        if (key !== lastSize) {
+          lastSize = key;
+          notify('ui/notifications/size-changed', { width, height });
+        }
+      }, 50);
+    });
+    observer.observe(element);
+  }
+
+  function destroy() {
+    if (destroyed) return;
+    destroyed = true;
+    win.clearTimeout(resizeTimer);
+    observer?.disconnect();
+    for (const call of pending.values()) {
+      win.clearTimeout(call.timer);
+      call.reject(new Error('The widget was closed.'));
+    }
+    pending.clear();
+    win.removeEventListener('message', onMessage);
+    win.removeEventListener('pagehide', destroy);
+    themeController.destroy();
+    options.onDestroy?.();
+  }
+
+  win.addEventListener('message', onMessage);
+  win.addEventListener('pagehide', destroy);
+
+  void rpcRequest('ui/initialize', {
+    appInfo,
+    appCapabilities: { availableDisplayModes: displayModes },
+    protocolVersion: PROTOCOL_VERSION,
+  }, true).then(result => {
+    if (destroyed) return;
+    ready = true;
+    serverTools = isRecord(result.hostCapabilities.serverTools);
+    if (isRecord(result.hostContext)) applyTheme(doc, result.hostContext);
+    notify('ui/notifications/initialized');
+    options.onReady?.({ mode: 'mcp-app', serverTools, hostContext: result.hostContext });
+  }).catch(failure => {
+    if (destroyed) return;
+    options.onError?.(failure);
+  });
+
+  return {
+    mode: 'mcp-app',
+    isReady: () => ready && !destroyed,
+    hasServerTools: () => ready && serverTools && !destroyed,
+    getBootstrap: () => bootstrap,
+    getTicket: () => ticket,
+    setTicket(next) { if (typeof next === 'string') ticket = next; },
+    getEphemeralPublicKey: () => ephemeralPublicKey,
+    setEphemeralPublicKey(jwk) { ephemeralPublicKey = isRecord(jwk) ? jwk : null; },
+    theme: themeController,
+    notify,
+    callTool: (name, args = {}) => rpcRequest('tools/call', { name, arguments: args }),
+    requestHttp() {
+      return Promise.reject(new Error('Loopback HTTP is disabled in MCP Apps widget mode.'));
+    },
+    observeSize,
+    destroy,
+  };
+}
+
+// ── ActionInspector Unicode Inspection & Safe DOM Rendering ──
+
+const INVISIBLE_NAMES = {
+  0x0009: 'tab',
+  0x000d: 'carriage return',
+  0x0020: 'trailing space',
+  0x00a0: 'no-break space',
+  0x00ad: 'soft hyphen',
+  0x034f: 'combining grapheme joiner',
+  0x061c: 'Arabic letter mark',
+  0x115f: 'Hangul choseong filler',
+  0x1160: 'Hangul jungseong filler',
+  0x1680: 'Ogham space mark',
+  0x180e: 'Mongolian vowel separator',
+  0x2000: 'en quad',
+  0x2001: 'em quad',
+  0x2002: 'en space',
+  0x2003: 'em space',
+  0x2004: 'three-per-em space',
+  0x2005: 'four-per-em space',
+  0x2006: 'six-per-em space',
+  0x2007: 'figure space',
+  0x2008: 'punctuation space',
+  0x2009: 'thin space',
+  0x200a: 'hair space',
+  0x200b: 'zero width space',
+  0x200c: 'zero width non-joiner',
+  0x200d: 'zero width joiner',
+  0x200e: 'left-to-right mark',
+  0x200f: 'right-to-left mark',
+  0x2028: 'line separator',
+  0x2029: 'paragraph separator',
+  0x202a: 'left-to-right embedding',
+  0x202b: 'right-to-left embedding',
+  0x202c: 'pop directional formatting',
+  0x202d: 'left-to-right override',
+  0x202e: 'right-to-left override',
+  0x202f: 'narrow no-break space',
+  0x205f: 'medium mathematical space',
+  0x2060: 'word joiner',
+  0x2061: 'function application',
+  0x2062: 'invisible times',
+  0x2063: 'invisible separator',
+  0x2064: 'invisible plus',
+  0x2066: 'left-to-right isolate',
+  0x2067: 'right-to-left isolate',
+  0x2068: 'first strong isolate',
+  0x2069: 'pop directional isolate',
+  0x2800: 'braille pattern blank',
+  0x3000: 'ideographic space',
+  0x3164: 'Hangul filler',
+  0xfeff: 'zero width no-break space',
+  0xffa0: 'halfwidth Hangul filler',
+  0xe0001: 'language tag',
+  0xe007f: 'cancel tag',
+};
+
+const CONFUSABLE_SCRIPTS = [
+  [0x0370, 0x03ff, 'Greek'],
+  [0x0400, 0x04ff, 'Cyrillic'],
+  [0x0500, 0x052f, 'Cyrillic'],
+  [0x0530, 0x058f, 'Armenian'],
+  [0xff00, 0xffef, 'Fullwidth'],
+];
+
+const LATIN_LOOKALIKE = {
+  0x0430: 'a', 0x0435: 'ie', 0x043e: 'o', 0x0440: 'er', 0x0441: 'es', 0x0443: 'u', 0x0445: 'ha', 0x0456: 'i',
+  0x0410: 'A', 0x0412: 'VE', 0x0415: 'IE', 0x041a: 'KA', 0x041c: 'EM', 0x041d: 'EN', 0x041e: 'O', 0x0420: 'ER',
+  0x0421: 'ES', 0x0422: 'TE', 0x0425: 'HA', 0x03bf: 'omicron', 0x039f: 'OMICRON', 0x03b1: 'alpha', 0x0391: 'ALPHA',
+};
+
+const INVISIBLE_CATEGORY = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cn}\p{Co}\p{Cs}]/u;
+const SPACE_SEPARATOR = /\p{Zs}/u;
+const LETTER = /\p{L}/u;
+const LETTER_OR_DIGIT = /[\p{L}\p{Nd}]/u;
+const MARK = /\p{M}/u;
+const OTHER_SYMBOL = /\p{So}/u;
+
+export function writtenEscape(text) {
+  if (typeof text !== 'string') return null;
+  const pair = /^\\u([Dd][89ABab][0-9A-Fa-f]{2})\\u([Dd][C-Fc-f][0-9A-Fa-f]{2})$/.exec(text);
+  if (pair) {
+    return (parseInt(pair[1], 16) - 0xd800) * 0x400 + (parseInt(pair[2], 16) - 0xdc00) + 0x10000;
+  }
+  const one = /^\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2}))$/.exec(text);
+  if (!one) return null;
+  const cp = parseInt(one[1] ?? one[2] ?? one[3], 16);
+  return cp <= 0x10ffff ? cp : null;
+}
+
+function invisibleName(cp) {
+  if (Object.hasOwn(INVISIBLE_NAMES, cp)) return INVISIBLE_NAMES[cp];
+  if (cp >= 0xe0020 && cp <= 0xe007e) {
+    return `tag character ${cp === 0xe0020 ? 'space' : String.fromCodePoint(cp - 0xe0000)}`;
+  }
+  if (cp >= 0xfe00 && cp <= 0xfe0f) return `variation selector-${cp - 0xfe00 + 1}`;
+  if (cp >= 0xe0100 && cp <= 0xe01ef) return `variation selector-${cp - 0xe0100 + 17}`;
+  const ch = String.fromCodePoint(cp);
+  if (/\p{Cc}/u.test(ch)) return 'control character';
+  if (/\p{Zs}/u.test(ch)) return 'space';
+  if (/\p{Cf}/u.test(ch)) return 'format character';
+  if (MARK.test(ch)) return 'combining mark';
+  if (/\p{Co}/u.test(ch)) return 'private-use character';
+  if (/\p{Cs}/u.test(ch)) return 'unpaired surrogate';
+  if (/\p{Cn}/u.test(ch)) return 'unassigned code point';
+  return 'invisible character';
+}
+
+export function invisibleTitle(escape) {
+  const written = writtenEscape(escape);
+  if (written !== null) {
+    return `U+${written.toString(16).toUpperCase().padStart(4, '0')} ${invisibleName(written)}`;
+  }
+  const m = /U\+([0-9A-Fa-f]{4,6})/.exec(String(escape));
+  if (!m) return String(escape);
+  const cp = parseInt(m[1], 16);
+  return `U+${m[1].toUpperCase()} ${invisibleName(cp)}`;
+}
+
+export function confusableTitle(ch) {
+  const written = writtenEscape(ch);
+  const actual = written !== null ? String.fromCodePoint(written) : String(ch);
+  const cp = actual.codePointAt(0) ?? 0;
+  const hex = cp.toString(16).toUpperCase().padStart(4, '0');
+  const script = CONFUSABLE_SCRIPTS.find(([from, to]) => cp >= from && cp <= to)?.[2] ?? 'Non-ASCII';
+  const lower = actual.toLowerCase() === actual && actual.toUpperCase() !== actual;
+  const latin = Object.hasOwn(LATIN_LOOKALIKE, cp) ? LATIN_LOOKALIKE[cp] : '';
+  return `U+${hex} ${script} ${lower ? 'small' : 'capital'} letter${latin ? ` ${latin}` : ''}`.trim();
+}
+
+function defaultIgnorable(cp) {
+  return (
+    cp === 0x00ad || cp === 0x034f || cp === 0x061c
+    || (cp >= 0x115f && cp <= 0x1160)
+    || (cp >= 0x17b4 && cp <= 0x17b5)
+    || (cp >= 0x180b && cp <= 0x180f)
+    || (cp >= 0x200b && cp <= 0x200f)
+    || (cp >= 0x202a && cp <= 0x202e)
+    || (cp >= 0x2060 && cp <= 0x206f)
+    || cp === 0x3164
+    || (cp >= 0xfe00 && cp <= 0xfe0f)
+    || cp === 0xfeff || cp === 0xffa0
+    || (cp >= 0xfff0 && cp <= 0xfff8)
+    || (cp >= 0x1bca0 && cp <= 0x1bca3)
+    || (cp >= 0x1d173 && cp <= 0x1d17a)
+    || (cp >= 0xe0000 && cp <= 0xe0fff)
+  );
+}
+
+function isHidden(cp, base) {
+  if (cp === 0x0a) return false;
+  if (cp === 0xfe0e || cp === 0xfe0f) return base < 0 || !OTHER_SYMBOL.test(String.fromCodePoint(base));
+  const ch = String.fromCodePoint(cp);
+  const inv = INVISIBLE_CATEGORY.test(ch) || (SPACE_SEPARATOR.test(ch) && cp !== 0x20)
+    || defaultIgnorable(cp) || cp === 0x2800;
+  return inv || (MARK.test(ch) && (base < 0 || !LETTER_OR_DIGIT.test(String.fromCodePoint(base))));
+}
+
+function escapeOf(cp) {
+  return `\u2039U+${cp.toString(16).toUpperCase().padStart(4, '0')}\u203a`;
+}
+
+export function inspectPlainText(text) {
+  if (typeof text !== 'string' || !text.length) return [];
+  const out = [];
+  let run = 0;
+  const flush = end => { if (end > run) out.push({ t: 'text', v: text.slice(run, end) }); };
+  let base = -1;
+  let i = 0;
+  while (i < text.length) {
+    const cp = text.codePointAt(i) ?? 0;
+    const next = i + (cp > 0xffff ? 2 : 1);
+    if (cp > 0x20 && cp < 0x7f) {
+      base = cp;
+      i = next;
+      continue;
+    }
+    if (cp === 0x20) {
+      let end = i;
+      while (end < text.length && text.charCodeAt(end) === 0x20) end++;
+      const after = end < text.length ? text.charCodeAt(end) : null;
+      if (after === null || after === 0x0a || after === 0x0d) {
+        flush(i);
+        for (let k = i; k < end; k++) out.push({ t: 'invisible', v: escapeOf(cp) });
+        run = end;
+      }
+      base = cp;
+      i = end;
+      continue;
+    }
+    const lineBreak = cp === 0x0a || (cp === 0x0d && text.charCodeAt(next) === 0x0a);
+    if (!lineBreak && isHidden(cp, base)) {
+      flush(i);
+      out.push({ t: 'invisible', v: escapeOf(cp) });
+      run = next;
+    } else if (!lineBreak && cp > 0x7f && LETTER.test(String.fromCodePoint(cp))) {
+      flush(i);
+      out.push({ t: 'confusable', v: text.slice(i, next) });
+      run = next;
+    }
+    if (!MARK.test(String.fromCodePoint(cp))) base = cp;
+    i = next;
+  }
+  flush(text.length);
+  return out;
+}
+
+/**
+ * Safely render `ActionInspector` segments (or plain text inspected client-side)
+ * into `container` using DOM nodes only (zero innerHTML).
+ */
+export function renderInspectedText(doc, container, text, segments = null) {
+  const list = Array.isArray(segments) && segments.length > 0
+    ? segments
+    : inspectPlainText(typeof text === 'string' ? text : '');
+  const nodes = [];
+  let hiddenChars = 0;
+  let confusables = 0;
+  for (const seg of list) {
+    if (!isRecord(seg) || typeof seg.v !== 'string') continue;
+    if (seg.t === 'invisible') {
+      hiddenChars++;
+      const span = doc.createElement('span');
+      span.className = 'gw-tok-invisible';
+      span.setAttribute('title', invisibleTitle(seg.v));
+      span.textContent = seg.v;
+      nodes.push(span);
+    } else if (seg.t === 'confusable') {
+      confusables++;
+      const span = doc.createElement('span');
+      span.className = 'gw-tok-confusable';
+      span.setAttribute('title', confusableTitle(seg.v));
+      span.textContent = seg.v;
+      nodes.push(span);
+    } else {
+      nodes.push(doc.createTextNode(seg.v));
+    }
+  }
+  if (typeof container.replaceChildren === 'function') {
+    container.replaceChildren(...nodes);
+  } else {
+    container.textContent = '';
+    for (const n of nodes) container.appendChild(n);
+  }
+  return { hiddenChars, confusables };
+}
+
+export function inspectionWarning(hiddenChars, confusables) {
+  const parts = [];
+  if (hiddenChars > 0) parts.push(`${hiddenChars} hidden character${hiddenChars === 1 ? '' : 's'}`);
+  if (confusables > 0) {
+    parts.push(`${confusables} letter${confusables === 1 ? ' that looks like another' : 's that look like others'}`);
+  }
+  if (!parts.length) return '';
+  return `Contains ${parts.join(' and ')}. They are shown as codes and highlighted: check the exact action before approving.`;
+}
+
+export function formatCountdown(milliseconds) {
+  if (!Number.isFinite(milliseconds) || milliseconds <= 0) return '0:00';
+  const seconds = Math.ceil(milliseconds / 1000);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}

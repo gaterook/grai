@@ -1,0 +1,380 @@
+package ops
+
+import (
+	"encoding/json"
+
+	"github.com/gaterook/grai/internal/audit"
+	"github.com/gaterook/grai/internal/catalog"
+	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/inspect"
+	"github.com/gaterook/grai/internal/secretimport"
+	"github.com/gaterook/grai/internal/store"
+	"github.com/gaterook/grai/internal/updater"
+	"github.com/gaterook/grai/internal/vault"
+)
+
+// StatusReport summarizes local GRAI daemon, vault, runtime, connections, and update state.
+type StatusReport struct {
+	Running           bool                 `json:"running"`
+	PID               int                  `json:"pid"`
+	Version           string               `json:"version"`
+	ProtocolVersion   int                  `json:"protocolVersion"`
+	HomeDir           string               `json:"homeDir"`
+	SocketPath        string               `json:"socketPath"`
+	VaultStatus       string               `json:"vaultStatus"`
+	VaultID           string               `json:"vaultId"`
+	VaultGeneration   int64                `json:"vaultGeneration"`
+	JavaPath          string               `json:"javaPath,omitempty"`
+	JavaMajor         int                  `json:"javaMajor,omitempty"`
+	PluginHostJar     string               `json:"pluginHostJar,omitempty"`
+	ModulesDiscovered int                  `json:"modulesDiscovered"`
+	ModuleTypesLoaded int                  `json:"moduleTypesLoaded"`
+	RunningJVMHosts   []string             `json:"runningJvmHosts"`
+	JVMHostStatus     string               `json:"jvmHostStatus"`
+	ConnectionCount   int                  `json:"connectionCount"`
+	PendingApprovals  int                  `json:"pendingApprovals"`
+	ActiveClients     int                  `json:"activeClients"`
+	Update            *updater.CheckResult `json:"update,omitempty"`
+}
+
+// DoctorCheck is one diagnostic check item in DoctorReport.
+type DoctorCheck struct {
+	Name   string `json:"name"`
+	OK     bool   `json:"ok"`
+	Detail string `json:"detail"`
+	Fix    string `json:"fix,omitempty"`
+}
+
+// DoctorReport reports the health of every GRAI subsystem.
+type DoctorReport struct {
+	OK     bool          `json:"ok"`
+	Checks []DoctorCheck `json:"checks"`
+}
+
+// ConnectionSummary is the zero-secret summary returned by ListConnections.
+type ConnectionSummary struct {
+	ID                string         `json:"id"`
+	Name              string         `json:"name"`
+	Type              string         `json:"type"`
+	TypeName          string         `json:"typeName"`
+	Env               string         `json:"env"`
+	Enabled           bool           `json:"enabled"`
+	Host              string         `json:"host,omitempty"`
+	Target            string         `json:"target,omitempty"`
+	ConfigVersion     int64          `json:"configVersion"`
+	HasCredentials    bool           `json:"hasCredentials"`
+	CredentialsStatus string         `json:"credentialsStatus"`
+	SecretFields      []string       `json:"secretFields"`
+	ToolCount         int            `json:"toolCount"`
+	Health            map[string]any `json:"health,omitempty"`
+	CreatedAt         int64          `json:"createdAt"`
+	UpdatedAt         int64          `json:"updatedAt"`
+}
+
+// ConnectionDetail includes non-secret configuration, secret metadata (never values!), and tool pairs.
+type ConnectionDetail struct {
+	ConnectionSummary
+	Config      map[string]any     `json:"config"`
+	SecretMetas []store.SecretMeta `json:"secretMetas"`
+	Tools       []ToolSummary      `json:"tools"`
+}
+
+// ConnectorTypeSummary describes a connector type or compatible card.
+type ConnectorTypeSummary struct {
+	Type           string   `json:"type"`
+	Name           string   `json:"name"`
+	Group          string   `json:"group"`
+	Description    string   `json:"description"`
+	Delivery       string   `json:"delivery"`
+	Kind           string   `json:"kind"`
+	Available      bool     `json:"available"`
+	ToolCount      int      `json:"toolCount"`
+	SecretPointers []string `json:"secretPointers,omitempty"`
+}
+
+// ConnectorSchemaResponse returns schema, secret pointers, and catalog info for a connector type.
+type ConnectorSchemaResponse struct {
+	Type             string         `json:"type"`
+	Name             string         `json:"name"`
+	Description      string         `json:"description"`
+	Available        bool           `json:"available"`
+	Schema           map[string]any `json:"schema"`
+	PolicySchema     map[string]any `json:"policySchema,omitempty"`
+	SecretFields     []string       `json:"secretFields"`
+	Capabilities     []string       `json:"capabilities,omitempty"`
+	Tools            []string       `json:"tools,omitempty"`
+	CompatibleCards  []catalog.Card `json:"compatibleCards,omitempty"`
+}
+
+// ToolSummary describes one configured tool × connection pair on an endpoint.
+type ToolSummary struct {
+	EndpointSlug   string          `json:"endpointSlug"`
+	ConnectionID   string          `json:"connectionId"`
+	ConnectionName string          `json:"connectionName"`
+	ConnectorType  string          `json:"connectorType"`
+	Env            string          `json:"env"`
+	ToolName       string          `json:"toolName"`
+	Title          string          `json:"title,omitempty"`
+	Description    string          `json:"description,omitempty"`
+	Mode           string          `json:"mode"`
+	Nature         string          `json:"nature,omitempty"`
+	ReadOnlyHint   bool            `json:"readOnlyHint"`
+	RequiresReview bool            `json:"requiresApproval"`
+	InputSchema    json.RawMessage `json:"inputSchema,omitempty"`
+	TempBypassMs   *int64          `json:"tempBypassUntil,omitempty"`
+}
+
+// ToolCallRequest specifies a connector tool invocation from MCP or CLI.
+type ToolCallRequest struct {
+	EndpointSlug string          `json:"endpointSlug,omitempty"`
+	ClientName   string          `json:"clientName"`
+	Connection   string          `json:"connection"`
+	ToolName     string          `json:"toolName"`
+	Arguments    json.RawMessage `json:"arguments"`
+	ReadOnlyCall bool            `json:"readOnlyCall,omitempty"`
+}
+
+// ToolCallResponse is the outcome of CallTool (completed result, pending approval, or denial).
+type ToolCallResponse struct {
+	Status           string             `json:"status"` // "ok" | "pending" | "denied" | "error"
+	Result           *gpp.ToolResult    `json:"result,omitempty"`
+	Approval         *store.Approval    `json:"approval,omitempty"`
+	ApprovalCard     *ApprovalCardView  `json:"approvalCard,omitempty"`
+	Inspection       *inspect.Inspection `json:"inspection,omitempty"`
+	ReviewURL        string             `json:"reviewUrl,omitempty"`
+	RuleID           string             `json:"ruleId,omitempty"`
+	Reason           string             `json:"reason,omitempty"`
+	Hint             string             `json:"hint,omitempty"`
+	MaskedCount      int                `json:"maskedCount,omitempty"`
+	Truncated        bool               `json:"truncated,omitempty"`
+	Reused           bool               `json:"reused,omitempty"`
+}
+
+// CreateDraftRequest creates a staged non-secret connection draft.
+type CreateDraftRequest struct {
+	Name   string         `json:"name"`
+	Type   string         `json:"type"`
+	Env    string         `json:"env,omitempty"`
+	Config map[string]any `json:"config,omitempty"`
+}
+
+// DraftSummary is the zero-secret representation of a ConnectionDraft.
+type DraftSummary struct {
+	ID              string         `json:"id"`
+	Name            string         `json:"name"`
+	Type            string         `json:"type"`
+	Env             string         `json:"env"`
+	Status          string         `json:"status"`
+	Config          map[string]any `json:"config"`
+	SecretFieldsSet []string       `json:"secretFieldsSet"`
+	MissingSecrets  []string       `json:"missingSecrets,omitempty"`
+	CLISecretHint   string         `json:"cliSecretHint,omitempty"`
+	CreatedAt       int64          `json:"createdAt"`
+	UpdatedAt       int64          `json:"updatedAt"`
+	ExpiresAt       int64          `json:"expiresAt"`
+}
+
+// ImportDraftSecretRequest imports a secret from local file, env, or secret store ref directly into a draft.
+type ImportDraftSecretRequest struct {
+	DraftID      string                    `json:"draftId"`
+	Field        string                    `json:"field,omitempty"`
+	FromFile     string                    `json:"fromFile,omitempty"`
+	SelectorType secretimport.SelectorType `json:"selectorType,omitempty"`
+	Selector     string                    `json:"selector,omitempty"`
+	FromEnv      string                    `json:"fromEnv,omitempty"`
+	FromRef      string                    `json:"fromRef,omitempty"`
+	ParseDSN     bool                      `json:"parseDsn,omitempty"`
+}
+
+// ImportDraftSecretResult returns only non-secret metadata after importing a secret.
+type ImportDraftSecretResult struct {
+	DraftID         string         `json:"draftId"`
+	Type            string         `json:"type"`
+	FieldsImported  []string       `json:"fieldsImported"`
+	Source          string         `json:"source"`
+	NonSecretConfig map[string]any `json:"nonSecretConfig,omitempty"`
+	SecretFieldsSet []string       `json:"secretFieldsSet"`
+}
+
+// CommitDraftRequest commits a tested draft either directly (human channel) or via 1-click change_request (AI channel).
+type CommitDraftRequest struct {
+	DraftID      string `json:"draftId"`
+	EndpointSlug string `json:"endpointSlug,omitempty"`
+	ClientName   string `json:"clientName,omitempty"`
+	DirectHuman  bool   `json:"directHuman"`
+	Actor        string `json:"actor,omitempty"`
+}
+
+// CommitDraftResult describes the committed connection or queued change request.
+type CommitDraftResult struct {
+	Status              string             `json:"status"` // "committed" | "pending_approval"
+	Connection          *ConnectionSummary `json:"connection,omitempty"`
+	Approval            *store.Approval    `json:"approval,omitempty"`
+	ApprovalCard        *ApprovalCardView  `json:"approvalCard,omitempty"`
+	ChangeRequestHandle string             `json:"changeRequestHandle,omitempty"`
+	ReviewURL           string             `json:"reviewUrl,omitempty"`
+	ToolCount           int                `json:"toolCount,omitempty"`
+}
+
+// SubmittedSecret matches the 4 secret submission shapes sent by ui/screens/connection-form.js.
+type SubmittedSecret struct {
+	Source   string                `json:"source"` // "encrypted_envelope" | "loopback_value" | "file" | "env" | "store"
+	Envelope *vault.WidgetEnvelope `json:"envelope,omitempty"`
+	Value    string                `json:"value,omitempty"`
+	Path     string                `json:"path,omitempty"`
+	Selector string                `json:"selector,omitempty"`
+	Key      string                `json:"key,omitempty"`
+	Ref      string                `json:"ref,omitempty"`
+}
+
+// DirectConnectionSubmission is sent by the loopback connection form or WebCrypto MCP App widget.
+type DirectConnectionSubmission struct {
+	Name        string                     `json:"name"`
+	Type        string                     `json:"type"`
+	Variant     string                     `json:"variant,omitempty"`
+	Env         string                     `json:"env,omitempty"`
+	Endpoint    string                     `json:"endpoint,omitempty"`
+	Config      map[string]any             `json:"config"`
+	Secrets     map[string]SubmittedSecret `json:"secrets"`
+	Ticket      string                     `json:"ticket,omitempty"`
+	ClientName  string                     `json:"clientName,omitempty"`
+	DirectHuman bool                       `json:"-"`
+}
+
+// DecideApprovalRequest applies a human Approve/Decline decision (no PIN/password).
+type DecideApprovalRequest struct {
+	IDOrHandle   string `json:"id"`
+	Decision     string `json:"decision"` // "approve" | "decline" | "deny" | "reject"
+	DigestPrefix string `json:"digest,omitempty"`
+	Comment      string `json:"comment,omitempty"`
+	Via          string `json:"via,omitempty"`   // "app" | "cli"
+	Actor        string `json:"actor,omitempty"` // e.g. "local-user"
+}
+
+// RequestPolicyChangeRequest queues a 1-click change_request approval for privilege expansion.
+type RequestPolicyChangeRequest struct {
+	EndpointSlug      string         `json:"endpointSlug,omitempty"`
+	ClientName        string         `json:"clientName"`
+	Connection        string         `json:"connection,omitempty"`
+	ToolName          string         `json:"toolName,omitempty"`
+	ChangeType        string         `json:"changeType"` // "mode_weakening" | "bypass" | "policy_change" | "grant_prod"
+	TargetMode        string         `json:"targetMode,omitempty"`
+	TempBypassMinutes int            `json:"tempBypassMinutes,omitempty"`
+	LimitsOverride    map[string]any `json:"limitsOverride,omitempty"`
+	Reason            string         `json:"reason,omitempty"`
+}
+
+// FormTicketInfo is returned when creating a one-time WebCrypto / loopback form ticket.
+type FormTicketInfo struct {
+	Ticket             string            `json:"ticket"`
+	ExpiresAt          string            `json:"expiresAt"`
+	EphemeralPublicKey map[string]string `json:"ephemeralPublicKey"`
+	URL                string            `json:"url,omitempty"`
+}
+
+// ApprovalCardRequestView matches ui/screens/approval-card.js `request` block.
+type ApprovalCardRequestView struct {
+	Language    string            `json:"language"`
+	Text        string            `json:"text"`
+	Truncated   bool              `json:"truncated"`
+	Segments    []inspect.Segment `json:"segments"`
+	HiddenChars int               `json:"hiddenChars"`
+	Confusables int               `json:"confusables"`
+}
+
+// ApprovalCardChangeItem matches ui/screens/approval-card.js `changes[]`.
+type ApprovalCardChangeItem struct {
+	Field string `json:"field"`
+	From  string `json:"from,omitempty"`
+	To    string `json:"to,omitempty"`
+}
+
+// ApprovalCardView strictly conforms to ui/screens/approval-card.js readApprovalCard().
+type ApprovalCardView struct {
+	Kind            string                   `json:"kind"` // "grai.approval-card"
+	Version         int                      `json:"version"` // 1
+	RequestKind     string                   `json:"requestKind"` // "tool_approval" | "change_request"
+	ChangeType      string                   `json:"changeType,omitempty"`
+	Summary         string                   `json:"summary,omitempty"`
+	Handle          string                   `json:"handle"` // matches ^(?:ap|cr)_
+	ApprovalHandle  string                   `json:"approvalHandle,omitempty"`
+	Tool            string                   `json:"tool"`
+	Connection      string                   `json:"connection"`
+	Environment     string                   `json:"environment"` // "dev" | "stage" | "prod"
+	Endpoint        string                   `json:"endpoint,omitempty"`
+	Client          string                   `json:"client,omitempty"`
+	Status          string                   `json:"status"` // lowercase: pending|running|completed|rejected|expired|failed|cancelled
+	Digest          string                   `json:"digest"`
+	ExpiresAt       string                   `json:"expiresAt"`
+	ServerTime      string                   `json:"serverTime"`
+	Request         ApprovalCardRequestView  `json:"request"`
+	Changes         []ApprovalCardChangeItem `json:"changes"`
+	CommentRequired bool                     `json:"commentRequired"`
+	CanApprove      bool                     `json:"canApprove"`
+	CanDecline      bool                     `json:"canDecline"`
+	ReviewURL       string                   `json:"reviewUrl,omitempty"`
+	Result          json.RawMessage          `json:"result,omitempty"`
+	ErrorText       string                   `json:"errorText,omitempty"`
+}
+
+// ActivityEntry is a unified activity row rendered by CLI, MCP, and Console UI.
+type ActivityEntry struct {
+	ID         int64  `json:"id"`
+	Kind       string `json:"kind"` // "tool_call" | "setup_change"
+	Timestamp  string `json:"timestamp"`
+	CreatedMs  int64  `json:"createdAt"`
+	Tool       string `json:"tool,omitempty"`
+	Event      string `json:"event,omitempty"`
+	Connection string `json:"connection,omitempty"`
+	Env        string `json:"env,omitempty"`
+	Client     string `json:"client,omitempty"`
+	Outcome    string `json:"outcome"`
+	RuleID     string `json:"ruleId,omitempty"`
+	ApprovalID string `json:"approvalId,omitempty"`
+	Hash       string `json:"hash"`
+	Detail     string `json:"detail,omitempty"`
+}
+
+// ActivityReport bundles recent activity entries and optional audit chain verification summary.
+type ActivityReport struct {
+	Items []ActivityEntry `json:"items"`
+	Chain *AuditChainUI   `json:"chain,omitempty"`
+}
+
+// AuditChainUI matches ui/screens/console.js renderAuditChainBadge().
+type AuditChainUI struct {
+	Valid    bool               `json:"valid"`
+	Entries  int                `json:"entries"`
+	HeadHash string             `json:"headHash,omitempty"`
+	BrokenAt *int64             `json:"brokenAt,omitempty"`
+	Report   audit.VerifyReport `json:"report"`
+}
+
+// ClientSummary matches ui/screens/console.js renderClients().
+type ClientSummary struct {
+	ID           string `json:"id"`
+	GrantID      string `json:"grantId"`
+	Name         string `json:"name"`
+	Endpoint     string `json:"endpoint"`
+	EndpointID   string `json:"endpointId"`
+	Status       string `json:"status"`
+	GrantedAt    string `json:"grantedAt"`
+	LastSeenAt   string `json:"lastSeenAt"`
+	RevokedAt    string `json:"revokedAt,omitempty"`
+}
+
+// ConsoleSnapshot matches ui/screens/console.js applySnapshot().
+type ConsoleSnapshot struct {
+	Status      StatusReport        `json:"status"`
+	Connections []ConnectionSummary `json:"connections"`
+	Approvals   []ApprovalCardView  `json:"approvals"`
+	Activity    []ActivityEntry     `json:"activity"`
+	AuditChain  AuditChainUI        `json:"auditChain"`
+	Clients     []ClientSummary     `json:"clients"`
+}
+
+// RepoScanResult wraps secretimport.RepoScanReport with onboarding instructions.
+type RepoScanResult struct {
+	*secretimport.RepoScanReport
+	NextSteps []string `json:"nextSteps,omitempty"`
+}

@@ -1,0 +1,1128 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import vm from 'node:vm';
+
+import {
+  PROTOCOL_VERSION,
+  WIDGET_SECRET_ALG,
+  WIDGET_SECRET_SALT,
+  applyTheme,
+  base64UrlDecode,
+  createTransport,
+  encryptSecretEnvelope,
+  inspectPlainText,
+  renderInspectedText,
+} from '../screens/transport.js';
+import { mountApprovalCard, readApprovalCard } from '../screens/approval-card.js';
+import {
+  BUILTIN_CONNECTOR_TYPES,
+  COMPATIBLE_SERVICES,
+  buildConnectorCatalog,
+  compileSchemaFields,
+  filterCatalog,
+  mountConnectionForm,
+} from '../screens/connection-form.js';
+import { mountConsole } from '../screens/console.js';
+
+const screensDir = new URL('../screens/', import.meta.url);
+const transportSrc = await readFile(new URL('transport.js', screensDir), 'utf8');
+const approvalHtml = await readFile(new URL('approval-card.html', screensDir), 'utf8');
+const approvalJs = await readFile(new URL('approval-card.js', screensDir), 'utf8');
+const connHtml = await readFile(new URL('connection-form.html', screensDir), 'utf8');
+const connJs = await readFile(new URL('connection-form.js', screensDir), 'utf8');
+const consoleHtml = await readFile(new URL('console.html', screensDir), 'utf8');
+const consoleJs = await readFile(new URL('console.js', screensDir), 'utf8');
+
+const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
+
+// ── Minimal zero-dependency DOM shim for testing real HTML templates in Node ──
+
+class FakeEvent {
+  constructor(type, init = {}) {
+    this.type = type;
+    Object.assign(this, init);
+  }
+}
+
+class FakeNode {
+  constructor(ownerDocument) {
+    this.ownerDocument = ownerDocument;
+    this.parentNode = null;
+    this.childNodes = [];
+  }
+}
+
+class FakeTextNode extends FakeNode {
+  constructor(doc, text) {
+    super(doc);
+    this.nodeType = 3;
+    this._text = String(text);
+  }
+  get textContent() { return this._text; }
+  set textContent(v) { this._text = String(v); }
+}
+
+class FakeElement extends FakeNode {
+  constructor(doc, tagName) {
+    super(doc);
+    this.nodeType = 1;
+    this.tagName = tagName.toUpperCase();
+    this._attrs = new Map();
+    this._listeners = new Map();
+    this.value = '';
+    this.checked = false;
+    this.selected = false;
+    this.hidden = false;
+    this.disabled = false;
+    this.type = '';
+    this.placeholder = '';
+    this.rows = 0;
+    this.dataset = new Proxy({}, {
+      get: (_, prop) => this._attrs.get(`data-${String(prop).replace(/[A-Z]/g, m => `-${m.toLowerCase()}`)}`),
+      set: (_, prop, val) => {
+        this._attrs.set(`data-${String(prop).replace(/[A-Z]/g, m => `-${m.toLowerCase()}`)}`, String(val));
+        return true;
+      },
+      deleteProperty: (_, prop) => {
+        this._attrs.delete(`data-${String(prop).replace(/[A-Z]/g, m => `-${m.toLowerCase()}`)}`);
+        return true;
+      },
+    });
+  }
+  get id() { return this._attrs.get('id') || ''; }
+  set id(v) { this.setAttribute('id', v); }
+  get className() { return this._attrs.get('class') || ''; }
+  set className(v) { this.setAttribute('class', v); }
+  get children() { return this.childNodes.filter(n => n.nodeType === 1); }
+  get childElementCount() { return this.children.length; }
+  get textContent() {
+    return this.childNodes.map(c => c.textContent).join('');
+  }
+  set textContent(v) {
+    this.childNodes = [];
+    const s = String(v ?? '');
+    if (s.length) {
+      const tn = new FakeTextNode(this.ownerDocument, s);
+      tn.parentNode = this;
+      this.childNodes.push(tn);
+    }
+  }
+  setAttribute(name, value) {
+    const key = name.toLowerCase();
+    const str = String(value);
+    this._attrs.set(key, str);
+    if (key === 'hidden') this.hidden = true;
+    else if (key === 'disabled') this.disabled = true;
+    else if (key === 'value') this.value = str;
+    else if (key === 'type') this.type = str;
+    else if (key === 'placeholder') this.placeholder = str;
+  }
+  getAttribute(name) {
+    const key = name.toLowerCase();
+    return this._attrs.has(key) ? this._attrs.get(key) : null;
+  }
+  removeAttribute(name) {
+    const key = name.toLowerCase();
+    this._attrs.delete(key);
+    if (key === 'hidden') this.hidden = false;
+    else if (key === 'disabled') this.disabled = false;
+  }
+  appendChild(node) {
+    if (node.parentNode) {
+      const idx = node.parentNode.childNodes.indexOf(node);
+      if (idx >= 0) node.parentNode.childNodes.splice(idx, 1);
+    }
+    node.parentNode = this;
+    this.childNodes.push(node);
+    if (this.tagName === 'SELECT' && node.tagName === 'OPTION') {
+      if (node.selected || this.value === '') this.value = node.value;
+    }
+    return node;
+  }
+  replaceChildren(...nodes) {
+    this.childNodes = [];
+    for (const n of nodes) {
+      if (typeof n === 'string') this.appendChild(new FakeTextNode(this.ownerDocument, n));
+      else this.appendChild(n);
+    }
+  }
+  addEventListener(type, fn) {
+    const list = this._listeners.get(type) ?? [];
+    list.push(fn);
+    this._listeners.set(type, list);
+  }
+  removeEventListener(type, fn) {
+    const list = this._listeners.get(type);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx >= 0) list.splice(idx, 1);
+  }
+  dispatchEvent(ev) {
+    for (const fn of [...(this._listeners.get(ev.type) ?? [])]) fn(ev);
+    return true;
+  }
+  click() {
+    if (this.disabled) return;
+    this.dispatchEvent(new FakeEvent('click', { target: this }));
+  }
+  getBoundingClientRect() {
+    return { width: 640, height: 420 };
+  }
+  matches(selector) {
+    for (const part of selector.split(',').map(s => s.trim())) {
+      if (matchesSimple(this, part)) return true;
+    }
+    return false;
+  }
+  querySelectorAll(selector) {
+    const out = [];
+    const walk = el => {
+      for (const child of el.children) {
+        if (child.matches(selector)) out.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+}
+
+function matchesSimple(el, sel) {
+  let rest = sel;
+  const tagMatch = /^[a-zA-Z0-9_-]+/.exec(rest);
+  if (tagMatch) {
+    if (el.tagName.toLowerCase() !== tagMatch[0].toLowerCase()) return false;
+    rest = rest.slice(tagMatch[0].length);
+  }
+  while (rest.length) {
+    if (rest.startsWith('#')) {
+      const m = /^#([a-zA-Z0-9_-]+)/.exec(rest);
+      if (!m || el.id !== m[1]) return false;
+      rest = rest.slice(m[0].length);
+    } else if (rest.startsWith('.')) {
+      const m = /^\.([a-zA-Z0-9_-]+)/.exec(rest);
+      const classes = el.className.split(/\s+/).filter(Boolean);
+      if (!m || !classes.includes(m[1])) return false;
+      rest = rest.slice(m[0].length);
+    } else if (rest.startsWith('[')) {
+      const m = /^\[([a-zA-Z0-9_-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/.exec(rest);
+      if (!m) return false;
+      const attrVal = el.getAttribute(m[1]);
+      if (attrVal === null) return false;
+      const expected = m[2] ?? m[3] ?? m[4];
+      if (expected !== undefined && attrVal !== expected) return false;
+      rest = rest.slice(m[0].length);
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+const VOID_TAGS = new Set(['meta', 'input', 'br', 'hr', 'img', 'link', 'area', 'base', 'col', 'embed', 'param', 'source', 'track', 'wbr']);
+
+function parseHtml(html) {
+  const doc = {
+    documentElement: null,
+    head: null,
+    body: null,
+    hidden: false,
+    _listeners: new Map(),
+    createElement(tag) { return new FakeElement(doc, tag); },
+    createTextNode(text) { return new FakeTextNode(doc, text); },
+    getElementById(id) {
+      const find = el => {
+        if (el.id === id) return el;
+        for (const c of el.children) {
+          const hit = find(c);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      return doc.documentElement ? find(doc.documentElement) : null;
+    },
+    querySelector(sel) { return doc.documentElement?.querySelector(sel) ?? null; },
+    querySelectorAll(sel) { return doc.documentElement?.querySelectorAll(sel) ?? []; },
+    addEventListener(t, fn) {
+      const list = doc._listeners.get(t) ?? [];
+      list.push(fn);
+      doc._listeners.set(t, list);
+    },
+    removeEventListener(t, fn) {
+      const list = doc._listeners.get(t);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchEvent(ev) {
+      for (const fn of [...(doc._listeners.get(ev.type) ?? [])]) fn(ev);
+    },
+  };
+
+  const root = new FakeElement(doc, 'html');
+  doc.documentElement = root;
+  const stack = [root];
+  const tokenRe = /<!--[\s\S]*?-->|<\/([a-zA-Z0-9-]+)\s*>|<([a-zA-Z0-9-]+)([^>]*?)(\/?)>|([^<]+)/g;
+  let match;
+  while ((match = tokenRe.exec(html)) !== null) {
+    if (match[0].startsWith('<!--')) continue;
+    if (match[1]) {
+      const closing = match[1].toLowerCase();
+      while (stack.length > 1 && stack.at(-1).tagName.toLowerCase() !== closing) stack.pop();
+      if (stack.length > 1) stack.pop();
+    } else if (match[2]) {
+      const tag = match[2].toLowerCase();
+      if (tag === '!doctype' || tag === 'html') continue;
+      const el = new FakeElement(doc, tag);
+      const attrStr = match[3] || '';
+      const attrRe = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
+      let am;
+      while ((am = attrRe.exec(attrStr)) !== null) {
+        const val = am[2] ?? am[3] ?? am[4] ?? '';
+        el.setAttribute(am[1], val.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"'));
+      }
+      stack.at(-1).appendChild(el);
+      if (tag === 'head') doc.head = el;
+      if (tag === 'body') doc.body = el;
+      if (!VOID_TAGS.has(tag) && match[4] !== '/') stack.push(el);
+    } else if (match[5]) {
+      const parent = stack.at(-1);
+      const raw = match[5].replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"');
+      if (parent.tagName === 'SCRIPT' || parent.tagName === 'STYLE' || raw.trim().length > 0) {
+        parent.appendChild(new FakeTextNode(doc, raw));
+      }
+    }
+  }
+  return doc;
+}
+
+function createWindow(html, { bootstrap = null, origin = 'https://host.example', mode = 'mcp-app', fetchImpl = null } = {}) {
+  const bootstrapTag = bootstrap
+    ? `<script id="grai-bootstrap" type="application/json">${JSON.stringify(bootstrap)}</script>`
+    : '';
+  const rendered = html
+    .replace('{{CSP}}', "default-src 'none'")
+    .replace('{{KIT_CSS}}', '')
+    .replace('{{BOOTSTRAP_TAG}}', bootstrapTag)
+    .replace('{{APP_JS}}', '');
+  const document = parseHtml(rendered);
+  const listeners = new Map();
+  const sent = [];
+  const timers = new Map();
+  let now = 0;
+  let serial = 0;
+
+  const parent = mode === 'loopback'
+    ? null
+    : { postMessage(message, targetOrigin) { sent.push({ ...message, targetOrigin }); } };
+
+  const win = {
+    document,
+    crypto: globalThis.crypto,
+    AbortController: globalThis.AbortController,
+    fetch: fetchImpl,
+    performance: { now: () => now },
+    setTimeout(cb, delay = 0) {
+      const id = ++serial;
+      timers.set(id, { cb, when: now + delay });
+      return id;
+    },
+    setInterval(cb, delay) {
+      const id = ++serial;
+      timers.set(id, { cb, when: now + delay, interval: delay });
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); },
+    clearInterval(id) { timers.delete(id); },
+    addEventListener(t, fn) {
+      const list = listeners.get(t) ?? [];
+      list.push(fn);
+      listeners.set(t, list);
+    },
+    removeEventListener(t, fn) {
+      const list = listeners.get(t);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchEvent(ev) {
+      for (const fn of [...(listeners.get(ev.type) ?? [])]) fn(ev);
+    },
+    matchMedia(q) {
+      return { matches: false, media: q, addEventListener() {}, removeEventListener() {} };
+    },
+    location: { assign() {} },
+  };
+  win.parent = mode === 'loopback' ? win : parent;
+
+  const receive = (data, source = parent, fromOrigin = origin) =>
+    win.dispatchEvent(new FakeEvent('message', { data, source, origin: fromOrigin }));
+
+  const reply = async (call, result, source = parent, fromOrigin = origin) => {
+    receive({ jsonrpc: '2.0', id: call.id, result }, source, fromOrigin);
+    await settle();
+  };
+
+  const notify = (method, params) => receive({ jsonrpc: '2.0', method, params });
+
+  const initialize = async (hostCapabilities = { serverTools: {} }, hostContext = { theme: 'dark', contrast: 'normal' }) => {
+    await reply(sent[0], {
+      protocolVersion: PROTOCOL_VERSION,
+      hostCapabilities,
+      hostInfo: { name: 'TestHost', version: '1.0' },
+      hostContext,
+    });
+  };
+
+  const advance = async ms => {
+    const until = now + ms;
+    while (true) {
+      const next = [...timers.entries()]
+        .filter(([, t]) => t.when <= until)
+        .sort((a, b) => a[1].when - b[1].when)[0];
+      if (!next) break;
+      const [id, timer] = next;
+      now = timer.when;
+      if (timer.interval) timer.when += timer.interval;
+      else timers.delete(id);
+      timer.cb();
+      await settle();
+    }
+    now = until;
+    await settle();
+  };
+
+  return {
+    win,
+    document,
+    sent,
+    timers,
+    parent,
+    receive,
+    reply,
+    notify,
+    initialize,
+    advance,
+    el: id => document.getElementById(id),
+    calls: () => sent.filter(m => m.method === 'tools/call'),
+    setHidden(val) {
+      document.hidden = val;
+      document.dispatchEvent(new FakeEvent('visibilitychange'));
+    },
+  };
+}
+
+// ── 1. Static Template, Security, and Bundling Checks ──
+
+test('all single-file templates obey strict CSP placeholders, zero inline handlers, zero innerHTML, and zero PIN/unlock prompts', () => {
+  for (const [name, html, js] of [
+    ['approval-card', approvalHtml, approvalJs],
+    ['connection-form', connHtml, connJs],
+    ['console', consoleHtml, consoleJs],
+  ]) {
+    assert.match(html, /<meta http-equiv="Content-Security-Policy" content="\{\{CSP\}\}">/, name);
+    assert.match(html, /<style>\{\{KIT_CSS\}\}<\/style>/, name);
+    assert.match(html, /\{\{BOOTSTRAP_TAG\}\}/, name);
+    assert.match(html, /<script type="module">\{\{APP_JS\}\}<\/script>/, name);
+    assert.doesNotMatch(html, /\b(?:src|href|style|on\w+)\s*=/i, `${name} html must have no external/inline attrs`);
+    assert.doesNotMatch(js, /\.innerHTML|\beval\(|new Function\(/, `${name} js must never use innerHTML/eval`);
+    assert.doesNotMatch(html.toLowerCase(), /touchid|touch id|enter pin|owner pin|unlock vault|master passphrase/, `${name} must have no PIN/unlock`);
+
+    // Simulate Go ui/embed.go inline bundling and verify valid JS syntax.
+    const transportInline = transportSrc.replace(/^export\s+/gm, '');
+    const screenInline = js
+      .replace(/^import\s+\{[^}]*\}\s+from\s+['"]\.\/transport\.js['"];?\s*\n?/ms, '')
+      .replace(/^export\s+/gm, '');
+    const bundled = `${transportInline.trim()}\n\n${screenInline.trim()}\n`;
+    assert.doesNotMatch(bundled, /<\/script/i, `${name} bundled script must not contain closing script tag`);
+    assert.doesNotThrow(() => new vm.Script(bundled, { filename: `${name}.bundled.js` }), `${name} bundle must parse cleanly`);
+  }
+});
+
+// ── 2. Real WebCrypto ECDH P-256 + HKDF-SHA256 + AES-256-GCM Round-Trip ──
+
+async function daemonDecryptEnvelope(daemonPrivateKey, envelope) {
+  assert.equal(envelope.alg, WIDGET_SECRET_ALG);
+  const clientPub = await crypto.subtle.importKey(
+    'jwk',
+    envelope.epk,
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    [],
+  );
+  const sharedBits = await crypto.subtle.deriveBits(
+    { name: 'ECDH', public: clientPub },
+    daemonPrivateKey,
+    256,
+  );
+  const hkdfKey = await crypto.subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey']);
+  const enc = new TextEncoder();
+  const aesKey = await crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: enc.encode(WIDGET_SECRET_SALT),
+      info: enc.encode(`ticket:${envelope.ticket}:field:${envelope.field}`),
+    },
+    hkdfKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['decrypt'],
+  );
+  const iv = base64UrlDecode(envelope.iv);
+  const ct = base64UrlDecode(envelope.ct);
+  assert.equal(iv.length, 12);
+  const plainBuf = await crypto.subtle.decrypt(
+    {
+      name: 'AES-GCM',
+      iv,
+      additionalData: enc.encode(`grai-v1:${envelope.ticket}:${envelope.field}`),
+      tagLength: 128,
+    },
+    aesKey,
+    ct,
+  );
+  return new TextDecoder().decode(plainBuf);
+}
+
+test('WebCrypto ECDH P-256 + HKDF-SHA256 + AES-256-GCM encryptSecretEnvelope round-trips cleanly and rejects tampering', async () => {
+  const daemonPair = await crypto.subtle.generateKey(
+    { name: 'ECDH', namedCurve: 'P-256' },
+    true,
+    ['deriveBits'],
+  );
+  const exported = await crypto.subtle.exportKey('jwk', daemonPair.publicKey);
+  const daemonPublicKeyJwk = { kty: 'EC', crv: 'P-256', x: exported.x, y: exported.y };
+
+  const secret = 's3cr3t-P@ssw0rd!\nunicode-ключ-🔐';
+  const env1 = await encryptSecretEnvelope({
+    plaintext: secret,
+    daemonPublicKeyJwk,
+    ticketId: 'tk_0123456789ab',
+    fieldName: '/credentials/password',
+  });
+  const env2 = await encryptSecretEnvelope({
+    plaintext: secret,
+    daemonPublicKeyJwk,
+    ticketId: 'tk_0123456789ab',
+    fieldName: '/credentials/password',
+  });
+
+  // Check exact contract fields & base64url (no padding)
+  assert.equal(env1.alg, 'ECDH-P256-HKDF-AES256GCM');
+  assert.deepEqual(Object.keys(env1.epk).sort(), ['crv', 'kty', 'x', 'y']);
+  assert.equal(env1.epk.kty, 'EC');
+  assert.equal(env1.epk.crv, 'P-256');
+  assert.doesNotMatch(env1.iv, /[+/=]/);
+  assert.doesNotMatch(env1.ct, /[+/=]/);
+  assert.equal(env1.ticket, 'tk_0123456789ab');
+  assert.equal(env1.field, '/credentials/password');
+
+  // Fresh ephemeral key + random IV on every encryption
+  assert.notEqual(env1.epk.x, env2.epk.x);
+  assert.notEqual(env1.iv, env2.iv);
+  assert.notEqual(env1.ct, env2.ct);
+
+  // Independent daemon decryption succeeds
+  assert.equal(await daemonDecryptEnvelope(daemonPair.privateKey, env1), secret);
+  assert.equal(await daemonDecryptEnvelope(daemonPair.privateKey, env2), secret);
+
+  // Tampering with ticket, field, or ciphertext fails authentication
+  await assert.rejects(() => daemonDecryptEnvelope(daemonPair.privateKey, { ...env1, ticket: 'tk_other' }));
+  await assert.rejects(() => daemonDecryptEnvelope(daemonPair.privateKey, { ...env1, field: '/credentials/other' }));
+  const badCt = base64UrlDecode(env1.ct);
+  badCt[0] ^= 0xff;
+  const tamperedCt = Buffer.from(badCt).toString('base64url');
+  await assert.rejects(() => daemonDecryptEnvelope(daemonPair.privateKey, { ...env1, ct: tamperedCt }));
+
+  // Rejects private JWK or wrong curve
+  await assert.rejects(() => encryptSecretEnvelope({
+    plaintext: 'x',
+    daemonPublicKeyJwk: { ...daemonPublicKeyJwk, d: 'leak' },
+    ticketId: 'tk_1',
+    fieldName: '/a',
+  }), /Invalid daemon ephemeral/);
+});
+
+// ── 3. Theme Support Across All 4 GateRook Themes & Dual Transport ──
+
+test('applyTheme supports all 4 GateRook themes and ignores hostile CSS values', () => {
+  const { document } = createWindow(approvalHtml);
+  applyTheme(document, { theme: 'light', contrast: 'normal' });
+  assert.equal(document.documentElement.getAttribute('data-theme'), 'light');
+  assert.equal(document.documentElement.getAttribute('data-contrast'), 'normal');
+
+  applyTheme(document, { theme: 'light', contrast: 'more' });
+  assert.equal(document.documentElement.getAttribute('data-theme'), 'light');
+  assert.equal(document.documentElement.getAttribute('data-contrast'), 'more');
+
+  applyTheme(document, { theme: 'dark', contrast: 'normal' });
+  assert.equal(document.documentElement.getAttribute('data-theme'), 'dark');
+  assert.equal(document.documentElement.getAttribute('data-contrast'), 'normal');
+
+  applyTheme(document, { theme: 'dark', highContrast: true });
+  assert.equal(document.documentElement.getAttribute('data-theme'), 'dark');
+  assert.equal(document.documentElement.getAttribute('data-contrast'), 'more');
+
+  // Hostile theme value is rejected
+  applyTheme(document, { theme: 'url(javascript:alert(1))', contrast: 'evil' });
+  assert.equal(document.documentElement.getAttribute('data-theme'), 'dark');
+  assert.equal(document.documentElement.getAttribute('data-contrast'), 'more');
+});
+
+test('loopback transport sends ticket & CSRF headers, tracks nextTicket, and blocks non-relative URLs', async t => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init });
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ ok: true, nextTicket: 'tk_second' }),
+    };
+  };
+  const h = createWindow(approvalHtml, {
+    mode: 'loopback',
+    bootstrap: { mode: 'loopback', ticket: 'tk_first', csrfToken: 'csrf_xyz' },
+    fetchImpl,
+  });
+  const tr = createTransport(h.win);
+  t.after(() => tr.destroy());
+  assert.equal(tr.mode, 'loopback');
+
+  const res = await tr.requestHttp('POST', '/api/test', { hello: 1 });
+  assert.equal(res.ok, true);
+  assert.equal(calls[0].url, '/api/test');
+  assert.equal(calls[0].init.headers['X-GRAI-Ticket'], 'tk_first');
+  assert.equal(calls[0].init.headers['X-GRAI-CSRF'], 'csrf_xyz');
+  assert.equal(tr.getTicket(), 'tk_second');
+
+  await assert.rejects(() => tr.requestHttp('GET', 'https://evil.example/steal'), /same-origin relative path/);
+  await assert.rejects(() => tr.requestHttp('GET', '//evil.example/steal'), /same-origin relative path/);
+});
+
+// ── 4. Approval & Change Request Card Tests ──
+
+const BASE_TIME = Date.parse('2026-12-17T12:00:00Z');
+const DIGEST = 'sha256:' + 'a1b2c3d4'.repeat(8);
+
+function sampleApproval(overrides = {}) {
+  return {
+    structuredContent: {
+      kind: 'grai.approval-card',
+      version: 1,
+      requestKind: 'tool_approval',
+      handle: 'ap_0123456789ab',
+      tool: 'sql_execute',
+      connection: 'orders-db',
+      environment: 'dev',
+      endpoint: 'default',
+      client: 'codex',
+      status: 'pending',
+      digest: DIGEST,
+      expiresAt: new Date(BASE_TIME + 300_000).toISOString(),
+      serverTime: new Date(BASE_TIME).toISOString(),
+      request: {
+        language: 'sql',
+        text: 'DELETE FROM orders WHERE id = 42',
+        truncated: false,
+      },
+      commentRequired: false,
+      canApprove: true,
+      canDecline: true,
+      ...overrides,
+    },
+  };
+}
+
+test('readApprovalCard validates tool approvals and change requests and rejects malformed data', () => {
+  assert.equal(readApprovalCard(sampleApproval()).handle, 'ap_0123456789ab');
+  const cr = readApprovalCard(sampleApproval({
+    requestKind: 'change_request',
+    changeType: 'mode_weakening',
+    handle: 'cr_modechange01',
+    summary: 'Allow approval-gated writes on orders-db',
+    changes: [{ field: 'sql_execute.mode', from: 'off', to: 'approval' }],
+  }));
+  assert.equal(cr.requestKind, 'change_request');
+  assert.equal(cr.changes.length, 1);
+
+  for (const bad of [
+    { kind: 'other' },
+    { version: 2 },
+    { handle: '../bad' },
+    { status: '__proto__' },
+    { environment: 'staging' },
+    { digest: 'not-a-sha256' },
+    { request: { language: 'html', text: '<b>x</b>' } },
+    { request: { language: 'sql', text: 'x'.repeat(24_001) } },
+  ]) {
+    assert.throws(() => readApprovalCard(sampleApproval(bad)));
+  }
+  assert.throws(() => readApprovalCard({ ...sampleApproval(), isError: true }));
+});
+
+test('approval-card highlights invisible/bidi and confusable ActionInspector segments and warns reviewer', async t => {
+  const h = createWindow(approvalHtml);
+  const app = mountApprovalCard(h.win);
+  t.after(() => app.destroy());
+  await h.initialize();
+
+  h.notify('ui/notifications/tool-result', sampleApproval({
+    request: {
+      language: 'sql',
+      text: 'DELETE FROM \u043erders\u202E WHERE id = 1',
+      segments: [
+        { t: 'text', v: 'DELETE FROM ' },
+        { t: 'confusable', v: '\u043e' },
+        { t: 'text', v: 'rders' },
+        { t: 'invisible', v: '\u2039U+202E\u203a' },
+        { t: 'text', v: ' WHERE id = 1' },
+      ],
+      hiddenChars: 1,
+      confusables: 1,
+      truncated: false,
+    },
+  }));
+
+  const inv = h.el('request-text').querySelector('.gw-tok-invisible');
+  const conf = h.el('request-text').querySelector('.gw-tok-confusable');
+  assert.ok(inv, 'must render invisible span');
+  assert.ok(conf, 'must render confusable span');
+  assert.equal(inv.textContent, '\u2039U+202E\u203a');
+  assert.match(inv.getAttribute('title'), /U\+202E right-to-left override/);
+  assert.equal(conf.textContent, '\u043e');
+  assert.match(conf.getAttribute('title'), /U\+043E Cyrillic small letter o/);
+  assert.equal(h.el('inspection-warning').hidden, false);
+  assert.match(h.el('inspection-warning-text').textContent, /1 hidden character and 1 letter that looks like another/);
+  assert.equal(h.el('request-digest').textContent, DIGEST);
+
+  // Also check client-side inspection fallback when server omits `segments`
+  const plain = inspectPlainText('DROP\u200B TABLE \u0430ccounts');
+  assert.ok(plain.some(s => s.t === 'invisible' && s.v === '\u2039U+200B\u203a'));
+  assert.ok(plain.some(s => s.t === 'confusable' && s.v === '\u0430'));
+});
+
+test('approval-card supports direct Approve and Decline without PIN, enforces commentRequired, and blocks stale regressions', async t => {
+  const h = createWindow(approvalHtml);
+  const app = mountApprovalCard(h.win);
+  t.after(() => app.destroy());
+  await h.initialize();
+
+  h.notify('ui/notifications/tool-result', sampleApproval({ commentRequired: true }));
+  assert.equal(h.el('approve-button').disabled, false);
+  assert.equal(h.el('decline-button').disabled, false);
+
+  // Approve without required comment is blocked client-side
+  h.el('approve-button').click();
+  assert.equal(h.calls().length, 0);
+  assert.equal(h.el('comment-error').hidden, false);
+
+  // Provide comment -> direct approve sends handle, action, digest, comment (no PIN!)
+  h.el('reviewer-comment').value = 'Verified safe in dev';
+  h.el('approve-button').click();
+  assert.equal(h.calls().length, 1);
+  assert.deepEqual(h.calls()[0].params, {
+    name: 'approval_card_action',
+    arguments: {
+      handle: 'ap_0123456789ab',
+      action: 'approve',
+      digest: DIGEST,
+      comment: 'Verified safe in dev',
+    },
+  });
+
+  await h.reply(h.calls()[0], sampleApproval({
+    status: 'completed',
+    canApprove: false,
+    canDecline: false,
+    serverTime: new Date(BASE_TIME + 5_000).toISOString(),
+  }));
+  assert.equal(h.el('status-badge').textContent, 'Completed');
+  assert.equal(h.el('approve-button').hidden, true);
+  assert.equal(h.el('decline-button').hidden, true);
+  assert.equal(h.timers.size, 0);
+
+  // Stale snapshot cannot regress terminal Completed state back to pending
+  h.notify('ui/notifications/tool-result', sampleApproval({
+    status: 'pending',
+    serverTime: new Date(BASE_TIME + 10_000).toISOString(),
+  }));
+  assert.equal(h.el('status-badge').textContent, 'Completed');
+});
+
+test('approval-card loopback mode posts decision to /api/approvals/:id/decide', async t => {
+  const posted = [];
+  const fetchImpl = async (url, init) => {
+    posted.push({ url, method: init.method, body: JSON.parse(init.body) });
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify(sampleApproval({
+        status: 'rejected',
+        canApprove: false,
+        canDecline: false,
+        serverTime: new Date(BASE_TIME + 1_000).toISOString(),
+      }).structuredContent),
+    };
+  };
+  const h = createWindow(approvalHtml, {
+    mode: 'loopback',
+    bootstrap: {
+      mode: 'loopback',
+      ticket: 'tk_loop1',
+      csrfToken: 'csrf_1',
+      initialData: sampleApproval().structuredContent,
+    },
+    fetchImpl,
+  });
+  const app = mountApprovalCard(h.win);
+  t.after(() => app.destroy());
+  await settle();
+
+  assert.equal(h.el('request-handle').textContent, 'ap_0123456789ab');
+  h.el('reviewer-comment').value = 'Wrong table';
+  h.el('decline-button').click();
+  await settle();
+
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].url, '/api/approvals/ap_0123456789ab/decide');
+  assert.deepEqual(posted[0].body, { decision: 'decline', comment: 'Wrong table' });
+  assert.equal(h.el('status-badge').textContent, 'Declined');
+});
+
+// ── 5. Connection Form: 53 + 71 = 124 Cards, Schema Rendering, E2E Secret Encryption ──
+
+test('connector catalog exposes exactly 53 connector types + 71 compatible service cards = 124 cards', () => {
+  assert.equal(BUILTIN_CONNECTOR_TYPES.length, 53);
+  assert.equal(new Set(BUILTIN_CONNECTOR_TYPES.map(c => c.type)).size, 53);
+  assert.equal(COMPATIBLE_SERVICES.length, 71);
+
+  const groups = buildConnectorCatalog();
+  const total = groups.reduce((acc, g) => acc + g.cards.length, 0);
+  assert.equal(total, 124);
+
+  // Word-prefix search finds Supabase & CockroachDB properly, and "sql" excludes NoSQL
+  const supa = filterCatalog(groups, 'supabase');
+  assert.equal(supa.length, 1);
+  assert.equal(supa[0].name, 'PostgreSQL-compatible');
+  assert.equal(supa[0].cards[0].variant, 'supabase');
+
+  const sqlOnly = filterCatalog(groups, 'sql');
+  assert.ok(sqlOnly.some(g => g.name === 'SQL databases'));
+  assert.ok(sqlOnly.some(g => g.name === 'PostgreSQL-compatible'));
+  assert.ok(!sqlOnly.some(g => g.name === 'NoSQL databases'));
+});
+
+test('connection-form renders JSON Schema presets and encrypts secret fields client-side in widget mode without leaking plaintext', async t => {
+  const daemonPair = await crypto.subtle.generateKey(
+    { name: 'ECDH', namedCurve: 'P-256' },
+    true,
+    ['deriveBits'],
+  );
+  const pubJwk = await crypto.subtle.exportKey('jwk', daemonPair.publicKey);
+  const daemonPublicKeyJwk = { kty: 'EC', crv: 'P-256', x: pubJwk.x, y: pubJwk.y };
+
+  const h = createWindow(connHtml);
+  const form = mountConnectionForm(h.win);
+  t.after(() => form.destroy());
+  await h.initialize();
+
+  // Provide ticket + daemon ephemeral public key via initial tool-result
+  h.notify('ui/notifications/tool-result', {
+    structuredContent: {
+      ticket: 'tk_form_001',
+      ephemeralPublicKey: daemonPublicKeyJwk,
+    },
+  });
+
+  // Select CockroachDB compatible service card (preset: port 26257, sslMode verify-full)
+  const cockroach = buildConnectorCatalog().flatMap(g => g.cards).find(c => c.type === 'postgres' && c.variant === 'cockroachdb');
+  assert.ok(cockroach);
+  const selectPromise = form.selectConnector(cockroach);
+  await settle();
+  // Reply to schema fetch with a realistic postgres JSON Schema
+  const schemaCall = h.calls().find(c => c.params.name === 'connection_form_schema');
+  assert.ok(schemaCall);
+  await h.reply(schemaCall, {
+    structuredContent: {
+      schema: {
+        type: 'object',
+        properties: {
+          connection: {
+            type: 'object',
+            required: ['host', 'port', 'database'],
+            properties: {
+              host: { type: 'string', title: 'Host', default: 'localhost' },
+              port: { type: 'integer', title: 'Port', default: 5432 },
+              database: { type: 'string', title: 'Database' },
+              sslMode: { type: 'string', title: 'TLS mode', enum: ['disable', 'require', 'verify-full'], default: 'require' },
+            },
+          },
+          credentials: {
+            type: 'object',
+            properties: {
+              user: { type: 'string', title: 'User', default: 'root' },
+              password: { type: 'string', title: 'Password', format: 'password', 'x-secret': true },
+            },
+          },
+        },
+      },
+      secretFields: [{ pointer: '/credentials/password', kind: 'value', title: 'Password' }],
+    },
+  });
+  await selectPromise;
+
+  // Verify preset values were merged over schema defaults!
+  const portInput = h.document.querySelector('[data-field-pointer="/connection/port"]');
+  const sslSelect = h.document.querySelector('[data-field-pointer="/connection/sslMode"]');
+  const dbInput = h.document.querySelector('[data-field-pointer="/connection/database"]');
+  const passInput = h.document.querySelector('[data-field-pointer="/credentials/password"]');
+  assert.equal(portInput.value, '26257');
+  assert.equal(sslSelect.value, 'verify-full');
+  assert.equal(passInput.type, 'password');
+
+  // Fill database and canary password
+  const CANARY = 'CANARY_DB_SECRET_994812';
+  dbInput.value = 'production_app';
+  dbInput.dispatchEvent(new FakeEvent('input'));
+  passInput.value = CANARY;
+  passInput.dispatchEvent(new FakeEvent('input'));
+
+  // Submit Save & Connect
+  h.el('save-connection-button').click();
+  // Wait for async WebCrypto encryption
+  for (let i = 0; i < 20 && !h.calls().some(c => c.params.name === 'connection_form_save'); i++) {
+    await new Promise(r => setTimeout(r, 5));
+  }
+
+  const saveCall = h.calls().find(c => c.params.name === 'connection_form_save');
+  assert.ok(saveCall, 'must invoke connection_form_save');
+
+  // CANARY CHECK: raw plaintext MUST NEVER appear anywhere in tool arguments!
+  const serialized = JSON.stringify(saveCall.params);
+  assert.ok(!serialized.includes(CANARY), 'canary password must NEVER appear in plaintext tool arguments');
+
+  const secretEntry = saveCall.params.arguments.secrets['/credentials/password'];
+  assert.equal(secretEntry.source, 'encrypted_envelope');
+  assert.equal(secretEntry.envelope.alg, 'ECDH-P256-HKDF-AES256GCM');
+  assert.equal(secretEntry.envelope.ticket, 'tk_form_001');
+  assert.equal(secretEntry.envelope.field, '/credentials/password');
+
+  // Daemon decrypts envelope back to exact CANARY password!
+  const decrypted = await daemonDecryptEnvelope(daemonPair.privateKey, secretEntry.envelope);
+  assert.equal(decrypted, CANARY);
+
+  // Confirm successful save clears secret input from DOM
+  await h.reply(saveCall, { structuredContent: { saved: true } });
+  assert.equal(passInput.value, '');
+  assert.equal(h.el('form-success').hidden, false);
+});
+
+test('compileSchemaFields detects x-secret, x-gateway-secret, x-gateway-credential, and format:password', () => {
+  const fields = compileSchemaFields({
+    type: 'object',
+    properties: {
+      a: { type: 'string', 'x-secret': true },
+      b: { type: 'string', 'x-gateway-secret': 'pem' },
+      c: { type: 'string', 'x-gateway-credential': true },
+      d: { type: 'string', format: 'password' },
+      e: { type: 'string' },
+    },
+  });
+  assert.deepEqual(
+    fields.filter(f => f.secret).map(f => f.key),
+    ['a', 'b', 'c', 'd'],
+  );
+  assert.equal(fields.find(f => f.key === 'b').multiline, true);
+});
+
+// ── 6. Console Screen Tests ──
+
+test('console renders all 5 tabs, hash-chain verification badge, inspected approval segments, and 4 themes', async t => {
+  const h = createWindow(consoleHtml, {
+    mode: 'loopback',
+    bootstrap: {
+      mode: 'loopback',
+      ticket: 'tk_console',
+      csrfToken: 'csrf_console',
+      initialData: {
+        status: { running: true, pid: 4242, version: '1.0.0', socketPath: '~/.grai/run/daemon.sock' },
+        connections: [{ name: 'pg-dev', type: 'postgres', env: 'dev', host: '127.0.0.1:5432', health: { state: 'healthy', latencyMs: 4 }, hasCredentials: true }],
+        approvals: [{
+          handle: 'ap_console00001',
+          tool: 'sql_execute',
+          connection: 'pg-dev',
+          environment: 'dev',
+          status: 'pending',
+          digest: DIGEST,
+          request: { text: 'UPDATE users SET role=\x27admin\x27\u202E' },
+        }],
+        activity: [{ timestamp: '2026-12-17T12:00:00Z', tool: 'sql_query', connection: 'pg-dev', env: 'dev', client: 'codex', outcome: 'ok', hash: 'abcdef0123456789' }],
+        auditChain: { valid: true, entries: 1, headHash: 'abcdef0123456789' },
+        clients: [{ grantId: 'gr_1', name: 'codex', endpoint: 'default', status: 'active', lastSeenAt: '2026-12-17T12:00:00Z' }],
+      },
+    },
+  });
+  const con = mountConsole(h.win);
+  t.after(() => con.destroy());
+  await settle();
+
+  assert.equal(h.el('count-connections').textContent, '1');
+  assert.equal(h.el('count-approvals').textContent, '1');
+  assert.equal(h.el('count-activity').textContent, '1');
+  assert.equal(h.el('count-clients').textContent, '1');
+  assert.match(h.el('audit-chain-badge').textContent, /Chain verified · 1 entries/);
+
+  // Switch through tabs
+  h.el('tab-approvals').click();
+  assert.equal(h.el('panel-approvals').hidden, false);
+  assert.equal(h.el('panel-connections').hidden, true);
+  assert.ok(h.el('approvals-list').querySelector('.gw-tok-invisible'), 'console must highlight bidi/invisible chars in pending approvals');
+
+  h.el('tab-activity').click();
+  assert.equal(h.el('panel-activity').hidden, false);
+
+  h.el('tab-clients').click();
+  assert.equal(h.el('panel-clients').hidden, false);
+
+  h.el('tab-setup').click();
+  assert.equal(h.el('panel-setup').hidden, false);
+  assert.match(h.el('status-state').textContent, /PID 4242/);
+
+  // Toggle dark mode + high contrast across all 4 themes
+  h.el('theme-toggle-button').click();
+  assert.equal(h.document.documentElement.getAttribute('data-theme'), 'dark');
+  h.el('contrast-toggle-button').click();
+  assert.equal(h.document.documentElement.getAttribute('data-contrast'), 'more');
+});
+
+// ── 7. Security & Edge-Case Tests (Origin Pinning, Expiry, Cancellation, Secret Ref Modes) ──
+
+test('MCP Apps transport pins origin, handles opaque null origin, ping, teardown, and unknown methods', async t => {
+  const h = createWindow(approvalHtml, { origin: 'null' });
+  const app = mountApprovalCard(h.win);
+  t.after(() => app.destroy());
+
+  // Premature tool-result ignored before handshake
+  h.notify('ui/notifications/tool-result', sampleApproval());
+  assert.equal(h.el('request-content').hidden, true);
+
+  // Wrong source ignored during handshake
+  await h.reply(h.sent[0], { protocolVersion: PROTOCOL_VERSION, hostCapabilities: { serverTools: {} } }, {});
+  assert.equal(h.sent.length, 1);
+
+  await h.initialize();
+  assert.equal(h.sent[1].method, 'ui/notifications/initialized');
+  assert.equal(h.sent[1].targetOrigin, '*');
+
+  // Non-null origin rejected after pinning to 'null'
+  h.receive({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: sampleApproval() }, h.parent, 'https://attacker.example');
+  assert.equal(h.el('request-content').hidden, true);
+
+  // Matching origin accepted
+  h.notify('ui/notifications/tool-result', sampleApproval());
+  assert.equal(h.el('request-content').hidden, false);
+
+  // Host ping and unknown RPC method replies
+  h.receive({ jsonrpc: '2.0', id: 'p1', method: 'ping' });
+  assert.deepEqual(h.sent.at(-1), { jsonrpc: '2.0', id: 'p1', result: {}, targetOrigin: '*' });
+  h.receive({ jsonrpc: '2.0', id: 'u1', method: 'unknown/method' });
+  assert.equal(h.sent.at(-1).error.code, -32601);
+
+  // Teardown acknowledges and clears timers
+  h.receive({ jsonrpc: '2.0', id: 'td1', method: 'ui/resource-teardown', params: {} });
+  assert.deepEqual(h.sent.at(-1), { jsonrpc: '2.0', id: 'td1', result: {}, targetOrigin: '*' });
+  assert.equal(h.timers.size, 0);
+});
+
+test('approval-card local expiry disables decisions and polls authoritative status; tool-input invalidates stale replies', async t => {
+  const h = createWindow(approvalHtml);
+  const app = mountApprovalCard(h.win);
+  t.after(() => app.destroy());
+  await h.initialize();
+
+  h.notify('ui/notifications/tool-result', sampleApproval({
+    expiresAt: new Date(BASE_TIME + 2_000).toISOString(),
+  }));
+  await h.advance(2_000);
+  assert.equal(h.el('approve-button').disabled, true);
+  assert.equal(h.el('decline-button').disabled, true);
+  assert.equal(h.el('status-badge').textContent, 'Waiting for approval');
+  assert.match(h.el('request-expiry').textContent, /Checking deadline/);
+  assert.equal(h.calls().length, 1);
+  assert.equal(h.calls()[0].params.arguments.action, 'status');
+
+  // New tool-input arrives before old status resolves -> stale response must be ignored
+  const staleCall = h.calls()[0];
+  h.notify('ui/notifications/tool-input', { arguments: { handle: 'cr_newchange001' } });
+  h.notify('ui/notifications/tool-result', sampleApproval({
+    requestKind: 'change_request',
+    changeType: 'bypass',
+    handle: 'cr_newchange001',
+    status: 'pending',
+    expiresAt: new Date(BASE_TIME + 120_000).toISOString(),
+  }));
+  await h.reply(staleCall, sampleApproval({ status: 'expired', canApprove: false, canDecline: false }));
+  assert.equal(h.el('request-handle').textContent, 'cr_newchange001');
+  assert.equal(h.el('status-badge').textContent, 'Waiting for approval');
+  assert.equal(h.el('request-kind-badge').textContent, 'Temporary bypass');
+});
+
+test('connection-form refuses plaintext direct secrets without ephemeral key in widget mode and supports file/env/store refs', async t => {
+  const h = createWindow(connHtml);
+  const form = mountConnectionForm(h.win);
+  t.after(() => form.destroy());
+  await h.initialize();
+
+  const pg = buildConnectorCatalog().flatMap(g => g.cards).find(c => c.type === 'postgres' && !c.variant);
+  const sel = form.selectConnector(pg);
+  await settle();
+  await h.reply(h.calls()[0], { structuredContent: {} });
+  await sel;
+
+  const dbInput = h.document.querySelector('[data-field-pointer="/connection/database"]');
+  const passInput = h.document.querySelector('[data-field-pointer="/credentials/password"]');
+  dbInput.value = 'appdb';
+  dbInput.dispatchEvent(new FakeEvent('input'));
+  passInput.value = 'NEVER_SEND_PLAINTEXT';
+  passInput.dispatchEvent(new FakeEvent('input'));
+
+  // Clicking save when ticket tool returns no key must refuse to send plaintext
+  h.el('save-connection-button').click();
+  await settle();
+  const ticketCall = h.calls().find(c => c.params.name === 'connection_form_ticket');
+  assert.ok(ticketCall);
+  await h.reply(ticketCall, { structuredContent: {} });
+  await settle();
+  assert.equal(h.calls().some(c => c.params.name === 'connection_form_save'), false);
+  assert.match(h.el('form-error-message').textContent, /Refusing to submit/);
+
+  // Switching secret field to local file selector allows submission without plaintext
+  const secretBox = h.document.querySelector('[data-secret-pointer="/credentials/password"]');
+  const modeSelect = secretBox.querySelector('select');
+  modeSelect.value = 'file';
+  modeSelect.dispatchEvent(new FakeEvent('change'));
+  const filePathInput = secretBox.querySelectorAll('input')[1];
+  filePathInput.value = '/Users/dev/.env';
+  filePathInput.dispatchEvent(new FakeEvent('input'));
+
+  h.el('save-connection-button').click();
+  await settle();
+  const ticketCall2 = h.calls().filter(c => c.params.name === 'connection_form_ticket')[1];
+  await h.reply(ticketCall2, { structuredContent: {} });
+  await settle();
+
+  const saveCall = h.calls().find(c => c.params.name === 'connection_form_save');
+  assert.ok(saveCall);
+  assert.deepEqual(saveCall.params.arguments.secrets['/credentials/password'], {
+    source: 'file',
+    path: '/Users/dev/.env',
+    selector: 'raw',
+  });
+  assert.ok(!JSON.stringify(saveCall.params).includes('NEVER_SEND_PLAINTEXT'));
+});
+

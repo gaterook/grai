@@ -1,0 +1,1039 @@
+package ops
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/gaterook/grai/internal/approval"
+	"github.com/gaterook/grai/internal/audit"
+	"github.com/gaterook/grai/internal/canonical"
+	"github.com/gaterook/grai/internal/catalog"
+	"github.com/gaterook/grai/internal/extmcp"
+	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/mask"
+	"github.com/gaterook/grai/internal/policy"
+	"github.com/gaterook/grai/internal/secretimport"
+	"github.com/gaterook/grai/internal/store"
+	"github.com/gaterook/grai/internal/vault"
+)
+
+const draftTTL = 2 * time.Hour
+
+// CreateDraft stages a new non-secret connection draft.
+// Any attempt to pass plaintext values at secret schema pointers is refused.
+func (e *Engine) CreateDraft(ctx context.Context, req CreateDraftRequest) (DraftSummary, error) {
+	name := strings.ToLower(strings.TrimSpace(req.Name))
+	if !connNameRe.MatchString(name) {
+		return DraftSummary{}, fmt.Errorf("%w: connection name %q must match ^[a-z0-9][a-z0-9_-]{0,63}$", ErrInvalidInput, req.Name)
+	}
+	connType := strings.ToLower(strings.TrimSpace(req.Type))
+	if card, ok := catalog.FindCard(connType); ok {
+		connType = card.Type
+	}
+	if _, ok := catalog.FindConnectorType(connType); !ok {
+		return DraftSummary{}, fmt.Errorf("%w: unknown connector type %q", ErrInvalidInput, req.Type)
+	}
+	env := string(gpp.ParseEnv(req.Env))
+
+	cfgMap := req.Config
+	if cfgMap == nil {
+		cfgMap = map[string]any{}
+	}
+	if err := e.rejectPlaintextSecretsInConfig(connType, cfgMap); err != nil {
+		return DraftSummary{}, err
+	}
+
+	cfgBytes, err := json.Marshal(cfgMap)
+	if err != nil {
+		return DraftSummary{}, fmt.Errorf("%w: invalid config JSON: %v", ErrInvalidInput, err)
+	}
+
+	id, err := randomPrefixedID("dr_")
+	if err != nil {
+		return DraftSummary{}, err
+	}
+	now := e.store.Now()
+	d := store.ConnectionDraft{
+		ID:               id,
+		Name:             name,
+		Type:             connType,
+		Env:              env,
+		ConfigJSON:       json.RawMessage(cfgBytes),
+		SecretFieldsJSON: json.RawMessage(`[]`),
+		Status:           "draft",
+		CreatedAt:        now.UnixMilli(),
+		UpdatedAt:        now.UnixMilli(),
+		ExpiresAt:        now.Add(draftTTL).UnixMilli(),
+	}
+	if err := e.store.CreateConnectionDraft(ctx, &d); err != nil {
+		return DraftSummary{}, err
+	}
+	return e.summarizeDraft(ctx, d), nil
+}
+
+// GetDraft returns the zero-secret summary of a staged connection draft.
+func (e *Engine) GetDraft(ctx context.Context, draftID string) (DraftSummary, error) {
+	d, err := e.store.GetConnectionDraft(ctx, strings.TrimSpace(draftID))
+	if err != nil {
+		return DraftSummary{}, err
+	}
+	return e.summarizeDraft(ctx, d), nil
+}
+
+// ImportDraftSecret reads a secret directly in the daemon from a local file, env var,
+// or external secret store ref, optionally parsing a DSN to merge non-secret fields,
+// encrypts the secret(s) into SQLite draft_secrets, zeroes all plaintext, and returns metadata only.
+func (e *Engine) ImportDraftSecret(ctx context.Context, req ImportDraftSecretRequest) (ImportDraftSecretResult, error) {
+	d, err := e.store.GetConnectionDraft(ctx, strings.TrimSpace(req.DraftID))
+	if err != nil {
+		return ImportDraftSecretResult{}, err
+	}
+
+	res, err := secretimport.Import(ctx, secretimport.ImportRequest{
+		FromFile:     req.FromFile,
+		SelectorType: req.SelectorType,
+		Selector:     req.Selector,
+		FromEnv:      req.FromEnv,
+		FromRef:      req.FromRef,
+		ParseDSN:     req.ParseDSN,
+		GraiHome:     e.homeDir,
+	})
+	if err != nil {
+		return ImportDraftSecretResult{}, err
+	}
+	defer res.Zero()
+
+	var cfgMap map[string]any
+	_ = json.Unmarshal(d.ConfigJSON, &cfgMap)
+	if cfgMap == nil {
+		cfgMap = map[string]any{}
+	}
+
+	metaJSON, _ := json.Marshal(map[string]any{
+		"sourceFile":   req.FromFile,
+		"selectorType": req.SelectorType,
+		"selector":     req.Selector,
+		"fromEnv":      req.FromEnv,
+		"fromRef":      req.FromRef,
+		"parseDsn":     req.ParseDSN,
+	})
+
+	var imported []string
+	if req.ParseDSN && res.DSN != nil {
+		mergeConfigMaps(cfgMap, res.DSN.NonSecretConfig)
+		if d.Type == "" && res.DSN.Type != "" {
+			d.Type = res.DSN.Type
+		}
+		for ptr, secBytes := range res.DSN.Secrets {
+			fieldPtr := ptr
+			if req.Field != "" && len(res.DSN.Secrets) == 1 {
+				fieldPtr = normalizePointer(req.Field)
+			}
+			learnSecretBytes(secBytes)
+			if _, err := e.store.PutDraftSecret(ctx, d.ID, fieldPtr, secBytes, res.Source, metaJSON); err != nil {
+				return ImportDraftSecretResult{}, err
+			}
+			imported = append(imported, fieldPtr)
+		}
+		if len(res.DSN.Secrets) == 0 && req.Field != "" && len(res.Value) > 0 {
+			// DSN had no embedded password (e.g. local passwordless redis), nothing secret to store unless requested.
+			imported = append(imported, "(no password in DSN; non-secret config merged)")
+		}
+	} else {
+		fieldPtr := normalizePointer(req.Field)
+		if fieldPtr == "" {
+			fieldPtr = defaultSecretPointer(d.Type)
+		}
+		learnSecretBytes(res.Value)
+		if _, err := e.store.PutDraftSecret(ctx, d.ID, fieldPtr, res.Value, res.Source, metaJSON); err != nil {
+			return ImportDraftSecretResult{}, err
+		}
+		imported = append(imported, fieldPtr)
+	}
+
+	sort.Strings(imported)
+	metas, _ := e.store.ListDraftSecretMetas(ctx, d.ID)
+	fieldsSet := make([]string, 0, len(metas))
+	for _, m := range metas {
+		fieldsSet = append(fieldsSet, m.Field)
+	}
+
+	cfgBytes, _ := json.Marshal(cfgMap)
+	sfBytes, _ := json.Marshal(fieldsSet)
+	d.ConfigJSON = json.RawMessage(cfgBytes)
+	d.SecretFieldsJSON = json.RawMessage(sfBytes)
+	if err := e.store.UpdateConnectionDraft(ctx, &d); err != nil {
+		return ImportDraftSecretResult{}, err
+	}
+
+	return ImportDraftSecretResult{
+		DraftID:         d.ID,
+		Type:            d.Type,
+		FieldsImported:  imported,
+		Source:          res.Source,
+		NonSecretConfig: cfgMap,
+		SecretFieldsSet: fieldsSet,
+	}, nil
+}
+
+// SetDraftSecretDirect stores a secret submitted via a human-only channel (terminal hidden
+// prompt, authenticated loopback form, or WebCrypto-decrypted widget envelope).
+// Plaintext is zeroed before returning. NEVER expose this to model-callable MCP tools!
+func (e *Engine) SetDraftSecretDirect(ctx context.Context, draftID, field string, plaintext []byte, source string) (DraftSummary, error) {
+	defer vault.ZeroBytes(plaintext)
+	d, err := e.store.GetConnectionDraft(ctx, strings.TrimSpace(draftID))
+	if err != nil {
+		return DraftSummary{}, err
+	}
+	fieldPtr := normalizePointer(field)
+	if fieldPtr == "" {
+		fieldPtr = defaultSecretPointer(d.Type)
+	}
+	if source == "" {
+		source = "direct"
+	}
+	learnSecretBytes(plaintext)
+	if _, err := e.store.PutDraftSecret(ctx, d.ID, fieldPtr, plaintext, source, nil); err != nil {
+		return DraftSummary{}, err
+	}
+	metas, _ := e.store.ListDraftSecretMetas(ctx, d.ID)
+	fieldsSet := make([]string, 0, len(metas))
+	for _, m := range metas {
+		fieldsSet = append(fieldsSet, m.Field)
+	}
+	sfBytes, _ := json.Marshal(fieldsSet)
+	d.SecretFieldsJSON = json.RawMessage(sfBytes)
+	if err := e.store.UpdateConnectionDraft(ctx, &d); err != nil {
+		return DraftSummary{}, err
+	}
+	return e.summarizeDraft(ctx, d), nil
+}
+
+// TestDraft tests connectivity & permissions of a staged draft using its encrypted draft secrets.
+func (e *Engine) TestDraft(ctx context.Context, draftID string) (gpp.TestResult, error) {
+	d, err := e.store.GetConnectionDraft(ctx, strings.TrimSpace(draftID))
+	if err != nil {
+		return gpp.TestResult{}, err
+	}
+	metas, _ := e.store.ListDraftSecretMetas(ctx, d.ID)
+	storedFields := make([]string, 0, len(metas))
+	for _, m := range metas {
+		storedFields = append(storedFields, m.Field)
+	}
+	connCfg := gpp.ConnectionConfig{
+		ID:           d.ID,
+		Name:         d.Name,
+		Type:         d.Type,
+		Env:          gpp.ParseEnv(d.Env),
+		Version:      1,
+		Config:       d.ConfigJSON,
+		SecretFields: storedFields,
+	}
+	provider := &draftSecretProvider{store: e.store, draftID: d.ID}
+	res, err := e.runConnectorTest(ctx, connCfg, provider)
+	if err == nil && res.OK {
+		d.Status = "tested"
+		_ = e.store.UpdateConnectionDraft(ctx, &d)
+	}
+	return res, err
+}
+
+// TestConnection tests an already-committed connection by ID or name.
+func (e *Engine) TestConnection(ctx context.Context, idOrName string) (gpp.TestResult, error) {
+	conn, err := e.resolveConnection(ctx, idOrName)
+	if err != nil {
+		return gpp.TestResult{}, err
+	}
+	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
+	connCfg := gpp.ConnectionConfig{
+		ID:           conn.ID,
+		Name:         conn.Name,
+		Type:         conn.Type,
+		Env:          gpp.ParseEnv(conn.Env),
+		Version:      conn.ConfigVersion,
+		Config:       conn.ConfigJSON,
+		SecretFields: fields,
+	}
+	provider := &connSecretProvider{store: e.store, connID: conn.ID}
+	return e.runConnectorTest(ctx, connCfg, provider)
+}
+
+// CommitDraft commits a connection draft:
+//   - directHuman=true (loopback UI, WebCrypto widget, CLI --apply): immediately creates the
+//     connection, migrates encrypted secrets into vault-backed secrets table, registers tool pairs, and audits.
+//   - directHuman=false (AI MCP tool): queues a 1-click change_request approval showing target host,
+//     non-secret config, and secret source metadata (NEVER secret values!).
+func (e *Engine) CommitDraft(ctx context.Context, req CommitDraftRequest) (CommitDraftResult, error) {
+	d, err := e.store.GetConnectionDraft(ctx, strings.TrimSpace(req.DraftID))
+	if err != nil {
+		return CommitDraftResult{}, err
+	}
+	epSlug := strings.TrimSpace(req.EndpointSlug)
+	if epSlug == "" {
+		epSlug = store.DefaultEndpointSlug
+	}
+	ep, err := e.store.GetEndpointBySlug(ctx, epSlug)
+	if err != nil {
+		return CommitDraftResult{}, err
+	}
+	if req.DirectHuman {
+		actor := req.Actor
+		if actor == "" {
+			actor = "local-user"
+		}
+		sum, toolCount, err := e.commitDraftDirect(ctx, d, ep, actor)
+		if err != nil {
+			return CommitDraftResult{}, err
+		}
+		return CommitDraftResult{
+			Status:     "committed",
+			Connection: &sum,
+			ToolCount:  toolCount,
+		}, nil
+	}
+
+	// AI channel: create 1-click change_request approval.
+	clientName := strings.TrimSpace(req.ClientName)
+	if clientName == "" {
+		clientName = "mcp-client"
+	}
+	grant, _, err := e.EnsureClientGrant(ctx, clientName, ep.Slug)
+	if err != nil {
+		return CommitDraftResult{}, err
+	}
+
+	metas, _ := e.store.ListDraftSecretMetas(ctx, d.ID)
+	host, target := extractHostTarget(d.ConfigJSON)
+	if target == "" {
+		target = host
+	}
+	if target == "" {
+		target = d.Type
+	}
+
+	changes := []map[string]any{
+		{"field": "connection", "to": d.Name},
+		{"field": "type", "to": d.Type},
+		{"field": "environment", "to": d.Env},
+		{"field": "target", "to": target},
+		{"field": "endpoint", "to": ep.Slug},
+	}
+	for _, m := range metas {
+		changes = append(changes, map[string]any{
+			"field": "secret " + m.Field,
+			"to":    fmt.Sprintf("encrypted (%s, v%d)", m.Source, m.Version),
+		})
+	}
+
+	crDoc := map[string]any{
+		"changeType":   "new_connection",
+		"draftId":      d.ID,
+		"name":         d.Name,
+		"type":         d.Type,
+		"env":          d.Env,
+		"endpointSlug": ep.Slug,
+		"target":       target,
+		"changes":      changes,
+	}
+	crBytes, _ := canonical.Marshal(crDoc)
+
+	// Build clean non-secret preview JSON for exact inspection.
+	var cfgObj map[string]any
+	_ = json.Unmarshal(d.ConfigJSON, &cfgObj)
+	previewDoc := map[string]any{
+		"action":       "create_connection",
+		"name":         d.Name,
+		"type":         d.Type,
+		"env":          d.Env,
+		"endpoint":     ep.Slug,
+		"config":       e.masker.Tree(cfgObj, nil, mask.SecretsOnly).Tree,
+		"secretFields": summarizeSecretMetas(metas),
+	}
+	previewTextBytes, _ := json.MarshalIndent(previewDoc, "", "  ")
+
+	ticket, err := e.approvals.RequestOrReuse(ctx, approval.NewRequest{
+		Kind:          store.ApprovalKindChangeRequest,
+		EndpointID:    ep.ID,
+		EndpointSlug:  ep.Slug,
+		ClientID:      grant.ID,
+		ClientLabel:   grant.ClientName,
+		ConnectionID:  d.ID,
+		Connection:    d.Name,
+		Env:           gpp.ParseEnv(d.Env),
+		ToolName:      "create_connection",
+		ToolKey:       "create_connection",
+		ChangeRequest: json.RawMessage(crBytes),
+		Preview: gpp.ActionPreview{
+			Kind:     "change_request",
+			Language: "json",
+			Text:     string(previewTextBytes),
+			Target:   target,
+			Summary:  fmt.Sprintf("Add %s connection %q (%s) targeting %s with %d encrypted secret field(s).", d.Type, d.Name, strings.ToUpper(d.Env), target, len(metas)),
+		},
+		RuleID: "core.change-request.new-connection",
+	})
+	if err != nil {
+		return CommitDraftResult{}, err
+	}
+	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+	card := e.BuildApprovalCard(ctx, ticket.Approval)
+	return CommitDraftResult{
+		Status:              "pending_approval",
+		Approval:            &ticket.Approval,
+		ApprovalCard:        &card,
+		ChangeRequestHandle: ticket.Approval.ID,
+		ReviewURL:           card.ReviewURL,
+	}, nil
+}
+
+func (e *Engine) commitDraftDirect(ctx context.Context, d store.ConnectionDraft, ep store.Endpoint, actor string) (ConnectionSummary, int, error) {
+	connID, err := randomPrefixedID("cn_")
+	if err != nil {
+		return ConnectionSummary{}, 0, err
+	}
+	// If a connection with the same name already exists, update it cleanly.
+	var conn store.Connection
+	isUpdate := false
+	if existing, err := e.store.GetConnectionByName(ctx, d.Name); err == nil {
+		isUpdate = true
+		conn = existing
+		conn.Type = d.Type
+		conn.Env = d.Env
+		conn.ConfigJSON = d.ConfigJSON
+		conn.Enabled = true
+		if err := e.store.UpdateConnection(ctx, &conn); err != nil {
+			return ConnectionSummary{}, 0, err
+		}
+	} else {
+		conn = store.Connection{
+			ID:           connID,
+			Name:         d.Name,
+			Type:         d.Type,
+			Env:          d.Env,
+			ConfigJSON:   d.ConfigJSON,
+			Enabled:      true,
+			MetadataJSON: json.RawMessage(`{}`),
+		}
+		if err := e.store.CreateConnection(ctx, &conn); err != nil {
+			return ConnectionSummary{}, 0, err
+		}
+	}
+
+	// Copy encrypted draft secrets into the real connection's vault-backed secrets table.
+	metas, err := e.store.ListDraftSecretMetas(ctx, d.ID)
+	if err != nil {
+		return ConnectionSummary{}, 0, err
+	}
+	var secretFields []string
+	for _, m := range metas {
+		pt, meta, err := e.store.GetDraftSecret(ctx, d.ID, m.Field)
+		if err != nil {
+			return ConnectionSummary{}, 0, err
+		}
+		learnSecretBytes(pt)
+		_, putErr := e.store.PutSecret(ctx, conn.ID, m.Field, pt, meta.Source, meta.MetadataJSON)
+		vault.ZeroBytes(pt)
+		if putErr != nil {
+			return ConnectionSummary{}, 0, putErr
+		}
+		secretFields = append(secretFields, m.Field)
+	}
+	if secretFields == nil {
+		secretFields = []string{}
+	}
+
+	// Register tool pairs for the connection on the target endpoint.
+	toolCount, _ := e.registerConnectionToolPairs(ctx, conn, ep)
+
+	// Delete the draft (cascades to draft_secrets).
+	_ = e.store.DeleteConnectionDraft(ctx, d.ID)
+
+	what := "create-connection"
+	if isUpdate {
+		what = "update-connection"
+	}
+	_ = e.store.AppendSetupChange(ctx, &audit.SetupChangeRow{
+		What:           what,
+		Subject:        conn.Name,
+		ChangeTo:       fmt.Sprintf("%s (%s, %d tools)", conn.Type, conn.Env, toolCount),
+		ByActor:        actor,
+		Env:            conn.Env,
+		EndpointSlug:   ep.Slug,
+		ConnectionName: conn.Name,
+	})
+	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+	e.emitToolsChanged()
+
+	return summarizeConnection(conn, secretFields, toolCount), toolCount, nil
+}
+
+// TestDirectSubmission stages a temporary draft from loopback/WebCrypto form submission,
+// decrypts/imports its secrets, runs connector test, deletes the temporary draft, and returns the TestResult + fresh ticket.
+func (e *Engine) TestDirectSubmission(ctx context.Context, sub DirectConnectionSubmission, allowLoopbackPlaintext bool) (gpp.TestResult, FormTicketInfo, error) {
+	d, err := e.stageDirectSubmission(ctx, sub, allowLoopbackPlaintext)
+	if err != nil {
+		return gpp.TestResult{}, FormTicketInfo{}, err
+	}
+	defer func() { _ = e.store.DeleteConnectionDraft(context.Background(), d.ID) }()
+
+	res, err := e.TestDraft(ctx, d.ID)
+	nextTicket, _ := e.CreateFormTicket(ctx, sub.ClientName, "connection-form", sub.Type, "", 10*time.Minute)
+	return res, nextTicket, err
+}
+
+// SaveDirectSubmission stages and commits a connection submitted from the loopback UI or WebCrypto widget.
+func (e *Engine) SaveDirectSubmission(ctx context.Context, sub DirectConnectionSubmission, allowLoopbackPlaintext bool) (CommitDraftResult, error) {
+	d, err := e.stageDirectSubmission(ctx, sub, allowLoopbackPlaintext)
+	if err != nil {
+		return CommitDraftResult{}, err
+	}
+	commitRes, err := e.CommitDraft(ctx, CommitDraftRequest{
+		DraftID:      d.ID,
+		EndpointSlug: sub.Endpoint,
+		ClientName:   sub.ClientName,
+		DirectHuman:  sub.DirectHuman,
+		Actor:        "local-user",
+	})
+	if err != nil {
+		_ = e.store.DeleteConnectionDraft(context.Background(), d.ID)
+		return CommitDraftResult{}, err
+	}
+	return commitRes, nil
+}
+
+func (e *Engine) stageDirectSubmission(ctx context.Context, sub DirectConnectionSubmission, allowLoopbackPlaintext bool) (store.ConnectionDraft, error) {
+	name := strings.ToLower(strings.TrimSpace(sub.Name))
+	if !connNameRe.MatchString(name) {
+		return store.ConnectionDraft{}, fmt.Errorf("%w: invalid connection name %q", ErrInvalidInput, sub.Name)
+	}
+	connType := strings.ToLower(strings.TrimSpace(sub.Type))
+	if card, ok := catalog.FindCard(connType); ok {
+		connType = card.Type
+	}
+	if _, ok := catalog.FindConnectorType(connType); !ok {
+		return store.ConnectionDraft{}, fmt.Errorf("%w: unknown connector type %q", ErrInvalidInput, sub.Type)
+	}
+
+	// Collect any WebCrypto encrypted envelopes so they share one atomic ticket consumption.
+	envelopes := make(map[string]vault.WidgetEnvelope)
+	for ptr, sec := range sub.Secrets {
+		if sec.Source == "encrypted_envelope" && sec.Envelope != nil {
+			envelopes[normalizePointer(ptr)] = *sec.Envelope
+		}
+	}
+
+	var decrypted map[string][]byte
+	if len(envelopes) > 0 {
+		var err error
+		decrypted, err = e.DecryptWidgetSecrets(ctx, sub.Ticket, envelopes)
+		if err != nil {
+			return store.ConnectionDraft{}, err
+		}
+		defer func() {
+			for _, b := range decrypted {
+				vault.ZeroBytes(b)
+			}
+		}()
+	}
+
+	cfgBytes, _ := json.Marshal(sub.Config)
+	if len(cfgBytes) == 0 || string(cfgBytes) == "null" {
+		cfgBytes = []byte(`{}`)
+	}
+	id, err := randomPrefixedID("dr_")
+	if err != nil {
+		return store.ConnectionDraft{}, err
+	}
+	now := e.store.Now()
+	d := store.ConnectionDraft{
+		ID:               id,
+		Name:             name,
+		Type:             connType,
+		Env:              string(gpp.ParseEnv(sub.Env)),
+		ConfigJSON:       json.RawMessage(cfgBytes),
+		SecretFieldsJSON: json.RawMessage(`[]`),
+		Status:           "draft",
+		CreatedAt:        now.UnixMilli(),
+		UpdatedAt:        now.UnixMilli(),
+		ExpiresAt:        now.Add(draftTTL).UnixMilli(),
+	}
+	if err := e.store.CreateConnectionDraft(ctx, &d); err != nil {
+		return store.ConnectionDraft{}, err
+	}
+
+	for rawPtr, sec := range sub.Secrets {
+		ptr := normalizePointer(rawPtr)
+		switch sec.Source {
+		case "encrypted_envelope":
+			pt, ok := decrypted[ptr]
+			if !ok {
+				_ = e.store.DeleteConnectionDraft(ctx, d.ID)
+				return store.ConnectionDraft{}, fmt.Errorf("%w: missing decrypted secret for %s", ErrInvalidInput, ptr)
+			}
+			learnSecretBytes(pt)
+			if _, err := e.store.PutDraftSecret(ctx, d.ID, ptr, pt, "widget-webcrypto", nil); err != nil {
+				_ = e.store.DeleteConnectionDraft(ctx, d.ID)
+				return store.ConnectionDraft{}, err
+			}
+		case "loopback_value":
+			if !allowLoopbackPlaintext {
+				_ = e.store.DeleteConnectionDraft(ctx, d.ID)
+				return store.ConnectionDraft{}, fmt.Errorf("%w: plaintext secret submission is only permitted on authenticated loopback HTTP", ErrAccessDenied)
+			}
+			pt := []byte(sec.Value)
+			learnSecretBytes(pt)
+			_, err := e.store.PutDraftSecret(ctx, d.ID, ptr, pt, "loopback", nil)
+			vault.ZeroBytes(pt)
+			if err != nil {
+				_ = e.store.DeleteConnectionDraft(ctx, d.ID)
+				return store.ConnectionDraft{}, err
+			}
+		case "file":
+			if _, err := e.ImportDraftSecret(ctx, ImportDraftSecretRequest{
+				DraftID:      d.ID,
+				Field:        ptr,
+				FromFile:     sec.Path,
+				SelectorType: secretimport.SelectorType(sec.Selector),
+				Selector:     sec.Key,
+			}); err != nil {
+				_ = e.store.DeleteConnectionDraft(ctx, d.ID)
+				return store.ConnectionDraft{}, err
+			}
+		case "env":
+			if _, err := e.ImportDraftSecret(ctx, ImportDraftSecretRequest{
+				DraftID: d.ID,
+				Field:   ptr,
+				FromEnv: sec.Ref,
+			}); err != nil {
+				_ = e.store.DeleteConnectionDraft(ctx, d.ID)
+				return store.ConnectionDraft{}, err
+			}
+		case "store":
+			if _, err := e.ImportDraftSecret(ctx, ImportDraftSecretRequest{
+				DraftID: d.ID,
+				Field:   ptr,
+				FromRef: sec.Ref,
+			}); err != nil {
+				_ = e.store.DeleteConnectionDraft(ctx, d.ID)
+				return store.ConnectionDraft{}, err
+			}
+		}
+	}
+	return e.store.GetConnectionDraft(ctx, d.ID)
+}
+
+// DeleteConnection removes a connection (cascading its secrets & tool pairs) and logs an audit row.
+func (e *Engine) DeleteConnection(ctx context.Context, idOrName, actor string) error {
+	conn, err := e.resolveConnection(ctx, idOrName)
+	if err != nil {
+		return err
+	}
+	e.extmcp.Invalidate(conn.ID)
+	if err := e.store.DeleteConnection(ctx, conn.ID); err != nil {
+		return err
+	}
+	if actor == "" {
+		actor = "local-user"
+	}
+	_ = e.store.AppendSetupChange(ctx, &audit.SetupChangeRow{
+		What:           "delete-connection",
+		Subject:        conn.Name,
+		ChangeFrom:     conn.Type + " (" + conn.Env + ")",
+		ChangeTo:       "deleted",
+		ByActor:        actor,
+		Env:            conn.Env,
+		ConnectionName: conn.Name,
+	})
+	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+	e.emitToolsChanged()
+	return nil
+}
+
+// ── Tool Pair Registration & Helpers ────────────────────────────────────────────────────────────
+
+func (e *Engine) registerConnectionToolPairs(ctx context.Context, conn store.Connection, ep store.Endpoint) (int, error) {
+	epEnv := gpp.ParseEnv(ep.Env)
+
+	if conn.Type == "mcp-server" {
+		fields, _ := e.store.ListSecretFields(ctx, conn.ID)
+		cfg, err := parseExtMCPConfig(conn.Name, conn.ConfigJSON, fields)
+		if err != nil {
+			return 0, err
+		}
+		secResolver := e.extMCPSecretResolver(conn.ID)
+		cl, err := e.extmcp.GetOrConnect(ctx, conn.ID, fmt.Sprintf("v%d", conn.ConfigVersion), cfg, secResolver)
+		if err != nil {
+			return 0, err
+		}
+		snaps, err := cl.ListToolSnapshots(ctx)
+		if err != nil {
+			return 0, err
+		}
+		_, hasProfile := cl.MatchedProfile()
+		declaredBy := "external-mcp"
+		if hasProfile {
+			declaredBy = ""
+		}
+		count := 0
+		for _, snap := range snaps {
+			if snap.Definition == nil {
+				continue
+			}
+			mode := policy.InitialMode(*snap.Definition, "mcp-server", declaredBy, epEnv, ep.ReadOnly)
+			revJSON, _ := extmcp.MarshalReviewedSnapshot(snap)
+			tp := store.ToolPair{
+				EndpointID:             ep.ID,
+				ConnectionID:           conn.ID,
+				ToolName:               snap.ToolName,
+				Mode:                   string(mode),
+				ProdMode:               string(policy.InitialMode(*snap.Definition, "mcp-server", declaredBy, gpp.EnvProd, false)),
+				LimitsJSON:             json.RawMessage(`{}`),
+				DefinitionHash:         snap.DefinitionHash,
+				ReviewedDefinitionJSON: revJSON,
+			}
+			if err := e.store.UpsertToolPair(ctx, &tp); err == nil {
+				count++
+			}
+		}
+		return count, nil
+	}
+
+	mod, ok := e.runtime.ByType[strings.ToLower(conn.Type)]
+	if !ok {
+		return 0, nil
+	}
+	count := 0
+	for _, td := range mod.ToolDefs {
+		mode := policy.InitialMode(td, "built-in", "", epEnv, ep.ReadOnly)
+		prodMode := policy.InitialMode(td, "built-in", "", gpp.EnvProd, false)
+		hash, _ := gpp.DefinitionHash(td)
+		tp := store.ToolPair{
+			EndpointID:     ep.ID,
+			ConnectionID:   conn.ID,
+			ToolName:       td.Name,
+			Mode:           string(mode),
+			ProdMode:       string(prodMode),
+			LimitsJSON:     json.RawMessage(`{}`),
+			DefinitionHash: hash,
+		}
+		if err := e.store.UpsertToolPair(ctx, &tp); err == nil {
+			count++
+		}
+	}
+	return count, nil
+}
+
+func (e *Engine) summarizeDraft(ctx context.Context, d store.ConnectionDraft) DraftSummary {
+	var cfg map[string]any
+	_ = json.Unmarshal(d.ConfigJSON, &cfg)
+	if cfg == nil {
+		cfg = map[string]any{}
+	}
+	metas, _ := e.store.ListDraftSecretMetas(ctx, d.ID)
+	setMap := make(map[string]bool, len(metas))
+	setList := make([]string, 0, len(metas))
+	for _, m := range metas {
+		setMap[m.Field] = true
+		setList = append(setList, m.Field)
+	}
+
+	var missing []string
+	if schemaResp, err := e.GetConnectorSchema(d.Type); err == nil {
+		for _, ptr := range schemaResp.SecretFields {
+			if !setMap[ptr] {
+				missing = append(missing, ptr)
+			}
+		}
+	}
+	hintField := defaultSecretPointer(d.Type)
+	if len(missing) > 0 {
+		hintField = missing[0]
+	}
+
+	return DraftSummary{
+		ID:              d.ID,
+		Name:            d.Name,
+		Type:            d.Type,
+		Env:             d.Env,
+		Status:          d.Status,
+		Config:          cfg,
+		SecretFieldsSet: setList,
+		MissingSecrets:  missing,
+		CLISecretHint:   fmt.Sprintf("grai secret import --draft %s --field %s --from-file /abs/path/.env --dotenv SECRET_KEY", d.ID, hintField),
+		CreatedAt:       d.CreatedAt,
+		UpdatedAt:       d.UpdatedAt,
+		ExpiresAt:       d.ExpiresAt,
+	}
+}
+
+func (e *Engine) rejectPlaintextSecretsInConfig(connType string, cfg map[string]any) error {
+	if len(cfg) == 0 {
+		return nil
+	}
+	secretPtrs := make(map[string]bool)
+	if resp, err := e.GetConnectorSchema(connType); err == nil {
+		for _, p := range resp.SecretFields {
+			secretPtrs[p] = true
+		}
+	}
+	var walk func(node any, ptr string) error
+	walk = func(node any, ptr string) error {
+		switch m := node.(type) {
+		case map[string]any:
+			for k, v := range m {
+				child := ptr + "/" + escapeJSONPointer(k)
+				if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+					if secretPtrs[child] || mask.IsSensitiveKey(k) {
+						return fmt.Errorf("%w (field %s)", ErrSecretInConfig, child)
+					}
+				}
+				if err := walk(v, child); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return walk(cfg, "")
+}
+
+func parseExtMCPConfig(name string, raw json.RawMessage, secretFields []string) (extmcp.Config, error) {
+	var top map[string]any
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return extmcp.Config{}, fmt.Errorf("ops: invalid mcp-server config: %w", err)
+	}
+	// Flatten optional nested "connection" and "auth" objects from UI/schema form.
+	flat := make(map[string]any, len(top))
+	for k, v := range top {
+		flat[k] = v
+	}
+	if connObj, ok := top["connection"].(map[string]any); ok {
+		for k, v := range connObj {
+			if _, exists := flat[k]; !exists {
+				flat[k] = v
+			}
+		}
+	}
+	hasField := func(want string) bool {
+		for _, f := range secretFields {
+			if normalizePointer(f) == want {
+				return true
+			}
+		}
+		return false
+	}
+	b, _ := json.Marshal(flat)
+	var cfg extmcp.Config
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		return extmcp.Config{}, err
+	}
+	if cfg.Name == "" {
+		cfg.Name = name
+	}
+	if cfg.BearerToken == "" && hasField("/auth/token") {
+		cfg.BearerToken = "/auth/token"
+	}
+	if cfg.AuthHeader == "" && hasField("/auth/authHeader") {
+		cfg.AuthHeader = "/auth/authHeader"
+	}
+	return cfg, nil
+}
+
+func normalizePointer(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if !strings.HasPrefix(p, "/") {
+		return "/" + p
+	}
+	return p
+}
+
+func defaultSecretPointer(connType string) string {
+	switch strings.ToLower(strings.TrimSpace(connType)) {
+	case "http", "mcp-server":
+		return "/auth/token"
+	case "s3":
+		return "/credentials/secretAccessKey"
+	case "qdrant", "weaviate", "meilisearch", "typesense", "chroma", "influxdb":
+		return "/auth/apiKey"
+	default:
+		return "/credentials/password"
+	}
+}
+
+func mergeConfigMaps(dst, src map[string]any) {
+	for k, v := range src {
+		if sm, ok := v.(map[string]any); ok {
+			sub, ok := dst[k].(map[string]any)
+			if !ok {
+				sub = make(map[string]any)
+				dst[k] = sub
+			}
+			mergeConfigMaps(sub, sm)
+			continue
+		}
+		dst[k] = v
+	}
+}
+
+func summarizeSecretMetas(metas []store.SecretMeta) []map[string]any {
+	out := make([]map[string]any, 0, len(metas))
+	for _, m := range metas {
+		out = append(out, map[string]any{
+			"field":   m.Field,
+			"source":  m.Source,
+			"version": m.Version,
+		})
+	}
+	return out
+}
+
+// ── Secret Providers for GPP & ExtMCP ───────────────────────────────────────────────────────────
+
+type connSecretProvider struct {
+	store  *store.Store
+	connID string
+}
+
+func (p *connSecretProvider) GetSecret(ctx context.Context, connID, field string) (gpp.ResolvedSecret, error) {
+	id := p.connID
+	if id == "" {
+		id = connID
+	}
+	pt, meta, err := p.store.GetSecret(ctx, id, field)
+	if err != nil {
+		return gpp.ResolvedSecret{}, err
+	}
+	return gpp.ResolvedSecret{
+		Text:    pt,
+		Version: fmt.Sprintf("%d", meta.Version),
+	}, nil
+}
+
+func (p *connSecretProvider) GetLogin(ctx context.Context, connID, field string) (gpp.ResolvedLogin, error) {
+	id := p.connID
+	if id == "" {
+		id = connID
+	}
+	pt, meta, err := p.store.GetSecret(ctx, id, field)
+	if err != nil {
+		return gpp.ResolvedLogin{}, err
+	}
+	user := ""
+	if uBytes, _, uerr := p.store.GetSecret(ctx, id, "/credentials/user"); uerr == nil {
+		user = string(uBytes)
+		vault.ZeroBytes(uBytes)
+	} else if conn, cerr := p.store.GetConnection(ctx, id); cerr == nil {
+		user = extractConfigUsername(conn.ConfigJSON)
+	}
+	return gpp.ResolvedLogin{
+		Username: user,
+		Password: pt,
+		Version:  fmt.Sprintf("%d", meta.Version),
+	}, nil
+}
+
+func (p *connSecretProvider) GetMeta(ctx context.Context, connID, field string) (gpp.SecretMetaResult, error) {
+	id := p.connID
+	if id == "" {
+		id = connID
+	}
+	meta, err := p.store.GetSecretMeta(ctx, id, field)
+	if errors.Is(err, store.ErrNotFound) {
+		return gpp.SecretMetaResult{Set: false}, nil
+	}
+	if err != nil {
+		return gpp.SecretMetaResult{}, err
+	}
+	return gpp.SecretMetaResult{
+		Set:     true,
+		Source:  meta.Source,
+		Version: fmt.Sprintf("%d", meta.Version),
+	}, nil
+}
+
+type draftSecretProvider struct {
+	store   *store.Store
+	draftID string
+}
+
+func (p *draftSecretProvider) GetSecret(ctx context.Context, _ string, field string) (gpp.ResolvedSecret, error) {
+	pt, meta, err := p.store.GetDraftSecret(ctx, p.draftID, field)
+	if err != nil {
+		return gpp.ResolvedSecret{}, err
+	}
+	return gpp.ResolvedSecret{
+		Text:    pt,
+		Version: fmt.Sprintf("%d", meta.Version),
+	}, nil
+}
+
+func (p *draftSecretProvider) GetLogin(ctx context.Context, _ string, field string) (gpp.ResolvedLogin, error) {
+	pt, meta, err := p.store.GetDraftSecret(ctx, p.draftID, field)
+	if err != nil {
+		return gpp.ResolvedLogin{}, err
+	}
+	user := ""
+	if uBytes, _, uerr := p.store.GetDraftSecret(ctx, p.draftID, "/credentials/user"); uerr == nil {
+		user = string(uBytes)
+		vault.ZeroBytes(uBytes)
+	} else if d, derr := p.store.GetConnectionDraft(ctx, p.draftID); derr == nil {
+		user = extractConfigUsername(d.ConfigJSON)
+	}
+	return gpp.ResolvedLogin{
+		Username: user,
+		Password: pt,
+		Version:  fmt.Sprintf("%d", meta.Version),
+	}, nil
+}
+
+func (p *draftSecretProvider) GetMeta(ctx context.Context, _ string, field string) (gpp.SecretMetaResult, error) {
+	meta, err := p.store.GetDraftSecretMeta(ctx, p.draftID, field)
+	if errors.Is(err, store.ErrNotFound) {
+		return gpp.SecretMetaResult{Set: false}, nil
+	}
+	if err != nil {
+		return gpp.SecretMetaResult{}, err
+	}
+	return gpp.SecretMetaResult{
+		Set:     true,
+		Source:  meta.Source,
+		Version: fmt.Sprintf("%d", meta.Version),
+	}, nil
+}
+
+func (e *Engine) extMCPSecretResolver(connID string) extmcp.SecretResolver {
+	return extmcp.SecretResolverFunc(func(ctx context.Context, field string) ([]byte, error) {
+		pt, _, err := e.store.GetSecret(ctx, connID, normalizePointer(field))
+		if err != nil {
+			return nil, err
+		}
+		learnSecretBytes(pt)
+		return pt, nil
+	})
+}
+
+func extractConfigUsername(raw json.RawMessage) string {
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return ""
+	}
+	if cred, ok := m["credentials"].(map[string]any); ok {
+		for _, k := range []string{"user", "username"} {
+			if s, ok := cred[k].(string); ok && s != "" {
+				return s
+			}
+		}
+	}
+	if s, ok := m["user"].(string); ok {
+		return s
+	}
+	return ""
+}

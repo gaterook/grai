@@ -1,0 +1,1564 @@
+// Package ops implements GRAI's unified typed operations engine shared by MCP,
+// CLI, and the on-demand loopback Web UI.
+package ops
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/gaterook/grai/internal/approval"
+	"github.com/gaterook/grai/internal/audit"
+	"github.com/gaterook/grai/internal/canonical"
+	"github.com/gaterook/grai/internal/catalog"
+	"github.com/gaterook/grai/internal/extmcp"
+	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/inspect"
+	"github.com/gaterook/grai/internal/mask"
+	"github.com/gaterook/grai/internal/platform"
+	"github.com/gaterook/grai/internal/policy"
+	"github.com/gaterook/grai/internal/secretimport"
+	"github.com/gaterook/grai/internal/store"
+	"github.com/gaterook/grai/internal/updater"
+	"github.com/gaterook/grai/internal/vault"
+	"github.com/gaterook/grai/internal/version"
+)
+
+var (
+	ErrInvalidInput      = errors.New("ops: invalid input")
+	ErrNotFound          = errors.New("ops: not found")
+	ErrAccessDenied      = errors.New("ops: access denied")
+	ErrSecretInConfig    = errors.New("ops: secret values must not be passed in non-secret config; use grai secret import or the encrypted form widget")
+	ErrCannotWeaken      = errors.New("ops: tighten_tool_mode only allows strictly tighter transitions (BYPASS -> READ_ONLY -> APPROVAL -> OFF); use request_policy_change to widen access")
+	ErrProdGrantRequired = errors.New("ops: prod endpoints require an explicit human-approved client grant via request_policy_change")
+
+	connNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+)
+
+// Config configures ops.Engine initialization.
+type Config struct {
+	HomeDir        string
+	RuntimeDir     string
+	JavaPath       string
+	UpdateURL      string
+	DisableSandbox bool
+	CorePorts      func() []int
+	OnHostLog      func(specID string, lp gpp.LogParams)
+}
+
+// Engine is the single typed control-plane & execution engine behind MCP, CLI, and Web UI.
+type Engine struct {
+	homeDir   string
+	vault     *vault.Vault
+	store     *store.Store
+	policy    *policy.Engine
+	approvals *approval.Service
+	masker    *mask.Masker
+	runtime   *RuntimeDiscovery
+	hosts     *gpp.HostManager
+	extmcp    *extmcp.Manager
+	updater   *updater.Updater
+	javaPath  string
+	javaMajor int
+
+	mu             sync.RWMutex
+	webURLFn       func(ticketID string) (string, error)
+	onToolsChanged func()
+	waiters        map[string][]chan struct{}
+	lastUpdate     *updater.CheckResult
+}
+
+// Open initializes the Vault, SQLite store, ApprovalService, PolicyEngine, runtime module
+// discovery, lazy JVM HostManager, external MCP manager, and self-updater.
+func Open(cfg Config) (*Engine, error) {
+	home := strings.TrimSpace(cfg.HomeDir)
+	if home == "" {
+		var err error
+		home, err = platform.GraiHome()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := platform.EnsureOwnerDir(home); err != nil {
+		return nil, fmt.Errorf("ops: ensure home dir: %w", err)
+	}
+
+	v, err := vault.Open(home)
+	if err != nil {
+		return nil, fmt.Errorf("ops: open vault: %w", err)
+	}
+
+	st, err := store.Open(home, v)
+	if err != nil {
+		v.Close()
+		return nil, fmt.Errorf("ops: open store: %w", err)
+	}
+
+	pol := policy.NewEngine(nil)
+	appSvc := approval.NewService(st, pol)
+
+	// Reconcile any orphaned RUNNING approvals from a prior crash/stop.
+	_, _ = appSvc.ReconcileOnStartup(context.Background())
+
+	disc := DiscoverRuntime(home, cfg.RuntimeDir)
+	javaExe, javaMajor, _ := gpp.LocateJava(cfg.JavaPath, home)
+
+	reg := gpp.NewSecretCallbackRegistry()
+	hm := gpp.NewHostManager(gpp.HostManagerConfig{
+		GraiHome:       home,
+		JavaPath:       javaExe,
+		PluginHostJar:  disc.PluginHostJar,
+		CoreVersion:    version.Version,
+		LogLevel:       "warn",
+		IdleTimeout:    gpp.DefaultIdleTimeout,
+		CorePorts:      cfg.CorePorts,
+		DisableSandbox: cfg.DisableSandbox,
+		OnHostLog:      cfg.OnHostLog,
+	}, reg)
+
+	upd := updater.New(updater.Options{
+		CurrentVersion: version.Version,
+		GraiHome:       home,
+		ManifestURL:    cfg.UpdateURL,
+	})
+
+	eng := &Engine{
+		homeDir:   home,
+		vault:     v,
+		store:     st,
+		policy:    pol,
+		approvals: appSvc,
+		masker:    mask.Standard(),
+		runtime:   disc,
+		hosts:     hm,
+		extmcp:    extmcp.NewManager(),
+		updater:   upd,
+		javaPath:  javaExe,
+		javaMajor: javaMajor,
+		waiters:   make(map[string][]chan struct{}),
+	}
+	eng.seedSecretFingerprints(context.Background())
+	return eng, nil
+}
+
+// seedSecretFingerprints loads keyed 64-bit hashes (zero plaintext retained) of all stored
+// vault secrets into mask.ProcessFingerprints() so secret redaction holds across restarts
+// and across connectors that do not pull secrets via secret/get.
+func (e *Engine) seedSecretFingerprints(ctx context.Context) {
+	conns, err := e.store.ListConnections(ctx)
+	if err != nil {
+		return
+	}
+	for _, c := range conns {
+		fields, err := e.store.ListSecretFields(ctx, c.ID)
+		if err != nil {
+			continue
+		}
+		for _, f := range fields {
+			if pt, _, err := e.store.GetSecret(ctx, c.ID, f); err == nil {
+				learnSecretBytes(pt)
+				vault.ZeroBytes(pt)
+			}
+		}
+	}
+}
+
+func learnSecretBytes(pt []byte) {
+	if len(pt) == 0 {
+		return
+	}
+	if utf8.Valid(pt) {
+		mask.ProcessFingerprints().LearnValue(string(pt))
+	} else {
+		mask.ProcessFingerprints().LearnBytes(pt)
+	}
+}
+
+// Close gracefully stops JVM hosts, external MCP sessions, SQLite store, and zeroes Vault keys.
+func (e *Engine) Close(ctx context.Context) error {
+	if e == nil {
+		return nil
+	}
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+	}
+	if e.hosts != nil {
+		e.hosts.ShutdownAll(ctx)
+	}
+	if e.extmcp != nil {
+		e.extmcp.ShutdownAll()
+	}
+	var err error
+	if e.store != nil {
+		err = e.store.Close()
+	}
+	if e.vault != nil {
+		e.vault.Close()
+	}
+	return err
+}
+
+func (e *Engine) HomeDir() string             { return e.homeDir }
+func (e *Engine) Store() *store.Store         { return e.store }
+func (e *Engine) Vault() *vault.Vault         { return e.vault }
+func (e *Engine) Approvals() *approval.Service { return e.approvals }
+func (e *Engine) Runtime() *RuntimeDiscovery  { return e.runtime }
+func (e *Engine) Updater() *updater.Updater   { return e.updater }
+
+// SetWebURLFunc registers the callback that creates a loopback URL for a one-time ticket.
+func (e *Engine) SetWebURLFunc(fn func(ticketID string) (string, error)) {
+	e.mu.Lock()
+	e.webURLFn = fn
+	e.mu.Unlock()
+}
+
+// SetToolsChangedCallback registers a callback invoked whenever connections or tool lists change.
+func (e *Engine) SetToolsChangedCallback(fn func()) {
+	e.mu.Lock()
+	e.onToolsChanged = fn
+	e.mu.Unlock()
+}
+
+func (e *Engine) emitToolsChanged() {
+	e.mu.RLock()
+	fn := e.onToolsChanged
+	e.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (e *Engine) makeTicketURL(ticketID string) string {
+	e.mu.RLock()
+	fn := e.webURLFn
+	e.mu.RUnlock()
+	if fn == nil || ticketID == "" {
+		return ""
+	}
+	u, err := fn(ticketID)
+	if err != nil {
+		return ""
+	}
+	return u
+}
+
+// ── Background Maintenance ──────────────────────────────────────────────────────────────────────
+
+// ExpirePendingApprovals expires overdue pending approvals and wakes any long-pollers.
+func (e *Engine) ExpirePendingApprovals(ctx context.Context) (int, error) {
+	due, _ := e.store.ListExpiredPendingApprovals(ctx, e.store.Now().UnixMilli())
+	n, err := e.approvals.ExpireDue(ctx)
+	_, _ = e.approvals.ForgetExpiredResults(ctx)
+	_, _ = e.store.PurgeExpiredFormTickets(ctx)
+	for _, row := range due {
+		e.notifyApproval(row.ID, row.Handle)
+	}
+	return n, err
+}
+
+// AnchorAuditHead updates the HMAC-authenticated audit chain head anchor in SQLite meta.
+func (e *Engine) AnchorAuditHead(ctx context.Context) error {
+	_, err := e.store.UpdateAuditHeadAnchor(ctx)
+	return err
+}
+
+// CheckUpdate checks for newer GRAI releases (respecting GRAI_NO_AUTO_UPDATE and 6h cache unless force=true).
+func (e *Engine) CheckUpdate(ctx context.Context, force bool) (updater.CheckResult, error) {
+	var (
+		res updater.CheckResult
+		err error
+	)
+	if force {
+		res, err = e.updater.ForceCheck(ctx)
+	} else {
+		res, err = e.updater.Check(ctx)
+	}
+	if err == nil {
+		cp := res
+		e.mu.Lock()
+		e.lastUpdate = &cp
+		e.mu.Unlock()
+	}
+	return res, err
+}
+
+// ── Read Operations ─────────────────────────────────────────────────────────────────────────────
+
+func (e *Engine) Status(ctx context.Context) (StatusReport, error) {
+	conns, err := e.store.ListConnections(ctx)
+	if err != nil {
+		return StatusReport{}, err
+	}
+	pending, err := e.store.ListApprovals(ctx, store.ApprovalStatusPending, 500)
+	if err != nil {
+		return StatusReport{}, err
+	}
+	grants, err := e.store.ListClientGrants(ctx, "")
+	if err != nil {
+		return StatusReport{}, err
+	}
+	activeClients := 0
+	for _, g := range grants {
+		if g.Status == "active" && g.RevokedAt == nil {
+			activeClients++
+		}
+	}
+
+	runningHosts := e.hosts.RunningHostIDs()
+	if runningHosts == nil {
+		runningHosts = []string{}
+	}
+	jvmStatus := "Idle (starts on first connector call)"
+	if len(runningHosts) > 0 {
+		jvmStatus = fmt.Sprintf("%d module host(s) running (%s)", len(runningHosts), strings.Join(runningHosts, ", "))
+	} else if e.javaPath == "" || e.runtime.PluginHostJar == "" {
+		jvmStatus = "JVM runtime unavailable (external MCP connectors still active)"
+	}
+
+	kr := e.vault.Keyring()
+	e.mu.RLock()
+	upd := e.lastUpdate
+	e.mu.RUnlock()
+
+	return StatusReport{
+		Running:           true,
+		PID:               os.Getpid(),
+		Version:           version.Version,
+		ProtocolVersion:   version.ProtocolVersion,
+		HomeDir:           e.homeDir,
+		SocketPath:        platform.DaemonAddress(e.homeDir),
+		VaultStatus:       "Local key file active (no unlock prompt)",
+		VaultID:           kr.VaultID,
+		VaultGeneration:   kr.Generation,
+		JavaPath:          e.javaPath,
+		JavaMajor:         e.javaMajor,
+		PluginHostJar:     e.runtime.PluginHostJar,
+		ModulesDiscovered: e.runtime.JarCount,
+		ModuleTypesLoaded: len(e.runtime.ByType),
+		RunningJVMHosts:   runningHosts,
+		JVMHostStatus:     jvmStatus,
+		ConnectionCount:   len(conns),
+		PendingApprovals:  len(pending),
+		ActiveClients:     activeClients,
+		Update:            upd,
+	}, nil
+}
+
+func (e *Engine) Doctor(ctx context.Context) (DoctorReport, error) {
+	rep := DoctorReport{OK: true}
+	add := func(name string, ok bool, detail, fix string) {
+		if !ok {
+			rep.OK = false
+		}
+		rep.Checks = append(rep.Checks, DoctorCheck{Name: name, OK: ok, Detail: detail, Fix: fix})
+	}
+
+	// 1. Home directory & vault permissions.
+	if err := platform.CheckOwnerOnly(e.homeDir, true); err != nil {
+		add("home_permissions", false, err.Error(), "chmod 700 "+e.homeDir)
+	} else {
+		add("home_permissions", true, "Owner-only directory: "+e.homeDir, "")
+	}
+
+	kr := e.vault.Keyring()
+	add("vault", kr.VaultID != "", fmt.Sprintf("File vault active (id=%s, gen=%d, no PIN/passphrase)", kr.VaultID, kr.Generation), "")
+
+	// 2. Audit hash chain integrity.
+	auditRep, err := e.store.VerifyAuditChain(ctx)
+	if err != nil {
+		add("audit_chain", false, err.Error(), "")
+	} else if !auditRep.OK {
+		add("audit_chain", false, strings.Join(auditRep.Problems, "; "), "Inspect audit tables for tampering")
+	} else {
+		add("audit_chain", true, fmt.Sprintf("Verified (%d tool calls, %d setup changes)", auditRep.ToolCallsChecked, auditRep.SetupChangesChecked), "")
+	}
+
+	// 3. Java 25+ runtime.
+	if e.javaPath != "" && e.javaMajor >= gpp.MinJavaMajor {
+		add("java_runtime", true, fmt.Sprintf("Java %d at %s", e.javaMajor, e.javaPath), "")
+	} else {
+		add("java_runtime", false, "Java 25+ not found on PATH or JAVA_HOME", "Install Java 25+ (e.g. Amazon Corretto 25) or set JAVA_HOME")
+	}
+
+	// 4. plugin-host.jar & connector module JARs.
+	if e.runtime.PluginHostJar != "" {
+		add("plugin_host", true, e.runtime.PluginHostJar, "")
+	} else {
+		add("plugin_host", false, "plugin-host.jar not found", "Run scripts/build.sh or set GRAI_RUNTIME_DIR")
+	}
+	if len(e.runtime.ByType) > 0 {
+		add("connector_modules", true, fmt.Sprintf("%d module JARs covering %d JVM connector types (+ native mcp-server)", e.runtime.JarCount, len(e.runtime.ByType)), "")
+	} else {
+		add("connector_modules", false, "No JVM connector module JARs discovered", "Run scripts/build.sh or place module JARs in ~/.grai/runtime/modules/")
+	}
+
+	// 5. Update status (non-blocking cached check).
+	e.mu.RLock()
+	upd := e.lastUpdate
+	e.mu.RUnlock()
+	if upd != nil && upd.UpdateAvailable {
+		add("version", true, fmt.Sprintf("v%s (update available: v%s)", version.Version, upd.LatestVersion), "Run: grai update --apply")
+	} else {
+		add("version", true, fmt.Sprintf("v%s (protocol v%d)", version.Version, version.ProtocolVersion), "")
+	}
+
+	return rep, nil
+}
+
+func (e *Engine) ListConnections(ctx context.Context) ([]ConnectionSummary, error) {
+	conns, err := e.store.ListConnections(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ep, _ := e.store.GetEndpointBySlug(ctx, store.DefaultEndpointSlug)
+	pairs, _ := e.store.ListToolPairs(ctx, ep.ID)
+	toolCounts := make(map[string]int)
+	for _, p := range pairs {
+		if gpp.Mode(p.Mode) != gpp.ModeOff {
+			toolCounts[p.ConnectionID]++
+		}
+	}
+
+	out := make([]ConnectionSummary, 0, len(conns))
+	for _, c := range conns {
+		fields, _ := e.store.ListSecretFields(ctx, c.ID)
+		if fields == nil {
+			fields = []string{}
+		}
+		out = append(out, summarizeConnection(c, fields, toolCounts[c.ID]))
+	}
+	return out, nil
+}
+
+func (e *Engine) DescribeConnection(ctx context.Context, idOrName string) (ConnectionDetail, error) {
+	conn, err := e.resolveConnection(ctx, idOrName)
+	if err != nil {
+		return ConnectionDetail{}, err
+	}
+	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
+	if fields == nil {
+		fields = []string{}
+	}
+	metas := make([]store.SecretMeta, 0, len(fields))
+	for _, f := range fields {
+		if m, err := e.store.GetSecretMeta(ctx, conn.ID, f); err == nil {
+			metas = append(metas, m)
+		}
+	}
+	tools, _ := e.ListTools(ctx, store.DefaultEndpointSlug, conn.Name)
+
+	var cfgMap map[string]any
+	_ = json.Unmarshal(conn.ConfigJSON, &cfgMap)
+	if cfgMap == nil {
+		cfgMap = map[string]any{}
+	}
+	// Extra defense-in-depth: mask config map before returning.
+	maskedCfg := e.masker.Tree(cfgMap, nil, mask.SecretsOnly).Tree
+	if m, ok := maskedCfg.(map[string]any); ok {
+		cfgMap = m
+	}
+
+	sum := summarizeConnection(conn, fields, len(tools))
+	return ConnectionDetail{
+		ConnectionSummary: sum,
+		Config:            cfgMap,
+		SecretMetas:       metas,
+		Tools:             tools,
+	}, nil
+}
+
+func (e *Engine) ListConnectorTypes(query string) ([]ConnectorTypeSummary, []catalog.Card) {
+	cards := catalog.SearchCards(query)
+	baseTypes := catalog.ListConnectorTypes()
+	q := strings.ToLower(strings.TrimSpace(query))
+
+	var out []ConnectorTypeSummary
+	for _, ct := range baseTypes {
+		if q != "" {
+			hay := strings.ToLower(ct.Type + " " + ct.Name + " " + ct.Group + " " + ct.Description + " " + ct.Search)
+			matched := true
+			for _, term := range strings.Fields(q) {
+				if !strings.Contains(hay, term) {
+					matched = false
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		avail := ct.Type == "mcp-server"
+		toolCount := 0
+		var secretPtrs []string
+		if mod, ok := e.runtime.ByType[ct.Type]; ok {
+			avail = true
+			toolCount = len(mod.ToolDefs)
+			secretPtrs = mod.SecretPointers
+		} else if ct.Type == "mcp-server" {
+			secretPtrs = ExtractSecretPointers(MCPServerConfigSchema())
+		}
+		out = append(out, ConnectorTypeSummary{
+			Type:           ct.Type,
+			Name:           ct.Name,
+			Group:          ct.Group,
+			Description:    ct.Description,
+			Delivery:       ct.Delivery,
+			Kind:           ct.Kind,
+			Available:      avail,
+			ToolCount:      toolCount,
+			SecretPointers: secretPtrs,
+		})
+	}
+	return out, cards
+}
+
+func (e *Engine) GetConnectorSchema(connectorType string) (ConnectorSchemaResponse, error) {
+	ctID := strings.ToLower(strings.TrimSpace(connectorType))
+	if ctID == "" {
+		return ConnectorSchemaResponse{}, fmt.Errorf("%w: connector type is required", ErrInvalidInput)
+	}
+	// Resolve compatible card key like "postgres:supabase" -> base type "postgres".
+	if card, ok := catalog.FindCard(ctID); ok {
+		ctID = card.Type
+	}
+	ct, found := catalog.FindConnectorType(ctID)
+	if !found {
+		return ConnectorSchemaResponse{}, fmt.Errorf("%w: unknown connector type %q", ErrNotFound, connectorType)
+	}
+
+	resp := ConnectorSchemaResponse{
+		Type:         ct.Type,
+		Name:         ct.Name,
+		Description:  ct.Description,
+		SecretFields: []string{},
+	}
+
+	for _, c := range catalog.ListAllCards() {
+		if c.Type == ct.Type && c.Variant != "" {
+			resp.CompatibleCards = append(resp.CompatibleCards, c)
+		}
+	}
+
+	if ct.Type == "mcp-server" {
+		resp.Available = true
+		resp.Schema = MCPServerConfigSchema()
+		resp.SecretFields = ExtractSecretPointers(resp.Schema)
+		return resp, nil
+	}
+
+	if mod, ok := e.runtime.ByType[ct.Type]; ok {
+		resp.Available = true
+		resp.Schema = mod.ConfigSchema
+		resp.PolicySchema = mod.PolicySchema
+		resp.SecretFields = mod.SecretPointers
+		resp.Capabilities = mod.Capabilities
+		for _, td := range mod.ToolDefs {
+			resp.Tools = append(resp.Tools, td.Name)
+		}
+		return resp, nil
+	}
+
+	resp.Available = false
+	resp.Schema = map[string]any{"type": "object", "properties": map[string]any{}}
+	return resp, nil
+}
+
+func (e *Engine) ListTools(ctx context.Context, endpointSlug, connFilter string) ([]ToolSummary, error) {
+	if endpointSlug == "" {
+		endpointSlug = store.DefaultEndpointSlug
+	}
+	ep, err := e.store.GetEndpointBySlug(ctx, endpointSlug)
+	if err != nil {
+		return nil, err
+	}
+	conns, err := e.store.ListConnections(ctx)
+	if err != nil {
+		return nil, err
+	}
+	connByID := make(map[string]store.Connection, len(conns))
+	for _, c := range conns {
+		connByID[c.ID] = c
+	}
+
+	pairs, err := e.store.ListToolPairs(ctx, ep.ID)
+	if err != nil {
+		return nil, err
+	}
+	filterLower := strings.ToLower(strings.TrimSpace(connFilter))
+
+	out := make([]ToolSummary, 0, len(pairs))
+	for _, p := range pairs {
+		conn, ok := connByID[p.ConnectionID]
+		if !ok {
+			continue
+		}
+		if filterLower != "" && !strings.EqualFold(conn.Name, filterLower) && !strings.EqualFold(conn.ID, filterLower) {
+			continue
+		}
+		td := e.lookupToolDef(conn.Type, p.ToolName)
+		roHint := td.Annotations.ReadOnlyHint != nil && *td.Annotations.ReadOnlyHint
+		requiresReview := gpp.Mode(p.Mode) == gpp.ModeApproval || td.Nature == gpp.NatureMutation || td.RequiresHumanApproval()
+		out = append(out, ToolSummary{
+			EndpointSlug:   ep.Slug,
+			ConnectionID:   conn.ID,
+			ConnectionName: conn.Name,
+			ConnectorType:  conn.Type,
+			Env:            conn.Env,
+			ToolName:       p.ToolName,
+			Title:          td.Title,
+			Description:    td.Description,
+			Mode:           p.Mode,
+			Nature:         string(td.Nature),
+			ReadOnlyHint:   roHint,
+			RequiresReview: requiresReview,
+			InputSchema:    td.InputSchema,
+			TempBypassMs:   p.TempBypassUntil,
+		})
+	}
+	return out, nil
+}
+
+func (e *Engine) FindTools(ctx context.Context, endpointSlug, query, connFilter string) ([]ToolSummary, error) {
+	all, err := e.ListTools(ctx, endpointSlug, connFilter)
+	if err != nil {
+		return nil, err
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	var out []ToolSummary
+	for _, t := range all {
+		if gpp.Mode(t.Mode) == gpp.ModeOff {
+			continue
+		}
+		if q == "" {
+			out = append(out, t)
+			continue
+		}
+		hay := strings.ToLower(t.ToolName + " " + t.Title + " " + t.Description + " " + t.ConnectionName + " " + t.ConnectorType)
+		matched := true
+		for _, term := range strings.Fields(q) {
+			if !strings.Contains(hay, term) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			out = append(out, t)
+		}
+	}
+	if out == nil {
+		out = []ToolSummary{}
+	}
+	return out, nil
+}
+
+func (e *Engine) ListApprovals(ctx context.Context, status store.ApprovalStatus, limit int) ([]store.Approval, error) {
+	return e.store.ListApprovals(ctx, status, limit)
+}
+
+func (e *Engine) GetApproval(ctx context.Context, idOrHandle string) (store.Approval, error) {
+	key := strings.TrimSpace(idOrHandle)
+	if key == "" {
+		return store.Approval{}, fmt.Errorf("%w: empty approval id/handle", ErrInvalidInput)
+	}
+	if a, err := e.store.GetApproval(ctx, key); err == nil {
+		return a, nil
+	}
+	if a, err := e.store.GetApprovalByHandle(ctx, key); err == nil {
+		return a, nil
+	}
+	return store.Approval{}, ErrNotFound
+}
+
+// BuildApprovalCard projects a store.Approval into the exact schema validated by ui/screens/approval-card.js.
+func (e *Engine) BuildApprovalCard(ctx context.Context, a store.Approval) ApprovalCardView {
+	var preview gpp.ActionPreview
+	_ = json.Unmarshal(a.ActionPreviewJSON, &preview)
+
+	lang := normalizeCardLanguage(preview.Language)
+	text := preview.Text
+	if text == "" {
+		if len(a.CallJSON) > 0 && string(a.CallJSON) != "{}" {
+			text = string(a.CallJSON)
+			lang = "json"
+		} else {
+			text = preview.Summary
+			lang = "text"
+		}
+	}
+	text = e.masker.Text(text, nil, mask.SecretsOnly).Text
+	preview.Summary = e.masker.Text(preview.Summary, nil, mask.SecretsOnly).Text
+	truncated := false
+	if len(text) > 20000 {
+		text = text[:20000]
+		truncated = true
+	}
+
+	insp := inspect.Inspect(text, lang)
+
+	reqKind := "tool_approval"
+	changeType := ""
+	var changes []ApprovalCardChangeItem
+	if a.Kind == store.ApprovalKindChangeRequest {
+		reqKind = "change_request"
+		var cr map[string]any
+		if err := json.Unmarshal(a.ChangeRequestJSON, &cr); err == nil {
+			if ct, ok := cr["changeType"].(string); ok {
+				changeType = ct
+			}
+			if items, ok := cr["changes"].([]any); ok {
+				for _, item := range items {
+					if m, ok := item.(map[string]any); ok {
+						field, _ := m["field"].(string)
+						if field == "" {
+							continue
+						}
+						changes = append(changes, ApprovalCardChangeItem{
+							Field: field,
+							From:  fmtAny(m["from"]),
+							To:    fmtAny(m["to"]),
+						})
+					}
+				}
+			}
+		}
+		if changeType == "" {
+			changeType = "policy_change"
+		}
+	}
+	if changes == nil {
+		changes = []ApprovalCardChangeItem{}
+	}
+
+	toolLabel := a.ToolName
+	if toolLabel == "" {
+		if a.Kind == store.ApprovalKindChangeRequest {
+			toolLabel = changeType
+		} else {
+			toolLabel = "action"
+		}
+	}
+	connLabel := a.ConnectionName
+	if connLabel == "" {
+		connLabel = a.EndpointSlug
+		if connLabel == "" {
+			connLabel = "grai"
+		}
+	}
+	envStr := strings.ToLower(strings.TrimSpace(a.Env))
+	if envStr != "dev" && envStr != "stage" && envStr != "prod" {
+		envStr = "dev"
+	}
+
+	statusLower := strings.ToLower(string(a.Status))
+	now := e.store.Now().UTC()
+	reviewURL := ""
+	if a.Status == store.ApprovalStatusPending {
+		if ticket, err := e.CreateFormTicket(ctx, a.ClientID, "approval", a.ID, "", 10*time.Minute); err == nil {
+			reviewURL = ticket.URL
+		}
+	}
+
+	return ApprovalCardView{
+		Kind:           "grai.approval-card",
+		Version:        1,
+		RequestKind:    reqKind,
+		ChangeType:     changeType,
+		Summary:        preview.Summary,
+		Handle:         a.ID, // Matches HANDLE_RE /^(?:ap|cr)_/ in approval-card.js!
+		ApprovalHandle: a.Handle,
+		Tool:           toolLabel,
+		Connection:     connLabel,
+		Environment:    envStr,
+		Endpoint:       a.EndpointSlug,
+		Client:         a.ClientLabel,
+		Status:         statusLower,
+		Digest:         a.Digest,
+		ExpiresAt:      time.UnixMilli(a.ExpiresAt).UTC().Format(time.RFC3339),
+		ServerTime:     now.Format(time.RFC3339),
+		Request: ApprovalCardRequestView{
+			Language:    lang,
+			Text:        text,
+			Truncated:   truncated,
+			Segments:    insp.Segments,
+			HiddenChars: insp.HiddenChars,
+			Confusables: insp.Confusables,
+		},
+		Changes:         changes,
+		CommentRequired: a.CommentPolicy == "required",
+		CanApprove:      a.Status == store.ApprovalStatusPending,
+		CanDecline:      a.Status == store.ApprovalStatusPending,
+		ReviewURL:       reviewURL,
+		Result:          a.ResultJSON,
+		ErrorText:       a.ErrorText,
+	}
+}
+
+func (e *Engine) ListActivity(ctx context.Context, limit int, includeVerify bool) (ActivityReport, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	calls, err := e.store.ListToolCalls(ctx, 0)
+	if err != nil {
+		return ActivityReport{}, err
+	}
+	changes, err := e.store.ListSetupChanges(ctx, 0)
+	if err != nil {
+		return ActivityReport{}, err
+	}
+
+	items := make([]ActivityEntry, 0, len(calls)+len(changes))
+	for _, r := range calls {
+		outcome := r.Decision
+		if r.ErrorKind != "" {
+			outcome = "error"
+		}
+		if outcome == "" {
+			outcome = r.Phase
+		}
+		items = append(items, ActivityEntry{
+			ID:         r.ID,
+			Kind:       "tool_call",
+			Timestamp:  time.UnixMilli(r.CreatedAtMs).UTC().Format(time.RFC3339),
+			CreatedMs:  r.CreatedAtMs,
+			Tool:       r.ToolName,
+			Connection: r.ConnectionName,
+			Env:        r.Env,
+			Client:     r.TokenLabel,
+			Outcome:    outcome,
+			RuleID:     r.RuleID,
+			ApprovalID: r.ApprovalID,
+			Hash:       r.RowSHA256,
+			Detail:     r.ErrorMessage,
+		})
+	}
+	for _, r := range changes {
+		items = append(items, ActivityEntry{
+			ID:         r.ID,
+			Kind:       "setup_change",
+			Timestamp:  time.UnixMilli(r.CreatedAtMs).UTC().Format(time.RFC3339),
+			CreatedMs:  r.CreatedAtMs,
+			Event:      r.What,
+			Connection: r.ConnectionName,
+			Env:        r.Env,
+			Client:     r.ByActor,
+			Outcome:    r.ChangeTo,
+			Hash:       r.RowSHA256,
+			Detail:     r.Reason,
+		})
+	}
+
+	// Newest first.
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].CreatedMs != items[j].CreatedMs {
+			return items[i].CreatedMs > items[j].CreatedMs
+		}
+		return items[i].ID > items[j].ID
+	})
+	if len(items) > limit {
+		items = items[:limit]
+	}
+
+	rep := ActivityReport{Items: items}
+	if includeVerify {
+		chain, err := e.VerifyAuditChain(ctx)
+		if err == nil {
+			rep.Chain = &chain
+		}
+	}
+	return rep, nil
+}
+
+func (e *Engine) VerifyAuditChain(ctx context.Context) (AuditChainUI, error) {
+	// Ensure latest rows are anchored before verifying if anchor is older or missing on fresh writes.
+	rep, err := e.store.VerifyAuditChain(ctx)
+	if err != nil {
+		return AuditChainUI{}, err
+	}
+	entries := rep.ToolCallsChecked + rep.SetupChangesChecked
+	headHash := ""
+	if anchor, err := e.store.GetAuditHeadAnchor(ctx); err == nil && anchor != nil {
+		if anchor.Heads.ToolCallSHA != "" && anchor.Heads.ToolCallSHA != audit.Genesis {
+			headHash = anchor.Heads.ToolCallSHA
+		} else if anchor.Heads.SetupChangeSHA != "" && anchor.Heads.SetupChangeSHA != audit.Genesis {
+			headHash = anchor.Heads.SetupChangeSHA
+		}
+	}
+	var brokenAt *int64
+	if !rep.OK && rep.BrokenRowID > 0 {
+		id := rep.BrokenRowID
+		brokenAt = &id
+	}
+	return AuditChainUI{
+		Valid:    rep.OK,
+		Entries:  entries,
+		HeadHash: headHash,
+		BrokenAt: brokenAt,
+		Report:   rep,
+	}, nil
+}
+
+func (e *Engine) ListClients(ctx context.Context) ([]ClientSummary, error) {
+	grants, err := e.store.ListClientGrants(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	eps, _ := e.store.ListEndpoints(ctx)
+	epSlugByID := make(map[string]string, len(eps))
+	for _, ep := range eps {
+		epSlugByID[ep.ID] = ep.Slug
+	}
+	out := make([]ClientSummary, 0, len(grants))
+	for _, g := range grants {
+		slug := epSlugByID[g.EndpointID]
+		if slug == "" {
+			slug = g.EndpointID
+		}
+		cs := ClientSummary{
+			ID:         g.ID,
+			GrantID:    g.ID,
+			Name:       g.ClientName,
+			Endpoint:   slug,
+			EndpointID: g.EndpointID,
+			Status:     g.Status,
+			GrantedAt:  time.UnixMilli(g.CreatedAt).UTC().Format(time.RFC3339),
+			LastSeenAt: time.UnixMilli(g.LastSeenAt).UTC().Format(time.RFC3339),
+		}
+		if g.RevokedAt != nil {
+			cs.RevokedAt = time.UnixMilli(*g.RevokedAt).UTC().Format(time.RFC3339)
+		}
+		out = append(out, cs)
+	}
+	return out, nil
+}
+
+func (e *Engine) ScanRepo(repoPath string) (*RepoScanResult, error) {
+	report, err := secretimport.ScanRepo(repoPath, e.homeDir)
+	if err != nil {
+		return nil, err
+	}
+	res := &RepoScanResult{
+		RepoScanReport: report,
+		NextSteps: []string{
+			"1. Call create_connection_draft with nonSecretConfig for each service to add.",
+			"2. Run the printed `grai secret import --draft <draft_id> ...` command (including `--parse-dsn` for DSN URLs) — secrets go straight into ~/.grai/vault without entering chat.",
+			"3. Call test_connection_draft(draft_id) to verify reachability and permissions.",
+			"4. Call commit_connection_draft(draft_id) to show a 1-click approval card to the user.",
+		},
+	}
+	return res, nil
+}
+
+func (e *Engine) ConsoleSnapshot(ctx context.Context) (ConsoleSnapshot, error) {
+	st, err := e.Status(ctx)
+	if err != nil {
+		return ConsoleSnapshot{}, err
+	}
+	conns, err := e.ListConnections(ctx)
+	if err != nil {
+		return ConsoleSnapshot{}, err
+	}
+	appRows, err := e.ListApprovals(ctx, "", 50)
+	if err != nil {
+		return ConsoleSnapshot{}, err
+	}
+	appCards := make([]ApprovalCardView, 0, len(appRows))
+	for _, a := range appRows {
+		appCards = append(appCards, e.BuildApprovalCard(ctx, a))
+	}
+	act, err := e.ListActivity(ctx, 100, true)
+	if err != nil {
+		return ConsoleSnapshot{}, err
+	}
+	clients, err := e.ListClients(ctx)
+	if err != nil {
+		return ConsoleSnapshot{}, err
+	}
+	chain := AuditChainUI{Valid: true}
+	if act.Chain != nil {
+		chain = *act.Chain
+	}
+	return ConsoleSnapshot{
+		Status:      st,
+		Connections: conns,
+		Approvals:   appCards,
+		Activity:    act.Items,
+		AuditChain:  chain,
+		Clients:     clients,
+	}, nil
+}
+
+// ── Tighten Operations (Immediate + Audited, NEVER Weakens) ─────────────────────────────────────
+
+func modeStrictnessRank(m gpp.Mode) (int, bool) {
+	switch m {
+	case gpp.ModeBypass:
+		return 0, true
+	case gpp.ModeReadOnly:
+		return 1, true
+	case gpp.ModeApproval:
+		return 2, true
+	case gpp.ModeOff:
+		return 3, true
+	default:
+		return -1, false
+	}
+}
+
+// TightenToolMode immediately moves a tool pair to a strictly tighter mode
+// (BYPASS -> READ_ONLY -> APPROVAL -> OFF) and records a setup_change audit row.
+func (e *Engine) TightenToolMode(ctx context.Context, endpointSlug, connNameOrID, toolName, targetMode, actor, reason string) (store.ToolPair, error) {
+	if endpointSlug == "" {
+		endpointSlug = store.DefaultEndpointSlug
+	}
+	ep, err := e.store.GetEndpointBySlug(ctx, endpointSlug)
+	if err != nil {
+		return store.ToolPair{}, err
+	}
+	conn, err := e.resolveConnection(ctx, connNameOrID)
+	if err != nil {
+		return store.ToolPair{}, err
+	}
+	tp, err := e.store.GetToolPair(ctx, ep.ID, conn.ID, strings.TrimSpace(toolName))
+	if err != nil {
+		return store.ToolPair{}, err
+	}
+
+	curMode := gpp.Mode(strings.ToUpper(strings.TrimSpace(tp.Mode)))
+	wantMode := gpp.Mode(strings.ToUpper(strings.TrimSpace(targetMode)))
+	curRank, okCur := modeStrictnessRank(curMode)
+	wantRank, okWant := modeStrictnessRank(wantMode)
+	if !okCur || !okWant {
+		return store.ToolPair{}, fmt.Errorf("%w: invalid mode %q", ErrInvalidInput, targetMode)
+	}
+	// If temporary bypass is currently active, effective rank is BYPASS (0) so tightening back to stored mode is allowed.
+	effRank := curRank
+	if tp.TempBypassUntil != nil && e.store.Now().UnixMilli() < *tp.TempBypassUntil {
+		effRank = 0
+	}
+	if wantRank <= effRank {
+		return store.ToolPair{}, fmt.Errorf("%w (current=%s, requested=%s)", ErrCannotWeaken, curMode, wantMode)
+	}
+
+	// Verify tool allows READ_ONLY if targeting READ_ONLY.
+	td := e.lookupToolDef(conn.Type, tp.ToolName)
+	if wantMode == gpp.ModeReadOnly && td.Name != "" && !td.ReadOnlyModeAllowed() {
+		return store.ToolPair{}, fmt.Errorf("%w: %s cannot be set to READ_ONLY; choose APPROVAL or OFF", ErrInvalidInput, tp.ToolName)
+	}
+
+	prev := tp.Mode
+	tp.Mode = string(wantMode)
+	tp.TempBypassUntil = nil
+	if err := e.store.UpsertToolPair(ctx, &tp); err != nil {
+		return store.ToolPair{}, err
+	}
+	if actor == "" {
+		actor = "local-user"
+	}
+	_ = e.store.AppendSetupChange(ctx, &audit.SetupChangeRow{
+		What:           "tighten-tool-mode",
+		Subject:        conn.Name + "/" + tp.ToolName,
+		ChangeFrom:     prev,
+		ChangeTo:       tp.Mode,
+		Reason:         reason,
+		ByActor:        actor,
+		Env:            conn.Env,
+		EndpointSlug:   ep.Slug,
+		ConnectionName: conn.Name,
+	})
+	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+	e.emitToolsChanged()
+	return tp, nil
+}
+
+// DisableConnection immediately disables a connection and logs a setup_change audit row.
+func (e *Engine) DisableConnection(ctx context.Context, idOrName, actor, reason string) (store.Connection, error) {
+	conn, err := e.resolveConnection(ctx, idOrName)
+	if err != nil {
+		return store.Connection{}, err
+	}
+	if !conn.Enabled {
+		return conn, nil
+	}
+	conn.Enabled = false
+	if err := e.store.UpdateConnection(ctx, &conn); err != nil {
+		return store.Connection{}, err
+	}
+	e.extmcp.Invalidate(conn.ID)
+	if actor == "" {
+		actor = "local-user"
+	}
+	_ = e.store.AppendSetupChange(ctx, &audit.SetupChangeRow{
+		What:           "disable-connection",
+		Subject:        conn.Name,
+		ChangeFrom:     "enabled",
+		ChangeTo:       "disabled",
+		Reason:         reason,
+		ByActor:        actor,
+		Env:            conn.Env,
+		ConnectionName: conn.Name,
+	})
+	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+	e.emitToolsChanged()
+	return conn, nil
+}
+
+// EnableConnection enables a previously disabled connection (human-only loopback/CLI channel).
+func (e *Engine) EnableConnection(ctx context.Context, idOrName, actor, reason string) (store.Connection, error) {
+	conn, err := e.resolveConnection(ctx, idOrName)
+	if err != nil {
+		return store.Connection{}, err
+	}
+	if conn.Enabled {
+		return conn, nil
+	}
+	conn.Enabled = true
+	if err := e.store.UpdateConnection(ctx, &conn); err != nil {
+		return store.Connection{}, err
+	}
+	if actor == "" {
+		actor = "local-user"
+	}
+	_ = e.store.AppendSetupChange(ctx, &audit.SetupChangeRow{
+		What:           "enable-connection",
+		Subject:        conn.Name,
+		ChangeFrom:     "disabled",
+		ChangeTo:       "enabled",
+		Reason:         reason,
+		ByActor:        actor,
+		Env:            conn.Env,
+		ConnectionName: conn.Name,
+	})
+	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+	e.emitToolsChanged()
+	return conn, nil
+}
+
+// DisableEndpoint immediately disables an endpoint and logs a setup_change audit row.
+func (e *Engine) DisableEndpoint(ctx context.Context, slugOrID, actor, reason string) (store.Endpoint, error) {
+	ep, err := e.store.GetEndpointBySlug(ctx, slugOrID)
+	if errors.Is(err, store.ErrNotFound) {
+		ep, err = e.store.GetEndpoint(ctx, slugOrID)
+	}
+	if err != nil {
+		return store.Endpoint{}, err
+	}
+	ep.Enabled = false
+	if err := e.store.UpdateEndpoint(ctx, &ep); err != nil {
+		return store.Endpoint{}, err
+	}
+	if actor == "" {
+		actor = "local-user"
+	}
+	_ = e.store.AppendSetupChange(ctx, &audit.SetupChangeRow{
+		What:         "disable-endpoint",
+		Subject:      ep.Slug,
+		ChangeFrom:   "enabled",
+		ChangeTo:     "disabled",
+		Reason:       reason,
+		ByActor:      actor,
+		Env:          ep.Env,
+		EndpointSlug: ep.Slug,
+	})
+	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+	return ep, nil
+}
+
+// RevokeClientGrant immediately revokes an MCP client grant (by ID or client name) and audits it.
+func (e *Engine) RevokeClientGrant(ctx context.Context, idOrName, actor, reason string) error {
+	key := strings.TrimSpace(idOrName)
+	if key == "" {
+		return fmt.Errorf("%w: client grant id or name is required", ErrInvalidInput)
+	}
+	grant, err := e.store.GetClientGrant(ctx, key)
+	if errors.Is(err, store.ErrNotFound) {
+		grants, lerr := e.store.ListClientGrants(ctx, "")
+		if lerr != nil {
+			return lerr
+		}
+		found := false
+		for _, g := range grants {
+			if strings.EqualFold(g.ClientName, key) && g.Status == "active" {
+				grant = g
+				found = true
+				break
+			}
+		}
+		if !found {
+			return ErrNotFound
+		}
+	} else if err != nil {
+		return err
+	}
+
+	if err := e.store.RevokeClientGrant(ctx, grant.ID); err != nil {
+		return err
+	}
+	if actor == "" {
+		actor = "local-user"
+	}
+	_ = e.store.AppendSetupChange(ctx, &audit.SetupChangeRow{
+		What:       "revoke-client-grant",
+		Subject:    grant.ClientName + " (" + grant.ID + ")",
+		ChangeFrom: "active",
+		ChangeTo:   "revoked",
+		Reason:     reason,
+		ByActor:    actor,
+	})
+	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+	return nil
+}
+
+// EnsureClientGrant ensures clientName has an active grant for endpointSlug.
+// Auto-grants DEV/STAGE endpoints on first contact; refuses revoked grants and PROD endpoints without prior approval.
+func (e *Engine) EnsureClientGrant(ctx context.Context, clientName, endpointSlug string) (store.ClientGrant, store.Endpoint, error) {
+	if strings.TrimSpace(endpointSlug) == "" {
+		endpointSlug = store.DefaultEndpointSlug
+	}
+	if strings.TrimSpace(clientName) == "" {
+		clientName = "mcp-client"
+	}
+	ep, err := e.store.GetEndpointBySlug(ctx, endpointSlug)
+	if err != nil {
+		return store.ClientGrant{}, store.Endpoint{}, err
+	}
+	if !store.VerifyEndpoint(e.vault, ep) {
+		return store.ClientGrant{}, store.Endpoint{}, fmt.Errorf("%w: endpoint %s failed integrity check", ErrAccessDenied, ep.Slug)
+	}
+	if !ep.Enabled {
+		return store.ClientGrant{}, store.Endpoint{}, fmt.Errorf("%w: endpoint %s is disabled", ErrAccessDenied, ep.Slug)
+	}
+
+	grants, err := e.store.ListClientGrants(ctx, ep.ID)
+	if err != nil {
+		return store.ClientGrant{}, store.Endpoint{}, err
+	}
+	for _, g := range grants {
+		if strings.EqualFold(g.ClientName, clientName) {
+			if g.Status != "active" || g.RevokedAt != nil {
+				return store.ClientGrant{}, store.Endpoint{}, fmt.Errorf("%w: client %q access to endpoint %q was revoked", ErrAccessDenied, clientName, ep.Slug)
+			}
+			_ = e.store.TouchClientGrant(ctx, g.ID)
+			return g, ep, nil
+		}
+	}
+
+	// PROD endpoints never auto-grant!
+	if gpp.ParseEnv(ep.Env) == gpp.EnvProd {
+		return store.ClientGrant{}, store.Endpoint{}, fmt.Errorf("%w (client=%s, endpoint=%s)", ErrProdGrantRequired, clientName, ep.Slug)
+	}
+
+	id, err := randomPrefixedID("cg_")
+	if err != nil {
+		return store.ClientGrant{}, store.Endpoint{}, err
+	}
+	g := store.ClientGrant{
+		ID:         id,
+		ClientName: clientName,
+		EndpointID: ep.ID,
+		Status:     "active",
+	}
+	if err := e.store.CreateClientGrant(ctx, &g); err != nil {
+		return store.ClientGrant{}, store.Endpoint{}, err
+	}
+	return g, ep, nil
+}
+
+// ── Form Tickets & WebCrypto Decryption ─────────────────────────────────────────────────────────
+
+func (e *Engine) CreateFormTicket(ctx context.Context, clientID, kind, targetID, field string, ttl time.Duration) (FormTicketInfo, error) {
+	if ttl <= 0 || ttl > 30*time.Minute {
+		ttl = 10 * time.Minute
+	}
+	if kind == "" {
+		kind = "connection-form"
+	}
+	id, err := randomPrefixedID("ft_")
+	if err != nil {
+		return FormTicketInfo{}, err
+	}
+	now := e.store.Now()
+	exp := now.Add(ttl)
+	t := store.FormTicket{
+		ID:        id,
+		ClientID:  clientID,
+		Kind:      kind,
+		TargetID:  targetID,
+		Field:     field,
+		CreatedAt: now.UnixMilli(),
+		ExpiresAt: exp.UnixMilli(),
+	}
+	if err := e.store.CreateFormTicket(ctx, &t); err != nil {
+		return FormTicketInfo{}, err
+	}
+	return FormTicketInfo{
+		Ticket:             id,
+		ExpiresAt:          exp.UTC().Format(time.RFC3339),
+		EphemeralPublicKey: e.vault.WidgetPublicKeyJWK(),
+		URL:                e.makeTicketURL(id),
+	}, nil
+}
+
+// DecryptWidgetSecrets atomically consumes ticketID and decrypts each WebCrypto WidgetEnvelope.
+// Callers MUST zero every byte slice in the returned map as soon as secrets are stored.
+func (e *Engine) DecryptWidgetSecrets(ctx context.Context, ticketID string, envelopes map[string]vault.WidgetEnvelope) (map[string][]byte, error) {
+	if strings.TrimSpace(ticketID) == "" {
+		return nil, fmt.Errorf("%w: ticket is required", ErrInvalidInput)
+	}
+	if _, err := e.store.ConsumeFormTicket(ctx, ticketID); err != nil {
+		return nil, err
+	}
+	out := make(map[string][]byte, len(envelopes))
+	for field, env := range envelopes {
+		var (
+			pt  []byte
+			err error
+		)
+		if len(env.EPK) > 0 || env.Alg != "" {
+			pt, err = e.vault.DecryptWidgetFieldEnvelope(ticketID, field, env)
+		} else {
+			pt, err = e.vault.DecryptWidgetEnvelope(ticketID, env)
+		}
+		if err != nil {
+			for _, b := range out {
+				vault.ZeroBytes(b)
+			}
+			return nil, fmt.Errorf("ops: decrypt secret %q: %w", field, err)
+		}
+		out[field] = pt
+	}
+	return out, nil
+}
+
+// ── Approval Pub-Sub Waiter ─────────────────────────────────────────────────────────────────────
+
+func (e *Engine) notifyApproval(keys ...string) {
+	e.mu.Lock()
+	var chs []chan struct{}
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		if list := e.waiters[k]; len(list) > 0 {
+			chs = append(chs, list...)
+			delete(e.waiters, k)
+		}
+	}
+	e.mu.Unlock()
+	for _, ch := range chs {
+		select {
+		case <-ch:
+		default:
+			close(ch)
+		}
+	}
+}
+
+// WaitApproval returns the current approval state immediately if terminal or waitSeconds <= 0,
+// otherwise blocks cleanly until the approval changes state, waitSeconds elapses, or ctx is cancelled.
+func (e *Engine) WaitApproval(ctx context.Context, idOrHandle string, waitSeconds int) (store.Approval, error) {
+	ap, err := e.GetApproval(ctx, idOrHandle)
+	if err != nil {
+		return store.Approval{}, err
+	}
+	if ap.Status.IsTerminal() || waitSeconds <= 0 {
+		return ap, nil
+	}
+	if waitSeconds > 60 {
+		waitSeconds = 60
+	}
+
+	ch := make(chan struct{})
+	e.mu.Lock()
+	e.waiters[ap.ID] = append(e.waiters[ap.ID], ch)
+	if ap.Handle != "" {
+		e.waiters[ap.Handle] = append(e.waiters[ap.Handle], ch)
+	}
+	e.mu.Unlock()
+
+	defer func() {
+		e.mu.Lock()
+		removeWaiter(e.waiters, ap.ID, ch)
+		if ap.Handle != "" {
+			removeWaiter(e.waiters, ap.Handle, ch)
+		}
+		e.mu.Unlock()
+	}()
+
+	// Re-check right after registering to eliminate missed wakeups.
+	cur, err := e.GetApproval(ctx, ap.ID)
+	if err == nil && (cur.Status != ap.Status || cur.Version != ap.Version) {
+		return cur, nil
+	}
+
+	timer := time.NewTimer(time.Duration(waitSeconds) * time.Second)
+	defer timer.Stop()
+
+	select {
+	case <-ch:
+	case <-timer.C:
+	case <-ctx.Done():
+		return e.GetApproval(context.Background(), ap.ID)
+	}
+	return e.GetApproval(ctx, ap.ID)
+}
+
+func removeWaiter(m map[string][]chan struct{}, key string, target chan struct{}) {
+	list := m[key]
+	if len(list) == 0 {
+		return
+	}
+	kept := list[:0]
+	for _, ch := range list {
+		if ch != target {
+			kept = append(kept, ch)
+		}
+	}
+	if len(kept) == 0 {
+		delete(m, key)
+	} else {
+		m[key] = kept
+	}
+}
+
+// ── Internal Helpers ────────────────────────────────────────────────────────────────────────────
+
+func (e *Engine) resolveConnection(ctx context.Context, idOrName string) (store.Connection, error) {
+	key := strings.TrimSpace(idOrName)
+	if key == "" {
+		return store.Connection{}, fmt.Errorf("%w: connection id or name is required", ErrInvalidInput)
+	}
+	if c, err := e.store.GetConnectionByName(ctx, key); err == nil {
+		return c, nil
+	}
+	if c, err := e.store.GetConnection(ctx, key); err == nil {
+		return c, nil
+	}
+	return store.Connection{}, fmt.Errorf("%w: connection %q", ErrNotFound, idOrName)
+}
+
+func (e *Engine) lookupToolDef(connType, toolName string) gpp.ToolDefinition {
+	if mod, ok := e.runtime.ByType[strings.ToLower(connType)]; ok {
+		for _, td := range mod.ToolDefs {
+			if td.Name == toolName {
+				return td
+			}
+		}
+	}
+	return gpp.ToolDefinition{Name: toolName}
+}
+
+func summarizeConnection(c store.Connection, secretFields []string, toolCount int) ConnectionSummary {
+	typeName := c.Type
+	if ct, ok := catalog.FindConnectorType(c.Type); ok {
+		typeName = ct.Name
+	}
+	host, target := extractHostTarget(c.ConfigJSON)
+	credStatus := "none"
+	if len(secretFields) > 0 {
+		credStatus = fmt.Sprintf("stored (%d)", len(secretFields))
+	}
+	var metaMap map[string]any
+	_ = json.Unmarshal(c.MetadataJSON, &metaMap)
+	var health map[string]any
+	if h, ok := metaMap["health"].(map[string]any); ok {
+		health = h
+	}
+	return ConnectionSummary{
+		ID:                c.ID,
+		Name:              c.Name,
+		Type:              c.Type,
+		TypeName:          typeName,
+		Env:               c.Env,
+		Enabled:           c.Enabled,
+		Host:              host,
+		Target:            target,
+		ConfigVersion:     c.ConfigVersion,
+		HasCredentials:    len(secretFields) > 0,
+		CredentialsStatus: credStatus,
+		SecretFields:      secretFields,
+		ToolCount:         toolCount,
+		Health:            health,
+		CreatedAt:         c.CreatedAt,
+		UpdatedAt:         c.UpdatedAt,
+	}
+}
+
+func extractHostTarget(raw json.RawMessage) (string, string) {
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return "", ""
+	}
+	conn, _ := m["connection"].(map[string]any)
+	pick := func(keys ...string) string {
+		for _, src := range []map[string]any{conn, m} {
+			if src == nil {
+				continue
+			}
+			for _, k := range keys {
+				if v, ok := src[k].(string); ok && strings.TrimSpace(v) != "" {
+					return strings.TrimSpace(v)
+				}
+			}
+		}
+		return ""
+	}
+	host := pick("host", "endpoint", "baseUrl", "url", "file", "path", "command")
+	if host != "" {
+		host = mask.Standard().URL(host)
+	}
+	db := pick("database")
+	target := host
+	if host != "" && db != "" {
+		target = host + "/" + db
+	}
+	return host, target
+}
+
+func normalizeCardLanguage(lang string) string {
+	l := strings.ToLower(strings.TrimSpace(lang))
+	switch l {
+	case "json", "arguments", "sql", "http", "sh", "yaml", "diff", "text", "cql", "cypher", "promql":
+		return l
+	case "bash", "shell":
+		return "sh"
+	case "yml":
+		return "yaml"
+	default:
+		return "text"
+	}
+}
+
+func fmtAny(v any) string {
+	if v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	b, err := canonical.MarshalString(v)
+	if err != nil {
+		return fmt.Sprint(v)
+	}
+	return b
+}
+
+func randomPrefixedID(prefix string) (string, error) {
+	var b [12]byte
+	if _, err := io.ReadFull(rand.Reader, b[:]); err != nil {
+		return "", err
+	}
+	return prefix + hex.EncodeToString(b[:]), nil
+}

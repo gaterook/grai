@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="{{CSP}}">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GRAI · Local Console</title>
+  <style>{{KIT_CSS}}</style>
+</head>
+<body>
+  <div class="grai-shell grai-shell--console" id="grai-console">
+    <header class="gw-page-header">
+      <div class="gw-page-header__row">
+        <div class="gw-page-header__heading">
+          <div class="grai-row">
+            <span class="gw-logo" aria-label="GRAI">
+              <svg class="gw-logo__mark" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+                <rect width="64" height="64" rx="16" fill="#6C56EE"></rect>
+                <path fill="#FFFFFF" d="M13.5 12H18.5Q20 12 20 13.5V20H28V13.5Q28 12 29.5 12H34.5Q36 12 36 13.5V20H44V13.5Q44 12 45.5 12H50.5Q52 12 52 13.5V26Q52 28 50 28H48L44 44H50Q52 44 52 46V50.5Q52 52 50.5 52H40V38A8 8 0 0 0 24 38V52H13.5Q12 52 12 50.5V46Q12 44 14 44H20L16 28H14Q12 28 12 26V13.5Q12 12 13.5 12Z"></path>
+              </svg>
+              <span class="gw-logo__name">GRAI</span>
+            </span>
+            <h1 class="gw-page-header__title">Local Console</h1>
+            <span class="gw-badge gw-badge--neutral" id="daemon-status-badge">Connecting…</span>
+          </div>
+          <p class="gw-page-header__description" id="console-subtitle">GateRook AI Development Kit — connections, approvals, hash-chained audit log, and client grants.</p>
+        </div>
+
+        <div class="gw-page-header__actions grai-theme-controls">
+          <button class="gw-btn gw-btn--ghost gw-btn--sm" id="theme-toggle-button" type="button" aria-pressed="false">Dark mode</button>
+          <button class="gw-btn gw-btn--ghost gw-btn--sm" id="contrast-toggle-button" type="button" aria-pressed="false">High contrast</button>
+          <button class="gw-btn gw-btn--secondary gw-btn--sm" id="refresh-all-button" type="button">Refresh</button>
+        </div>
+      </div>
+
+      <div class="gw-alert gw-alert--danger" id="console-error" role="alert" hidden>
+        <div class="gw-alert__content">
+          <p class="gw-alert__body" id="console-error-message"></p>
+        </div>
+      </div>
+
+      <nav class="gw-tabs" aria-label="Console sections">
+        <div class="gw-tabs__list" role="tablist">
+          <button class="gw-tabs__tab" id="tab-connections" role="tab" type="button" aria-selected="true" aria-controls="panel-connections">
+            Connections <span class="gw-tabs__count" id="count-connections">0</span>
+          </button>
+          <button class="gw-tabs__tab" id="tab-approvals" role="tab" type="button" aria-selected="false" aria-controls="panel-approvals">
+            Approvals &amp; Requests <span class="gw-tabs__count" id="count-approvals">0</span>
+          </button>
+          <button class="gw-tabs__tab" id="tab-activity" role="tab" type="button" aria-selected="false" aria-controls="panel-activity">
+            Activity / Audit <span class="gw-tabs__count" id="count-activity">0</span>
+          </button>
+          <button class="gw-tabs__tab" id="tab-clients" role="tab" type="button" aria-selected="false" aria-controls="panel-clients">
+            Clients &amp; Grants <span class="gw-tabs__count" id="count-clients">0</span>
+          </button>
+          <button class="gw-tabs__tab" id="tab-setup" role="tab" type="button" aria-selected="false" aria-controls="panel-setup">
+            Setup / Status
+          </button>
+        </div>
+      </nav>
+    </header>
+
+    <main class="gw-stack">
+      <!-- Tab 1: Connections -->
+      <section class="gw-tabs__panel gw-stack" id="panel-connections" role="tabpanel" aria-labelledby="tab-connections">
+        <div class="grai-row grai-row--between">
+          <h2 class="grai-section-title">Configured connections</h2>
+          <button class="gw-btn gw-btn--primary gw-btn--sm" id="add-connection-button" type="button">Add connection</button>
+        </div>
+        <div class="gw-card gw-card--flush">
+          <div class="gw-card__body">
+            <div class="gw-table-wrap" id="connections-table-wrap" hidden>
+              <table class="gw-table">
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Type</th>
+                    <th>Environment</th>
+                    <th>Target</th>
+                    <th>Health</th>
+                    <th>Credentials</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="connections-tbody"></tbody>
+              </table>
+            </div>
+            <div class="gw-empty gw-empty--compact" id="connections-empty">
+              <p class="gw-empty__title">No connections yet</p>
+              <p class="gw-empty__text">Add any of 53 connector types or 71 compatible services without putting credentials into chat.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 2: Approvals & Requests -->
+      <section class="gw-tabs__panel gw-stack" id="panel-approvals" role="tabpanel" aria-labelledby="tab-approvals" hidden>
+        <div class="grai-row grai-row--between">
+          <h2 class="grai-section-title">Pending approvals &amp; change requests</h2>
+          <span class="grai-muted">Direct approval with SHA-256 verification and invisible/confusable inspection.</span>
+        </div>
+        <div class="gw-stack" id="approvals-list"></div>
+        <div class="gw-empty gw-empty--compact" id="approvals-empty">
+          <p class="gw-empty__title">No pending approvals</p>
+          <p class="gw-empty__text">Mutation calls and change requests appear here with their exact action and SHA-256 digest.</p>
+        </div>
+      </section>
+
+      <!-- Tab 3: Activity / Audit -->
+      <section class="gw-tabs__panel gw-stack" id="panel-activity" role="tabpanel" aria-labelledby="tab-activity" hidden>
+        <div class="grai-row grai-row--between">
+          <div class="grai-row">
+            <h2 class="grai-section-title">Audit trail</h2>
+            <span class="gw-badge gw-badge--neutral" id="audit-chain-badge">Chain not verified</span>
+          </div>
+          <div class="grai-row">
+            <input class="gw-input gw-input--sm" id="audit-filter" type="search" placeholder="Filter tool, connection, client…">
+            <button class="gw-btn gw-btn--secondary gw-btn--sm" id="verify-chain-button" type="button">Verify hash chain</button>
+          </div>
+        </div>
+        <div class="gw-card gw-card--flush">
+          <div class="gw-card__body">
+            <div class="gw-table-wrap" id="activity-table-wrap" hidden>
+              <table class="gw-table">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Tool / Event</th>
+                    <th>Connection</th>
+                    <th>Client</th>
+                    <th>Outcome</th>
+                    <th>Chain Hash</th>
+                  </tr>
+                </thead>
+                <tbody id="activity-tbody"></tbody>
+              </table>
+            </div>
+            <div class="gw-empty gw-empty--compact" id="activity-empty">
+              <p class="gw-empty__title">No activity recorded yet</p>
+              <p class="gw-empty__text">Every tool call, approval decision, and policy change is appended to the tamper-evident hash chain.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 4: Clients & Grants -->
+      <section class="gw-tabs__panel gw-stack" id="panel-clients" role="tabpanel" aria-labelledby="tab-clients" hidden>
+        <div class="grai-row grai-row--between">
+          <h2 class="grai-section-title">Connected AI hosts &amp; grants</h2>
+          <span class="grai-muted">Revoking a grant immediately terminates that client's access.</span>
+        </div>
+        <div class="gw-card gw-card--flush">
+          <div class="gw-card__body">
+            <div class="gw-table-wrap" id="clients-table-wrap" hidden>
+              <table class="gw-table">
+                <thead>
+                  <tr>
+                    <th>Client</th>
+                    <th>Endpoint</th>
+                    <th>Status</th>
+                    <th>Last seen</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="clients-tbody"></tbody>
+              </table>
+            </div>
+            <div class="gw-empty gw-empty--compact" id="clients-empty">
+              <p class="gw-empty__title">No client grants yet</p>
+              <p class="gw-empty__text">Connect Codex, Claude Code, Claude Desktop, or Cursor to create a grant automatically.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 5: Setup / Status -->
+      <section class="gw-tabs__panel gw-stack" id="panel-setup" role="tabpanel" aria-labelledby="tab-setup" hidden>
+        <div class="grai-console-grid">
+          <div class="gw-card">
+            <header class="gw-card__header">
+              <h2 class="gw-card__title">Daemon status</h2>
+            </header>
+            <div class="gw-card__body">
+              <dl class="gw-kv gw-kv--dense" id="status-kv">
+                <div class="gw-kv__row"><dt class="gw-kv__key">State</dt><dd class="gw-kv__value" id="status-state">Unknown</dd></div>
+                <div class="gw-kv__row"><dt class="gw-kv__key">Version</dt><dd class="gw-kv__value gw-mono" id="status-version">—</dd></div>
+                <div class="gw-kv__row"><dt class="gw-kv__key">Socket</dt><dd class="gw-kv__value gw-mono" id="status-socket">~/.grai/run/daemon.sock</dd></div>
+                <div class="gw-kv__row"><dt class="gw-kv__key">Vault key</dt><dd class="gw-kv__value" id="status-vault">Local key file active (no unlock prompt)</dd></div>
+                <div class="gw-kv__row"><dt class="gw-kv__key">JVM connector host</dt><dd class="gw-kv__value" id="status-jvm">Idle (starts on first connector call)</dd></div>
+              </dl>
+            </div>
+          </div>
+
+          <div class="gw-card">
+            <header class="gw-card__header">
+              <h2 class="gw-card__title">Connect AI hosts</h2>
+            </header>
+            <div class="gw-card__body gw-stack gw-stack--sm">
+              <p class="grai-muted">All hosts share one local GRAI daemon over a 0600 Unix socket.</p>
+              <div class="gw-stack gw-stack--sm">
+                <span class="gw-text-small">Codex</span>
+                <div class="grai-command-box"><code>codex plugin marketplace add gaterook/grai &amp;&amp; codex plugin add grai@gaterook</code></div>
+              </div>
+              <div class="gw-stack gw-stack--sm">
+                <span class="gw-text-small">Claude Code</span>
+                <div class="grai-command-box"><code>claude plugin install grai --marketplace gaterook/grai</code></div>
+              </div>
+              <div class="gw-stack gw-stack--sm">
+                <span class="gw-text-small">Claude Desktop (.mcpb)</span>
+                <div class="grai-command-box"><code>grai clients connect claude-desktop</code></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+  {{BOOTSTRAP_TAG}}
+  <script type="module">{{APP_JS}}</script>
+</body>
+</html>

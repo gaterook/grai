@@ -1,0 +1,1285 @@
+import {
+  createTransport,
+  encryptSecretEnvelope,
+  isNonEmptyString,
+  isRecord,
+} from './transport.js';
+
+// ── Complete 53 Base Connector Types + 71 Compatible Service Cards (124 total) ──
+
+const PG = 'PostgreSQL-compatible';
+const MYSQL = 'MySQL-compatible';
+const MSSQL = 'SQL Server-compatible';
+const ORACLE = 'Oracle-compatible';
+const MONGO = 'MongoDB-compatible';
+const REDIS = 'Redis-compatible';
+const CQL = 'Cassandra-compatible';
+const PROM = 'Prometheus-compatible';
+
+export const CONNECTOR_CATEGORIES = Object.freeze([
+  'SQL databases',
+  'NoSQL databases',
+  'Data warehouses',
+  'Vector databases',
+  'Search engines',
+  'Metrics and time series',
+  'Logs',
+  'Remote access',
+  'Kubernetes',
+  'Cloud',
+  'HTTP and APIs',
+  PG,
+  MYSQL,
+  MSSQL,
+  ORACLE,
+  MONGO,
+  REDIS,
+  CQL,
+  PROM,
+]);
+
+export const BUILTIN_CONNECTOR_TYPES = Object.freeze([
+  // SQL databases (9)
+  { type: 'postgres', name: 'PostgreSQL', category: 'SQL databases', aliases: 'postgresql pg psql sql', description: 'PostgreSQL relational database with SQL classification and approval gating.' },
+  { type: 'mysql', name: 'MySQL', category: 'SQL databases', aliases: 'sql', description: 'MySQL relational database over JDBC/TLS.' },
+  { type: 'sqlite', name: 'SQLite', category: 'SQL databases', aliases: 'file sql', description: 'Local SQLite database file.' },
+  { type: 'oracle', name: 'Oracle Database', category: 'SQL databases', aliases: 'plsql sql', description: 'Oracle Database over JDBC.' },
+  { type: 'sqlserver', name: 'SQL Server', category: 'SQL databases', aliases: 'mssql microsoft t-sql sql', description: 'Microsoft SQL Server database.' },
+  { type: 'spanner', name: 'Google Cloud Spanner', category: 'SQL databases', aliases: 'google gcp cloud googlesql distributed sql', description: 'Google Cloud Spanner distributed SQL database.' },
+  { type: 'duckdb', name: 'DuckDB', category: 'SQL databases', aliases: 'parquet csv file olap sql', description: 'Embedded analytical SQL database and Parquet/CSV reader.' },
+  { type: 'h2', name: 'H2 Database', category: 'SQL databases', aliases: 'h2database java jdbc sql', description: 'H2 embedded or server SQL database.' },
+  { type: 'msaccess', name: 'Microsoft Access', category: 'SQL databases', aliases: 'access accdb mdb microsoft jet ace file sql', description: 'Microsoft Access .accdb/.mdb database file.' },
+
+  // NoSQL databases (8)
+  { type: 'mongodb', name: 'MongoDB', category: 'NoSQL databases', aliases: 'mongo document nosql', description: 'MongoDB document database.' },
+  { type: 'redis', name: 'Redis', category: 'NoSQL databases', aliases: 'cache key-value resp nosql', description: 'Redis in-memory key-value store.' },
+  { type: 'dynamodb', name: 'Amazon DynamoDB', category: 'NoSQL databases', aliases: 'aws amazon key-value document partiql nosql', description: 'AWS DynamoDB managed NoSQL tables.' },
+  { type: 'firestore', name: 'Cloud Firestore', category: 'NoSQL databases', aliases: 'firebase google gcp document nosql', description: 'Google Cloud Firestore document collections.' },
+  { type: 'firebase-rtdb', name: 'Firebase Realtime Database', category: 'NoSQL databases', aliases: 'firebase realtime google gcp nosql', description: 'Firebase Realtime JSON database.' },
+  { type: 'cosmosdb', name: 'Azure Cosmos DB', category: 'NoSQL databases', aliases: 'azure microsoft cosmos document nosql', description: 'Azure Cosmos DB NoSQL API.' },
+  { type: 'cassandra', name: 'Apache Cassandra', category: 'NoSQL databases', aliases: 'cql wide-column nosql', description: 'Apache Cassandra wide-column database via CQL.' },
+  { type: 'neo4j', name: 'Neo4j', category: 'NoSQL databases', aliases: 'graph cypher nosql', description: 'Neo4j property graph database via Cypher.' },
+
+  // Data warehouses (7)
+  { type: 'bigquery', name: 'Google BigQuery', category: 'Data warehouses', aliases: 'google gcp warehouse analytics sql', description: 'Google Cloud BigQuery serverless data warehouse.' },
+  { type: 'snowflake', name: 'Snowflake', category: 'Data warehouses', aliases: 'warehouse analytics sql', description: 'Snowflake cloud data warehouse.' },
+  { type: 'redshift', name: 'Amazon Redshift', category: 'Data warehouses', aliases: 'aws amazon warehouse sql', description: 'Amazon Redshift data warehouse.' },
+  { type: 'databricks', name: 'Databricks', category: 'Data warehouses', aliases: 'spark lakehouse unity catalog warehouse sql', description: 'Databricks SQL warehouses and Unity Catalog.' },
+  { type: 'trino', name: 'Trino', category: 'Data warehouses', aliases: 'presto lakehouse sql', description: 'Trino distributed SQL query engine.' },
+  { type: 'athena', name: 'Amazon Athena', category: 'Data warehouses', aliases: 'aws amazon s3 glue sql', description: 'Amazon Athena serverless SQL over S3.' },
+  { type: 'clickhouse', name: 'ClickHouse', category: 'Data warehouses', aliases: 'olap analytics sql', description: 'ClickHouse columnar analytical database.' },
+
+  // Vector databases (5)
+  { type: 'pinecone', name: 'Pinecone', category: 'Vector databases', aliases: 'vector embeddings semantic similarity rag', description: 'Pinecone managed vector index.' },
+  { type: 'qdrant', name: 'Qdrant', category: 'Vector databases', aliases: 'vector embeddings semantic similarity rag', description: 'Qdrant vector search engine.' },
+  { type: 'milvus', name: 'Milvus', category: 'Vector databases', aliases: 'vector embeddings semantic similarity rag', description: 'Milvus cloud-native vector database.' },
+  { type: 'weaviate', name: 'Weaviate', category: 'Vector databases', aliases: 'vector embeddings semantic similarity hybrid graphql rag', description: 'Weaviate vector and hybrid search database.' },
+  { type: 'chroma', name: 'Chroma', category: 'Vector databases', aliases: 'chromadb vector embeddings semantic similarity rag', description: 'Chroma AI-native embedding database.' },
+
+  // Search engines (6)
+  { type: 'opensearch', name: 'OpenSearch', category: 'Search engines', aliases: 'search lucene logs', description: 'OpenSearch search and analytics cluster.' },
+  { type: 'elasticsearch', name: 'Elasticsearch', category: 'Search engines', aliases: 'elastic search lucene', description: 'Elasticsearch search and analytics cluster.' },
+  { type: 'algolia', name: 'Algolia', category: 'Search engines', aliases: 'search full-text instant facets', description: 'Algolia hosted search indices.' },
+  { type: 'meilisearch', name: 'Meilisearch', category: 'Search engines', aliases: 'meili search full-text facets', description: 'Meilisearch fast full-text search engine.' },
+  { type: 'typesense', name: 'Typesense', category: 'Search engines', aliases: 'search full-text typo facets', description: 'Typesense typo-tolerant search engine.' },
+  { type: 'azure-ai-search', name: 'Azure AI Search', category: 'Search engines', aliases: 'azure microsoft cognitive search full-text vector rag', description: 'Azure AI Search hybrid and vector indices.' },
+
+  // Metrics and time series (3)
+  { type: 'prometheus', name: 'Prometheus', category: 'Metrics and time series', aliases: 'promql metrics monitoring', description: 'Prometheus HTTP query API and PromQL.' },
+  { type: 'alertmanager', name: 'Alertmanager', category: 'Metrics and time series', aliases: 'prometheus alerts alerting silences on-call', description: 'Prometheus Alertmanager alerts and silences.' },
+  { type: 'influxdb', name: 'InfluxDB', category: 'Metrics and time series', aliases: 'influx influxql flux time series metrics', description: 'InfluxDB time-series database.' },
+
+  // Logs (5)
+  { type: 'logs', name: 'Log files', category: 'Logs', aliases: 'local files tail grep', description: 'Local structured and plain-text log files.' },
+  { type: 'gcp-logging', name: 'Google Cloud Logging', category: 'Logs', aliases: 'google cloud logging gke stackdriver', description: 'Google Cloud Logging queries.' },
+  { type: 'loki', name: 'Grafana Loki', category: 'Logs', aliases: 'grafana logql logs', description: 'Grafana Loki log aggregation via LogQL.' },
+  { type: 'cloudwatch', name: 'Amazon CloudWatch Logs', category: 'Logs', aliases: 'aws amazon logs insights', description: 'AWS CloudWatch Log Groups and Logs Insights.' },
+  { type: 'azure-monitor', name: 'Azure Monitor Logs', category: 'Logs', aliases: 'microsoft log analytics kql', description: 'Azure Monitor Log Analytics via KQL.' },
+
+  // Remote access (2)
+  { type: 'ssh', name: 'SSH', category: 'Remote access', aliases: 'shell terminal server runbook', description: 'Remote host access over SSH with command classification and approvals.' },
+  { type: 'ssh-logs', name: 'SSH Logs', category: 'Remote access', aliases: 'log files server ssh', description: 'Read-only remote log files over SSH.' },
+
+  // Kubernetes (1)
+  { type: 'kubernetes', name: 'Kubernetes', category: 'Kubernetes', aliases: 'k8s cluster pods kubectl', description: 'Kubernetes cluster inspection, logs, and approval-gated mutations.' },
+
+  // Cloud (5)
+  { type: 'aws', name: 'Amazon Web Services', category: 'Cloud', aliases: 'amazon web services cloud iam ec2', description: 'AWS API connector across services.' },
+  { type: 'gcp', name: 'Google Cloud', category: 'Cloud', aliases: 'google cloud platform gcp', description: 'Google Cloud Platform API connector.' },
+  { type: 'azure', name: 'Microsoft Azure', category: 'Cloud', aliases: 'microsoft arm cloud', description: 'Microsoft Azure Resource Manager connector.' },
+  { type: 'cloudflare', name: 'Cloudflare', category: 'Cloud', aliases: 'workers dns zones cdn r2 d1 kv', description: 'Cloudflare Zones, DNS, Workers, R2, D1, and KV.' },
+  { type: 's3', name: 'S3 Object Storage', category: 'Cloud', aliases: 'aws amazon bucket object storage files r2 minio spaces backblaze b2', description: 'Amazon S3 and S3-compatible object storage buckets.' },
+
+  // HTTP and APIs (2)
+  { type: 'http', name: 'HTTP / REST API', category: 'HTTP and APIs', aliases: 'rest api openapi webhook graphql', description: 'Generic HTTP/REST API with host allowlists and OpenAPI templates.' },
+  { type: 'mcp-server', name: 'External MCP Server', category: 'HTTP and APIs', aliases: 'model context protocol stdio sse streamable http', description: 'Federated stdio or Streamable HTTP MCP server with pinned tool schemas.' },
+]);
+
+const verifyFull = port => ({ connection: { ...(port ? { port } : {}), sslMode: 'verify-full' } });
+const tls = (extra = {}) => ({ connection: { tls: true, ...extra } });
+
+export const COMPATIBLE_SERVICES = Object.freeze([
+  // PostgreSQL-compatible (12)
+  { id: 'supabase', type: 'postgres', group: PG, name: 'Supabase', preset: verifyFull(), description: 'Supabase Postgres. Use the direct connection or session pooler over verified TLS.' },
+  { id: 'neon', type: 'postgres', group: PG, name: 'Neon', preset: verifyFull(), description: 'Neon serverless Postgres over verified TLS. Use the direct host.' },
+  { id: 'aws-rds', type: 'postgres', group: PG, name: 'Amazon Aurora and RDS for PostgreSQL', search: 'aws amazon aurora rds', description: 'With a database user and password. Paste the Amazon RDS CA bundle for full verification.' },
+  { id: 'cloud-sql', type: 'postgres', group: PG, name: 'Cloud SQL for PostgreSQL', search: 'google gcp', description: 'Instance IP with server CA certificate, or Cloud SQL Auth Proxy on this computer.' },
+  { id: 'alloydb', type: 'postgres', group: PG, name: 'AlloyDB for PostgreSQL', search: 'google gcp', description: 'Instance IP with cluster CA certificate, or AlloyDB Auth Proxy on this computer.' },
+  { id: 'azure', type: 'postgres', group: PG, name: 'Azure Database for PostgreSQL', preset: verifyFull(), search: 'microsoft flexible server', description: 'Flexible server with a database user and password over verified TLS.' },
+  { id: 'timescale', type: 'postgres', group: PG, name: 'TimescaleDB', search: 'tiger data cloud time series', description: 'TimescaleDB and Tiger Cloud: hypertables read as tables and continuous aggregates as views.' },
+  { id: 'postgis', type: 'postgres', group: PG, name: 'PostGIS', search: 'spatial geometry geography gis', preset: { advanced: { allowedFunctions: ['st_asgeojson', 'st_astext', 'st_area', 'st_contains', 'st_distance', 'st_dwithin', 'st_intersects', 'st_length', 'st_srid', 'st_within', 'st_x', 'st_y'] } }, description: 'PostgreSQL with PostGIS spatial read-only functions pre-allowed under Advanced.' },
+  { id: 'cockroachdb', type: 'postgres', group: PG, name: 'CockroachDB', preset: verifyFull(26257), search: 'cockroach labs', description: 'Port 26257 with the cluster CA certificate.' },
+  { id: 'yugabytedb', type: 'postgres', group: PG, name: 'YugabyteDB', preset: { connection: { port: 5433 } }, search: 'ysql yugabyte aeon', description: 'YugabyteDB YSQL API, on port 5433 by default.' },
+  { id: 'edb', type: 'postgres', group: PG, name: 'EDB Postgres', search: 'enterprisedb advanced server biganimal', description: 'EDB Postgres Advanced Server and EDB Postgres AI.' },
+  { id: 'greenplum', type: 'postgres', group: PG, name: 'Greenplum', search: 'mpp warehouse', description: 'Greenplum PostgreSQL interface.' },
+
+  // MySQL-compatible (13)
+  { id: 'mariadb', type: 'mysql', group: MYSQL, name: 'MariaDB', search: 'skysql', description: 'MariaDB Server and MariaDB Cloud through the MySQL connector.' },
+  { id: 'aws-rds', type: 'mysql', group: MYSQL, name: 'Amazon Aurora and RDS for MySQL', search: 'aws amazon aurora rds', description: 'With a database user and password. Paste the Amazon RDS CA bundle for full verification.' },
+  { id: 'cloud-sql', type: 'mysql', group: MYSQL, name: 'Cloud SQL for MySQL', search: 'google gcp', description: 'Instance IP with server CA certificate, or Cloud SQL Auth Proxy on this computer.' },
+  { id: 'azure', type: 'mysql', group: MYSQL, name: 'Azure Database for MySQL', search: 'microsoft flexible server', preset: verifyFull(), description: 'Flexible server with a database user and password over verified TLS.' },
+  { id: 'planetscale', type: 'mysql', group: MYSQL, name: 'PlanetScale', preset: verifyFull(), search: 'vitess', description: 'PlanetScale MySQL endpoint over verified TLS with branch credentials.' },
+  { id: 'vitess', type: 'mysql', group: MYSQL, name: 'Vitess', search: 'vtgate', description: 'Vitess through vtgate MySQL port.' },
+  { id: 'tidb', type: 'mysql', group: MYSQL, name: 'TiDB', preset: { connection: { port: 4000 } }, search: 'pingcap tidb cloud', description: 'TiDB and TiDB Cloud, on port 4000 by default.' },
+  { id: 'singlestore', type: 'mysql', group: MYSQL, name: 'SingleStore', search: 'memsql helios', description: 'SingleStore Helios and self-managed SingleStore through the MySQL protocol.' },
+  { id: 'percona', type: 'mysql', group: MYSQL, name: 'Percona Server for MySQL', description: 'Percona Server for MySQL and Percona XtraDB Cluster.' },
+  { id: 'oceanbase', type: 'mysql', group: MYSQL, name: 'OceanBase', preset: { connection: { port: 2881 } }, description: 'OceanBase in MySQL mode, on port 2881 by default.' },
+  { id: 'polardb', type: 'mysql', group: MYSQL, name: 'PolarDB for MySQL', search: 'alibaba cloud', description: 'Alibaba Cloud PolarDB for MySQL.' },
+  { id: 'starrocks', type: 'mysql', group: MYSQL, name: 'StarRocks', preset: { connection: { port: 9030 } }, search: 'celerdata', description: 'StarRocks through the frontend MySQL port, 9030 by default.' },
+  { id: 'doris', type: 'mysql', group: MYSQL, name: 'Apache Doris', preset: { connection: { port: 9030 } }, search: 'velodb selectdb', description: 'Apache Doris through the frontend MySQL port, 9030 by default.' },
+
+  // SQL Server & Oracle-compatible (3 + 2)
+  { id: 'azure-sql', type: 'sqlserver', group: MSSQL, name: 'Azure SQL Database', search: 'microsoft mssql', description: 'With SQL authentication over verified TLS.' },
+  { id: 'azure-sql-mi', type: 'sqlserver', group: MSSQL, name: 'Azure SQL Managed Instance', search: 'microsoft mssql', description: 'With SQL authentication over verified TLS.' },
+  { id: 'aws-rds', type: 'sqlserver', group: MSSQL, name: 'Amazon RDS for SQL Server', search: 'aws amazon mssql', description: 'With SQL authentication and optional RDS CA bundle.' },
+  { id: 'aws-rds', type: 'oracle', group: ORACLE, name: 'Amazon RDS for Oracle', search: 'aws amazon', description: 'With database user and password and optional RDS CA bundle.' },
+  { id: 'autonomous', type: 'oracle', group: ORACLE, name: 'Oracle Autonomous Database', search: 'adb atp adw oci', preset: { connection: { port: 1522, sslMode: 'verify-full' } }, description: 'Over TLS without a wallet on port 1522.' },
+
+  // MongoDB-compatible (6)
+  { id: 'atlas', type: 'mongodb', group: MONGO, name: 'MongoDB Atlas', preset: tls({ mode: 'uri' }), description: 'With the cluster mongodb+srv:// connection string and database user.' },
+  { id: 'documentdb', type: 'mongodb', group: MONGO, name: 'Amazon DocumentDB', preset: tls(), search: 'aws amazon', description: 'Over TLS with the Amazon RDS CA bundle.' },
+  { id: 'cosmosdb', type: 'mongodb', group: MONGO, name: 'Azure Cosmos DB for MongoDB', preset: tls(), search: 'microsoft ru vcore', description: 'RU and vCore accounts over TLS.' },
+  { id: 'ferretdb', type: 'mongodb', group: MONGO, name: 'FerretDB', description: 'FerretDB MongoDB API on PostgreSQL.' },
+  { id: 'percona', type: 'mongodb', group: MONGO, name: 'Percona Server for MongoDB', description: 'Percona Server for MongoDB.' },
+  { id: 'firestore', type: 'mongodb', group: MONGO, name: 'Firestore with MongoDB compatibility', preset: tls({ mode: 'uri' }), search: 'google gcp firebase', description: 'Firestore MongoDB-compatible endpoint and credentials.' },
+
+  // Redis-compatible (8)
+  { id: 'valkey', type: 'redis', group: REDIS, name: 'Valkey', description: 'Valkey through the Redis connector.' },
+  { id: 'elasticache', type: 'redis', group: REDIS, name: 'Amazon ElastiCache and MemoryDB', preset: tls(), search: 'aws amazon memorydb', description: 'In-transit encryption with AUTH token or ACL user.' },
+  { id: 'memorystore', type: 'redis', group: REDIS, name: 'Memorystore for Redis and Valkey', preset: tls(), search: 'google gcp', description: 'In-transit encryption with instance CA certificate.' },
+  { id: 'azure', type: 'redis', group: REDIS, name: 'Azure Cache for Redis', preset: tls({ port: 6380 }), search: 'microsoft azure managed redis', description: 'Over TLS with access key on port 6380 (or 10000 for Azure Managed Redis).' },
+  { id: 'upstash', type: 'redis', group: REDIS, name: 'Upstash', preset: { connection: { tls: true }, credentials: { user: 'default' } }, description: 'Over TLS with the default user and password.' },
+  { id: 'dragonfly', type: 'redis', group: REDIS, name: 'Dragonfly', search: 'dragonflydb', description: 'Dragonfly Redis-compatible API.' },
+  { id: 'keydb', type: 'redis', group: REDIS, name: 'KeyDB', description: 'KeyDB Redis-compatible API.' },
+  { id: 'garnet', type: 'redis', group: REDIS, name: 'Garnet', search: 'microsoft', description: 'Microsoft Garnet RESP API.' },
+
+  // Cassandra-compatible (3)
+  { id: 'scylladb', type: 'cassandra', group: CQL, name: 'ScyllaDB', search: 'scylla cloud', description: 'ScyllaDB and ScyllaDB Cloud through CQL.' },
+  { id: 'keyspaces', type: 'cassandra', group: CQL, name: 'Amazon Keyspaces', preset: { tls: true }, search: 'aws amazon', description: 'Over TLS on port 9142 with service-specific credentials.' },
+  { id: 'azure', type: 'cassandra', group: CQL, name: 'Azure Managed Instance for Apache Cassandra', preset: { tls: true }, search: 'microsoft', description: 'Over TLS with database user and password.' },
+
+  // Prometheus-compatible (5)
+  { id: 'thanos', type: 'prometheus', group: PROM, name: 'Thanos', description: 'Thanos Query Prometheus API.' },
+  { id: 'mimir', type: 'prometheus', group: PROM, name: 'Grafana Mimir', description: 'Grafana Mimir Prometheus API (set tenant when multi-tenant).' },
+  { id: 'cortex', type: 'prometheus', group: PROM, name: 'Cortex', description: 'Cortex Prometheus API (set tenant when multi-tenant).' },
+  { id: 'victoriametrics', type: 'prometheus', group: PROM, name: 'VictoriaMetrics', search: 'vmselect', description: 'VictoriaMetrics Prometheus API.' },
+  { id: 'grafana-cloud', type: 'prometheus', group: PROM, name: 'Grafana Cloud Metrics', preset: { auth: { mode: 'basic' } }, description: 'With stack instance ID and access policy token.' },
+
+  // Next to base type (19)
+  { id: 'pocketbase', type: 'sqlite', name: 'PocketBase', search: 'pb_data backend', description: 'Choose pb_data/data.db in the PocketBase folder.' },
+  { id: 'starburst', type: 'trino', name: 'Starburst', search: 'galaxy enterprise', description: 'Starburst Galaxy and Starburst Enterprise through Trino.' },
+  { id: 'azure', type: 'databricks', name: 'Azure Databricks', search: 'microsoft', description: 'Azure Databricks workspaces and SQL warehouses.' },
+  { id: 'aws', type: 'opensearch', name: 'Amazon OpenSearch Service', search: 'aws amazon', description: 'With fine-grained access control and internal user/password.' },
+  { id: 'cloud', type: 'elasticsearch', name: 'Elastic Cloud', search: 'elastic', description: 'Elastic Cloud deployments and serverless projects with API key.' },
+  { id: 'aura', type: 'neo4j', name: 'Neo4j AuraDB', description: 'With neo4j+s:// URI and instance credentials.' },
+  { id: 'cloud', type: 'influxdb', name: 'InfluxDB Cloud', description: 'InfluxDB Cloud with an API token.' },
+  { id: 'zilliz', type: 'milvus', name: 'Zilliz Cloud', search: 'managed serverless dedicated', preset: { auth: { method: 'token' } }, description: 'Zilliz Cloud managed Milvus endpoint and API key.' },
+  { id: 'cloud', type: 'qdrant', name: 'Qdrant Cloud', search: 'managed', preset: { auth: { method: 'apiKey' } }, description: 'Cluster URL on port 6333 with API key.' },
+  { id: 'cloud', type: 'weaviate', name: 'Weaviate Cloud', search: 'managed serverless wcd', preset: { auth: { method: 'apiKey' } }, description: 'Cluster REST endpoint and API key.' },
+  { id: 'cloud', type: 'chroma', name: 'Chroma Cloud', search: 'managed trychroma', preset: { url: 'https://api.trychroma.com', auth: { method: 'token' } }, description: 'API key, tenant ID, and database name.' },
+  { id: 'cloud', type: 'meilisearch', name: 'Meilisearch Cloud', search: 'managed', preset: { auth: { method: 'apiKey' } }, description: 'Project URL and search/admin key.' },
+  { id: 'cloud', type: 'typesense', name: 'Typesense Cloud', search: 'managed', description: 'Load-balanced cluster endpoint and API key.' },
+  { id: 'grafana-cloud', type: 'loki', name: 'Grafana Cloud Logs', description: 'Stack user ID and access policy token.' },
+  { id: 'eks', type: 'kubernetes', name: 'Amazon EKS', search: 'aws amazon', description: 'Cluster from kubeconfig with AWS CLI authentication.' },
+  { id: 'gke', type: 'kubernetes', name: 'Google Kubernetes Engine', search: 'google gcp gke', description: 'Cluster from kubeconfig with gke-gcloud-auth-plugin.' },
+  { id: 'aks', type: 'kubernetes', name: 'Azure Kubernetes Service', search: 'microsoft aks', description: 'Cluster from kubeconfig with kubelogin.' },
+  { id: 'openshift', type: 'kubernetes', name: 'Red Hat OpenShift', search: 'okd', description: 'OpenShift cluster from kubeconfig or service account token.' },
+  { id: 'k3s', type: 'kubernetes', name: 'k3s', search: 'rancher k3d', description: 'k3s cluster from kubeconfig.' },
+]);
+
+const BASE_BY_TYPE = new Map(BUILTIN_CONNECTOR_TYPES.map(c => [c.type, c]));
+
+/**
+ * Build the full 124-card grouped catalog (53 base types + 71 compatible service cards),
+ * optionally merging live base connector metadata from the GRAI daemon.
+ */
+export function buildConnectorCatalog(daemonBaseCards = null) {
+  const baseList = Array.isArray(daemonBaseCards) && daemonBaseCards.length > 0
+    ? daemonBaseCards
+    : BUILTIN_CONNECTOR_TYPES;
+
+  const byCategory = new Map(CONNECTOR_CATEGORIES.map(name => [name, []]));
+  const addCard = (category, card) => {
+    const list = byCategory.get(category) ?? [];
+    if (!byCategory.has(category)) byCategory.set(category, list);
+    list.push(card);
+  };
+
+  for (const raw of baseList) {
+    const fallback = BASE_BY_TYPE.get(raw.type);
+    const category = raw.category || fallback?.category || 'Other';
+    const baseCard = {
+      type: raw.type,
+      variant: null,
+      name: raw.name || fallback?.name || raw.type,
+      category,
+      description: raw.description || fallback?.description || '',
+      aliases: raw.aliases || fallback?.aliases || '',
+      compatibleWith: null,
+      presetConfig: raw.presetConfig ?? null,
+      tools: raw.tools ?? null,
+      available: raw.available !== false,
+    };
+    addCard(category, baseCard);
+
+    for (const svc of COMPATIBLE_SERVICES) {
+      if (svc.type !== baseCard.type) continue;
+      const targetCategory = svc.group || category;
+      addCard(targetCategory, {
+        type: baseCard.type,
+        variant: svc.id,
+        name: svc.name,
+        category: targetCategory,
+        description: svc.description,
+        aliases: [svc.search || '', baseCard.aliases, baseCard.name, baseCard.category].filter(Boolean).join(' '),
+        compatibleWith: baseCard.name,
+        presetConfig: svc.preset ?? null,
+        tools: baseCard.tools,
+        available: baseCard.available,
+      });
+    }
+  }
+
+  return [...byCategory.entries()]
+    .filter(([, cards]) => cards.length > 0)
+    .map(([name, cards]) => ({ name, cards }));
+}
+
+function tokenize(text) {
+  return String(text || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+}
+
+export function filterCatalog(groups, query, category = 'ALL') {
+  const wanted = tokenize(query);
+  const out = [];
+  for (const g of groups) {
+    if (category && category !== 'ALL' && g.name !== category) continue;
+    const cards = !wanted.length
+      ? g.cards
+      : g.cards.filter(card => {
+        const words = tokenize([card.name, card.type, card.variant, card.compatibleWith, card.aliases, g.name].join(' '));
+        return wanted.every(w => words.some(word => word.startsWith(w)));
+      });
+    if (cards.length) out.push({ name: g.name, cards });
+  }
+  return out;
+}
+
+// ── Built-in Fallback JSON Schemas (used before/without daemon schema fetch) ──
+
+function sqlSchema(defaultPort, defaultUser) {
+  return {
+    type: 'object',
+    properties: {
+      connection: {
+        type: 'object',
+        title: 'Connection',
+        required: ['host', 'port', 'database'],
+        properties: {
+          host: { type: 'string', title: 'Host', default: '127.0.0.1' },
+          port: { type: 'integer', title: 'Port', default: defaultPort },
+          database: { type: 'string', title: 'Database' },
+          sslMode: {
+            type: 'string',
+            title: 'TLS mode',
+            enum: ['disable', 'require', 'verify-ca', 'verify-full'],
+            default: 'require',
+            'x-env-default': { prod: 'verify-full' },
+          },
+          caCert: { type: 'string', title: 'CA Certificate (PEM)', 'x-widget': 'textarea', 'x-advanced': true },
+        },
+      },
+      credentials: {
+        type: 'object',
+        title: 'Credentials',
+        properties: {
+          user: { type: 'string', title: 'Username', default: defaultUser },
+          password: { type: 'string', title: 'Password', format: 'password', 'x-secret': true },
+        },
+      },
+      advanced: {
+        type: 'object',
+        title: 'Advanced',
+        'x-advanced': true,
+        properties: {
+          readOnly: { type: 'boolean', title: 'Enforce read-only session', default: false },
+          allowedFunctions: { type: 'array', title: 'Allowed read-only SQL functions', items: { type: 'string' } },
+        },
+      },
+    },
+  };
+}
+
+export function fallbackSchemaForType(type) {
+  if (type === 'postgres') return sqlSchema(5432, 'postgres');
+  if (type === 'mysql') return sqlSchema(3306, 'root');
+  if (type === 'sqlserver') return sqlSchema(1433, 'sa');
+  if (type === 'oracle') return sqlSchema(1521, 'system');
+  if (type === 'sqlite' || type === 'duckdb' || type === 'h2' || type === 'msaccess') {
+    return {
+      type: 'object',
+      properties: {
+        connection: {
+          type: 'object',
+          title: 'Database file',
+          required: ['path'],
+          properties: {
+            path: { type: 'string', title: 'Absolute file path' },
+            readOnly: { type: 'boolean', title: 'Open read-only', default: false },
+          },
+        },
+      },
+    };
+  }
+  if (type === 'mongodb') {
+    return {
+      type: 'object',
+      properties: {
+        connection: {
+          type: 'object',
+          title: 'Connection',
+          properties: {
+            mode: { type: 'string', title: 'Mode', enum: ['host', 'uri'], default: 'host' },
+            host: { type: 'string', title: 'Host', default: '127.0.0.1' },
+            port: { type: 'integer', title: 'Port', default: 27017 },
+            uri: { type: 'string', title: 'Connection URI', format: 'password', 'x-secret': true },
+            database: { type: 'string', title: 'Database' },
+            tls: { type: 'boolean', title: 'Use TLS', default: false, 'x-env-default': { prod: true } },
+          },
+        },
+        credentials: {
+          type: 'object',
+          title: 'Credentials',
+          properties: {
+            user: { type: 'string', title: 'Username' },
+            password: { type: 'string', title: 'Password', format: 'password', 'x-secret': true },
+          },
+        },
+      },
+    };
+  }
+  if (type === 'redis') {
+    return {
+      type: 'object',
+      properties: {
+        connection: {
+          type: 'object',
+          title: 'Connection',
+          required: ['host', 'port'],
+          properties: {
+            host: { type: 'string', title: 'Host', default: '127.0.0.1' },
+            port: { type: 'integer', title: 'Port', default: 6379 },
+            db: { type: 'integer', title: 'Database index', default: 0 },
+            tls: { type: 'boolean', title: 'Use TLS', default: false, 'x-env-default': { prod: true } },
+          },
+        },
+        credentials: {
+          type: 'object',
+          title: 'Credentials',
+          properties: {
+            user: { type: 'string', title: 'ACL Username' },
+            password: { type: 'string', title: 'Password / AUTH token', format: 'password', 'x-secret': true },
+          },
+        },
+      },
+    };
+  }
+  if (type === 'http') {
+    return {
+      type: 'object',
+      properties: {
+        connection: {
+          type: 'object',
+          title: 'API endpoint',
+          required: ['baseUrl'],
+          properties: {
+            baseUrl: { type: 'string', title: 'Base URL', placeholder: 'https://api.example.com' },
+            allowedHosts: { type: 'array', title: 'Allowed hosts', items: { type: 'string' }, 'x-advanced': true },
+          },
+        },
+        auth: {
+          type: 'object',
+          title: 'Authentication',
+          properties: {
+            mode: { type: 'string', title: 'Auth mode', enum: ['none', 'bearer', 'apiKey', 'basic'], default: 'bearer' },
+            token: { type: 'string', title: 'API key / Bearer token', format: 'password', 'x-secret': true },
+          },
+        },
+      },
+    };
+  }
+  if (type === 'mcp-server') {
+    return {
+      type: 'object',
+      properties: {
+        connection: {
+          type: 'object',
+          title: 'MCP Server',
+          required: ['transport'],
+          properties: {
+            transport: { type: 'string', title: 'Transport', enum: ['stdio', 'streamable-http'], default: 'streamable-http' },
+            url: { type: 'string', title: 'Server URL' },
+            command: { type: 'string', title: 'Command (for stdio)' },
+            args: { type: 'array', title: 'Arguments', items: { type: 'string' } },
+          },
+        },
+        auth: {
+          type: 'object',
+          title: 'Authentication',
+          properties: {
+            token: { type: 'string', title: 'Bearer token / API key', format: 'password', 'x-secret': true },
+          },
+        },
+      },
+    };
+  }
+  return {
+    type: 'object',
+    properties: {
+      connection: {
+        type: 'object',
+        title: 'Connection',
+        required: ['endpoint'],
+        properties: {
+          endpoint: { type: 'string', title: 'Endpoint / Host / URL' },
+          tls: { type: 'boolean', title: 'Use TLS', default: true },
+        },
+      },
+      credentials: {
+        type: 'object',
+        title: 'Credentials',
+        properties: {
+          user: { type: 'string', title: 'Username / Account ID' },
+          secret: { type: 'string', title: 'API Key / Password / Token', format: 'password', 'x-secret': true },
+        },
+      },
+    },
+  };
+}
+
+// ── Schema Compilation & Helpers ──
+
+const escapePointer = segment => String(segment).replace(/~/g, '~0').replace(/\//g, '~1');
+const pointerOf = path => path.map(p => `/${escapePointer(p)}`).join('');
+
+export function isSecretSchema(prop, pointer, declaredSecretPointers) {
+  if (!isRecord(prop)) return false;
+  if (prop['x-secret'] === true) return true;
+  if (prop['x-gateway-secret'] !== undefined && prop['x-gateway-secret'] !== false) return true;
+  if (prop['x-gateway-credential'] !== undefined && prop['x-gateway-credential'] !== false) return true;
+  if (prop.format === 'password') return true;
+  if (declaredSecretPointers && declaredSecretPointers.has(pointer)) return true;
+  return false;
+}
+
+export function compileSchemaFields(schema, env = 'dev', secretFields = []) {
+  const secretSet = new Set(Array.isArray(secretFields) ? secretFields.map(f => (isRecord(f) ? f.pointer : f)) : []);
+  const fields = [];
+
+  function walk(node, path, sectionTitle, parentRequired, inheritedAdvanced) {
+    if (!isRecord(node) || !isRecord(node.properties)) return;
+    const reqSet = new Set(Array.isArray(node.required) ? node.required : []);
+    for (const [key, prop] of Object.entries(node.properties)) {
+      if (!isRecord(prop)) continue;
+      const nextPath = [...path, key];
+      const pointer = pointerOf(nextPath);
+      const advanced = inheritedAdvanced || prop['x-advanced'] === true;
+      const isObj = (prop.type === 'object' || isRecord(prop.properties)) && !isSecretSchema(prop, pointer, secretSet);
+      if (isObj && isRecord(prop.properties)) {
+        walk(prop, nextPath, prop.title || key, reqSet.has(key), advanced);
+        continue;
+      }
+      const secret = isSecretSchema(prop, pointer, secretSet);
+      const envDefaults = isRecord(prop['x-env-default']) ? prop['x-env-default'] : null;
+      const defaultValue = envDefaults && Object.hasOwn(envDefaults, env) ? envDefaults[env] : prop.default;
+      const enumOptions = Array.isArray(prop.enum)
+        ? prop.enum.map(v => ({ value: v, label: String(v) }))
+        : Array.isArray(prop.oneOf)
+          ? prop.oneOf.filter(o => isRecord(o) && Object.hasOwn(o, 'const')).map(o => ({ value: o.const, label: o.title || String(o.const) }))
+          : [];
+      const forbiddenEnv = Array.isArray(prop['x-forbidden-env']) && prop['x-forbidden-env'].includes(env);
+      const multiline = prop['x-widget'] === 'textarea' || prop['x-widget'] === 'code' || prop['x-gateway-secret'] === 'pem';
+      fields.push({
+        key,
+        path: nextPath,
+        pointer,
+        section: sectionTitle || 'Configuration',
+        title: prop.title || key,
+        description: typeof prop.description === 'string' ? prop.description : '',
+        placeholder: typeof prop.placeholder === 'string' ? prop.placeholder : '',
+        type: Array.isArray(prop.type) ? (prop.type.find(t => t !== 'null') || 'string') : (prop.type || 'string'),
+        required: reqSet.has(key) || (Array.isArray(prop['x-required-env']) && prop['x-required-env'].includes(env)),
+        advanced,
+        secret,
+        multiline,
+        readOnly: prop.readOnly === true || forbiddenEnv,
+        defaultValue,
+        options: enumOptions,
+      });
+    }
+  }
+
+  walk(schema, [], null, false, false);
+  return fields;
+}
+
+function getByPath(obj, path) {
+  let cur = obj;
+  for (const key of path) {
+    if (!isRecord(cur) || !Object.hasOwn(cur, key)) return undefined;
+    cur = cur[key];
+  }
+  return cur;
+}
+
+function setByPath(obj, path, value) {
+  let cur = obj;
+  for (let i = 0; i < path.length - 1; i++) {
+    const k = path[i];
+    if (!isRecord(cur[k])) cur[k] = {};
+    cur = cur[k];
+  }
+  cur[path[path.length - 1]] = value;
+}
+
+/**
+ * Collect non-secret config + encrypted/referenced secret payloads.
+ * In MCP Apps widget mode, direct secret values are ALWAYS encrypted via
+ * `encryptSecretEnvelope` and NEVER emitted in plaintext.
+ */
+export async function buildSubmissionPayload({
+  fields,
+  values,
+  secretState,
+  mode,
+  daemonPublicKeyJwk,
+  ticketId,
+  cryptoImpl = globalThis.crypto,
+}) {
+  const config = {};
+  const secrets = {};
+  const missingRequired = [];
+
+  for (const field of fields) {
+    if (field.secret) {
+      const entry = secretState.get(field.pointer) || { source: 'direct', value: '', path: '', selector: 'raw', key: '', ref: '' };
+      if (entry.source === 'direct') {
+        const raw = typeof entry.value === 'string' ? entry.value : '';
+        if (!raw) {
+          if (field.required) missingRequired.push(field.title);
+          continue;
+        }
+        if (daemonPublicKeyJwk && ticketId) {
+          const envelope = await encryptSecretEnvelope({
+            plaintext: raw,
+            daemonPublicKeyJwk,
+            ticketId,
+            fieldName: field.pointer,
+            cryptoImpl,
+          });
+          secrets[field.pointer] = { source: 'encrypted_envelope', envelope };
+        } else if (mode === 'loopback') {
+          secrets[field.pointer] = { source: 'loopback_value', value: raw };
+        } else {
+          throw new Error(`Refusing to submit "${field.title}" without a daemon ephemeral public key and one-time ticket.`);
+        }
+      } else if (entry.source === 'file') {
+        const filePath = (entry.path || '').trim();
+        if (!filePath) {
+          if (field.required) missingRequired.push(field.title);
+          continue;
+        }
+        secrets[field.pointer] = {
+          source: 'file',
+          path: filePath,
+          selector: entry.selector || 'raw',
+          ...(entry.key ? { key: entry.key.trim() } : {}),
+        };
+      } else if (entry.source === 'env' || entry.source === 'store') {
+        const ref = (entry.ref || '').trim();
+        if (!ref) {
+          if (field.required) missingRequired.push(field.title);
+          continue;
+        }
+        secrets[field.pointer] = { source: entry.source, ref };
+      }
+      continue;
+    }
+
+    const val = values.get(field.pointer);
+    const isEmpty = val === undefined || val === null || val === '' || (Array.isArray(val) && val.length === 0);
+    if (isEmpty) {
+      if (field.required) missingRequired.push(field.title);
+      continue;
+    }
+    setByPath(config, field.path, val);
+  }
+
+  return { config, secrets, missingRequired };
+}
+
+export function mountConnectionForm(win, options = {}) {
+  const doc = win.document;
+  const byId = id => doc.getElementById(id);
+
+  let catalog = buildConnectorCatalog();
+  let selectedCategory = 'ALL';
+  let searchQuery = '';
+  let selectedCard = null;
+  let currentSpec = null;
+  let compiledFields = [];
+  const fieldValues = new Map();
+  const secretState = new Map();
+  const secretInputs = new Map();
+  let busy = false;
+  let destroyed = false;
+
+  const showError = msg => {
+    byId('form-error-message').textContent = msg;
+    byId('form-error').hidden = !msg;
+  };
+  const showSuccess = msg => {
+    byId('form-success-message').textContent = msg;
+    byId('form-success').hidden = !msg;
+  };
+
+  const updateSecurityBadge = () => {
+    const badge = byId('security-badge');
+    if (transport.getEphemeralPublicKey() && transport.getTicket()) {
+      badge.textContent = 'WebCrypto E2E encrypted';
+      badge.className = 'gw-badge gw-badge--success';
+    } else if (transport.mode === 'loopback') {
+      badge.textContent = 'Authenticated loopback';
+      badge.className = 'gw-badge gw-badge--brand';
+    } else {
+      badge.textContent = 'Awaiting form ticket';
+      badge.className = 'gw-badge gw-badge--neutral';
+    }
+  };
+
+  const totalCardCount = () => catalog.reduce((acc, g) => acc + g.cards.length, 0);
+
+  const renderCategoryChips = () => {
+    const container = byId('category-chips');
+    const items = ['ALL', ...catalog.map(g => g.name)];
+    const buttons = items.map(cat => {
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.className = 'grai-chip';
+      btn.setAttribute('aria-pressed', String(cat === selectedCategory));
+      btn.textContent = cat === 'ALL' ? `All (${totalCardCount()})` : cat;
+      btn.addEventListener('click', () => {
+        selectedCategory = cat;
+        renderPicker();
+      });
+      return btn;
+    });
+    if (typeof container.replaceChildren === 'function') container.replaceChildren(...buttons);
+    else { container.textContent = ''; for (const b of buttons) container.appendChild(b); }
+  };
+
+  const renderPicker = () => {
+    byId('catalog-count-badge').textContent = `${totalCardCount()} cards`;
+    renderCategoryChips();
+    const filtered = filterCatalog(catalog, searchQuery, selectedCategory);
+    const matchTotal = filtered.reduce((acc, g) => acc + g.cards.length, 0);
+    byId('picker-match-count').textContent = `${matchTotal} shown`;
+    byId('picker-empty').hidden = matchTotal > 0;
+
+    const groupsEl = byId('connector-groups');
+    const sections = filtered.map(group => {
+      const section = doc.createElement('div');
+      section.className = 'gw-stack gw-stack--sm';
+      const title = doc.createElement('h3');
+      title.className = 'grai-section-title';
+      title.textContent = `${group.name} (${group.cards.length})`;
+      section.appendChild(title);
+
+      const grid = doc.createElement('div');
+      grid.className = 'grai-picker-grid';
+      for (const card of group.cards) {
+        const tile = doc.createElement('button');
+        tile.type = 'button';
+        tile.className = 'grai-connector-tile';
+        tile.setAttribute('data-connector-type', card.type);
+        if (card.variant) tile.setAttribute('data-connector-variant', card.variant);
+        tile.setAttribute('aria-selected', String(Boolean(selectedCard && selectedCard.type === card.type && selectedCard.variant === card.variant)));
+
+        const nameEl = doc.createElement('span');
+        nameEl.className = 'grai-connector-tile__name';
+        nameEl.textContent = card.name;
+        tile.appendChild(nameEl);
+
+        if (card.description) {
+          const descEl = doc.createElement('span');
+          descEl.className = 'grai-connector-tile__desc';
+          descEl.textContent = card.description;
+          tile.appendChild(descEl);
+        }
+
+        const meta = doc.createElement('div');
+        meta.className = 'grai-connector-tile__meta';
+        const typeBadge = doc.createElement('span');
+        typeBadge.className = 'gw-badge gw-badge--neutral gw-badge--sm';
+        typeBadge.textContent = card.compatibleWith ? `${card.compatibleWith} protocol` : card.type;
+        meta.appendChild(typeBadge);
+        tile.appendChild(meta);
+
+        tile.addEventListener('click', () => void selectConnector(card));
+        grid.appendChild(tile);
+      }
+      section.appendChild(grid);
+      return section;
+    });
+    if (typeof groupsEl.replaceChildren === 'function') groupsEl.replaceChildren(...sections);
+    else { groupsEl.textContent = ''; for (const s of sections) groupsEl.appendChild(s); }
+  };
+
+  const renderSecretField = field => {
+    const box = doc.createElement('div');
+    box.className = 'grai-secret-box';
+    box.setAttribute('data-secret-pointer', field.pointer);
+
+    const header = doc.createElement('div');
+    header.className = 'grai-row grai-row--between';
+    const label = doc.createElement('label');
+    label.className = 'gw-field__label';
+    label.textContent = field.title;
+    const badge = doc.createElement('span');
+    badge.className = 'gw-badge gw-badge--brand gw-badge--sm';
+    badge.textContent = 'Secret';
+    header.appendChild(label);
+    header.appendChild(badge);
+    box.appendChild(header);
+
+    const state = secretState.get(field.pointer) || { source: 'direct', value: '', path: '', selector: 'raw', key: '', ref: '' };
+    secretState.set(field.pointer, state);
+
+    const modeSelect = doc.createElement('select');
+    modeSelect.className = 'gw-select gw-select--sm';
+    modeSelect.setAttribute('aria-label', `${field.title} source`);
+    for (const [val, txt] of [
+      ['direct', 'Enter secret directly (encrypted before sending)'],
+      ['file', 'Read from local file (daemon reads file directly)'],
+      ['env', 'Environment variable reference'],
+      ['store', 'External secret store URI (vault://, aws-sm://, gcp-sm://, azure-kv://)'],
+    ]) {
+      const opt = doc.createElement('option');
+      opt.value = val;
+      opt.textContent = txt;
+      if (val === state.source) opt.selected = true;
+      modeSelect.appendChild(opt);
+    }
+    box.appendChild(modeSelect);
+
+    const directWrap = doc.createElement('div');
+    directWrap.className = 'gw-stack gw-stack--sm';
+    const secretControl = field.multiline ? doc.createElement('textarea') : doc.createElement('input');
+    secretControl.className = field.multiline ? 'gw-textarea gw-textarea--code' : 'gw-input gw-input--mono';
+    if (!field.multiline) {
+      secretControl.type = 'password';
+      secretControl.setAttribute('autocomplete', 'off');
+    } else {
+      secretControl.rows = 3;
+    }
+    secretControl.placeholder = field.placeholder || `Enter ${field.title.toLowerCase()}…`;
+    secretControl.setAttribute('data-field-pointer', field.pointer);
+    secretControl.value = state.value;
+    secretControl.addEventListener('input', () => { state.value = secretControl.value; });
+    secretInputs.set(field.pointer, secretControl);
+    directWrap.appendChild(secretControl);
+
+    const fileWrap = doc.createElement('div');
+    fileWrap.className = 'gw-stack gw-stack--sm';
+    const pathInput = doc.createElement('input');
+    pathInput.className = 'gw-input gw-input--mono';
+    pathInput.type = 'text';
+    pathInput.placeholder = '/absolute/path/to/.env or secret file';
+    pathInput.value = state.path;
+    pathInput.addEventListener('input', () => { state.path = pathInput.value; });
+    const selectorRow = doc.createElement('div');
+    selectorRow.className = 'grai-field-grid';
+    const selSelect = doc.createElement('select');
+    selSelect.className = 'gw-select gw-select--sm';
+    for (const s of ['raw', 'dotenv', 'properties', 'yaml', 'json_pointer', 'pgpass']) {
+      const opt = doc.createElement('option');
+      opt.value = s;
+      opt.textContent = `Selector: ${s}`;
+      if (s === state.selector) opt.selected = true;
+      selSelect.appendChild(opt);
+    }
+    selSelect.addEventListener('change', () => { state.selector = selSelect.value; });
+    const keyInput = doc.createElement('input');
+    keyInput.className = 'gw-input gw-input--mono';
+    keyInput.type = 'text';
+    keyInput.placeholder = 'Optional key / JSON pointer (e.g. DB_PASSWORD)';
+    keyInput.value = state.key;
+    keyInput.addEventListener('input', () => { state.key = keyInput.value; });
+    selectorRow.appendChild(selSelect);
+    selectorRow.appendChild(keyInput);
+    fileWrap.appendChild(pathInput);
+    fileWrap.appendChild(selectorRow);
+
+    const refWrap = doc.createElement('div');
+    refWrap.className = 'gw-stack gw-stack--sm';
+    const refInput = doc.createElement('input');
+    refInput.className = 'gw-input gw-input--mono';
+    refInput.type = 'text';
+    refInput.placeholder = state.source === 'env' ? 'ENV_VAR_NAME' : 'vault://secret/data/db#password';
+    refInput.value = state.ref;
+    refInput.addEventListener('input', () => { state.ref = refInput.value; });
+    refWrap.appendChild(refInput);
+
+    const syncVisibility = () => {
+      directWrap.hidden = state.source !== 'direct';
+      fileWrap.hidden = state.source !== 'file';
+      refWrap.hidden = state.source !== 'env' && state.source !== 'store';
+      refInput.placeholder = state.source === 'env' ? 'e.g. PGPASSWORD' : 'e.g. vault://secret/data/db#password';
+    };
+    modeSelect.addEventListener('change', () => {
+      state.source = modeSelect.value;
+      syncVisibility();
+    });
+    syncVisibility();
+
+    box.appendChild(directWrap);
+    box.appendChild(fileWrap);
+    box.appendChild(refWrap);
+    return box;
+  };
+
+  const renderStandardField = field => {
+    const wrap = doc.createElement('div');
+    wrap.className = 'gw-field';
+    const current = fieldValues.get(field.pointer);
+
+    if (field.type === 'boolean') {
+      const row = doc.createElement('label');
+      row.className = 'grai-checkbox-row';
+      const input = doc.createElement('input');
+      input.type = 'checkbox';
+      input.checked = Boolean(current);
+      input.disabled = field.readOnly;
+      input.setAttribute('data-field-pointer', field.pointer);
+      input.addEventListener('change', () => fieldValues.set(field.pointer, input.checked));
+      const text = doc.createElement('span');
+      text.textContent = field.title;
+      row.appendChild(input);
+      row.appendChild(text);
+      wrap.appendChild(row);
+      return wrap;
+    }
+
+    const label = doc.createElement('label');
+    label.className = 'gw-field__label';
+    label.textContent = field.title;
+    if (field.required) {
+      const req = doc.createElement('span');
+      req.className = 'gw-field__required';
+      req.textContent = ' Required';
+      label.appendChild(req);
+    }
+    wrap.appendChild(label);
+
+    if (field.options.length > 0) {
+      const select = doc.createElement('select');
+      select.className = 'gw-select';
+      select.disabled = field.readOnly;
+      select.setAttribute('data-field-pointer', field.pointer);
+      for (const optDef of field.options) {
+        const opt = doc.createElement('option');
+        opt.value = String(optDef.value);
+        opt.textContent = optDef.label;
+        if (String(optDef.value) === String(current ?? field.defaultValue ?? '')) opt.selected = true;
+        select.appendChild(opt);
+      }
+      select.addEventListener('change', () => fieldValues.set(field.pointer, select.value));
+      wrap.appendChild(select);
+    } else if (field.type === 'array') {
+      const input = doc.createElement('input');
+      input.className = 'gw-input gw-input--mono';
+      input.type = 'text';
+      input.disabled = field.readOnly;
+      input.placeholder = 'Comma-separated values';
+      input.value = Array.isArray(current) ? current.join(', ') : '';
+      input.setAttribute('data-field-pointer', field.pointer);
+      input.addEventListener('input', () => {
+        const parsed = input.value.split(',').map(s => s.trim()).filter(Boolean);
+        fieldValues.set(field.pointer, parsed);
+      });
+      wrap.appendChild(input);
+    } else if (field.multiline) {
+      const area = doc.createElement('textarea');
+      area.className = 'gw-textarea gw-textarea--code';
+      area.rows = 3;
+      area.disabled = field.readOnly;
+      area.value = current !== undefined && current !== null ? String(current) : '';
+      area.setAttribute('data-field-pointer', field.pointer);
+      area.addEventListener('input', () => fieldValues.set(field.pointer, area.value));
+      wrap.appendChild(area);
+    } else {
+      const input = doc.createElement('input');
+      input.className = field.type === 'integer' || field.type === 'number' ? 'gw-input gw-input--mono' : 'gw-input';
+      input.type = field.type === 'integer' || field.type === 'number' ? 'number' : 'text';
+      input.disabled = field.readOnly;
+      input.placeholder = field.placeholder;
+      input.value = current !== undefined && current !== null ? String(current) : '';
+      input.setAttribute('data-field-pointer', field.pointer);
+      input.addEventListener('input', () => {
+        if (field.type === 'integer' || field.type === 'number') {
+          const n = Number(input.value);
+          fieldValues.set(field.pointer, input.value === '' || !Number.isFinite(n) ? '' : n);
+        } else {
+          fieldValues.set(field.pointer, input.value);
+        }
+      });
+      wrap.appendChild(input);
+    }
+
+    if (field.description) {
+      const hint = doc.createElement('p');
+      hint.className = 'gw-field__hint';
+      hint.textContent = field.description;
+      wrap.appendChild(hint);
+    }
+    return wrap;
+  };
+
+  const renderSchemaForm = (schema, secretFields, presetConfig) => {
+    const env = byId('conn-env').value || 'dev';
+    compiledFields = compileSchemaFields(schema, env, secretFields);
+    fieldValues.clear();
+    secretInputs.clear();
+
+    for (const f of compiledFields) {
+      if (f.secret) continue;
+      const presetVal = isRecord(presetConfig) ? getByPath(presetConfig, f.path) : undefined;
+      if (presetVal !== undefined) fieldValues.set(f.pointer, presetVal);
+      else if (f.defaultValue !== undefined) fieldValues.set(f.pointer, f.defaultValue);
+    }
+
+    const mainContainer = byId('dynamic-fields');
+    const advContainer = byId('advanced-fields');
+    const mainNodes = [];
+    const advNodes = [];
+
+    for (const field of compiledFields) {
+      const el = field.secret ? renderSecretField(field) : renderStandardField(field);
+      if (field.advanced) advNodes.push(el);
+      else mainNodes.push(el);
+    }
+
+    if (typeof mainContainer.replaceChildren === 'function') mainContainer.replaceChildren(...mainNodes);
+    else { mainContainer.textContent = ''; for (const n of mainNodes) mainContainer.appendChild(n); }
+
+    if (typeof advContainer.replaceChildren === 'function') advContainer.replaceChildren(...advNodes);
+    else { advContainer.textContent = ''; for (const n of advNodes) advContainer.appendChild(n); }
+
+    byId('advanced-section').hidden = advNodes.length === 0;
+  };
+
+  const ensureTicket = async () => {
+    if (transport.getTicket() && transport.getEphemeralPublicKey()) return;
+    if (!transport.hasServerTools()) return;
+    if (transport.mode === 'mcp-app') {
+      const res = await transport.callTool('connection_form_ticket', {
+        type: selectedCard?.type || '',
+      });
+      const data = isRecord(res?.structuredContent) ? res.structuredContent : res;
+      if (isRecord(data)) {
+        if (typeof data.ticket === 'string') transport.setTicket(data.ticket);
+        if (isRecord(data.ephemeralPublicKey)) transport.setEphemeralPublicKey(data.ephemeralPublicKey);
+      }
+    } else {
+      const data = await transport.requestHttp('POST', '/api/form-tickets', { type: selectedCard?.type || '' });
+      if (isRecord(data)) {
+        if (typeof data.ticket === 'string') transport.setTicket(data.ticket);
+        if (isRecord(data.ephemeralPublicKey)) transport.setEphemeralPublicKey(data.ephemeralPublicKey);
+      }
+    }
+    updateSecurityBadge();
+  };
+
+  const selectConnector = async card => {
+    selectedCard = card;
+    secretState.clear();
+    showError('');
+    showSuccess('');
+    byId('test-result-box').hidden = true;
+
+    byId('picker-step').hidden = true;
+    byId('config-step').hidden = false;
+    byId('form-footer').hidden = false;
+    byId('selected-connector-title').textContent = card.name;
+    const baseBadge = byId('selected-connector-base');
+    baseBadge.hidden = !card.compatibleWith;
+    if (card.compatibleWith) baseBadge.textContent = `Uses ${card.compatibleWith} connector`;
+    byId('selected-connector-desc').textContent = card.description;
+
+    const slug = (card.variant || card.type).toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+    if (!byId('conn-name').value) byId('conn-name').value = `${slug}-dev`;
+
+    let schema = fallbackSchemaForType(card.type);
+    let secretFields = [];
+    if (transport.hasServerTools()) {
+      try {
+        const env = byId('conn-env').value || 'dev';
+        const res = transport.mode === 'loopback'
+          ? await transport.requestHttp('GET', `/api/connector-types/${encodeURIComponent(card.type)}/form?env=${encodeURIComponent(env)}`)
+          : await transport.callTool('connection_form_schema', { type: card.type, env });
+        const data = isRecord(res?.structuredContent) ? res.structuredContent : res;
+        if (isRecord(data) && isRecord(data.schema)) {
+          schema = data.schema;
+          secretFields = Array.isArray(data.secretFields) ? data.secretFields : [];
+        }
+        if (isRecord(data)) {
+          if (typeof data.ticket === 'string') transport.setTicket(data.ticket);
+          if (isRecord(data.ephemeralPublicKey)) transport.setEphemeralPublicKey(data.ephemeralPublicKey);
+          updateSecurityBadge();
+        }
+      } catch {
+        // Fallback schema keeps form responsive when offline or in preview mode.
+      }
+    }
+    currentSpec = { schema, secretFields };
+    renderSchemaForm(schema, secretFields, card.presetConfig);
+  };
+
+  const setBusy = nextBusy => {
+    busy = nextBusy;
+    byId('test-connection-button').disabled = busy || !selectedCard;
+    byId('save-connection-button').disabled = busy || !selectedCard;
+    byId('test-connection-button').setAttribute('aria-busy', String(busy));
+    byId('save-connection-button').setAttribute('aria-busy', String(busy));
+  };
+
+  const renderTestResult = outcome => {
+    const box = byId('test-result-box');
+    const alert = byId('test-result-alert');
+    const summary = byId('test-result-summary');
+    const details = byId('test-result-details');
+    box.hidden = false;
+    const ok = outcome?.ok === true;
+    alert.className = `gw-alert ${ok ? 'gw-alert--success' : 'gw-alert--danger'}`;
+    summary.textContent = ok
+      ? `Connection succeeded${outcome.latencyMs !== undefined ? ` in ${outcome.latencyMs} ms` : ''}${outcome.serverVersion ? ` (${outcome.serverVersion})` : ''}.`
+      : (outcome?.error?.message || outcome?.message || 'Connection test failed.');
+
+    const rows = [];
+    if (outcome?.identity) rows.push(['Identity', outcome.identity]);
+    if (outcome?.serverVersion) rows.push(['Server version', outcome.serverVersion]);
+    if (outcome?.permissions?.level) rows.push(['Permissions', outcome.permissions.level]);
+    if (Array.isArray(outcome?.checks)) {
+      for (const c of outcome.checks) {
+        rows.push([c.name || 'Check', `${c.ok ? 'OK' : 'Failed'}${c.detail ? ` — ${c.detail}` : ''}`]);
+      }
+    }
+    details.hidden = rows.length === 0;
+    const nodes = rows.map(([k, v]) => {
+      const row = doc.createElement('div');
+      row.className = 'gw-kv__row';
+      const dt = doc.createElement('dt');
+      dt.className = 'gw-kv__key';
+      dt.textContent = k;
+      const dd = doc.createElement('dd');
+      dd.className = 'gw-kv__value';
+      dd.textContent = String(v);
+      row.appendChild(dt);
+      row.appendChild(dd);
+      return row;
+    });
+    if (typeof details.replaceChildren === 'function') details.replaceChildren(...nodes);
+    else { details.textContent = ''; for (const n of nodes) details.appendChild(n); }
+  };
+
+  const clearDirectSecretsFromDom = () => {
+    for (const [ptr, input] of secretInputs.entries()) {
+      input.value = '';
+      const st = secretState.get(ptr);
+      if (st) st.value = '';
+    }
+  };
+
+  const submit = async action => {
+    if (!selectedCard || busy || destroyed) return;
+    showError('');
+    showSuccess('');
+    const name = byId('conn-name').value.trim();
+    const env = byId('conn-env').value || 'dev';
+    const endpoint = byId('conn-endpoint').value.trim() || 'default';
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name)) {
+      showError('Connection name must start with a lowercase letter or digit and use only lowercase letters, digits, hyphens, or underscores.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      await ensureTicket();
+      const { config, secrets, missingRequired } = await buildSubmissionPayload({
+        fields: compiledFields,
+        values: fieldValues,
+        secretState,
+        mode: transport.mode,
+        daemonPublicKeyJwk: transport.getEphemeralPublicKey(),
+        ticketId: transport.getTicket(),
+        cryptoImpl: win.crypto ?? globalThis.crypto,
+      });
+      if (missingRequired.length > 0) {
+        showError(`Please fill required fields: ${missingRequired.join(', ')}.`);
+        return;
+      }
+
+      const payload = {
+        name,
+        type: selectedCard.type,
+        variant: selectedCard.variant,
+        env,
+        endpoint,
+        config,
+        secrets,
+        ...(transport.getTicket() ? { ticket: transport.getTicket() } : {}),
+      };
+
+      if (action === 'test') {
+        const res = transport.mode === 'loopback'
+          ? await transport.requestHttp('POST', '/api/connections/test', payload)
+          : await transport.callTool('connection_form_test', payload);
+        if (res?.isError === true) throw new Error('Connection test failed.');
+        const outcome = isRecord(res?.structuredContent) ? res.structuredContent : res;
+        // One-time ticket consumed; clear local ticket so Save fetches a fresh one unless server sent nextTicket.
+        if (isRecord(outcome) && typeof outcome.nextTicket === 'string') {
+          transport.setTicket(outcome.nextTicket);
+        } else {
+          transport.setTicket('');
+        }
+        if (isRecord(outcome) && isRecord(outcome.ephemeralPublicKey)) {
+          transport.setEphemeralPublicKey(outcome.ephemeralPublicKey);
+        }
+        updateSecurityBadge();
+        renderTestResult(outcome);
+      } else {
+        const res = transport.mode === 'loopback'
+          ? await transport.requestHttp('POST', '/api/connections', payload)
+          : await transport.callTool('connection_form_save', payload);
+        if (res?.isError === true) throw new Error('Could not save connection.');
+        const saved = isRecord(res?.structuredContent) ? res.structuredContent : res;
+        transport.setTicket('');
+        updateSecurityBadge();
+        clearDirectSecretsFromDom();
+        const crHandle = isRecord(saved) && typeof saved.changeRequestHandle === 'string' ? saved.changeRequestHandle : null;
+        showSuccess(crHandle
+          ? `Connection "${name}" queued for change approval (${crHandle}). Credentials were stored encrypted.`
+          : `Connection "${name}" (${selectedCard.name}) saved and connected to endpoint "${endpoint}".`);
+      }
+    } catch (failure) {
+      showError(failure?.message || 'Could not complete connection request.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const applyIncomingData = raw => {
+    const data = isRecord(raw?.structuredContent) ? raw.structuredContent : raw;
+    if (!isRecord(data)) return;
+    if (typeof data.ticket === 'string') transport.setTicket(data.ticket);
+    if (isRecord(data.ephemeralPublicKey)) transport.setEphemeralPublicKey(data.ephemeralPublicKey);
+    if (Array.isArray(data.connectors) && data.connectors.length > 0) {
+      catalog = buildConnectorCatalog(data.connectors);
+      renderPicker();
+    }
+    updateSecurityBadge();
+    if (isNonEmptyString(data.preselectType, 64)) {
+      const target = catalog.flatMap(g => g.cards).find(
+        c => c.type === data.preselectType && (data.preselectVariant ? c.variant === data.preselectVariant : !c.variant),
+      );
+      if (target) void selectConnector(target);
+    }
+  };
+
+  const transport = createTransport(win, {
+    ...options,
+    appInfo: { name: 'GRAI connection form', version: '1.0.0' },
+    displayModes: ['inline', 'fullscreen'],
+    onReady() {
+      updateSecurityBadge();
+      transport.observeSize(byId('connection-form'));
+    },
+    onInitialData: applyIncomingData,
+    onToolResult: applyIncomingData,
+    onError(failure) {
+      showError(failure?.message || 'Unable to connect to host.');
+    },
+    onDestroy() {
+      destroy();
+    },
+  });
+
+  const onSearch = () => {
+    searchQuery = byId('connector-search').value;
+    renderPicker();
+  };
+  const onBack = () => {
+    selectedCard = null;
+    byId('picker-step').hidden = false;
+    byId('config-step').hidden = true;
+    byId('form-footer').hidden = true;
+    showError('');
+    showSuccess('');
+    renderPicker();
+  };
+  const onEnvChange = () => {
+    if (selectedCard && currentSpec) {
+      renderSchemaForm(currentSpec.schema, currentSpec.secretFields, selectedCard.presetConfig);
+    }
+  };
+  const onTest = () => void submit('test');
+  const onSave = () => void submit('save');
+
+  byId('connector-search').addEventListener('input', onSearch);
+  byId('change-connector-button').addEventListener('click', onBack);
+  byId('back-button').addEventListener('click', onBack);
+  byId('conn-env').addEventListener('change', onEnvChange);
+  byId('test-connection-button').addEventListener('click', onTest);
+  byId('save-connection-button').addEventListener('click', onSave);
+
+  renderPicker();
+  updateSecurityBadge();
+
+  function destroy() {
+    if (destroyed) return;
+    destroyed = true;
+    transport.destroy();
+    byId('connector-search').removeEventListener('input', onSearch);
+    byId('change-connector-button').removeEventListener('click', onBack);
+    byId('back-button').removeEventListener('click', onBack);
+    byId('conn-env').removeEventListener('change', onEnvChange);
+    byId('test-connection-button').removeEventListener('click', onTest);
+    byId('save-connection-button').removeEventListener('click', onSave);
+  }
+
+  return { destroy, transport, selectConnector };
+}
+
+if (typeof window !== 'undefined' && window.document?.getElementById?.('connection-form')) {
+  mountConnectionForm(window);
+}

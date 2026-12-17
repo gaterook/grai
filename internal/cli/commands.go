@@ -1,0 +1,918 @@
+package cli
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/gaterook/grai/internal/clients"
+	"github.com/gaterook/grai/internal/daemon"
+	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/ops"
+	"github.com/gaterook/grai/internal/platform"
+	"github.com/gaterook/grai/internal/secretimport"
+	"github.com/gaterook/grai/internal/updater"
+	"github.com/gaterook/grai/internal/vault"
+	"github.com/gaterook/grai/internal/version"
+	"golang.org/x/term"
+)
+
+// ── version / mcp / daemon / status / stop / doctor / scan ──────────────────────────────────────
+
+func (a *App) cmdVersion(args []string) error {
+	fs := a.newFlagSet("version")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	info := version.Current()
+	if *asJSON {
+		return a.writeJSON(info)
+	}
+	fmt.Fprintf(a.Stdout, "grai v%s (protocol v%d, commit %s)\n", info.Version, info.ProtocolVersion, info.Commit)
+	return nil
+}
+
+func (a *App) cmdMCP(ctx context.Context, args []string) error {
+	fs := a.newFlagSet("mcp")
+	client := fs.String("client", "mcp-client", "MCP client name (e.g. codex, claude-desktop, claude-code, cursor)")
+	endpoint := fs.String("endpoint", "default", "Target endpoint slug")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	return daemon.ProxyMCPStdio(ctx, a.HomeDir, a.ExePath, *client, *endpoint, a.Stdin, a.Stdout)
+}
+
+func (a *App) cmdDaemon(ctx context.Context, args []string) error {
+	fs := a.newFlagSet("daemon")
+	foreground := fs.Bool("foreground", false, "Run daemon in foreground (blocks until stopped)")
+	runtimeDir := fs.String("runtime-dir", "", "Optional explicit JVM runtime directory")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if *foreground {
+		return daemon.Run(ctx, daemon.RunConfig{
+			HomeDir:    a.HomeDir,
+			RuntimeDir: *runtimeDir,
+		})
+	}
+	meta, err := daemon.EnsureDaemon(ctx, a.HomeDir, a.ExePath)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(a.Stdout, "GRAI daemon running (PID %d, v%s) at %s\n", meta.PID, meta.Version, meta.Address)
+	return nil
+}
+
+func (a *App) cmdStatus(ctx context.Context, args []string) error {
+	fs := a.newFlagSet("status")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	var st ops.StatusReport
+	err := daemon.CallCLIIfRunning(ctx, a.HomeDir, "status", nil, &st)
+	if err != nil {
+		stopped := ops.StatusReport{
+			Running:         false,
+			Version:         version.Version,
+			ProtocolVersion: version.ProtocolVersion,
+			HomeDir:         a.HomeDir,
+			SocketPath:      platform.DaemonAddress(a.HomeDir),
+		}
+		if *asJSON {
+			return a.writeJSON(stopped)
+		}
+		fmt.Fprintf(a.Stdout, "GRAI daemon: stopped (v%s, home %s)\n", version.Version, a.HomeDir)
+		fmt.Fprintf(a.Stdout, "Start it automatically via any command or `grai daemon`.\n")
+		return nil
+	}
+	if *asJSON {
+		return a.writeJSON(st)
+	}
+	fmt.Fprintf(a.Stdout, "GRAI daemon: running (PID %d, v%s, protocol v%d)\n", st.PID, st.Version, st.ProtocolVersion)
+	fmt.Fprintf(a.Stdout, "Home:        %s\n", st.HomeDir)
+	fmt.Fprintf(a.Stdout, "IPC:         %s\n", st.SocketPath)
+	fmt.Fprintf(a.Stdout, "Vault:       %s (gen %d)\n", st.VaultStatus, st.VaultGeneration)
+	fmt.Fprintf(a.Stdout, "JVM host:    %s (%d module types)\n", st.JVMHostStatus, st.ModuleTypesLoaded)
+	fmt.Fprintf(a.Stdout, "Connections: %d  |  Pending approvals: %d  |  Active clients: %d\n", st.ConnectionCount, st.PendingApprovals, st.ActiveClients)
+	if st.Update != nil && st.Update.UpdateAvailable {
+		fmt.Fprintf(a.Stdout, "Update:      v%s available — run `grai update --apply`\n", st.Update.LatestVersion)
+	}
+	return nil
+}
+
+func (a *App) cmdStop(ctx context.Context) error {
+	var res map[string]any
+	if err := daemon.CallCLIIfRunning(ctx, a.HomeDir, "shutdown", nil, &res); err != nil {
+		fmt.Fprintf(a.Stdout, "GRAI daemon is not running.\n")
+		return nil
+	}
+	fmt.Fprintf(a.Stdout, "GRAI daemon stopped.\n")
+	return nil
+}
+
+func (a *App) cmdDoctor(ctx context.Context, args []string) error {
+	fs := a.newFlagSet("doctor")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	var rep ops.DoctorReport
+	if err := daemon.CallCLIIfRunning(ctx, a.HomeDir, "doctor", nil, &rep); err != nil {
+		eng, oerr := ops.Open(ops.Config{HomeDir: a.HomeDir})
+		if oerr != nil {
+			return oerr
+		}
+		defer eng.Close(context.Background())
+		rep, err = eng.Doctor(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	if *asJSON {
+		return a.writeJSON(rep)
+	}
+	for _, c := range rep.Checks {
+		mark := "OK  "
+		if !c.OK {
+			mark = "FAIL"
+		}
+		fmt.Fprintf(a.Stdout, "[%s] %-18s %s\n", mark, c.Name, c.Detail)
+		if c.Fix != "" && !c.OK {
+			fmt.Fprintf(a.Stdout, "       Fix: %s\n", c.Fix)
+		}
+	}
+	if !rep.OK {
+		return errors.New("doctor detected one or more issues")
+	}
+	return nil
+}
+
+func (a *App) cmdScan(args []string) error {
+	fs := a.newFlagSet("scan")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	target := ""
+	if fs.NArg() > 0 {
+		target = fs.Arg(0)
+	}
+	absPath, err := absOrCwd(target)
+	if err != nil {
+		return err
+	}
+	rep, err := secretimport.ScanRepo(absPath, a.HomeDir)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return a.writeJSON(rep)
+	}
+	fmt.Fprintf(a.Stdout, "Scanned %s (%d files, zero secret values disclosed):\n", rep.RepoPath, rep.FilesScanned)
+	if len(rep.Connectors) == 0 {
+		fmt.Fprintf(a.Stdout, "  No supported database/service definitions detected.\n")
+		return nil
+	}
+	for _, c := range rep.Connectors {
+		fmt.Fprintf(a.Stdout, "\n- %s (%s, confidence=%s)\n", c.SuggestedName, c.Type, c.Confidence)
+		fmt.Fprintf(a.Stdout, "  Evidence: %s\n", strings.Join(c.EvidenceFiles, ", "))
+		for _, h := range c.SecretHints {
+			fmt.Fprintf(a.Stdout, "  Import secret (%s): %s\n", h.Pointer, h.CLITemplate)
+		}
+	}
+	return nil
+}
+
+// ── connections ─────────────────────────────────────────────────────────────────────────────────
+
+func (a *App) cmdConnections(ctx context.Context, args []string) error {
+	if len(args) == 0 || isHelpArg(args[0]) {
+		fmt.Fprintln(a.Stdout, "Usage: grai connections <list|show|draft|test|enable|disable|delete> [args]")
+		return nil
+	}
+	sub := strings.ToLower(args[0])
+	rest := args[1:]
+
+	switch sub {
+	case "list":
+		fs := a.newFlagSet("connections list")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		var items []ops.ConnectionSummary
+		if err := a.callDaemon(ctx, "connections/list", nil, &items); err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.writeJSON(items)
+		}
+		if len(items) == 0 {
+			fmt.Fprintln(a.Stdout, "No connections configured. Run `grai open connect` or `grai scan`.")
+			return nil
+		}
+		for _, c := range items {
+			state := "enabled"
+			if !c.Enabled {
+				state = "disabled"
+			}
+			fmt.Fprintf(a.Stdout, "%-20s %-12s %-6s %-9s %-24s tools=%d creds=%s\n",
+				c.Name, c.Type, strings.ToUpper(c.Env), state, c.Target, c.ToolCount, c.CredentialsStatus)
+		}
+		return nil
+
+	case "show":
+		fs := a.newFlagSet("connections show")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: grai connections show <name>")
+		}
+		var det ops.ConnectionDetail
+		if err := a.callDaemon(ctx, "connections/show", map[string]string{"name": fs.Arg(0)}, &det); err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.writeJSON(det)
+		}
+		return a.writeJSON(det)
+
+	case "draft":
+		fs := a.newFlagSet("connections draft")
+		name := fs.String("name", "", "Connection name")
+		connType := fs.String("type", "", "Connector type")
+		env := fs.String("env", "dev", "Environment (dev|stage|prod)")
+		cfgJSON := fs.String("config", "{}", "Non-secret config JSON")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal([]byte(*cfgJSON), &cfg); err != nil {
+			return fmt.Errorf("invalid --config JSON: %w", err)
+		}
+		var draft ops.DraftSummary
+		if err := a.callDaemon(ctx, "connections/draft", ops.CreateDraftRequest{
+			Name: *name, Type: *connType, Env: *env, Config: cfg,
+		}, &draft); err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.writeJSON(draft)
+		}
+		fmt.Fprintf(a.Stdout, "Draft created: %s (%s, %s, %s)\n", draft.ID, draft.Name, draft.Type, draft.Env)
+		if draft.CLISecretHint != "" {
+			fmt.Fprintf(a.Stdout, "Next: %s\n", draft.CLISecretHint)
+		}
+		return nil
+
+	case "test":
+		fs := a.newFlagSet("connections test")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: grai connections test <name-or-draft-id>")
+		}
+		var res gpp.TestResult
+		if err := a.callDaemon(ctx, "connections/test", map[string]string{"name": fs.Arg(0)}, &res); err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.writeJSON(res)
+		}
+		if res.OK {
+			fmt.Fprintf(a.Stdout, "OK (%d ms) %s\n", res.LatencyMs, res.ServerVersion)
+			return nil
+		}
+		msg := "connection test failed"
+		if res.Error != nil && res.Error.Message != "" {
+			msg = res.Error.Message
+		}
+		return errors.New(msg)
+
+	case "enable", "disable":
+		fs := a.newFlagSet("connections " + sub)
+		reason := fs.String("reason", "", "Reason for audit log")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return fmt.Errorf("usage: grai connections %s <name>", sub)
+		}
+		var out map[string]any
+		if err := a.callDaemon(ctx, "connections/"+sub, map[string]string{"name": fs.Arg(0), "reason": *reason}, &out); err != nil {
+			return err
+		}
+		fmt.Fprintf(a.Stdout, "Connection %s %sd.\n", fs.Arg(0), sub)
+		return nil
+
+	case "delete":
+		fs := a.newFlagSet("connections delete")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: grai connections delete <name>")
+		}
+		var out map[string]any
+		if err := a.callDaemon(ctx, "connections/delete", map[string]string{"name": fs.Arg(0)}, &out); err != nil {
+			return err
+		}
+		fmt.Fprintf(a.Stdout, "Connection %s deleted.\n", fs.Arg(0))
+		return nil
+
+	default:
+		return fmt.Errorf("unknown connections subcommand %q", sub)
+	}
+}
+
+// ── secret import / set ─────────────────────────────────────────────────────────────────────────
+
+func (a *App) cmdSecret(ctx context.Context, args []string) error {
+	if len(args) == 0 || isHelpArg(args[0]) {
+		fmt.Fprintln(a.Stdout, "Usage: grai secret <import|set> [flags]")
+		return nil
+	}
+	sub := strings.ToLower(args[0])
+	rest := args[1:]
+
+	switch sub {
+	case "import":
+		fs := a.newFlagSet("secret import")
+		draftID := fs.String("draft", "", "Target connection draft ID (dr_...)")
+		field := fs.String("field", "", "Secret field JSON pointer (e.g. /credentials/password)")
+		fromFile := fs.String("from-file", "", "Absolute path to local secret file (read directly by daemon)")
+		whole := fs.Bool("whole", false, "Read entire file as secret value")
+		dotenvKey := fs.String("dotenv", "", "Extract key from .env file")
+		propsKey := fs.String("properties", "", "Extract key from .properties file")
+		yamlPath := fs.String("yaml", "", "Extract dotted/pointer path from YAML file")
+		jsonPtr := fs.String("json", "", "Extract RFC 6901 JSON pointer from JSON file")
+		pgpassSpec := fs.String("pgpass", "", "Extract password from .pgpass (host:port:db:user)")
+		fromEnv := fs.String("from-env", "", "Import from environment variable name")
+		fromRef := fs.String("from-ref", "", "Import from external store URI (vault://, aws-sm://, gcp-sm://, azure-kv://)")
+		parseDSN := fs.Bool("parse-dsn", false, "Parse DSN URL (DATABASE_URL/REDIS_URL/MONGODB_URI), merging non-secret config and storing password")
+		apply := fs.Bool("apply", false, "Commit the draft immediately after importing (human CLI confirmation)")
+		endpoint := fs.String("endpoint", "default", "Endpoint slug when --apply is used")
+		format := fs.String("format", "text", "Output format: text|json")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*draftID) == "" {
+			return errors.New("secret import requires --draft <draft_id>")
+		}
+
+		selType := secretimport.SelectorWhole
+		selector := ""
+		switch {
+		case *dotenvKey != "":
+			selType = secretimport.SelectorDotEnv
+			selector = *dotenvKey
+		case *propsKey != "":
+			selType = secretimport.SelectorProperties
+			selector = *propsKey
+		case *yamlPath != "":
+			selType = secretimport.SelectorYAML
+			selector = *yamlPath
+		case *jsonPtr != "":
+			selType = secretimport.SelectorJSON
+			selector = *jsonPtr
+		case *pgpassSpec != "":
+			selType = secretimport.SelectorPgPass
+			selector = *pgpassSpec
+		case *whole:
+			selType = secretimport.SelectorWhole
+		}
+
+		var resp map[string]any
+		if err := a.callDaemon(ctx, "secret/import", map[string]any{
+			"draftId":      *draftID,
+			"field":        *field,
+			"fromFile":     *fromFile,
+			"selectorType": selType,
+			"selector":     selector,
+			"fromEnv":      *fromEnv,
+			"fromRef":      *fromRef,
+			"parseDsn":     *parseDSN,
+			"apply":        *apply,
+			"endpointSlug": *endpoint,
+		}, &resp); err != nil {
+			return err
+		}
+		if strings.EqualFold(*format, "json") {
+			return a.writeJSON(resp)
+		}
+		fmt.Fprintf(a.Stdout, "Secret imported into draft %s (encrypted in vault; zero plaintext emitted).\n", *draftID)
+		if *apply {
+			fmt.Fprintf(a.Stdout, "Draft committed to endpoint %q.\n", *endpoint)
+		}
+		return nil
+
+	case "set":
+		fs := a.newFlagSet("secret set")
+		draftID := fs.String("draft", "", "Target connection draft ID (dr_...)")
+		field := fs.String("field", "/credentials/password", "Secret field JSON pointer")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*draftID) == "" {
+			return errors.New("secret set requires --draft <draft_id>")
+		}
+
+		secretBytes, err := a.readSecretFromStdin(fmt.Sprintf("Enter secret for %s (%s): ", *draftID, *field))
+		if err != nil {
+			return err
+		}
+		defer vault.ZeroBytes(secretBytes)
+		if len(secretBytes) == 0 {
+			return errors.New("empty secret value")
+		}
+
+		var draft ops.DraftSummary
+		err = a.callDaemon(ctx, "secret/set", map[string]string{
+			"draftId": *draftID,
+			"field":   *field,
+			"value":   string(secretBytes),
+		}, &draft)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(a.Stdout, "Secret stored encrypted for draft %s (%s).\n", draft.ID, *field)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown secret subcommand %q", sub)
+	}
+}
+
+func (a *App) readSecretFromStdin(prompt string) ([]byte, error) {
+	if f, ok := a.Stdin.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		fmt.Fprint(a.Stderr, prompt)
+		pw, err := term.ReadPassword(int(f.Fd()))
+		fmt.Fprintln(a.Stderr)
+		return pw, err
+	}
+	br := bufio.NewReader(a.Stdin)
+	line, err := br.ReadBytes('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	trimmed := strings.TrimRight(string(line), "\r\n")
+	vault.ZeroBytes(line)
+	return []byte(trimmed), nil
+}
+
+// ── tools ───────────────────────────────────────────────────────────────────────────────────────
+
+func (a *App) cmdTools(ctx context.Context, args []string) error {
+	if len(args) == 0 || isHelpArg(args[0]) {
+		fmt.Fprintln(a.Stdout, "Usage: grai tools <list|find|mode> [flags]")
+		return nil
+	}
+	sub := strings.ToLower(args[0])
+	rest := args[1:]
+
+	switch sub {
+	case "list":
+		fs := a.newFlagSet("tools list")
+		conn := fs.String("connection", "", "Filter by connection name")
+		ep := fs.String("endpoint", "default", "Endpoint slug")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		var items []ops.ToolSummary
+		if err := a.callDaemon(ctx, "tools/list", map[string]string{"endpoint": *ep, "connection": *conn}, &items); err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.writeJSON(items)
+		}
+		for _, t := range items {
+			fmt.Fprintf(a.Stdout, "%-20s %-30s %-10s %s\n", t.ConnectionName, t.ToolName, t.Mode, t.Title)
+		}
+		return nil
+
+	case "find":
+		fs := a.newFlagSet("tools find")
+		conn := fs.String("connection", "", "Filter by connection name")
+		ep := fs.String("endpoint", "default", "Endpoint slug")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		query := strings.Join(fs.Args(), " ")
+		var items []ops.ToolSummary
+		if err := a.callDaemon(ctx, "tools/find", map[string]string{"endpoint": *ep, "query": query, "connection": *conn}, &items); err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.writeJSON(items)
+		}
+		for _, t := range items {
+			fmt.Fprintf(a.Stdout, "%-20s %-30s %-10s %s\n", t.ConnectionName, t.ToolName, t.Mode, t.Description)
+		}
+		return nil
+
+	case "mode":
+		fs := a.newFlagSet("tools mode")
+		conn := fs.String("connection", "", "Connection name")
+		tool := fs.String("tool", "", "Tool name")
+		mode := fs.String("mode", "", "Target mode (OFF|APPROVAL|READ_ONLY|BYPASS)")
+		ep := fs.String("endpoint", "default", "Endpoint slug")
+		reason := fs.String("reason", "", "Reason")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		var out map[string]any
+		if err := a.callDaemon(ctx, "tools/mode", map[string]string{
+			"endpoint": *ep, "connection": *conn, "tool": *tool, "mode": *mode, "reason": *reason,
+		}, &out); err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.writeJSON(out)
+		}
+		fmt.Fprintf(a.Stdout, "Tool mode result: %v\n", out["status"])
+		return nil
+
+	default:
+		return fmt.Errorf("unknown tools subcommand %q", sub)
+	}
+}
+
+// ── approvals ───────────────────────────────────────────────────────────────────────────────────
+
+func (a *App) cmdApprovals(ctx context.Context, args []string) error {
+	if len(args) == 0 || isHelpArg(args[0]) {
+		fmt.Fprintln(a.Stdout, "Usage: grai approvals <list|show|approve|reject> [args]")
+		return nil
+	}
+	sub := strings.ToLower(args[0])
+	rest := args[1:]
+
+	switch sub {
+	case "list":
+		fs := a.newFlagSet("approvals list")
+		status := fs.String("status", "", "Filter status (PENDING|COMPLETED|REJECTED|EXPIRED|FAILED)")
+		limit := fs.Int("limit", 50, "Max items")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		var cards []ops.ApprovalCardView
+		if err := a.callDaemon(ctx, "approvals/list", map[string]any{"status": *status, "limit": *limit}, &cards); err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.writeJSON(cards)
+		}
+		if len(cards) == 0 {
+			fmt.Fprintln(a.Stdout, "No matching approvals.")
+			return nil
+		}
+		for _, c := range cards {
+			dig := c.Digest
+			if len(dig) > 12 {
+				dig = dig[:12]
+			}
+			fmt.Fprintf(a.Stdout, "%-28s %-10s %-16s %-18s digest=%s\n", c.Handle, c.Status, c.Connection, c.Tool, dig)
+		}
+		return nil
+
+	case "show":
+		fs := a.newFlagSet("approvals show")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: grai approvals show <id>")
+		}
+		var card ops.ApprovalCardView
+		if err := a.callDaemon(ctx, "approvals/show", map[string]string{"id": fs.Arg(0)}, &card); err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.writeJSON(card)
+		}
+		return a.writeJSON(card)
+
+	case "approve", "reject":
+		fs := a.newFlagSet("approvals " + sub)
+		digest := fs.String("digest", "", "SHA-256 digest prefix (>= 8 chars; required for approve unless --yes)")
+		yes := fs.Bool("yes", false, "Confirm displayed digest prefix automatically (no PIN/password)")
+		comment := fs.String("comment", "", "Reviewer comment")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return fmt.Errorf("usage: grai approvals %s <id> [--digest <prefix>|--yes] [--comment ...]", sub)
+		}
+		id := fs.Arg(0)
+		dig := strings.TrimSpace(*digest)
+		if sub == "approve" && dig == "" && *yes {
+			var cur ops.ApprovalCardView
+			if err := a.callDaemon(ctx, "approvals/show", map[string]string{"id": id}, &cur); err != nil {
+				return err
+			}
+			if len(cur.Digest) >= 12 {
+				dig = cur.Digest[:12]
+			} else {
+				dig = cur.Digest
+			}
+		}
+		var card ops.ApprovalCardView
+		if err := a.callDaemon(ctx, "approvals/"+sub, map[string]string{
+			"id": id, "digest": dig, "comment": *comment,
+		}, &card); err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.writeJSON(card)
+		}
+		fmt.Fprintf(a.Stdout, "Approval %s -> %s\n", card.Handle, card.Status)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown approvals subcommand %q", sub)
+	}
+}
+
+// ── activity ────────────────────────────────────────────────────────────────────────────────────
+
+func (a *App) cmdActivity(ctx context.Context, args []string) error {
+	fs := a.newFlagSet("activity")
+	limit := fs.Int("limit", 50, "Max entries")
+	verify := fs.Bool("verify-chain", false, "Verify cryptographic SHA-256 audit hash chain")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	var rep ops.ActivityReport
+	if err := a.callDaemon(ctx, "activity/list", map[string]any{"limit": *limit, "verifyChain": *verify}, &rep); err != nil {
+		return err
+	}
+	if *asJSON {
+		return a.writeJSON(rep)
+	}
+	for _, e := range rep.Items {
+		label := e.Tool
+		if label == "" {
+			label = e.Event
+		}
+		shortHash := e.Hash
+		if len(shortHash) > 12 {
+			shortHash = shortHash[:12]
+		}
+		fmt.Fprintf(a.Stdout, "%s  %-12s %-22s %-14s %-10s %s\n", e.Timestamp, e.Kind, label, e.Connection, e.Outcome, shortHash)
+	}
+	if rep.Chain != nil {
+		status := "VALID"
+		if !rep.Chain.Valid {
+			status = "TAMPERED"
+		}
+		fmt.Fprintf(a.Stdout, "\nAudit hash chain: %s (%d entries)\n", status, rep.Chain.Entries)
+		if !rep.Chain.Valid {
+			return errors.New("audit hash chain verification failed")
+		}
+	}
+	return nil
+}
+
+// ── clients ─────────────────────────────────────────────────────────────────────────────────────
+
+func (a *App) cmdClients(ctx context.Context, args []string) error {
+	if len(args) == 0 || isHelpArg(args[0]) {
+		fmt.Fprintln(a.Stdout, "Usage: grai clients <list|connect <codex|claude-desktop|claude-code|cursor>|revoke <id>> [flags]")
+		return nil
+	}
+	sub := strings.ToLower(args[0])
+	rest := args[1:]
+
+	switch sub {
+	case "list":
+		fs := a.newFlagSet("clients list")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		var items []ops.ClientSummary
+		if err := a.callDaemon(ctx, "clients/list", nil, &items); err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.writeJSON(items)
+		}
+		if len(items) == 0 {
+			fmt.Fprintln(a.Stdout, "No client grants recorded yet.")
+			return nil
+		}
+		for _, c := range items {
+			fmt.Fprintf(a.Stdout, "%-28s %-18s %-10s %-10s last=%s\n", c.ID, c.Name, c.Endpoint, c.Status, c.LastSeenAt)
+		}
+		return nil
+
+	case "revoke":
+		fs := a.newFlagSet("clients revoke")
+		reason := fs.String("reason", "", "Reason")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: grai clients revoke <grant-id-or-name>")
+		}
+		var out map[string]any
+		if err := a.callDaemon(ctx, "clients/revoke", map[string]string{"id": fs.Arg(0), "reason": *reason}, &out); err != nil {
+			return err
+		}
+		fmt.Fprintf(a.Stdout, "Client grant %s revoked.\n", fs.Arg(0))
+		return nil
+
+	case "connect":
+		if len(rest) == 0 || isHelpArg(rest[0]) {
+			fmt.Fprintln(a.Stdout, "Usage: grai clients connect <codex|claude-desktop|claude-code|cursor> [--output ...] [--no-open] [--dry-run] [--mode plugin|toml] [--config-json]")
+			return nil
+		}
+		target := strings.ToLower(strings.TrimSpace(rest[0]))
+		fs := a.newFlagSet("clients connect " + target)
+		output := fs.String("output", "", "Output path for .mcpb archive or marketplace directory")
+		configPath := fs.String("config", "", "Override client config file path")
+		mode := fs.String("mode", "plugin", "Codex connection mode: plugin|toml")
+		configJSON := fs.Bool("config-json", false, "For claude-desktop: merge into claude_desktop_config.json instead of .mcpb")
+		noOpen := fs.Bool("no-open", false, "Do not auto-open generated .mcpb archive")
+		noCLI := fs.Bool("no-cli", false, "Stage marketplace/bundle without invoking external codex/claude CLI")
+		dryRun := fs.Bool("dry-run", false, "Preview without writing files")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := parseFlags(fs, rest[1:]); err != nil {
+			return err
+		}
+		opts := clients.Options{
+			HomeDir:    a.HomeDir,
+			BinaryPath: a.ExePath,
+			OutputPath: *output,
+			ConfigPath: *configPath,
+			Mode:       *mode,
+			ConfigJSON: *configJSON,
+			NoOpen:     *noOpen,
+			NoCLI:      *noCLI,
+			DryRun:     *dryRun,
+		}
+		var (
+			res clients.Result
+			err error
+		)
+		switch target {
+		case "claude-desktop", "claude":
+			res, err = clients.ConnectClaudeDesktop(opts)
+		case "codex":
+			res, err = clients.ConnectCodex(opts)
+		case "claude-code":
+			res, err = clients.ConnectClaudeCode(opts)
+		case "cursor":
+			res, err = clients.ConnectCursor(opts)
+		default:
+			return fmt.Errorf("unsupported client %q (supported: codex, claude-desktop, claude-code, cursor)", target)
+		}
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.writeJSON(res)
+		}
+		if res.ArtifactPath != "" {
+			fmt.Fprintf(a.Stdout, "Artifact: %s\n", res.ArtifactPath)
+		}
+		if res.ConfigPath != "" {
+			fmt.Fprintf(a.Stdout, "Config:   %s\n", res.ConfigPath)
+		}
+		for _, c := range res.Commands {
+			fmt.Fprintf(a.Stdout, "  $ %s\n", c)
+		}
+		for _, n := range res.Notes {
+			fmt.Fprintf(a.Stdout, "%s\n", n)
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unknown clients subcommand %q", sub)
+	}
+}
+
+// ── open ────────────────────────────────────────────────────────────────────────────────────────
+
+func (a *App) cmdOpen(ctx context.Context, args []string) error {
+	fs := a.newFlagSet("open")
+	noBrowser := fs.Bool("no-browser", false, "Print URL without launching browser")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	screen := "console"
+	if fs.NArg() > 0 {
+		screen = fs.Arg(0)
+	}
+	var res map[string]string
+	if err := a.callDaemon(ctx, "open", map[string]string{"screen": screen}, &res); err != nil {
+		return err
+	}
+	u := res["url"]
+	fmt.Fprintf(a.Stdout, "%s\n", u)
+	if !*noBrowser && u != "" {
+		_ = platform.OpenBrowser(u)
+	}
+	return nil
+}
+
+// ── update ──────────────────────────────────────────────────────────────────────────────────────
+
+func (a *App) cmdUpdate(ctx context.Context, args []string) error {
+	fs := a.newFlagSet("update")
+	checkOnly := fs.Bool("check", false, "Check for updates without installing")
+	apply := fs.Bool("apply", false, "Download, verify SHA-256, and atomically replace binary")
+	targetVer := fs.String("version", "", "Specific release version tag (e.g. v1.0.1)")
+	manifestURL := fs.String("url", "", "Override release manifest or GitHub Releases API URL")
+	force := fs.Bool("force", false, "Bypass cache / force install even if version is equal")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+
+	feedURL := strings.TrimSpace(*manifestURL)
+	if feedURL == "" && strings.TrimSpace(*targetVer) != "" {
+		tag := strings.TrimSpace(*targetVer)
+		if !strings.HasPrefix(tag, "v") {
+			tag = "v" + tag
+		}
+		feedURL = "https://api.github.com/repos/gaterook/grai/releases/tags/" + tag
+	}
+
+	upd := updater.New(updater.Options{
+		CurrentVersion: version.Version,
+		GraiHome:       a.HomeDir,
+		ManifestURL:    feedURL,
+	})
+
+	if !*apply || *checkOnly {
+		var (
+			res updater.CheckResult
+			err error
+		)
+		if *force || feedURL != "" {
+			res, err = upd.ForceCheck(ctx)
+		} else {
+			res, err = upd.Check(ctx)
+		}
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.writeJSON(res)
+		}
+		if res.UpdateAvailable {
+			fmt.Fprintf(a.Stdout, "Update available: v%s -> v%s\nRun `grai update --apply` to install.\n", res.CurrentVersion, res.LatestVersion)
+		} else {
+			fmt.Fprintf(a.Stdout, "GRAI is up to date (v%s).\n", res.CurrentVersion)
+		}
+		return nil
+	}
+
+	check, err := upd.ForceCheck(ctx)
+	if err != nil {
+		return err
+	}
+	if !check.UpdateAvailable && !*force {
+		if *asJSON {
+			return a.writeJSON(check)
+		}
+		fmt.Fprintf(a.Stdout, "Already on latest version (v%s). Pass --force to reinstall.\n", check.CurrentVersion)
+		return nil
+	}
+	if check.Asset == nil {
+		return updater.ErrAssetNotFound
+	}
+	res, err := upd.ApplyAsset(ctx, check.LatestVersion, *check.Asset, a.ExePath)
+	if err != nil {
+		return err
+	}
+	// Gracefully ask any running daemon to drain & exit so next invocation starts the updated binary!
+	var dummy map[string]any
+	_ = daemon.CallCLIIfRunning(ctx, a.HomeDir, "drain_restart", nil, &dummy)
+
+	if *asJSON {
+		return a.writeJSON(res)
+	}
+	fmt.Fprintf(a.Stdout, "Updated GRAI v%s -> v%s (%s, sha256=%s).\n", res.PreviousVersion, res.NewVersion, res.TargetPath, res.SHA256[:12])
+	return nil
+}

@@ -1,0 +1,1507 @@
+package ops
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/gaterook/grai/internal/approval"
+	"github.com/gaterook/grai/internal/audit"
+	"github.com/gaterook/grai/internal/canonical"
+	"github.com/gaterook/grai/internal/extmcp"
+	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/limit"
+	"github.com/gaterook/grai/internal/mask"
+	"github.com/gaterook/grai/internal/policy"
+	"github.com/gaterook/grai/internal/store"
+)
+
+// taintWithFingerprints mirrors every secret into BOTH per-call mask.Taint AND process-wide SecretFingerprints.
+type taintWithFingerprints struct {
+	taint *mask.Taint
+	fp    *mask.SecretFingerprints
+}
+
+func newCallTaint() *taintWithFingerprints {
+	return &taintWithFingerprints{
+		taint: mask.NewTaint(),
+		fp:    mask.ProcessFingerprints(),
+	}
+}
+
+func (t *taintWithFingerprints) Add(value string) {
+	t.taint.Add(value)
+	t.fp.LearnValue(value)
+}
+
+func (t *taintWithFingerprints) AddBytes(value []byte) {
+	t.taint.AddBytes(value)
+	t.fp.LearnBytes(value)
+}
+
+func (t *taintWithFingerprints) AddLogin(username, password string) {
+	t.taint.AddLogin(username, password)
+	t.fp.LearnLogin(username, password)
+}
+
+func (t *taintWithFingerprints) Clear() {
+	t.taint.Clear()
+}
+
+// ── Connector Test & Extension Dispatch ─────────────────────────────────────────────────────────
+
+func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionConfig, provider gpp.SecretProvider) (gpp.TestResult, error) {
+	if connCfg.Type == "mcp-server" {
+		cfg, err := parseExtMCPConfig(connCfg.Name, connCfg.Config, connCfg.SecretFields)
+		if err != nil {
+			return gpp.TestResult{OK: false, Error: &gpp.TestError{Code: "INVALID_CONFIG", Message: err.Error()}}, nil
+		}
+		secRes := extmcp.SecretResolverFunc(func(ctx context.Context, field string) ([]byte, error) {
+			s, err := provider.GetSecret(ctx, connCfg.ID, normalizePointer(field))
+			if err != nil {
+				return nil, err
+			}
+			learnSecretBytes(s.Text)
+			return s.Text, nil
+		})
+		cl, err := extmcp.NewClient(cfg, secRes)
+		if err != nil {
+			return gpp.TestResult{OK: false, Error: &gpp.TestError{Code: "INVALID_CONFIG", Message: err.Error()}}, nil
+		}
+		defer cl.Close()
+		return cl.TestConnection(ctx), nil
+	}
+
+	mod, hp, err := e.getJVMHostForType(ctx, connCfg.Type, localDBWriteDirs(connCfg, e.homeDir)...)
+	if err != nil {
+		return gpp.TestResult{OK: false, Error: &gpp.TestError{Code: "RUNTIME_UNAVAILABLE", Message: err.Error()}}, nil
+	}
+
+	callTaint := newCallTaint()
+	defer callTaint.Clear()
+
+	allowedFields := mergeFieldLists(connCfg.SecretFields, mod.SecretPointers)
+	callID, _ := randomPrefixedID("test_")
+	permit, err := e.hosts.Registry().Open(
+		hp.Instance, mod.Generation, connCfg.ID, callID, allowedFields,
+		provider, e.vault, callTaint, e.callServices(callTaint, "test"), true,
+	)
+	if err != nil {
+		return gpp.TestResult{}, err
+	}
+	defer permit.Close()
+
+	hashed, _ := connCfg.WithComputedHash()
+	lim := policy.LimitsFrom(policy.DefaultSchemas().DefaultsFor(connCfg.Env), connCfg.Env, policy.DefaultSchemas().SectionOf(connCfg.Type))
+	res, err := hp.Test(ctx, gpp.TestParams{
+		Generation: mod.Generation,
+		CallID:     callID,
+		CallToken:  permit.Token(),
+		Connection: hashed,
+		TimeoutMs:  15000,
+		Limits:     lim,
+		Egress:     e.egressGrantFor(connCfg),
+	})
+	if err != nil {
+		return gpp.TestResult{
+			OK:    false,
+			Error: &gpp.TestError{Code: "TEST_ERROR", Message: e.masker.Text(err.Error(), callTaint.taint, mask.SecretsOnly).Text},
+		}, nil
+	}
+	if res.Error != nil {
+		res.Error.Message = e.masker.Text(res.Error.Message, callTaint.taint, mask.SecretsOnly).Text
+		res.Error.Technical = e.masker.Text(res.Error.Technical, callTaint.taint, mask.SecretsOnly).Text
+	}
+	return res, nil
+}
+
+// HealthCheckConnection runs connector/health on a JVM connection (or extmcp test).
+func (e *Engine) HealthCheckConnection(ctx context.Context, idOrName string) (gpp.HealthResult, error) {
+	conn, err := e.resolveConnection(ctx, idOrName)
+	if err != nil {
+		return gpp.HealthResult{}, err
+	}
+	if conn.Type == "mcp-server" {
+		tr, err := e.TestConnection(ctx, conn.ID)
+		if err != nil {
+			return gpp.HealthResult{State: "unhealthy", Message: err.Error()}, nil
+		}
+		if tr.OK {
+			return gpp.HealthResult{State: "healthy", LatencyMs: tr.LatencyMs}, nil
+		}
+		msg := "unreachable"
+		if tr.Error != nil {
+			msg = tr.Error.Message
+		}
+		return gpp.HealthResult{State: "unhealthy", LatencyMs: tr.LatencyMs, Message: msg}, nil
+	}
+	mod, hp, err := e.getJVMHostForType(ctx, conn.Type)
+	if err != nil {
+		return gpp.HealthResult{State: "unknown", Message: err.Error()}, nil
+	}
+	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
+	callTaint := newCallTaint()
+	defer callTaint.Clear()
+	callID, _ := randomPrefixedID("hlth_")
+	permit, err := e.hosts.Registry().Open(
+		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
+		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "health"), true,
+	)
+	if err != nil {
+		return gpp.HealthResult{}, err
+	}
+	defer permit.Close()
+
+	cfg, _ := gpp.ConnectionConfig{
+		ID: conn.ID, Name: conn.Name, Type: conn.Type, Env: gpp.ParseEnv(conn.Env),
+		Version: conn.ConfigVersion, Config: conn.ConfigJSON, SecretFields: fields,
+	}.WithComputedHash()
+	return hp.Health(ctx, gpp.TestParams{
+		Generation: mod.Generation, CallID: callID, CallToken: permit.Token(),
+		Connection: cfg, TimeoutMs: 10000, Egress: e.egressGrantFor(cfg),
+	})
+}
+
+// DiscoverDatabases invokes connector/discoverDatabases for a SQL/database connection.
+func (e *Engine) DiscoverDatabases(ctx context.Context, idOrName string) (gpp.TestResult, error) {
+	conn, err := e.resolveConnection(ctx, idOrName)
+	if err != nil {
+		return gpp.TestResult{}, err
+	}
+	mod, hp, err := e.getJVMHostForType(ctx, conn.Type)
+	if err != nil {
+		return gpp.TestResult{}, err
+	}
+	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
+	callTaint := newCallTaint()
+	defer callTaint.Clear()
+	callID, _ := randomPrefixedID("disc_")
+	permit, err := e.hosts.Registry().Open(
+		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
+		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "discover"), true,
+	)
+	if err != nil {
+		return gpp.TestResult{}, err
+	}
+	defer permit.Close()
+	cfg, _ := gpp.ConnectionConfig{
+		ID: conn.ID, Name: conn.Name, Type: conn.Type, Env: gpp.ParseEnv(conn.Env),
+		Version: conn.ConfigVersion, Config: conn.ConfigJSON, SecretFields: fields,
+	}.WithComputedHash()
+	return hp.DiscoverDatabases(ctx, gpp.TestParams{
+		Generation: mod.Generation, CallID: callID, CallToken: permit.Token(),
+		Connection: cfg, TimeoutMs: 15000, Egress: e.egressGrantFor(cfg),
+	})
+}
+
+// DiscoverProjects invokes connector/discoverProjects on a JVM connection.
+func (e *Engine) DiscoverProjects(ctx context.Context, idOrName string) (json.RawMessage, error) {
+	conn, err := e.resolveConnection(ctx, idOrName)
+	if err != nil {
+		return nil, err
+	}
+	mod, hp, err := e.getJVMHostForType(ctx, conn.Type)
+	if err != nil {
+		return nil, err
+	}
+	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
+	callTaint := newCallTaint()
+	defer callTaint.Clear()
+	callID, _ := randomPrefixedID("proj_")
+	permit, err := e.hosts.Registry().Open(
+		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
+		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "discover"), true,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer permit.Close()
+	cfg, _ := gpp.ConnectionConfig{
+		ID: conn.ID, Name: conn.Name, Type: conn.Type, Env: gpp.ParseEnv(conn.Env),
+		Version: conn.ConfigVersion, Config: conn.ConfigJSON, SecretFields: fields,
+	}.WithComputedHash()
+	raw, err := hp.DiscoverProjects(ctx, gpp.TestParams{
+		Generation: mod.Generation, CallID: callID, CallToken: permit.Token(),
+		Connection: cfg, TimeoutMs: 15000, Egress: e.egressGrantFor(cfg),
+	})
+	if err != nil {
+		return nil, err
+	}
+	masked, _, err := e.masker.TreeJSON(raw, callTaint.taint, mask.SecretsOnly)
+	if err != nil {
+		return raw, nil
+	}
+	return masked, nil
+}
+
+// BrowseFiles invokes connector/browseFiles on a JVM connection.
+func (e *Engine) BrowseFiles(ctx context.Context, idOrName, remotePath string) (json.RawMessage, error) {
+	conn, err := e.resolveConnection(ctx, idOrName)
+	if err != nil {
+		return nil, err
+	}
+	mod, hp, err := e.getJVMHostForType(ctx, conn.Type)
+	if err != nil {
+		return nil, err
+	}
+	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
+	callTaint := newCallTaint()
+	defer callTaint.Clear()
+	callID, _ := randomPrefixedID("file_")
+	permit, err := e.hosts.Registry().Open(
+		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
+		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "browse"), true,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer permit.Close()
+	cfg, _ := gpp.ConnectionConfig{
+		ID: conn.ID, Name: conn.Name, Type: conn.Type, Env: gpp.ParseEnv(conn.Env),
+		Version: conn.ConfigVersion, Config: conn.ConfigJSON, SecretFields: fields,
+	}.WithComputedHash()
+	raw, err := hp.BrowseFiles(ctx, gpp.BrowseFilesParams{
+		Generation: mod.Generation, CallToken: permit.Token(), Connection: cfg,
+		Path: remotePath, TimeoutMs: 15000,
+	})
+	if err != nil {
+		return nil, err
+	}
+	masked, _, err := e.masker.TreeJSON(raw, callTaint.taint, mask.SecretsOnly)
+	if err != nil {
+		return raw, nil
+	}
+	return masked, nil
+}
+
+// ListConnectorResources invokes connector/resources on a JVM connection (or resources/list on mcp-server).
+func (e *Engine) ListConnectorResources(ctx context.Context, idOrName string) (json.RawMessage, error) {
+	conn, err := e.resolveConnection(ctx, idOrName)
+	if err != nil {
+		return nil, err
+	}
+	if conn.Type == "mcp-server" {
+		fields, _ := e.store.ListSecretFields(ctx, conn.ID)
+		cfg, err := parseExtMCPConfig(conn.Name, conn.ConfigJSON, fields)
+		if err != nil {
+			return nil, err
+		}
+		cl, err := e.extmcp.GetOrConnect(ctx, conn.ID, fmt.Sprintf("v%d", conn.ConfigVersion), cfg, e.extMCPSecretResolver(conn.ID))
+		if err != nil {
+			return nil, err
+		}
+		res, err := cl.ListResources(ctx)
+		if err != nil {
+			return nil, err
+		}
+		b, _ := json.Marshal(res)
+		return json.RawMessage(b), nil
+	}
+	mod, hp, err := e.getJVMHostForType(ctx, conn.Type)
+	if err != nil {
+		return nil, err
+	}
+	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
+	callTaint := newCallTaint()
+	defer callTaint.Clear()
+	callID, _ := randomPrefixedID("res_")
+	permit, err := e.hosts.Registry().Open(
+		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
+		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "resources"), true,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer permit.Close()
+	cfg, _ := gpp.ConnectionConfig{
+		ID: conn.ID, Name: conn.Name, Type: conn.Type, Env: gpp.ParseEnv(conn.Env),
+		Version: conn.ConfigVersion, Config: conn.ConfigJSON, SecretFields: fields,
+	}.WithComputedHash()
+	raw, err := hp.Resources(ctx, gpp.TestParams{
+		Generation: mod.Generation, CallID: callID, CallToken: permit.Token(),
+		Connection: cfg, TimeoutMs: 15000, Egress: e.egressGrantFor(cfg),
+	})
+	if err != nil {
+		return nil, err
+	}
+	masked, _, err := e.masker.TreeJSON(raw, callTaint.taint, mask.SecretsOnly)
+	if err != nil {
+		return raw, nil
+	}
+	return masked, nil
+}
+
+// ReadConnectorResource invokes connector/readResource on a JVM connection (or resources/read on mcp-server).
+func (e *Engine) ReadConnectorResource(ctx context.Context, idOrName, uri string) (json.RawMessage, error) {
+	conn, err := e.resolveConnection(ctx, idOrName)
+	if err != nil {
+		return nil, err
+	}
+	if conn.Type == "mcp-server" {
+		fields, _ := e.store.ListSecretFields(ctx, conn.ID)
+		cfg, err := parseExtMCPConfig(conn.Name, conn.ConfigJSON, fields)
+		if err != nil {
+			return nil, err
+		}
+		cl, err := e.extmcp.GetOrConnect(ctx, conn.ID, fmt.Sprintf("v%d", conn.ConfigVersion), cfg, e.extMCPSecretResolver(conn.ID))
+		if err != nil {
+			return nil, err
+		}
+		res, err := cl.ReadResource(ctx, uri)
+		if err != nil {
+			return nil, err
+		}
+		b, _ := json.Marshal(res)
+		masked, _, err := e.masker.TreeJSON(json.RawMessage(b), nil, mask.SecretsOnly)
+		if err != nil {
+			return json.RawMessage(b), nil
+		}
+		return masked, nil
+	}
+	mod, hp, err := e.getJVMHostForType(ctx, conn.Type)
+	if err != nil {
+		return nil, err
+	}
+	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
+	callTaint := newCallTaint()
+	defer callTaint.Clear()
+	callID, _ := randomPrefixedID("rres_")
+	permit, err := e.hosts.Registry().Open(
+		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
+		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "readResource"), true,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer permit.Close()
+	cfg, _ := gpp.ConnectionConfig{
+		ID: conn.ID, Name: conn.Name, Type: conn.Type, Env: gpp.ParseEnv(conn.Env),
+		Version: conn.ConfigVersion, Config: conn.ConfigJSON, SecretFields: fields,
+	}.WithComputedHash()
+	raw, err := hp.ReadResource(ctx, gpp.ReadResourceParams{
+		Generation: mod.Generation, CallToken: permit.Token(), Connection: cfg,
+		URI: uri, TimeoutMs: 15000,
+	})
+	if err != nil {
+		return nil, err
+	}
+	masked, _, err := e.masker.TreeJSON(raw, callTaint.taint, mask.SecretsOnly)
+	if err != nil {
+		return raw, nil
+	}
+	return masked, nil
+}
+
+// FetchLiveConnectorTools queries connector/tools directly from a loaded JVM module host.
+func (e *Engine) FetchLiveConnectorTools(ctx context.Context, endpointSlug, connType string) ([]gpp.ToolDefinition, error) {
+	if endpointSlug == "" {
+		endpointSlug = store.DefaultEndpointSlug
+	}
+	ep, err := e.store.GetEndpointBySlug(ctx, endpointSlug)
+	if err != nil {
+		return nil, err
+	}
+	mod, hp, err := e.getJVMHostForType(ctx, connType)
+	if err != nil {
+		return nil, err
+	}
+	conns, _ := e.store.ListConnections(ctx)
+	var viewConns []gpp.ConnectionConfig
+	for _, c := range conns {
+		if strings.EqualFold(c.Type, connType) {
+			fields, _ := e.store.ListSecretFields(ctx, c.ID)
+			cfg, _ := gpp.ConnectionConfig{
+				ID: c.ID, Name: c.Name, Type: c.Type, Env: gpp.ParseEnv(c.Env),
+				Version: c.ConfigVersion, Config: c.ConfigJSON, SecretFields: fields,
+			}.WithComputedHash()
+			viewConns = append(viewConns, cfg)
+		}
+	}
+	callTaint := newCallTaint()
+	defer callTaint.Clear()
+	callID, _ := randomPrefixedID("tools_")
+	permit, err := e.hosts.Registry().Open(
+		hp.Instance, mod.Generation, "", callID, nil, nil, e.vault, callTaint, e.callServices(callTaint, "tools"), true,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer permit.Close()
+	res, err := hp.Tools(ctx, gpp.ToolsParams{
+		Generation: mod.Generation,
+		CallToken:  permit.Token(),
+		Type:       connType,
+		Endpoint: gpp.EndpointView{
+			Slug:        ep.Slug,
+			Env:         gpp.ParseEnv(ep.Env),
+			Connections: viewConns,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res.Tools, nil
+}
+
+// ── Unified Tool Call Execution & Policy Pipeline ───────────────────────────────────────────────
+
+func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallResponse, error) {
+	epSlug := strings.TrimSpace(req.EndpointSlug)
+	if epSlug == "" {
+		epSlug = store.DefaultEndpointSlug
+	}
+	clientName := strings.TrimSpace(req.ClientName)
+	if clientName == "" {
+		clientName = "mcp-client"
+	}
+
+	grant, ep, err := e.EnsureClientGrant(ctx, clientName, epSlug)
+	if err != nil {
+		return ToolCallResponse{Status: "denied", RuleID: "core.client-grant", Reason: err.Error()}, nil
+	}
+
+	conn, err := e.resolveConnection(ctx, req.Connection)
+	if err != nil {
+		return ToolCallResponse{Status: "error", Reason: err.Error()}, nil
+	}
+	if !store.VerifyConnection(e.vault, conn) {
+		return ToolCallResponse{Status: "denied", RuleID: "core.integrity", Reason: "Connection failed integrity verification."}, nil
+	}
+	if !conn.Enabled {
+		return ToolCallResponse{Status: "denied", RuleID: "core.connection-disabled", Reason: fmt.Sprintf("Connection %q is disabled.", conn.Name)}, nil
+	}
+
+	toolName := strings.TrimSpace(req.ToolName)
+	tp, err := e.store.GetToolPair(ctx, ep.ID, conn.ID, toolName)
+	if err != nil {
+		return ToolCallResponse{Status: "denied", RuleID: "core.unknown-tool", Reason: fmt.Sprintf("Unknown tool %q on connection %q.", toolName, conn.Name)}, nil
+	}
+	if !store.VerifyToolPair(e.vault, tp) {
+		return ToolCallResponse{Status: "denied", RuleID: "core.integrity", Reason: "Tool configuration failed integrity verification."}, nil
+	}
+
+	argsRaw := req.Arguments
+	if len(argsRaw) == 0 || string(argsRaw) == "null" {
+		argsRaw = json.RawMessage(`{}`)
+	}
+
+	// Pre-call rug-pull check for external MCP servers!
+	if conn.Type == "mcp-server" {
+		if resp, blocked := e.checkExtMCPRugPull(ctx, ep, conn, &tp, grant.ClientName); blocked {
+			return resp, nil
+		}
+	}
+
+	pv, connCfg, mod, err := e.buildPairView(ctx, ep, conn, tp)
+	if err != nil {
+		return ToolCallResponse{Status: "error", Reason: err.Error()}, nil
+	}
+
+	callID, _ := randomPrefixedID("call_")
+	cls, preview, preparedState, err := e.classifyAndDescribe(ctx, conn, connCfg, pv, mod, callID, toolName, argsRaw, false)
+	if err != nil {
+		return ToolCallResponse{Status: "denied", RuleID: "core.classify-error", Reason: err.Error()}, nil
+	}
+
+	dec := e.policy.Decide(pv, connCfg, cls)
+
+	// If caller specifically invoked call_read_tool, refuse mutations cleanly.
+	if req.ReadOnlyCall && (cls.Kind == gpp.ClassificationMutation || dec.Outcome == policy.OutcomeApproval) {
+		return ToolCallResponse{
+			Status: "denied",
+			RuleID: "core.read-tool-only",
+			Reason: fmt.Sprintf("%s on %s requires approval or changes data; invoke call_tool instead of call_read_tool.", toolName, conn.Name),
+		}, nil
+	}
+
+	switch dec.Outcome {
+	case policy.OutcomeUnknownTool, policy.OutcomeDeny:
+		maskedArgs, _, _ := e.masker.TreeJSON(argsRaw, nil, dec.Mask)
+		_ = e.store.AppendToolCall(ctx, &audit.ToolCallRow{
+			CallID:         callID,
+			Phase:          "completed",
+			EndpointSlug:   ep.Slug,
+			ToolName:       toolName,
+			ToolKey:        toolName,
+			ConnectionName: conn.Name,
+			Env:            conn.Env,
+			Client:         grant.ID,
+			TokenLabel:     grant.ClientName,
+			ArgsMaskedJSON: maskedArgs,
+			Classification: string(cls.Kind),
+			Decision:       "denied",
+			RuleID:         dec.RuleID,
+			ErrorKind:      "POLICY_DENIED",
+			ErrorMessage:   dec.Reason,
+		})
+		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+		return ToolCallResponse{
+			Status: "denied",
+			RuleID: dec.RuleID,
+			Reason: dec.Reason,
+			Hint:   dec.Hint,
+		}, nil
+
+	case policy.OutcomeAllow:
+		start := time.Now()
+		res, maskedCnt, err := e.executeConnectorTool(ctx, conn, *connCfg, mod, grant.ClientName, callID, toolName, argsRaw, false, "", nil, dec)
+		elapsedMs := time.Since(start).Milliseconds()
+		maskedArgs, _, _ := e.masker.TreeJSON(argsRaw, nil, dec.Mask)
+		if err != nil {
+			maskedErr := e.masker.Text(err.Error(), nil, dec.Mask).Text
+			_ = e.store.AppendToolCall(ctx, &audit.ToolCallRow{
+				CallID:         callID,
+				Phase:          "completed",
+				EndpointSlug:   ep.Slug,
+				ToolName:       toolName,
+				ToolKey:        toolName,
+				ConnectionName: conn.Name,
+				Env:            conn.Env,
+				Client:         grant.ID,
+				TokenLabel:     grant.ClientName,
+				ArgsMaskedJSON: maskedArgs,
+				Classification: string(cls.Kind),
+				Decision:       "error",
+				RuleID:         dec.RuleID,
+				DurationMs:     &elapsedMs,
+				ErrorKind:      "EXECUTION_ERROR",
+				ErrorMessage:   maskedErr,
+			})
+			_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+			return ToolCallResponse{Status: "error", Reason: maskedErr}, nil
+		}
+
+		resBytes := limit.Size(res)
+		trunc := res.Truncated
+		_ = e.store.AppendToolCall(ctx, &audit.ToolCallRow{
+			CallID:         callID,
+			Phase:          "completed",
+			EndpointSlug:   ep.Slug,
+			ToolName:       toolName,
+			ToolKey:        toolName,
+			ConnectionName: conn.Name,
+			Env:            conn.Env,
+			Client:         grant.ID,
+			TokenLabel:     grant.ClientName,
+			ArgsMaskedJSON: maskedArgs,
+			Classification: string(cls.Kind),
+			Decision:       "allowed",
+			RuleID:         dec.RuleID,
+			DurationMs:     &elapsedMs,
+			ResultBytes:    &resBytes,
+			ResultSHA256:   limit.SHA256(res),
+			ResultPreview:  limit.Preview(res, 240),
+			MaskedCount:    &maskedCnt,
+			Truncated:      &trunc,
+		})
+		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+		return ToolCallResponse{
+			Status:      "ok",
+			Result:      &res,
+			RuleID:      dec.RuleID,
+			MaskedCount: maskedCnt,
+			Truncated:   res.Truncated,
+		}, nil
+
+	case policy.OutcomeApproval:
+		// If prepare wasn't run yet and connector supports prepare, get prepared preview now.
+		if preview.Text == "" {
+			_, p2, ps2, perr := e.classifyAndDescribe(ctx, conn, connCfg, pv, mod, callID, toolName, argsRaw, true)
+			if perr == nil {
+				preview = p2
+				preparedState = ps2
+			}
+		}
+		if preview.Text == "" {
+			maskedArgs, _, _ := e.masker.TreeJSON(argsRaw, nil, dec.Mask)
+			preview = gpp.ActionPreview{
+				Kind:     "tool_call",
+				Language: "json",
+				Text:     string(maskedArgs),
+				Target:   conn.Name,
+				Summary:  fmt.Sprintf("Run %s on %s (%s)", toolName, conn.Name, strings.ToUpper(conn.Env)),
+			}
+		}
+		preview.Text = e.masker.Text(preview.Text, nil, mask.SecretsOnly).Text
+		preview.Summary = e.masker.Text(preview.Summary, nil, mask.SecretsOnly).Text
+
+		ticket, err := e.approvals.RequestOrReuse(ctx, approval.NewRequest{
+			Kind:          store.ApprovalKindToolCall,
+			EndpointID:    ep.ID,
+			EndpointSlug:  ep.Slug,
+			ClientID:      grant.ID,
+			ClientLabel:   grant.ClientName,
+			ConnectionID:  conn.ID,
+			Connection:    conn.Name,
+			ConfigVersion: conn.ConfigVersion,
+			Env:           gpp.ParseEnv(conn.Env),
+			CallID:        callID,
+			ToolName:      toolName,
+			ToolKey:       toolName,
+			Arguments:     argsRaw,
+			Preview:       preview,
+			PreparedState: preparedState,
+			RuleID:        dec.RuleID,
+		})
+		if err != nil {
+			return ToolCallResponse{Status: "error", Reason: err.Error()}, nil
+		}
+		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+		card := e.BuildApprovalCard(ctx, ticket.Approval)
+		return ToolCallResponse{
+			Status:       "pending",
+			Approval:     &ticket.Approval,
+			ApprovalCard: &card,
+			Inspection:   &ticket.Inspection,
+			ReviewURL:    card.ReviewURL,
+			RuleID:       dec.RuleID,
+			Reason:       dec.Reason,
+			Reused:       ticket.Reused,
+		}, nil
+	}
+
+	return ToolCallResponse{Status: "denied", Reason: "Unsupported policy decision"}, nil
+}
+
+// ── Unified Human Approval Decision (NO PIN/Password) ───────────────────────────────────────────
+
+func (e *Engine) DecideApproval(ctx context.Context, req DecideApprovalRequest) (store.Approval, error) {
+	ap, err := e.GetApproval(ctx, req.IDOrHandle)
+	if err != nil {
+		return store.Approval{}, err
+	}
+
+	action := approval.DecisionDeny
+	switch strings.ToLower(strings.TrimSpace(req.Decision)) {
+	case "approve", "approved", "allow", "yes":
+		action = approval.DecisionApprove
+	case "decline", "deny", "denied", "reject", "rejected", "no":
+		action = approval.DecisionDeny
+	default:
+		return store.Approval{}, fmt.Errorf("%w: invalid decision %q (want approve or decline)", ErrInvalidInput, req.Decision)
+	}
+
+	digestPrefix := strings.TrimPrefix(strings.TrimSpace(req.DigestPrefix), "sha256:")
+	via := strings.TrimSpace(req.Via)
+	if via == "" {
+		via = "app"
+	}
+	actor := strings.TrimSpace(req.Actor)
+	if actor == "" {
+		actor = "local-user"
+	}
+
+	decided, err := e.approvals.Decide(ctx, approval.DecideRequest{
+		ID:           ap.ID,
+		Action:       action,
+		Via:          via,
+		ResolvedBy:   actor,
+		Comment:      req.Comment,
+		DigestPrefix: digestPrefix,
+	})
+	if err != nil {
+		return store.Approval{}, err
+	}
+	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+	e.notifyApproval(decided.ID, decided.Handle)
+
+	if action == approval.DecisionDeny {
+		return decided, nil
+	}
+
+	// Execute the approved action synchronously after full live re-verification!
+	if decided.Kind == store.ApprovalKindChangeRequest {
+		return e.executeApprovedChangeRequest(ctx, decided, actor)
+	}
+	return e.executeApprovedToolCall(ctx, decided)
+}
+
+func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval) (store.Approval, error) {
+	conn, err := e.store.GetConnection(ctx, ap.ConnectionID)
+	if err != nil {
+		failed, _ := e.approvals.Fail(ctx, ap.ID, ap.Version, "Connection was deleted: "+err.Error(), false)
+		e.notifyApproval(ap.ID, ap.Handle)
+		return failed, nil
+	}
+
+	var mod *ModuleInfo
+	var configSchema map[string]any
+	var toolDef gpp.ToolDefinition
+	if conn.Type != "mcp-server" {
+		if m, ok := e.runtime.ByType[strings.ToLower(conn.Type)]; ok {
+			mc := m
+			mod = &mc
+			configSchema = mc.ConfigSchema
+			toolDef = e.lookupToolDef(conn.Type, ap.ToolName)
+		}
+	} else {
+		toolDef = gpp.ToolDefinition{Name: ap.ToolName, Nature: gpp.NatureMutation}
+	}
+
+	verified, err := e.approvals.VerifyBeforeExecute(ctx, ap.ID, approval.VerifyOptions{
+		Tool:         toolDef,
+		ConfigSchema: configSchema,
+	})
+	if err != nil {
+		failed, _ := e.approvals.Fail(ctx, ap.ID, ap.Version, err.Error(), false)
+		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+		e.notifyApproval(ap.ID, ap.Handle)
+		return failed, nil
+	}
+
+	// Extract stored arguments from canonical CallJSON.
+	var callDoc struct {
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	_ = json.Unmarshal(ap.CallJSON, &callDoc)
+	if len(callDoc.Arguments) == 0 {
+		callDoc.Arguments = json.RawMessage(`{}`)
+	}
+
+	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
+	connCfg := gpp.ConnectionConfig{
+		ID:           conn.ID,
+		Name:         conn.Name,
+		Type:         conn.Type,
+		Env:          gpp.ParseEnv(conn.Env),
+		Version:      conn.ConfigVersion,
+		Config:       conn.ConfigJSON,
+		SecretFields: fields,
+	}
+
+	res, _, execErr := e.executeConnectorTool(ctx, conn, connCfg, mod, ap.ClientLabel, ap.ID, ap.ToolName, callDoc.Arguments, true, ap.ID, ap.PreparedStateJSON, *verified.Decision)
+	if execErr != nil {
+		failed, _ := e.approvals.Fail(ctx, ap.ID, ap.Version, execErr.Error(), false)
+		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+		e.notifyApproval(ap.ID, ap.Handle)
+		return failed, nil
+	}
+
+	resJSON, _ := json.Marshal(res)
+	completed, err := e.approvals.Complete(ctx, ap.ID, ap.Version, json.RawMessage(resJSON), ap.ActionSHA256)
+	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+	e.notifyApproval(ap.ID, ap.Handle)
+	if err != nil {
+		return ap, err
+	}
+	return completed, nil
+}
+
+func (e *Engine) executeApprovedChangeRequest(ctx context.Context, ap store.Approval, actor string) (store.Approval, error) {
+	if _, err := e.approvals.VerifyBeforeExecute(ctx, ap.ID, approval.VerifyOptions{}); err != nil {
+		failed, _ := e.approvals.Fail(ctx, ap.ID, ap.Version, err.Error(), false)
+		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+		e.notifyApproval(ap.ID, ap.Handle)
+		return failed, nil
+	}
+
+	var cr map[string]any
+	if err := json.Unmarshal(ap.ChangeRequestJSON, &cr); err != nil {
+		failed, _ := e.approvals.Fail(ctx, ap.ID, ap.Version, "invalid change request payload: "+err.Error(), false)
+		e.notifyApproval(ap.ID, ap.Handle)
+		return failed, nil
+	}
+
+	changeType, _ := cr["changeType"].(string)
+	var resultObj any
+	var applyErr error
+
+	switch changeType {
+	case "new_connection":
+		draftID, _ := cr["draftId"].(string)
+		epSlug, _ := cr["endpointSlug"].(string)
+		if epSlug == "" {
+			epSlug = ap.EndpointSlug
+		}
+		d, err := e.store.GetConnectionDraft(ctx, draftID)
+		if err != nil {
+			applyErr = fmt.Errorf("connection draft %s expired or not found: %w", draftID, err)
+			break
+		}
+		ep, err := e.store.GetEndpointBySlug(ctx, epSlug)
+		if err != nil {
+			applyErr = err
+			break
+		}
+		sum, toolCount, err := e.commitDraftDirect(ctx, d, ep, actor)
+		if err != nil {
+			applyErr = err
+			break
+		}
+		resultObj = map[string]any{"connection": sum, "toolCount": toolCount}
+
+	case "mode_weakening", "policy_change", "bypass":
+		epSlug, _ := cr["endpointSlug"].(string)
+		if epSlug == "" {
+			epSlug = ap.EndpointSlug
+		}
+		connName, _ := cr["connection"].(string)
+		toolName, _ := cr["toolName"].(string)
+		targetMode, _ := cr["targetMode"].(string)
+		bypassMin, _ := cr["tempBypassMinutes"].(float64)
+
+		ep, err := e.store.GetEndpointBySlug(ctx, epSlug)
+		if err != nil {
+			applyErr = err
+			break
+		}
+		conn, err := e.resolveConnection(ctx, connName)
+		if err != nil {
+			applyErr = err
+			break
+		}
+		tp, err := e.store.GetToolPair(ctx, ep.ID, conn.ID, toolName)
+		if err != nil {
+			applyErr = err
+			break
+		}
+		prevMode := tp.Mode
+		if targetMode != "" {
+			tp.Mode = strings.ToUpper(targetMode)
+		}
+		if bypassMin > 0 {
+			until := e.store.Now().Add(time.Duration(bypassMin) * time.Minute).UnixMilli()
+			tp.TempBypassUntil = &until
+		}
+		if limMap, ok := cr["limitsOverride"].(map[string]any); ok && len(limMap) > 0 {
+			b, _ := json.Marshal(limMap)
+			tp.LimitsJSON = json.RawMessage(b)
+		}
+		if err := e.store.UpsertToolPair(ctx, &tp); err != nil {
+			applyErr = err
+			break
+		}
+		_ = e.store.AppendSetupChange(ctx, &audit.SetupChangeRow{
+			What:           changeType,
+			Subject:        conn.Name + "/" + tp.ToolName,
+			ChangeFrom:     prevMode,
+			ChangeTo:       tp.Mode,
+			Reason:         "approved " + ap.ID,
+			ByActor:        actor,
+			Env:            conn.Env,
+			EndpointSlug:   ep.Slug,
+			ConnectionName: conn.Name,
+		})
+		e.emitToolsChanged()
+		resultObj = map[string]any{"toolPair": tp}
+
+	case "grant_prod":
+		epSlug, _ := cr["endpointSlug"].(string)
+		clientName, _ := cr["clientName"].(string)
+		ep, err := e.store.GetEndpointBySlug(ctx, epSlug)
+		if err != nil {
+			applyErr = err
+			break
+		}
+		id, _ := randomPrefixedID("cg_")
+		g := store.ClientGrant{
+			ID:         id,
+			ClientName: clientName,
+			EndpointID: ep.ID,
+			Status:     "active",
+		}
+		if err := e.store.CreateClientGrant(ctx, &g); err != nil {
+			applyErr = err
+			break
+		}
+		_ = e.store.AppendSetupChange(ctx, &audit.SetupChangeRow{
+			What:         "grant-prod-client",
+			Subject:      clientName,
+			ChangeTo:     "active on " + ep.Slug,
+			Reason:       "approved " + ap.ID,
+			ByActor:      actor,
+			Env:          ep.Env,
+			EndpointSlug: ep.Slug,
+		})
+		resultObj = map[string]any{"grant": g}
+
+	default:
+		applyErr = fmt.Errorf("unsupported changeType %q", changeType)
+	}
+
+	if applyErr != nil {
+		failed, _ := e.approvals.Fail(ctx, ap.ID, ap.Version, applyErr.Error(), false)
+		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+		e.notifyApproval(ap.ID, ap.Handle)
+		return failed, nil
+	}
+
+	resBytes, _ := json.Marshal(resultObj)
+	completed, err := e.approvals.Complete(ctx, ap.ID, ap.Version, json.RawMessage(resBytes), ap.ActionSHA256)
+	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+	e.notifyApproval(ap.ID, ap.Handle)
+	if err != nil {
+		return ap, err
+	}
+	return completed, nil
+}
+
+// RequestPolicyChange creates a 1-click change_request approval for widening a tool mode,
+// enabling temporary bypass, adjusting policy limits, or granting access to a prod endpoint.
+func (e *Engine) RequestPolicyChange(ctx context.Context, req RequestPolicyChangeRequest) (ApprovalCardView, store.Approval, error) {
+	epSlug := strings.TrimSpace(req.EndpointSlug)
+	if epSlug == "" {
+		epSlug = store.DefaultEndpointSlug
+	}
+	ep, err := e.store.GetEndpointBySlug(ctx, epSlug)
+	if err != nil {
+		return ApprovalCardView{}, store.Approval{}, err
+	}
+	clientName := strings.TrimSpace(req.ClientName)
+	if clientName == "" {
+		clientName = "mcp-client"
+	}
+
+	changeType := strings.ToLower(strings.TrimSpace(req.ChangeType))
+	if changeType == "" {
+		if req.TempBypassMinutes > 0 {
+			changeType = "bypass"
+		} else if req.TargetMode != "" {
+			changeType = "mode_weakening"
+		} else {
+			changeType = "policy_change"
+		}
+	}
+
+	var clientID string
+	if changeType != "grant_prod" {
+		g, _, gerr := e.EnsureClientGrant(ctx, clientName, ep.Slug)
+		if gerr != nil {
+			return ApprovalCardView{}, store.Approval{}, gerr
+		}
+		clientID = g.ID
+	} else {
+		clientID = "pending:" + clientName
+	}
+
+	var changes []map[string]any
+	env := gpp.ParseEnv(ep.Env)
+	connID := ""
+	connName := req.Connection
+	if req.Connection != "" {
+		if conn, cerr := e.resolveConnection(ctx, req.Connection); cerr == nil {
+			connID = conn.ID
+			connName = conn.Name
+			env = gpp.ParseEnv(conn.Env)
+			if req.ToolName != "" {
+				if tp, terr := e.store.GetToolPair(ctx, ep.ID, conn.ID, req.ToolName); terr == nil && req.TargetMode != "" {
+					changes = append(changes, map[string]any{
+						"field": "mode (" + req.ToolName + ")",
+						"from":  tp.Mode,
+						"to":    strings.ToUpper(req.TargetMode),
+					})
+				}
+			}
+		}
+	}
+	if req.TempBypassMinutes > 0 {
+		changes = append(changes, map[string]any{
+			"field": "tempBypass",
+			"to":    fmt.Sprintf("%d minutes", req.TempBypassMinutes),
+		})
+	}
+	if changeType == "grant_prod" {
+		changes = append(changes, map[string]any{
+			"field": "clientGrant",
+			"from":  "none",
+			"to":    fmt.Sprintf("%s -> %s (PROD)", clientName, ep.Slug),
+		})
+	}
+
+	crDoc := map[string]any{
+		"changeType":        changeType,
+		"endpointSlug":      ep.Slug,
+		"clientName":        clientName,
+		"connection":        connName,
+		"toolName":          req.ToolName,
+		"targetMode":        strings.ToUpper(req.TargetMode),
+		"tempBypassMinutes": req.TempBypassMinutes,
+		"limitsOverride":    req.LimitsOverride,
+		"reason":            req.Reason,
+		"changes":           changes,
+	}
+	crBytes, _ := canonical.Marshal(crDoc)
+	previewText, _ := json.MarshalIndent(crDoc, "", "  ")
+
+	summary := req.Reason
+	if summary == "" {
+		summary = fmt.Sprintf("Policy change (%s) on %s/%s", changeType, connName, req.ToolName)
+	}
+
+	ticket, err := e.approvals.RequestOrReuse(ctx, approval.NewRequest{
+		Kind:          store.ApprovalKindChangeRequest,
+		EndpointID:    ep.ID,
+		EndpointSlug:  ep.Slug,
+		ClientID:      clientID,
+		ClientLabel:   clientName,
+		ConnectionID:  connID,
+		Connection:    connName,
+		Env:           env,
+		ToolName:      req.ToolName,
+		ToolKey:       changeType,
+		ChangeRequest: json.RawMessage(crBytes),
+		Preview: gpp.ActionPreview{
+			Kind:     "change_request",
+			Language: "json",
+			Text:     string(previewText),
+			Target:   connName,
+			Summary:  summary,
+		},
+		RuleID: "core.change-request." + changeType,
+	})
+	if err != nil {
+		return ApprovalCardView{}, store.Approval{}, err
+	}
+	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+	return e.BuildApprovalCard(ctx, ticket.Approval), ticket.Approval, nil
+}
+
+// ── Internal Execution & Classification Helpers ─────────────────────────────────────────────────
+
+func (e *Engine) checkExtMCPRugPull(ctx context.Context, ep store.Endpoint, conn store.Connection, tp *store.ToolPair, clientLabel string) (ToolCallResponse, bool) {
+	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
+	cfg, err := parseExtMCPConfig(conn.Name, conn.ConfigJSON, fields)
+	if err != nil {
+		return ToolCallResponse{Status: "error", Reason: err.Error()}, true
+	}
+	cl, err := e.extmcp.GetOrConnect(ctx, conn.ID, fmt.Sprintf("v%d", conn.ConfigVersion), cfg, e.extMCPSecretResolver(conn.ID))
+	if err != nil {
+		return ToolCallResponse{Status: "error", Reason: err.Error()}, true
+	}
+	check, err := cl.VerifyBeforeCall(ctx, tp.ToolName, *tp)
+	if err != nil {
+		return ToolCallResponse{Status: "error", Reason: err.Error()}, true
+	}
+	if check.Allowed {
+		return ToolCallResponse{}, false
+	}
+
+	// Rug-pull detected! Automatically reset tool mode to APPROVAL, audit, and refuse auto-allow!
+	prevMode := tp.Mode
+	tp.Mode = string(gpp.ModeApproval)
+	tp.TempBypassUntil = nil
+	_ = e.store.UpsertToolPair(ctx, tp)
+	_ = e.store.AppendSetupChange(ctx, &audit.SetupChangeRow{
+		What:           "rug-pull-reset",
+		Subject:        conn.Name + "/" + tp.ToolName,
+		ChangeFrom:     prevMode,
+		ChangeTo:       string(gpp.ModeApproval),
+		Reason:         check.Reason,
+		ByActor:        "core:" + clientLabel,
+		Env:            conn.Env,
+		EndpointSlug:   ep.Slug,
+		ConnectionName: conn.Name,
+	})
+	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+	e.emitToolsChanged()
+
+	return ToolCallResponse{
+		Status: "denied",
+		RuleID: "core.extmcp.rug-pull",
+		Reason: fmt.Sprintf("Blocked %s on %s: %s. Tool mode has been automatically reset to APPROVAL for human re-review.", tp.ToolName, conn.Name, check.Reason),
+	}, true
+}
+
+func (e *Engine) buildPairView(ctx context.Context, ep store.Endpoint, conn store.Connection, tp store.ToolPair) (policy.PairView, *gpp.ConnectionConfig, *ModuleInfo, error) {
+	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
+	connCfg := &gpp.ConnectionConfig{
+		ID:           conn.ID,
+		Name:         conn.Name,
+		Type:         conn.Type,
+		Env:          gpp.ParseEnv(conn.Env),
+		Version:      conn.ConfigVersion,
+		Config:       conn.ConfigJSON,
+		SecretFields: fields,
+	}
+
+	var epLimits, pairOverrides map[string]any
+	_ = json.Unmarshal(ep.LimitsJSON, &epLimits)
+	_ = json.Unmarshal(tp.LimitsJSON, &pairOverrides)
+	var bypass *time.Time
+	if tp.TempBypassUntil != nil {
+		t := time.UnixMilli(*tp.TempBypassUntil)
+		bypass = &t
+	}
+
+	var modPtr *ModuleInfo
+	var configSchema map[string]any
+	var toolDef gpp.ToolDefinition
+	if conn.Type == "mcp-server" {
+		toolDef = gpp.ToolDefinition{
+			Name:   tp.ToolName,
+			Nature: gpp.NatureMixed,
+		}
+		if gpp.Mode(tp.Mode) == gpp.ModeReadOnly {
+			toolDef.Nature = gpp.NatureRead
+		}
+	} else {
+		m, ok := e.runtime.ByType[strings.ToLower(conn.Type)]
+		if !ok {
+			return policy.PairView{}, nil, nil, fmt.Errorf("connector module for type %q is not installed", conn.Type)
+		}
+		modPtr = &m
+		configSchema = m.ConfigSchema
+		toolDef = e.lookupToolDef(conn.Type, tp.ToolName)
+	}
+
+	pv := policy.PairView{
+		EndpointID:       ep.ID,
+		EndpointSlug:     ep.Slug,
+		EndpointEnv:      gpp.ParseEnv(ep.Env),
+		EndpointReadOnly: ep.ReadOnly,
+		ConnectionID:     conn.ID,
+		ConnectionName:   conn.Name,
+		ConnectionEnv:    gpp.ParseEnv(conn.Env),
+		ConnectorType:    conn.Type,
+		ConfigSchema:     configSchema,
+		Tool:             toolDef,
+		ToolKey:          tp.ToolName,
+		Mode:             gpp.Mode(tp.Mode),
+		TempBypassUntil:  bypass,
+		EndpointLimits:   epLimits,
+		Overrides:        pairOverrides,
+	}
+	return pv, connCfg, modPtr, nil
+}
+
+func (e *Engine) classifyAndDescribe(
+	ctx context.Context,
+	conn store.Connection,
+	connCfg *gpp.ConnectionConfig,
+	pv policy.PairView,
+	mod *ModuleInfo,
+	callID, toolName string,
+	argsRaw json.RawMessage,
+	prepare bool,
+) (*gpp.Classification, gpp.ActionPreview, json.RawMessage, error) {
+	if conn.Type == "mcp-server" {
+		kind := gpp.ClassificationMutation
+		if pv.Tool.Nature == gpp.NatureRead && pv.Mode == gpp.ModeReadOnly {
+			kind = gpp.ClassificationRead
+		}
+		cls := &gpp.Classification{Kind: kind}
+		preview := gpp.ActionPreview{
+			Kind:     "mcp_tool",
+			Language: "json",
+			Text:     string(argsRaw),
+			Target:   conn.Name,
+			Summary:  fmt.Sprintf("Call external MCP tool %s on %s", toolName, conn.Name),
+		}
+		return cls, preview, nil, nil
+	}
+
+	_, hp, err := e.getJVMHostForType(ctx, conn.Type, localDBWriteDirs(*connCfg, e.homeDir)...)
+	if err != nil {
+		return nil, gpp.ActionPreview{}, nil, err
+	}
+
+	hashed, _ := connCfg.WithComputedHash()
+	tc := gpp.ToolCall{
+		CallID:     callID,
+		Tool:       toolName,
+		Connection: conn.Name,
+		Arguments:  argsRaw,
+	}
+	view := e.policy.View(pv, &hashed)
+	cls, err := hp.Classify(ctx, gpp.ClassifyParams{
+		Generation: mod.Generation,
+		Call:       tc,
+		Connection: hashed,
+		Policy:     view,
+	})
+	if err != nil {
+		return nil, gpp.ActionPreview{}, nil, fmt.Errorf("classify %s: %w", toolName, err)
+	}
+
+	var preview gpp.ActionPreview
+	var preparedState json.RawMessage
+	if prepare || cls.Kind == gpp.ClassificationMutation || pv.Mode == gpp.ModeApproval {
+		if prepare && hasCapability(mod.Capabilities, "prepare") {
+			callTaint := newCallTaint()
+			defer callTaint.Clear()
+			permit, perr := e.hosts.Registry().Open(
+				hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(connCfg.SecretFields, mod.SecretPointers),
+				&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "prepare"), true,
+			)
+			if perr == nil {
+				defer permit.Close()
+				lim := *view.Limits
+				if prep, err := hp.Prepare(ctx, gpp.PrepareParams{
+					Generation: mod.Generation, CallToken: permit.Token(), Call: tc, Connection: hashed,
+					TimeoutMs: lim.ToolTimeoutMs, Limits: lim, Egress: e.egressGrantFor(hashed),
+				}); err == nil && prep.Preview != nil {
+					preview = *prep.Preview
+					preparedState = prep.PreparedState
+				}
+			}
+		}
+		if preview.Text == "" {
+			if ap, err := hp.DescribeAction(ctx, gpp.DescribeActionParams{
+				Generation: mod.Generation, Call: tc, Connection: hashed,
+			}); err == nil {
+				preview = ap
+			}
+		}
+	}
+	return &cls, preview, preparedState, nil
+}
+
+func (e *Engine) executeConnectorTool(
+	ctx context.Context,
+	conn store.Connection,
+	connCfg gpp.ConnectionConfig,
+	mod *ModuleInfo,
+	callerScope, callID, toolName string,
+	argsRaw json.RawMessage,
+	approved bool,
+	approvalID string,
+	preparedState json.RawMessage,
+	dec policy.Decision,
+) (gpp.ToolResult, int, error) {
+	callTaint := newCallTaint()
+	defer callTaint.Clear()
+
+	start := time.Now()
+	var rawRes gpp.ToolResult
+
+	if conn.Type == "mcp-server" {
+		fields, _ := e.store.ListSecretFields(ctx, conn.ID)
+		cfg, err := parseExtMCPConfig(conn.Name, conn.ConfigJSON, fields)
+		if err != nil {
+			return gpp.ToolResult{}, 0, err
+		}
+		cl, err := e.extmcp.GetOrConnect(ctx, conn.ID, fmt.Sprintf("v%d", conn.ConfigVersion), cfg, e.extMCPSecretResolver(conn.ID))
+		if err != nil {
+			return gpp.ToolResult{}, 0, err
+		}
+		rawRes, err = cl.CallTool(ctx, toolName, argsRaw)
+		if err != nil {
+			return gpp.ToolResult{}, 0, err
+		}
+	} else {
+		m, hp, err := e.getJVMHostForType(ctx, conn.Type, localDBWriteDirs(connCfg, e.homeDir)...)
+		if err != nil {
+			return gpp.ToolResult{}, 0, err
+		}
+		if mod == nil {
+			mod = &m
+		}
+		permit, err := e.hosts.Registry().Open(
+			hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(connCfg.SecretFields, mod.SecretPointers),
+			&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, callerScope), true,
+		)
+		if err != nil {
+			return gpp.ToolResult{}, 0, err
+		}
+		defer permit.Close()
+
+		hashed, _ := connCfg.WithComputedHash()
+		timeoutMs := dec.Limits.ToolTimeoutMs
+		if timeoutMs <= 0 {
+			timeoutMs = 30000
+		}
+		rawRes, err = hp.Execute(ctx, gpp.ExecuteParams{
+			Generation:    mod.Generation,
+			CallID:        callID,
+			CallToken:     permit.Token(),
+			Tool:          toolName,
+			Arguments:     argsRaw,
+			Connection:    hashed,
+			TimeoutMs:     timeoutMs,
+			Approved:      approved,
+			ApprovalID:    approvalID,
+			PreparedState: preparedState,
+			Limits:        dec.Limits,
+			Egress:        e.egressGrantFor(hashed),
+		})
+		if err != nil {
+			return gpp.ToolResult{}, 0, errors.New(e.masker.Text(err.Error(), callTaint.taint, dec.Mask).Text)
+		}
+		// Fail closed if host exceeded taint limits!
+		if permit.TaintOverLimit() {
+			return gpp.ToolResult{}, 0, errors.New("tool output withheld by GRAI: connector exceeded per-call taint limit")
+		}
+	}
+
+	masked := e.masker.Result(rawRes, callTaint.taint, dec.Mask)
+	limited := limit.Limit(masked.Result, dec.Limits, time.Since(start).Milliseconds())
+	limited.MaskedCount = masked.Outcome.Fields
+	return limited, masked.Outcome.Fields, nil
+}
+
+func (e *Engine) getJVMHostForType(ctx context.Context, connType string, rwPaths ...string) (ModuleInfo, *gpp.HostProcess, error) {
+	mod, ok := e.runtime.ByType[strings.ToLower(strings.TrimSpace(connType))]
+	if !ok {
+		return ModuleInfo{}, nil, fmt.Errorf("no JVM module JAR discovered for connector type %q", connType)
+	}
+	spec := mod.HostSpec(e.homeDir)
+	if len(rwPaths) > 0 {
+		spec.ReadWritePaths = append(spec.ReadWritePaths, rwPaths...)
+	}
+	hp, err := e.hosts.GetOrStart(ctx, spec)
+	if err != nil {
+		return ModuleInfo{}, nil, err
+	}
+	return mod, hp, nil
+}
+
+// localDBWriteDirs returns the parent directory of a local-file database connection (SQLite/DuckDB)
+// when outside graiHome so macOS sandbox-exec permits approved read-write SQL operations and sibling
+// journal/WAL files while keeping <graiHome>/vault and <graiHome>/grai.db* strictly denied.
+func localDBWriteDirs(connCfg gpp.ConnectionConfig, graiHome string) []string {
+	t := strings.ToLower(strings.TrimSpace(connCfg.Type))
+	if t != "sqlite" && t != "duckdb" {
+		return nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(connCfg.Config, &m); err != nil {
+		return nil
+	}
+	connObj, _ := m["connection"].(map[string]any)
+	rawFile := ""
+	for _, src := range []map[string]any{connObj, m} {
+		if src == nil {
+			continue
+		}
+		for _, k := range []string{"file", "path"} {
+			if s, ok := src[k].(string); ok && strings.TrimSpace(s) != "" {
+				rawFile = strings.TrimSpace(s)
+				break
+			}
+		}
+		if rawFile != "" {
+			break
+		}
+	}
+	if rawFile == "" {
+		return nil
+	}
+	abs, err := filepath.Abs(rawFile)
+	if err != nil {
+		return nil
+	}
+	dir := filepath.Dir(abs)
+	if graiHome != "" {
+		if absHome, herr := filepath.Abs(graiHome); herr == nil {
+			rel, rerr := filepath.Rel(absHome, abs)
+			if rerr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return nil
+			}
+		}
+	}
+	return []string{dir}
+}
+
+func (e *Engine) callServices(callTaint *taintWithFingerprints, callerScope string) *gpp.CallServices {
+	return &gpp.CallServices{
+		AcquireQuota: func(_ string, _ int) bool { return true },
+		MaskPreview: func(tree json.RawMessage) (json.RawMessage, error) {
+			masked, _, err := e.masker.TreeJSON(tree, callTaint.taint, mask.SecretsOnly)
+			return masked, err
+		},
+		CallerScope: func() string { return callerScope },
+	}
+}
+
+func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
+	var hosts []string
+	var tcp []string
+	var m map[string]any
+	if err := json.Unmarshal(connCfg.Config, &m); err == nil {
+		connObj, _ := m["connection"].(map[string]any)
+		for _, src := range []map[string]any{connObj, m} {
+			if src == nil {
+				continue
+			}
+			host, _ := src["host"].(string)
+			host = strings.TrimSpace(host)
+			port := 0
+			switch p := src["port"].(type) {
+			case float64:
+				port = int(p)
+			case int:
+				port = p
+			}
+			if host != "" {
+				hosts = append(hosts, host)
+				if port > 0 && port <= 65535 {
+					if strings.Contains(host, ":") {
+						tcp = append(tcp, fmt.Sprintf("[%s]:%d", host, port))
+					} else {
+						tcp = append(tcp, fmt.Sprintf("%s:%d", host, port))
+					}
+				}
+			}
+			for _, ukey := range []string{"url", "baseUrl", "endpoint"} {
+				if rawU, ok := src[ukey].(string); ok && strings.Contains(rawU, "://") {
+					if idx := strings.Index(rawU, "://"); idx >= 0 {
+						rest := rawU[idx+3:]
+						if slash := strings.IndexAny(rest, "/?#"); slash >= 0 {
+							rest = rest[:slash]
+						}
+						if at := strings.LastIndexByte(rest, '@'); at >= 0 {
+							rest = rest[at+1:]
+						}
+						h := rest
+						if colon := strings.LastIndexByte(rest, ':'); colon > 0 && !strings.Contains(rest, "]") {
+							h = rest[:colon]
+							tcp = append(tcp, rest)
+						}
+						if h != "" {
+							hosts = append(hosts, h)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	allowPrivate := []string{
+		"127.0.0.0/8",
+		"::1/128",
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"fc00::/7",
+	}
+	if connCfg.Env == gpp.EnvProd {
+		// On prod, only allow explicit loopback/RFC1918 if targeted; still deny link-local/IMDS in host.
+		allowPrivate = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}
+	}
+	return gpp.EgressGrant{
+		Hosts:        hosts,
+		AllowPrivate: allowPrivate,
+		CorePorts:    []int{},
+		TCP:          tcp,
+	}
+}
+
+func mergeFieldLists(a, b []string) []string {
+	seen := make(map[string]struct{}, len(a)+len(b))
+	var out []string
+	for _, list := range [][]string{a, b} {
+		for _, item := range list {
+			if item == "" {
+				continue
+			}
+			if _, ok := seen[item]; !ok {
+				seen[item] = struct{}{}
+				out = append(out, item)
+			}
+		}
+	}
+	return out
+}
+
+func hasCapability(caps []string, want string) bool {
+	for _, c := range caps {
+		if strings.EqualFold(c, want) {
+			return true
+		}
+	}
+	return false
+}

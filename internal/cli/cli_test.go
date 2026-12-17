@@ -1,0 +1,207 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gaterook/grai/internal/daemon"
+)
+
+func shortHomeDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "grai-c-*")
+	if err != nil {
+		dir = t.TempDir()
+	} else {
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	}
+	return dir
+}
+
+func TestCLIVersionScanClientsAndDaemonLifecycle(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	home := shortHomeDir(t)
+	dummyBin := filepath.Join(t.TempDir(), "grai")
+	_ = os.WriteFile(dummyBin, []byte("#!/bin/sh\necho grai\n"), 0o755)
+
+	run := func(stdin string, args ...string) (int, string, string) {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		code := Run(ctx, &App{
+			HomeDir: home,
+			ExePath: dummyBin,
+			Stdin:   strings.NewReader(stdin),
+			Stdout:  &out,
+			Stderr:  &errBuf,
+		}, args)
+		return code, out.String(), errBuf.String()
+	}
+
+	// 1. version --json
+	code, out, stderr := run("", "version", "--json")
+	if code != 0 || !strings.Contains(out, `"version"`) {
+		t.Fatalf("version failed: code=%d out=%q err=%q", code, out, stderr)
+	}
+
+	// 2. scan repo (zero secret disclosure)
+	repo := t.TempDir()
+	secretPW := "CliScanPass77!"
+	envPath := filepath.Join(repo, ".env")
+	_ = os.WriteFile(envPath, []byte("DATABASE_URL=postgres://u:"+secretPW+"@127.0.0.1:5432/shop\n"), 0o600)
+	code, out, stderr = run("", "scan", "--json", repo)
+	if code != 0 {
+		t.Fatalf("scan failed: code=%d err=%q", code, stderr)
+	}
+	if strings.Contains(out, secretPW) || !strings.Contains(out, `"postgres"`) {
+		t.Fatalf("scan output unexpected or leaked secret: %s", out)
+	}
+
+	// 3. clients connect cursor --dry-run
+	cursorCfg := filepath.Join(t.TempDir(), "mcp.json")
+	code, out, stderr = run("", "clients", "connect", "cursor", "--config", cursorCfg, "--dry-run", "--json")
+	if code != 0 || !strings.Contains(out, `"dryRun": true`) {
+		t.Fatalf("clients connect cursor failed: code=%d out=%q err=%q", code, out, stderr)
+	}
+
+	// 4. Start in-process daemon so CLI secret import + secret set + connections + approvals + activity all run end-to-end!
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- daemon.Run(ctx, daemon.RunConfig{
+			HomeDir:                      home,
+			DisableSandbox:               true,
+			DisableBackgroundUpdateCheck: true,
+			OnReady:                      func(daemon.Meta) { close(ready) },
+		})
+	}()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("daemon exited early: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon ready timeout")
+	}
+
+	// status --json
+	code, out, stderr = run("", "status", "--json")
+	if code != 0 || !strings.Contains(out, `"running": true`) {
+		t.Fatalf("status failed: code=%d out=%q err=%q", code, out, stderr)
+	}
+
+	// connections draft -> secret import --parse-dsn --apply -> connections list -> activity --verify-chain
+	code, out, stderr = run("", "connections", "draft", "--name", "cli-pg", "--type", "postgres", "--json")
+	if code != 0 {
+		t.Fatalf("connections draft failed: code=%d err=%q", code, stderr)
+	}
+	var draft struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(out), &draft); err != nil || draft.ID == "" {
+		t.Fatalf("decode draft: %v out=%q", err, out)
+	}
+
+	code, out, stderr = run("", "secret", "import", "--draft", draft.ID, "--from-file", envPath, "--dotenv", "DATABASE_URL", "--parse-dsn", "--apply")
+	if code != 0 || strings.Contains(out, secretPW) {
+		t.Fatalf("secret import failed or leaked: code=%d out=%q err=%q", code, out, stderr)
+	}
+
+	code, out, stderr = run("", "connections", "list", "--json")
+	if code != 0 || !strings.Contains(out, `"cli-pg"`) {
+		t.Fatalf("connections list failed: code=%d out=%q err=%q", code, out, stderr)
+	}
+
+	// Also test secret set via non-TTY stdin pipe on a second draft.
+	code, out, _ = run("", "connections", "draft", "--name", "cli-redis", "--type", "redis", "--json")
+	if code != 0 {
+		t.Fatalf("second draft failed")
+	}
+	var draft2 struct{ ID string `json:"id"` }
+	_ = json.Unmarshal([]byte(out), &draft2)
+	code, out, stderr = run("RedisPipeSecret!\n", "secret", "set", "--draft", draft2.ID, "--field", "/credentials/password")
+	if code != 0 || strings.Contains(out, "RedisPipeSecret!") {
+		t.Fatalf("secret set failed: code=%d out=%q err=%q", code, out, stderr)
+	}
+
+	// activity --verify-chain
+	code, out, stderr = run("", "activity", "--verify-chain")
+	if code != 0 || !strings.Contains(out, "Audit hash chain: VALID") {
+		t.Fatalf("activity verify failed: code=%d out=%q err=%q", code, out, stderr)
+	}
+
+	// stop daemon cleanly
+	code, out, stderr = run("", "stop")
+	if code != 0 {
+		t.Fatalf("stop failed: code=%d err=%q", code, stderr)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("daemon shutdown err: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon did not exit after grai stop")
+	}
+}
+
+func TestCLIUpdateCheckAndApply(t *testing.T) {
+	ctx := context.Background()
+	home := shortHomeDir(t)
+	targetBin := filepath.Join(t.TempDir(), "grai")
+	_ = os.WriteFile(targetBin, []byte("old-binary"), 0o755)
+
+	newPayload := []byte("new-grai-binary-v9.9.9")
+	sum := sha256.Sum256(newPayload)
+	sumHex := hex.EncodeToString(sum[:])
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest.json":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"version": "9.9.9",
+				"assets": []map[string]any{{
+					"os":     runtime.GOOS,
+					"arch":   runtime.GOARCH,
+					"url":    srv.URL + "/grai-bin",
+					"sha256": sumHex,
+					"name":   "grai-bin",
+				}},
+			})
+		case "/grai-bin":
+			_, _ = w.Write(newPayload)
+		}
+	}))
+	defer srv.Close()
+
+	var out, errBuf bytes.Buffer
+	code := Run(ctx, &App{HomeDir: home, ExePath: targetBin, Stdout: &out, Stderr: &errBuf},
+		[]string{"update", "--check", "--url", srv.URL + "/manifest.json", "--json"})
+	if code != 0 || !strings.Contains(out.String(), `"updateAvailable": true`) {
+		t.Fatalf("update --check failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = Run(ctx, &App{HomeDir: home, ExePath: targetBin, Stdout: &out, Stderr: &errBuf},
+		[]string{"update", "--apply", "--url", srv.URL + "/manifest.json"})
+	if code != 0 {
+		t.Fatalf("update --apply failed: code=%d err=%q", code, errBuf.String())
+	}
+	got, _ := os.ReadFile(targetBin)
+	if string(got) != string(newPayload) {
+		t.Fatalf("binary was not replaced: got %q", string(got))
+	}
+}

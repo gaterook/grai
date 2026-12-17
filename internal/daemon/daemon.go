@@ -1,0 +1,711 @@
+// Package daemon implements GRAI's single-user shared local daemon (Unix domain
+// socket on macOS/Linux, owner-only Named Pipe on Windows), client multiplexer
+// for concurrent MCP sessions and CLI RPC commands, graceful drain/restart handoff,
+// and background maintenance loops.
+package daemon
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gaterook/grai/internal/mcp"
+	"github.com/gaterook/grai/internal/ops"
+	"github.com/gaterook/grai/internal/platform"
+	"github.com/gaterook/grai/internal/store"
+	"github.com/gaterook/grai/internal/updater"
+	"github.com/gaterook/grai/internal/vault"
+	"github.com/gaterook/grai/internal/version"
+	"github.com/gaterook/grai/internal/web"
+)
+
+// Meta is persisted atomically at <home>/run/daemon.json while the daemon is listening.
+type Meta struct {
+	PID             int       `json:"pid"`
+	Version         string    `json:"version"`
+	ProtocolVersion int       `json:"protocolVersion"`
+	Address         string    `json:"address"`
+	StartedAt       time.Time `json:"startedAt"`
+}
+
+// RunConfig configures daemon startup.
+type RunConfig struct {
+	HomeDir                      string
+	RuntimeDir                   string
+	JavaPath                     string
+	UpdateURL                    string
+	DisableSandbox               bool
+	DisableBackgroundUpdateCheck bool
+	OnReady                      func(Meta)
+}
+
+type handshakeMsg struct {
+	Channel  string `json:"channel"`  // "mcp" | "cli"
+	Client   string `json:"client"`   // for "mcp"
+	Endpoint string `json:"endpoint"` // for "mcp"
+}
+
+type cliRequest struct {
+	ID     int64           `json:"id,omitempty"`
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params,omitempty"`
+}
+
+type cliResponse struct {
+	ID     int64  `json:"id,omitempty"`
+	OK     bool   `json:"ok"`
+	Result any    `json:"result,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+type Daemon struct {
+	homeDir string
+	engine  *ops.Engine
+	webSrv  *web.Server
+	ln      net.Listener
+	meta    Meta
+
+	stopOnce    sync.Once
+	stopCh      chan struct{}
+	activeCalls sync.WaitGroup
+
+	sessMu   sync.Mutex
+	sessions map[*mcp.Session]struct{}
+}
+
+// Run starts the shared GRAI daemon in the foreground and blocks until ctx is cancelled
+// or a shutdown / drain_restart CLI RPC is received.
+func Run(ctx context.Context, cfg RunConfig) error {
+	home := strings.TrimSpace(cfg.HomeDir)
+	if home == "" {
+		var err error
+		home, err = platform.GraiHome()
+		if err != nil {
+			return err
+		}
+	}
+
+	if exe, err := os.Executable(); err == nil {
+		_ = updater.CleanupOldBinary(exe)
+	}
+
+	bindLock, err := platform.AcquireBindLock(home)
+	if err != nil {
+		return fmt.Errorf("daemon: acquire bind lock: %w", err)
+	}
+	locked := true
+	releaseLock := func() {
+		if locked {
+			locked = false
+			_ = bindLock.Close()
+		}
+	}
+	defer releaseLock()
+
+	// Refuse starting a duplicate daemon if one is already actively listening.
+	if conn, derr := platform.DialDaemon(home, 150*time.Millisecond); derr == nil {
+		_ = conn.Close()
+		return fmt.Errorf("daemon: %w", platform.ErrDaemonAlreadyRunning)
+	}
+
+	var webSrv *web.Server
+	corePortsFn := func() []int {
+		if webSrv != nil {
+			if p := webSrv.Port(); p > 0 {
+				return []int{p}
+			}
+		}
+		return nil
+	}
+
+	eng, err := ops.Open(ops.Config{
+		HomeDir:        home,
+		RuntimeDir:     cfg.RuntimeDir,
+		JavaPath:       cfg.JavaPath,
+		UpdateURL:      cfg.UpdateURL,
+		DisableSandbox: cfg.DisableSandbox,
+		CorePorts:      corePortsFn,
+	})
+	if err != nil {
+		return err
+	}
+
+	webSrv, err = web.New(eng)
+	if err != nil {
+		_ = eng.Close(context.Background())
+		return err
+	}
+
+	ln, addr, err := platform.ListenDaemon(home)
+	if err != nil {
+		_ = webSrv.Close(context.Background())
+		_ = eng.Close(context.Background())
+		return fmt.Errorf("daemon: listen: %w", err)
+	}
+
+	d := &Daemon{
+		homeDir: home,
+		engine:  eng,
+		webSrv:  webSrv,
+		ln:      ln,
+		meta: Meta{
+			PID:             os.Getpid(),
+			Version:         version.Version,
+			ProtocolVersion: version.ProtocolVersion,
+			Address:         addr,
+			StartedAt:       time.Now().UTC(),
+		},
+		stopCh:   make(chan struct{}),
+		sessions: make(map[*mcp.Session]struct{}),
+	}
+
+	eng.SetWebURLFunc(webSrv.TicketURL)
+	eng.SetToolsChangedCallback(d.broadcastToolsChanged)
+
+	if err := writeMetaAtomic(platform.DaemonMetaPath(home), d.meta); err != nil {
+		_ = webSrv.Close(context.Background())
+		_ = eng.Close(context.Background())
+		_ = ln.Close()
+		return fmt.Errorf("daemon: write daemon.json: %w", err)
+	}
+
+	// Listening and daemon.json written — release bind lock so subsequent checks proceed immediately.
+	releaseLock()
+
+	if cfg.OnReady != nil {
+		cfg.OnReady(d.meta)
+	}
+
+	bgCtx, cancelBg := context.WithCancel(ctx)
+	defer cancelBg()
+	go d.backgroundLoops(bgCtx, cfg.DisableBackgroundUpdateCheck)
+
+	go func() {
+		select {
+		case <-ctx.Done():
+			d.initiateShutdown()
+		case <-d.stopCh:
+		}
+	}()
+
+	var connWG sync.WaitGroup
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			select {
+			case <-d.stopCh:
+				goto shutdown
+			default:
+				if errors.Is(err, net.ErrClosed) {
+					goto shutdown
+				}
+				continue
+			}
+		}
+		connWG.Add(1)
+		go func(c net.Conn) {
+			defer connWG.Done()
+			d.handleConn(bgCtx, c)
+		}(conn)
+	}
+
+shutdown:
+	cancelBg()
+	// Wait gracefully for active in-flight calls to complete (bounded to 5s).
+	doneWait := make(chan struct{})
+	go func() {
+		d.activeCalls.Wait()
+		close(doneWait)
+	}()
+	select {
+	case <-doneWait:
+	case <-time.After(5 * time.Second):
+	}
+
+	shutCtx, cancelShut := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelShut()
+	_ = d.webSrv.Close(shutCtx)
+	_ = d.engine.Close(shutCtx)
+	_ = os.Remove(platform.DaemonMetaPath(home))
+	if runtime.GOOS != "windows" {
+		_ = os.Remove(platform.SocketPath(home))
+	}
+	return nil
+}
+
+func (d *Daemon) initiateShutdown() {
+	d.stopOnce.Do(func() {
+		close(d.stopCh)
+		_ = d.ln.Close()
+	})
+}
+
+func (d *Daemon) broadcastToolsChanged() {
+	d.sessMu.Lock()
+	list := make([]*mcp.Session, 0, len(d.sessions))
+	for s := range d.sessions {
+		list = append(list, s)
+	}
+	d.sessMu.Unlock()
+	for _, s := range list {
+		s.NotifyToolsChanged()
+	}
+}
+
+func (d *Daemon) backgroundLoops(ctx context.Context, skipUpdates bool) {
+	expireTicker := time.NewTicker(15 * time.Second)
+	anchorTicker := time.NewTicker(60 * time.Second)
+	updateTicker := time.NewTicker(updater.DefaultCheckInterval)
+	defer expireTicker.Stop()
+	defer anchorTicker.Stop()
+	defer updateTicker.Stop()
+
+	// Initial background rate-limited update check (only if not disabled).
+	if !skipUpdates && !updater.AutoUpdateDisabled() {
+		go func() {
+			checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			_, _ = d.engine.CheckUpdate(checkCtx, false)
+		}()
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-d.stopCh:
+			return
+		case <-expireTicker.C:
+			_, _ = d.engine.ExpirePendingApprovals(ctx)
+		case <-anchorTicker.C:
+			_ = d.engine.AnchorAuditHead(ctx)
+		case <-updateTicker.C:
+			if !skipUpdates && !updater.AutoUpdateDisabled() {
+				checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				_, _ = d.engine.CheckUpdate(checkCtx, false)
+				cancel()
+			}
+		}
+	}
+}
+
+func (d *Daemon) handleConn(ctx context.Context, conn net.Conn) {
+	defer conn.Close()
+	br := bufio.NewReaderSize(conn, 64*1024)
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	line, err := br.ReadBytes('\n')
+	if err != nil {
+		return
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+
+	var hs handshakeMsg
+	if err := json.Unmarshal(line, &hs); err != nil {
+		return
+	}
+
+	switch strings.ToLower(strings.TrimSpace(hs.Channel)) {
+	case "mcp":
+		_ = mcp.ServeSession(ctx, d.engine, d.webSrv, br, conn, mcp.SessionOptions{
+			ClientName:   hs.Client,
+			EndpointSlug: hs.Endpoint,
+			OnSessionStart: func(s *mcp.Session) {
+				d.sessMu.Lock()
+				d.sessions[s] = struct{}{}
+				d.sessMu.Unlock()
+			},
+			OnSessionEnd: func(s *mcp.Session) {
+				d.sessMu.Lock()
+				delete(d.sessions, s)
+				d.sessMu.Unlock()
+			},
+			OnActiveCallInc: func() { d.activeCalls.Add(1) },
+			OnActiveCallDec: func() { d.activeCalls.Done() },
+		})
+
+	case "cli":
+		d.serveCLIConn(ctx, br, conn)
+	}
+}
+
+func (d *Daemon) serveCLIConn(ctx context.Context, br *bufio.Reader, w io.Writer) {
+	enc := json.NewEncoder(w)
+	for {
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		trimmed := strings.TrimSpace(string(line))
+		if trimmed == "" {
+			continue
+		}
+		var req cliRequest
+		if err := json.Unmarshal([]byte(trimmed), &req); err != nil {
+			_ = enc.Encode(cliResponse{OK: false, Error: "invalid request: " + err.Error()})
+			continue
+		}
+
+		// Shutdown & drain_restart answer first, then close listener so client gets confirmation!
+		if req.Method == "shutdown" || req.Method == "drain_restart" {
+			_ = enc.Encode(cliResponse{ID: req.ID, OK: true, Result: map[string]any{"stopping": true, "pid": os.Getpid()}})
+			go d.initiateShutdown()
+			return
+		}
+
+		d.activeCalls.Add(1)
+		res, callErr := d.dispatchCLI(ctx, req.Method, req.Params)
+		d.activeCalls.Done()
+
+		if callErr != nil {
+			_ = enc.Encode(cliResponse{ID: req.ID, OK: false, Error: callErr.Error()})
+		} else {
+			_ = enc.Encode(cliResponse{ID: req.ID, OK: true, Result: res})
+		}
+	}
+}
+
+func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	if len(params) == 0 {
+		params = json.RawMessage(`{}`)
+	}
+
+	switch method {
+	case "status":
+		return d.engine.Status(ctx)
+
+	case "doctor":
+		return d.engine.Doctor(ctx)
+
+	case "scan":
+		var p struct {
+			Path string `json:"path"`
+		}
+		_ = json.Unmarshal(params, &p)
+		return d.engine.ScanRepo(p.Path)
+
+	case "connections/list":
+		return d.engine.ListConnections(ctx)
+
+	case "connections/show":
+		var p struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(params, &p)
+		return d.engine.DescribeConnection(ctx, p.Name)
+
+	case "connections/draft":
+		var p ops.CreateDraftRequest
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		return d.engine.CreateDraft(ctx, p)
+
+	case "drafts/show":
+		var p struct {
+			DraftID string `json:"draftId"`
+		}
+		_ = json.Unmarshal(params, &p)
+		return d.engine.GetDraft(ctx, p.DraftID)
+
+	case "drafts/test":
+		var p struct {
+			DraftID string `json:"draftId"`
+		}
+		_ = json.Unmarshal(params, &p)
+		return d.engine.TestDraft(ctx, p.DraftID)
+
+	case "drafts/commit":
+		var p ops.CommitDraftRequest
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		return d.engine.CommitDraft(ctx, p)
+
+	case "connections/test":
+		var p struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(params, &p)
+		if strings.HasPrefix(p.Name, "dr_") {
+			return d.engine.TestDraft(ctx, p.Name)
+		}
+		return d.engine.TestConnection(ctx, p.Name)
+
+	case "connections/enable":
+		var p struct {
+			Name   string `json:"name"`
+			Reason string `json:"reason"`
+		}
+		_ = json.Unmarshal(params, &p)
+		return d.engine.EnableConnection(ctx, p.Name, "cli-user", p.Reason)
+
+	case "connections/disable":
+		var p struct {
+			Name   string `json:"name"`
+			Reason string `json:"reason"`
+		}
+		_ = json.Unmarshal(params, &p)
+		return d.engine.DisableConnection(ctx, p.Name, "cli-user", p.Reason)
+
+	case "connections/delete":
+		var p struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(params, &p)
+		return map[string]any{"deleted": true}, d.engine.DeleteConnection(ctx, p.Name, "cli-user")
+
+	case "secret/import":
+		var p struct {
+			ops.ImportDraftSecretRequest
+			Apply        bool   `json:"apply"`
+			EndpointSlug string `json:"endpointSlug"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		impRes, err := d.engine.ImportDraftSecret(ctx, p.ImportDraftSecretRequest)
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]any{"import": impRes}
+		if p.Apply {
+			commitRes, err := d.engine.CommitDraft(ctx, ops.CommitDraftRequest{
+				DraftID:      p.DraftID,
+				EndpointSlug: p.EndpointSlug,
+				DirectHuman:  true,
+				Actor:        "cli-user",
+			})
+			if err != nil {
+				return nil, err
+			}
+			out["commit"] = commitRes
+		}
+		return out, nil
+
+	case "secret/set":
+		var p struct {
+			DraftID string `json:"draftId"`
+			Field   string `json:"field"`
+			Value   string `json:"value"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		pt := []byte(p.Value)
+		p.Value = ""
+		defer vault.ZeroBytes(pt)
+		return d.engine.SetDraftSecretDirect(ctx, p.DraftID, p.Field, pt, "cli-direct")
+
+	case "tools/list":
+		var p struct {
+			Endpoint   string `json:"endpoint"`
+			Connection string `json:"connection"`
+		}
+		_ = json.Unmarshal(params, &p)
+		return d.engine.ListTools(ctx, p.Endpoint, p.Connection)
+
+	case "tools/find":
+		var p struct {
+			Endpoint   string `json:"endpoint"`
+			Query      string `json:"query"`
+			Connection string `json:"connection"`
+		}
+		_ = json.Unmarshal(params, &p)
+		return d.engine.FindTools(ctx, p.Endpoint, p.Query, p.Connection)
+
+	case "tools/mode":
+		var p struct {
+			Endpoint   string `json:"endpoint"`
+			Connection string `json:"connection"`
+			Tool       string `json:"tool"`
+			Mode       string `json:"mode"`
+			Reason     string `json:"reason"`
+		}
+		_ = json.Unmarshal(params, &p)
+		// Try tighten first; if weakening is requested from CLI, create a change_request approval.
+		tp, err := d.engine.TightenToolMode(ctx, p.Endpoint, p.Connection, p.Tool, p.Mode, "cli-user", p.Reason)
+		if errors.Is(err, ops.ErrCannotWeaken) {
+			card, ap, rerr := d.engine.RequestPolicyChange(ctx, ops.RequestPolicyChangeRequest{
+				EndpointSlug: p.Endpoint,
+				ClientName:   "cli",
+				Connection:   p.Connection,
+				ToolName:     p.Tool,
+				ChangeType:   "mode_weakening",
+				TargetMode:   p.Mode,
+				Reason:       p.Reason,
+			})
+			if rerr != nil {
+				return nil, rerr
+			}
+			return map[string]any{"status": "pending_approval", "approval": ap, "card": card}, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"status": "updated", "toolPair": tp}, nil
+
+	case "approvals/list":
+		var p struct {
+			Status string `json:"status"`
+			Limit  int    `json:"limit"`
+		}
+		_ = json.Unmarshal(params, &p)
+		rows, err := d.engine.ListApprovals(ctx, store.ApprovalStatus(strings.ToUpper(strings.TrimSpace(p.Status))), p.Limit)
+		if err != nil {
+			return nil, err
+		}
+		cards := make([]ops.ApprovalCardView, 0, len(rows))
+		for _, a := range rows {
+			cards = append(cards, d.engine.BuildApprovalCard(ctx, a))
+		}
+		return cards, nil
+
+	case "approvals/show":
+		var p struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(params, &p)
+		ap, err := d.engine.GetApproval(ctx, p.ID)
+		if err != nil {
+			return nil, err
+		}
+		return d.engine.BuildApprovalCard(ctx, ap), nil
+
+	case "approvals/approve", "approvals/reject":
+		var p struct {
+			ID      string `json:"id"`
+			Digest  string `json:"digest"`
+			Comment string `json:"comment"`
+		}
+		_ = json.Unmarshal(params, &p)
+		decision := "approve"
+		if method == "approvals/reject" {
+			decision = "decline"
+		}
+		ap, err := d.engine.DecideApproval(ctx, ops.DecideApprovalRequest{
+			IDOrHandle:   p.ID,
+			Decision:     decision,
+			DigestPrefix: p.Digest,
+			Comment:      p.Comment,
+			Via:          "cli",
+			Actor:        "cli-user",
+		})
+		if err != nil {
+			return nil, err
+		}
+		return d.engine.BuildApprovalCard(ctx, ap), nil
+
+	case "activity/list":
+		var p struct {
+			Limit       int  `json:"limit"`
+			VerifyChain bool `json:"verifyChain"`
+		}
+		_ = json.Unmarshal(params, &p)
+		return d.engine.ListActivity(ctx, p.Limit, p.VerifyChain)
+
+	case "activity/verify":
+		return d.engine.VerifyAuditChain(ctx)
+
+	case "clients/list":
+		return d.engine.ListClients(ctx)
+
+	case "clients/revoke":
+		var p struct {
+			ID     string `json:"id"`
+			Reason string `json:"reason"`
+		}
+		_ = json.Unmarshal(params, &p)
+		return map[string]any{"revoked": true}, d.engine.RevokeClientGrant(ctx, p.ID, "cli-user", p.Reason)
+
+	case "open":
+		var p struct {
+			Screen string `json:"screen"` // "console" | "connect" | "approvals"
+		}
+		_ = json.Unmarshal(params, &p)
+		var targetURL string
+		var err error
+		switch strings.ToLower(strings.TrimSpace(p.Screen)) {
+		case "connect", "connection", "connection-form":
+			targetURL, err = d.webSrv.ConnectURL()
+		case "approvals", "approval":
+			targetURL, err = d.webSrv.ApprovalsURL()
+		default:
+			targetURL, err = d.webSrv.ConsoleURL()
+		}
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"url": targetURL}, nil
+
+	case "update/check":
+		var p struct {
+			Force bool `json:"force"`
+		}
+		_ = json.Unmarshal(params, &p)
+		return d.engine.CheckUpdate(ctx, p.Force)
+
+	default:
+		return nil, fmt.Errorf("unknown daemon CLI method: %s", method)
+	}
+}
+
+func writeMetaAtomic(path string, meta Meta) error {
+	dir := filepath.Dir(path)
+	if err := platform.EnsureOwnerDir(dir); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	tmp, err := os.CreateTemp(dir, ".daemon-meta-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if runtime.GOOS != "windows" {
+		_ = tmp.Chmod(0o600)
+	}
+	if _, err := tmp.Write(b); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	ok = true
+	return nil
+}
+
+// ReadMeta reads <home>/run/daemon.json if present.
+func ReadMeta(homeDir string) (Meta, error) {
+	raw, err := os.ReadFile(platform.DaemonMetaPath(homeDir))
+	if err != nil {
+		return Meta{}, err
+	}
+	var m Meta
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return Meta{}, err
+	}
+	return m, nil
+}
