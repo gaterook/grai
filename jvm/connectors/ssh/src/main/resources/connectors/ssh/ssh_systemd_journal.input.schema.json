@@ -1,0 +1,29 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "unit"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "unit": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,244}\\.service$"
+    },
+    "lines": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 500,
+      "default": 50
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Reason for this operation. Shown to the approver as unverified."
+    }
+  }
+}

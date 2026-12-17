@@ -1,0 +1,474 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "x-card": {
+    "description": "Runbooks with typed parameters, Docker containers and files, through an SSH CA or a key."
+  },
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "credentials"
+  ],
+  "properties": {
+    "connection": {
+      "type": "object",
+      "title": "Connection",
+      "additionalProperties": false,
+      "description": "The core connects from this machine, so your VPN and hosts file apply.",
+      "required": [
+        "host",
+        "username"
+      ],
+      "properties": {
+        "host": {
+          "type": "string",
+          "title": "Host",
+          "maxLength": 253,
+          "description": "The server's host name or IP address, not a ~/.ssh/config alias."
+        },
+        "port": {
+          "type": "integer",
+          "title": "Port",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 22
+        },
+        "username": {
+          "type": "string",
+          "title": "User",
+          "pattern": "^[a-z_][a-z0-9_.-]{0,31}$",
+          "description": "A dedicated user. The test shows whether it can use sudo or docker."
+        }
+      }
+    },
+    "hostKeys": {
+      "type": "object",
+      "title": "Host key",
+      "x-gateway-hostkey": true,
+      "additionalProperties": false,
+      "properties": {
+        "pinned": {
+          "type": "array",
+          "title": "Trusted host keys",
+          "x-person-only": true,
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "maxLength": 16000
+          },
+          "description": "Filled by Test connection after you confirm the fingerprint."
+        },
+        "knownHosts": {
+          "type": "string",
+          "title": "Known hosts",
+          "x-person-only": true,
+          "x-widget": "textarea",
+          "maxLength": 64000,
+          "description": "Optional known_hosts lines, hashed lines too."
+        }
+      }
+    },
+    "credentials": {
+      "$ref": "#/$defs/credentialFields",
+      "title": "Credentials",
+      "properties": {
+        "method": {
+          "x-keep-default-with-store": "vault",
+          "title": "Authentication",
+          "enum": [
+            "vaultSshCa",
+            "privateKeyFile",
+            "privateKey",
+            "password"
+          ],
+          "default": "vaultSshCa",
+          "x-enumTitles": [
+            "Vault SSH CA: a fresh certificate per call",
+            "Private key file",
+            "Private key",
+            "Password"
+          ]
+        }
+      }
+    },
+    "restartableUnits": {
+      "type": "array",
+      "title": "Services allowed for restart",
+      "x-person-only": true,
+      "uniqueItems": true,
+      "maxItems": 100,
+      "default": [],
+      "items": {"type": "string", "maxLength": 253, "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,244}\\.service$"},
+      "description": "Exact systemd service names this connection may restart. An empty list permits no restart."
+    },
+    "runbooksOnly": {
+      "type": "boolean",
+      "title": "Runbooks only",
+      "default": false,
+      "description": "Agents run only saved runbooks here: ssh_exec, ssh_docker_action and ssh_write_file are refused whatever the policy allows. Reads of Docker and files stay available.",
+      "x-badge": "Runbooks only"
+    },
+    "docker": {
+      "type": "object",
+      "title": "Docker",
+      "x-collapsed": true,
+      "additionalProperties": false,
+      "description": "How the Docker tools reach Docker on this host to list containers, read their logs, inspect them, and start, stop or restart one. They never run docker exec, rm or run.",
+      "properties": {
+        "access": {
+          "type": "string",
+          "title": "Docker access",
+          "enum": [
+            "cli",
+            "sudo",
+            "api"
+          ],
+          "default": "cli",
+          "x-enumTitles": [
+            "docker system dial-stdio",
+            "sudo -n docker system dial-stdio",
+            "A Docker API address on the host"
+          ],
+          "description": "The Docker CLI, with or without sudo, needs a user that may use Docker, which is close to root. A Docker API proxy on the host's loopback needs no Docker access: a read-only one allows the reads, not ssh_docker_action."
+        },
+        "apiAddress": true
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "access"
+            ],
+            "properties": {
+              "access": {
+                "const": "api"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "apiAddress"
+            ],
+            "properties": {
+              "apiAddress": {
+                "type": "string",
+                "title": "Docker API address",
+                "maxLength": 64,
+                "pattern": "^(localhost|127\\.0\\.0\\.1|\\[::1\\]):[0-9]{1,5}$",
+                "description": "A Docker API proxy on the host's own loopback, such as 127.0.0.1:2375. GateRook asks it over plain HTTP through the SSH session."
+              }
+            }
+          }
+        }
+      ]
+    },
+    "jump": {
+      "type": "object",
+      "title": "Bastion",
+      "x-collapsed": true,
+      "additionalProperties": false,
+      "description": "Optional jump host. It needs AllowTcpForwarding; a Vault certificate for it gets permit-port-forwarding.",
+      "properties": {
+        "host": {
+          "type": "string",
+          "title": "Jump host",
+          "maxLength": 253
+        }
+      },
+      "patternProperties": {
+        "^(port|username|credentials|hostKeys)$": {}
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "host"
+            ],
+            "properties": {
+              "host": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "port": {
+                "type": "integer",
+                "title": "Jump host port",
+                "minimum": 1,
+                "maximum": 65535,
+                "default": 22
+              },
+              "username": {
+                "type": "string",
+                "title": "Jump host user",
+                "pattern": "^[a-z_][a-z0-9_.-]{0,31}$",
+                "description": "Empty: use the connection user."
+              },
+              "credentials": {
+                "$ref": "#/$defs/credentialFields",
+                "title": "Jump host credentials",
+                "properties": {
+                  "method": {
+                    "title": "Authentication",
+                    "enum": [
+                      "inherit",
+                      "vaultSshCa",
+                      "privateKeyFile",
+                      "privateKey",
+                      "password"
+                    ],
+                    "default": "inherit",
+                    "x-enumTitles": [
+                      "Use connection credentials",
+                      "Vault SSH CA: a fresh certificate per call",
+                      "Private key file",
+                      "Private key",
+                      "Password"
+                    ]
+                  }
+                }
+              },
+              "hostKeys": {
+                "$ref": "#/properties/hostKeys"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "advanced": {
+      "type": "object",
+      "title": "Advanced",
+      "x-collapsed": true,
+      "additionalProperties": false,
+      "properties": {
+        "connectTimeoutSeconds": {
+          "type": "integer",
+          "title": "Connect timeout",
+          "minimum": 1,
+          "maximum": 60,
+          "default": 10,
+          "x-unit": "s"
+        },
+        "keepaliveSeconds": {
+          "type": "integer",
+          "title": "Keepalive interval",
+          "minimum": 0,
+          "maximum": 300,
+          "default": 15,
+          "x-unit": "s"
+        },
+        "reuseSessions": {
+          "type": "boolean",
+          "title": "Reuse SSH sessions",
+          "default": true
+        },
+        "maxChannelsPerSession": {
+          "type": "integer",
+          "title": "Channels per session",
+          "minimum": 1,
+          "maximum": 10,
+          "default": 8
+        },
+        "remoteDeadline": {
+          "type": "boolean",
+          "title": "Stop commands on the server at the time limit",
+          "default": false,
+          "description": "Wrap commands in timeout -k 5 <limit> sh -c '…' so they stop even if this computer goes offline. Approvers see the wrapped text."
+        },
+        "legacyAlgorithms": {
+          "type": "boolean",
+          "title": "Allow legacy algorithms",
+          "default": false,
+          "description": "Allow ssh-rsa (SHA-1), CBC ciphers and hmac-sha1 for old servers."
+        },
+        "probeSudo": {
+          "type": "boolean",
+          "title": "Check sudo during the test",
+          "default": true,
+          "description": "Test connection runs sudo -n true; some hosts log it as a failed sudo."
+        }
+      }
+    }
+  },
+  "$defs": {
+    "credentialFields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "method"
+      ],
+      "properties": {
+        "method": true,
+        "vault": true,
+        "privateKey": true,
+        "privateKeyPath": true,
+        "passphrase": true,
+        "certificate": true,
+        "password": true
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "vaultSshCa"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "vault"
+            ],
+            "properties": {
+              "vault": {
+                "type": "object",
+                "title": "Vault SSH CA",
+                "additionalProperties": false,
+                "properties": {
+                  "store": {
+                    "type": "string",
+                    "title": "Vault store",
+                    "description": "A Vault from Secrets › External stores"
+                  },
+                  "mount": {
+                    "type": "string",
+                    "title": "SSH secrets engine mount",
+                    "default": "ssh-client-signer"
+                  },
+                  "role": {
+                    "type": "string",
+                    "title": "Vault role",
+                    "default": "gw-runbooks"
+                  },
+                  "ttl": {
+                    "title": "Certificate lifetime",
+                    "enum": [
+                      "1m",
+                      "2m",
+                      "5m",
+                      "10m"
+                    ],
+                    "default": "5m"
+                  },
+                  "principal": {
+                    "type": "string",
+                    "title": "Principal",
+                    "description": "Empty: the user name"
+                  }
+                },
+                "required": [
+                  "store"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "privateKey"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "privateKey"
+            ],
+            "properties": {
+              "privateKey": {
+                "type": "string",
+                "title": "Private key",
+                "writeOnly": true,
+                "x-gateway-secret": "pem",
+                "x-widget": "textarea",
+                "maxLength": 20000,
+                "description": "OpenSSH or PEM (PKCS#1, PKCS#8): ed25519, ECDSA or RSA ≥ 2048."
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "privateKeyFile"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "privateKeyPath"
+            ],
+            "properties": {
+              "privateKeyPath": {
+                "type": "string",
+                "title": "Private key file",
+                "x-file-picker": "ssh-private-key",
+                "minLength": 1,
+                "maxLength": 4096,
+                "description": "An absolute path on this computer or ~/…; OpenSSH or PEM. The file is read locally and is never uploaded."
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "enum": [
+                  "privateKey",
+                  "privateKeyFile"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "passphrase": {
+                "type": "string",
+                "title": "Key passphrase",
+                "writeOnly": true,
+                "x-gateway-secret": "value",
+                "format": "password"
+              },
+              "certificate": {
+                "type": "string",
+                "title": "User certificate",
+                "maxLength": 20000,
+                "description": "Optional user certificate for this key (…-cert.pub)."
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "password"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "password"
+            ],
+            "properties": {
+              "password": {
+                "type": "string",
+                "title": "Password",
+                "writeOnly": true,
+                "x-gateway-secret": "value",
+                "format": "password"
+              }
+            }
+          }
+        }
+      ],
+      "$comment": "Each method declares its own fields in its then branch (the form shows them only for that method); the properties above name them with true, so additionalProperties still refuses other keys."
+    }
+  }
+}

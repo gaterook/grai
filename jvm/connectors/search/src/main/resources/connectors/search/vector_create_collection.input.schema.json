@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "collection"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "collection": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "description": "The new collection's name, which doesn't exist yet and matches the connection's list of collections. Pinecone: an index of lowercase letters, digits and hyphens. Weaviate: a class starting with a capital letter. Milvus: letters, digits and _. Chroma: 3 to 512 letters, digits, ., _ and -."
+    },
+    "dimension": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20000,
+      "description": "How many numbers each vector has. Required for Pinecone, Qdrant and Milvus. Leave it out for Weaviate and Chroma: they take it from the first records."
+    },
+    "metric": {
+      "enum": [
+        "cosine",
+        "dot",
+        "euclidean"
+      ],
+      "default": "cosine",
+      "description": "How nearness is measured: cosine, dot (the inner product) or euclidean (Weaviate and Chroma measure its square, which orders records the same way)."
+    },
+    "cloud": {
+      "enum": [
+        "aws",
+        "gcp",
+        "azure"
+      ],
+      "description": "Pinecone only, and required there: the cloud of the serverless index."
+    },
+    "region": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9-]*$",
+      "description": "Pinecone only, and required there: the cloud region of the serverless index, such as us-east-1."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    }
+  }
+}

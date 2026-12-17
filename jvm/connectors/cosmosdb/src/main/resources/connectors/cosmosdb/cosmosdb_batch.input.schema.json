@@ -1,0 +1,140 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "database",
+    "container",
+    "partitionKey",
+    "operations"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "database": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "description": "The database's ID."
+    },
+    "container": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "description": "The container's ID."
+    },
+    "partitionKey": {
+      "type": [
+        "string",
+        "number",
+        "boolean",
+        "null",
+        "array"
+      ],
+      "items": {
+        "type": [
+          "string",
+          "number",
+          "boolean",
+          "null"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 3,
+      "description": "The partition key value every item of the batch has, such as \"c-42\" (an array of values for a hierarchical key). A batch stays in one partition."
+    },
+    "operations": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operation"
+        ],
+        "properties": {
+          "operation": {
+            "enum": [
+              "create",
+              "upsert",
+              "replace",
+              "patch",
+              "delete"
+            ],
+            "description": "create: a new item, refused if its id exists in the partition. upsert: create, or replace the whole item with that id. replace: the whole existing item. patch: change some properties of an existing item. delete: remove an existing item."
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1023,
+            "description": "The item's id: needed for replace, patch and delete; create and upsert take the item's own id."
+          },
+          "item": {
+            "type": "object",
+            "description": "create, upsert and replace: the whole item as JSON, with its id and the batch's partition key value."
+          },
+          "operations": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 10,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "op",
+                "path"
+              ],
+              "properties": {
+                "op": {
+                  "enum": [
+                    "add",
+                    "set",
+                    "replace",
+                    "remove",
+                    "incr",
+                    "move"
+                  ]
+                },
+                "path": {
+                  "type": "string",
+                  "minLength": 2,
+                  "maxLength": 1024,
+                  "description": "A JSON Pointer such as /status or /items/0/qty; /tags/- appends to an array."
+                },
+                "value": {
+                  "description": "The value of add, set and replace, or the number incr adds."
+                },
+                "from": {
+                  "type": "string",
+                  "minLength": 2,
+                  "maxLength": 1024,
+                  "description": "move only: the path whose value moves."
+                }
+              }
+            },
+            "description": "patch: up to ten operations of Cosmos DB's partial document update, such as [{\"op\": \"set\", \"path\": \"/status\", \"value\": \"paid\"}]."
+          },
+          "condition": {
+            "type": "string",
+            "maxLength": 4096,
+            "description": "patch only: a filter the item must match, such as FROM c WHERE c.status = 'open'; if it doesn't, the whole batch is rolled back."
+          },
+          "ifMatch": {
+            "type": "string",
+            "maxLength": 128,
+            "description": "The item's _etag from cosmosdb_read_item: the operation applies only if the item is still that version, else the whole batch is rolled back."
+          }
+        }
+      },
+      "description": "The operations in the order Cosmos DB runs them, all on items of partitionKey. A person approves the exact request."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    }
+  }
+}

@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "container",
+    "id",
+    "tail",
+    "since",
+    "tty",
+    "entries",
+    "truncated",
+    "truncatedReason",
+    "notes"
+  ],
+  "properties": {
+    "container": {
+      "type": "string"
+    },
+    "id": {
+      "type": "string"
+    },
+    "tail": {
+      "type": "integer",
+      "description": "The lines asked of Docker, after the call's line limit."
+    },
+    "since": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tty": {
+      "type": "boolean",
+      "description": "true: the container has a TTY, and Docker keeps its output in one stream."
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "stream",
+          "text"
+        ],
+        "properties": {
+          "stream": {
+            "type": "string",
+            "enum": [
+              "stdout",
+              "stderr",
+              "tty"
+            ]
+          },
+          "time": {
+            "type": "string",
+            "description": "Docker's time of the line, with timestamps."
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "truncatedReason": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "row_limit, size_limit, scan_limit or output_limit; null when nothing was left out."
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

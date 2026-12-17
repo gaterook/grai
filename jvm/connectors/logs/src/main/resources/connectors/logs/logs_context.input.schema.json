@@ -1,0 +1,13 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["connection", "timestamp"],
+  "properties": {
+    "connection": {"type": "string"},
+    "timestamp": {"type": "string", "format": "date-time", "description": "Absolute timestamp of the entry."},
+    "source": {"type": "string", "maxLength": 512, "description": "Choose one configured source if several are available. Loki selects streams in query."},
+    "query": {"type": "string", "maxLength": 20000, "description": "A log-entry query applied to both sides of the timestamp. Loki needs a stream selector. CloudWatch uses a filter pattern."},
+    "windowSeconds": {"type": "integer", "minimum": 1, "maximum": 300, "default": 30, "description": "Maximum distance on either side of the timestamp in seconds."},
+    "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Total entries on both sides combined. The nearest entries are returned in chronological order."}
+  }
+}

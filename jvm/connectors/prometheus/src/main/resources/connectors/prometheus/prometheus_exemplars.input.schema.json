@@ -1,0 +1,36 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "query"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "query": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 8192,
+      "description": "One PromQL expression that gives an instant vector or a scalar, such as rate(http_requests_total[5m])."
+    },
+    "start": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Start of the range: ISO 8601 with an offset (2026-11-11T09:00:00Z) or relative to now (-1h, now-30m, now). Default: one hour before end."
+    },
+    "end": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "End of the range: ISO 8601 with an offset (2026-11-11T09:00:00Z) or relative to now (-1h, now-30m, now). Default: now."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000
+    }
+  }
+}

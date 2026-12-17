@@ -1,0 +1,52 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "kind",
+    "name"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "kind": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253,
+      "description": "As in kubectl: pod, deploy, configmaps, certificates.cert-manager.io"
+    },
+    "name": {
+      "type": "string",
+      "maxLength": 253,
+      "description": "One object per call."
+    },
+    "namespace": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+      "maxLength": 63,
+      "description": "Default: the connection's namespace. Leave it out for a cluster-scoped kind."
+    },
+    "propagationPolicy": {
+      "type": "string",
+      "enum": [
+        "Background",
+        "Foreground",
+        "Orphan"
+      ],
+      "default": "Background",
+      "description": "What happens to the objects it owns, such as a deployment's ReplicaSets and pods: Background deletes them after it, Foreground before it, Orphan keeps them."
+    },
+    "gracePeriodSeconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600,
+      "description": "Seconds a pod gets to stop. Default: the object's own."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why. Shown to the approver as unverified."
+    }
+  }
+}

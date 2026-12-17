@@ -1,0 +1,22 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["connection", "collection", "documents"],
+  "properties": {
+    "connection": {"type": "string"},
+    "database": {
+      "type": "string",
+      "maxLength": 64,
+      "description": "Required when several databases are selected. Defaults to the sole selected database, or the database in a legacy connection string."
+    },
+    "collection": {"type": "string", "minLength": 1, "maxLength": 255},
+    "documents": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1000,
+      "items": {"type": ["object", "string"]},
+      "description": "Documents in Extended JSON, inserted in this order: [{\"_id\":1,\"status\":\"new\"},{\"at\":{\"$date\":\"2026-10-22T00:00:00Z\"}}]. A string may use mongosh literals: ObjectId('…'), ISODate('…'). A document without _id gets a new ObjectId."
+    },
+    "note": {"type": "string", "maxLength": 500, "description": "Why you need this change. Shown to the approver as unverified."}
+  }
+}

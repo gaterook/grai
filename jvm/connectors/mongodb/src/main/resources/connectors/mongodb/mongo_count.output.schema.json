@@ -1,0 +1,15 @@
+{
+  "type": "object",
+  "required": ["database", "collection", "count", "estimated", "elapsedMs"],
+  "properties": {
+    "database": {"type": "string"},
+    "collection": {"type": "string"},
+    "count": {"type": "integer", "minimum": 0},
+    "estimated": {
+      "type": "boolean",
+      "description": "true: the collection's metadata count (estimate), not a count of matching documents."
+    },
+    "elapsedMs": {"type": "integer"},
+    "warnings": {"type": "array", "items": {"type": "string"}}
+  }
+}

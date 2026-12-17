@@ -1,0 +1,23 @@
+{
+  "id": "kubernetes",
+  "version": "2.1.1",
+  "name": "Kubernetes",
+  "provider": "GateRook",
+  "license": "Apache-2.0",
+  "description": "Cluster resources, logs, metrics and rollout history on Kubernetes. Scale, rollout, apply, delete and exec wait for approval.",
+  "moduleClass": "com.gaterook.connectors.kubernetes.module.KubernetesModule",
+  "requires": {
+    "gateway": ">=2.1.0 & <3.0.0",
+    "connectorApi": ">=2.1.0 & <3.0.0"
+  },
+  "access": {
+    "hosts": [],
+    "commands": [],
+    "files": []
+  },
+  "resources": {
+    "maxHeapMb": 384,
+    "maxMetaspaceMb": 192,
+    "maxInFlight": 16
+  }
+}

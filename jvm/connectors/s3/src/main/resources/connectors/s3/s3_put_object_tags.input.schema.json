@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "bucket",
+    "key",
+    "tags"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "bucket": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{1,220}[A-Za-z0-9]$",
+      "description": "The bucket, such as acme-reports."
+    },
+    "key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "description": "The object's key, such as reports/2026-q3.csv."
+    },
+    "versionId": {
+      "type": "string",
+      "maxLength": 1024,
+      "description": "Tag this version. Default: the current one."
+    },
+    "tags": {
+      "type": "object",
+      "maxProperties": 10,
+      "propertyNames": {
+        "minLength": 1,
+        "maxLength": 128
+      },
+      "additionalProperties": {
+        "type": "string",
+        "maxLength": 256
+      },
+      "description": "The whole new tag set, such as {\"env\": \"test\", \"run\": \"42\"}: it replaces every tag the object has, and {} removes them all. Names of up to 128 and values of up to 256 letters, digits, spaces and + - = . _ : / @; names don't start with aws:."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    }
+  }
+}

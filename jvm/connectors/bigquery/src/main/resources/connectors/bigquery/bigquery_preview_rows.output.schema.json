@@ -1,0 +1,76 @@
+{
+  "type": "object",
+  "required": [
+    "table",
+    "kind",
+    "totalRows",
+    "columns",
+    "rows",
+    "rowCount",
+    "truncated"
+  ],
+  "properties": {
+    "table": {
+      "type": "string",
+      "description": "project.dataset.table"
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "table",
+        "snapshot"
+      ]
+    },
+    "totalRows": {
+      "type": "integer",
+      "description": "Rows of the whole table, as BigQuery counts them."
+    },
+    "columns": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "types": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "rows": {
+      "type": "array",
+      "items": {
+        "type": "array"
+      }
+    },
+    "rowCount": {
+      "type": "integer"
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "truncatedReason": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "row_limit",
+        "size_limit",
+        null
+      ]
+    },
+    "nextCursor": {
+      "type": "string"
+    },
+    "elapsedMs": {
+      "type": "integer"
+    },
+    "masked": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

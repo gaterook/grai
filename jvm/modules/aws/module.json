@@ -1,0 +1,27 @@
+{
+  "id": "aws",
+  "version": "2.1.1",
+  "name": "AWS (Cloud, S3, DynamoDB, Redshift, Athena)",
+  "provider": "GateRook",
+  "license": "Apache-2.0",
+  "description": "AWS Cloud Control & CloudWatch, S3-compatible object storage, DynamoDB, Redshift and Athena. Changes wait for approval.",
+  "moduleClass": "com.gaterook.connectors.aws.module.AwsModule",
+  "requires": {
+    "gateway": ">=2.1.0 & <3.0.0",
+    "connectorApi": ">=2.1.0 & <3.0.0"
+  },
+  "access": {
+    "hosts": [],
+    "commands": [],
+    "files": []
+  },
+  "resources": {
+    "maxHeapMb": 384,
+    "maxMetaspaceMb": 192,
+    "maxInFlight": 24
+  },
+  "typeCapabilities": {
+    "aws": ["quota", "masked"],
+    "s3": ["masked"]
+  }
+}

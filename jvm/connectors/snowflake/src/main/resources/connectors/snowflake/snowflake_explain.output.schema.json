@@ -1,0 +1,145 @@
+{
+  "type": "object",
+  "required": [
+    "statement",
+    "partitionsTotal",
+    "partitionsAssigned",
+    "bytesAssigned",
+    "steps",
+    "operations",
+    "operationCounts",
+    "tables",
+    "changesData",
+    "plan",
+    "truncated"
+  ],
+  "properties": {
+    "statement": {
+      "type": "string"
+    },
+    "partitionsTotal": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "Micro-partitions of the tables the plan reads."
+    },
+    "partitionsAssigned": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "Those left after compile-time pruning: at most what the query scans."
+    },
+    "bytesAssigned": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "steps": {
+      "type": "integer"
+    },
+    "operations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "step",
+          "id",
+          "operation",
+          "parents"
+        ],
+        "properties": {
+          "step": {
+            "type": "integer"
+          },
+          "id": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "operation": {
+            "type": "string"
+          },
+          "parents": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "objects": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "alias": {
+            "type": "string"
+          },
+          "partitionsTotal": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "partitionsAssigned": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "bytesAssigned": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "expressions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Its first expressions, each cut to 300 characters."
+          }
+        }
+      }
+    },
+    "moreOperations": {
+      "type": "integer"
+    },
+    "operationCounts": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer"
+      }
+    },
+    "tables": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "moreTables": {
+      "type": "integer"
+    },
+    "changesData": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Operations of the plan that would change data: snowflake_query doesn't run such a statement."
+    },
+    "plan": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Snowflake's EXPLAIN USING JSON as it came; null when it is larger than the size limit."
+    },
+    "truncated": {
+      "type": "boolean"
+    }
+  }
+}

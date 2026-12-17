@@ -1,0 +1,28 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "kind"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "kind": {
+      "enum": [
+        "procedure",
+        "function"
+      ]
+    },
+    "prefix": {
+      "type": "string",
+      "maxLength": 128
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000
+    }
+  }
+}

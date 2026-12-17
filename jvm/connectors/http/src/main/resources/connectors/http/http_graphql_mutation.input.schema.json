@@ -1,0 +1,41 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "path",
+    "query"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "description": "A GraphQL path of the connection, e.g. /graphql, without a ?query; describe_connection lists them as graphqlPaths. A full URL works only if it starts with an allowed base URL."
+    },
+    "query": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 262144,
+      "description": "One GraphQL document with the mutation to run, e.g. mutation CreateRefund($input: RefundInput!) { createRefund(input: $input) { id status } }. Its root fields run one after another. Up to 256 KB, and no more than the call's request size. A query goes through http_graphql; subscriptions, persisted queries and file uploads aren't supported."
+    },
+    "variables": {
+      "type": "object",
+      "description": "The operation's variables by name, e.g. {\"input\": {\"orderId\": 48213}}."
+    },
+    "operationName": {
+      "type": "string",
+      "maxLength": 256,
+      "pattern": "^[_A-Za-z][_0-9A-Za-z]*$",
+      "description": "The operation to run when the document has several."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    }
+  }
+}

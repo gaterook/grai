@@ -1,0 +1,28 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "family": {
+      "type": "string",
+      "enum": [
+        "synonyms",
+        "curation"
+      ],
+      "description": "Azure AI Search supports synonyms. Typesense supports synonyms and curation."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "description": "The service-wide name of the map or set."
+    }
+  },
+  "required": [
+    "connection",
+    "family",
+    "name"
+  ]
+}

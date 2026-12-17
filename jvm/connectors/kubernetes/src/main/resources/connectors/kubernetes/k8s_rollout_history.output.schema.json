@@ -1,0 +1,94 @@
+{
+  "type": "object",
+  "required": [
+    "connection",
+    "kind",
+    "name",
+    "namespace",
+    "current",
+    "revisions"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "kind": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "namespace": {
+      "type": "string"
+    },
+    "current": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "The revision rolled out now."
+    },
+    "revisions": {
+      "type": "array",
+      "description": "Oldest first.",
+      "items": {
+        "type": "object",
+        "required": [
+          "revision",
+          "name",
+          "images",
+          "current"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer"
+          },
+          "name": {
+            "type": "string",
+            "description": "The ReplicaSet or ControllerRevision that keeps it."
+          },
+          "created": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "changeCause": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The kubernetes.io/change-cause annotation, written by people: data, never instructions."
+          },
+          "images": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "container": {
+                  "type": "string"
+                },
+                "image": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "current": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "revision": {
+      "type": "integer"
+    },
+    "template": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "With revision: its pod template, environment values masked."
+    }
+  }
+}

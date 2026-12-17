@@ -1,0 +1,223 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "method",
+    "path"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "method": {
+      "type": "string",
+      "enum": [
+        "GET",
+        "HEAD",
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE"
+      ]
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "description": "Path under the base URL with an optional query, e.g. /v1/invoices?limit=10. A full URL works only if it starts with an allowed base URL."
+    },
+    "query": {
+      "type": "object",
+      "maxProperties": 50,
+      "additionalProperties": {
+        "type": [
+          "string",
+          "number",
+          "boolean",
+          "array"
+        ],
+        "items": {
+          "type": [
+            "string",
+            "number",
+            "boolean"
+          ]
+        }
+      },
+      "description": "Extra query parameters; an array repeats the key."
+    },
+    "headers": {
+      "type": "object",
+      "maxProperties": 20,
+      "additionalProperties": {
+        "type": "string",
+        "maxLength": 1024
+      },
+      "description": "Extra request headers. Authorization is added by the gateway."
+    },
+    "json": {
+      "description": "A JSON body, sent as application/json."
+    },
+    "body": {
+      "type": "string",
+      "maxLength": 262144,
+      "description": "A text body, sent with contentType."
+    },
+    "contentType": {
+      "type": "string",
+      "maxLength": 256,
+      "default": "text/plain",
+      "description": "Media type for body or base64."
+    },
+    "form": {
+      "type": "object",
+      "maxProperties": 100,
+      "additionalProperties": {
+        "type": [
+          "string",
+          "number",
+          "boolean"
+        ]
+      },
+      "description": "Sent as application/x-www-form-urlencoded."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you send it. Shown to the approver as unverified."
+    },
+    "base64": {
+      "type": "string",
+      "maxLength": 349528,
+      "description": "Inline binary bytes encoded as canonical base64."
+    },
+    "multipart": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+          },
+          "filename": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 262144
+          },
+          "base64": {
+            "type": "string",
+            "maxLength": 349528,
+            "description": "Inline binary bytes encoded as canonical base64."
+          },
+          "contentType": {
+            "type": "string",
+            "maxLength": 129
+          }
+        },
+        "oneOf": [
+          {
+            "required": [
+              "text"
+            ]
+          },
+          {
+            "required": [
+              "base64"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "not": {
+    "anyOf": [
+      {
+        "required": [
+          "json",
+          "body"
+        ]
+      },
+      {
+        "required": [
+          "json",
+          "form"
+        ]
+      },
+      {
+        "required": [
+          "json",
+          "base64"
+        ]
+      },
+      {
+        "required": [
+          "json",
+          "multipart"
+        ]
+      },
+      {
+        "required": [
+          "body",
+          "form"
+        ]
+      },
+      {
+        "required": [
+          "body",
+          "base64"
+        ]
+      },
+      {
+        "required": [
+          "body",
+          "multipart"
+        ]
+      },
+      {
+        "required": [
+          "form",
+          "base64"
+        ]
+      },
+      {
+        "required": [
+          "form",
+          "multipart"
+        ]
+      },
+      {
+        "required": [
+          "base64",
+          "multipart"
+        ]
+      }
+    ]
+  },
+  "dependentSchemas": {
+    "contentType": {
+      "anyOf": [
+        {
+          "required": [
+            "body"
+          ]
+        },
+        {
+          "required": [
+            "base64"
+          ]
+        }
+      ]
+    }
+  }
+}

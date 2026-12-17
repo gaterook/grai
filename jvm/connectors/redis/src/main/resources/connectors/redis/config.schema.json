@@ -1,0 +1,200 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection"
+  ],
+  "properties": {
+    "connection": {
+      "type": "object",
+      "title": "Connection",
+      "additionalProperties": false,
+      "required": [
+        "host"
+      ],
+      "x-paste-url": "redis(s)://[user@]host:port/db",
+      "properties": {
+        "host": {
+          "type": "string",
+          "title": "Host",
+          "maxLength": 253
+        },
+        "port": {
+          "type": "integer",
+          "title": "Port",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 6379
+        },
+        "database": {
+          "type": "integer",
+          "title": "Database",
+          "minimum": 0,
+          "maximum": 1023,
+          "default": 0,
+          "description": "Defaults to database 0. Used when no database allowlist is configured.",
+          "x-section": "/advanced"
+        },
+        "tls": {
+          "x-previous-default": false,
+          "type": [
+            "boolean",
+            "string"
+          ],
+          "title": "Connection type",
+          "default": "auto",
+          "x-env-default": {
+            "prod": true
+          },
+          "enum": [
+            "auto",
+            false,
+            true
+          ],
+          "x-enumTitles": [
+            "Auto",
+            "Without TLS",
+            "TLS"
+          ],
+          "description": "Auto uses TLS when the server speaks it and connects without TLS only when it doesn't, checked before signing in. New prod connections use TLS. Without TLS, stage and prod tests warn that traffic isn't encrypted."
+        },
+        "tlsVerify": {
+          "type": "string",
+          "title": "TLS verification",
+          "enum": [
+            "full",
+            "ca"
+          ],
+          "default": "full",
+          "x-forbidden-env-values": {
+            "prod": [
+              "ca"
+            ]
+          },
+          "x-enumTitles": [
+            "Verify the CA and host name",
+            "Verify the CA only"
+          ],
+          "x-section": "/advanced"
+        },
+        "caCertificate": {
+          "type": "string",
+          "title": "CA certificate (PEM)",
+          "maxLength": 20000,
+          "x-widget": "textarea",
+          "x-section": "/advanced"
+        },
+        "databases": {
+          "type": "array",
+          "title": "Database allowlist",
+          "minItems": 1,
+          "maxItems": 1024,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1023
+          },
+          "description": "Optional. Only these logical databases are available to agents. Leave empty to use the database above, which defaults to 0.",
+          "x-section": "/advanced"
+        }
+      }
+    },
+    "credentials": {
+      "type": "object",
+      "title": "Credentials",
+      "x-gateway-secret": "login",
+      "additionalProperties": false,
+      "properties": {
+        "user": {
+          "type": "string",
+          "title": "ACL user",
+          "maxLength": 256,
+          "description": "Empty: AUTH with the password only (the default user)."
+        },
+        "password": {
+          "type": "string",
+          "title": "Password",
+          "writeOnly": true,
+          "format": "password"
+        }
+      }
+    },
+    "advanced": {
+      "type": "object",
+      "title": "Advanced",
+      "x-collapsed": true,
+      "additionalProperties": false,
+      "properties": {
+        "keyAllowlist": {
+          "type": "array",
+          "title": "Keys the agent may access",
+          "items": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "maxItems": 100,
+          "x-stricter": "intersect",
+          "description": "Redis globs: cache:*, product:*. Applies to reads and writes. Empty: every key."
+        },
+        "keyDenylist": {
+          "type": "array",
+          "title": "Keys the agent never accesses",
+          "items": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "maxItems": 100,
+          "x-stricter": "union",
+          "examples": [
+            [
+              "session:*",
+              "*token*"
+            ]
+          ]
+        },
+        "commandTimeoutMs": {
+          "type": "integer",
+          "title": "Command timeout",
+          "minimum": 200,
+          "maximum": 30000,
+          "default": 2000,
+          "x-unit": "ms",
+          "x-stricter": "min"
+        },
+        "connectTimeoutMs": {
+          "type": "integer",
+          "title": "Connect timeout",
+          "minimum": 500,
+          "maximum": 30000,
+          "default": 2000,
+          "x-unit": "ms"
+        },
+        "maxValueKb": {
+          "type": "integer",
+          "title": "Max value size",
+          "minimum": 1,
+          "maximum": 1024,
+          "default": 64,
+          "x-unit": "KB",
+          "x-stricter": "min"
+        },
+        "poolSize": {
+          "type": "integer",
+          "title": "Pool size",
+          "minimum": 1,
+          "maximum": 10,
+          "default": 2,
+          "x-unit": "connections"
+        },
+        "noTouch": {
+          "type": "boolean",
+          "title": "Don't touch keys",
+          "default": true,
+          "description": "Reads don't change LRU/LFU (Redis 7.2+, CLIENT NO-TOUCH)."
+        }
+      }
+    }
+  }
+}

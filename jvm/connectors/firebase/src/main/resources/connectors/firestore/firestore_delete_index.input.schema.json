@@ -1,0 +1,30 @@
+{
+  "x-requires-human-approval": true,
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "collectionGroup",
+    "indexId"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "collectionGroup": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1500
+    },
+    "indexId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,256}$"
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    }
+  }
+}

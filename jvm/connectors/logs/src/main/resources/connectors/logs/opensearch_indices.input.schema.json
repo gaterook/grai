@@ -1,0 +1,29 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "index": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Index expression to resolve. Omit to resolve all targets allowed by the connection. Connections with restricted targets require one exact configured expression. Server permissions control visibility."
+    },
+    "expandWildcards": {
+      "enum": [
+        "open",
+        "closed",
+        "hidden",
+        "none",
+        "all"
+      ],
+      "default": "open",
+      "description": "Which wildcard targets OpenSearch resolves."
+    }
+  }
+}

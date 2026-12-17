@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "writes"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "writes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operation",
+          "document"
+        ],
+        "properties": {
+          "operation": {
+            "enum": [
+              "create",
+              "set",
+              "update",
+              "delete"
+            ],
+            "description": "As in firestore_write. create: a new document, refused if it exists. set: the document whole whether or not it exists. update: the given fields of an existing document; the others stay. delete: an existing document (not its subcollections)."
+          },
+          "document": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 6144,
+            "description": "The document's path, such as users/alice. A document may appear only once in a batch."
+          },
+          "fields": {
+            "type": "object",
+            "maxProperties": 1000,
+            "description": "create, set and update: field names and values, plain JSON or Firestore typed values such as {\"timestampValue\": \"2026-01-02T03:04:05Z\"}."
+          },
+          "merge": {
+            "type": "boolean",
+            "default": false,
+            "description": "set only: true writes only the given fields and keeps the others (a map field is written whole), and still creates the document when it's missing."
+          }
+        }
+      },
+      "description": "The writes, applied in one commit: all of them, or none when one is refused. A person approves the exact batch."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need these changes. Shown to the approver as unverified."
+    }
+  }
+}

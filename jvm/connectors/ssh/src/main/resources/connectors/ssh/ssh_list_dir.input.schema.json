@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "path"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^/",
+      "description": "An absolute path of a folder on the host, such as /etc/nginx. Its . and .. segments are resolved as text before anything is sent (/srv/app/../data is /srv/data); a symbolic link in it leads to the folder it points to, and entries that are links are never followed."
+    },
+    "depth": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2,
+      "default": 1,
+      "description": "1: the folder's entries; 2: its subfolders' entries too."
+    },
+    "pattern": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Only names that match this glob, such as *.conf: * and ? match characters, [abc] one of them."
+    }
+  }
+}

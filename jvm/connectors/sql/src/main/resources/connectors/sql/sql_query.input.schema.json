@@ -1,0 +1,32 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "sql"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "database": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "A database selected for this connection. Required when the connection has more than one selected database."
+    },
+    "sql": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100000,
+      "description": "One SELECT, WITH \u2026 SELECT, VALUES, TABLE, SHOW or EXPLAIN. PostgreSQL, MySQL and Oracle use read-only transactions; SQLite reads through a read-only file handle. Oracle and SQL Server accept one SELECT or WITH SELECT using known built-in functions; every read is rolled back."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000,
+      "default": 50,
+      "description": "Max rows; the endpoint caps it."
+    }
+  }
+}

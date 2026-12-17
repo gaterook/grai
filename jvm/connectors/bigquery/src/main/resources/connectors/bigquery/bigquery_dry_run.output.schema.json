@@ -1,0 +1,101 @@
+{
+  "type": "object",
+  "required": [
+    "statementType",
+    "bytesProcessed",
+    "maxBytesBilled",
+    "withinLimit",
+    "tables",
+    "views",
+    "runsWith",
+    "note"
+  ],
+  "properties": {
+    "statementType": {
+      "type": "string",
+      "description": "What BigQuery reads the statement as: SELECT, INSERT, MERGE, CREATE_TABLE_AS_SELECT, …"
+    },
+    "bytesProcessed": {
+      "type": "integer",
+      "description": "The bytes BigQuery estimates the statement would process."
+    },
+    "bytesAccuracy": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "How exact the estimate is, as BigQuery says: PRECISE, UPPER_BOUND, LOWER_BOUND or UNKNOWN."
+    },
+    "maxBytesBilled": {
+      "type": "integer",
+      "description": "The connection's limit of one statement."
+    },
+    "withinLimit": {
+      "type": "boolean"
+    },
+    "tables": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The tables it reads as project.dataset.table, those behind views included."
+    },
+    "views": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "moreTables": {
+      "type": "integer",
+      "description": "How many more tables and views BigQuery named than are listed."
+    },
+    "target": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The table, dataset or routine a DDL statement names."
+    },
+    "columns": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "type"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        }
+      },
+      "description": "The columns a SELECT would return."
+    },
+    "moreColumns": {
+      "type": "integer"
+    },
+    "runsWith": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "bigquery_query",
+        "bigquery_execute",
+        null
+      ],
+      "description": "The tool that would run it; null when GateRook doesn't run it."
+    },
+    "note": {
+      "type": "string"
+    },
+    "truncated": {
+      "type": "boolean"
+    }
+  }
+}

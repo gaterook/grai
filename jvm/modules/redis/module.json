@@ -1,0 +1,23 @@
+{
+  "id": "redis",
+  "version": "2.1.1",
+  "name": "Redis",
+  "provider": "GateRook",
+  "license": "Apache-2.0",
+  "description": "Bounded key scans, reads and server info on Redis and Valkey. Typed writes and deletes wait for approval.",
+  "moduleClass": "com.gaterook.connectors.redis.module.RedisModule",
+  "requires": {
+    "gateway": ">=2.1.0 & <3.0.0",
+    "connectorApi": ">=2.1.0 & <3.0.0"
+  },
+  "access": {
+    "hosts": [],
+    "commands": [],
+    "files": []
+  },
+  "resources": {
+    "maxHeapMb": 256,
+    "maxMetaspaceMb": 128,
+    "maxInFlight": 16
+  }
+}

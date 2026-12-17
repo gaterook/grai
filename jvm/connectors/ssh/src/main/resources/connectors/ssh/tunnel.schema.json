@@ -1,0 +1,382 @@
+{
+  "$comment": "The SSH tunnel of a database connection (docs/ssh-tunnels.md). Not a schema of its own: SshTunnels.withTunnel adds `property` to a connector's connection schema as `sshTunnel`, before its `advanced` section, and `defs` to its `$defs`. Every connector whose server it can reach through an SSH server carries the same section, so the form, the secret fields and the Trust patch are the same everywhere.",
+  "property": {
+    "type": "object",
+    "title": "SSH tunnel",
+    "x-collapsed": true,
+    "additionalProperties": false,
+    "description": "For a server that only an SSH server can reach: GateRook signs in to it and connects from there, so the server's address above is as the SSH server sees it. The SSH server needs AllowTcpForwarding; a Vault certificate gets permit-port-forwarding.",
+    "required": ["host"],
+    "properties": {
+      "host": {
+        "type": "string",
+        "title": "SSH host",
+        "maxLength": 253,
+        "description": "The SSH server's host name or IP address, not a ~/.ssh/config alias. Empty: connect directly."
+      }
+    },
+    "patternProperties": {
+      "^(port|username|credentials|hostKeys|docker|legacyAlgorithms)$": {}
+    },
+    "allOf": [
+      {
+        "if": {
+          "required": [
+            "host"
+          ],
+          "properties": {
+            "host": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "username",
+            "credentials"
+          ],
+          "properties": {
+            "port": {
+              "type": "integer",
+              "title": "SSH port",
+              "minimum": 1,
+              "maximum": 65535,
+              "default": 22
+            },
+            "username": {
+              "type": "string",
+              "title": "SSH user",
+              "maxLength": 64,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,63}$",
+              "description": "A user that may forward ports. It needs no shell."
+            },
+            "credentials": {
+              "$ref": "#/$defs/sshTunnelCredentials",
+              "title": "SSH sign-in",
+              "properties": {
+                "method": {
+                  "title": "Authentication",
+                  "enum": [
+                    "privateKeyFile",
+                    "privateKey",
+                    "password",
+                    "vaultSshCa"
+                  ],
+                  "default": "privateKeyFile",
+                  "x-enumTitles": [
+                    "Private key file",
+                    "Private key",
+                    "Password",
+                    "Vault SSH CA: a fresh certificate per session"
+                  ]
+                }
+              }
+            },
+            "hostKeys": {
+              "type": "object",
+              "title": "SSH host key",
+              "x-gateway-hostkey": true,
+              "additionalProperties": false,
+              "properties": {
+                "pinned": {
+                  "type": "array",
+                  "title": "Trusted SSH host keys",
+                  "x-person-only": true,
+                  "maxItems": 8,
+                  "items": {
+                    "type": "string",
+                    "maxLength": 16000
+                  },
+                  "description": "Filled by Test connection after you confirm the SSH server's fingerprint."
+                },
+                "knownHosts": {
+                  "type": "string",
+                  "title": "Known hosts",
+                  "x-person-only": true,
+                  "x-widget": "textarea",
+                  "maxLength": 64000,
+                  "description": "Optional known_hosts lines for the SSH server, hashed lines too."
+                }
+              }
+            },
+            "docker": {
+              "$ref": "#/$defs/sshTunnelDocker",
+              "title": "Docker on the SSH server",
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "title": "Server runs in Docker there",
+                  "enum": [
+                    "off",
+                    "cli",
+                    "sudo",
+                    "api"
+                  ],
+                  "default": "off",
+                  "x-enumTitles": [
+                    "No",
+                    "Yes: ask Docker with docker system dial-stdio",
+                    "Yes: ask Docker with sudo -n docker system dial-stdio",
+                    "Yes: ask a Docker API address on the SSH server"
+                  ],
+                  "description": "For a container in Docker on the SSH server: Host above is then its name or Compose service in the network below, and Port its port inside that network. GateRook asks Docker for the container's address each time it connects, so no port needs to be published. The Docker CLI, with or without sudo, needs an SSH user that may use Docker, which is close to root; a read-only Docker API proxy on the SSH server's loopback needs no Docker access."
+                }
+              }
+            },
+            "legacyAlgorithms": {
+              "type": "boolean",
+              "title": "Allow legacy SSH algorithms",
+              "default": false,
+              "description": "Allow ssh-rsa (SHA-1), CBC ciphers and hmac-sha1 for an old SSH server."
+            }
+          }
+        }
+      }
+    ]
+  },
+  "defs": {
+    "sshTunnelCredentials": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "method"
+      ],
+      "properties": {
+        "method": true,
+        "vault": true,
+        "privateKey": true,
+        "privateKeyPath": true,
+        "passphrase": true,
+        "certificate": true,
+        "password": true
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "vaultSshCa"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "vault"
+            ],
+            "properties": {
+              "vault": {
+                "type": "object",
+                "title": "Vault SSH CA",
+                "additionalProperties": false,
+                "properties": {
+                  "store": {
+                    "type": "string",
+                    "title": "Vault store",
+                    "description": "A Vault from Secrets › External stores"
+                  },
+                  "mount": {
+                    "type": "string",
+                    "title": "SSH secrets engine mount",
+                    "default": "ssh-client-signer"
+                  },
+                  "role": {
+                    "type": "string",
+                    "title": "Vault role",
+                    "default": "gw-runbooks",
+                    "description": "The role must allow the permit-port-forwarding extension."
+                  },
+                  "ttl": {
+                    "title": "Certificate lifetime",
+                    "enum": [
+                      "1m",
+                      "2m",
+                      "5m",
+                      "10m"
+                    ],
+                    "default": "5m"
+                  },
+                  "principal": {
+                    "type": "string",
+                    "title": "Principal",
+                    "description": "Empty: the SSH user"
+                  }
+                },
+                "required": [
+                  "store"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "privateKey"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "privateKey"
+            ],
+            "properties": {
+              "privateKey": {
+                "type": "string",
+                "title": "Private key",
+                "writeOnly": true,
+                "x-gateway-secret": "pem",
+                "x-widget": "textarea",
+                "maxLength": 20000,
+                "description": "OpenSSH or PEM (PKCS#1, PKCS#8): ed25519, ECDSA or RSA ≥ 2048."
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "privateKeyFile"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "privateKeyPath"
+            ],
+            "properties": {
+              "privateKeyPath": {
+                "type": "string",
+                "title": "Private key file",
+                "x-file-picker": "ssh-private-key",
+                "minLength": 1,
+                "maxLength": 4096,
+                "description": "An absolute path on this computer or ~/…; OpenSSH or PEM. The file is read locally and is never uploaded."
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "enum": [
+                  "privateKey",
+                  "privateKeyFile"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "passphrase": {
+                "type": "string",
+                "title": "Key passphrase",
+                "writeOnly": true,
+                "x-gateway-secret": "value",
+                "format": "password"
+              },
+              "certificate": {
+                "type": "string",
+                "title": "User certificate",
+                "maxLength": 20000,
+                "description": "Optional user certificate for this key (…-cert.pub)."
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "password"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "password"
+            ],
+            "properties": {
+              "password": {
+                "type": "string",
+                "title": "Password",
+                "writeOnly": true,
+                "x-gateway-secret": "value",
+                "format": "password"
+              }
+            }
+          }
+        }
+      ],
+      "$comment": "As the SSH connector's credentialFields: each method declares its own fields in its then branch (the form shows them only for that method); the properties above name them with true, so additionalProperties still refuses other keys."
+    },
+    "sshTunnelDocker": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": true,
+        "network": true,
+        "apiAddress": true
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "enum": [
+                  "cli",
+                  "sudo",
+                  "api"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "network": {
+                "type": "string",
+                "title": "Docker network",
+                "maxLength": 255,
+                "pattern": "^([A-Za-z0-9][A-Za-z0-9_.-]{0,254})?$",
+                "description": "The container's network as docker network ls names it on the SSH server. Compose names it <project>_<network>, such as shop_db. Once GateRook can sign in to the SSH server, it fills in the network where Host answers and lists the others; Test connection names it too."
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "const": "api"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "apiAddress"
+            ],
+            "properties": {
+              "apiAddress": {
+                "type": "string",
+                "title": "Docker API address",
+                "maxLength": 64,
+                "pattern": "^(localhost|127\\.0\\.0\\.1|\\[::1\\]):[0-9]{1,5}$",
+                "description": "A read-only Docker API proxy on the SSH server's own loopback, such as 127.0.0.1:2375. GateRook asks it over plain HTTP, and only to read containers and networks."
+              }
+            }
+          }
+        }
+      ],
+      "$comment": "Docker mode (docs/ssh-tunnels.md, \"A server in Docker on the SSH server\"). One choice, mode, decides both branches; as in sshTunnelCredentials, each branch declares its fields and the properties above name them with true, so additionalProperties still refuses other keys."
+    }
+  }
+}

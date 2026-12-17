@@ -1,0 +1,24 @@
+{
+  "id": "sql",
+  "version": "2.1.1",
+  "name": "SQL Databases (PostgreSQL, MySQL, SQLite)",
+  "provider": "GateRook",
+  "license": "Apache-2.0",
+  "description": "Schemas, tables, views, routines, read-only queries and query plans on PostgreSQL, MySQL/MariaDB and SQLite. Writes wait for approval.",
+  "moduleClass": "com.gaterook.connectors.sql.module.SqlModule",
+  "requires": {
+    "gateway": ">=2.1.0 & <3.0.0",
+    "connectorApi": ">=2.1.0 & <3.0.0",
+    "javaModules": ["java.sql"]
+  },
+  "access": {
+    "hosts": [],
+    "commands": [],
+    "files": []
+  },
+  "resources": {
+    "maxHeapMb": 256,
+    "maxMetaspaceMb": 128,
+    "maxInFlight": 16
+  }
+}

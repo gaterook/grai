@@ -1,0 +1,34 @@
+{
+  "type": "object",
+  "required": [
+    "connection",
+    "command",
+    "exitCode",
+    "stdout",
+    "stderr",
+    "truncated"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "command": {
+      "type": "string"
+    },
+    "exitCode": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "stdout": {
+      "type": "string"
+    },
+    "stderr": {
+      "type": "string"
+    },
+    "truncated": {
+      "type": "boolean"
+    }
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "type": "object",
+  "required": ["database", "collection", "operation", "verbosity", "summary", "explain", "truncated"],
+  "properties": {
+    "database": {"type": "string"},
+    "collection": {"type": "string"},
+    "operation": {"type": "string", "enum": ["find", "aggregate"]},
+    "verbosity": {"type": "string", "enum": ["queryPlanner", "executionStats"]},
+    "summary": {
+      "type": "object",
+      "required": ["winningPlan", "indexes", "collectionScan"],
+      "properties": {
+        "winningPlan": {
+          "type": ["object", "null"],
+          "description": "The winning plan's stage tree: stage, indexName and keyPattern where an index is used, inputStages."
+        },
+        "indexes": {"type": "array", "items": {"type": "string"}, "description": "Names of the indexes the winning plan uses."},
+        "collectionScan": {"type": "boolean", "description": "Whether the winning plan scans the whole collection (COLLSCAN)."},
+        "stages": {"type": "array", "items": {"type": "string"}, "description": "The aggregation's stages as the server runs them, when it reports them."},
+        "nReturned": {"type": "integer"},
+        "totalKeysExamined": {"type": "integer"},
+        "totalDocsExamined": {"type": "integer"},
+        "executionTimeMillis": {"type": "integer"}
+      }
+    },
+    "explain": {
+      "type": ["object", "null"],
+      "description": "The server's explain document in relaxed Extended JSON, without serverInfo; null when it is larger than the size limit."
+    },
+    "truncated": {"type": "boolean"},
+    "truncatedReason": {"type": ["string", "null"], "enum": ["size_limit", null]},
+    "elapsedMs": {"type": "integer"},
+    "readPreference": {"type": "string"},
+    "warnings": {"type": "array", "items": {"type": "string"}}
+  }
+}

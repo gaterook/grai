@@ -1,0 +1,56 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "key"
+  ],
+  "description": "Changes one key's expiration: ttlMs sets it (PEXPIRE), persist: true removes it (PERSIST). Pass exactly one of the two.",
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "encoding": {
+      "type": "string",
+      "enum": [
+        "utf8",
+        "base64"
+      ],
+      "default": "utf8",
+      "description": "base64: key is the base64 of a key that isn't UTF-8, as redis_scan lists it."
+    },
+    "database": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1023,
+      "description": "Required when several databases are selected. Defaults to the sole selected database."
+    },
+    "ttlMs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647000,
+      "description": "Expiration in milliseconds from now; Redis deletes the key once it passes."
+    },
+    "persist": {
+      "type": "boolean",
+      "const": true,
+      "description": "true removes the key's expiration."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    }
+  },
+  "not": {
+    "required": [
+      "ttlMs",
+      "persist"
+    ]
+  }
+}

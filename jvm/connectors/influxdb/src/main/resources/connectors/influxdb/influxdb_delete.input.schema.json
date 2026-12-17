@@ -1,0 +1,59 @@
+{
+  "x-requires-human-approval": true,
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "database",
+    "measurement",
+    "start",
+    "stop"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "database": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "description": "The database the points go to (a bucket on InfluxDB 2.x)."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    },
+    "measurement": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255
+    },
+    "start": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Start of the deletion window, inclusive."
+    },
+    "stop": {
+      "type": "string",
+      "format": "date-time",
+      "description": "End of the deletion window, exclusive."
+    },
+    "retentionPolicy": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "description": "Required on InfluxDB 1.x only."
+    },
+    "tags": {
+      "type": "object",
+      "maxProperties": 16,
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 255
+      },
+      "description": "Optional exact tag matches combined with AND."
+    }
+  }
+}

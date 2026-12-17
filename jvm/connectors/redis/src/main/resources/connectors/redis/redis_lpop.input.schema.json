@@ -1,0 +1,46 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "key"
+  ],
+  "description": "Removes values from the head of one list with LPOP key count (Redis 6.2+) and returns them. They are kept nowhere else.",
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "encoding": {
+      "type": "string",
+      "enum": [
+        "utf8",
+        "base64"
+      ],
+      "default": "utf8",
+      "description": "base64: key is the base64 of a key that isn't UTF-8, as redis_scan lists it."
+    },
+    "database": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1023,
+      "description": "Required when several databases are selected. Defaults to the sole selected database."
+    },
+    "count": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "default": 1,
+      "description": "Values to remove and return; the call's row limit may lower it."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    }
+  }
+}

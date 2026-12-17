@@ -1,0 +1,42 @@
+{
+  "type": "object",
+  "required": [
+    "database",
+    "sections",
+    "keys"
+  ],
+  "properties": {
+    "database": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1023,
+      "description": "The selected database used for this call."
+    },
+    "sections": {
+      "type": "object",
+      "description": "One object per section asked for, its INFO fields by name: whole numbers and decimals as numbers (whole numbers beyond \u00b19,007,199,254,740,991 as text), name=value lists such as db0:keys=3,expires=0 as objects, other values as text or {\"$base64\":\u2026}.",
+      "additionalProperties": {
+        "type": "object"
+      }
+    },
+    "keys": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "DBSIZE of database: every key in it, including keys the connection's key lists hide; null when DBSIZE isn't allowed."
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "elapsedMs": {
+      "type": "integer"
+    }
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "x-requires-human-approval": true,
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "collection",
+    "id",
+    "metadata"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "collection": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "description": "The collection (an index on Pinecone, a class on Weaviate). vector_list_collections lists them."
+    },
+    "namespace": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "description": "Pinecone: the namespace (empty: the default one). Weaviate: the tenant of a multi-tenant collection. Milvus: the partition. Not used by Qdrant and Chroma."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    },
+    "id": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "metadata": {
+      "type": "object",
+      "minProperties": 1,
+      "description": "Named fields of one record to set."
+    }
+  }
+}

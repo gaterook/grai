@@ -1,0 +1,46 @@
+{
+  "x-requires-human-approval": true,
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "family": {
+      "type": "string",
+      "enum": [
+        "synonyms",
+        "curation"
+      ],
+      "description": "Azure AI Search supports synonyms. Typesense supports synonyms and curation."
+    },
+    "action": {
+      "type": "string",
+      "enum": [
+        "set",
+        "delete"
+      ]
+    },
+    "value": {
+      "type": "object",
+      "description": "Complete replacement definition. Azure uses format and synonyms. Typesense uses items."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "description": "The service-wide name of the map or set."
+    }
+  },
+  "required": [
+    "connection",
+    "family",
+    "name",
+    "action"
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "sql"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "database": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "A database selected for this connection. Required when the connection has more than one selected database."
+    },
+    "sql": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100000,
+      "description": "One SELECT, WITH … SELECT, VALUES or TABLE, without EXPLAIN: it is checked as sql_query checks it."
+    },
+    "analyze": {
+      "type": "boolean",
+      "default": false,
+      "description": "Run the query to measure actual rows and time, as sql_query runs it: read-only where the database has that, rolled back, within the statement timeout. PostgreSQL, CockroachDB, MySQL 8.0.18+, MariaDB and SQL Server; SQLite and Oracle refuse it."
+    }
+  }
+}

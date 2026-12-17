@@ -1,0 +1,25 @@
+{
+  "x-requires-human-approval": true,
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "database"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "database": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "description": "The database the points go to (a bucket on InfluxDB 2.x)."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    }
+  }
+}

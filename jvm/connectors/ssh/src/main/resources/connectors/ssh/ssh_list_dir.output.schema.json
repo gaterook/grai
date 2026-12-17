@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "path",
+    "depth",
+    "pattern",
+    "entries",
+    "unreadable",
+    "truncated",
+    "truncatedReason"
+  ],
+  "properties": {
+    "path": {
+      "type": "string"
+    },
+    "depth": {
+      "type": "integer"
+    },
+    "pattern": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "type"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Relative to path: sub/name at depth 2."
+          },
+          "escaped": {
+            "type": "boolean",
+            "description": "true: the name has characters shown escaped, and a call can't pass it back as it is."
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "file",
+              "directory",
+              "symlink",
+              "fifo",
+              "socket",
+              "char-device",
+              "block-device",
+              "unknown"
+            ]
+          },
+          "size": {
+            "type": "integer"
+          },
+          "modified": {
+            "type": "string",
+            "description": "ISO-8601, UTC."
+          },
+          "permissions": {
+            "type": "string",
+            "description": "As ls -l shows them, such as -rw-r--r--."
+          },
+          "mode": {
+            "type": "string",
+            "description": "Octal, such as 0644."
+          },
+          "owner": {
+            "type": "string"
+          },
+          "group": {
+            "type": "string"
+          },
+          "links": {
+            "type": "integer"
+          },
+          "target": {
+            "type": "string",
+            "description": "Where a symbolic link points, as text."
+          }
+        }
+      }
+    },
+    "unreadable": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Subfolders (depth 2) the user may not list."
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "truncatedReason": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "row_limit, size_limit, scan_limit or output_limit; null when nothing was left out."
+    }
+  }
+}

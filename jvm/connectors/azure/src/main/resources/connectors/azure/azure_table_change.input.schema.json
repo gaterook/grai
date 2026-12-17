@@ -1,0 +1,58 @@
+{
+  "x-requires-human-approval": true,
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "resource",
+    "operation",
+    "partitionKey",
+    "rowKey"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "resource": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "description": "Exact ARM resource ID of the target queue, topic, table or configuration store."
+    },
+    "operation": {
+      "enum": [
+        "create",
+        "replace",
+        "delete"
+      ]
+    },
+    "partitionKey": {
+      "type": "string",
+      "minLength": 1
+    },
+    "rowKey": {
+      "type": "string",
+      "minLength": 1
+    },
+    "ifMatch": {
+      "type": "string",
+      "maxLength": 256,
+      "description": "Quoted ETag observed on the setting or entity, required for replace and delete."
+    },
+    "properties": {
+      "type": "object",
+      "additionalProperties": {
+        "type": [
+          "string",
+          "number",
+          "boolean"
+        ]
+      }
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    }
+  }
+}

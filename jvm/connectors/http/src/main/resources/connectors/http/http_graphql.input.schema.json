@@ -1,0 +1,36 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "path",
+    "query"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "description": "A GraphQL path of the connection, e.g. /graphql, without a ?query; describe_connection lists them as graphqlPaths. A full URL works only if it starts with an allowed base URL."
+    },
+    "query": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 262144,
+      "description": "One GraphQL document whose operations are all queries, e.g. query Orders($first: Int) { orders(first: $first) { id total } }. Introspection (__schema, __type) is a query. Up to 256 KB, and no more than the call's request size. Mutations go through http_graphql_mutation; subscriptions, persisted queries and file uploads aren't supported."
+    },
+    "variables": {
+      "type": "object",
+      "description": "The operation's variables by name, e.g. {\"first\": 10}."
+    },
+    "operationName": {
+      "type": "string",
+      "maxLength": 256,
+      "pattern": "^[_A-Za-z][_0-9A-Za-z]*$",
+      "description": "The operation to run when the document has several."
+    }
+  }
+}

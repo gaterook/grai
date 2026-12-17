@@ -1,0 +1,27 @@
+{
+  "id": "ssh",
+  "version": "2.1.1",
+  "name": "SSH & SSH Log Files",
+  "provider": "GateRook",
+  "license": "Apache-2.0",
+  "description": "Pinned-host-key SSH runbooks, remote commands, Docker inspection and SFTP log file reads. Commands wait for approval.",
+  "moduleClass": "com.gaterook.connectors.ssh.module.SshModule",
+  "requires": {
+    "gateway": ">=2.1.0 & <3.0.0",
+    "connectorApi": ">=2.1.0 & <3.0.0"
+  },
+  "access": {
+    "hosts": [],
+    "commands": [],
+    "files": []
+  },
+  "resources": {
+    "maxHeapMb": 256,
+    "maxMetaspaceMb": 128,
+    "maxInFlight": 16
+  },
+  "typeCapabilities": {
+    "ssh": ["masked"],
+    "ssh-logs": ["masked"]
+  }
+}

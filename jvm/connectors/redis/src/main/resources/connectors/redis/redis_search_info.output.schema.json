@@ -1,0 +1,31 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "database",
+    "index",
+    "documents",
+    "fields",
+    "truncated"
+  ],
+  "properties": {
+    "database": {
+      "type": "integer"
+    },
+    "index": {
+      "type": "string"
+    },
+    "documents": {
+      "type": "integer"
+    },
+    "fields": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "truncated": {
+      "type": "boolean"
+    }
+  }
+}

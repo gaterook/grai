@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "cypher"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "cypher": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100000,
+      "description": "One Cypher statement without EXPLAIN or PROFILE, such as MATCH (p:Person {name: $name})-[:KNOWS]->(f) RETURN f. A write is planned, never run. No semicolon, USE, LOAD CSV, or CALL of procedures other than db.labels, db.relationshipTypes, db.propertyKeys and db.schema.*."
+    },
+    "parameters": {
+      "type": "object",
+      "maxProperties": 100,
+      "propertyNames": {
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+      },
+      "description": "Values of the statement's $parameters, as neo4j_query takes them: strings, numbers, booleans, null, lists and maps. A plan can do without them (Neo4j warns); profile needs them."
+    },
+    "profile": {
+      "type": "boolean",
+      "default": false,
+      "description": "Also run the statement with PROFILE, in a READ transaction within the call's timeout, for the rows, db hits and page cache hits of each operator. Only a read that Neo4j's EXPLAIN calls read only; its rows are discarded, not returned."
+    }
+  }
+}

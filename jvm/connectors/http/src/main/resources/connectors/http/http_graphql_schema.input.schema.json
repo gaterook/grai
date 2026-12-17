@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "path"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "description": "A GraphQL path of the connection, e.g. /graphql, without a ?query; describe_connection lists them as graphqlPaths. A full URL works only if it starts with an allowed base URL."
+    },
+    "type": {
+      "type": "string",
+      "maxLength": 256,
+      "pattern": "^[_A-Za-z][_0-9A-Za-z]*$",
+      "description": "One type to describe in full: its fields with their arguments, input fields, enum values, interfaces and possible types, deprecations included. Without it: the query and mutation root fields with their arguments, and the names and kinds of all types."
+    }
+  }
+}

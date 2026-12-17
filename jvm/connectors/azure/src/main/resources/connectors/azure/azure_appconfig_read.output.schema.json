@@ -1,0 +1,31 @@
+{
+  "type": "object",
+  "properties": {
+    "key": {
+      "type": "string"
+    },
+    "resource": {
+      "type": "string"
+    },
+    "httpStatus": {
+      "type": "integer"
+    },
+    "value": {
+      "type": "string"
+    },
+    "flag": {
+      "type": "object"
+    },
+    "etag": {
+      "type": "string"
+    },
+    "contentType": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "key",
+    "resource",
+    "httpStatus"
+  ]
+}

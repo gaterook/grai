@@ -1,0 +1,271 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "bucket"
+  ],
+  "properties": {
+    "bucket": {
+      "type": "string"
+    },
+    "location": {
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "read",
+            "absent",
+            "not readable",
+            "not supported"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "region": {
+          "type": "string"
+        }
+      }
+    },
+    "versioning": {
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "read",
+            "absent",
+            "not readable",
+            "not supported"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "description": "Enabled, Suspended, or Unversioned when versioning was never turned on."
+        },
+        "mfaDelete": {
+          "type": "string"
+        }
+      }
+    },
+    "encryption": {
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "read",
+            "absent",
+            "not readable",
+            "not supported"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "applyServerSideEncryptionByDefault": {
+                "type": "object",
+                "properties": {
+                  "sseAlgorithm": {
+                    "type": "string"
+                  },
+                  "kmsMasterKeyId": {
+                    "type": "string"
+                  }
+                }
+              },
+              "bucketKeyEnabled": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "ruleCount": {
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "lifecycle": {
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "read",
+            "absent",
+            "not readable",
+            "not supported"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "rules": {
+          "type": "array",
+          "description": "S3's rules with its element names in lower camel case: id, status, filter, expiration, transitions, noncurrentVersionExpiration, noncurrentVersionTransitions, abortIncompleteMultipartUpload.",
+          "items": {
+            "type": "object"
+          }
+        },
+        "transitionDefaultMinimumObjectSize": {
+          "type": "string"
+        },
+        "ruleCount": {
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "cors": {
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "read",
+            "absent",
+            "not readable",
+            "not supported"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "allowedOrigins": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "allowedMethods": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "allowedHeaders": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "exposeHeaders": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "maxAgeSeconds": {
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              }
+            }
+          }
+        },
+        "ruleCount": {
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "objectLock": {
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "read",
+            "absent",
+            "not readable",
+            "not supported"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "objectLockEnabled": {
+          "type": "string"
+        },
+        "defaultRetention": {
+          "type": "object",
+          "description": "mode (GOVERNANCE or COMPLIANCE) and days or years."
+        }
+      }
+    },
+    "publicAccessBlock": {
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "read",
+            "absent",
+            "not readable",
+            "not supported"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "blockPublicAcls": {
+          "type": "boolean"
+        },
+        "ignorePublicAcls": {
+          "type": "boolean"
+        },
+        "blockPublicPolicy": {
+          "type": "boolean"
+        },
+        "restrictPublicBuckets": {
+          "type": "boolean"
+        }
+      }
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

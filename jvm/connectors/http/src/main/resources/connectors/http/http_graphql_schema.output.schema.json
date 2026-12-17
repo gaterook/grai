@@ -1,0 +1,140 @@
+{
+  "type": "object",
+  "required": [
+    "status",
+    "ok",
+    "url",
+    "truncated"
+  ],
+  "properties": {
+    "status": {
+      "type": "integer"
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "url": {
+      "type": "string"
+    },
+    "contentType": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "queryType": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "mutationType": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "subscriptionType": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "query": {
+      "type": "array",
+      "description": "The query root fields: name, type and args (name, type, defaultValue).",
+      "items": {
+        "type": "object"
+      }
+    },
+    "mutation": {
+      "type": "array",
+      "description": "The mutation root fields: name, type and args (name, type, defaultValue).",
+      "items": {
+        "type": "object"
+      }
+    },
+    "types": {
+      "type": "array",
+      "description": "The schema's types by name and kind, without introspection types and built-in scalars.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "typeCount": {
+      "type": "integer"
+    },
+    "type": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "The type asked for: name, kind, description, fields, inputFields, enumValues, interfaces, possibleTypes."
+    },
+    "errors": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "description": "The answer's GraphQL errors, as the server sent them."
+    },
+    "json": {
+      "description": "A JSON answer that isn't a GraphQL response."
+    },
+    "text": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "binary": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "bytes": {
+      "type": "integer"
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "truncatedReason": {
+      "enum": [
+        "size_limit",
+        "row_limit",
+        "timeout",
+        null
+      ]
+    },
+    "redirect": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "elapsedMs": {
+      "type": "integer"
+    }
+  }
+}

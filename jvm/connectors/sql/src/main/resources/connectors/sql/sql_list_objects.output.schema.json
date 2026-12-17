@@ -1,0 +1,80 @@
+{
+  "type": "object",
+  "required": [
+    "objects",
+    "skipped",
+    "truncated"
+  ],
+  "properties": {
+    "objects": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "schema",
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "schema": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "view",
+              "materialized_view",
+              "function",
+              "procedure",
+              "trigger",
+              "sequence",
+              "type"
+            ]
+          },
+          "signature": {
+            "type": "string"
+          },
+          "returns": {
+            "type": "string"
+          },
+          "table": {
+            "type": "string"
+          },
+          "timing": {
+            "type": "string"
+          },
+          "comment": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "skipped": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "kind",
+          "reason"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "truncated": {
+      "type": "boolean"
+    }
+  }
+}

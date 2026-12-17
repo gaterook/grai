@@ -1,0 +1,58 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "queries",
+    "truncated"
+  ],
+  "properties": {
+    "queries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "queryHandle",
+          "elapsedMs",
+          "cancellationRequested",
+          "callId"
+        ],
+        "properties": {
+          "queryHandle": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The query handle returned by sql_activity."
+          },
+          "elapsedMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cancellationRequested": {
+            "type": "boolean"
+          },
+          "callId": {
+            "type": "string"
+          },
+          "waitingOnLock": {
+            "type": "boolean"
+          },
+          "transactionAgeMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "blockedBy": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Other active query handles belonging to this client that PostgreSQL reports as blockers."
+          }
+        }
+      }
+    },
+    "truncated": {
+      "type": "boolean"
+    }
+  }
+}

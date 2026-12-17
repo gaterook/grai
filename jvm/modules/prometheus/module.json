@@ -1,0 +1,23 @@
+{
+  "id": "prometheus",
+  "version": "2.1.1",
+  "name": "Prometheus & Alertmanager",
+  "provider": "GateRook",
+  "license": "Apache-2.0",
+  "description": "PromQL queries, series, rules, scrape targets and Alertmanager alerts and silences. Silence changes wait for approval.",
+  "moduleClass": "com.gaterook.connectors.prometheus.module.PrometheusModule",
+  "requires": {
+    "gateway": ">=2.1.0 & <3.0.0",
+    "connectorApi": ">=2.1.0 & <3.0.0"
+  },
+  "access": {
+    "hosts": [],
+    "commands": [],
+    "files": []
+  },
+  "resources": {
+    "maxHeapMb": 256,
+    "maxMetaspaceMb": 128,
+    "maxInFlight": 16
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "resource",
+    "key"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "resource": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "description": "Exact ARM resource ID of the target queue, topic, table or configuration store."
+    },
+    "key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "label": {
+      "type": "string",
+      "maxLength": 256
+    }
+  }
+}

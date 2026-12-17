@@ -1,0 +1,23 @@
+{
+  "id": "mongodb",
+  "version": "2.1.1",
+  "name": "MongoDB",
+  "provider": "GateRook",
+  "license": "Apache-2.0",
+  "description": "Collections, bounded find and aggregation reads on MongoDB. Document updates, inserts and deletes wait for approval.",
+  "moduleClass": "com.gaterook.connectors.mongodb.module.MongoModule",
+  "requires": {
+    "gateway": ">=2.1.0 & <3.0.0",
+    "connectorApi": ">=2.1.0 & <3.0.0"
+  },
+  "access": {
+    "hosts": [],
+    "commands": [],
+    "files": []
+  },
+  "resources": {
+    "maxHeapMb": 256,
+    "maxMetaspaceMb": 128,
+    "maxInFlight": 16
+  }
+}

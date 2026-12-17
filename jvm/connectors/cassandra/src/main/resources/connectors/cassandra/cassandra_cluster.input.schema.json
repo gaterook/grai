@@ -1,0 +1,17 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "table": {
+      "type": "string",
+      "maxLength": 300,
+      "description": "Optional table for a local size estimate, qualified or in the configured default keyspace."
+    }
+  }
+}

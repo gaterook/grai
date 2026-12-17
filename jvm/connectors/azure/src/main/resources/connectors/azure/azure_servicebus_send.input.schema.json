@@ -1,0 +1,30 @@
+{
+  "x-requires-human-approval": true,
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "resource",
+    "body"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "resource": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "description": "Exact ARM resource ID of the target queue, topic, table or configuration store."
+    },
+    "body": {
+      "type": "string",
+      "maxLength": 262144
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    }
+  }
+}

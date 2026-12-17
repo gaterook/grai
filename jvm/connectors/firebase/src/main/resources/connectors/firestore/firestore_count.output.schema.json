@@ -1,0 +1,63 @@
+{
+  "type": "object",
+  "required": [
+    "aggregations"
+  ],
+  "properties": {
+    "collection": {
+      "type": "string",
+      "description": "The collection aggregated, by its path."
+    },
+    "collectionGroup": {
+      "type": "string",
+      "description": "Instead of collection: the ID of every collection aggregated."
+    },
+    "aggregations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "alias",
+          "op",
+          "value"
+        ],
+        "properties": {
+          "alias": {
+            "type": "string"
+          },
+          "op": {
+            "enum": [
+              "count",
+              "sum",
+              "avg"
+            ]
+          },
+          "field": {
+            "type": "string",
+            "description": "sum and avg: the field, as a field path."
+          },
+          "value": {
+            "type": [
+              "number",
+              "string",
+              "null"
+            ],
+            "description": "count: the documents. sum: an integer, or a number when one of the values isn't. avg: a number, or null when no document has a number there. An integer beyond 2^53, NaN and Infinity come as text."
+          },
+          "upTo": {
+            "type": "integer",
+            "description": "count: where it stops."
+          },
+          "atLeast": {
+            "type": "boolean",
+            "description": "count: true when it reached upTo, so there are at least that many documents."
+          }
+        }
+      }
+    },
+    "readTime": {
+      "type": "string",
+      "description": "When Firestore aggregated, RFC 3339."
+    }
+  }
+}

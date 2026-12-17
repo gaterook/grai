@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "version",
+    "cluster",
+    "receivers",
+    "more",
+    "truncated"
+  ],
+  "properties": {
+    "version": {
+      "type": "string"
+    },
+    "revision": {
+      "type": "string"
+    },
+    "branch": {
+      "type": "string"
+    },
+    "buildDate": {
+      "type": "string"
+    },
+    "goVersion": {
+      "type": "string"
+    },
+    "uptime": {
+      "type": "string",
+      "description": "When Alertmanager started, as it reports it."
+    },
+    "cluster": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "ready, settling or disabled."
+        },
+        "name": {
+          "type": "string"
+        },
+        "peers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "address": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "peerCount": {
+          "type": "integer"
+        }
+      }
+    },
+    "receivers": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The receivers' names; none of their settings."
+    },
+    "more": {
+      "type": "boolean"
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

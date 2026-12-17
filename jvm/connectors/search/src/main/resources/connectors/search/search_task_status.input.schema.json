@@ -1,0 +1,4 @@
+{
+  "type":"object","additionalProperties":false,"required":["connection","index","task"],
+  "properties":{"connection":{"type":"string"},"index":{"type":"string","minLength":1,"maxLength":400},"task":{"type":"integer","minimum":0}}
+}

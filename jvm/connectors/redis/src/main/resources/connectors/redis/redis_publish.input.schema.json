@@ -1,0 +1,53 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "channel",
+    "message"
+  ],
+  "description": "Publishes one message with PUBLISH. The connection's key lists apply to the channel name as to a key; the message must fit the connection's Max value size.",
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "encoding": {
+      "type": "string",
+      "enum": [
+        "utf8",
+        "base64"
+      ],
+      "default": "utf8",
+      "description": "base64: channel is the base64 of a name that isn't UTF-8."
+    },
+    "database": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1023,
+      "description": "Required when several databases are selected. Channels don't depend on it: every subscriber of the server receives the message."
+    },
+    "message": {
+      "type": "string",
+      "maxLength": 2097152
+    },
+    "messageEncoding": {
+      "type": "string",
+      "enum": [
+        "utf8",
+        "base64"
+      ],
+      "default": "utf8",
+      "description": "Encoding of message; independent of the channel encoding."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    }
+  }
+}

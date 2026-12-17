@@ -1,0 +1,26 @@
+{
+  "id": "http",
+  "version": "2.1.1",
+  "name": "HTTP API & GraphQL",
+  "provider": "GateRook",
+  "license": "Apache-2.0",
+  "description": "Guarded HTTP REST, OpenAPI templates and GraphQL queries against configured APIs. Mutating requests wait for approval.",
+  "moduleClass": "com.gaterook.connectors.http.module.HttpModule",
+  "requires": {
+    "gateway": ">=2.1.0 & <3.0.0",
+    "connectorApi": ">=2.1.0 & <3.0.0"
+  },
+  "access": {
+    "hosts": [],
+    "commands": [],
+    "files": []
+  },
+  "resources": {
+    "maxHeapMb": 256,
+    "maxMetaspaceMb": 128,
+    "maxInFlight": 16
+  },
+  "typeCapabilities": {
+    "http": ["masked"]
+  }
+}

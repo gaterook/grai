@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "field"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "field": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "description": "The name whose values to list, as logs_fields gives it: a Loki label (app), a CloudWatch Logs field (level, @logStream), a Cloud Logging field path (severity, resource.labels.namespace_name, labels.\"k8s-pod/app\", jsonPayload.level), an Azure Monitor Logs column of table (SeverityLevel, or customDimensions.Region inside a dynamic column), or an OpenSearch field (log.level; a text field is counted by its .keyword subfield)."
+    },
+    "source": {
+      "type": "string",
+      "maxLength": 4096,
+      "description": "Optional: one of the connection's sources, as its search takes it: a log group (CloudWatch Logs), a project or log view (Cloud Logging), a workspace ID or Application Insights resource ID (Azure Monitor Logs), or an OpenSearch index pattern (any index expression with full API access). Omit it for all of them."
+    },
+    "table": {
+      "type": "string",
+      "maxLength": 256,
+      "description": "Azure Monitor Logs only, and required there: the table whose column field is."
+    },
+    "query": {
+      "type": "string",
+      "maxLength": 2000,
+      "description": "Loki only: a stream selector, like {app=\"api\"}, that keeps the values of matching streams."
+    },
+    "from": {
+      "type": "string",
+      "maxLength": 40,
+      "description": "Start of the range the values are read from: ISO 8601 with an offset (2026-10-22T14:00:00+02:00) or relative (-15m, -1h, now-30m). Default -1h, and -15m on CloudWatch Logs, whose Logs Insights queries AWS bills by the data they scan; at most 24 h before to, and within the connection's policy."
+    },
+    "to": {
+      "type": "string",
+      "maxLength": 40,
+      "description": "End of the range, like from. Default now."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "default": 20,
+      "description": "Most values to return, the most frequent first where the backend counts them."
+    }
+  }
+}

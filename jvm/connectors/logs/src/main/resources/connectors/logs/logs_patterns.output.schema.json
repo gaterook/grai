@@ -1,0 +1,16 @@
+{
+  "type": "object",
+  "required": ["backend", "from", "to", "method", "patterns", "truncated"],
+  "properties": {
+    "backend": {"type": "string"},
+    "from": {"type":"string"},
+    "to": {"type":"string"},
+    "method": {"enum":["loki-patterns","insights-pattern","sample"]},
+    "sampleSize": {"type":"integer"},
+    "patterns": {"type": "array", "items": {"type":"object", "required":["pattern","count"], "properties":{
+      "pattern":{"type":"string"}, "count":{"type":"integer","minimum":0}
+    }}},
+    "truncated": {"type": "boolean"},
+    "truncatedReason": {"type":["string","null"]}
+  }
+}

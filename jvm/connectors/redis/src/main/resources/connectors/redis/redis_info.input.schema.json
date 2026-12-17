@@ -1,0 +1,44 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "sections": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "server",
+          "clients",
+          "memory",
+          "persistence",
+          "stats",
+          "replication",
+          "cpu",
+          "keyspace"
+        ]
+      },
+      "default": [
+        "server",
+        "clients",
+        "memory",
+        "keyspace"
+      ],
+      "description": "INFO sections to read, each once. keyspace lists only the connection's selected databases; replication leaves out addresses."
+    },
+    "database": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1023,
+      "description": "Required when several databases are selected: keys counts that database. Defaults to the sole selected database."
+    }
+  }
+}

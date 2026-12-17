@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "warehouses": {
+      "type": "boolean",
+      "default": false,
+      "description": "Also list the warehouses the role may use, with their state and size."
+    }
+  }
+}

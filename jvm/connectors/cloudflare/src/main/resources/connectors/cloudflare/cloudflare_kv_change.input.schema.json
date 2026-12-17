@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "action",
+    "namespace",
+    "key"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "action": {
+      "enum": [
+        "put",
+        "delete"
+      ],
+      "description": "put writes the value, replacing the key's value, metadata and expiration; delete removes the key."
+    },
+    "namespace": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "description": "The namespace: its ID or its title, from cloudflare_kv view namespaces."
+    },
+    "key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "description": "The key: at most 512 bytes, without spaces."
+    },
+    "value": {
+      "type": "string",
+      "maxLength": 65536,
+      "description": "For put: the value, text of at most 64 KB."
+    },
+    "expirationTtl": {
+      "type": "integer",
+      "minimum": 60,
+      "maximum": 315360000,
+      "description": "For put: seconds until the key expires, at least 60. Without it the key doesn't expire."
+    },
+    "metadata": {
+      "type": "object",
+      "description": "For put: a JSON object of at most 1 KB kept with the key. Without it the key has none."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    }
+  }
+}

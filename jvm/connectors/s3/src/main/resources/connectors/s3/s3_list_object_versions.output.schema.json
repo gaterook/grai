@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "bucket",
+    "prefix",
+    "versions",
+    "count"
+  ],
+  "properties": {
+    "bucket": {
+      "type": "string"
+    },
+    "prefix": {
+      "type": "string"
+    },
+    "versions": {
+      "type": "array",
+      "description": "In S3's order: by key, the newest version or delete marker of each key first.",
+      "items": {
+        "type": "object",
+        "required": [
+          "key",
+          "isLatest",
+          "deleteMarker"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "versionId": {
+            "type": "string",
+            "description": "null for an object written before versioning was turned on."
+          },
+          "isLatest": {
+            "type": "boolean"
+          },
+          "deleteMarker": {
+            "type": "boolean"
+          },
+          "size": {
+            "type": "integer"
+          },
+          "lastModified": {
+            "type": "string"
+          },
+          "etag": {
+            "type": "string"
+          },
+          "storageClass": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "count": {
+      "type": "integer"
+    },
+    "nextCursor": {
+      "type": "string"
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "x-requires-human-approval": true,
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "handle"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "handle": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Opaque handle from this client's recent job history."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this cancellation. Shown to the approver as unverified."
+    }
+  }
+}

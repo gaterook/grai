@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "view": {
+      "enum": [
+        "databases",
+        "database",
+        "tables",
+        "query"
+      ],
+      "default": "databases",
+      "description": "databases of the account, one database's details, the tables, views, indexes and triggers of one with their CREATE statements, or query: one statement that reads."
+    },
+    "database": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "description": "The database: its uuid or its name, from view databases."
+    },
+    "sql": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100000,
+      "description": "For view query: one SELECT, WITH … SELECT, VALUES, EXPLAIN [QUERY PLAN] of those, or PRAGMA table_info(name), table_xinfo, table_list, index_list, index_info, index_xinfo or foreign_key_list. Values go in params as ?."
+    },
+    "params": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": [
+          "string",
+          "number",
+          "boolean",
+          "null"
+        ]
+      },
+      "description": "For view query: one value per ? of the statement, in order."
+    },
+    "page": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10000,
+      "description": "For view databases: the page, from 1."
+    },
+    "perPage": {
+      "type": "integer",
+      "minimum": 10,
+      "maximum": 1000,
+      "default": 100,
+      "description": "For view databases: databases per page."
+    }
+  }
+}

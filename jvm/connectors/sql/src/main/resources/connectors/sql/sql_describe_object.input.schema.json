@@ -1,0 +1,38 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "object"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "database": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "A database selected for this connection. Required when the connection has more than one selected database."
+    },
+    "object": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 300,
+      "description": "daily_totals, reporting.daily_totals or \"Mixed\".\"Case\". Without a schema: the connection's default schema."
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "view",
+        "materialized_view",
+        "function",
+        "procedure",
+        "trigger",
+        "sequence",
+        "type"
+      ],
+      "description": "Only an object of this kind, where objects of different kinds share the name."
+    }
+  }
+}

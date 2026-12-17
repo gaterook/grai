@@ -1,0 +1,14 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "database",
+    "value"
+  ],
+  "properties": {
+    "database": {
+      "type": "integer"
+    },
+    "value": {}
+  }
+}

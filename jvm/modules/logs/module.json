@@ -1,0 +1,32 @@
+{
+  "id": "logs",
+  "version": "2.1.1",
+  "name": "Logs & Observability Backends",
+  "provider": "GateRook",
+  "license": "Apache-2.0",
+  "description": "Bounded log search, tailing and document reads across Loki, GCP Cloud Logging, AWS CloudWatch Logs, OpenSearch, Elasticsearch and Azure Monitor.",
+  "moduleClass": "com.gaterook.connectors.logs.module.LogsModule",
+  "requires": {
+    "gateway": ">=2.1.0 & <3.0.0",
+    "connectorApi": ">=2.1.0 & <3.0.0"
+  },
+  "access": {
+    "hosts": [],
+    "commands": [],
+    "files": []
+  },
+  "resources": {
+    "maxHeapMb": 384,
+    "maxMetaspaceMb": 192,
+    "maxInFlight": 24
+  },
+  "typeCapabilities": {
+    "logs": ["quota", "masked"],
+    "gcp-logging": ["quota", "masked"],
+    "loki": ["masked"],
+    "cloudwatch": ["quota", "masked"],
+    "opensearch": ["masked"],
+    "elasticsearch": ["masked"],
+    "azure-monitor": ["quota", "masked"]
+  }
+}

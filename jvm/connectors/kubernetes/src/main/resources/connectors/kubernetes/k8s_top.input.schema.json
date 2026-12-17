@@ -1,0 +1,59 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "pods",
+        "nodes"
+      ],
+      "default": "pods"
+    },
+    "namespace": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+      "maxLength": 63,
+      "description": "Default: the connection's namespace. Leave it out for nodes."
+    },
+    "allNamespaces": {
+      "type": "boolean",
+      "default": false,
+      "description": "Pods of the namespaces this endpoint allows."
+    },
+    "name": {
+      "type": "string",
+      "maxLength": 253,
+      "description": "One pod or node."
+    },
+    "labelSelector": {
+      "type": "string",
+      "maxLength": 1024
+    },
+    "containers": {
+      "type": "boolean",
+      "default": false,
+      "description": "One row per container of each pod."
+    },
+    "sortBy": {
+      "type": "string",
+      "enum": [
+        "cpu",
+        "memory"
+      ],
+      "description": "The most first. Default: by namespace and name."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 500,
+      "default": 50
+    }
+  }
+}

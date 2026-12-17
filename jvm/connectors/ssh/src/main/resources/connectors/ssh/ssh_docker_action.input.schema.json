@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "container",
+    "action",
+    "note"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "container": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^/?[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$",
+      "description": "The container's name or ID, as ssh_docker_ps lists them, such as shop-web-1."
+    },
+    "action": {
+      "type": "string",
+      "enum": [
+        "start",
+        "stop",
+        "restart"
+      ],
+      "description": "What Docker does with the container."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    }
+  }
+}

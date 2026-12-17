@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "containers",
+    "total",
+    "truncated",
+    "truncatedReason"
+  ],
+  "properties": {
+    "containers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "name",
+          "image",
+          "state",
+          "status",
+          "created",
+          "ports",
+          "health"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The first 12 characters of the container's ID."
+          },
+          "name": {
+            "type": "string"
+          },
+          "image": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "description": "created, running, paused, restarting, removing, exited or dead."
+          },
+          "status": {
+            "type": "string",
+            "description": "Docker's status text, such as Up 3 days (healthy)."
+          },
+          "created": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "ISO-8601, UTC."
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "0.0.0.0:8080->80/tcp, or 80/tcp when nothing is published."
+          },
+          "health": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "healthy, unhealthy or starting; null without a health check."
+          },
+          "project": {
+            "type": "string",
+            "description": "The Compose project."
+          },
+          "service": {
+            "type": "string",
+            "description": "The Compose service."
+          }
+        }
+      }
+    },
+    "total": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The containers that matched, shown or not."
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "truncatedReason": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "row_limit, size_limit, scan_limit or output_limit; null when nothing was left out."
+    }
+  }
+}

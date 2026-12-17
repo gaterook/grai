@@ -1,0 +1,21 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["connection", "collection", "name"],
+  "properties": {
+    "connection": {"type": "string"},
+    "database": {
+      "type": "string",
+      "maxLength": 64,
+      "description": "Required when several databases are selected. Defaults to the sole selected database, or the database in a legacy connection string."
+    },
+    "collection": {"type": "string", "minLength": 1, "maxLength": 255},
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "description": "The index's name, as describe_connection lists it for the collection. _id_ and * are refused."
+    },
+    "note": {"type": "string", "maxLength": 500, "description": "Why you need this change. Shown to the approver as unverified."}
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "id": "gcp",
+  "version": "2.1.1",
+  "name": "Google Cloud (GCP, BigQuery, Spanner, Firebase)",
+  "provider": "GateRook",
+  "license": "Apache-2.0",
+  "description": "GCP Cloud Asset, Monitoring and Logging, BigQuery, Cloud Spanner, Cloud Firestore and Firebase Realtime Database.",
+  "moduleClass": "com.gaterook.connectors.gcp.module.GcpModule",
+  "requires": {
+    "gateway": ">=2.1.0 & <3.0.0",
+    "connectorApi": ">=2.1.0 & <3.0.0"
+  },
+  "access": {
+    "hosts": [],
+    "commands": [],
+    "files": []
+  },
+  "resources": {
+    "maxHeapMb": 384,
+    "maxMetaspaceMb": 192,
+    "maxInFlight": 24
+  },
+  "typeCapabilities": {
+    "gcp": ["quota", "masked"],
+    "firestore": ["masked"]
+  }
+}

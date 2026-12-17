@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "source": {
+      "type": "string",
+      "maxLength": 4096,
+      "description": "Optional: one of the connection's sources, as its search takes it: a log group (CloudWatch Logs), a project or log view (Cloud Logging), a workspace ID or Application Insights resource ID (Azure Monitor Logs), or an OpenSearch index pattern (any index expression with full API access). Omit it for all of them. CloudWatch Logs lists its log groups without source and a log group's fields with one."
+    },
+    "table": {
+      "type": "string",
+      "maxLength": 256,
+      "description": "Azure Monitor Logs only: a table whose columns and types to list. Omit it for the tables with rows in the range."
+    },
+    "query": {
+      "type": "string",
+      "maxLength": 2000,
+      "description": "Loki only: a stream selector, like {app=\"api\"}, that keeps the label names of matching streams."
+    },
+    "match": {
+      "type": "string",
+      "maxLength": 256,
+      "description": "Only names that contain this text, ignoring case."
+    },
+    "from": {
+      "type": "string",
+      "maxLength": 40,
+      "description": "Start of the range, where the names depend on it (Loki labels, Cloud Logging's sample of entries, Azure Monitor tables): ISO 8601 with an offset (2026-10-22T14:00:00+02:00) or relative (-15m, -1h, now-30m). Default -1h; at most 7 days before to, and within the connection's policy."
+    },
+    "to": {
+      "type": "string",
+      "maxLength": 40,
+      "description": "End of the range, like from. Default now."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000,
+      "default": 200,
+      "description": "Most names to return."
+    }
+  }
+}

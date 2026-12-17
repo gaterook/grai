@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "backend",
+    "supported",
+    "names",
+    "count",
+    "truncated"
+  ],
+  "properties": {
+    "backend": {
+      "enum": [
+        "loki",
+        "gcp-logging",
+        "cloudwatch",
+        "azure-monitor",
+        "opensearch"
+      ]
+    },
+    "supported": {
+      "type": "boolean",
+      "description": "false when this backend can't answer the call; reason says why."
+    },
+    "reason": {
+      "type": "string"
+    },
+    "source": {
+      "type": "string"
+    },
+    "table": {
+      "type": "string"
+    },
+    "from": {
+      "type": "string",
+      "description": "Present when the range decided which names were read."
+    },
+    "to": {
+      "type": "string"
+    },
+    "names": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "As a query of the backend writes it."
+          },
+          "kind": {
+            "enum": [
+              "label",
+              "logGroup",
+              "field",
+              "log",
+              "resourceType",
+              "table",
+              "column"
+            ]
+          },
+          "type": {
+            "type": "string",
+            "description": "The field's or column's type, where the backend says it."
+          },
+          "percent": {
+            "type": "number",
+            "description": "CloudWatch Logs: the share of the log group's events of the last 15 minutes that have the field."
+          },
+          "count": {
+            "type": "integer",
+            "description": "Rows of an Azure Monitor table in the range, or sampled Cloud Logging entries that have the name."
+          },
+          "aggregatable": {
+            "type": "boolean",
+            "description": "OpenSearch: whether logs_field_values can count the field's values."
+          }
+        }
+      }
+    },
+    "count": {
+      "type": "integer"
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "truncatedReason": {
+      "enum": [
+        "limit",
+        "size",
+        "timeout",
+        "partial"
+      ]
+    },
+    "sampledEntries": {
+      "type": "integer",
+      "description": "Cloud Logging: the newest entries of the range that the names were read from."
+    },
+    "stats": {
+      "type": "object",
+      "properties": {
+        "requests": {
+          "type": "integer"
+        },
+        "bytesScanned": {
+          "type": "integer"
+        },
+        "recordsScanned": {
+          "type": "integer"
+        }
+      }
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Where the names come from, and what the gateway changed about the call."
+    }
+  }
+}

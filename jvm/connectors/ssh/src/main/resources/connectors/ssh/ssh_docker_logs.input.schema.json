@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "container"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "container": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^/?[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$",
+      "description": "The container's name or ID, as ssh_docker_ps lists them, such as shop-web-1."
+    },
+    "tail": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10000,
+      "default": 200,
+      "description": "How many of the last lines; at most the call's line limit."
+    },
+    "since": {
+      "type": "string",
+      "maxLength": 64,
+      "description": "Only lines since this time: ISO-8601 with an offset (2026-11-20T14:00:00+01:00) or relative (-15m, -2h, now-1d)."
+    },
+    "timestamps": {
+      "type": "boolean",
+      "default": false,
+      "description": "true: each line with Docker's time of it."
+    }
+  }
+}

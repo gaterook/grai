@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GCP",
+  "type": "object",
+  "x-project-selection": {
+    "path": "/scopes",
+    "title": "Projects, folders or organizations"
+  },
+  "additionalProperties": false,
+  "required": [
+    "scopes",
+    "credentials"
+  ],
+  "properties": {
+    "scopes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 20,
+      "uniqueItems": true,
+      "title": "Projects, folders or organizations",
+      "description": "What agents may use, with the resource prefix: projects/<project-id-or-number>, folders/<folder-number> or organizations/<organization-number>.",
+      "items": {
+        "type": "string",
+        "title": "Resource scope",
+        "pattern": "^(projects/([a-z][a-z0-9-]{4,28}[a-z0-9]|\\d{1,19})|folders/\\d{1,19}|organizations/\\d{1,19})$",
+        "examples": [
+          "projects/acme-stage",
+          "folders/123456",
+          "organizations/456789"
+        ]
+      },
+      "examples": [
+        [
+          "projects/acme-stage"
+        ]
+      ]
+    },
+    "metricsProjects": {
+      "type": "array",
+      "title": "Metrics projects",
+      "maxItems": 20,
+      "items": {
+        "type": "string",
+        "title": "Project ID",
+        "pattern": "^[a-z][a-z0-9-]{4,28}[a-z0-9]$",
+        "examples": [
+          "acme-stage"
+        ]
+      },
+      "description": "The projects whose metrics gcp_metrics reads, as project IDs without projects/. Empty: the projects among the scopes."
+    },
+    "credentials": {
+      "type": "object",
+      "title": "Credentials",
+      "required": [
+        "source"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "title": "Authentication",
+          "description": "Existing Google sign-in uses Application Default Credentials (ADC) on this computer: if sign-in is missing or expired, test the connection and choose Sign in with Google, or run gcloud auth application-default login in a terminal. A service account key signs in as that service account.",
+          "enum": [
+            "adc",
+            "serviceAccountKey"
+          ],
+          "default": "adc",
+          "x-enumTitles": [
+            "Existing Google sign-in (ADC)",
+            "Service account key (JSON)"
+          ]
+        },
+        "impersonate": {
+          "type": "string",
+          "title": "Service account to impersonate",
+          "pattern": "^[a-z0-9-]+@[a-z0-9-]+\\.iam\\.gserviceaccount\\.com$",
+          "examples": [
+            "gw-reader@acme-stage.iam.gserviceaccount.com"
+          ],
+          "description": "Recommended for stage and prod: calls borrow this service account's token for a few minutes. Empty: calls use the sign-in or key itself."
+        },
+        "delegates": {
+          "type": "array",
+          "title": "Delegation chain",
+          "maxItems": 5,
+          "items": {
+            "title": "Service account",
+            "type": "string"
+          },
+          "description": "Service accounts that pass the impersonation along, in order, as the IAM API names them. Usually empty."
+        },
+        "lifetimeSeconds": {
+          "type": "integer",
+          "title": "Token lifetime",
+          "minimum": 300,
+          "maximum": 3600,
+          "default": 900,
+          "x-unit": "s",
+          "description": "How long a borrowed token of the service account to impersonate lasts."
+        },
+        "quotaProject": {
+          "type": "string",
+          "title": "Billed project",
+          "description": "The project whose API quota the calls use (x-goog-user-project); needs serviceusage.services.use. Empty: the credentials' own."
+        }
+      },
+      "patternProperties": {
+        "^(serviceAccountKey)$": {}
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "source": {
+                "const": "serviceAccountKey"
+              }
+            },
+            "required": [
+              "source"
+            ]
+          },
+          "then": {
+            "properties": {
+              "serviceAccountKey": {
+                "type": "string",
+                "title": "Service account key (JSON)",
+                "writeOnly": true,
+                "x-gateway-secret": "value",
+                "x-widget": "textarea",
+                "maxLength": 10000
+              }
+            },
+            "required": [
+              "serviceAccountKey"
+            ]
+          }
+        }
+      ]
+    },
+    "liveGet": {
+      "type": "boolean",
+      "default": true,
+      "title": "Read current state from service APIs",
+      "description": "gcp_describe with a resource name reads it from its own service. Off: the inventory's snapshot, which can be minutes old."
+    }
+  }
+}

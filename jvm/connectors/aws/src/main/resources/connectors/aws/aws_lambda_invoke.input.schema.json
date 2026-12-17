@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "function",
+    "note"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "function": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "The function: its name (orders), a partial ARN (412398765012:function:orders) or its ARN. A version or alias may follow after a colon (orders:live).",
+      "examples": [
+        "orders",
+        "orders:live",
+        "arn:aws:lambda:eu-central-1:412398765012:function:orders"
+      ]
+    },
+    "qualifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "A version number or an alias. Default: $LATEST. The approval names the version it resolves to, and that version runs.",
+      "examples": [
+        "live",
+        "7"
+      ]
+    },
+    "payload": {
+      "description": "The event the function gets: any JSON value, at most 256 KB and the call's request size. Default: {}.",
+      "examples": [
+        {
+          "orderId": 42
+        }
+      ]
+    },
+    "invocationType": {
+      "type": "string",
+      "enum": [
+        "RequestResponse",
+        "Event"
+      ],
+      "description": "RequestResponse (default) waits for the function's answer; Event queues it and returns at once."
+    },
+    "logTail": {
+      "type": "boolean",
+      "description": "RequestResponse only: return the last 4 KB of the function's log."
+    },
+    "region": {
+      "type": "string",
+      "description": "Default: the region of a function ARN, else the connection's first region"
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    }
+  }
+}

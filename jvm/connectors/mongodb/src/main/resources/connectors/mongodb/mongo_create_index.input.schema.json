@@ -1,0 +1,40 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["connection", "collection", "keys"],
+  "properties": {
+    "connection": {"type": "string"},
+    "database": {
+      "type": "string",
+      "maxLength": 64,
+      "description": "Required when several databases are selected. Defaults to the sole selected database, or the database in a legacy connection string."
+    },
+    "collection": {"type": "string", "minLength": 1, "maxLength": 255},
+    "keys": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 32,
+      "additionalProperties": {"enum": [1, -1, "text", "hashed", "2dsphere"]},
+      "description": "The index's fields in order, each 1 (ascending), -1 (descending), \"text\", \"hashed\" or \"2dsphere\": {\"status\":1,\"created_at\":-1}."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "description": "Defaults to MongoDB's name for the keys, such as status_1_created_at_-1."
+    },
+    "unique": {"type": "boolean", "default": false, "description": "Refuse documents that repeat the indexed values."},
+    "sparse": {"type": "boolean", "default": false, "description": "Index only documents that have the indexed fields."},
+    "expireAfterSeconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647,
+      "description": "A TTL index: MongoDB deletes each document this many seconds after the date in its indexed field."
+    },
+    "partialFilterExpression": {
+      "type": ["object", "string"],
+      "description": "Index only the documents matching this filter, in Extended JSON. Can't be combined with sparse."
+    },
+    "note": {"type": "string", "maxLength": 500, "description": "Why you need this change. Shown to the approver as unverified."}
+  }
+}

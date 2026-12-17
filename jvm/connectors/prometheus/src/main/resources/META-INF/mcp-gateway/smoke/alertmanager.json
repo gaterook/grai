@@ -1,0 +1,17 @@
+{
+  "area": "alertmanager",
+  "module": "connectors/prometheus",
+  "connectorTypes": ["alertmanager"],
+  "description": "Touches of the Alertmanager connector for the native smoke (report 15 §6): the matcher checks with RE2J, the policy section and the schemas in the image, without I/O.",
+  "touches": [
+    {
+      "name": "alertmanager-silence-of-everything-denied",
+      "connection": {"type": "alertmanager", "env": "dev",
+        "config": {"url": "https://alertmanager.example.com", "auth": {"mode": "none"}}},
+      "call": {"tool": "alertmanager_create_silence",
+        "arguments": {"matchers": [{"name": "alertname", "value": ".+", "isRegex": true}], "duration": "2h",
+          "comment": "Native smoke"}},
+      "expect": {"isError": true, "textStartsWith": "Denied by policy dev.alertmanager.silence-matches-everything"}
+    }
+  ]
+}

@@ -1,0 +1,44 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "kind",
+    "name",
+    "replicas"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "namespace": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+      "maxLength": 63,
+      "description": "Default: the connection's namespace."
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "deployment",
+        "statefulset",
+        "replicaset"
+      ]
+    },
+    "name": {
+      "type": "string",
+      "maxLength": 253
+    },
+    "replicas": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000,
+      "description": "The replica count to set. 0 stops every pod."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why. Shown to the approver as unverified."
+    }
+  }
+}

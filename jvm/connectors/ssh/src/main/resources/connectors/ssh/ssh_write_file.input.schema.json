@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "path",
+    "content",
+    "mode",
+    "note"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^/",
+      "description": "An absolute path on the host, such as /etc/nginx/nginx.conf. Its . and .. segments are resolved as text before anything is sent; symbolic links aren't followed."
+    },
+    "content": {
+      "type": "string",
+      "maxLength": 1048576,
+      "description": "The file's whole new text, UTF-8, at most 1 MiB and the call's request size. Tabs, newlines and carriage returns are its only control characters."
+    },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "create",
+        "replace"
+      ],
+      "description": "create: a new file, refused if the path exists; replace: an existing file, refused if it doesn't."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    }
+  }
+}

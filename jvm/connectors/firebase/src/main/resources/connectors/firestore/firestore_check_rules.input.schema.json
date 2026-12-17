@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "source"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "source": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 131072,
+      "description": "Proposed Firestore Rules source to compile without executing simulations."
+    }
+  }
+}

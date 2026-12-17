@@ -1,0 +1,178 @@
+{
+  "type": "object",
+  "required": [
+    "explain",
+    "analyzed",
+    "summary",
+    "format",
+    "plan",
+    "truncated"
+  ],
+  "properties": {
+    "explain": {
+      "type": "string"
+    },
+    "analyzed": {
+      "type": "boolean"
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "fullScans",
+        "indexes",
+        "operators",
+        "operatorsTruncated"
+      ],
+      "properties": {
+        "estimatedRows": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "estimatedCost": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "actualRows": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "actualTimeMs": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "planningTimeMs": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "fullScans": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "indexes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "operators": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "depth",
+              "operator"
+            ],
+            "properties": {
+              "depth": {
+                "type": "integer"
+              },
+              "operator": {
+                "type": "string"
+              },
+              "object": {
+                "type": "string"
+              },
+              "index": {
+                "type": "string"
+              },
+              "estimatedRows": {
+                "type": "number"
+              },
+              "estimatedCost": {
+                "type": "number"
+              },
+              "actualRows": {
+                "type": "number"
+              },
+              "actualTimeMs": {
+                "type": "number"
+              },
+              "loops": {
+                "type": "number"
+              },
+              "fullScan": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "operatorsTruncated": {
+          "type": "boolean"
+        },
+        "missingIndexes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "table": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "impact": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "equality": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "inequality": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "include": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "format": {
+      "type": "string",
+      "enum": [
+        "json",
+        "xml",
+        "text"
+      ]
+    },
+    "plan": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

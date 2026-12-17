@@ -1,0 +1,18 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "unit"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "unit": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,244}\\.service$"
+    }
+  }
+}

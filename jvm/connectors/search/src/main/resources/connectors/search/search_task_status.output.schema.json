@@ -1,0 +1,4 @@
+{
+  "type":"object","required":["index","task","status"],
+  "properties":{"index":{"type":"string"},"task":{"type":"integer"},"status":{"type":"string"}}
+}

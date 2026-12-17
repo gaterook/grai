@@ -1,0 +1,132 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Redis: bounded reads and typed writes over Jedis with separate command allowlists, the SET … NX XX probe
+  and sealed cursors (rgc./rsc.). Native: the resource redis/clients/jedis/pom.properties needs a hint (report 15 §4).
+  Spring only in the .boot subpackage. Built by step C3.
+
+  Tests: unit tests without a server; integration tests against Redis 7.0.15 in containers (Testcontainers, the image
+  tags of test-services/.env), on ephemeral ports of 127.0.0.1. Nothing of Redis needs to be installed; Docker needs to
+  run. -Predis-it adds Redis 6.2.11 the same way.
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <parent>
+    <groupId>com.gaterook</groupId>
+    <artifactId>mcp-gateway</artifactId>
+    <version>${revision}</version>
+    <relativePath>../../pom.xml</relativePath>
+  </parent>
+
+  <artifactId>connectors-redis</artifactId>
+  <name>GateRook · Connectors · Redis</name>
+
+  <dependencies>
+    <dependency>
+      <groupId>com.gaterook</groupId>
+      <artifactId>connector-api</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.gaterook</groupId>
+      <artifactId>connectors-support</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>tools.jackson.core</groupId>
+      <artifactId>jackson-databind</artifactId>
+    </dependency>
+    <!-- jedis.version is pinned to 8.0.2 in the root pom; redis-authx-core is excluded there. -->
+    <dependency>
+      <groupId>redis.clients</groupId>
+      <artifactId>jedis</artifactId>
+    </dependency>
+
+    <!-- Registration of the built-in beans, .boot subpackage only (ARCHITECTURE.md §2.3). -->
+    <!-- SSH tunnels (docs/ssh-tunnels.md): the SSH connector's client, host keys and sign-in. -->
+    <dependency>
+      <groupId>com.gaterook</groupId>
+      <artifactId>connectors-ssh</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-autoconfigure</artifactId>
+      <optional>true</optional>
+    </dependency>
+
+    <!-- The in-process SSH server of the tunnel tests (testing.TunnelSshd). -->
+    <dependency>
+      <groupId>com.gaterook</groupId>
+      <artifactId>connectors-ssh</artifactId>
+      <version>${project.version}</version>
+      <type>test-jar</type>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-test</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <!-- Every answer is checked against the tools' published outputSchema (report 05 §8). -->
+    <dependency>
+      <groupId>com.networknt</groupId>
+      <artifactId>json-schema-validator</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <!-- The ITs' servers: Redis in containers (LocalRedis). -->
+    <dependency>
+      <groupId>org.testcontainers</groupId>
+      <artifactId>testcontainers</artifactId>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <!-- *IT: the connector against a real Redis the test starts in a container (LocalRedis). -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-failsafe-plugin</artifactId>
+      </plugin>
+    </plugins>
+  </build>
+
+  <profiles>
+    <!--
+      Redis 6.2.11 next to 7.0.15 (Redis62IT; report 05 §8). A module profile with a switch rather than a tag of the
+      root pom: only this module has the test.
+    -->
+    <profile>
+      <id>redis-it</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-failsafe-plugin</artifactId>
+            <configuration>
+              <systemPropertyVariables>
+                <gateway.it.redis62>true</gateway.it.redis62>
+              </systemPropertyVariables>
+            </configuration>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+    <!-- Redis 6.2 of the test services (Redis62IT): -Pservices of the root pom, test-services/README.md. -->
+    <profile>
+      <id>services</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-failsafe-plugin</artifactId>
+            <configuration>
+              <systemPropertyVariables>
+                <gateway.it.redis62>true</gateway.it.redis62>
+              </systemPropertyVariables>
+            </configuration>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
+</project>

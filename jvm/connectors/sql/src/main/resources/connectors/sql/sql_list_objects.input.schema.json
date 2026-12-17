@@ -1,0 +1,52 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "database": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "A database selected for this connection. Required when the connection has more than one selected database."
+    },
+    "schema": {
+      "type": "string",
+      "maxLength": 128,
+      "description": "Only this schema (MySQL: database)."
+    },
+    "kinds": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "view",
+          "materialized_view",
+          "function",
+          "procedure",
+          "trigger",
+          "sequence",
+          "type"
+        ]
+      },
+      "uniqueItems": true,
+      "maxItems": 7,
+      "description": "Only these kinds; every kind when left out."
+    },
+    "pattern": {
+      "type": "string",
+      "maxLength": 128,
+      "description": "Object name filter, SQL LIKE syntax: order%"
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000,
+      "default": 200
+    }
+  }
+}

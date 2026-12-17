@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "index"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "index": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "description": "The new index's name (a collection on Typesense), which doesn't exist yet and matches the connection's list of indexes."
+    },
+    "primaryKey": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "description": "The field that holds each document's id: Meilisearch's primary key, Azure AI Search's key field (a string); id when left out. Typesense's is always id, Algolia's objectID."
+    },
+    "fields": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 100,
+      "description": "The index's fields. Typesense needs them; Azure AI Search takes them besides its key field; Algolia makes its searchable attributes and attributes for faceting of them. Meilisearch takes none: it indexes every field, and search_update_settings makes them filterable or sortable.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "type"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "type": {
+            "enum": [
+              "string",
+              "string[]",
+              "integer",
+              "number",
+              "boolean",
+              "date"
+            ],
+            "description": "date: Azure AI Search only (Typesense and Algolia compare dates as numbers)."
+          },
+          "search": {
+            "type": "boolean",
+            "description": "Its words are searched: text fields (string, string[]) only, and their default."
+          },
+          "filter": {
+            "type": "boolean",
+            "description": "search_query may filter on it."
+          },
+          "facet": {
+            "type": "boolean",
+            "description": "search_query may count its values."
+          },
+          "sort": {
+            "type": "boolean",
+            "description": "search_query may sort by it: not a string[], and not on Algolia, which sorts by replica indices."
+          },
+          "optional": {
+            "type": "boolean",
+            "description": "Documents may leave it out. Typesense refuses a document without a field that isn't optional."
+          }
+        }
+      }
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    }
+  }
+}

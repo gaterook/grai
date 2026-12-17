@@ -1,0 +1,26 @@
+{
+  "id": "azure",
+  "version": "2.1.1",
+  "name": "Microsoft Azure & Cosmos DB",
+  "provider": "GateRook",
+  "license": "Apache-2.0",
+  "description": "Azure Resource Graph, Resource Manager, Azure Monitor and Azure Cosmos DB for NoSQL. Changes wait for approval.",
+  "moduleClass": "com.gaterook.connectors.azure.module.AzureModule",
+  "requires": {
+    "gateway": ">=2.1.0 & <3.0.0",
+    "connectorApi": ">=2.1.0 & <3.0.0"
+  },
+  "access": {
+    "hosts": [],
+    "commands": [],
+    "files": []
+  },
+  "resources": {
+    "maxHeapMb": 384,
+    "maxMetaspaceMb": 192,
+    "maxInFlight": 16
+  },
+  "typeCapabilities": {
+    "azure": ["quota", "masked"]
+  }
+}

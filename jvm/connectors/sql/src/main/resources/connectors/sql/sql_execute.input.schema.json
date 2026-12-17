@@ -1,0 +1,35 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "sql"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "database": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "A database selected for this connection. Required when the connection has more than one selected database."
+    },
+    "sql": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100000,
+      "description": "A reviewed change. PostgreSQL accepts up to 20 statements. MySQL, SQL Server and SQLite accept up to 20 plain DML statements on verified transactional tables. Oracle accepts one statement and commits DDL implicitly."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    },
+    "rehearse": {
+      "type": "boolean",
+      "default": false,
+      "description": "SQLite only. Run approved DML on ordinary tables and roll back the entire transaction after reporting its result."
+    }
+  }
+}

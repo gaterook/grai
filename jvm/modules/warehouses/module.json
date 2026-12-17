@@ -1,0 +1,26 @@
+{
+  "id": "warehouses",
+  "version": "2.1.1",
+  "name": "Warehouses & Edge (Snowflake, Databricks, Trino, Cloudflare)",
+  "provider": "GateRook",
+  "license": "Apache-2.0",
+  "description": "Snowflake, Databricks SQL, Trino/Presto and Cloudflare zones, Workers, KV and D1. Changes wait for approval.",
+  "moduleClass": "com.gaterook.connectors.warehouses.module.WarehousesModule",
+  "requires": {
+    "gateway": ">=2.1.0 & <3.0.0",
+    "connectorApi": ">=2.1.0 & <3.0.0"
+  },
+  "access": {
+    "hosts": [],
+    "commands": [],
+    "files": []
+  },
+  "resources": {
+    "maxHeapMb": 256,
+    "maxMetaspaceMb": 128,
+    "maxInFlight": 16
+  },
+  "typeCapabilities": {
+    "cloudflare": ["quota"]
+  }
+}

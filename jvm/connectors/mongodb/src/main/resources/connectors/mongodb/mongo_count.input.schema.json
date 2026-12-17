@@ -1,0 +1,24 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["connection", "collection"],
+  "properties": {
+    "connection": {"type": "string"},
+    "database": {
+      "type": "string",
+      "maxLength": 64,
+      "description": "Required when several databases are selected. Defaults to the sole selected database, or the database in a legacy connection string."
+    },
+    "collection": {"type": "string", "minLength": 1, "maxLength": 255},
+    "filter": {
+      "type": ["object", "string"],
+      "default": {},
+      "description": "Extended JSON, as in mongo_find: {\"status\":\"paid\"}. A string may use mongosh literals: ObjectId('…'), ISODate('…'). Server-side JavaScript is refused."
+    },
+    "estimate": {
+      "type": "boolean",
+      "default": false,
+      "description": "Estimate the whole collection's count from its metadata instead of counting documents: fast, without a filter."
+    }
+  }
+}

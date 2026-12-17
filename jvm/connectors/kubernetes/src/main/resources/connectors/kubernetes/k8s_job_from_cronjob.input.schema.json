@@ -1,0 +1,13 @@
+{
+  "x-requires-human-approval": true,
+  "type":"object",
+  "required":["connection","cronJob","name"],
+  "additionalProperties":false,
+  "properties":{
+    "note":{"type":"string","maxLength":500,"description":"Why. Shown to the approver as unverified."},
+    "connection":{"type":"string"},
+    "cronJob":{"type":"string","maxLength":63,"description":"Source CronJob name."},
+    "name":{"type":"string","maxLength":63,"description":"New Job name. An existing Job cannot be overwritten."},
+    "namespace":{"type":"string","maxLength":63}
+  }
+}

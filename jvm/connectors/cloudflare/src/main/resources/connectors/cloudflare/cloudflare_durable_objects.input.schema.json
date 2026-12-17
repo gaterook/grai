@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "namespace": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "cursor": {
+      "type": "string",
+      "maxLength": 1024
+    }
+  }
+}

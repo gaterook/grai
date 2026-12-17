@@ -1,0 +1,19 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "section": {
+      "enum": [
+        "build",
+        "runtime"
+      ],
+      "default": "build"
+    }
+  }
+}

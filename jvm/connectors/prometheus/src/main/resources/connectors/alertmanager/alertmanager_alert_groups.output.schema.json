@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "groups",
+    "count",
+    "more",
+    "truncated"
+  ],
+  "properties": {
+    "groups": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "labels": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The labels the alerts are grouped by."
+          },
+          "receiver": {
+            "type": "string"
+          },
+          "alerts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "An alert, as alertmanager_alerts gives it."
+            }
+          },
+          "alertCount": {
+            "type": "integer",
+            "description": "Alerts the group has, also those the answer leaves out."
+          }
+        }
+      }
+    },
+    "count": {
+      "type": "integer",
+      "description": "Groups in this answer."
+    },
+    "more": {
+      "type": "boolean",
+      "description": "Whether Alertmanager has more groups or alerts than the answer holds."
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "truncatedReason": {
+      "type": "string"
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

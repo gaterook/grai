@@ -1,0 +1,30 @@
+{
+  "x-requires-human-approval": true,
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "resource",
+    "body"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "resource": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Full Cloud Run service or Cloud Functions resource name."
+    },
+    "body": {
+      "type": "string",
+      "maxLength": 262144,
+      "description": "Exact UTF-8 text to send in the POST."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Optional note. Shown to the approver as unverified."
+    }
+  }
+}

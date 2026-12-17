@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "zone"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "view": {
+      "enum": [
+        "setting",
+        "waf"
+      ]
+    },
+    "zone": {
+      "type": "string",
+      "maxLength": 253
+    },
+    "setting": {
+      "enum": [
+        "ssl",
+        "min_tls_version",
+        "tls_1_3",
+        "always_use_https",
+        "automatic_https_rewrites",
+        "security_level",
+        "browser_check",
+        "challenge_ttl",
+        "ipv6",
+        "http2",
+        "http3"
+      ]
+    },
+    "phase": {
+      "enum": [
+        "http_request_firewall_custom",
+        "http_request_firewall_managed",
+        "http_ratelimit"
+      ]
+    }
+  }
+}

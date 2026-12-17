@@ -1,0 +1,167 @@
+{
+  "type": "object",
+  "required": [
+    "databases",
+    "truncated"
+  ],
+  "properties": {
+    "databases": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "kind",
+          "current"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "STANDARD, IMPORTED DATABASE (from a share), APPLICATION, …"
+          },
+          "owner": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "comment": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdOn": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retentionDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Days of Time Travel."
+          },
+          "origin": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The share an imported database comes from."
+          },
+          "current": {
+            "type": "boolean",
+            "description": "Whether it is the connection's database."
+          },
+          "default": {
+            "type": "boolean",
+            "description": "Whether it is the user's default database."
+          }
+        }
+      }
+    },
+    "warehouses": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "state",
+          "current"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "description": "STARTED, SUSPENDED or RESIZING."
+          },
+          "type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "minClusters": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "maxClusters": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "startedClusters": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "running": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "queued": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "autoSuspendSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Idle seconds before it suspends; null: never."
+          },
+          "autoResume": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "owner": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "comment": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "current": {
+            "type": "boolean",
+            "description": "Whether it is the connection's warehouse."
+          },
+          "default": {
+            "type": "boolean",
+            "description": "Whether it is the user's default warehouse."
+          }
+        }
+      }
+    },
+    "truncated": {
+      "type": "boolean"
+    }
+  }
+}

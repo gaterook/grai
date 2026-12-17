@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "index",
+    "settings"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "index": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "description": "The index whose settings change (a collection on Typesense). search_list_indexes lists them."
+    },
+    "settings": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 64,
+      "description": "Meilisearch and Algolia: the engine's own settings document with only the keys that change (null resets one to its default), such as filterableAttributes, sortableAttributes, searchableAttributes, rankingRules, synonyms or typoTolerance (Meilisearch), or attributesForFaceting, customRanking, searchableAttributes or ranking (Algolia). Keys that set API keys or credentials, Algolia's replicas and other unknown keys are refused. Typesense: {\"fields\": [...]} with fields to add, as search_create_index takes them, and {\"name\": \"…\", \"drop\": true} to drop one. Azure AI Search: {\"fields\": [...]} with new fields only, as search_create_index takes them."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    }
+  }
+}

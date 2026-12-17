@@ -1,0 +1,133 @@
+{
+  "type": "object",
+  "required": [
+    "connection",
+    "kind",
+    "rows",
+    "total",
+    "truncated"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "kind": {
+      "enum": [
+        "pods",
+        "nodes"
+      ]
+    },
+    "namespace": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "null for nodes and across namespaces."
+    },
+    "sortBy": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "rows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "cpuMillicores",
+          "memoryBytes"
+        ],
+        "properties": {
+          "namespace": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "container": {
+            "type": "string"
+          },
+          "cpuMillicores": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "memoryBytes": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "cpuRequestMillicores": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Pods: null when nothing requests CPU."
+          },
+          "cpuLimitMillicores": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Pods: null when a container has no CPU limit."
+          },
+          "memoryRequestBytes": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "memoryLimitBytes": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "cpuAllocatableMillicores": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Nodes."
+          },
+          "memoryAllocatableBytes": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "cpuPercent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Nodes: usage of the allocatable CPU."
+          },
+          "memoryPercent": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "total": {
+      "type": "integer",
+      "description": "Rows before limit."
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

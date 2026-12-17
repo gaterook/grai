@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "table",
+    "operations"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "table": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]{3,255}$",
+      "description": "The table name, as DynamoDB spells it."
+    },
+    "mode": {
+      "enum": [
+        "batch",
+        "transaction"
+      ],
+      "default": "batch",
+      "description": "batch: one BatchWriteItem of up to 25 entries; each is written on its own, and DynamoDB may leave some unprocessed, which the answer lists as not written. transaction: one TransactWriteItems of up to 100 entries, all or nothing, and an entry may carry a condition."
+    },
+    "operations": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "put": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": {
+              "type": "object"
+            },
+            "description": "The whole item as DynamoDB typed values, such as {\"id\": {\"S\": \"o-1\"}, \"total\": {\"N\": \"12.5\"}}: it is created, or replaces the item with its key."
+          },
+          "delete": {
+            "type": "object",
+            "minProperties": 1,
+            "maxProperties": 2,
+            "additionalProperties": {
+              "type": "object"
+            },
+            "description": "The item's full primary key as typed values, such as {\"id\": {\"S\": \"o-2\"}}."
+          },
+          "condition": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "transaction only: a ConditionExpression the item must meet, such as attribute_not_exists(id); if it doesn't, nothing of the transaction is written."
+          },
+          "names": {
+            "type": "object",
+            "maxProperties": 100,
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "propertyNames": {
+              "pattern": "^#[A-Za-z0-9_]{1,255}$"
+            },
+            "description": "ExpressionAttributeNames of the condition, such as {\"#s\": \"status\"}."
+          },
+          "values": {
+            "type": "object",
+            "maxProperties": 100,
+            "additionalProperties": {
+              "type": "object"
+            },
+            "propertyNames": {
+              "pattern": "^:[A-Za-z0-9_]{1,255}$"
+            },
+            "description": "ExpressionAttributeValues of the condition as typed values, such as {\":open\": {\"S\": \"open\"}}."
+          }
+        }
+      },
+      "description": "Each entry is {\"put\": item} or {\"delete\": key}, in DynamoDB typed values. An item may appear once. A person approves the exact request."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Why you need this change. Shown to the approver as unverified."
+    }
+  }
+}

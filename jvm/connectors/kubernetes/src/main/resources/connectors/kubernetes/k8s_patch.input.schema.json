@@ -1,0 +1,14 @@
+{
+  "x-requires-human-approval": true,
+  "type":"object",
+  "required":["connection","kind","name","patch"],
+  "additionalProperties":false,
+  "properties":{
+    "note":{"type":"string","maxLength":500,"description":"Why. Shown to the approver as unverified."},
+    "connection":{"type":"string"},
+    "kind":{"type":"string","maxLength":253},
+    "name":{"type":"string","maxLength":253},
+    "namespace":{"type":"string","maxLength":63},
+    "patch":{"type":"object","minProperties":1,"description":"JSON Merge Patch (RFC 7386) for an existing object. Identity, status and ownership fields are protected."}
+  }
+}

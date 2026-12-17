@@ -1,0 +1,214 @@
+{
+  "type": "object",
+  "required": [
+    "mode",
+    "dialect",
+    "columns",
+    "nodes",
+    "operators",
+    "operatorCounts",
+    "scans",
+    "distributedUnions",
+    "plan",
+    "truncated"
+  ],
+  "properties": {
+    "mode": {
+      "type": "string",
+      "enum": [
+        "plan",
+        "profile"
+      ]
+    },
+    "dialect": {
+      "type": "string",
+      "enum": [
+        "GoogleSQL",
+        "PostgreSQL"
+      ]
+    },
+    "columns": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "type"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        }
+      },
+      "description": "The columns the query returns, typed in the database's dialect."
+    },
+    "nodes": {
+      "type": "integer",
+      "description": "Nodes of the plan, scalar ones included."
+    },
+    "operators": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "index",
+          "operator",
+          "children"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer"
+          },
+          "operator": {
+            "type": "string"
+          },
+          "children": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "Indexes of the operators it reads from."
+          },
+          "scan": {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "description": "TableScan, IndexScan or BatchScan, as Spanner names it."
+              },
+              "target": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "fullScan": {
+                "type": "boolean"
+              }
+            }
+          },
+          "estimatedRows": {
+            "type": "number"
+          },
+          "rows": {
+            "type": "integer",
+            "description": "profile: the rows it returned."
+          },
+          "executions": {
+            "type": "integer"
+          },
+          "scannedRows": {
+            "type": "integer"
+          },
+          "latency": {
+            "type": "string"
+          },
+          "cpuTime": {
+            "type": "string"
+          },
+          "properties": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Its other plain attributes, as Spanner names them."
+          }
+        }
+      },
+      "description": "The plan's relational operators in pre-order from its root."
+    },
+    "moreOperators": {
+      "type": "integer"
+    },
+    "operatorCounts": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer"
+      }
+    },
+    "scans": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "TableScan, IndexScan or BatchScan, as Spanner names it."
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fullScan": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "distributedUnions": {
+      "type": "integer"
+    },
+    "indexAdvice": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "ddl"
+        ],
+        "properties": {
+          "ddl": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "improvementFactor": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        }
+      },
+      "description": "Indexes Spanner recommends for the query."
+    },
+    "stats": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "profile: Spanner's statistics of the run (rows_returned, elapsed_time, cpu_time, …)."
+    },
+    "rowsReturned": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "readTimestamp": {
+      "type": "string"
+    },
+    "plan": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Spanner's query plan as it came; null when Spanner sent none or it is larger than the size limit."
+    },
+    "truncated": {
+      "type": "boolean"
+    }
+  }
+}

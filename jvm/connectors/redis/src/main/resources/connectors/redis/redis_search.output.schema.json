@@ -1,0 +1,20 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "database",
+    "keys"
+  ],
+  "properties": {
+    "database": {
+      "type": "integer"
+    },
+    "keys": {
+      "type": "array",
+      "items": {}
+    },
+    "matches": {
+      "type": "integer"
+    }
+  }
+}

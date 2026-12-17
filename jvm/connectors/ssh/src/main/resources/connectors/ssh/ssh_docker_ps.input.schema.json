@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "all": {
+      "type": "boolean",
+      "default": false,
+      "description": "true: stopped containers too, as docker ps -a."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "description": "Only containers whose name contains this text, such as web."
+    },
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "description": "Only containers with this label: its key, or key=value, such as com.docker.compose.project=shop."
+    }
+  }
+}

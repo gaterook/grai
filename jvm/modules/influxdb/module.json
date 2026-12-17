@@ -1,0 +1,23 @@
+{
+  "id": "influxdb",
+  "version": "2.1.1",
+  "name": "InfluxDB",
+  "provider": "GateRook",
+  "license": "Apache-2.0",
+  "description": "Databases, measurements and SQL/InfluxQL reads on InfluxDB 3, 2.x and 1.x. Line protocol writes wait for approval.",
+  "moduleClass": "com.gaterook.connectors.influxdb.module.InfluxDbModule",
+  "requires": {
+    "gateway": ">=2.1.0 & <3.0.0",
+    "connectorApi": ">=2.1.0 & <3.0.0"
+  },
+  "access": {
+    "hosts": [],
+    "commands": [],
+    "files": []
+  },
+  "resources": {
+    "maxHeapMb": 256,
+    "maxMetaspaceMb": 128,
+    "maxInFlight": 16
+  }
+}

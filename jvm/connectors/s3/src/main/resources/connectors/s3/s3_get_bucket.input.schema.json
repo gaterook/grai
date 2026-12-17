@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "connection",
+    "bucket"
+  ],
+  "properties": {
+    "connection": {
+      "type": "string"
+    },
+    "bucket": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{1,220}[A-Za-z0-9]$",
+      "description": "The bucket, such as acme-reports."
+    },
+    "sections": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 7,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "location",
+          "versioning",
+          "encryption",
+          "lifecycle",
+          "cors",
+          "objectLock",
+          "publicAccessBlock"
+        ]
+      },
+      "description": "The settings to read: location (region), versioning, encryption (default encryption), lifecycle (rules), cors (rules), objectLock (configuration), publicAccessBlock. Default: all of them."
+    }
+  }
+}

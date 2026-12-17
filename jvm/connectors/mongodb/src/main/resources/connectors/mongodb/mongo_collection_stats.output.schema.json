@@ -1,0 +1,36 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "database": {
+      "type": "string"
+    },
+    "collections": {
+      "type": "integer"
+    },
+    "documents": {
+      "type": "integer"
+    },
+    "storageBytes": {
+      "type": "integer"
+    },
+    "indexBytes": {
+      "type": "integer"
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "collection": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "database",
+    "collections",
+    "documents",
+    "storageBytes",
+    "indexBytes",
+    "truncated",
+    "collection"
+  ]
+}
