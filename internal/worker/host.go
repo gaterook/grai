@@ -194,6 +194,30 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 		}
 		return v.Value, nil
 	}}
+	s.Seal = func(ctx context.Context, purpose string, payload json.RawMessage, ttl int64) (string, error) {
+		raw, err := h.peer.Call(ctx, gpp.MethodHandlesSeal, gpp.HandlesSealParams{CallToken: p.CallToken, Purpose: purpose, Payload: payload, TTLSeconds: ttl})
+		var v gpp.HandlesSealResult
+		if err != nil || json.Unmarshal(raw, &v) != nil || v.Handle == "" {
+			return "", PublicError("Unable to issue a connection handle.")
+		}
+		return v.Handle, nil
+	}
+	s.Open = func(ctx context.Context, purpose, handle string) (json.RawMessage, error) {
+		raw, err := h.peer.Call(ctx, gpp.MethodHandlesOpen, gpp.HandlesOpenParams{CallToken: p.CallToken, Purpose: purpose, Handle: handle})
+		var v gpp.HandlesOpenResult
+		if err != nil || json.Unmarshal(raw, &v) != nil || len(v.Payload) == 0 {
+			return nil, PublicError("Invalid or expired connection handle.")
+		}
+		return v.Payload, nil
+	}
+	s.Mask = func(ctx context.Context, tree json.RawMessage) (json.RawMessage, error) {
+		raw, err := h.peer.Call(ctx, gpp.MethodMaskPreview, gpp.MaskPreviewParams{CallToken: p.CallToken, Tree: tree})
+		var v gpp.MaskPreviewResult
+		if err != nil || json.Unmarshal(raw, &v) != nil || len(v.Tree) == 0 {
+			return nil, PublicError("Unable to mask result.")
+		}
+		return v.Tree, nil
+	}
 	s.Taint = func(value string) error {
 		if len(value) > gpp.MaxTaintChars {
 			return PublicError("Derived credential exceeds masking limit.")
