@@ -118,6 +118,36 @@ func (f *fixture) run(op string, args obj) gpp.ToolResult {
 	if e != nil || result.IsError || !json.Valid(result.StructuredContent) {
 		f.t.Fatalf("%s %v failed: %v %+v", op, args, e, result)
 	}
+	var out obj
+	if json.Unmarshal(result.StructuredContent, &out) != nil || out == nil {
+		f.t.Fatalf("%s: expected structured result", op)
+	}
+	if op == "queue_send" {
+		if out["accepted"] != true || out["queue"] != record {
+			f.t.Fatalf("unexpected queue result: %v", out)
+		}
+	} else {
+		if out["account"] != account || out["provider"] != "cloudflare" {
+			f.t.Fatalf("%s missing provider or account: %v", op, out)
+		}
+		switch {
+		case out["items"] != nil:
+			items := array(out["items"])
+			if len(items) == 0 || out["count"] != float64(len(items)) {
+				f.t.Fatalf("%s list: %v", op, out)
+			}
+		case out["item"] != nil:
+			if item, ok := out["item"].(obj); !ok || len(item) == 0 {
+				f.t.Fatalf("%s item: %v", op, out)
+			}
+		case op == "d1" && result.Table != nil:
+			if len(result.Table.Rows) == 0 || out["returned"] != float64(len(result.Table.Rows)) {
+				f.t.Fatalf("%s table: %v", op, out)
+			}
+		default:
+			f.t.Fatalf("%s returned no data: %v", op, out)
+		}
+	}
 	if strings.Contains(string(result.StructuredContent), "private-value") || strings.Contains(string(raw(result.Content)), "private-value") {
 		f.t.Fatalf("%s returned unmasked value", op)
 	}
