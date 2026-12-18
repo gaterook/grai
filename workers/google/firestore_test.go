@@ -167,3 +167,111 @@ func TestFirestoreGuardrails(t *testing.T) {
 		t.Fatal("duplicate document accepted")
 	}
 }
+
+// Exercise the public driver with Firestore's production REST payloads using
+// only local responses, including OAuth, typed values and a sealed cursor.
+func TestFirestoreDocuments(t *testing.T) {
+	const root = "projects/sample-project/databases/users/documents"
+	const a, b = root + "/orders/a", root + "/orders/b"
+	const stamp = "2026-01-01T00:00:00Z"
+	var saved obj
+	other := obj{"name": b, "fields": obj{"price": obj{"integerValue": "5"}, "owner": obj{"referenceValue": a}}}
+	commits, queries := 0, 0
+	f := setup(t, "firestore", obj{"project": "sample-project", "database": "users", "collections": []string{"orders"}}, func(r *http.Request) *http.Response {
+		if r.Method != "POST" || r.URL.Host != "firestore.googleapis.com" || r.Header.Get("Content-Type") != "application/json" {
+			t.Fatal(r.Method, r.URL)
+		}
+		var body obj
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		switch r.URL.Path {
+		case "/v1/" + root + ":listCollectionIds":
+			if body["pageSize"] != float64(100) {
+				t.Fatal(body)
+			}
+			return response(200, obj{"collectionIds": []string{"private", "orders"}})
+		case "/v1/" + root + ":commit":
+			commits++
+			writes := array(body["writes"])
+			if commits == 1 {
+				if len(writes) != 1 || at(writes[0], "currentDocument", "exists") != false {
+					t.Fatal(body)
+				}
+				saved = object(at(writes[0], "update"))
+				if saved["name"] != a || text(saved, "fields", "price", "integerValue") != "2" || at(saved, "fields", "nested", "mapValue", "fields", "valid", "booleanValue") != true {
+					t.Fatal(saved)
+				}
+				return response(200, obj{"commitTime": stamp, "writeResults": []obj{{"updateTime": stamp}}})
+			}
+			if commits != 2 || len(writes) != 2 || at(writes[0], "delete") != a || at(writes[0], "currentDocument", "exists") != true || at(writes[1], "update", "name") != b || at(writes[1], "currentDocument", "exists") != true || string(raw(at(writes[1], "updateMask", "fieldPaths"))) != `["price"]` {
+				t.Fatal(body)
+			}
+			saved = nil
+			return response(200, obj{"commitTime": stamp, "writeResults": []obj{{}, {"updateTime": stamp}}})
+		case "/v1/" + root + ":batchGet":
+			if docs := array(body["documents"]); len(docs) != 1 || docs[0] != a {
+				t.Fatal(body)
+			}
+			if saved == nil {
+				return response(200, []obj{{"missing": a, "readTime": stamp}})
+			}
+			return response(200, []obj{{"found": saved, "readTime": stamp}})
+		case "/v1/" + root + ":runQuery":
+			queries++
+			query := object(body["structuredQuery"])
+			from, order := array(query["from"]), array(query["orderBy"])
+			if len(from) != 1 || text(from[0], "collectionId") != "orders" || query["limit"] != float64(2) || len(order) != 2 || text(order[0], "direction") != "DESCENDING" || text(order[1], "field", "fieldPath") != "__name__" || text(query, "where", "fieldFilter", "op") != "GREATER_THAN" {
+				t.Fatal(body)
+			}
+			if queries == 1 {
+				if query["startAt"] != nil {
+					t.Fatal(body)
+				}
+				return response(200, []obj{{"document": other, "readTime": stamp}, {"document": saved, "readTime": stamp}})
+			}
+			values := array(at(query, "startAt", "values"))
+			if queries != 2 || len(values) != 2 || text(values[0], "integerValue") != "5" || text(values[1], "referenceValue") != b || at(query, "startAt", "before") != false {
+				t.Fatal(body)
+			}
+			return response(200, []obj{{"document": saved, "readTime": stamp}})
+		default:
+			t.Fatal(r.URL)
+			return nil
+		}
+	})
+	f.s.Mask = identityMask
+	if ids := array(f.json("list_collections", nil)["collections"]); len(ids) != 1 || ids[0] != "orders" {
+		t.Fatal(ids)
+	}
+	create := obj{"operation": "create", "document": "orders/a", "fields": obj{"price": 2, "nested": obj{"valid": true}}}
+	f.reject("write", create)
+	if v := f.json("write", create); v["committed"] != true || v["updateTime"] != stamp || commits != 1 {
+		t.Fatal(v)
+	}
+	doc := obj{"document": "orders/a"}
+	if v := f.json("get_document", doc); v["found"] != true || at(v, "document", "fields", "price") != float64(2) || at(v, "document", "fields", "nested", "valid") != true {
+		t.Fatal(v)
+	}
+	args := obj{"collection": "orders", "where": []obj{{"field": "price", "op": ">", "value": 0}}, "orderBy": []obj{{"field": "price", "direction": "desc"}}, "limit": 1}
+	page := f.json("query", args)
+	if docs := array(page["documents"]); len(docs) != 1 || text(docs[0], "path") != "orders/b" || text(docs[0], "fields", "owner") != "orders/a" || page["nextCursor"] == nil {
+		t.Fatal(page)
+	}
+	args["cursor"] = page["nextCursor"]
+	f.owner = "other"
+	f.reject("query", args)
+	f.owner = "alice"
+	page = f.json("query", args)
+	if docs := array(page["documents"]); len(docs) != 1 || text(docs[0], "path") != "orders/a" || page["nextCursor"] != nil || queries != 2 {
+		t.Fatal(page)
+	}
+	batch := obj{"writes": []obj{{"operation": "delete", "document": "orders/a"}, {"operation": "update", "document": "orders/b", "fields": obj{"price": 6}}}}
+	f.reject("batch_write", batch)
+	if v := f.json("batch_write", batch); v["committed"] != true || at(v, "operations", "delete") != float64(1) || at(v, "operations", "update") != float64(1) || commits != 2 {
+		t.Fatal(v)
+	}
+	if v := f.json("get_document", doc); v["found"] != false || v["path"] != "orders/a" {
+		t.Fatal(v)
+	}
+}
