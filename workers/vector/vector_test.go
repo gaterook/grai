@@ -11,9 +11,11 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/workers/internal/store/storetest"
 )
 
 type fixture struct {
+	compare storetest.Compare
 	*testing.T
 	worker.Driver
 	conn    gpp.ConnectionConfig
@@ -46,6 +48,7 @@ func setup(t *testing.T, kind, config, header, value string, reply responder) *f
 			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(response))}, nil
 		},
 	}
+	f.compare = storetest.JVM(t, reply)
 	return f
 }
 func (f *fixture) params(tool, args string) gpp.ExecuteParams {
@@ -59,6 +62,7 @@ func (f *fixture) denied(tool, args string) {
 	if cl := f.classify(tool, args); cl.Kind != gpp.ClassificationDeny || !strings.HasPrefix(cl.RuleID, "test.") {
 		f.Fatalf("accepted %s %s", tool, args)
 	}
+	f.compare(f.conn, tool, args, gpp.ClassificationDeny, nil)
 }
 func (f *fixture) prepare(tool, args string) gpp.PreparedAction {
 	f.Helper()
@@ -105,6 +109,7 @@ func (f *fixture) run(tool, args string, contains ...string) object {
 			f.Fatalf("%s missing %s in %s", tool, key, res.StructuredContent)
 		}
 	}
+	f.compare(f.conn, tool, args, cl.Kind, res.StructuredContent)
 	f.calls[tool] = true
 	v, _ := decode(res.StructuredContent)
 	return obj(v)
