@@ -6,7 +6,7 @@ Design and acceptance specification · 18 December 2026 · baseline 9c7d370
 
 A person can install the CLI, close the terminal and immediately browse every connector. A finite background job downloads the archives for this platform into the user's GRAI home. Selecting a connector in the connection form prioritizes its download. The first explicit test or invocation activates the required files and starts a worker. Later uses of the same verified version work without the distribution server. No system Java installation, development tools or administrator access are required.
 
-The inventory at this revision has 52 types in 22 Java modules, plus the built-in MCP client. Keep the 53 IDs, aliases, 71 compatible service cards, existing connection IDs, tool names, arguments, templates, resources, approval policies, vault references and history. Never expose a partly ported connector as feature complete.
+The original baseline had 52 types in 22 Java modules, plus the built-in MCP client. Keep the 53 IDs, aliases, 71 compatible service cards, existing connection IDs, tool names, arguments, templates, resources, approval policies, vault references and history. Never expose a partly ported connector as feature complete.
 
 ## Compatibility is a release requirement
 
@@ -15,15 +15,17 @@ The protected baseline is 52 driver types and 469 type/tool pairs (358 distinct 
 * Compare each connector's schemas, secret declarations, policy, capabilities and every complete tool definition with [the checked-in baseline](../cmd/grai-pack/testdata/contract.json). Packaging must fail on drift. Only an intentional, reviewed contract change may regenerate the baseline with `go run ./cmd/grai-pack -version <version> -write-contract`. A driver port must pass against the existing baseline.
 * Compare the embedded index, the actual GPP load and endpoint-specific `connector/tools` with an independent installation of the original runtime. Preserve dynamic inputs such as SSH runbook choices, templates, saved connections and all 124 catalog cards. Reject missing, duplicated or unexpected declarations and changes to inputs, outputs, metadata, default modes and risk at load time.
 * Before switching a type to Go, exercise every operation with matching fixtures, including failures. Compare result shape, ordering, pagination, errors, permissions, masking, quotas, approvals, audit and cancellation. Exercise the connector-specific helpers, resources, templates, proxying and authentication paths. Run writes only on disposable fixtures and verify the resulting state. Matching definitions alone cannot establish behavioral compatibility.
-* Keep the complete existing implementation in production while any of these checks remain open. Never switch a request between runtimes after dispatch.
+* Keep the original 22 modules available for independent comparison tests. Never switch a request between runtimes after dispatch.
 
 ## Current implementation
 
-The [Go build profile and verification matrix](go-connector-matrix.md) cover all 50 migration targets. The release builder packages 24 native workers and the two remaining JDBC modules, H2 and Microsoft Access, with a shared JVM host. The CLI embeds the contract and platform-specific archive hashes. It selects a driver before execution. There is no retry against another runtime.
+The [default build and verification matrix](go-connector-matrix.md) cover 50 Go connectors. Run `bash scripts/build.sh` on the target platform. The 27 external archives comprise 24 Go executables, H2, Microsoft Access and the JVM host. PostgreSQL, MySQL and SQLite share an archive and each expose all ten SQL tools. No Go connector retries a failed call through Java.
 
-Build on the target platform with `GRAI_CONNECTOR_BUILD=go bash scripts/build.sh`. This requires the same Maven and JDK toolchain used to build the reference contracts, plus the native toolchain for DuckDB. The user installing a packaged build does not need those tools. Run `bash scripts/check-go-connectors.sh` for packaged, worker, race and JVM fixture checks. This profile can be installed using the same package mirror as the standard distribution, with the appropriate matching CLI archive.
+The build uses [reviewed Go descriptors](../workers/descriptors) and checks the original contract hashes. The JDK and Maven build only the two retained JDBC modules and their host. For an intentional refresh of the Go descriptors, stage a full reference runtime and run `go run ./cmd/grai-pack -runtime <reference> -export-descriptors`. This refuses to import unverified contract changes. Review the resulting per-type diffs before committing.
 
-The default distribution still packages the 22 reference modules and host. Keep it available until all provider-specific checks in this specification pass. The optional SQL pilot directory of that build is excluded from the release index. The full Go profile includes all ten tools per PostgreSQL, MySQL and SQLite connection.
+Run `GRAI_TEST_ALL_TOOLS=1 bash scripts/check-go-connectors.sh` after building. The suite compiles the complete Java implementation separately for comparison, stages the exact three shipped Java artifacts and exercises the release overlay. An existing full reference directory can be supplied with `GRAI_TEST_REFERENCE_DIR`. The suite never adds the reference modules to the release.
+
+The regression check compares the successful executions in this test run with every type and tool name in the pinned contract. Duplicate successes count once. An empty result, an execution error, a skipped tool without another passing case, an unexpected name or a failed test cannot satisfy the check. Provider-specific tests also check inputs, outputs, denials and side effects. See [verification limits](go-connector-matrix.md#verification-boundary) for platform and external service coverage.
 
 ## Install, prefetch and activation
 
@@ -59,7 +61,7 @@ H2 uses JDBC and Microsoft Access uses UCanAccess and Jackcess. Their four tools
 1. Separate discovery from installation. Introduce the package cache, detached prefetch, demand activation, progress and a release builder. Exercise the real existing connector inventory before changing database semantics. Support old full-runtime installations during the transition.
 2. Add Go worker execution and exercise SQL in an isolated package. Port classification, plans, metadata, typed parameters, cursor limits, transactions, file restrictions, SSH and approval paths. Test against PostgreSQL, MySQL, MariaDB and SQLite. Compare behavior using identical fixtures without replaying live writes.
 3. Migrate the SSH and HTTP packages, then cloud and monitoring families, then independent engines. Carry over provider-specific rules. Verify all nine Chroma operations with supplied vectors, InfluxDB v1–v3, Loki tenant isolation, Azure document fields and synonym maps, and backend-specific Logs behavior.
-4. Enable each route only after its contract, policy, reliability, platform and performance checks pass. Keep a configurable rollback to a known-good version before a call starts. Remove redundant JARs only when the last dependent type is migrated. Retain the JVM fallback for unsupported native platforms.
+4. Enable each route only after its contract, policy, reliability, platform and performance checks pass. Keep a configurable rollback to a known-good version before a call starts. Remove redundant JARs only when the last dependent type is migrated. Require a compatible worker for each platform. The only JVM routes are H2 and Microsoft Access.
 
 | Test | Required result |
 | --- | --- |
