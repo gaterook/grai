@@ -288,3 +288,53 @@ func TestPartialInsertAndAmbiguousWrites(t *testing.T) {
 		}
 	}
 }
+
+func TestMongoDBCredentials(t *testing.T) {
+	cfg := config
+	cfg.SecretFields = []string{"/credentials/password"}
+	s, err := parseConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Credentials.User = "reader"
+	s.Credentials.Mechanism = "SCRAM-SHA-256"
+	w := worker.Session{Secret: func(ctx context.Context, field string) (string, error) {
+		if field != "/credentials/password" {
+			t.Fatal(field)
+		}
+		return "static", nil
+	}}
+	credential, err := s.credential(t.Context(), w, cfg)
+	if err != nil || credential == nil || credential.Username != "reader" || credential.Password != "static" || credential.AuthMechanism != "SCRAM-SHA-256" {
+		t.Fatal("static credential")
+	}
+	cfg.SecretFields = append(cfg.SecretFields, "/credentials/user")
+	calls := 0
+	w.Login = func(ctx context.Context, username string) (string, string, error) {
+		if username != "reader" {
+			t.Fatal("unexpected default username")
+		}
+		calls++
+		return "leased", "paired", nil
+	}
+	credential, err = s.credential(t.Context(), w, cfg)
+	if err != nil || credential == nil || credential.Username != "leased" || credential.Password != "paired" || calls != 1 {
+		t.Fatal("dynamic credential")
+	}
+	w.Login = func(context.Context, string) (string, string, error) { return "", "", io.ErrUnexpectedEOF }
+	if _, err = s.credential(t.Context(), w, cfg); err != errDial {
+		t.Fatal("authentication fell back after a failed lease")
+	}
+	s.Credentials.Mechanism = "none"
+	if credential, err = s.credential(t.Context(), w, cfg); err != nil || credential != nil {
+		t.Fatal("unexpected credentials for anonymous mode")
+	}
+}
+
+func TestMongoDBRejectsExplicitNullDatabases(t *testing.T) {
+	cfg := config
+	cfg.Config = json.RawMessage(`{"connection":{"host":"db.test","databases":null}}`)
+	if _, err := parseConfig(cfg); err == nil {
+		t.Fatal("accepted null database selection")
+	}
+}

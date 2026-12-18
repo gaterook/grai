@@ -25,6 +25,19 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 )
 
+type selectedDatabases []string
+
+// Omitting the database selection delegates to the namespace allowlist. An
+// explicit null selection must never widen the saved connection's scope.
+func (d *selectedDatabases) UnmarshalJSON(data []byte) error {
+	var values []string
+	if err := json.Unmarshal(data, &values); err != nil || values == nil {
+		return errConfig
+	}
+	*d = values
+	return nil
+}
+
 type settings struct {
 	Connection struct {
 		URI, Mode, Host               string
@@ -32,7 +45,7 @@ type settings struct {
 		TLS                           any
 		CACertificate, ReadPreference string
 		AllowInvalidHostnames         bool
-		Databases                     []string
+		Databases                     selectedDatabases
 	}
 	Credentials struct{ User, AuthSource, Mechanism string }
 	Advanced    struct {
@@ -218,9 +231,41 @@ func (d dialer) DialContext(ctx context.Context, _ string, address string) (net.
 	return d.Dial(ctx, address)
 }
 
+func (s *settings) credential(ctx context.Context, w worker.Session, cfg gpp.ConnectionConfig) (*options.Credential, error) {
+	if s.Credentials.Mechanism == "none" {
+		return nil, nil
+	}
+	username := s.Credentials.User
+	var password string
+	hasUser := slices.Contains(cfg.SecretFields, "/credentials/user")
+	hasPassword := slices.Contains(cfg.SecretFields, "/credentials/password")
+	if hasUser || hasPassword {
+		var err error
+		switch {
+		case w.Login != nil:
+			username, password, err = w.Login(ctx, username)
+		case w.Secret != nil && !hasUser:
+			password, err = w.Secret(ctx, "/credentials/password")
+		default:
+			return nil, errDial
+		}
+		if err != nil || strings.TrimSpace(username) == "" {
+			return nil, errDial
+		}
+	}
+	if strings.TrimSpace(username) == "" {
+		return nil, nil
+	}
+	return &options.Credential{Username: username, Password: password, PasswordSet: true, AuthSource: s.Credentials.AuthSource, AuthMechanism: s.Credentials.Mechanism}, nil
+}
+
 func (s *settings) open(ctx context.Context, w worker.Session, cfg gpp.ConnectionConfig) (*mongo.Client, error) {
 	if w.Dial == nil {
 		return nil, errDial
+	}
+	credential, err := s.credential(ctx, w, cfg)
+	if err != nil {
+		return nil, err
 	}
 	wait := time.Duration(max(1000, min(30000, s.Advanced.ServerSelectionTimeoutMs))) * time.Millisecond
 	opts := options.Client().ApplyURI(s.uri).SetAppName("GateRook").SetDialer(dialer{w}).
@@ -237,24 +282,8 @@ func (s *settings) open(ctx context.Context, w worker.Session, cfg gpp.Connectio
 		s.tlsConfig = t
 	}
 	opts.SetTLSConfig(s.tlsConfig)
-	if s.Credentials.Mechanism != "none" {
-		user := s.Credentials.User
-		var password string
-		var err error
-		for _, path := range cfg.SecretFields {
-			switch path {
-			case "/credentials/user":
-				user, err = w.Secret(ctx, path)
-			case "/credentials/password":
-				password, err = w.Secret(ctx, path)
-			}
-			if err != nil {
-				return nil, errDial
-			}
-		}
-		if user != "" {
-			opts.SetAuth(options.Credential{Username: user, Password: password, PasswordSet: true, AuthSource: s.Credentials.AuthSource, AuthMechanism: s.Credentials.Mechanism})
-		}
+	if credential != nil {
+		opts.SetAuth(*credential)
 	}
 	client, err := mongo.Connect(opts)
 	if err != nil {
