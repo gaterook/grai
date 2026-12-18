@@ -144,7 +144,7 @@ func TestPrometheusTools(t *testing.T) {
 }
 
 func TestPrometheusDenialsAndFrozenTime(t *testing.T) {
-	d := prometheus()
+	d := Drivers()["prometheus"]
 	for _, c := range []struct{ tool, args, rule string }{
 		{"query", `{}`, "bad-argument"}, {"query_range", `{"query":"up","step":"1ms"}`, "too-many-points"},
 		{"series", `{"match":[]}`, "bad-argument"}, {"labels", `{"start":"now"}`, "range"},
@@ -196,7 +196,7 @@ func TestPrometheusDenialsAndFrozenTime(t *testing.T) {
 }
 
 func TestPrometheusProbesAndLimits(t *testing.T) {
-	d := prometheus()
+	d := Drivers()["prometheus"]
 	var q []string
 	x := testCall("prometheus", "http://localhost", "status", "{}")
 	session := worker.Session{Do: func(r *http.Request) (*http.Response, error) {
