@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -130,7 +131,12 @@ func TestKubernetesWorker(t *testing.T) {
 		"k8s_scale": {"kind": "deploy", "name": "app", "replicas": 2}, "k8s_job_from_cronjob": {"cronJob": "backup", "name": "new"}, "k8s_delete": {"kind": "cm", "name": "data"},
 		"k8s_apply": {"manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: new\ndata:\n  x: hello\n"}, "k8s_patch": {"kind": "cm", "name": "data", "patch": obj{"data": obj{"x": "new"}}},
 	}
-	for _, tool := range names {
+	expected := map[string]string{
+		"k8s_get": `"name":"app"`, "k8s_logs": `"lines":2`, "k8s_top": `"memoryBytes":2097152`, "k8s_api_resources": `"name":"spec"`, "k8s_rollout_history": `"current":2`,
+		"k8s_exec": `"stdoutBytes":6`, "k8s_rollout_restart": `/deployments/app"`, "k8s_rollout_undo": `/deployments/app"`,
+		"k8s_scale": `"replicas":2`, "k8s_job_from_cronjob": `/team/jobs"`, "k8s_delete": `"method":"DELETE"`, "k8s_apply": `/team/configmaps"`, "k8s_patch": `/team/configmaps/data"`,
+	}
+	for _, tool := range d.Tools {
 		t.Run(tool, func(t *testing.T) {
 			call := gpp.ToolCall{Tool: tool, Arguments: raw(cases[tool])}
 			cl := d.Classify(gpp.ClassifyParams{Call: call, Connection: cfg, Policy: pol})
@@ -169,7 +175,7 @@ func TestKubernetesWorker(t *testing.T) {
 			if x.Approved && writes.Load() != before+1 {
 				t.Fatal("expected a single write")
 			}
-			if tool == "k8s_top" && !strings.Contains(string(out.StructuredContent), "2097152") {
+			if expected[tool] == "" || !strings.Contains(string(out.StructuredContent), expected[tool]) {
 				t.Fatal(string(out.StructuredContent))
 			}
 		})
@@ -193,5 +199,14 @@ func TestFileClusterMustBeConfirmed(t *testing.T) {
 	r := test(t.Context(), worker.Session{}, gpp.TestParams{Connection: cfg})
 	if r.NeedsConfirmation == nil || r.NeedsConfirmation.Kind != "kubeconfig-cluster" {
 		t.Fatal(r)
+	}
+}
+
+func TestCredentialOutputLimit(t *testing.T) {
+	var out limitedWriter
+	// Hide WriterTo to exercise the same destination-side copy as an exec pipe.
+	src := struct{ io.Reader }{strings.NewReader(strings.Repeat("x", 1<<20+1))}
+	if _, err := io.Copy(&out, src); err != invalid || out.buf.Len() > 1<<20 {
+		t.Fatalf("unbounded credential output: %v %d", err, out.buf.Len())
 	}
 }

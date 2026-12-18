@@ -208,13 +208,14 @@ func (c *cluster) resolve(ctx context.Context, s worker.Session, env gpp.Env) er
 	return nil
 }
 
-type limitedWriter struct{ bytes.Buffer }
+// Do not promote bytes.Buffer.ReadFrom. The exec package streams output via io.Copy.
+type limitedWriter struct{ buf bytes.Buffer }
 
 func (w *limitedWriter) Write(p []byte) (int, error) {
-	if w.Len()+len(p) > 1<<20 {
+	if w.buf.Len()+len(p) > 1<<20 {
 		return 0, invalid
 	}
-	return w.Buffer.Write(p)
+	return w.buf.Write(p)
 }
 func (c *cluster) credential(ctx context.Context, s worker.Session, spec obj) error {
 	version := text(spec, "apiVersion")
@@ -284,7 +285,7 @@ func (c *cluster) credential(ctx context.Context, s worker.Session, spec obj) er
 	command.Stdout = &output
 	command.WaitDelay = 2 * time.Second
 	var response obj
-	if command.Run() != nil || json.Unmarshal(output.Bytes(), &response) != nil || text(response, "apiVersion") != version || text(response, "kind") != "ExecCredential" {
+	if command.Run() != nil || json.Unmarshal(output.buf.Bytes(), &response) != nil || text(response, "apiVersion") != version || text(response, "kind") != "ExecCredential" {
 		return denied
 	}
 	c.token = text(response, "status", "token")
