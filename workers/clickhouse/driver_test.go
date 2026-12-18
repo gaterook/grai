@@ -32,6 +32,42 @@ func TestPolicy(t *testing.T) {
 			t.Errorf("refused %s", q)
 		}
 	}
+	// Heredocs, nested comments, // comments and ASCII spaces cannot hide a table from
+	// the checks: what ClickHouse versions read differently is refused.
+	for _, q := range []string{
+		"SELECT $$'$$ AS a, secret FROM other.t -- '",
+		"SELECT $$'$$ AS a, secret FROM other.t",
+		"SELECT $x$'$x$ AS a, query FROM system.processes",
+		"SELECT 1 /* /* */ ' */ , secret FROM other.t -- '",
+		"SELECT 1 /* /* */ x */ , secret FROM other.t",
+		"SELECT 1 // '\n, secret FROM other.t -- '",
+		"SELECT 1 // x\n, secret FROM other.t",
+		"SELECT 1 -- x\r'\n, secret FROM other.t -- '",
+		"SELECT x$y$ , secret FROM other.t , $y$",
+		"SELECT 1 /* /* */",
+		"SELECT $tag$ unclosed",
+		"SELECT\v1,\vsecret\vFROM\vother.t",
+		"SELECT 1\u00a0FROM other.t",
+		"SELECT 1\x00",
+		"SELECT 1 AS n FROM ok.t -- it's",
+		"SELECT 1 AS n FROM ok.t /* it's */",
+		"SELECT $$it's$$ AS a, $tag$a$$b$tag$ AS b FROM ok.t",
+		"SELECT $1$ , secret FROM other.t , $1$",
+		"SELECT 1 /* outer /* inner */ still a comment */ AS n FROM ok.t",
+		"SELECT 1 /* /* */ FROM other.t */ AS n",
+	} {
+		if _, err := checked(q, false, []string{"ok"}); err == nil {
+			t.Errorf("allowed %q", q)
+		}
+	}
+	for _, q := range []string{
+		"SELECT 1 /* plain */ AS n, '$$' AS d FROM ok.t // plain",
+		"SELECT\v1 AS n,\f'é' AS s FROM ok.t # note",
+	} {
+		if _, err := checked(q, false, []string{"ok"}); err != nil {
+			t.Errorf("refused %q: %v", q, err)
+		}
+	}
 	for _, a := range []obj{
 		{"operation": "delete", "table": "test", "where": obj{}},
 		{"operation": "delete", "table": "test", "where": obj{"id": obj{}}},

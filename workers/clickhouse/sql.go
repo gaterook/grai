@@ -14,8 +14,10 @@ import (
 )
 
 const (
-	bad       = worker.PublicError("Invalid ClickHouse arguments or database selection.")
-	unsafeSQL = worker.PublicError("A single read-only query on permitted tables is required.")
+	bad           = worker.PublicError("Invalid ClickHouse arguments or database selection.")
+	unsafeSQL     = worker.PublicError("A single read-only query on permitted tables is required.")
+	quotedComment = worker.PublicError("Remove quotes and backslashes from SQL comments.")
+	dollarSQL     = worker.PublicError("Use '…' strings and names without $: GRAI refuses $ outside strings in ClickHouse SQL.")
 )
 
 type obj = map[string]any
@@ -57,24 +59,38 @@ func letter(c byte) bool {
 
 // Never remove comments and then reassemble a query. Send exactly the
 // validated source up to the single optional statement terminator.
+//
+// The scan follows ClickHouse's lexer: --, # and // comments end at a newline only.
+// What ClickHouse versions read differently, or differently from this scan, is
+// refused: a block comment inside another (nesting depends on the version), any $
+// outside literals (a $tag$…$tag$ string in newer versions, part of a word in older
+// ones and after a word), control and non-ASCII characters outside literals and
+// comments, and quotes or backslashes inside comments.
 func tokens(sql string) ([]token, string, error) {
 	var out []token
 	end := -1
 	for i := 0; i < len(sql); {
 		c := sql[i]
 		switch {
-		case strings.ContainsRune(" \r\n\t\f", rune(c)):
+		case strings.ContainsRune(" \r\n\t\f\v", rune(c)):
 			i++
 			continue
-		case strings.HasPrefix(sql[i:], "--") || c == '#':
+		case strings.HasPrefix(sql[i:], "--") || c == '#' || strings.HasPrefix(sql[i:], "//"):
+			j := i
 			for i < len(sql) && sql[i] != '\n' {
 				i++
+			}
+			if strings.ContainsAny(sql[j:i], "'\"`\\") {
+				return nil, "", quotedComment
 			}
 			continue
 		case strings.HasPrefix(sql[i:], "/*"):
 			d := strings.Index(sql[i+2:], "*/")
-			if d < 0 {
+			if d < 0 || strings.Contains(sql[i+2:i+2+d], "/*") {
 				return nil, "", unsafeSQL
+			}
+			if strings.ContainsAny(sql[i+2:i+2+d], "'\"`\\") {
+				return nil, "", quotedComment
 			}
 			i += d + 4
 			continue
@@ -111,12 +127,16 @@ func tokens(sql string) ([]token, string, error) {
 			} else {
 				out = append(out, token{s: b.String(), quoted: true})
 			}
+		case c == '$':
+			return nil, "", dollarSQL
 		case letter(c):
 			start := i
 			for i < len(sql) && letter(sql[i]) {
 				i++
 			}
 			out = append(out, token{s: sql[start:i]})
+		case c < 0x20 || c >= 0x7f:
+			return nil, "", unsafeSQL
 		default:
 			out = append(out, token{s: string(c)})
 			i++

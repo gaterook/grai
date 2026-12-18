@@ -219,6 +219,25 @@ func TestSnowflake(t *testing.T) {
 	if !cancelled.Load() {
 		t.Fatal("no cancellation")
 	}
+	// Snowflake runs the statement after ->> as part of the same call.
+	if _, e := scan("SELECT * FROM DB.PUBLIC.ORDERS ->> SELECT * FROM DB.PRIVATE.PAYROLL", "snowflake"); e != flowOperator {
+		t.Fatalf("expected ->> to be refused, got %v", e)
+	}
+	f.readsSeeAllSQL([]string{
+		"SHOW TABLES ->> REMOVE '@DB.PUBLIC.STG'",
+		"SELECT * FROM DB.PUBLIC.ORDERS ->> UNDROP SCHEMA DB.OLD",
+		"DESCRIBE TABLE DB.PUBLIC.ORDERS ->> SELECT * FROM DB.PRIVATE.PAYROLL",
+		"DESCRIBE TABLE DB.PUBLIC.ORDERS ->> COMMENT ON TABLE DB.PUBLIC.ORDERS IS 'x'",
+		"DESCRIBE TABLE DB.PUBLIC.ORDERS - > > SELECT 1",
+		"DESCRIBE TABLE DB.PUBLIC.ORDERS PRIVATE.PAYROLL",
+		"SELECT * FROM DB.PUBLIC.ORDERS // it's\n",
+		"SELECT * FROM DB.PUBLIC.ORDERS /* it's */",
+		"WITH X AS (SELECT 1) UNDROP TABLE DB.PUBLIC.ORDERS",
+	}, []string{
+		"DESCRIBE TABLE DB.PUBLIC.ORDERS",
+		"DESCRIBE TABLE DB.PUBLIC.ORDERS TYPE = COLUMNS",
+		"SELECT FILTER(ITEMS, I -> I > 1) AS BIG FROM DB.PUBLIC.ORDERS // big ones",
+	})
 	for _, q := range []string{"SELECT hidden", "SELECT changing", "SELECT * FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY", "SELECT * FROM TABLE(RESULT_SCAN('id'))", "SELECT SYSTEM$CANCEL_QUERY('id')", "SELECT x.nextval", "SHOW TABLES", "SELECT 1; DROP TABLE ORDERS"} {
 		f.reject("query", obj{"sql": q})
 	}

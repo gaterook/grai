@@ -41,7 +41,17 @@ func (t sqlTokens) name(i int) string {
 	return b.String()
 }
 func letter(v byte) bool { return v >= 'a' && v <= 'z' || v >= 'A' && v <= 'Z' || v == '_' }
-func scan(sql string) (sqlTokens, error) {
+
+// scan reads GoogleSQL. scanPostgres reads Spanner's PostgreSQL dialect, where '\' is a
+// whole string, "…" is a name, # is an operator, $$ would start a string and only E'…'
+// takes backslash escapes. A comment there may hold no quote or backslash, so that a
+// difference between the two readings cannot hide SQL.
+func scan(sql string) (sqlTokens, error)         { return scanDialect(sql, false) }
+func scanPostgres(sql string) (sqlTokens, error) { return scanDialect(sql, true) }
+
+var quotedComment = worker.PublicError("Remove quotes and backslashes from SQL comments.")
+
+func scanDialect(sql string, pg bool) (sqlTokens, error) {
 	if len(sql) > 100000 {
 		return nil, invalid
 	}
@@ -54,9 +64,13 @@ func scan(sql string) (sqlTokens, error) {
 			i++
 			continue
 		}
-		if strings.HasPrefix(sql[i:], "--") || c == '#' {
+		if strings.HasPrefix(sql[i:], "--") || c == '#' && !pg {
+			j := i
 			for i < len(sql) && sql[i] != '\r' && sql[i] != '\n' {
 				i++
+			}
+			if pg && strings.ContainsAny(sql[j:i], "'\"`\\") {
+				return nil, quotedComment
 			}
 			continue
 		}
@@ -64,6 +78,9 @@ func scan(sql string) (sqlTokens, error) {
 			j := strings.Index(sql[i+2:], "*/")
 			if j < 0 || strings.Contains(sql[i+2:i+2+j], "/*") {
 				return nil, invalid
+			}
+			if pg && strings.ContainsAny(sql[i+2:i+2+j], "'\"`\\") {
+				return nil, quotedComment
 			}
 			i += 4 + j
 			continue
@@ -80,6 +97,63 @@ func scan(sql string) (sqlTokens, error) {
 		i++
 		tok := sqlToken{}
 		switch {
+		case pg && (c == '\'' || c == '"'):
+			// Quotes double inside; a backslash is an ordinary character.
+			closed := false
+			for i < len(sql) {
+				if sql[i] == c {
+					if i+1 < len(sql) && sql[i+1] == c {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed || c == '"' && i == j+2 {
+				return nil, invalid
+			}
+			if c == '"' {
+				tok.name = strings.ReplaceAll(sql[j+1:i-1], `""`, `"`)
+			}
+		case pg && (c == 'E' || c == 'e') && i < len(sql) && sql[i] == '\'':
+			// E'…' takes backslash escapes as well as doubled quotes.
+			i++
+			closed := false
+			for i < len(sql) {
+				if sql[i] == '\\' {
+					i += 2
+					continue
+				}
+				if sql[i] == '\'' {
+					if i+1 < len(sql) && sql[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return nil, invalid
+			}
+		case pg && (c == 'U' || c == 'u') && i+1 < len(sql) && sql[i] == '&' && (sql[i+1] == '\'' || sql[i+1] == '"'):
+			return nil, worker.PublicError("Write the string or name without U& escapes.")
+		case pg && c == '$':
+			// $1 is a parameter; any other $ would start a dollar-quoted string.
+			if i >= len(sql) || sql[i] < '0' || sql[i] > '9' {
+				return nil, worker.PublicError("Use '…' strings instead of dollar quoting.")
+			}
+			for i < len(sql) && sql[i] >= '0' && sql[i] <= '9' {
+				i++
+			}
+			tok.word = sql[j:i]
+		case pg && c == 96:
+			return nil, invalid
 		case c == '\'' || c == '"' || c == 96:
 			delimiter := string(c)
 			if c != 96 && strings.HasPrefix(sql[j:], strings.Repeat(delimiter, 3)) {
@@ -110,6 +184,11 @@ func scan(sql string) (sqlTokens, error) {
 		case letter(c) || c >= '0' && c <= '9':
 			for i < len(sql) && (letter(sql[i]) || sql[i] >= '0' && sql[i] <= '9' || sql[i] == '$') {
 				i++
+			}
+			if pg && c >= '0' && c <= '9' && i < len(sql) && (sql[i] == '\'' || sql[i] == '"') {
+				// PostgreSQL ends a number at its last digit, so 1E'…' would be a number
+				// and an escaped string.
+				return nil, invalid
 			}
 			tok.name = sql[j:i]
 			tok.word = strings.ToUpper(tok.name)

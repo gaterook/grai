@@ -99,6 +99,7 @@ func testSpannerDatabase(t *testing.T, address string, pg bool) {
 }
 func TestSpannerStreamAndRollback(t *testing.T) {
 	var rollback, deleted bool
+	var streamed []string
 	const name = "projects/sample-project/instances/grai-instance/databases/grai/sessions/one"
 	f := setup(t, "spanner", spannerConfig("http://localhost:9020"), func(r *http.Request) *http.Response {
 		if r.URL.Host != "127.0.0.1:9020" {
@@ -110,6 +111,9 @@ func TestSpannerStreamAndRollback(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, ":executeSql"):
 			return response(200, obj{"rows": [][]string{{"POSTGRESQL"}}})
 		case strings.HasSuffix(r.URL.Path, ":executeStreamingSql"):
+			var body obj
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			streamed = append(streamed, str(body["sql"]))
 			return response(200, []obj{
 				{"metadata": obj{"rowType": obj{"fields": []obj{{"name": "v", "type": obj{"code": "STRING"}}}}}, "values": []string{"ab"}, "chunkedValue": true},
 				{"values": []string{"cd", "e"}},
@@ -131,6 +135,44 @@ func TestSpannerStreamAndRollback(t *testing.T) {
 	result := f.run("query", obj{"sql": "SELECT $1", "parameters": []obj{{"name": "p1", "type": "STRING", "value": "abc"}}})
 	if first := array(result.Table.Rows[0])[0]; first != "abcd" || !deleted {
 		t.Fatal(first, deleted)
+	}
+	// This database is in the PostgreSQL dialect: '' doubles a quote, a backslash is an
+	// ordinary character, "…" is a name and # is an operator.
+	pgRead := "SELECT 'it''s' AS a, \"Col\" AS b, 1 # 3 AS x, E'a\\'b' AS e FROM t WHERE id = $1"
+	f.run("query", obj{"sql": pgRead, "parameters": []obj{{"name": "p1", "type": "STRING", "value": "abc"}}})
+	if streamed[len(streamed)-1] != pgRead {
+		t.Fatalf("expected the PostgreSQL read to run, got %q", streamed)
+	}
+	// GoogleSQL reads these as one SELECT, PostgreSQL does not: they are checked again
+	// once the dialect is known, and none of them runs.
+	for _, sql := range []string{
+		"SELECT '\\' AS a, 1 AS DELETE --'",
+		"SELECT \"a\\\" AS b, 1 AS DELETE --\"",
+		"SELECT $$'$$ AS a, 1 AS DELETE --'",
+		"SELECT U&\"d\\0061ta\" FROM t",
+		"SELECT 1 # 2 AS UPDATE",
+		"SELECT 1 AS n FROM t -- it's",
+		"SELECT 1 AS n FROM t /* it's */",
+		"SELECT 1E'x' AS a",
+	} {
+		before := len(streamed)
+		p := f.params("query", obj{"sql": sql})
+		if k := f.d.Classify(gpp.ClassifyParams{Connection: f.c, Call: gpp.ToolCall{Tool: p.Tool, Arguments: p.Arguments}}).Kind; k != gpp.ClassificationRead {
+			t.Fatalf("%q: expected GoogleSQL to read it as a read, got %s", sql, k)
+		}
+		f.reject("query", obj{"sql": sql})
+		if len(streamed) != before {
+			t.Fatalf("%q ran", sql)
+		}
+	}
+	// A column whose name only ends in ml_predict is not a prediction function.
+	if p := f.params("query", obj{"sql": "SELECT html_predict FROM t"}); f.d.Classify(gpp.ClassifyParams{Connection: f.c, Call: gpp.ToolCall{Tool: p.Tool, Arguments: p.Arguments}}).Kind != gpp.ClassificationRead {
+		t.Fatal("expected html_predict to be an ordinary column")
+	}
+	// A prediction function is refused however the statement hides it.
+	predict := "SELECT '\\' AS a, spanner.ml_predict_row('projects/x/locations/y/endpoints/z', '{}') AS b --'"
+	if p := f.params("query", obj{"sql": predict}); f.d.Classify(gpp.ClassifyParams{Connection: f.c, Call: gpp.ToolCall{Tool: p.Tool, Arguments: p.Arguments}}).Kind != gpp.ClassificationDeny {
+		t.Fatal("expected the prediction function to be refused")
 	}
 	p := f.approve(f.params("batch_dml", obj{"statements": []obj{{"sql": "DELETE FROM t"}}}))
 	if _, e := f.d.Execute(context.Background(), f.s, p); e == nil || !rollback {

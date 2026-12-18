@@ -22,6 +22,9 @@ var (
 	spRole     = regexp.MustCompile("^[A-Za-z][A-Za-z0-9_]{0,127}$")
 	spChild    = regexp.MustCompile("^[A-Za-z0-9._~-]+$")
 	spHistory  = regexp.MustCompile("(?i)(QUERY_STATS_|READ_STATS_TOP_|TXN_STATS_TOP_|LOCK_STATS_TOP_|OLDEST_ACTIVE_QUERIES|ACTIVE_QUERIES_SUMMARY|ACTIVE_PARTITIONED_DMLS)")
+	// Prediction functions send rows to a Vertex AI endpoint the statement names, so
+	// any mention of them is refused, in whatever way the statement is read.
+	spPredict = regexp.MustCompile("(?i)\\bml[._]predict")
 )
 
 type spanner struct {
@@ -107,54 +110,94 @@ func (s *spanner) validate(r *request) error {
 	return nil
 }
 func (s *spanner) validateSQL(args obj, op string) error {
-	sql := str(args["sql"])
-	t, e := scan(sql)
+	kind, ddl, e := checkSpannerSQL(str(args["sql"]), op, len(array(args["parameters"])), false)
 	if e != nil {
 		return e
 	}
-	kind := t.word(t.skip(0, "("))
 	s.kind = kind
+	if ddl {
+		s.ddl = true
+	}
+	return s.bind(obj{}, args["parameters"])
+}
+
+// checkSpannerSQL reads one statement in the GoogleSQL or the PostgreSQL dialect and
+// says what kind of statement it is.
+func checkSpannerSQL(sql, op string, parameters int, pg bool) (kind string, ddl bool, err error) {
+	read := scan
+	if pg {
+		read = scanPostgres
+	}
+	t, e := read(sql)
+	if e != nil {
+		return "", false, e
+	}
+	kind = t.word(t.skip(0, "("))
 	write := op == "execute" || op == "batch_dml"
 	switch kind {
 	case "SELECT", "WITH", "GRAPH", "VALUES", "TABLE", "FROM":
 		if write {
-			return denied
+			return "", false, denied
 		}
 	case "INSERT", "UPDATE", "DELETE":
 		if !write {
-			return denied
+			return "", false, denied
 		}
 	case "CREATE", "ALTER", "DROP", "RENAME", "ANALYZE":
-		if op != "execute" || len(array(args["parameters"])) != 0 {
-			return denied
+		if op != "execute" || parameters != 0 {
+			return "", false, denied
 		}
-		s.ddl = true
+		ddl = true
 		j := t.skip(1, "OR REPLACE IF NOT EXISTS")
 		switch t.word(j) {
 		case "ROLE", "DATABASE", "MODEL", "PLACEMENT", "LOCALITY":
-			return denied
+			return "", false, denied
 		}
 	default:
-		return denied
+		return "", false, denied
 	}
-	if spHistory.MatchString(sql) {
-		return denied
+	if spHistory.MatchString(sql) || spPredict.MatchString(sql) {
+		return "", false, denied
 	}
 	for i, tok := range t {
 		if tok.name != "" && t.word(i-1) != "." {
 			name := strings.ToUpper(t.name(i))
 			if strings.HasPrefix(name, "ML.PREDICT") || strings.HasPrefix(name, "SPANNER.ML_PREDICT") || strings.HasPrefix(name, "ML_PREDICT") {
-				return denied
+				return "", false, denied
 			}
 		}
 		if !write {
 			switch tok.word {
 			case "DELETE", "INSERT", "UPDATE", "CREATE", "ALTER", "DROP", "CALL", "EXECUTE", "GRANT", "REVOKE":
-				return denied
+				return "", false, denied
 			}
 		}
 	}
-	return s.bind(obj{}, args["parameters"])
+	return kind, ddl, nil
+}
+
+// recheckPostgres checks the statements again as PostgreSQL reads them. The
+// database's dialect is known only once a session is open, after the call was
+// classified, and nothing has run yet. Schema changes run without a session, only
+// after the person approved their exact text.
+func (s *spanner) recheckPostgres(r *request) error {
+	statements := []obj{r.args}
+	if r.op == "batch_dml" {
+		statements = nil
+		for _, v := range array(r.args["statements"]) {
+			statements = append(statements, object(v))
+		}
+	}
+	for _, st := range statements {
+		kind, ddl, e := checkSpannerSQL(str(st["sql"]), r.op, len(array(st["parameters"])), true)
+		if e != nil {
+			return e
+		}
+		if ddl != s.ddl || r.op != "batch_dml" && kind != s.kind {
+			return denied
+		}
+	}
+	return nil
 }
 func (s *spanner) bind(body obj, parameters any) error {
 	list := array(parameters)
@@ -269,6 +312,11 @@ func (s *spanner) run(r *request) (gpp.ToolResult, error) {
 	defer s.cleanup(r, "")
 	if e := s.dialect(r); e != nil {
 		return empty, e
+	}
+	if s.pg && (r.op == "query" || r.op == "explain" || r.op == "execute" || r.op == "batch_dml") {
+		if e := s.recheckPostgres(r); e != nil {
+			return empty, e
+		}
 	}
 	switch r.op {
 	case "list_tables":

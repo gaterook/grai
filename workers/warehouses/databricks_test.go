@@ -156,6 +156,24 @@ func TestDatabricks(t *testing.T) {
 	if !stopped.Load() || !started.Load() || !canceled.Load() {
 		t.Fatal("missing approved actions")
 	}
+	// A raw literal has no escapes, a "--" comment goes on after a backslash at the end
+	// of a line, a hint's contents are SQL and ${…} can become configuration values.
+	f.readsSeeAllSQL([]string{
+		"WITH a AS (SELECT r'\\' AS c) DELETE FROM main.sales.orders WHERE (true --'\n)",
+		"SELECT r'\\' AS a, x.* FROM system.query.history x --'",
+		"SELECT r'\\' AS a, secret('scope','key') AS s --'",
+		"SELECT r'\\' AS a, secret('scope','key') AS s",
+		"SELECT R\"\\\" AS a, http_request('https://example.com') AS s",
+		"SELECT 1 AS n -- note \\\n'\n, secret('a','b') AS s -- '",
+		"SELECT /*+ REPARTITION(http_request('https://example.com')) */ 1",
+		"SELECT /*+ COALESCE(java_method(a, b)) */ x FROM main.sales.t",
+		"SELECT '${spark.hadoop.fs.s3a.secret.key}' AS v",
+	}, []string{
+		"SELECT regexp_extract(x, r'(\\d+)-(\\w+)', 1) AS id FROM main.sales.t -- the order id",
+		"SELECT transform(items, i -> i.price * 2) AS doubled FROM main.sales.t /* prices */",
+		"SELECT r AS rnk, 'a''b' AS quoted, 'it\\'s' AS escaped FROM main.sales.t",
+		"SELECT r'C:\\' AS folder, R\"\\\" AS backslash FROM main.sales.t",
+	})
 	for _, sql := range []string{"SELECT secret('x','y')", "SELECT * FROM system.query.history", "SELECT * FROM bad.sales.x", "SELECT * FROM main.bad.x", "SELECT * FROM main.sales.t, bad.x.y", "SELECT :missing", "SELECT * FROM identifier('bad.x.y')", "SELECT * FROM read_files('s3://test')", "SELECT 1;DELETE FROM x", "SELECT * FROM parquet." + string(rune(96)) + "dbfs:/private" + string(rune(96))} {
 		f.reject("query", obj{"sql": sql})
 	}

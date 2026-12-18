@@ -71,6 +71,28 @@ func (f *fixture) json(op string, args obj) obj {
 	}
 	return out
 }
+func (f *fixture) kind(op string, args obj) gpp.ClassificationKind {
+	f.t.Helper()
+	p := f.params(op, args)
+	return f.d.Classify(gpp.ClassifyParams{Connection: f.c, Call: gpp.ToolCall{Tool: p.Tool, Arguments: p.Arguments}}).Kind
+}
+
+// readsSeeAllSQL checks that statements are read as the engine reads them: the
+// refused ones must not run as reads, and the accepted ones must stay reads.
+func (f *fixture) readsSeeAllSQL(refused, accepted []string) {
+	f.t.Helper()
+	for _, q := range refused {
+		if k := f.kind("query", obj{"sql": q}); k != gpp.ClassificationDeny {
+			f.t.Errorf("expected %q to be refused, got %s", q, k)
+		}
+		f.reject("query", obj{"sql": q})
+	}
+	for _, q := range accepted {
+		if k := f.kind("query", obj{"sql": q}); k != gpp.ClassificationRead {
+			f.t.Errorf("expected %q to be a read, got %s", q, k)
+		}
+	}
+}
 func (f *fixture) reject(op string, args obj) {
 	f.t.Helper()
 	if _, e := f.d.Execute(f.ctx, f.s, f.params(op, args)); e == nil {

@@ -121,9 +121,13 @@ func (s *snowflake) refs(st statement) error {
 		if t.word(1) != "TABLE" && t.word(1) != "VIEW" {
 			return denied
 		}
-		n, _ := t.name(2)
+		n, end := t.name(2)
 		if _, e := s.full(n); e != nil {
 			return e
+		}
+		// Nothing may follow the name but the kind of description.
+		if end != len(t) && !(end+3 == len(t) && t.word(end) == "TYPE" && t.word(end+1) == "=" && (t.word(end+2) == "COLUMNS" || t.word(end+2) == "STAGE")) {
+			return denied
 		}
 	}
 	sources := false

@@ -61,10 +61,25 @@ func (t tokens) afterGroup(i int) int {
 }
 func letter(c byte) bool { return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '_' }
 func digit(c byte) bool  { return c >= '0' && c <= '9' }
+
+// Engines and these checks could disagree about where a literal or a comment ends
+// around a quote or a backslash in a comment (Spark continues a "--" comment after a
+// backslash at the end of a line, and a quote in a comment is how such a disagreement
+// would hide SQL from the checks), so comments may hold neither.
+var (
+	quotedComment = worker.PublicError("Remove quotes and backslashes from SQL comments.")
+	flowOperator  = worker.PublicError("Use one statement without ->>: Snowflake runs the statement after it as part of the call.")
+	substitution  = worker.PublicError("Remove ${…} from the SQL: Spark can replace it with configuration values before it runs the statement.")
+	sparkHint     = worker.PublicError("Remove the /*+ … */ hint: Spark reads its contents as SQL.")
+)
+
 func scan(sql, dialect string) (tokens, error) {
 	var ts tokens
 	if len(sql) > 100000 {
 		return nil, invalid
+	}
+	if dialect == "databricks" && strings.Contains(sql, "${") {
+		return nil, substitution
 	}
 	done := false
 	depth := 0
@@ -75,15 +90,25 @@ func scan(sql, dialect string) (tokens, error) {
 			continue
 		}
 		if strings.HasPrefix(sql[i:], "--") || dialect == "snowflake" && strings.HasPrefix(sql[i:], "//") {
+			j := i
 			for i < len(sql) && sql[i] != '\n' && sql[i] != '\r' {
 				i++
+			}
+			if strings.ContainsAny(sql[j:i], "'\"`\\") {
+				return nil, quotedComment
 			}
 			continue
 		}
 		if strings.HasPrefix(sql[i:], "/*") {
+			if dialect == "databricks" && strings.HasPrefix(sql[i:], "/*+") {
+				return nil, sparkHint
+			}
 			j := strings.Index(sql[i+2:], "*/")
 			if j < 0 || strings.Contains(sql[i+2:i+2+j], "/*") {
 				return nil, invalid
+			}
+			if strings.ContainsAny(sql[i+2:i+2+j], "'\"`\\") {
+				return nil, quotedComment
 			}
 			i += 4 + j
 			continue
@@ -99,6 +124,14 @@ func scan(sql, dialect string) (tokens, error) {
 		tok := token{start: i, depth: depth}
 		i++
 		switch {
+		case dialect == "databricks" && (c == 'r' || c == 'R') && i < len(sql) && (sql[i] == '\'' || sql[i] == '"'):
+			// A raw literal such as r'\d+': it has no escapes and ends at the next quote
+			// of its kind.
+			j := strings.IndexByte(sql[i+1:], sql[i])
+			if j < 0 {
+				return nil, invalid
+			}
+			i += j + 2
 		case letter(c):
 			for i < len(sql) && (letter(sql[i]) || digit(sql[i]) || sql[i] == '$' && dialect != "trino") {
 				i++
@@ -166,6 +199,11 @@ func scan(sql, dialect string) (tokens, error) {
 	}
 	if depth != 0 || len(ts) == 0 {
 		return nil, invalid
+	}
+	for k := 0; k+2 < len(ts); k++ {
+		if ts[k].word == "-" && ts[k+1].word == ">" && ts[k+2].word == ">" {
+			return nil, flowOperator
+		}
 	}
 	return ts, nil
 }
@@ -260,7 +298,8 @@ func (r *request) parse(dialect string) error {
 	for k, v := range t {
 		if k != i && !st.write {
 			switch v.word {
-			case "UPDATE", "DELETE", "MERGE", "INSERT", "CREATE", "DROP", "TRUNCATE", "ALTER", "INTO", "EXECUTE", "GRANT", "REVOKE", "CALL", "COPY", "PUT", "UNLOAD", "REFRESH", "USE", "SET", "ANALYZE":
+			case "UPDATE", "DELETE", "MERGE", "INSERT", "CREATE", "DROP", "TRUNCATE", "ALTER", "INTO", "EXECUTE", "GRANT", "REVOKE", "CALL", "COPY", "PUT", "UNLOAD", "REFRESH", "USE", "SET", "ANALYZE",
+				"UNDROP", "REMOVE", "RM":
 				return denied
 			}
 		}
