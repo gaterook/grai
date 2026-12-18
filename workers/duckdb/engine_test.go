@@ -63,43 +63,46 @@ func TestTools(t *testing.T) {
 		t.Fatal(problem)
 	}
 	d.Close()
-	if test := probe(ctx, session, gpp.TestParams{Connection: conn}); !test.OK {
+	driver := Drivers()[conn.Type]
+	if test := driver.Test(ctx, session, gpp.TestParams{Connection: conn}); !test.OK {
 		t.Fatal(test.Error)
 	}
+	seen := map[string]bool{}
 	call := func(tool string, params obj) gpp.ToolResult {
 		t.Helper()
 		p := gpp.ExecuteParams{Connection: conn, Tool: tool, Arguments: raw(params)}
 		c := gpp.ToolCall{Tool: tool, Arguments: p.Arguments}
-		kind := classify(gpp.ClassifyParams{Connection: conn, Call: c})
-		if kind.Kind == gpp.ClassificationDeny {
+		kind := driver.Classify(gpp.ClassifyParams{Connection: conn, Call: c})
+		if kind.Kind == gpp.ClassificationDeny || (kind.Kind == gpp.ClassificationMutation) != (tool == execute) {
 			t.Fatalf("%s %+v", p.Arguments, kind)
 		}
 		if tool == execute {
-			if _, err := run(ctx, session, p); err == nil {
+			if _, err := driver.Execute(ctx, session, p); err == nil {
 				t.Fatal("allowed unapproved write")
 			}
 			p.Approved = true
-			p.ApprovedPayload = preview(gpp.DescribeActionParams{Connection: conn, Call: c}).Payload
+			p.ApprovedPayload = driver.Preview(gpp.DescribeActionParams{Connection: conn, Call: c}).Payload
 		}
-		result, err := run(ctx, session, p)
-		if err != nil {
-			t.Fatalf("%s %s: %v", tool, p.Arguments, err)
+		result, err := driver.Execute(ctx, session, p)
+		if err != nil || result.IsError {
+			t.Fatalf("%s %s: %v %+v", tool, p.Arguments, err, result.Content)
 		}
+		seen[tool] = true
 		return result
 	}
 	if got := call(execute, obj{"sql": "INSERT INTO events VALUES (1,'one'),(2,'two') RETURNING *"}); !strings.Contains(string(got.StructuredContent), "two") {
 		t.Fatal(string(got.StructuredContent))
 	}
-	if got := call(list, obj{}); len(got.Table.Rows) != 1 {
+	if got := call(list, obj{}); got.Table == nil || len(got.Table.Rows) != 1 || got.Table.Rows[0].([]any)[1] != "events" {
 		t.Fatal(got)
 	}
 	if got := call(describe, obj{"table": "events"}); !strings.Contains(string(got.StructuredContent), `"primaryKey":["id"]`) {
 		t.Fatal(string(got.StructuredContent))
 	}
-	if got := call(query, obj{"sql": "WITH e AS (SELECT * FROM events) SELECT * FROM e ORDER BY id", "limit": 1}); !got.Truncated || len(got.Table.Rows) != 1 {
+	if got := call(query, obj{"sql": "WITH e AS (SELECT * FROM events) SELECT * FROM e ORDER BY id", "limit": 1}); !got.Truncated || got.Table == nil || len(got.Table.Rows) != 1 || got.Table.Rows[0].([]any)[1] != "one" {
 		t.Fatal(got)
 	}
-	if got := call(query, obj{"sql": "SELECT * FROM read_csv('" + csv + "')"}); len(got.Table.Rows) != 1 {
+	if got := call(query, obj{"sql": "SELECT * FROM read_csv('" + csv + "')"}); got.Table == nil || len(got.Table.Rows) != 1 || got.Table.Rows[0].([]any)[0] != "apple" {
 		t.Fatal(got)
 	}
 	call(execute, obj{"sql": "CREATE INDEX names ON events(body)"})
@@ -107,6 +110,11 @@ func TestTools(t *testing.T) {
 	call(execute, obj{"sql": "DELETE FROM events WHERE id=2"})
 	if got := call(query, obj{"sql": "SELECT body FROM events"}); len(got.Table.Rows) != 1 || got.Table.Rows[0].([]any)[0] != "changed" {
 		t.Fatal(got)
+	}
+	for _, tool := range driver.Tools {
+		if !seen[tool] {
+			t.Errorf("missing successful execution for %s", tool)
+		}
 	}
 	for _, stmt := range []string{"DROP TABLE events", "SELECT 1; DROP TABLE events", "WITH a AS (DELETE FROM events RETURNING *) SELECT * FROM a", "SELECT * FROM read_csv('/etc/passwd')", "SELECT * FROM query('select 1')", "COPY events TO 'x.csv'", "ATTACH 'another.db'"} {
 		if _, err := build(conn, query, raw(obj{"sql": stmt}), true); err == nil {
