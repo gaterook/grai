@@ -346,3 +346,26 @@ func TestAzureMetadata(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestARMReadOnlyPostAndPolicyGlobs(t *testing.T) {
+	d := Drivers()["azure"]
+	for _, tc := range []struct {
+		path    string
+		allowed bool
+	}{
+		{"/subscriptions/" + sub + "/providers/Microsoft.Insights/metrics", true},
+		{"/subscriptions/" + sub + "/resourceGroups/Microsoft.Insights/metrics", false},
+		{vm + "/providers/Microsoft.CostManagement/forecast", true},
+		{root + "Microsoft.Compute/virtualMachines/Microsoft.CostManagement/query", false},
+	} {
+		call := gpp.ToolCall{Tool: "azure_api_read", Arguments: raw(obj{"method": "POST", "path": tc.path, "apiVersion": "2024-01-01"})}
+		kind := d.Classify(gpp.ClassifyParams{Call: call, Connection: cfg}).Kind
+		if (kind == gpp.ClassificationRead) != tc.allowed {
+			t.Fatalf("classified %s as %s", tc.path, kind)
+		}
+	}
+	p := policy{Resources: []string{root + "Microsoft.Compute/virtualMachines/on?"}, Regions: []string{"E?st*"}}
+	if p.check(parseID(vm+"/extensions/foo")) != "" || p.check(parseID(vm+"x")) == "" || !p.region("East US") || p.region("West US") {
+		t.Fatal("Azure scope masks")
+	}
+}

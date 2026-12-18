@@ -65,7 +65,14 @@ func (a *action) parseARM() string {
 		return "azure_secret_action"
 	}
 	last := parts[n-1]
-	read := a.method == "GET" || a.method == "POST" && (last == "checknameavailability" || parts[n-2] == "microsoft.costmanagement" && oneOf(last, "query", "forecast") || n == 5 && parts[3] == "microsoft.insights" && last == "metrics")
+	provider := ""
+	if len(a.path.ns) > 0 {
+		provider = a.path.ns[len(a.path.ns)-1]
+	}
+	// A resource name alone must not turn a POST into a read-only provider operation.
+	cost := provider == "microsoft.costmanagement" && parts[n-2] == provider && oneOf(last, "query", "forecast")
+	metrics := provider == "microsoft.insights" && n == 5 && a.path.group == "" && last == "metrics"
+	read := a.method == "GET" || a.method == "POST" && (last == "checknameavailability" || cost || metrics)
 	if read && a.mutable {
 		return "is_a_read"
 	}

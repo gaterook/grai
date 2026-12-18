@@ -257,7 +257,7 @@ func matches(mask, text string) bool {
 	if strings.HasPrefix(mask, "\x00") || mask == "" {
 		return false
 	}
-	expr := strings.ReplaceAll(regexp.QuoteMeta(strings.ToLower(mask)), `\*`, ".*")
+	expr := strings.NewReplacer(`\*`, ".*", `\?`, ".").Replace(regexp.QuoteMeta(strings.ToLower(mask)))
 	ok, _ := regexp.MatchString("^"+expr+"$", strings.ToLower(text))
 	return ok
 }
@@ -269,7 +269,11 @@ func (p policy) region(location string) bool {
 		return false
 	}
 	for _, m := range p.Regions {
-		if matches(strings.ReplaceAll(m, " ", ""), strings.ReplaceAll(location, " ", "")) {
+		region, pattern := strings.ReplaceAll(location, " ", ""), strings.ReplaceAll(m, " ", "")
+		if strings.HasPrefix(pattern, "\x00") {
+			continue
+		}
+		if strings.EqualFold(pattern, region) || strings.Contains(pattern, "*") && matches(pattern, region) {
 			return true
 		}
 	}
