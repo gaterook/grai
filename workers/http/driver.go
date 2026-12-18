@@ -18,7 +18,7 @@ import (
 var names = []string{get, request, graph, mutation, schema}
 
 func Drivers() map[string]worker.Driver {
-	return map[string]worker.Driver{"http": {Tools: names, Masked: true, Classify: classify, Prepare: prepare, Preview: preview, Execute: execute, Test: test, Health: health, Supports: supports, Describe: describe, Suggest: suggest}}
+	return map[string]worker.Driver{"http": {Tools: names, TemplateCompile: templateCompile, TemplatePreview: templatePreview, Masked: true, Classify: classify, Prepare: prepare, Preview: preview, Execute: execute, Test: test, Health: health, Supports: supports, Describe: describe, Suggest: suggest}}
 }
 func supports(p gpp.SupportsToolParams) gpp.SupportsToolResult {
 	var cfg settings
@@ -53,15 +53,34 @@ func classify(v gpp.ClassifyParams) gpp.Classification {
 }
 func (p *plan) binding(c gpp.ConnectionConfig) json.RawMessage {
 	b := raw([]any{c.ID, c.Version, digest(c.Config), p.tool, p.args, p.method, p.target.String(), p.headers, p.contentType, digest(p.body)})
-	return raw(object{"sha256": digest(b), "requiresHumanApproval": p.mandatory})
+	payload := object{"sha256": digest(b), "requiresHumanApproval": p.mandatory}
+	if t := p.template; t != nil {
+		payload["operation"] = object{"template": t.id, "version": t.version, "opKey": t.OpKey}
+		payload["bindingSHA256"] = digest(raw([]any{t.tool, t.operation}))
+	}
+	return raw(payload)
 }
 func (p *plan) preview(c gpp.ConnectionConfig) gpp.ActionPreview {
-	text := p.method + " " + p.target.String() + "\n"
+	text := p.method + " " + p.target.String()
+	if p.contentType != "" {
+		text += "\nContent-Type: " + p.contentType
+	}
 	for _, k := range slices.Sorted(maps.Keys(p.headers)) {
-		text += k + ": " + p.headers.Get(k) + "\n"
+		text += "\n" + k + ": " + p.headers.Get(k)
+	}
+	switch p.Auth.Type {
+	case "bearer", "basic", "oauthClient", "sigv4":
+		text += "\nAuthorization: ‹masked›"
+	case "apiKeyHeader":
+		text += "\n" + p.Auth.HeaderName + ": ‹masked›"
+	}
+	for _, h := range p.SecretHeaders {
+		if len(h.Methods) == 0 || slices.ContainsFunc(h.Methods, func(m string) bool { return strings.EqualFold(p.method, m) }) {
+			text += "\n" + h.Name + ": ‹masked›"
+		}
 	}
 	if p.contentType != "" {
-		text += "Content-Type: " + p.contentType + "\n\n"
+		text += "\n\n"
 	}
 	if p.args["base64"] != nil || p.args["multipart"] != nil {
 		text += fmt.Sprintf("%d bytes, SHA-256 %s\n%s", len(p.body), digest(p.body), raw(p.args))
@@ -72,6 +91,13 @@ func (p *plan) preview(c gpp.ConnectionConfig) gpp.ActionPreview {
 	a.Fields = []gpp.ActionField{{Label: "Authentication", Value: p.Auth.Type}}
 	if p.operation != "" {
 		a.Fields = append(a.Fields, gpp.ActionField{Label: "GraphQL", Value: p.operation + " " + p.name})
+	}
+	if t := p.template; t != nil {
+		op := fallback(t.OperationID, t.OpKey)
+		label := fmt.Sprintf("%s · %s (template v%d)", op, t.Template, t.version)
+		a.Fields = append([]gpp.ActionField{{Label: "Operation", Value: label}}, a.Fields...)
+		a.AuditFacets["template"] = fmt.Sprintf("%s@v%d", t.Template, t.version)
+		a.AuditFacets["http.operation"] = t.OpKey
 	}
 	if p.change {
 		a.Warnings = []string{"This request can change data. It will not be retried."}
@@ -103,6 +129,7 @@ func execute(ctx context.Context, s worker.Session, v gpp.ExecuteParams) (gpp.To
 		return result, e
 	}
 	if p.change || v.Approved {
+		p.follow = false
 		var payload object
 		if !v.Approved || p.mandatory && v.ApprovalID == "" || json.Unmarshal(v.ApprovedPayload, &payload) != nil || !bytes.Equal(raw(payload), p.binding(v.Connection)) {
 			return result, blocked
@@ -129,7 +156,7 @@ func (p *plan) send(ctx context.Context, s worker.Session, c gpp.ConnectionConfi
 		if e != nil {
 			return result, worker.PublicError("HTTP exchange failed. Verify the destination before retrying a change.")
 		}
-		if p.follow && hops < 5 && slices.Contains([]int{301, 302, 303, 307, 308}, res.StatusCode) {
+		if p.follow && hops < 3 && slices.Contains([]int{301, 302, 303, 307, 308}, res.StatusCode) {
 			loc, e := parse(res.Header.Get("Location"))
 			if e == nil && res.Header.Get("Location") != "" {
 				target := p.target.ResolveReference(loc)
@@ -189,13 +216,11 @@ func describe(_ context.Context, _ worker.Session, v gpp.DescribeConnectionParam
 }
 func suggest(ctx context.Context, s worker.Session, v gpp.SuggestParams) gpp.Suggestions {
 	var cfg settings
-	json.Unmarshal(v.Connection.Config, &cfg)
-	local := localSuggestions(v.Connection, cfg)
-	if v.Scope == gpp.SuggestScopeService {
-		t := test(ctx, s, gpp.TestParams{Connection: v.Connection})
-		if !t.OK {
-			local.Notes = append(local.Notes, "Check the test path and authentication.")
-		}
+	if json.Unmarshal(v.Connection.Config, &cfg) != nil {
+		return gpp.Suggestions{}
 	}
-	return local
+	if v.Scope == gpp.SuggestScopeService {
+		return serviceSuggestions(ctx, s, v, cfg)
+	}
+	return localSuggestions(v.Connection, cfg)
 }

@@ -44,6 +44,7 @@ type settings struct {
 	}
 }
 type plan struct {
+	template *templatePlan
 	settings
 	tool, method, path, operation, name, contentType string
 	target, base                                     *url.URL
@@ -165,7 +166,7 @@ func (p *plan) route(c gpp.ConnectionConfig, policy *gpp.PolicyView) error {
 	if !match(p.AllowedPaths, p.path, routed, false) {
 		return blocked
 	}
-	p.follow = p.tool == get && p.Advanced.FollowRedirects == "same-origin"
+	p.follow = (p.tool == get || p.template != nil && p.template.readMethod() && p.template.Nature == "read") && p.Advanced.FollowRedirects == "same-origin"
 	if policy != nil {
 		var section struct{ AllowedBaseURLs []string }
 		if json.Unmarshal(policy.Section, &section) != nil || !allowed(section.AllowedBaseURLs, u) || p.follow && !allowed(section.AllowedBaseURLs, p.base) {
@@ -206,7 +207,7 @@ func (p *plan) route(c gpp.ConnectionConfig, policy *gpp.PolicyView) error {
 	for k, v := range q {
 		n += len(v)
 		lower := strings.ToLower(k)
-		if k == "" || n > 50 || p.Auth.Type == "apiKeyQuery" && strings.EqualFold(k, p.Auth.QueryName) || p.Auth.Type == "sigv4" && strings.HasPrefix(lower, "x-amz-") {
+		if k == "" || len(k) > 256 || strings.IndexFunc(k, func(r rune) bool { return r < 32 || r == 127 }) >= 0 || n > 50 || p.Auth.Type == "apiKeyQuery" && strings.EqualFold(k, p.Auth.QueryName) || p.Auth.Type == "sigv4" && strings.HasPrefix(lower, "x-amz-") {
 			return blocked
 		}
 		if p.tool == get && slices.Contains([]string{"query", "operationname", "variables", "extensions"}, lower) && match(p.GraphqlPaths, p.path, routed, true) {
@@ -219,6 +220,10 @@ func (p *plan) route(c gpp.ConnectionConfig, policy *gpp.PolicyView) error {
 	u.RawQuery = q.Encode()
 	if e = p.payload(); e != nil {
 		return e
+	}
+	if p.template != nil {
+		p.change = p.template.Nature != "read"
+		mutating = mutating && p.template.readMethod()
 	}
 	if mutating {
 		if p.tool == get {
@@ -235,7 +240,7 @@ func makePlan(c gpp.ConnectionConfig, call gpp.ToolCall, policy *gpp.PolicyView)
 	p.Auth.QueryName = "api_key"
 	dec := json.NewDecoder(bytes.NewReader(call.Arguments))
 	dec.UseNumber()
-	if call.Template != nil || !slices.Contains(names, call.Tool) || json.Unmarshal(c.Config, &p.settings) != nil || !json.Valid(call.Arguments) || dec.Decode(&p.args) != nil {
+	if call.Template == nil && !slices.Contains(names, call.Tool) || json.Unmarshal(c.Config, &p.settings) != nil || !json.Valid(call.Arguments) || dec.Decode(&p.args) != nil || p.args == nil {
 		return nil, invalid
 	}
 	if p.AllowedPaths == nil {
@@ -245,6 +250,11 @@ func makePlan(c gpp.ConnectionConfig, call gpp.ToolCall, policy *gpp.PolicyView)
 			return nil, invalid
 		}
 		p.AllowedPaths = []string{"/**"}
+	}
+	if call.Template != nil {
+		if e := p.bindTemplate(call.Template, c.Env); e != nil {
+			return nil, e
+		}
 	}
 	if e := p.validateHeaders(); e != nil {
 		return nil, e

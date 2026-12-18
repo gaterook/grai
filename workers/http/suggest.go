@@ -42,8 +42,8 @@ func localSuggestions(c gpp.ConnectionConfig, cfg settings) gpp.Suggestions {
 		}
 		fields[key] = f
 	}
-	set("/auth/headerName", "", "Common headers", headers)
-	set("/auth/queryName", "", "Common parameters", queries)
+	set("/auth/headerName", "", "common API key headers", headers)
+	set("/auth/queryName", "", "common API key parameters", queries)
 	for i, b := range cfg.BaseURLs {
 		if !strings.Contains(b, "://") {
 			b = "https://" + b
@@ -70,12 +70,17 @@ func localSuggestions(c gpp.ConnectionConfig, cfg settings) gpp.Suggestions {
 			if !ok {
 				continue
 			}
-			if v.method != "" && !slices.Contains(c.SecretFields, "/auth/token") {
-				set("/auth/type", v.method, v.name, nil)
+			source := "what the " + v.name + " API expects"
+			if v.method != "" {
+				if !slices.Contains(c.SecretFields, "/auth/token") {
+					set("/auth/type", v.method, source, nil)
+				} else if v.method != cfg.Auth.Type {
+					notes = append(notes, "Check Authentication. The "+v.name+" API expects "+v.method+".")
+				}
 			}
 			for key, value := range map[string]string{"headerName": v.header, "queryName": v.query, "username": v.user} {
 				if value != "" {
-					set("/auth/"+key, value, v.name, []string{value})
+					set("/auth/"+key, value, source, []string{value})
 				}
 			}
 			if v.note != "" {

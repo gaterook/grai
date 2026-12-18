@@ -8,6 +8,7 @@ require (
 	github.com/aws/aws-sdk-go-v2 v1.51.1
 	github.com/gaterook/grai v0.0.0
 	github.com/vektah/gqlparser/v2 v2.5.67
+	go.yaml.in/yaml/v3 v3.0.6
 )
 
 require (
