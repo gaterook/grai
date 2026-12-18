@@ -155,12 +155,16 @@ func lockExclusive(ctx context.Context, f *os.File) error {
 
 // Prefetch stores verified compressed bytes without activating a worker.
 func Prefetch(ctx context.Context, home, baseURL string, a Asset) error {
+	return (Sources{BaseURL: baseURL}).prefetch(ctx, home, a)
+}
+
+func (s Sources) prefetch(ctx context.Context, home string, a Asset) error {
 	return WithAssetLock(ctx, home, a, func() error {
-		return prefetchLocked(ctx, home, baseURL, a)
+		return s.prefetchLocked(ctx, home, a)
 	})
 }
 
-func prefetchLocked(ctx context.Context, home, baseURL string, a Asset) error {
+func (s Sources) prefetchLocked(ctx context.Context, home string, a Asset) error {
 	path := ArchivePath(home, a)
 	if path == "" || a.Size < 0 || a.Size > maxArchiveBytes || (a.Size == 0 && a.RawSHA256 != "") {
 		return fmt.Errorf("packages: invalid archive metadata for %q", a.ID)
@@ -171,7 +175,7 @@ func prefetchLocked(ctx context.Context, home, baseURL string, a Asset) error {
 	if ok, err := verified(ctx, path, a.SHA256, a.Size); ok || err != nil {
 		return err
 	}
-	if err := download(ctx, baseURL, a, path); err != nil {
+	if err := s.fetch(ctx, a, path); err != nil {
 		return fmt.Errorf("packages: fetch %s: %w", a.ID, err)
 	}
 	return nil
@@ -180,6 +184,10 @@ func prefetchLocked(ctx context.Context, home, baseURL string, a Asset) error {
 // Activate reuses a validated local executable or JAR, or publishes it from
 // its verified archive. Neither step needs the mirror on a warm cache hit.
 func Activate(ctx context.Context, home, baseURL string, a Asset) (string, error) {
+	return (Sources{BaseURL: baseURL}).activate(ctx, home, a)
+}
+
+func (s Sources) activate(ctx context.Context, home string, a Asset) (string, error) {
 	target := ActivePath(home, a)
 	if target == "" || a.RawSize <= 0 || a.RawSize > maxPayloadBytes ||
 		a.Size <= 0 || a.Size > maxArchiveBytes || ArchivePath(home, a) == "" ||
@@ -196,7 +204,7 @@ func Activate(ctx context.Context, home, baseURL string, a Asset) (string, error
 		if ok, err := verified(ctx, target, a.RawSHA256, a.RawSize); ok || err != nil {
 			return err
 		}
-		if err := prefetchLocked(ctx, home, baseURL, a); err != nil {
+		if err := s.prefetchLocked(ctx, home, a); err != nil {
 			return err
 		}
 		f, err := os.Open(ArchivePath(home, a))

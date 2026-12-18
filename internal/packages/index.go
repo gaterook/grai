@@ -60,6 +60,10 @@ var Release = sync.OnceValue(func() Index {
 type Sources struct {
 	BaseURL  string
 	JavaBase string
+
+	// Only builds without an installer or mirror may look beside the CLI.
+	// A source file must never be able to supply a filesystem path.
+	executableDir string
 }
 
 func sourceFile(home, version string) string {
@@ -90,7 +94,8 @@ func (s Sources) Save(home, version string) error {
 
 func LoadSources(home, version string) Sources {
 	var s Sources
-	if b, err := os.ReadFile(sourceFile(home, version)); err == nil {
+	b, err := os.ReadFile(sourceFile(home, version))
+	if err == nil {
 		_ = json.Unmarshal(b, &s)
 	}
 	if v := os.Getenv("GRAI_BASE_URL"); v != "" {
@@ -103,6 +108,9 @@ func LoadSources(home, version string) Sources {
 		repo := os.Getenv("GRAI_REPO")
 		if repo == "" {
 			repo = "gaterook/grai"
+			if os.IsNotExist(err) {
+				s.executableDir = executableDir()
+			}
 		}
 		s.BaseURL = fmt.Sprintf("https://github.com/%s/releases/download/v%s", repo, strings.TrimPrefix(version, "v"))
 	}

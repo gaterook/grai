@@ -96,7 +96,7 @@ func (idx Index) Prime(ctx context.Context, home, kind string, log io.Writer) er
 					record(a.ID, PrefetchJava(ctx, home, s.JavaBase))
 					continue
 				}
-				record(a.ID, Prefetch(ctx, home, s.BaseURL, a))
+				record(a.ID, s.prefetch(ctx, home, a))
 			}
 		})
 	}
@@ -117,7 +117,7 @@ func (idx Index) Prepare(ctx context.Context, home, kind string) error {
 
 func (idx Index) PrepareAsset(ctx context.Context, home string, a Asset, haveJava bool) error {
 	s := LoadSources(home, idx.Version)
-	if _, err := Activate(ctx, home, s.BaseURL, a); err != nil {
+	if _, err := s.activate(ctx, home, a); err != nil {
 		return fmt.Errorf("%s: %w", a.ID, err)
 	}
 	if a.Platform != "" {
@@ -127,7 +127,7 @@ func (idx Index) PrepareAsset(ctx context.Context, home string, a Asset, haveJav
 	if !ok {
 		return errors.New("no JVM host in package index")
 	}
-	if _, err := Activate(ctx, home, s.BaseURL, host); err != nil {
+	if _, err := s.activate(ctx, home, host); err != nil {
 		return fmt.Errorf("plugin-host: %w", err)
 	}
 	if haveJava {
