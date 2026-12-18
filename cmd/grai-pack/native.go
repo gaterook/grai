@@ -31,7 +31,9 @@ func groupFor(kind string) (nativeGroup, error) {
 		return nativeGroup{kind, "logs"}, nil
 	case "algolia", "typesense", "meilisearch", "azure-ai-search":
 		return nativeGroup{kind, "search"}, nil
-	case "redis", "neo4j", "cassandra", "mongodb", "duckdb", "clickhouse":
+	case "snowflake", "trino", "databricks":
+		return nativeGroup{kind, "warehouses"}, nil
+	case "influxdb", "redis", "neo4j", "cassandra", "mongodb", "duckdb", "clickhouse":
 		return nativeGroup{kind, kind}, nil
 	case "firebase-rtdb":
 		return nativeGroup{kind, "firebase"}, nil

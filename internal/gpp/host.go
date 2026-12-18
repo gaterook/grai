@@ -927,13 +927,14 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec) (*HostProces
 			cmd.Env = append(cmd.Env, key+"="+home)
 		}
 	}
-	if spec.Native && (spec.ID == "go-opensearch" || spec.ID == "go-logs" || spec.ID == "go-cloudwatch" || spec.ID == "go-gcp-logging" || spec.ID == "go-azure-monitor" || spec.ID == "go-azure-ai-search") {
+	google := spec.ID == "go-gcp" || spec.ID == "go-firestore" || spec.ID == "go-spanner" || spec.ID == "go-bigquery" || spec.ID == "go-gcp-logging" || spec.ID == "go-logs"
+	if spec.Native && (google || spec.ID == "go-opensearch" || spec.ID == "go-cloudwatch" || spec.ID == "go-azure-monitor" || spec.ID == "go-azure-ai-search") {
 		if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
 			cmd.Env = append(cmd.Env, "GRAI_WORKER_USER_HOME="+home)
 		}
 	}
-	if spec.Native && spec.ID == "go-firebase-rtdb" {
-		// Pass only the ADC filename to the verified Firebase worker. Do not
+	if spec.Native && (google || spec.ID == "go-firebase-rtdb") {
+		// Pass only the ADC filename to verified Google workers. Do not
 		// forward the parent environment or any credential contents.
 		name := os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")
 		if name == "" {
