@@ -361,3 +361,32 @@ func TestKVUnchanged(t *testing.T) {
 		}
 	}
 }
+
+func TestEndpointZoneDescriptions(t *testing.T) {
+	f := setup(t, nil)
+	var defs []gpp.ToolDefinition
+	for _, tool := range f.d.Tools {
+		defs = append(defs, gpp.ToolDefinition{Name: tool, Description: "Read.", InputSchema: raw(obj{"zone": obj{}})})
+	}
+	cfgs := []gpp.ConnectionConfig{
+		{Name: "prod", Config: raw(obj{"accountId": account, "zones": []string{"Z.example.", "a.example", "z.EXAMPLE"}})},
+		{Name: "bad", Config: raw(obj{"accountId": account, "zones": []string{"example.com", "invalid"}})},
+		{Name: "empty", Config: raw(obj{"zones": []string{"example.com"}})},
+		{Name: "dev", Config: raw(obj{"accountId": zone})},
+	}
+	out, e := f.d.EndpointTools(gpp.ToolsParams{Endpoint: gpp.EndpointView{Connections: cfgs}}, defs)
+	if e != nil || len(out) != 21 || cfgs[0].Name != "prod" {
+		t.Fatal(e, out)
+	}
+	suffix := " Zones: dev: every zone of account " + zone + " that the token can see; prod: z.example, a.example."
+	for i, def := range out {
+		want := "Read."
+		switch def.Name {
+		case "cloudflare_zones", "cloudflare_dns_records", "cloudflare_dns_change", "cloudflare_cache_purge", "cloudflare_analytics", "cloudflare_logpush_jobs", "cloudflare_zone_security":
+			want += suffix
+		}
+		if def.Description != want || defs[i].Description != "Read." {
+			t.Fatalf("%s description: %q", def.Name, def.Description)
+		}
+	}
+}

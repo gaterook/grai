@@ -188,29 +188,34 @@ func describe(ctx context.Context, s worker.Session, p gpp.DescribeConnectionPar
 	}
 	return gpp.DescribeConnectionResult{Value: raw(info)}, nil
 }
+
 func endpointTools(p gpp.ToolsParams, defs []gpp.ToolDefinition) ([]gpp.ToolDefinition, error) {
-	out := slices.Clone(defs)
-	var names []string
-	for _, cfg := range p.Endpoint.Connections {
+	cfgs := slices.Clone(p.Endpoint.Connections)
+	sort.SliceStable(cfgs, func(i, j int) bool { return cfgs[i].Name < cfgs[j].Name })
+	var lines []string
+	for _, cfg := range cfgs {
 		if cfg.Type != "" && cfg.Type != "cloudflare" {
 			continue
 		}
-		var conf obj
-		if decode(cfg.Config, &conf) != nil {
+		c, e := open(context.Background(), worker.Session{}, cfg, gpp.Limits{}, "", nil)
+		if e != nil || c.account == "" {
 			continue
 		}
-		for _, name := range array(conf["zones"]) {
-			if n := norm(str(name)); domainName.MatchString(n) && !slices.Contains(names, n) {
-				names = append(names, n)
-			}
+		zones := strings.Join(c.zones, ", ")
+		if len(c.zones) == 0 {
+			zones = "every zone of account " + c.account + " that the token can see"
 		}
+		lines = append(lines, cfg.Name+": "+zones)
 	}
-	if len(names) > 0 {
-		sort.Strings(names)
-		for i := range out {
-			if strings.Contains(string(out[i].InputSchema), "\"zone\"") {
-				out[i].Description += " Configured zones include " + strings.Join(names, ", ") + "."
-			}
+	if len(lines) == 0 {
+		return defs, nil
+	}
+	suffix := " Zones: " + strings.Join(lines, "; ") + "."
+	out := slices.Clone(defs)
+	for i := range out {
+		switch out[i].Name {
+		case "cloudflare_zones", "cloudflare_dns_records", "cloudflare_dns_change", "cloudflare_cache_purge", "cloudflare_analytics", "cloudflare_logpush_jobs", "cloudflare_zone_security":
+			out[i].Description += suffix
 		}
 	}
 	return out, nil

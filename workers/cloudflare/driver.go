@@ -221,7 +221,9 @@ func open(ctx context.Context, s worker.Session, cfg gpp.ConnectionConfig, l gpp
 		if len(name) > 253 || !domainName.MatchString(name) {
 			return nil, invalid
 		}
-		c.zones = append(c.zones, name)
+		if !slices.Contains(c.zones, name) {
+			c.zones = append(c.zones, name)
+		}
 	}
 	if tool == "" {
 		return c, nil
