@@ -340,6 +340,12 @@ func (c *call) send(r request, write bool) (any, error) {
 	maxBytes := 16 << 20
 	if write {
 		c.writeCredential = h.Get("X-TYPESENSE-API-KEY")
+		if c.writeCredential == "" {
+			c.writeCredential = h.Get("api-key")
+		}
+		if c.writeCredential == "" {
+			c.writeCredential = strings.TrimPrefix(h.Get("Authorization"), "Bearer ")
+		}
 		maxBytes = 1 << 20
 		req.GetBody = nil
 		if req.Body == nil {

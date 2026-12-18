@@ -30,6 +30,9 @@ func TestAzure(t *testing.T) {
 		case "POST /indexes/demo/docs/search":
 			return 200, `{"@odata.count":3,"@search.facets":{"tags":[{"value":"hello","count":2}]},"value":[{"code":"x","@search.score":0.5,"@search.rerankerScore":2}]}`
 		case "POST /indexes/demo/docs/index":
+			if len(arr(b["value"])) == 2 {
+				return 207, `{"value":[{"status":true,"key":"x"},{"status":false,"key":"y","statusCode":400,"errorMessage":"bad field"}]}`
+			}
 			return 200, `{"value":[{"status":true,"key":"x"}]}`
 		case "PUT /indexes/demo", "POST /indexes":
 			return 200, "{}"
@@ -69,6 +72,7 @@ func TestAzure(t *testing.T) {
 	f.run(get, `{"index":"demo","ids":["x","y"]}`, `"missing":["y"]`)
 	f.run(index, `{"index":"demo","mode":"merge","documents":[{"code":"x","@search.action":"delete","title":"hi"}]}`, `"indexed":1`)
 	f.requestHas(`"@search.action":"mergeOrUpload"`)
+	f.run(index, `{"index":"demo","documents":[{"code":"x"},{"code":"y"}]}`, `"indexed":1`, `"error":"bad field"`, `"status":400`)
 	f.run(remove, `{"index":"demo","ids":["x"]}`, `"deleted":1`)
 	f.requestHas(`"@search.action":"delete"`)
 	f.run(create, `{"index":"other","fields":[{"type":"number","name":"price"}]}`, `"key":"id"`, `"created":true`)
@@ -141,5 +145,18 @@ func TestAzureQueryKey(t *testing.T) {
 	f.run(get, `{"index":"demo","ids":["x","missing"]}`, `"missing":["missing"]`, `"code":"x"`)
 	if r := f.Test(t.Context(), f.session, gpp.TestParams{Connection: f.conn}); !r.OK || r.Permissions.Level != "READ" {
 		t.Fatal(r)
+	}
+}
+
+func TestAzureBatchResultSafety(t *testing.T) {
+	c := &call{tool: remove, writeCredential: "secret", ids: []any{"a", "b"}}
+	result := object{"value": []any{object{"status": true, "key": "a"}, object{"status": false, "key": "b", "errorMessage": "bad secret"}}}
+	out, err := azureChanged(c, result)
+	if err != nil || !strings.Contains(string(raw(out)), "bad [redacted]") {
+		t.Fatalf("%v %v", out, err)
+	}
+	result["value"] = arr(result["value"])[:1]
+	if _, err := azureChanged(c, result); err == nil {
+		t.Fatal("accepted incomplete batch result")
 	}
 }

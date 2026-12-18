@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/workers/internal/store"
 )
 
 const azureVersion = "2025-09-01"
@@ -473,11 +474,15 @@ func azureChanged(c *call, v any) (object, error) {
 	case index, remove:
 		ok := 0
 		var failures rows
-		for _, item := range arr(obj(v)["value"]) {
+		items := arr(obj(v)["value"])
+		if len(items) != len(c.ids)+len(c.docs) {
+			return nil, errors.New("Incomplete Azure AI Search results. Check documents before retrying.")
+		}
+		for _, item := range items {
 			if flag(obj(item)["status"]) {
 				ok++
 			} else {
-				failures = append(failures, object{"id": obj(item)["key"], "status": obj(item)["statusCode"], "error": "Azure AI Search rejected this document."})
+				failures = append(failures, object{"id": obj(item)["key"], "status": obj(item)["statusCode"], "error": store.BatchError(str(obj(item)["errorMessage"]), c.writeCredential, "Azure AI Search rejected this document.")})
 			}
 		}
 		if ok == 0 {
