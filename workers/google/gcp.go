@@ -1,7 +1,6 @@
 package google
 
 import (
-	"context"
 	"fmt"
 	"regexp"
 	"slices"
@@ -10,6 +9,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/workers/internal/gcpauth"
 	"github.com/gaterook/grai/workers/logs"
 )
 
@@ -404,9 +404,14 @@ func (c *cloud) describe(r *request, name string) obj {
 		"inventory": "gcp_describe searches Cloud Asset. Use the returned full name for a live read when supported.",
 		"api":       "Use Discovery method names with gcp_api_read or gcp_api_change. Invocation and conditional object changes have dedicated tools."}
 }
+
+// cloudTools specializes only the endpoint's public GCP definitions. The two
+// log tools must stay identical across providers sharing the same endpoint.
 func cloudTools(p gpp.ToolsParams, tools []gpp.ToolDefinition) ([]gpp.ToolDefinition, error) {
-	var scopes, projects []string
-	for _, conn := range p.Endpoint.Connections {
+	connections := slices.Clone(p.Endpoint.Connections)
+	sort.SliceStable(connections, func(i, j int) bool { return connections[i].Name < connections[j].Name })
+	var scopeLines, projectLines, scopes, projects []string
+	for _, conn := range connections {
 		if conn.Type != "" && conn.Type != "gcp" {
 			continue
 		}
@@ -414,42 +419,65 @@ func cloudTools(p gpp.ToolsParams, tools []gpp.ToolDefinition) ([]gpp.ToolDefini
 		if decode(conn.Config, &cfg) != nil {
 			continue
 		}
-		v, e := openCloud(&request{ctx: context.Background(), conn: conn, cfg: cfg})
+		auth, e := gcpauth.Parse(raw(cfg["credentials"]), "/credentials")
+		if e != nil {
+			continue
+		}
+		v, e := openCloud(&request{conn: conn, cfg: cfg, auth: auth, op: "describe"})
 		if e != nil {
 			continue
 		}
 		c := v.(*cloud)
-		for _, s := range c.scopes {
-			scopes = unique(scopes, s)
+		scopes = append(scopes, c.scopes...)
+		projects = append(projects, c.projects...)
+		line := conn.Name + ": " + strings.Join(c.scopes, ", ")
+		if !c.live {
+			line += " (no live reads)"
 		}
-		for _, s := range c.projects {
-			projects = unique(projects, s)
+		scopeLines = append(scopeLines, line)
+		if len(c.projects) > 0 {
+			projectLines = append(projectLines, conn.Name+": "+strings.Join(c.projects, ", "))
 		}
 	}
-	sort.Strings(scopes)
-	sort.Strings(projects)
+	if len(scopeLines) == 0 {
+		return tools, nil
+	}
+	slices.Sort(scopes)
+	slices.Sort(projects)
+	scopes = slices.Compact(scopes)
+	projects = slices.Compact(projects)
+	scopeSuffix := " Scopes: " + strings.Join(scopeLines, "; ") + "."
+	projectSuffix := ""
+	if len(projectLines) > 0 {
+		projectSuffix = " Projects: " + strings.Join(projectLines, "; ") + "."
+	}
 	out := slices.Clone(tools)
 	for i := range out {
 		t := &out[i]
-		if !strings.HasPrefix(t.Name, "gcp_") {
-			continue
+		switch t.Name {
+		case "gcp_describe":
+			endpointEnum(t, "scope", scopes)
+			t.Description += scopeSuffix + " Live reads: compute, run, cloudsql, container, pubsub, storage, cloudfunctions, redis."
+		case "gcp_api_read", "gcp_api_change", "gcp_storage_read", "gcp_storage_change":
+			t.Description += scopeSuffix
+		case "gcp_metrics", "gcp_invoke":
+			endpointEnum(t, "project", projects)
+			t.Description += projectSuffix
 		}
-		key, values := "scope", scopes
-		if t.Name == "gcp_metrics" {
-			key = "project"
-			values = projects
-		}
-		if len(values) == 0 {
-			continue
-		}
-		var schema obj
-		if decode(t.InputSchema, &schema) == nil {
-			if prop := object(at(schema, "properties", key)); prop != nil {
-				prop["enum"] = values
-				t.InputSchema = raw(schema)
-			}
-		}
-		t.Description += " Available " + key + " values include " + strings.Join(values, ", ") + "."
 	}
 	return out, nil
+}
+
+func endpointEnum(t *gpp.ToolDefinition, key string, values []string) {
+	if len(values) == 0 {
+		return
+	}
+	var schema obj
+	if decode(t.InputSchema, &schema) != nil {
+		return
+	}
+	if property := object(at(schema, "properties", key)); property != nil {
+		property["enum"] = values
+		t.InputSchema = raw(schema)
+	}
 }

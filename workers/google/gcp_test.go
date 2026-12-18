@@ -17,7 +17,7 @@ const runMetric = "run.googleapis.com/request_count"
 
 func cloudFixture(t *testing.T, reply func(*http.Request) *http.Response) *fixture {
 	t.Helper()
-	f := setup(t, "gcp", obj{"scopes": []string{"projects/sample-project"}}, reply)
+	f := setup(t, "gcp", obj{"scopes": []string{"projects/sample-project"}, "credentials": obj{"source": "adc"}}, reply)
 	f.c.Metadata = raw(obj{"projects": obj{"sample-project": "123"}})
 	f.s.Mask = identityMask
 	f.s.Acquire = func(_ context.Context, key string, n int) (bool, error) {
@@ -285,6 +285,79 @@ func TestCloudLogging(t *testing.T) {
 		p.Policy.Section = raw(obj{"regions": []string{"us-east1"}})
 		if _, e = f.d.Execute(f.ctx, f.s, p); e == nil {
 			t.Fatal("restricted logs accepted")
+		}
+	}
+}
+
+func TestCloudEndpointDefinitions(t *testing.T) {
+	driver := Drivers()["gcp"]
+	schema := raw(obj{"properties": obj{"scope": obj{"type": "string"}, "project": obj{"type": "string"}}})
+	var defs []gpp.ToolDefinition
+	for _, name := range driver.Tools {
+		defs = append(defs, gpp.ToolDefinition{Name: name, Description: "Fixture.", InputSchema: schema})
+	}
+	connection := func(name string, cfg obj) gpp.ConnectionConfig {
+		return gpp.ConnectionConfig{Name: name, Type: "gcp", Config: raw(cfg)}
+	}
+	adc := obj{"source": "adc"}
+	connections := []gpp.ConnectionConfig{
+		connection("zeta", obj{"scopes": []string{"projects/sample-project", "folders/123", "projects/sample-project"}, "liveGet": false, "credentials": adc}),
+		connection("alpha", obj{"scopes": []string{"organizations/456", "folders/123"}, "metricsProjects": []string{"metrics-project", "sample-project"}, "credentials": adc}),
+		connection("no-auth", obj{"scopes": []string{"folders/789"}}),
+		connection("empty", obj{"scopes": []string{}, "credentials": adc}),
+		connection("invalid", obj{"scopes": []string{"folders/invalid"}, "credentials": adc}),
+	}
+	fetch := func(conns []gpp.ConnectionConfig) []gpp.ToolDefinition {
+		t.Helper()
+		got, e := driver.EndpointTools(gpp.ToolsParams{Type: "gcp", Endpoint: gpp.EndpointView{Connections: conns}}, defs)
+		if e != nil || len(got) != len(defs) {
+			t.Fatal(e, len(got))
+		}
+		return got
+	}
+	original := string(raw(defs))
+	got := fetch(connections)
+	if original != string(raw(defs)) || connections[0].Name != "zeta" {
+		t.Fatal("endpoint specialization mutated shared inputs")
+	}
+	const scope = " Scopes: alpha: organizations/456, folders/123; zeta: projects/sample-project, folders/123 (no live reads)."
+	const project = " Projects: alpha: metrics-project, sample-project; zeta: sample-project."
+	for i, d := range got {
+		want := defs[i].Description
+		var input obj
+		if decode(d.InputSchema, &input) != nil {
+			t.Fatal(d.Name, "invalid schema")
+		}
+		var scopeValues, projectValues any
+		switch d.Name {
+		case "gcp_describe":
+			want += scope + " Live reads: compute, run, cloudsql, container, pubsub, storage, cloudfunctions, redis."
+			scopeValues = []string{"folders/123", "organizations/456", "projects/sample-project"}
+		case "gcp_metrics", "gcp_invoke":
+			want += project
+			projectValues = []string{"metrics-project", "sample-project"}
+		case "gcp_api_read", "gcp_api_change", "gcp_storage_read", "gcp_storage_change":
+			want += scope
+		case "logs_search", "logs_tail":
+			if string(raw(d)) != string(raw(defs[i])) {
+				t.Fatal("modified shared log tool", d.Name)
+			}
+		default:
+			t.Fatal("unexpected GCP tool", d.Name)
+		}
+		if d.Description != want || string(raw(at(input, "properties", "scope", "enum"))) != string(raw(scopeValues)) || string(raw(at(input, "properties", "project", "enum"))) != string(raw(projectValues)) {
+			t.Fatal(d.Name, d.Description, string(d.InputSchema))
+		}
+	}
+	for _, cs := range [][]gpp.ConnectionConfig{nil, connections[2:]} {
+		if string(raw(fetch(cs))) != original {
+			t.Fatal("changed tool definitions without a valid connection")
+		}
+	}
+	folders := fetch([]gpp.ConnectionConfig{connection("folder", obj{"scopes": []string{"folders/123"}, "credentials": adc})})
+	for _, d := range folders {
+		if (d.Name == "gcp_metrics" || d.Name == "gcp_invoke") && (d.Description != "Fixture." || string(d.InputSchema) != string(schema)) {
+			t.Fatal("invented a metrics project for a folder", d.Name)
 		}
 	}
 }
