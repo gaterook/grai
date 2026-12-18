@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/gaterook/grai/internal/ops"
+	"github.com/gaterook/grai/internal/platform"
 	"github.com/gaterook/grai/internal/store"
 	"github.com/gaterook/grai/ui"
 )
@@ -44,6 +45,11 @@ type Server struct {
 	srv     *http.Server
 	baseURL string
 	port    int
+
+	openMu      sync.Mutex
+	openBrowser func(string) error
+	lastOpened  map[string]time.Time
+	openTimes   map[bool][]time.Time // keyed by "is an approval page"
 }
 
 // New creates an unstarted loopback web Server. Call EnsureStarted() when a URL is requested.
@@ -160,6 +166,152 @@ func (s *Server) ApprovalsURL() (string, error) {
 		return "", err
 	}
 	return base + "/approvals?token=" + url.QueryEscape(s.sessionToken), nil
+}
+
+// Pages that OpenInBrowser can show in the person's browser.
+const (
+	ScreenApproval   = "approval"
+	ScreenApprovals  = "approvals"
+	ScreenConsole    = "console"
+	ScreenConnect    = "connect"
+	ScreenConnection = "connection"
+)
+
+const (
+	reopenInterval = 2 * time.Second // the same page is not opened twice within this time
+	opensPerMinute = 10              // per bucket: approval pages, and every other page
+)
+
+// OpenResult says which page OpenInBrowser showed. AlreadyOpen is true when GRAI had
+// opened the same page a moment before and did not open another tab.
+type OpenResult struct {
+	Screen      string
+	AlreadyOpen bool
+}
+
+// SetBrowserOpener replaces the function that opens a URL in the person's browser (tests).
+func (s *Server) SetBrowserOpener(open func(string) error) {
+	s.openMu.Lock()
+	s.openBrowser = open
+	s.openMu.Unlock()
+}
+
+// OpenInBrowser opens one of GRAI's pages in the person's default browser and returns
+// the page that was opened. The signed-in address goes from the daemon straight to the
+// browser and is never returned, so an MCP client (the model) can ask for the page
+// without learning anything it could use to act as the person.
+func (s *Server) OpenInBrowser(ctx context.Context, screen, id, connType string) (OpenResult, error) {
+	screen = strings.ToLower(strings.TrimSpace(screen))
+	if screen == "" {
+		screen = ScreenConsole
+	}
+	id = strings.TrimSpace(id)
+	connType = strings.TrimSpace(connType)
+
+	// One lock for the whole open: two calls for the same page never open two tabs.
+	s.openMu.Lock()
+	defer s.openMu.Unlock()
+	now := time.Now()
+	key := openKey(screen, id, connType)
+	if last, ok := s.lastOpened[key]; ok && now.Sub(last) < reopenInterval {
+		return OpenResult{Screen: screen, AlreadyOpen: true}, nil
+	}
+	// Approval pages have their own budget, so opening other pages in a loop cannot
+	// stop the person from opening a request they need to approve.
+	bucket := screen == ScreenApproval
+	if s.openTimes == nil {
+		s.openTimes = make(map[bool][]time.Time)
+	}
+	recent := s.openTimes[bucket][:0]
+	for _, t := range s.openTimes[bucket] {
+		if now.Sub(t) < time.Minute {
+			recent = append(recent, t)
+		}
+	}
+	s.openTimes[bucket] = recent
+	if len(recent) >= opensPerMinute {
+		return OpenResult{}, fmt.Errorf("web: GRAI opened too many pages in the last minute; try again shortly or run `grai open %s` in a terminal", screen)
+	}
+	target, err := s.browserTarget(ctx, screen, id, connType)
+	if err != nil {
+		return OpenResult{}, err
+	}
+	open := s.openBrowser
+	if open == nil {
+		open = platform.OpenBrowser
+	}
+	if err := open(target); err != nil {
+		return OpenResult{}, fmt.Errorf("web: could not open a browser (%v); run `grai open %s` in a terminal", err, screen)
+	}
+	if s.lastOpened == nil {
+		s.lastOpened = make(map[string]time.Time)
+	}
+	for k, t := range s.lastOpened {
+		if now.Sub(t) >= reopenInterval {
+			delete(s.lastOpened, k)
+		}
+	}
+	s.lastOpened[key] = now
+	s.openTimes[bucket] = append(s.openTimes[bucket], now)
+	return OpenResult{Screen: screen}, nil
+}
+
+// openKey names a page for deduplication; it ignores the arguments a page does not use.
+func openKey(screen, id, connType string) string {
+	switch screen {
+	case ScreenApproval, ScreenConnection:
+		return screen + "\x00" + id
+	case ScreenConnect:
+		return screen + "\x00" + strings.ToLower(connType)
+	default:
+		return screen
+	}
+}
+
+func (s *Server) browserTarget(ctx context.Context, screen, id, connType string) (string, error) {
+	switch screen {
+	case ScreenApproval:
+		if id == "" {
+			return "", fmt.Errorf("%w: an approval handle is required", ops.ErrInvalidInput)
+		}
+		ap, err := s.engine.GetApproval(ctx, id)
+		if err != nil {
+			return "", err
+		}
+		ft, err := s.engine.CreateFormTicket(ctx, "loopback", "approval", ap.ID, "", 10*time.Minute)
+		if err != nil {
+			return "", err
+		}
+		return s.TicketURL(ft.Ticket)
+	case ScreenApprovals:
+		return s.ApprovalsURL()
+	case ScreenConsole:
+		return s.ConsoleURL()
+	case ScreenConnect:
+		u, err := s.ConnectURL()
+		if err != nil || connType == "" {
+			return u, err
+		}
+		if _, err := s.engine.GetConnectorSchema(connType); err != nil {
+			return "", err
+		}
+		return u + "&type=" + url.QueryEscape(connType), nil
+	case ScreenConnection:
+		if id == "" {
+			return "", fmt.Errorf("%w: a connection name or ID is required", ops.ErrInvalidInput)
+		}
+		detail, err := s.engine.GetConnectionDetail(ctx, id)
+		if err != nil {
+			return "", err
+		}
+		base, err := s.EnsureStarted()
+		if err != nil {
+			return "", err
+		}
+		return base + "/connections/" + url.PathEscape(detail.ID) + "?token=" + url.QueryEscape(s.sessionToken), nil
+	default:
+		return "", fmt.Errorf("%w: unknown GRAI page %q (use approval, approvals, console, connect or connection)", ops.ErrInvalidInput, screen)
+	}
 }
 
 func (s *Server) routes() http.Handler {

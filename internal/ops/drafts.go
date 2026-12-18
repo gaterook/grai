@@ -667,8 +667,13 @@ func (e *Engine) commitDraftDirect(ctx context.Context, d store.ConnectionDraft,
 
 // TestDirectSubmission stages a temporary draft from loopback/WebCrypto form submission,
 // decrypts/imports its secrets, runs connector test, deletes the temporary draft, and returns the TestResult + fresh ticket.
-func (e *Engine) TestDirectSubmission(ctx context.Context, sub DirectConnectionSubmission, allowLoopbackPlaintext bool) (gpp.TestResult, FormTicketInfo, error) {
-	d, err := e.stageDirectSubmission(ctx, sub, allowLoopbackPlaintext)
+//
+// personChannel is true only for GRAI's own signed-in page. There a person may type a
+// secret in plain text or point GRAI at a local file, an environment variable or a
+// secret store. A submission that arrives over MCP may come from the model, so it may
+// carry only secrets encrypted in the form: GRAI never reads local secrets for it.
+func (e *Engine) TestDirectSubmission(ctx context.Context, sub DirectConnectionSubmission, personChannel bool) (gpp.TestResult, FormTicketInfo, error) {
+	d, err := e.stageDirectSubmission(ctx, sub, personChannel)
 	if err != nil {
 		return gpp.TestResult{}, FormTicketInfo{}, err
 	}
@@ -680,8 +685,13 @@ func (e *Engine) TestDirectSubmission(ctx context.Context, sub DirectConnectionS
 }
 
 // SaveDirectSubmission stages and commits a connection submitted from the loopback UI or WebCrypto widget.
-func (e *Engine) SaveDirectSubmission(ctx context.Context, sub DirectConnectionSubmission, allowLoopbackPlaintext bool) (CommitDraftResult, error) {
-	d, err := e.stageDirectSubmission(ctx, sub, allowLoopbackPlaintext)
+// sub.DirectHuman commits at once and is set only by GRAI's own signed-in page; any
+// other submission becomes a change request that a person approves in GRAI.
+func (e *Engine) SaveDirectSubmission(ctx context.Context, sub DirectConnectionSubmission, personChannel bool) (CommitDraftResult, error) {
+	if sub.DirectHuman && !personChannel {
+		return CommitDraftResult{}, fmt.Errorf("%w: only GRAI's own page can save a connection without approval", ErrAccessDenied)
+	}
+	d, err := e.stageDirectSubmission(ctx, sub, personChannel)
 	if err != nil {
 		return CommitDraftResult{}, err
 	}
@@ -699,10 +709,26 @@ func (e *Engine) SaveDirectSubmission(ctx context.Context, sub DirectConnectionS
 	return commitRes, nil
 }
 
-func (e *Engine) stageDirectSubmission(ctx context.Context, sub DirectConnectionSubmission, allowLoopbackPlaintext bool) (store.ConnectionDraft, error) {
+func (e *Engine) stageDirectSubmission(ctx context.Context, sub DirectConnectionSubmission, personChannel bool) (store.ConnectionDraft, error) {
 	name := strings.ToLower(strings.TrimSpace(sub.Name))
 	if !connNameRe.MatchString(name) {
 		return store.ConnectionDraft{}, fmt.Errorf("%w: invalid connection name %q", ErrInvalidInput, sub.Name)
+	}
+	// Check every secret source before anything is decrypted or read.
+	for rawPtr, sec := range sub.Secrets {
+		switch sec.Source {
+		case "encrypted_envelope":
+		case "loopback_value":
+			if !personChannel {
+				return store.ConnectionDraft{}, fmt.Errorf("%w: plaintext secret submission is only permitted on authenticated loopback HTTP", ErrAccessDenied)
+			}
+		case "file", "env", "store":
+			if !personChannel {
+				return store.ConnectionDraft{}, fmt.Errorf("%w: %s reads a local file, environment variable or secret store; choose it in GRAI's own page (open_in_grai screen \"connect\") or with `grai secret import`", ErrAccessDenied, normalizePointer(rawPtr))
+			}
+		default:
+			return store.ConnectionDraft{}, fmt.Errorf("%w: unsupported secret source %q for %s", ErrInvalidInput, sec.Source, normalizePointer(rawPtr))
+		}
 	}
 	connType := strings.ToLower(strings.TrimSpace(sub.Type))
 	if card, ok := catalog.FindCard(connType); ok {
@@ -773,10 +799,6 @@ func (e *Engine) stageDirectSubmission(ctx context.Context, sub DirectConnection
 				return store.ConnectionDraft{}, err
 			}
 		case "loopback_value":
-			if !allowLoopbackPlaintext {
-				_ = e.store.DeleteConnectionDraft(ctx, d.ID)
-				return store.ConnectionDraft{}, fmt.Errorf("%w: plaintext secret submission is only permitted on authenticated loopback HTTP", ErrAccessDenied)
-			}
 			pt := []byte(sec.Value)
 			_, err := e.store.PutDraftSecret(ctx, d.ID, ptr, pt, "loopback", nil)
 			vault.ZeroBytes(pt)

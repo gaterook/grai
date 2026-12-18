@@ -742,7 +742,7 @@ test('approval-card highlights invisible/bidi and confusable ActionInspector seg
   assert.ok(plain.some(s => s.t === 'confusable' && s.v === '\u0430'));
 });
 
-test('approval-card supports direct Approve and Decline without PIN, enforces commentRequired, and blocks stale regressions', async t => {
+test('approval-card in an AI host opens GRAI to approve, declines in place without PIN, and blocks stale regressions', async t => {
   const h = createWindow(approvalHtml);
   const app = mountApprovalCard(h.win);
   t.after(() => app.destroy());
@@ -751,33 +751,43 @@ test('approval-card supports direct Approve and Decline without PIN, enforces co
   h.notify('ui/notifications/tool-result', sampleApproval({ commentRequired: true }));
   assert.equal(h.el('approve-button').disabled, false);
   assert.equal(h.el('decline-button').disabled, false);
+  // The card shares the model's MCP connection, so it cannot approve: only the person approves, in GRAI.
+  assert.equal(h.el('approve-button').textContent, 'Approve in GRAI');
+  assert.match(h.el('action-cta-hint').textContent, /Approve in GRAI/);
+  // The card's comment goes with Decline only; GRAI asks for the approval comment itself.
+  assert.equal(h.el('comment-requirement-label').textContent, 'Sent with Decline');
+  assert.match(h.el('reviewer-comment').placeholder, /GRAI asks for the approval comment/);
 
-  // Approve without required comment is blocked client-side
-  h.el('approve-button').click();
-  assert.equal(h.calls().length, 0);
-  assert.equal(h.el('comment-error').hidden, false);
-
-  // Provide comment -> direct approve sends handle, action, digest, comment (no PIN!)
-  h.el('reviewer-comment').value = 'Verified safe in dev';
+  // Approve in GRAI asks GRAI to open the request in the person's browser; the comment is given there.
   h.el('approve-button').click();
   assert.equal(h.calls().length, 1);
+  assert.equal(h.el('comment-error').hidden, true);
   assert.deepEqual(h.calls()[0].params, {
     name: 'approval_card_action',
-    arguments: {
-      handle: 'ap_0123456789ab',
-      action: 'approve',
-      digest: DIGEST,
-      comment: 'Verified safe in dev',
-    },
+    arguments: { handle: 'ap_0123456789ab', action: 'open' },
   });
+  assert.equal(h.el('approve-button').textContent, 'Opening GRAI…');
+  await h.reply(h.calls()[0], { structuredContent: { opened: true, screen: 'approval' } });
+  assert.equal(h.el('card-notice').hidden, false);
+  assert.match(h.el('card-notice').textContent, /Approve it there/);
+  assert.equal(h.el('status-badge').textContent, 'Waiting for approval');
+  assert.equal(h.el('approve-button').textContent, 'Approve in GRAI');
 
-  await h.reply(h.calls()[0], sampleApproval({
+  // Pressing again right away does not open a second tab, and the card says where to look.
+  h.el('approve-button').click();
+  assert.equal(h.calls().length, 2);
+  await h.reply(h.calls()[1], { structuredContent: { opened: true, alreadyOpen: true, screen: 'approval' } });
+  assert.match(h.el('card-notice').textContent, /a moment ago: look for the browser tab/);
+
+  // The person approved in GRAI: the card's next status poll shows it.
+  h.notify('ui/notifications/tool-result', sampleApproval({
     status: 'completed',
     canApprove: false,
     canDecline: false,
     serverTime: new Date(BASE_TIME + 5_000).toISOString(),
   }));
   assert.equal(h.el('status-badge').textContent, 'Completed');
+  assert.equal(h.el('card-notice').hidden, true);
   assert.equal(h.el('approve-button').hidden, true);
   assert.equal(h.el('decline-button').hidden, true);
   assert.equal(h.timers.size, 0);
@@ -952,10 +962,18 @@ test('connection-form renders JSON Schema presets and encrypts secret fields cli
   const decrypted = await daemonDecryptEnvelope(daemonPair.privateKey, secretEntry.envelope);
   assert.equal(decrypted, CANARY);
 
-  // Confirm successful save clears secret input from DOM
-  await h.reply(saveCall, { structuredContent: { saved: true } });
+  // Saving from an AI host waits for the person's approval in GRAI: the form clears the
+  // secret input and asks GRAI to open the request in the person's browser.
+  await h.reply(saveCall, { structuredContent: { status: 'pending_approval', changeRequestHandle: 'ap_form_save_01', actionRequired: true } });
+  await settle();
   assert.equal(passInput.value, '');
+  const openCall = h.calls().find(c => c.params.name === 'approval_card_action');
+  assert.ok(openCall, 'the form opens the pending approval in GRAI');
+  assert.deepEqual(openCall.params.arguments, { handle: 'ap_form_save_01', action: 'open' });
+  await h.reply(openCall, { structuredContent: { opened: true, screen: 'approval' } });
+  await settle();
   assert.equal(h.el('form-success').hidden, false);
+  assert.match(h.el('form-success-message').textContent, /waits for your approval\. GRAI opened the request in your browser/);
 });
 
 test('compileSchemaFields detects x-secret, x-gateway-secret, x-gateway-credential, and format:password', () => {
@@ -1038,6 +1056,64 @@ test('console renders all 5 tabs, hash-chain verification badge, inspected appro
 
 // ── 7. Security & Edge-Case Tests (Origin Pinning, Expiry, Cancellation, Secret Ref Modes) ──
 
+test('console in an AI host opens GRAI to approve or turn a connection on, and declines in place', async t => {
+  const h = createWindow(consoleHtml);
+  const con = mountConsole(h.win);
+  t.after(() => con.destroy());
+  await h.initialize();
+  await settle();
+
+  const snapshotCall = h.calls().find(c => c.params.name === 'grai_console_snapshot');
+  assert.ok(snapshotCall, 'the console loads its state through the card tool');
+  await h.reply(snapshotCall, {
+    structuredContent: {
+      status: { running: true, pid: 4242, version: '0.6.0' },
+      connections: [
+        { id: 'cn_off', name: 'pb-redis-dev', type: 'redis', typeName: 'Redis', env: 'dev', target: '10.0.0.7:6379', enabled: false, credentialsStatus: 'none' },
+      ],
+      approvals: [
+        { handle: 'ap_console_01', status: 'pending', requestKind: 'tool_call', tool: 'sql_execute', connection: 'pb-mysql-dev', environment: 'dev', digest: DIGEST, request: { language: 'sql', text: 'DELETE FROM sessions', truncated: false } },
+      ],
+      activity: [],
+      auditChain: { valid: true, entries: 0, headHash: '' },
+      clients: [],
+    },
+  });
+  await settle();
+
+  h.el('tab-approvals').click();
+  const buttons = [...h.el('approvals-list').querySelectorAll('button')];
+  const approveBtn = buttons.find(b => b.textContent === 'Approve in GRAI');
+  const declineBtn = buttons.find(b => b.textContent === 'Decline');
+  assert.ok(approveBtn, 'the console offers Approve in GRAI, never a direct approve');
+  assert.ok(declineBtn);
+
+  approveBtn.click();
+  await settle();
+  const openCall = h.calls().find(c => c.params.name === 'approval_card_action');
+  assert.deepEqual(openCall.params.arguments, { handle: 'ap_console_01', action: 'open' });
+  await h.reply(openCall, { structuredContent: { opened: true, screen: 'approval' } });
+  await settle();
+  assert.equal(h.el('console-notice').hidden, false);
+  assert.match(h.el('console-notice').textContent, /Approve it there/);
+
+  declineBtn.click();
+  await settle();
+  const declineCall = h.calls().filter(c => c.params.name === 'approval_card_action')[1];
+  assert.deepEqual(declineCall.params.arguments, { handle: 'ap_console_01', action: 'decline' });
+
+  h.el('tab-connections').click();
+  const enableBtn = h.document.querySelector('[data-action="toggle-enabled"]');
+  assert.equal(enableBtn.textContent, 'Enable');
+  enableBtn.click();
+  await settle();
+  const enableCall = h.calls().find(c => c.params.name === 'enable_connection');
+  assert.deepEqual(enableCall.params.arguments, { name: 'pb-redis-dev' });
+  await h.reply(enableCall, { structuredContent: { opened: true, screen: 'connection' } });
+  await settle();
+  assert.match(h.el('console-notice').textContent, /opened "pb-redis-dev" in your browser/);
+});
+
 test('MCP Apps transport pins origin, handles opaque null origin, ping, teardown, and unknown methods', async t => {
   const h = createWindow(approvalHtml, { origin: 'null' });
   const app = mountApprovalCard(h.win);
@@ -1108,7 +1184,7 @@ test('approval-card local expiry disables decisions and polls authoritative stat
   assert.equal(h.el('request-kind-badge').textContent, 'Temporary bypass');
 });
 
-test('connection-form refuses plaintext direct secrets without ephemeral key in widget mode and supports file/env/store refs', async t => {
+test('connection-form refuses plaintext direct secrets without ephemeral key in widget mode and sends local file/env/store choices to GRAI', async t => {
   const h = createWindow(connHtml);
   const form = mountConnectionForm(h.win);
   t.after(() => form.destroy());
@@ -1137,29 +1213,31 @@ test('connection-form refuses plaintext direct secrets without ephemeral key in 
   assert.equal(h.calls().some(c => c.params.name === 'connection_form_save'), false);
   assert.match(h.el('form-error-message').textContent, /Refusing to submit/);
 
-  // Switching secret field to local file selector allows submission without plaintext
+  // Inside an AI host the form offers only secrets typed here: a local file, an
+  // environment variable or a secret store is chosen in GRAI's own page.
   const secretBox = h.document.querySelector('[data-secret-pointer="/credentials/password"]');
   const modeSelect = secretBox.querySelector('select');
+  assert.deepEqual(modeSelect.children.map(o => o.value), ['direct']);
   modeSelect.value = 'file';
   modeSelect.dispatchEvent(new FakeEvent('change'));
-  const filePathInput = secretBox.querySelectorAll('input')[1];
-  filePathInput.value = '/Users/dev/.env';
-  filePathInput.dispatchEvent(new FakeEvent('input'));
-
   h.el('save-connection-button').click();
   await settle();
   const ticketCall2 = h.calls().filter(c => c.params.name === 'connection_form_ticket')[1];
   await h.reply(ticketCall2, { structuredContent: {} });
   await settle();
+  assert.equal(h.calls().some(c => c.params.name === 'connection_form_save'), false);
 
-  const saveCall = h.calls().find(c => c.params.name === 'connection_form_save');
-  assert.ok(saveCall);
-  assert.deepEqual(saveCall.params.arguments.secrets['/credentials/password'], {
-    source: 'file',
-    path: '/Users/dev/.env',
-    selector: 'raw',
-  });
-  assert.ok(!JSON.stringify(saveCall.params).includes('NEVER_SEND_PLAINTEXT'));
+  const openButton = [...secretBox.querySelectorAll('button')].find(b => b.textContent === 'Open in GRAI');
+  assert.ok(openButton, 'the secret box offers Open in GRAI for local sources');
+  openButton.click();
+  await settle();
+  const openCall = h.calls().find(c => c.params.name === 'open_in_grai');
+  assert.ok(openCall);
+  assert.deepEqual(openCall.params.arguments, { screen: 'connect', type: 'postgres' });
+  await h.reply(openCall, { structuredContent: { opened: true, screen: 'connect' } });
+  await settle();
+  assert.match(h.el('form-success-message').textContent, /opened this form in your browser/);
+  assert.ok(!JSON.stringify(h.calls().map(c => c.params)).includes('NEVER_SEND_PLAINTEXT'));
 });
 
 // ── 8. Codex Regression Tests (ah_ handle mismatch fix, Action Required Banner, Loopback Queue) ──
@@ -1199,12 +1277,13 @@ test('Codex regression: approval-card accepts ah_... approvalHandle in tool-inpu
   assert.match(h.el('action-cta-hint').textContent, /activate this connection/);
   assert.equal(h.el('external-links-bar').hidden, false);
 
-  // Clicking Approve sends canonical ap_... handle + digest to approval_card_action!
+  // Clicking Approve in GRAI asks GRAI to open the canonical ap_... handle in the person's browser.
   h.el('approve-button').click();
   assert.equal(h.calls().length, 1);
   assert.equal(h.calls()[0].params.name, 'approval_card_action');
   assert.equal(h.calls()[0].params.arguments.handle, 'ap_b870bf2c2b288f21e98930bd');
-  assert.equal(h.calls()[0].params.arguments.action, 'approve');
+  assert.equal(h.calls()[0].params.arguments.action, 'open');
+  assert.equal(h.calls()[0].params.arguments.digest, undefined);
 });
 
 test('Codex regression: genuine handle mismatch shows error AND keeps Refresh button enabled to recover', async t => {
@@ -1528,11 +1607,14 @@ test('approval-card expands Exact action by default for tool_call, renders maske
   assert.equal(h.el('execution-result-section').hidden, true);
   assert.ok(h.sent.some(m => m.method === 'ui/notifications/size-changed'), 'must emit size-changed on render');
 
-  // Approve -> transitions to green Approved & executed banner and shows masked result summary!
+  // Approve in GRAI opens the request in the browser; once the person approves there,
+  // the card turns into the green Approved & executed banner with the masked result summary.
   h.el('approve-button').click();
-  assert.equal(h.el('approve-button').textContent, 'Approving…');
+  assert.equal(h.el('approve-button').textContent, 'Opening GRAI…');
   assert.equal(h.calls().length, 1);
-  await h.reply(h.calls()[0], sampleApproval({
+  assert.equal(h.calls()[0].params.arguments.action, 'open');
+  await h.reply(h.calls()[0], { structuredContent: { opened: true, screen: 'approval' } });
+  h.notify('ui/notifications/tool-result', sampleApproval({
     requestKind: 'tool_call',
     status: 'completed',
     canApprove: false,

@@ -12,8 +12,27 @@ import (
 	"testing"
 
 	"github.com/gaterook/grai/internal/ops"
+	"github.com/gaterook/grai/internal/store"
 	"github.com/gaterook/grai/internal/vault"
 )
+
+// approveAsPerson approves a request the way GRAI's own signed-in page does: the
+// person, not the MCP client, makes the decision.
+func approveAsPerson(t *testing.T, ctx context.Context, eng *ops.Engine, handle, digest, comment string) store.Approval {
+	t.Helper()
+	ap, err := eng.DecideApproval(ctx, ops.DecideApprovalRequest{
+		IDOrHandle:   handle,
+		Decision:     "approve",
+		DigestPrefix: digest,
+		Comment:      comment,
+		Via:          "app",
+		Actor:        "loopback-user",
+	})
+	if err != nil {
+		t.Fatalf("approve %s in GRAI: %v", handle, err)
+	}
+	return ap
+}
 
 func TestMCPInitializeResourcesPromptsAndZeroSecretFlow(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -160,6 +179,32 @@ func TestMCPInitializeResourcesPromptsAndZeroSecretFlow(t *testing.T) {
 	if okSave["isError"] == true {
 		t.Fatalf("expected WebCrypto connection_form_save to succeed, got %v", okSave)
 	}
+	// The card cannot prove a person pressed Save: the connection waits for approval in GRAI.
+	if okSC, _ := okSave["structuredContent"].(map[string]any); okSC["status"] != "pending_approval" || okSC["actionRequired"] != true {
+		t.Fatalf("expected connection_form_save over MCP to wait for the person's approval, got %v", okSave)
+	}
+	if _, err := eng.GetConnectionDetail(ctx, "good-pg"); err == nil {
+		t.Fatalf("connection_form_save over MCP must not create the connection before approval")
+	}
+
+	// A local file, an environment variable or a secret store is never read for an MCP caller.
+	for i, src := range []map[string]any{
+		{"source": "file", "path": "/etc/hosts"},
+		{"source": "env", "envVar": "HOME"},
+		{"source": "store", "ref": "vault://kv/data/app#password"},
+	} {
+		localSave := rpc(80+i, "tools/call", map[string]any{
+			"name": "connection_form_save",
+			"arguments": map[string]any{
+				"name": "local-src-pg", "type": "postgres", "env": "dev", "ticket": ticketID,
+				"config":  map[string]any{"connection": map[string]any{"host": "127.0.0.1", "port": 5432, "database": "d"}},
+				"secrets": map[string]any{"/credentials/password": src},
+			},
+		})
+		if localSave["isError"] != true {
+			t.Fatalf("expected connection_form_save to refuse the %v secret source over MCP, got %v", src["source"], localSave)
+		}
+	}
 
 	// 7. Codex regression: commit_connection_draft returns actionRequired, handle, approvalHandle,
 	//    whatToConfirm, approvalsUrl, pendingCount, and userInstructions; approval_card works with BOTH
@@ -236,7 +281,7 @@ func TestMCPInitializeResourcesPromptsAndZeroSecretFlow(t *testing.T) {
 		t.Fatalf("approval_status missing confirmation UX fields: %+v", statusSC)
 	}
 
-	// Widget approval_card_action approves using digest prefix and completes cleanly.
+	// The card cannot approve: MCP carries the model's calls too. Only the person approves, in GRAI.
 	digest := cardSC["digest"].(string)
 	approveRes := rpc(14, "tools/call", map[string]any{
 		"name": "approval_card_action",
@@ -246,9 +291,19 @@ func TestMCPInitializeResourcesPromptsAndZeroSecretFlow(t *testing.T) {
 			"digest": digest[:12],
 		},
 	})
-	approveSC := approveRes["structuredContent"].(map[string]any)
-	if approveSC["status"] != "completed" {
-		t.Fatalf("expected approval_card_action approve to complete, got %+v", approveSC)
+	if approveRes["isError"] != true {
+		t.Fatalf("expected approval_card_action approve to be refused over MCP, got %+v", approveRes)
+	}
+	if ap, err := eng.GetApproval(ctx, apID); err != nil || ap.Status != store.ApprovalStatusPending {
+		t.Fatalf("a refused approve must leave the request pending, got %+v, %v", ap, err)
+	}
+	approveAsPerson(t, ctx, eng, apID, digest[:12], "")
+	doneStatus := rpc(15, "tools/call", map[string]any{
+		"name":      "approval_status",
+		"arguments": map[string]any{"handle": apID},
+	})
+	if sc := doneStatus["structuredContent"].(map[string]any); sc["status"] != "completed" {
+		t.Fatalf("expected the person's approval in GRAI to complete the request, got %+v", sc)
 	}
 
 	_ = c2sW.Close()
@@ -346,17 +401,8 @@ func TestMCPSingleEndpointProdAndDevFlow(t *testing.T) {
 		t.Fatalf("expected prod approval card with commentRequired=true, got %+v", cardSC)
 	}
 	digest := cardSC["digest"].(string)
-	approveRes := rpc(5, "tools/call", map[string]any{
-		"name": "approval_card_action",
-		"arguments": map[string]any{
-			"handle":  apID,
-			"action":  "approve",
-			"digest":  digest[:12],
-			"comment": "approve prod connection",
-		},
-	})
-	if approveRes["structuredContent"].(map[string]any)["status"] != "completed" {
-		t.Fatalf("expected prod connection approval completed, got %+v", approveRes)
+	if ap := approveAsPerson(t, ctx, eng, apID, digest[:12], "approve prod connection"); ap.Status != store.ApprovalStatusCompleted {
+		t.Fatalf("expected prod connection approval completed, got %+v", ap)
 	}
 
 	// 3. find_tools returns PROD connection tools on default endpoint.
@@ -422,14 +468,10 @@ func TestMCPSingleEndpointProdAndDevFlow(t *testing.T) {
 		if mutCard["environment"] != "prod" || mutCard["commentRequired"] != true {
 			t.Fatalf("expected PROD approval card on mutation, got %+v", mutCard)
 		}
+		approveAsPerson(t, ctx, eng, mutHandle, mutDigest[:12], "authorized prod migration")
 		mutDone := rpc(10, "tools/call", map[string]any{
-			"name": "approval_card_action",
-			"arguments": map[string]any{
-				"handle":  mutHandle,
-				"action":  "approve",
-				"digest":  mutDigest[:12],
-				"comment": "authorized prod migration",
-			},
+			"name":      "approval_status",
+			"arguments": map[string]any{"handle": mutHandle},
 		})["structuredContent"].(map[string]any)
 		if mutDone["status"] != "completed" {
 			t.Fatalf("expected PROD mutation completed on default endpoint, got %+v", mutDone)
@@ -498,8 +540,8 @@ func TestMCPInlineApprovalCardPrimaryInstructionsAndActivityDetail(t *testing.T)
 		},
 	})
 	instr, _ := initRes["instructions"].(string)
-	if !strings.Contains(instr, "INLINE APPROVAL CARD IS ALWAYS PRIMARY") || !strings.Contains(instr, "NEVER shell out to 'grai mcp'") {
-		t.Fatalf("expected inline approval & no-shell-out instructions, got %q", instr)
+	if !strings.Contains(instr, "ONLY THE PERSON APPROVES, IN GRAI") || !strings.Contains(instr, "open_in_grai") || !strings.Contains(instr, "NEVER shell out to 'grai mcp'") {
+		t.Fatalf("expected person-approves-in-GRAI & no-shell-out instructions, got %q", instr)
 	}
 
 	// 2. Stage & commit a dev SQLite connection directly for live call_tool approval test.
@@ -551,7 +593,7 @@ func TestMCPInlineApprovalCardPrimaryInstructionsAndActivityDetail(t *testing.T)
 			t.Fatalf("unexpected inline approval metadata: %+v", mutSC)
 		}
 
-		// 4. approval_card -> approval_card_action(approve) -> approval_status end-to-end!
+		// 4. approval_card -> the person approves in GRAI -> approval_card_action(status) end-to-end!
 		cardSC := rpc(3, "tools/call", map[string]any{
 			"name":      "approval_card",
 			"arguments": map[string]any{"handle": handle},
@@ -561,16 +603,13 @@ func TestMCPInlineApprovalCardPrimaryInstructionsAndActivityDetail(t *testing.T)
 			t.Fatalf("unexpected approval_card payload: %+v", cardSC)
 		}
 
+		approveAsPerson(t, ctx, eng, handle, digest[:12], "")
 		doneSC := rpc(4, "tools/call", map[string]any{
-			"name": "approval_card_action",
-			"arguments": map[string]any{
-				"handle": handle,
-				"action": "approve",
-				"digest": digest[:12],
-			},
+			"name":      "approval_card_action",
+			"arguments": map[string]any{"handle": handle, "action": "status"},
 		})["structuredContent"].(map[string]any)
 		if doneSC["status"] != "completed" {
-			t.Fatalf("expected completed after approval_card_action approve, got %+v", doneSC)
+			t.Fatalf("expected completed after the person approved in GRAI, got %+v", doneSC)
 		}
 
 		// 5. Verify list_activity + app-only activity_detail return exact query & iconDataUri!
@@ -710,7 +749,7 @@ func TestMCPUpdateDraftRepoDeltaAndQuickActions(t *testing.T) {
 		t.Fatalf("expected sshTunnel merged into draft via update_connection_draft, got %+v", updSC)
 	}
 
-	// 5. Commit & approve -> approval_card_action AND approval_status return tailored Redis whatYouCanDoNow quick actions!
+	// 5. Commit & approve in GRAI -> approval_card AND approval_status return tailored Redis whatYouCanDoNow quick actions!
 	commitSC := rpc(7, "tools/call", map[string]any{
 		"name":      "commit_connection_draft",
 		"arguments": map[string]any{"draft_id": draftID},
@@ -722,16 +761,13 @@ func TestMCPUpdateDraftRepoDeltaAndQuickActions(t *testing.T) {
 	})["structuredContent"].(map[string]any)
 	digest := cardSC["digest"].(string)
 
+	approveAsPerson(t, ctx, eng, apID, digest[:12], "")
 	doneCard := rpc(9, "tools/call", map[string]any{
-		"name": "approval_card_action",
-		"arguments": map[string]any{
-			"handle": apID,
-			"action": "approve",
-			"digest": digest[:12],
-		},
+		"name":      "approval_card",
+		"arguments": map[string]any{"handle": apID},
 	})["structuredContent"].(map[string]any)
 	if w, ok := doneCard["whatYouCanDoNow"].([]any); !ok || len(w) == 0 {
-		t.Fatalf("expected tailored whatYouCanDoNow on completed create_connection approval_card_action, got %+v", doneCard)
+		t.Fatalf("expected tailored whatYouCanDoNow on completed create_connection approval_card, got %+v", doneCard)
 	}
 
 	stApSC := rpc(10, "tools/call", map[string]any{

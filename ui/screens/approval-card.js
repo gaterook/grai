@@ -45,7 +45,6 @@ const LOOPBACK_URL_RE = /^http:\/\/(?:127\.0\.0\.1|localhost):\d{1,5}\/[^\s<>"']
 const MAX_PREVIEW_CHARS = 24_000;
 const MAX_SEGMENTS = 12_000;
 const MAX_CHANGES = 50;
-const APPROVE_TOOL_TIMEOUT_MS = 45_000;
 
 const isLive = status => status === 'pending' || status === 'running';
 
@@ -282,7 +281,13 @@ function defaultWhatToConfirm(c) {
   return `Execute ${c.tool} on ${c.connection} (${env})`;
 }
 
-function ctaHintForCard(c) {
+function ctaHintForCard(c, approveInGrai = false) {
+  if (approveInGrai) {
+    if (c.requestKind === 'change_request' && c.changeType === 'new_connection') {
+      return 'Press Approve in GRAI to activate this connection: GRAI opens the request in your browser, where you approve it.';
+    }
+    return 'Press Approve in GRAI: GRAI opens this request in your browser, where you approve it.';
+  }
   if (c.requestKind === 'change_request') {
     if (c.changeType === 'new_connection') {
       return 'Click Approve below to activate this connection in GRAI.';
@@ -367,9 +372,17 @@ export function mountApprovalCard(win, options = {}) {
   const onToggleArguments = () => setArgumentsExpanded(argumentsToggle.getAttribute('aria-expanded') !== 'true');
   argumentsToggle.addEventListener('click', onToggleArguments);
 
+  const showNotice = message => {
+    const el = byId('card-notice');
+    if (!el) return;
+    el.textContent = message;
+    el.hidden = !message;
+  };
+
   const showError = message => {
     byId('error-message').textContent = message;
     byId('card-error').hidden = !message;
+    if (message) showNotice('');
   };
 
   const showCommentError = message => {
@@ -580,7 +593,14 @@ export function mountApprovalCard(win, options = {}) {
     refreshBtn.disabled = !canRefresh;
     declineBtn.disabled = !canAct || !pendingLive || !card?.canDecline;
     approveBtn.disabled = !canAct || !pendingLive || !card?.canApprove;
-    approveBtn.textContent = operation?.button === 'approve-button' ? 'Approving…' : 'Approve';
+    // A card inside an AI host shares the model's MCP connection, so it cannot approve:
+    // it opens the request in GRAI, where only the person approves.
+    const approveInGrai = transport.mode !== 'loopback';
+    if (operation?.button === 'approve-button') {
+      approveBtn.textContent = approveInGrai ? 'Opening GRAI…' : 'Approving…';
+    } else {
+      approveBtn.textContent = approveInGrai ? 'Approve in GRAI' : 'Approve';
+    }
     declineBtn.textContent = operation?.button === 'decline-button' ? 'Declining…' : 'Decline';
     const hideDecision = !card || card.status !== 'pending';
     declineBtn.hidden = hideDecision;
@@ -592,7 +612,7 @@ export function mountApprovalCard(win, options = {}) {
     if (ctaHint) {
       ctaHint.hidden = hideDecision;
       if (!hideDecision && card) {
-        ctaHint.textContent = ctaHintForCard(card);
+        ctaHint.textContent = ctaHintForCard(card, approveInGrai);
       }
     }
     for (const btn of actionButtons) {
@@ -757,6 +777,7 @@ export function mountApprovalCard(win, options = {}) {
       expiredRefresh = false;
       commentInput.value = '';
       showCommentError('');
+      showNotice('');
       setArgumentsExpanded(true);
     }
 
@@ -853,11 +874,22 @@ export function mountApprovalCard(win, options = {}) {
     renderQueueBar();
 
     const reqLabel = byId('comment-requirement-label');
-    reqLabel.textContent = card.commentRequired ? 'Required' : 'Optional';
-    reqLabel.className = card.commentRequired ? 'gw-field__required' : 'gw-field__optional';
+    if (transport.mode === 'loopback') {
+      reqLabel.textContent = card.commentRequired ? 'Required' : 'Optional';
+      reqLabel.className = card.commentRequired ? 'gw-field__required' : 'gw-field__optional';
+    } else {
+      // The card cannot approve, so its comment goes with Decline only; GRAI asks for the
+      // approval comment on its own page.
+      reqLabel.textContent = 'Sent with Decline';
+      reqLabel.className = 'gw-field__optional';
+      commentInput.placeholder = card.commentRequired
+        ? 'Optional reason for declining. GRAI asks for the approval comment when you approve there.'
+        : 'Optional reason for declining. Approve in GRAI to add an approval note.';
+    }
 
     byId('request-content').hidden = false;
     showError(transport.hasServerTools() ? '' : 'This host cannot run card actions. Open the GRAI loopback page to decide.');
+    if (card.status !== 'pending') showNotice('');
     clearTimers();
     if (isLive(card.status) && !doc.hidden) clockTimer = win.setInterval(updateClock, 1000);
     updateClock();
@@ -873,7 +905,8 @@ export function mountApprovalCard(win, options = {}) {
     if (action === 'decline' && (!card || !card.canDecline || card.status !== 'pending' || expiredLocally())) return;
 
     const comment = commentInput.value.trim();
-    if (action === 'approve' && card.commentRequired && !comment) {
+    const openInGrai = action === 'approve' && transport.mode !== 'loopback';
+    if (action === 'approve' && !openInGrai && card.commentRequired && !comment) {
       showCommentError('A reviewer comment is required before approving this request.');
       return;
     }
@@ -895,12 +928,22 @@ export function mountApprovalCard(win, options = {}) {
           if (action === 'approve' && card.digest) payload.digest = card.digest;
           response = await transport.requestHttp('POST', `/api/approvals/${encodeURIComponent(own.handle)}/decide`, payload);
         }
+      } else if (openInGrai) {
+        response = await transport.callTool('approval_card_action', { handle: own.handle, action: 'open' });
+        if (response?.isError === true) {
+          const detail = extractToolErrorText(response);
+          throw new Error(detail || 'GRAI could not open this request. Run `grai open approvals` in a terminal.');
+        }
+        if (destroyed || generation !== own.generation || operation !== own) return;
+        const alreadyOpen = isRecord(response?.structuredContent) && response.structuredContent.alreadyOpen === true;
+        showNotice(alreadyOpen
+          ? 'GRAI opened this request a moment ago: look for the browser tab. Approve it there; this card updates on its own.'
+          : 'GRAI opened this request in your browser. Approve it there; this card updates on its own.');
+        return;
       } else {
         const args = { handle: own.handle, action };
-        if (action === 'approve' && card?.digest) args.digest = card.digest;
         if (action !== 'status' && comment) args.comment = comment;
-        const callTimeout = action === 'approve' ? APPROVE_TOOL_TIMEOUT_MS : undefined;
-        response = await transport.callTool('approval_card_action', args, callTimeout);
+        response = await transport.callTool('approval_card_action', args);
         if (response?.isError === true) {
           const detail = extractToolErrorText(response);
           throw new Error(detail || 'GRAI could not complete this action. Refresh and try again.');

@@ -49,6 +49,15 @@ function normalizeUiHealthState(rawState, enabled) {
   return 'unknown';
 }
 
+function toolErrorText(response) {
+  if (!isRecord(response) || !Array.isArray(response.content)) return '';
+  return response.content
+    .filter(b => isRecord(b) && typeof b.text === 'string' && b.text.trim())
+    .map(b => b.text.trim())
+    .join('\n')
+    .slice(0, 1000);
+}
+
 export function mountConsole(win, options = {}) {
   const doc = win.document;
   const byId = id => doc.getElementById(id);
@@ -67,6 +76,12 @@ export function mountConsole(win, options = {}) {
   let autoHealthTriggered = false;
   let destroyed = false;
 
+  const showNotice = msg => {
+    const el = byId('console-notice');
+    if (!el) return;
+    el.textContent = msg;
+    el.hidden = !msg;
+  };
   const showError = msg => {
     byId('console-error-message').textContent = msg;
     byId('console-error').hidden = !msg;
@@ -493,7 +508,9 @@ export function mountConsole(win, options = {}) {
         const approveBtn = doc.createElement('button');
         approveBtn.type = 'button';
         approveBtn.className = 'gw-btn gw-btn--approve gw-btn--sm';
-        approveBtn.textContent = 'Approve';
+        // Inside an AI host the console shares the model's MCP connection, so it opens
+        // the request in GRAI, where only the person approves.
+        approveBtn.textContent = transport.mode === 'loopback' ? 'Approve' : 'Approve in GRAI';
         approveBtn.addEventListener('click', () => void decideApproval(item, 'approve', commentInput.value.trim()));
 
         footer.appendChild(declineBtn);
@@ -1289,8 +1306,14 @@ export function mountConsole(win, options = {}) {
     try {
       if (transport.mode === 'loopback') {
         await transport.requestHttp('POST', `/api/connections/${encodeURIComponent(name)}/${enable ? 'enable' : 'disable'}`, {});
+      } else if (enable) {
+        // Turning a connection back on is the person's decision: GRAI opens it in their browser.
+        const res = await transport.callTool('enable_connection', { name });
+        if (res?.isError === true) throw new Error(toolErrorText(res) || 'GRAI could not open this connection.');
+        showNotice(`GRAI opened "${name}" in your browser. Turn it on there.`);
+        return;
       } else {
-        await transport.callTool(enable ? 'enable_connection' : 'disable_connection', { name });
+        await transport.callTool('disable_connection', { name });
       }
       await loadAll();
     } catch (err) {
@@ -1306,9 +1329,13 @@ export function mountConsole(win, options = {}) {
         const payload = { decision, comment };
         if (decision === 'approve' && item.digest) payload.digest = item.digest;
         await transport.requestHttp('POST', `/api/approvals/${encodeURIComponent(item.handle)}/decide`, payload);
+      } else if (decision === 'approve') {
+        const res = await transport.callTool('approval_card_action', { handle: item.handle, action: 'open' });
+        if (res?.isError === true) throw new Error(toolErrorText(res) || 'GRAI could not open this request.');
+        showNotice('GRAI opened this request in your browser. Approve it there.');
+        return;
       } else {
         const args = { handle: item.handle, action: decision };
-        if (decision === 'approve' && item.digest) args.digest = item.digest;
         if (comment) args.comment = comment;
         await transport.callTool('approval_card_action', args);
       }

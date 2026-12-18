@@ -179,6 +179,9 @@ func (c *connectorCatalog) reach() string {
 
 func (s *Session) handleToolsList(ctx context.Context) map[string]any {
 	tools := slices.Clone(gatewayTools)
+	if !s.supportsUI {
+		tools = slices.DeleteFunc(tools, func(def mcpToolDef) bool { return appOnlyTools[def.Name] })
+	}
 	s.advertised = make(map[string]bool)
 	if c, err := s.catalog(ctx); err == nil {
 		if reach := c.reach(); reach != "" {

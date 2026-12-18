@@ -10,6 +10,7 @@ import (
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/ops"
 	"github.com/gaterook/grai/internal/store"
+	"github.com/gaterook/grai/internal/web"
 	"github.com/gaterook/grai/ui"
 )
 
@@ -139,7 +140,7 @@ func coreTools() []mcpToolDef {
 		},
 		{
 			Name:        "commit_connection_draft",
-			Description: "Request human approval to save a tested connection draft into GRAI on the unified default endpoint (serves DEV, STAGE, and PROD) and register its tools. Returns a pending approval handle; IMMEDIATELY call approval_card(handle) ONCE INLINE IN CHAT so the user can approve directly, then poll approval_status(handle).",
+			Description: "Request a person's approval to save a tested connection draft into GRAI on the unified default endpoint (serves DEV, STAGE, and PROD) and register its tools. Returns a pending approval handle; call approval_card(handle) ONCE so the person sees the request (they approve it in GRAI), then poll approval_status(handle).",
 			InputSchema: objSchema(map[string]any{
 				"draft_id": strProp("Draft ID (dr_...)"),
 				"endpoint": strProp("Optional endpoint slug (default: 'default'; GRAI uses one unified endpoint for all DEV/STAGE/PROD connections)"),
@@ -190,7 +191,7 @@ func coreTools() []mcpToolDef {
 		},
 		{
 			Name:        "call_tool",
-			Description: "Execute any connector tool on any DEV, STAGE, or PROD connection through GRAI's unified default endpoint. Read-only calls run immediately with connection-scoped limits and masking; mutating or approval-gated calls return a pending approval handle — IMMEDIATELY call approval_card(handle) ONCE INLINE IN CHAT so the user sees the interactive Approve/Decline card, then poll approval_status(handle). NEVER repeat the call while pending and NEVER run grai mcp through shell/python.",
+			Description: "Execute any connector tool on any DEV, STAGE, or PROD connection through GRAI's unified default endpoint. Read-only calls run immediately with connection-scoped limits and masking; mutating or approval-gated calls return a pending approval handle — call approval_card(handle) ONCE so the person sees the exact request (they approve it in GRAI), then poll approval_status(handle). NEVER repeat the call while pending and NEVER run grai mcp through shell/python.",
 			InputSchema: objSchema(map[string]any{
 				"connection": strProp("Connection name or ID"),
 				"tool":       strProp("Tool name from find_tools"),
@@ -200,10 +201,20 @@ func coreTools() []mcpToolDef {
 		},
 		{
 			Name:        "approval_card",
-			Description: "PRIMARY inline chat confirmation widget: render the interactive 1-click Approve/Decline card (with exact SQL/action preview, ActionInspector highlights, and SHA-256 digest) INLINE IN CHAT for any pending tool approval or change request handle. ALWAYS call this ONCE immediately when call_tool, commit_connection_draft, or request_policy_change returns status pending_approval.",
+			Description: "Show the request card INLINE IN CHAT for a pending tool approval or change request: the exact SQL/action preview, ActionInspector highlights and SHA-256 digest. The person can decline in the card or press Approve in GRAI, which opens the request in GRAI in their browser; only the person approves, in GRAI. ALWAYS call this ONCE immediately when call_tool, commit_connection_draft, or request_policy_change returns status pending_approval.",
 			InputSchema: objSchema(map[string]any{"handle": strProp("Approval ID (ap_..., preferred) or handle (ah_...)")}, "handle"),
 			Annotations: roAnn(),
 			Meta:        widgetMeta(URIApprovalCard),
+		},
+		{
+			Name:        "open_in_grai",
+			Description: "Open a GRAI page in the person's browser so they can act there: one approval to review and approve, the approvals queue, the console, the connection form, or one connection. GRAI opens the page itself and returns only whether it opened, never an address. Use it when the person has to approve something or choose local credentials; then poll approval_status(handle).",
+			InputSchema: objSchema(map[string]any{
+				"screen": strProp("approval | approvals | console | connect | connection"),
+				"id":     strProp("Approval handle (ap_... or ah_...) for screen=approval; connection name or ID for screen=connection"),
+				"type":   strProp("Optional connector type to preselect for screen=connect"),
+			}, "screen"),
+			Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
 		},
 		{
 			Name:        "approval_status",
@@ -276,7 +287,7 @@ func coreTools() []mcpToolDef {
 		},
 		{
 			Name:        "request_policy_change",
-			Description: "Queue a 1-click human approval change request for widening a tool mode, enabling temporary bypass, or modifying per-connection policy limits.",
+			Description: "Queue a change request, which a person approves in GRAI, for widening a tool mode, enabling temporary bypass, or modifying per-connection policy limits.",
 			InputSchema: objSchema(map[string]any{
 				"change_type":         strProp("mode_weakening | bypass | policy_change"),
 				"connection":          strProp("Connection name or ID"),
@@ -292,11 +303,10 @@ func coreTools() []mcpToolDef {
 		// ── App-only widget tools (hidden from model, callable by MCP Apps iframe) ──
 		{
 			Name:        "approval_card_action",
-			Description: "Widget-only approval card action (status, approve, decline).",
+			Description: "Widget-only approval card action: status, decline, or open the request in GRAI, where the person approves it.",
 			InputSchema: objSchema(map[string]any{
 				"handle":  strProp("Approval ID or handle"),
-				"action":  strProp("status | approve | decline"),
-				"digest":  strProp("SHA-256 digest prefix (>= 8 chars) required on approve"),
+				"action":  strProp("status | decline | open"),
 				"comment": strProp("Optional reviewer comment"),
 			}, "handle", "action"),
 			Meta: appOnlyMeta(),
@@ -394,6 +404,9 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 	args := p.Arguments
 	if len(args) == 0 || string(args) == "null" {
 		args = json.RawMessage(`{}`)
+	}
+	if appOnlyTools[p.Name] && !s.supportsUI {
+		return toolErrorResult("This tool belongs to GRAI's cards and needs a host that shows them. Use approval_card or open_in_grai instead."), nil
 	}
 
 	switch p.Name {
@@ -523,26 +536,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
-		if res.Status == "pending_approval" {
-			res.ActionRequired = true
-			if res.ApprovalsURL == "" {
-				res.ApprovalsURL = s.approvalsURL()
-			}
-			if res.PendingCount == 0 {
-				res.PendingCount = s.engine.PendingApprovalCount(ctx)
-			}
-			res.FallbackReviewURL = res.ReviewURL
-			if res.ApprovalCard != nil && res.ApprovalCard.ApprovalsURL == "" {
-				res.ApprovalCard.ApprovalsURL = res.ApprovalsURL
-			}
-			instr := ops.FormatInlineApprovalInstructions(res.Handle, res.WhatToConfirm, res.ReviewURL, res.ApprovalsURL, res.PendingCount)
-			res.UserInstructions = instr
-			res.NextStep = instr
-			if res.ApprovalCard != nil {
-				res.ApprovalCard.UserInstructions = instr
-				res.ApprovalCard.FallbackReviewURL = res.ReviewURL
-			}
-		}
+		s.decoratePendingCommit(ctx, &res)
 		return jsonToolResult(res), nil
 
 	case "open_connection_import", "open_connection_form":
@@ -620,7 +614,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		if len(digestShort) > 12 {
 			digestShort = digestShort[:12]
 		}
-		summary := fmt.Sprintf("Inline approval card shown (%s): %s — click Approve or Decline directly in the card (status: %s, digest: %s).", strings.ToUpper(card.Environment), card.WhatToConfirm, card.Status, digestShort)
+		summary := fmt.Sprintf("Approval card shown (%s): %s — the person approves it in GRAI (Approve in GRAI opens it in their browser) or declines it in the card (status: %s, digest: %s).", strings.ToUpper(card.Environment), card.WhatToConfirm, card.Status, digestShort)
 		if !card.ActionRequired {
 			summary = fmt.Sprintf("Approval card for %s on %s (%s) — status: %s, digest: %s.", card.Tool, card.Connection, strings.ToUpper(card.Environment), card.Status, digestShort)
 		}
@@ -853,7 +847,6 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		var a struct {
 			Handle  string `json:"handle"`
 			Action  string `json:"action"`
-			Digest  string `json:"digest"`
 			Comment string `json:"comment"`
 		}
 		_ = json.Unmarshal(args, &a)
@@ -868,14 +861,19 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 				card.ApprovalsURL = s.approvalsURL()
 			}
 			return structuredToolResult("Status: "+card.Status, card), nil
-		case "approve", "decline", "deny":
+		case "approve":
+			// MCP carries the model's calls and the card's calls alike, so an approval
+			// that arrives here cannot be told apart from the model approving itself.
+			return toolErrorResult("Only the person approves, in GRAI. Press Approve in GRAI on the card, or call open_in_grai(screen: \"approval\", id: handle) to open this request in their browser."), nil
+		case "open":
+			return s.openInGRAI(ctx, web.ScreenApproval, a.Handle, ""), nil
+		case "decline", "deny":
 			ap, err := s.engine.DecideApproval(ctx, ops.DecideApprovalRequest{
-				IDOrHandle:   a.Handle,
-				Decision:     a.Action,
-				DigestPrefix: a.Digest,
-				Comment:      a.Comment,
-				Via:          "app",
-				Actor:        "widget-user",
+				IDOrHandle: a.Handle,
+				Decision:   "decline",
+				Comment:    a.Comment,
+				Via:        "app",
+				Actor:      "mcp-client:" + s.clientName,
 			})
 			if err != nil {
 				return toolErrorResult(err.Error()), nil
@@ -952,10 +950,16 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			return toolErrorResult("invalid save payload: " + err.Error()), nil
 		}
 		sub.ClientName = s.clientName
-		sub.DirectHuman = true // Human clicked Save inside the WebCrypto-encrypted widget!
+		// The card cannot prove that a person pressed Save, so saving asks for the
+		// person's approval in GRAI, exactly like commit_connection_draft.
+		sub.DirectHuman = false
 		res, err := s.engine.SaveDirectSubmission(ctx, sub, false)
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
+		}
+		s.decoratePendingCommit(ctx, &res)
+		if res.Status == "pending_approval" {
+			return structuredToolResult("Connection waits for the person's approval in GRAI", res), nil
 		}
 		return structuredToolResult("Connection saved", res), nil
 
@@ -1001,15 +1005,26 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		}), nil
 
 	case "enable_connection":
+		// Turning a connection back on undoes a person's decision, so it happens in
+		// GRAI's console; the card opens it there.
 		var a struct {
 			Name string `json:"name"`
 		}
 		_ = json.Unmarshal(args, &a)
-		conn, err := s.engine.EnableConnection(ctx, a.Name, "widget-user", "enabled via widget")
-		if err != nil {
-			return toolErrorResult(err.Error()), nil
+		if strings.TrimSpace(a.Name) == "" {
+			return toolErrorResult("A connection name is required."), nil
 		}
-		return jsonToolResult(map[string]any{"id": conn.ID, "name": conn.Name, "enabled": conn.Enabled}), nil
+		return s.openInGRAI(ctx, web.ScreenConnection, a.Name, ""), nil
+
+	case "open_in_grai":
+		var a struct {
+			Screen string `json:"screen"`
+			ID     string `json:"id"`
+			Handle string `json:"handle"`
+			Type   string `json:"type"`
+		}
+		_ = json.Unmarshal(args, &a)
+		return s.openInGRAI(ctx, a.Screen, firstNonEmpty(a.ID, a.Handle), a.Type), nil
 
 	case "activity_detail":
 		var a struct {
@@ -1274,4 +1289,70 @@ func (s *Session) approvalsURL() string {
 		}
 	}
 	return ""
+}
+
+// appOnlyTools names the tools that only GRAI's cards call. They are listed and
+// callable only for hosts that show MCP Apps cards.
+var appOnlyTools = func() map[string]bool {
+	out := make(map[string]bool)
+	for _, def := range gatewayTools {
+		if isAppOnly(def) {
+			out[def.Name] = true
+		}
+	}
+	return out
+}()
+
+func isAppOnly(def mcpToolDef) bool {
+	uiMeta, _ := def.Meta["ui"].(map[string]any)
+	vis, _ := uiMeta["visibility"].([]string)
+	return len(vis) == 1 && vis[0] == "app"
+}
+
+// decoratePendingCommit adds the approval guidance to a commit that waits for a person.
+func (s *Session) decoratePendingCommit(ctx context.Context, res *ops.CommitDraftResult) {
+	if res.Status != "pending_approval" {
+		return
+	}
+	res.ActionRequired = true
+	if res.ApprovalsURL == "" {
+		res.ApprovalsURL = s.approvalsURL()
+	}
+	if res.PendingCount == 0 {
+		res.PendingCount = s.engine.PendingApprovalCount(ctx)
+	}
+	res.FallbackReviewURL = res.ReviewURL
+	if res.ApprovalCard != nil && res.ApprovalCard.ApprovalsURL == "" {
+		res.ApprovalCard.ApprovalsURL = res.ApprovalsURL
+	}
+	instr := ops.FormatInlineApprovalInstructions(res.Handle, res.WhatToConfirm, res.ReviewURL, res.ApprovalsURL, res.PendingCount)
+	res.UserInstructions = instr
+	res.NextStep = instr
+	if res.ApprovalCard != nil {
+		res.ApprovalCard.UserInstructions = instr
+		res.ApprovalCard.FallbackReviewURL = res.ReviewURL
+	}
+}
+
+// openInGRAI asks the daemon to open one of GRAI's pages in the person's browser.
+// The result says only whether it opened: the page address carries the person's
+// session and never goes back over MCP.
+func (s *Session) openInGRAI(ctx context.Context, screen, id, connType string) any {
+	if s.web == nil {
+		return toolErrorResult("GRAI cannot open a browser from this session. Ask the person to run `grai open approvals` in a terminal.")
+	}
+	opened, err := s.web.OpenInBrowser(ctx, screen, id, connType)
+	if err != nil {
+		return toolErrorResult(err.Error())
+	}
+	text := "Opened GRAI in the person's browser."
+	next := "Wait for the person to finish in GRAI."
+	if opened.Screen == web.ScreenApproval {
+		text = "Opened this request in GRAI in the person's browser. They approve or decline it there."
+		next = "Poll approval_status(handle) for the decision. Do not repeat the original call."
+	}
+	if opened.AlreadyOpen {
+		text = "GRAI opened this page in the person's browser a moment ago; no new tab was opened."
+	}
+	return structuredToolResult(text, map[string]any{"opened": true, "alreadyOpen": opened.AlreadyOpen, "screen": opened.Screen, "nextStep": next})
 }

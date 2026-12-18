@@ -995,7 +995,7 @@ func FormatInlineApprovalInstructions(handle, whatToConfirm, reviewURL, approval
 		h = "<ap_...>"
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, `IMMEDIATELY call the MCP tool approval_card(handle: %q) ONCE right now so the user sees the interactive Approve/Decline confirmation card INLINE IN CHAT with the exact action. Do NOT ask the user to click an external browser link instead of showing approval_card. NEVER run grai mcp through shell/python — always call GRAI MCP tools directly. After showing approval_card, poll approval_status(handle) until decided.`, h)
+	fmt.Fprintf(&b, `IMMEDIATELY call the MCP tool approval_card(handle: %q) ONCE right now so the person sees the exact action INLINE IN CHAT. Only the person approves, in GRAI: the card's Approve in GRAI button opens the request in their browser; if this host shows no cards, call open_in_grai(screen: "approval", id: %q) once instead. NEVER run grai mcp through shell/python — always call GRAI MCP tools directly. Then poll approval_status(handle) until decided.`, h, h)
 	if strings.TrimSpace(whatToConfirm) != "" {
 		fmt.Fprintf(&b, " Action to confirm: %s.", strings.TrimSpace(whatToConfirm))
 	}

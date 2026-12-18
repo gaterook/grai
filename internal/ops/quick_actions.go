@@ -85,7 +85,7 @@ func BuildStatusQuickActions(st StatusReport, conns []ConnectionSummary, approva
 			Tool:   "list_approvals",
 			Prompt: "List pending GRAI approvals and show the inline approval card.",
 			URL:    approvalsURL,
-			Reason: "Pending requests are waiting for 1-click inline confirmation.",
+			Reason: "Pending requests are waiting for the person's approval in GRAI.",
 		})
 	}
 	if st.ConnectionCount == 0 {

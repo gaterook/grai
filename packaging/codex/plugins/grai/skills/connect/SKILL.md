@@ -39,10 +39,11 @@ Call a listed tool directly with its connection or use `call_read_tool(connectio
 4. Call `test_connection_draft(draft_id)` to verify connectivity, TLS, and permissions.
    - **TOFU SSH host-key auto-trust by default:** first-time SSH host keys are automatically pinned into the draft/connection, audited as `ssh_host_key_auto_trusted`, and immediately re-tested so SSH tunnels connect cleanly on the very first attempt!
    - If a previously pinned host key changed (or `GRAI_SSH_STRICT_HOST_KEY=1` is set), GRAI does NOT silently overwrite — it returns `needsConfirmation` so the user can review the fingerprint and explicitly trust it (via `test_connection_draft(draft_id, trust: true)`, `grai connections test <id> --trust`, or the Connection Form's **"Trust host key & re-test"** button).
-5. Call `commit_connection_draft(draft_id)` to queue a 1-click change-request approval, then **IMMEDIATELY** call `approval_card(handle)` **once** (passing the canonical `ap_...` `handle`) so the user sees the interactive Approve/Decline confirmation card **INLINE IN CHAT**, and poll `approval_status(handle, wait_seconds=15)`.
-   - **Do NOT** replace `approval_card(handle)` with an external browser link.
+5. Call `commit_connection_draft(draft_id)` to queue a change-request approval, then **IMMEDIATELY** call `approval_card(handle)` **once** (passing the canonical `ap_...` `handle`) so the person sees the request **INLINE IN CHAT**, and poll `approval_status(handle, wait_seconds=15)`.
+   - Only the person approves, in GRAI: the card's **Approve in GRAI** button opens the request in their browser. On a host without cards, call `open_in_grai(screen: "approval", id: handle)` once.
    - **NEVER** run `grai mcp` via bash/python — always call GRAI MCP tools directly.
-   - **Browser links are FALLBACK ONLY** on non-widget CLI hosts or when confirming multiple pending setup connections together (`👉 [Open GRAI Approvals Queue & Confirm All (N pending)](<approvalsUrl>)` + per-item `→ [Open & Confirm <name>](<reviewUrl>)`; never bury links in terse inline word lists like `MySQL · MongoDB · Redis`).
+   - When several setup connections wait, call `open_in_grai(screen: "approvals")` once so the person confirms them together in GRAI; list each item clearly, never in terse inline word lists like `MySQL · MongoDB · Redis`.
+   - A connection saved from the encrypted card also waits for the person's approval in GRAI. The card accepts only secrets typed into it; a local key file, environment variable or secret store is chosen with `grai secret import` or in GRAI's own page (`open_in_grai(screen: "connect", type: "<type>")`).
 
 ## Self-healing unhealthy or missing connections & Quick Actions
 
@@ -52,4 +53,4 @@ Call a listed tool directly with its connection or use `call_read_tool(connectio
 ## Tightening vs. privilege expansion
 
 - **Tightening applies immediately (audited):** `tighten_tool_mode` (`BYPASS -> READ_ONLY -> APPROVAL -> OFF`), `disable_connection`, and `revoke_client`.
-- **Widening access requires 1-click approval:** call `request_policy_change` (for `mode_weakening`, `bypass`, or `policy_change`), **IMMEDIATELY** call `approval_card(handle)` **once** INLINE IN CHAT, and poll `approval_status(handle, wait_seconds=15)`.
+- **Widening access requires the person's approval in GRAI:** call `request_policy_change` (for `mode_weakening`, `bypass`, or `policy_change`), **IMMEDIATELY** call `approval_card(handle)` **once** INLINE IN CHAT, and poll `approval_status(handle, wait_seconds=15)`.

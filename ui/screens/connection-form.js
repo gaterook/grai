@@ -629,6 +629,9 @@ export async function buildSubmissionPayload({
         } else {
           throw new Error(`Refusing to submit "${field.title}" without a daemon ephemeral public key and one-time ticket.`);
         }
+      } else if (mode !== 'loopback') {
+        // GRAI reads local files, environment variables and secret stores only for its own page.
+        throw new Error(`Choose the local source of "${field.title}" in GRAI: press Open in GRAI.`);
       } else if (entry.source === 'file') {
         const filePath = (entry.path || '').trim();
         if (!filePath) {
@@ -1339,12 +1342,20 @@ export function mountConnectionForm(win, options = {}) {
     const modeSelect = doc.createElement('select');
     modeSelect.className = 'gw-select gw-select--sm';
     modeSelect.setAttribute('aria-label', `${field.title} source`);
-    for (const [val, txt] of [
-      ['direct', 'Enter secret directly (encrypted before sending)'],
-      ['file', 'Read from local file (daemon reads file directly)'],
-      ['env', 'Environment variable reference'],
-      ['store', 'External secret store URI (vault://, aws-sm://, gcp-sm://, azure-kv://)'],
-    ]) {
+    // Inside an AI host this form shares the model's MCP connection, so it offers only
+    // secrets typed here (encrypted before sending). Local files, environment variables
+    // and secret stores are chosen in GRAI's own page.
+    const localSourcesAllowed = transport.mode === 'loopback';
+    const secretSources = [['direct', 'Enter secret directly (encrypted before sending)']];
+    if (localSourcesAllowed) {
+      secretSources.push(
+        ['file', 'Read from local file (daemon reads file directly)'],
+        ['env', 'Environment variable reference'],
+        ['store', 'External secret store URI (vault://, aws-sm://, gcp-sm://, azure-kv://)'],
+      );
+    }
+    if (!secretSources.some(([val]) => val === state.source)) state.source = 'direct';
+    for (const [val, txt] of secretSources) {
       const opt = doc.createElement('option');
       opt.value = val;
       opt.textContent = txt;
@@ -1352,6 +1363,18 @@ export function mountConnectionForm(win, options = {}) {
       modeSelect.appendChild(opt);
     }
     box.appendChild(modeSelect);
+    if (!localSourcesAllowed) {
+      const hint = doc.createElement('p');
+      hint.className = 'gw-field__hint';
+      hint.textContent = 'To use a local file, an environment variable or a secret store, open this form in GRAI. ';
+      const openBtn = doc.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'gw-btn gw-btn--ghost gw-btn--sm';
+      openBtn.textContent = 'Open in GRAI';
+      openBtn.addEventListener('click', () => void openFormInGrai());
+      hint.appendChild(openBtn);
+      box.appendChild(hint);
+    }
 
     const directWrap = doc.createElement('div');
     directWrap.className = 'gw-stack gw-stack--sm';
@@ -1428,7 +1451,7 @@ export function mountConnectionForm(win, options = {}) {
       refInput.placeholder = state.source === 'env' ? 'e.g. PGPASSWORD' : 'e.g. vault://secret/data/db#password';
     };
     modeSelect.addEventListener('change', () => {
-      state.source = modeSelect.value;
+      state.source = secretSources.some(([val]) => val === modeSelect.value) ? modeSelect.value : 'direct';
       syncVisibility();
     });
     syncVisibility();
@@ -2182,14 +2205,38 @@ export function mountConnectionForm(win, options = {}) {
         clearDirectSecretsFromDom();
         takenNames.add(name.toLowerCase());
         const crHandle = isRecord(saved) && typeof saved.changeRequestHandle === 'string' ? saved.changeRequestHandle : null;
-        showSuccess(crHandle
-          ? `Connection "${name}" queued for change approval (${crHandle}). Credentials were stored encrypted.`
-          : `Connection "${name}" (${selectedCard.name}) saved and connected.`);
+        if (crHandle && transport.mode !== 'loopback') {
+          // Saving from an AI host waits for the person's approval in GRAI: open it there.
+          let opened = false;
+          try {
+            const openRes = await transport.callTool('approval_card_action', { handle: crHandle, action: 'open' });
+            opened = openRes?.isError !== true;
+          } catch {
+            opened = false;
+          }
+          showSuccess(opened
+            ? `Connection "${name}" waits for your approval. GRAI opened the request in your browser: approve it there. Credentials were stored encrypted.`
+            : `Connection "${name}" waits for your approval in GRAI (${crHandle}). Run \`grai open approvals\` to approve it. Credentials were stored encrypted.`);
+        } else {
+          showSuccess(crHandle
+            ? `Connection "${name}" queued for change approval (${crHandle}). Credentials were stored encrypted.`
+            : `Connection "${name}" (${selectedCard.name}) saved and connected.`);
+        }
       }
     } catch (failure) {
       showError(failure?.message || 'Could not complete connection request.');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const openFormInGrai = async () => {
+    try {
+      const res = await transport.callTool('open_in_grai', { screen: 'connect', type: selectedCard?.type || '' });
+      if (res?.isError === true) throw new Error('GRAI could not open the form. Run `grai open connect` in a terminal.');
+      showSuccess('GRAI opened this form in your browser. Choose the local file, variable or secret store there.');
+    } catch (failure) {
+      showError(failure?.message || 'GRAI could not open the form.');
     }
   };
 
