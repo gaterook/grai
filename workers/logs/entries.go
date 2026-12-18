@@ -285,7 +285,7 @@ func (p plan) openCursor(ctx context.Context, s worker.Session, l gpp.Limits) (p
 	if !ok || s.Open == nil {
 		return state, nil, false, invalid
 	}
-	b, e := s.Open(ctx, strings.Replace(p.op, "_", ".", 1), token)
+	b, e := s.Open(ctx, strings.ReplaceAll(p.op, "_", "."), token)
 	var saved position
 	if e != nil || json.Unmarshal(b, &saved) != nil || saved.V != 1 || saved.Connection != state.Connection || saved.Query != state.Query {
 		return state, nil, false, invalid
@@ -463,7 +463,7 @@ func (p plan) entries(ctx context.Context, c client, l gpp.Limits) (gpp.ToolResu
 			if c.s.Seal == nil {
 				return gpp.ToolResult{}, worker.PublicError("Cursor service unavailable.")
 			}
-			h, e := c.s.Seal(ctx, strings.Replace(p.op, "_", ".", 1), raw(state), 86400)
+			h, e := c.s.Seal(ctx, strings.ReplaceAll(p.op, "_", "."), raw(state), 86400)
 			if e != nil || h == "" {
 				return gpp.ToolResult{}, worker.PublicError("Could not issue the next cursor.")
 			}
