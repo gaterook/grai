@@ -60,7 +60,7 @@ Download prebuilt archives, per-platform Claude Desktop `.mcpb` bundles, `grai-r
 grai clients connect codex
 grai clients connect codex --mode toml
 
-# Claude Desktop (builds deterministic multi-platform .mcpb, or --config-json)
+# Claude Desktop (build a .mcpb for this platform, or use --config-json)
 grai clients connect claude-desktop
 grai clients connect claude-desktop --config-json
 
@@ -70,6 +70,10 @@ grai clients connect claude-code
 # Cursor (merges ~/.cursor/mcp.json preserving existing servers)
 grai clients connect cursor
 ```
+
+With a new Claude Desktop bundle, **Install CLI** is checked by default. On the first enabled launch, GRAI copies the bundled command to `~/.local/bin/grai` on macOS and Linux or `%LOCALAPPDATA%\grai\bin\grai.exe` on Windows. If needed it adds that directory to the current user's PATH through the Zsh, Bash or sh profile or Windows user environment. Open a new terminal and run `grai version`. The connector download runs in the background.
+
+Clear **Install CLI** before launch to use only the extension. GRAI also skips installation when the setting is absent or the command already exists. It never overwrites a separate installation. Unchecking the option leaves existing files intact. To request a fresh install after removing the CLI, launch the extension once with the option off and then enable it again.
 
 ### 2. Ultra-Easy AI Repo Onboarding
 
@@ -150,11 +154,29 @@ Build on the target platform with Go 1.27.5 or later, a C/C++ toolchain for Duck
 bash scripts/build.sh
 ```
 
+The build creates a CLI archive containing just `grai` or `grai.exe` with a separate `checksums.txt` in `dist/cli/`. The second artifact, `dist/grai.mcpb`, contains the same executable and a Claude Desktop manifest. CI saves these two formats per platform. Use `grai clients connect` to create Codex and Claude Code integrations locally.
+
 The [default distribution](docs/go-connector-matrix.md) packages 461 tools across 50 Go connector types in 24 archives. The eight tools for H2 and Microsoft Access use two JDBC archives and a shared Java host. Only those two connector modules are compiled by Maven for distribution. The CLI embeds the catalog and hashes. Keep the matching `dist/packages/grai-runtime-*.gz` files with the release. A plain `go build` skips release packaging and is intended for source development.
 
 Run `dist/grai` directly to use the verified archives in the adjacent `dist/packages` directory. An installer configuration, `GRAI_BASE_URL` or `GRAI_REPO` selects a remote source instead. Mirrors must use HTTPS or loopback HTTP. Set `GRAI_JAVA_BASE_URL` for a private mirror of the pinned JRE. Only unpackaged development builds honor `GRAI_RUNTIME_DIR`.
 
 The daemon reads two optional operator settings at startup. HTTP access requires an environment allowlist in addition to the connection's own base URLs. For example, `GRAI_HTTP_ALLOWED_BASE_URLS='{"dev":["https://api.example.test/v1"]}'` grants that prefix only in dev. Production requires HTTPS. SSH shell commands, file writes, Docker actions and service restarts outside runbooks are disabled by default. An operator can set `GRAI_SSH_EXEC_ENVS=dev,stage` to permit those actions in selected environments, subject to connection restrictions, endpoint limits and approvals.
+
+### Build and test a local MCPB
+
+From the repository root, run the following commands on macOS.
+
+```bash
+bash scripts/build.sh --mcpb
+./dist/grai packages prefetch
+open dist/grai.mcpb
+```
+
+The first build prepares the connector packages. Later runs of `--mcpb` reuse the matching index and its version while rebuilding the CLI and extension. Run `bash scripts/build.sh` after changing connector code, dependencies, descriptors or the release version. On Windows, use `dist/grai.exe` and open the bundle in Claude Desktop.
+
+Prefetching from the checkout populates the local cache for an unpublished build. The copy inside Claude Desktop cannot see the checkout's adjacent packages. Use the same GRAI home and unset remote mirror overrides for this local test. In a published installation, the package mirror must serve the matching connector archives separately from the two CI downloads.
+
+To exercise first launch without touching the current account or opening Claude Desktop, run `go test -count=1 -run '^TestMCPBInstallCLI$' -v ./internal/e2e` on macOS or Linux. The test uses isolated homes and a loopback mirror.
 
 ### Check the connector release
 

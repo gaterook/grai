@@ -3,6 +3,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST="$ROOT/dist"
+if (( $# > 1 )) || [[ -n "${1:-}" && "$1" != --mcpb ]]; then
+  echo "Usage: bash scripts/build.sh [--mcpb]" >&2
+  exit 2
+fi
 VERSION="${VERSION:-$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo "0.6.0")}"
 VERSION="${VERSION#v}"
 # Convert git-describe post-tag suffixes (e.g. 0.6.0-2-gf3c5cca[-dirty] or 0.6.0-dirty)
@@ -35,42 +39,48 @@ if [[ -z "${CGO_ENABLED:-}" ]]; then
 fi
 
 cd "$ROOT"
+OS="$("$GO_BIN" env GOHOSTOS)"
+ARCH="${GRAI_TARGET_ARCH:-$("$GO_BIN" env GOHOSTARCH)}"
+EXE=grai
+[[ "$OS" == windows ]] && EXE=grai.exe
+if [[ ! "$VERSION" =~ ^[a-zA-Z0-9][a-zA-Z0-9.+_-]*$ || ! "$ARCH" =~ ^(amd64|arm64)$ ]]; then
+  echo "Invalid CLI version or target architecture" >&2
+  exit 1
+fi
 if [[ "${GRAI_CONNECTOR_BUILD:-go}" != go ]]; then
   echo "Only the Go distribution is supported. Use scripts/check-go-connectors.sh for the JVM comparison." >&2
   exit 1
 fi
-if [[ "${SKIP_JVM:-0}" != 1 ]]; then
-  source "$ROOT/scripts/jvm-tools.sh"
-  echo "==> Building plugin-host, H2 and Microsoft Access..."
-  (cd "$ROOT/jvm" && "$MVN_BIN" -q -pl plugin-host,modules/h2,modules/msaccess -am -DskipTests package)
-  mkdir -p "$DIST/runtime/modules"
-  cp "$ROOT/jvm/plugin-host/target/plugin-host.jar" "$DIST/runtime/plugin-host.jar"
-  # Clear modules from earlier builds, including the former all-JVM layout.
-  rm -f "$DIST/runtime/modules/"*.jar
-  for module in h2 msaccess; do
-    cp "$ROOT/jvm/modules/$module/target/$module-"*.jar "$DIST/runtime/modules/"
-  done
+# A local extension edit can reuse the last matching release index. The
+# embedded hashes still refer to the original connector build and version.
+if [[ "${1:-}" == --mcpb && -f "$DIST/packages/overlay.json" ]] &&
+   cached="$("$GO_BIN" run -overlay "$DIST/packages/overlay.json" ./scripts/package-cli -arch "$ARCH" -index-version)"; then
+  VERSION="$cached"
+  echo "==> Reusing connector packages for $OS/$ARCH ($VERSION)..."
+else
+  if [[ "${SKIP_JVM:-0}" != 1 ]]; then
+    source "$ROOT/scripts/jvm-tools.sh"
+    echo "==> Building plugin-host, H2 and Microsoft Access..."
+    (cd "$ROOT/jvm" && "$MVN_BIN" -q -pl plugin-host,modules/h2,modules/msaccess -am -DskipTests package)
+    mkdir -p "$DIST/runtime/modules"
+    cp "$ROOT/jvm/plugin-host/target/plugin-host.jar" "$DIST/runtime/plugin-host.jar"
+    # Clear modules from earlier builds, including the former all-JVM layout.
+    rm -f "$DIST/runtime/modules/"*.jar
+    for module in h2 msaccess; do
+      cp "$ROOT/jvm/modules/$module/target/$module-"*.jar "$DIST/runtime/modules/"
+    done
+  fi
+
+  echo "==> Preparing the CLI connector index for $OS/$ARCH..."
+  "$GO_BIN" run ./cmd/grai-pack -runtime "$DIST/runtime" -out "$DIST/packages" -version "$VERSION" -target "$OS-$ARCH"
 fi
 
-echo "==> Building Go connectors and packaging the two JDBC drivers..."
-"$GO_BIN" run ./cmd/grai-pack -runtime "$DIST/runtime" -out "$DIST/packages" -version "$VERSION"
+echo "==> Building GRAI CLI (CGO_ENABLED=${CGO_ENABLED})..."
+LDFLAGS="-s -w -X github.com/gaterook/grai/internal/version.Version=$VERSION -X github.com/gaterook/grai/internal/version.Commit=$COMMIT -X github.com/gaterook/grai/internal/version.BuildDate=$BUILD_DATE"
+GOARCH="$ARCH" CGO_ENABLED="$CGO_ENABLED" "$GO_BIN" build \
+  -overlay "$DIST/packages/overlay.json" -trimpath -ldflags "$LDFLAGS" \
+  -o "$DIST/$EXE" ./cmd/grai
 
-echo "==> Building GRAI binary (CGO_ENABLED=${CGO_ENABLED})..."
-CGO_ENABLED="$CGO_ENABLED" "$GO_BIN" build \
-  -overlay "$DIST/packages/overlay.json" -trimpath \
-  -ldflags "-s -w -X github.com/gaterook/grai/internal/version.Version=$VERSION -X github.com/gaterook/grai/internal/version.Commit=$COMMIT -X github.com/gaterook/grai/internal/version.BuildDate=$BUILD_DATE" \
-  -o "$DIST/grai" \
-  "$ROOT/cmd/grai"
-# Client bundle creation must not write a full runtime into the builder's home.
-stage_home="$(mktemp -d)"
-trap 'rm -rf "$stage_home"' EXIT
-export GRAI_HOME="$stage_home"
-
-echo "==> Staging Codex, Claude Code, and Claude Desktop (.mcpb) packages..."
-"$DIST/grai" clients connect codex --output "$DIST/codex" --no-cli --no-open >/dev/null
-"$DIST/grai" clients connect claude-code --output "$DIST/claude-code" --no-cli --no-open >/dev/null
-"$DIST/grai" clients connect claude-desktop --output "$DIST/grai.mcpb" --no-open >/dev/null
-
-echo "==> Done! Artifacts in $DIST:"
-ls -lh "$DIST/grai" "$DIST/grai.mcpb"
-echo "    Runtime JARs: $(ls -1 "$DIST/runtime/modules"/*.jar 2>/dev/null | wc -l | tr -d ' ') modules"
+echo "==> Packaging the CLI installer archive and Claude Desktop extension..."
+"$GO_BIN" run -overlay "$DIST/packages/overlay.json" -ldflags "$LDFLAGS" ./scripts/package-cli -arch "$ARCH"
+ls -lh "$DIST/cli/"* "$DIST/grai.mcpb"

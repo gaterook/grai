@@ -4,103 +4,102 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  connector-tests:
-    runs-on: ubuntu-latest
+  cli:
+    name: CLI and MCPB (${{ matrix.os }}-${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: linux, arch: amd64, runner: ubuntu-24.04 }
+          - { os: linux, arch: arm64, runner: ubuntu-24.04-arm }
+          - { os: darwin, arch: amd64, runner: macos-15-intel }
+          - { os: darwin, arch: arm64, runner: macos-15 }
+          - { os: windows, arch: amd64, runner: windows-2025 }
+          # The Arm CLI uses the x64 DuckDB worker under Windows emulation.
+          - { os: windows, arch: arm64, runner: windows-2025 }
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
       - uses: actions/setup-java@v4
         with:
           distribution: corretto
           java-version: "25"
           cache: maven
-      - name: Build package index and verify connector contracts
+      - name: Build the CLI installer archive and matching Claude Desktop extension
+        shell: bash
         env:
-          CGO_ENABLED: "0"
+          GRAI_TARGET_ARCH: ${{ matrix.arch }}
+        run: bash scripts/build.sh
+      - name: Check installer, archive contents and embedded CLI
+        shell: bash
+        env:
+          GRAI_TEST_CLI_DIST: ${{ github.workspace }}/dist
+          GRAI_TARGET_ARCH: ${{ matrix.arch }}
+        run: go test -count=1 -run '^TestCLI(Install|Artifacts)$' ./scripts
+      - name: Check user PATH setup, installer and uninstall on Windows
+        if: matrix.os == 'windows' && matrix.arch == 'amd64'
+        env:
+          GRAI_TEST_DOWNLOAD_JAVA: "1"
         run: |
-          bash scripts/build.sh
-          echo "Compressed CLI size in bytes"
-          gzip -6c dist/grai | wc -c
+          go test -count=1 -run '^TestInstallerJava$' ./scripts
+          go test -count=1 -run '^Test(MCPB|Uninstall|WindowsSelfRemoval|ExecutableRemovalRollback)' ./internal/cli
+      - name: Check macOS Keychain, installer and extension launch
+        if: matrix.os == 'darwin'
+        env:
+          CGO_ENABLED: "1"
+          GRAI_TEST_DOWNLOAD_JAVA: "1"
+        run: |
+          go vet ./internal/vault/...
+          go test -count=1 ./internal/vault/...
+          go test -count=1 -run '^TestInstallerJava$' ./scripts
+          go test -count=1 -run '^TestMCPB' ./internal/cli ./internal/e2e
       - name: Fetch disposable database fixtures
+        if: matrix.os == 'linux' && matrix.arch == 'amd64'
         run: |
           for image in postgres:16.13 mysql:8.4.10 mariadb:11.4.5 redis:8.10.3-alpine \
               clickhouse/clickhouse-server:25.8 influxdb:1.8.10-alpine influxdb:2.9.1 influxdb:3.12.1-core; do
             docker pull "$image"
           done
-      - name: Compare release to JVM contracts and execute all 469 tools
+      - name: Check the CLI connector index and execute all 469 tools
+        if: matrix.os == 'linux' && matrix.arch == 'amd64'
         env:
           GRAI_TEST_ALL_TOOLS: "1"
         run: bash scripts/check-go-connectors.sh
-      - name: Vet (CGO_ENABLED=0)
-        env:
-          CGO_ENABLED: "0"
-        run: go vet ./...
-      - name: Test (CGO_ENABLED=0)
+      - name: Vet and run the full Go suite
+        if: matrix.os == 'linux' && matrix.arch == 'amd64'
         env:
           CGO_ENABLED: "0"
           GRAI_TEST_DOWNLOAD_JAVA: "1"
-        run: go test -count=1 ./...
-
-  cross-build:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        target: [darwin, linux, windows]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - name: Compile the CLI and 49 CGO-free connector types on both architectures
-        run: bash scripts/check-cross-build.sh "${{ matrix.target }}"
-
-  macos-cgo-vault-tests:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Vet and test macOS Security.framework CGO vault (arm64)
-        env:
-          CGO_ENABLED: "1"
         run: |
-          go vet ./internal/vault/...
-          go test -count=1 ./internal/vault/...
-      - name: Test macOS installer with a real JRE download
-        env:
-          GRAI_TEST_DOWNLOAD_JAVA: "1"
-        run: go test -count=1 ./scripts
-      - name: Verify cross-arch darwin/amd64 CGO build
-        env:
-          CGO_ENABLED: "1"
-          GOOS: darwin
-          GOARCH: amd64
-          CC: "clang -arch x86_64"
-          CGO_CFLAGS: "-mmacosx-version-min=13.0"
-          CGO_LDFLAGS: "-mmacosx-version-min=13.0"
-        run: go build -trimpath -ldflags "-s -w" -o /tmp/grai_darwin_amd64 ./cmd/grai
-
-  windows-installer:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+          go vet ./...
+          go test -count=1 ./...
+      - name: Save the CLI archive and installer checksum
+        uses: actions/upload-artifact@v7
         with:
-          go-version-file: go.mod
-          cache: true
-      - name: Test Windows PowerShell installer with a real JRE download
-        env:
-          GRAI_TEST_DOWNLOAD_JAVA: "1"
-        run: go test -count=1 ./scripts
-      - name: Test Windows uninstall and executable cleanup
-        run: go test -count=1 -run 'Test(Uninstall|WindowsSelfRemoval|ExecutableRemovalRollback)' ./internal/cli
+          name: grai-cli-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/cli/
+          if-no-files-found: error
+          compression-level: 0
+      - name: Name the extension for its target platform
+        shell: bash
+        run: mv dist/grai.mcpb dist/grai-${{ matrix.os }}-${{ matrix.arch }}.mcpb
+      - name: Save the installable Claude Desktop extension
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/grai-${{ matrix.os }}-${{ matrix.arch }}.mcpb
+          if-no-files-found: error
+          archive: false
 
   ui-tests:
     runs-on: ubuntu-latest
