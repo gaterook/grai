@@ -2111,6 +2111,19 @@ func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 		}
 	}
 	switch connCfg.Type {
+	case "opensearch":
+		auth, _ := m["auth"].(map[string]any)
+		region, _ := auth["awsRegion"].(string)
+		cred, _ := auth["awsCredentials"].(map[string]any)
+		role, _ := cred["roleArn"].(string)
+		if auth["mode"] == "awsSigV4" && role != "" && len(region) > 0 && len(region) <= 32 && strings.Trim(region, "abcdefghijklmnopqrstuvwxyz0123456789-") == "" {
+			host := "sts." + region + ".amazonaws.com"
+			if strings.HasPrefix(region, "cn-") {
+				host += ".cn"
+			}
+			addHost(host)
+			addTCP(host, 443)
+		}
 	case "algolia":
 		id, _ := m["applicationId"].(string)
 		id = strings.ToLower(id)

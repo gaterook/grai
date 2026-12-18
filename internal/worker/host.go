@@ -233,6 +233,10 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 		return h.peer.Notify(gpp.MethodTaintAdd, gpp.TaintAddParams{CallToken: p.CallToken, Value: value})
 	}
 	s.Do = transport(ctx, p.Connection, p.Egress, s)
+	if p.Connection.Type == "opensearch" {
+		s.UserHome = os.Getenv("GRAI_AWS_USER_HOME")
+		s.DoAWS = awsTransport(ctx, p.Egress, s)
+	}
 	switch method {
 	case gpp.MethodConnectorExecute:
 		var v gpp.ExecuteParams

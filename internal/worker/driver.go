@@ -17,6 +17,8 @@ func (e PublicError) Error() string { return string(e) }
 
 // Session is scoped to a single call token and egress grant.
 type Session struct {
+	UserHome    string
+	DoAWS       func(*http.Request) (*http.Response, error)
 	CallerScope func(context.Context) (string, error)
 	Seal        func(context.Context, string, json.RawMessage, int64) (string, error)
 	Open        func(context.Context, string, string) (json.RawMessage, error)

@@ -154,3 +154,18 @@ func transport(ctx context.Context, c gpp.ConnectionConfig, g gpp.EgressGrant, s
 		return t.RoundTrip(r)
 	}
 }
+
+// Keep cloud authentication isolated from the database's custom root CA,
+// tunnel, and private address grants.
+func awsTransport(ctx context.Context, g gpp.EgressGrant, s Session) func(*http.Request) (*http.Response, error) {
+	sts := regexp.MustCompile(`^sts\.[a-z0-9-]+\.amazonaws\.com(\.cn)?$`)
+	g.AllowPrivate = nil
+	do := transport(ctx, gpp.ConnectionConfig{Config: json.RawMessage("{}")}, g, s)
+	return func(r *http.Request) (*http.Response, error) {
+		if r == nil || r.URL == nil || r.URL.Scheme != "https" || !sts.MatchString(r.URL.Hostname()) ||
+			(r.URL.Port() != "" && r.URL.Port() != "443") || !slices.Contains(g.TCP, r.URL.Hostname()+":443") {
+			return nil, forbidden
+		}
+		return do(r)
+	}
+}
