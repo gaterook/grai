@@ -2146,8 +2146,25 @@ func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 	switch kind {
 	case "http":
 		bases, _ := m["baseUrls"].([]any)
+		auth, _ := m["auth"].(map[string]any)
+		if auth["type"] == "oauthClient" {
+			bases = append(bases, auth["tokenUrl"])
+		}
 		for _, base := range bases {
-			extractFromSection(map[string]any{"url": base}, 0)
+			s, _ := base.(string)
+			u, err := url.Parse(s)
+			if err != nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+				continue
+			}
+			port := 443
+			if u.Scheme == "http" {
+				port = 80
+			}
+			if u.Port() != "" {
+				port, _ = strconv.Atoi(u.Port())
+			}
+			addHost(u.Hostname())
+			addTCP(u.Hostname(), port)
 		}
 	case "aws", "s3", "dynamodb", "athena", "redshift":
 		region, _ := m["region"].(string)

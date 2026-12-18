@@ -2,8 +2,10 @@ package worker
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -190,10 +192,69 @@ func transport(ctx context.Context, c gpp.ConnectionConfig, g gpp.EgressGrant, s
 			configErr = PublicError("Invalid CA certificate.")
 		}
 	}
+	connectTimeout := time.Duration(0)
+	if c.Type == "http" {
+		var cfg struct {
+			BaseURLs []string
+			Advanced struct{ ConnectTimeoutSeconds int }
+			TLS      struct {
+				CACertificates, MinVersion string
+				Pins                       []string
+			}
+		}
+		cfg.Advanced.ConnectTimeoutSeconds = 5
+		if json.Unmarshal(c.Config, &cfg) != nil || config.SSHTunnel.Host != "" || ca != "" || cfg.Advanced.ConnectTimeoutSeconds < 1 || cfg.Advanced.ConnectTimeoutSeconds > 30 {
+			configErr = forbidden
+		}
+		connectTimeout = time.Duration(cfg.Advanced.ConnectTimeoutSeconds) * time.Second
+		if cfg.TLS.MinVersion == "TLSv1.3" {
+			tlsConfig.MinVersion = tls.VersionTLS13
+		}
+		if cfg.TLS.CACertificates != "" {
+			roots, err := x509.SystemCertPool()
+			if err != nil || !roots.AppendCertsFromPEM([]byte(cfg.TLS.CACertificates)) {
+				configErr = forbidden
+			} else {
+				tlsConfig.RootCAs = roots
+			}
+		}
+		if len(cfg.TLS.Pins) > 0 {
+			for _, pin := range cfg.TLS.Pins {
+				data, e := base64.StdEncoding.DecodeString(strings.TrimPrefix(pin, "sha256/"))
+				if !strings.HasPrefix(pin, "sha256/") || e != nil || len(data) != 32 {
+					configErr = forbidden
+				}
+			}
+			tlsConfig.VerifyConnection = func(cs tls.ConnectionState) error {
+				// TLS verifies names and trust first. The configured resource pins are
+				// additional constraints and do not apply to a separate OAuth issuer.
+				if cs.ServerName != "" && !slices.ContainsFunc(cfg.BaseURLs, func(b string) bool {
+					u, e := url.Parse(b)
+					return e == nil && strings.EqualFold(u.Hostname(), cs.ServerName)
+				}) {
+					return nil
+				}
+				for _, chain := range cs.VerifiedChains {
+					for _, cert := range chain {
+						sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+						if slices.Contains(cfg.TLS.Pins, "sha256/"+base64.StdEncoding.EncodeToString(sum[:])) {
+							return nil
+						}
+					}
+				}
+				return forbidden
+			}
+		}
+	}
 	t := &http.Transport{
 		TLSClientConfig: tlsConfig, DisableKeepAlives: true, TLSHandshakeTimeout: 10 * time.Second,
 		MaxResponseHeaderBytes: 1 << 20,
 		DialContext: func(_ context.Context, _, address string) (net.Conn, error) {
+			if c.Type == "http" {
+				dctx, cancel := context.WithTimeout(ctx, connectTimeout)
+				defer cancel()
+				return Dial(dctx, address, g)
+			}
 			if config.SSHTunnel.Host != "" {
 				return config.SSHTunnel.Dial(ctx, s, address, g)
 			}
@@ -236,6 +297,18 @@ func transport(ctx context.Context, c gpp.ConnectionConfig, g gpp.EgressGrant, s
 			if err := s.Taint(value); err != nil {
 				return nil, err
 			}
+		}
+		if c.Type == "http" && r.URL.Scheme == "http" {
+			if c.Env == gpp.EnvProd {
+				return nil, forbidden
+			}
+			plain := t.Clone()
+			plain.DialContext = func(_ context.Context, _, address string) (net.Conn, error) {
+				dctx, cancel := context.WithTimeout(ctx, connectTimeout)
+				defer cancel()
+				return dial(dctx, address, g, true)
+			}
+			return plain.RoundTrip(r)
 		}
 		return t.RoundTrip(r)
 	}

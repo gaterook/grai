@@ -2,6 +2,8 @@ package worker
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -135,6 +137,29 @@ func TestAzureDataGrant(t *testing.T) {
 	for name, ok := range map[string]bool{"demo.blob.core.windows.net": true, "demo.vault.azure.net": true, "demo.azconfig.io": true, "demo.azconfig.azure.us": false, "demo.evil.vault.azure.net": false, "demo.blob.core.windows.net.invalid": false} {
 		if azureDataHost("AzureCloud", name, grant) != ok {
 			t.Fatal(name)
+		}
+	}
+}
+
+func TestHTTPResourcePins(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) }))
+	defer server.Close()
+	addr := server.Listener.Addr().String()
+	grant := gpp.EgressGrant{Hosts: []string{"127.0.0.1"}, TCP: []string{addr}, AllowPrivate: []string{"127.0.0.1/32"}}
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	hash := sha256.Sum256(server.Certificate().RawSubjectPublicKeyInfo)
+	for _, match := range []bool{true, false} {
+		if !match {
+			hash[0] ^= 1
+		}
+		cfg, _ := json.Marshal(map[string]any{"baseUrls": []string{server.URL}, "tls": map[string]any{"caCertificates": string(ca), "minVersion": "TLSv1.3", "pins": []string{"sha256/" + base64.StdEncoding.EncodeToString(hash[:])}}})
+		req, _ := http.NewRequestWithContext(t.Context(), "GET", server.URL, nil)
+		r, err := transport(t.Context(), gpp.ConnectionConfig{Type: "http", Config: cfg}, grant, Session{})(req)
+		if err == nil {
+			r.Body.Close()
+		}
+		if (err == nil) != match {
+			t.Errorf("pin match %v, error %v", match, err)
 		}
 	}
 }
