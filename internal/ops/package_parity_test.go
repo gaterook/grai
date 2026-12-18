@@ -16,6 +16,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/packages"
+	"github.com/gaterook/grai/internal/store"
 )
 
 // TestPackageParity compares the full release against the sibling runtime used
@@ -214,6 +215,7 @@ func TestPackageParity(t *testing.T) {
 					t.Fatalf("unexpected tool count for %s on an empty endpoint: %d", typ.Type, len(baseline))
 				}
 				comparePackageTools(t, "connector/tools/"+typ.Type, baseline, live)
+				compareConfiguredTools(t, ctx, typ.Type, local, e, baseline)
 				loadedTools += len(typ.Tools)
 			}
 			if len(seen) != len(kinds) {
@@ -277,4 +279,61 @@ func comparePackageTools(t *testing.T, source string, want, got []gpp.ToolDefini
 	for name := range expected {
 		t.Errorf("%s: missing tool %q", source, name)
 	}
+}
+
+// Several drivers add subscription, region, project or zone details to tool
+// descriptions and argument schemas. Use synthetic saved connections in both
+// installations without making a single network or credential request.
+func compareConfiguredTools(t *testing.T, ctx context.Context, kind string, legacy, packaged *Engine, empty []gpp.ToolDefinition) {
+	t.Helper()
+	var configs []string
+	switch kind {
+	case "aws":
+		configs = []string{
+			`{"regions":["eu-west-1","eu-central-1"],"credentials":{"source":"accessKey","accessKeyId":"AKIA1234567890123456"}}`,
+			`{"regions":["us-east-1","eu-west-1"],"credentials":{"source":"accessKey","accessKeyId":"AKIA1234567890123456"}}`}
+	case "azure":
+		configs = []string{
+			`{"tenantId":"11111111-1111-1111-1111-111111111111","credentials":{"source":"clientSecret","clientId":"11111111-1111-1111-1111-111111111111"},"subscriptions":["22222222-2222-2222-2222-222222222222"]}`,
+			`{"tenantId":"11111111-1111-1111-1111-111111111111","credentials":{"source":"clientSecret","clientId":"11111111-1111-1111-1111-111111111111"},"subscriptions":["33333333-3333-3333-3333-333333333333"]}`}
+	case "cloudflare":
+		configs = []string{
+			`{"accountId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","zones":["example.com"],"credentials":{}}`,
+			`{"accountId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","zones":["example.org"],"credentials":{}}`}
+	case "gcp":
+		configs = []string{
+			`{"scopes":["projects/sample-project","folders/123"],"liveGet":false,"credentials":{"source":"adc"}}`,
+			`{"scopes":["organizations/456"],"metricsProjects":["metrics-project"],"credentials":{"source":"adc"}}`}
+	default:
+		return
+	}
+	for i, data := range configs {
+		name := kind + []string{"-zeta", "-alpha"}[i]
+		for _, engine := range []*Engine{legacy, packaged} {
+			c := store.Connection{ID: "cn_" + name, Name: name, Type: kind, Env: "dev", ConfigJSON: []byte(data), Enabled: true}
+			if err := engine.store.CreateConnection(ctx, &c); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	want, err := legacy.FetchLiveConnectorTools(ctx, "", kind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := packaged.FetchLiveConnectorTools(ctx, "", kind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := false
+	for _, def := range want {
+		for _, orig := range empty {
+			if def.Name == orig.Name && orig.Description != def.Description {
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		t.Fatalf("%s fixtures did not trigger the reference endpoint customizations", kind)
+	}
+	comparePackageTools(t, "configured/"+kind, want, got)
 }
