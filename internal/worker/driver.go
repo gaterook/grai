@@ -19,16 +19,20 @@ type Session struct {
 	Secret func(context.Context, string) (string, error)
 	Do     func(*http.Request) (*http.Response, error)
 	Home   string
+	Taint  func(string) error
 }
 
 type Driver struct {
-	Tools    []string
-	Classify func(gpp.ClassifyParams) gpp.Classification
-	Preview  func(gpp.DescribeActionParams) gpp.ActionPreview
-	Execute  func(context.Context, Session, gpp.ExecuteParams) (gpp.ToolResult, error)
-	Test     func(context.Context, Session, gpp.TestParams) gpp.TestResult
-	Suggest  func(context.Context, Session, gpp.SuggestParams) gpp.Suggestions
-	Prepare  func(context.Context, Session, gpp.PrepareParams) (gpp.PreparedAction, error)
-	Describe func(context.Context, Session, gpp.DescribeConnectionParams) (gpp.DescribeConnectionResult, error)
-	Health   func(context.Context, Session, gpp.TestParams) gpp.HealthResult
+	Masked           bool
+	Supports         func(gpp.SupportsToolParams) gpp.SupportsToolResult
+	DiscoverProjects func(context.Context, Session, gpp.TestParams) gpp.TestResult
+	Tools            []string
+	Classify         func(gpp.ClassifyParams) gpp.Classification
+	Preview          func(gpp.DescribeActionParams) gpp.ActionPreview
+	Execute          func(context.Context, Session, gpp.ExecuteParams) (gpp.ToolResult, error)
+	Test             func(context.Context, Session, gpp.TestParams) gpp.TestResult
+	Suggest          func(context.Context, Session, gpp.SuggestParams) gpp.Suggestions
+	Prepare          func(context.Context, Session, gpp.PrepareParams) (gpp.PreparedAction, error)
+	Describe         func(context.Context, Session, gpp.DescribeConnectionParams) (gpp.DescribeConnectionResult, error)
+	Health           func(context.Context, Session, gpp.TestParams) gpp.HealthResult
 }

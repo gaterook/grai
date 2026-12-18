@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,6 +16,23 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 )
+
+var pineconeData = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,127}\.svc\.[a-z0-9][a-z0-9.-]{0,127}\.pinecone\.io$`)
+
+// Only Pinecone's control plane may introduce a service-specific data
+// endpoint. Never extend the local/private address grant to a remote service.
+func httpGrant(c gpp.ConnectionConfig, grant gpp.EgressGrant, address string) gpp.EgressGrant {
+	if c.Type != "pinecone" {
+		return grant
+	}
+	host, port, err := net.SplitHostPort(address)
+	host = strings.ToLower(host)
+	if err != nil || port != "443" || !slices.Contains(grant.TCP, "api.pinecone.io:443") ||
+		host != "api.pinecone.io" && !pineconeData.MatchString(host) {
+		return gpp.EgressGrant{}
+	}
+	return gpp.EgressGrant{Hosts: []string{host}, TCP: []string{address}, CorePorts: grant.CorePorts}
+}
 
 const forbidden = PublicError("Destination is outside the connection grant.")
 
@@ -98,7 +116,7 @@ func transport(ctx context.Context, c gpp.ConnectionConfig, g gpp.EgressGrant, s
 			if config.SSHTunnel.Host != "" {
 				return config.SSHTunnel.Dial(ctx, s, address, g)
 			}
-			return Dial(ctx, address, g)
+			return Dial(ctx, address, httpGrant(c, g, address))
 		},
 	}
 	// Use RoundTrip directly. No redirects, proxy environment or replay of an
@@ -107,8 +125,16 @@ func transport(ctx context.Context, c gpp.ConnectionConfig, g gpp.EgressGrant, s
 		if configErr != nil || r == nil || r.URL == nil || r.URL.User != nil || r.Host != "" && r.Host != r.URL.Host || r.URL.Scheme != "http" && r.URL.Scheme != "https" {
 			return nil, forbidden
 		}
+		if c.Type == "pinecone" && (r.URL.Scheme != "https" || config.SSHTunnel.Host != "" || ca != "") {
+			return nil, forbidden
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if value, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Basic "); ok && s.Taint != nil {
+			if err := s.Taint(value); err != nil {
+				return nil, err
+			}
 		}
 		return t.RoundTrip(r)
 	}

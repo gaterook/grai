@@ -24,6 +24,9 @@ type Asset struct {
 	RawSize   int64
 	Manifest  json.RawMessage `json:",omitempty"`
 	Platform  string          `json:",omitempty"`
+	// A shared JVM module still publishes these types at load, but requests
+	// for them are routed exclusively to the selected native archive.
+	ExcludedTypes []string `json:",omitempty"`
 }
 
 type Index struct {

@@ -833,7 +833,7 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 		}
 	}
 	if dec.Outcome != policy.OutcomeDeny && dec.Outcome != policy.OutcomeUnknownTool {
-		cls, preview, preparedState, err = e.classifyAndDescribe(ctx, conn, connCfg, pv, mod, callID, toolName, argsRaw, false, recheck)
+		cls, preview, preparedState, err = e.classifyAndDescribe(ctx, conn, connCfg, pv, mod, grant.ID, callID, toolName, argsRaw, false, recheck)
 		if err == nil {
 			dec = e.policy.Decide(pv, connCfg, cls)
 		}
@@ -958,7 +958,7 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 
 	case policy.OutcomeAllow:
 		start := time.Now()
-		res, maskedCnt, err := e.executeConnectorTool(ctx, conn, *connCfg, mod, grant.ClientName, callID, toolName, argsRaw, false, "", nil, dec, recheck)
+		res, maskedCnt, err := e.executeConnectorTool(ctx, conn, *connCfg, mod, grant.ID, callID, toolName, argsRaw, false, "", nil, dec, recheck)
 		elapsedMs := time.Since(start).Milliseconds()
 		maskedArgs, _, _ := e.masker.TreeJSON(argsRaw, nil, dec.Mask)
 		if err != nil {
@@ -1057,9 +1057,15 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 		}, nil
 
 	case policy.OutcomeApproval:
-		// If prepare wasn't run yet and connector supports prepare, get prepared preview now.
-		if preview.Text == "" {
-			_, p2, ps2, perr := e.classifyAndDescribe(ctx, conn, connCfg, pv, mod, callID, toolName, argsRaw, true, recheck)
+		// A description is not a prepared action. Native mutations may need a
+		// live precondition check even if they have a static preview.
+		native := e.nativeModule(mod)
+		if preview.Text == "" || native && cls.Kind == gpp.ClassificationMutation && hasCapability(mod.Capabilities, "prepare") {
+			_, p2, ps2, perr := e.classifyAndDescribe(ctx, conn, connCfg, pv, mod, grant.ID, callID, toolName, argsRaw, true, recheck)
+			var unchanged noChange
+			if errors.As(perr, &unchanged) {
+				return ToolCallResponse{Status: "ok", RuleID: dec.RuleID, Result: &gpp.ToolResult{Content: []gpp.Content{gpp.TextContent(string(unchanged))}}}, nil
+			}
 			if perr != nil && recheck != nil {
 				return ToolCallResponse{Status: "denied", RuleID: "core.prepare-error", Reason: e.masker.Text(perr.Error(), nil, dec.Mask).Text}, nil
 			}
@@ -1081,6 +1087,12 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 		preview.Text = e.masker.Text(preview.Text, nil, mask.SecretsOnly).Text
 		preview.Summary = e.masker.Text(preview.Summary, nil, mask.SecretsOnly).Text
 
+		if native {
+			preparedState, err = bindNativeAction(*mod, preparedState, preview.Payload)
+			if err != nil {
+				return ToolCallResponse{Status: "denied", RuleID: "core.prepare-error", Reason: "Unable to bind connector action."}, nil
+			}
+		}
 		ticket, err := e.approvals.RequestOrReuse(ctx, approval.NewRequest{
 			Kind:          store.ApprovalKindToolCall,
 			EndpointID:    ep.ID,
@@ -1306,7 +1318,7 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 			return nil
 		}
 	}
-	res, _, execErr := e.executeConnectorTool(ctx, conn, connCfg, mod, ap.ClientLabel, ap.ID, ap.ToolName, callDoc.Arguments, true, ap.ID, ap.PreparedStateJSON, *verified.Decision, recheck)
+	res, _, execErr := e.executeConnectorTool(ctx, conn, connCfg, mod, ap.ClientID, ap.ID, ap.ToolName, callDoc.Arguments, true, ap.ID, ap.PreparedStateJSON, *verified.Decision, recheck)
 	if execErr != nil {
 		e.recordToolCallDetail(ctx, toolCallDetailInput{
 			CallID:         ap.ID,
@@ -1698,7 +1710,7 @@ func (e *Engine) classifyAndDescribe(
 	connCfg *gpp.ConnectionConfig,
 	pv policy.PairView,
 	mod *ModuleInfo,
-	callID, toolName string,
+	callerScope, callID, toolName string,
 	argsRaw json.RawMessage,
 	prepare bool,
 	recheck func() error,
@@ -1755,15 +1767,37 @@ func (e *Engine) classifyAndDescribe(
 			defer callTaint.Clear()
 			permit, perr := e.hosts.Registry().Open(
 				hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(connCfg.SecretFields, mod.SecretPointers),
-				&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "prepare", conn.ConfigJSON), true,
+				&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, callerScope, conn.ConfigJSON), true,
 			)
+			if perr != nil && hp.Spec.Native {
+				return nil, preview, nil, perr
+			}
 			if perr == nil {
 				defer permit.Close()
 				lim := *view.Limits
-				if prep, err := hp.Prepare(ctx, gpp.PrepareParams{
+				prep, err := hp.Prepare(ctx, gpp.PrepareParams{
 					Generation: mod.Generation, CallToken: permit.Token(), Call: tc, Connection: hashed,
 					TimeoutMs: lim.ToolTimeoutMs, Limits: lim, Egress: e.egressGrantFor(hashed),
-				}); err == nil && prep.Preview != nil {
+				})
+				if hp.Spec.Native {
+					if err != nil || permit.TaintOverLimit() {
+						return nil, preview, nil, errors.New("Connector preparation failed.")
+					}
+					message := e.masker.Text(prep.Message, callTaint.taint, mask.SecretsOnly).Text
+					switch prep.Outcome {
+					case gpp.PreparedNoChange:
+						return nil, preview, nil, noChange(message)
+					case gpp.PreparedReject:
+						return nil, preview, nil, fmt.Errorf("connector refused action: %s", message)
+					case gpp.PreparedApproval:
+						if prep.Preview == nil {
+							return nil, preview, nil, errors.New("Missing approval preview.")
+						}
+					default:
+						return nil, preview, nil, errors.New("Invalid preparation result.")
+					}
+				}
+				if err == nil && prep.Preview != nil {
 					preview = *prep.Preview
 					preparedState = prep.PreparedState
 				}
@@ -1814,6 +1848,14 @@ func (e *Engine) executeConnectorTool(
 			return gpp.ToolResult{}, 0, err
 		}
 	} else {
+		var approvedPayload json.RawMessage
+		if approved {
+			var err error
+			preparedState, approvedPayload, err = unpackNativeAction(mod, e.nativeModule(mod), preparedState)
+			if err != nil {
+				return gpp.ToolResult{}, 0, err
+			}
+		}
 		m, hp, err := e.getConnectorHost(ctx, conn.Type, localDBWriteDirs(connCfg, e.homeDir)...)
 		if err != nil {
 			return gpp.ToolResult{}, 0, err
@@ -1841,18 +1883,19 @@ func (e *Engine) executeConnectorTool(
 			timeoutMs = 30000
 		}
 		rawRes, err = hp.Execute(ctx, gpp.ExecuteParams{
-			Generation:    mod.Generation,
-			CallID:        callID,
-			CallToken:     permit.Token(),
-			Tool:          toolName,
-			Arguments:     argsRaw,
-			Connection:    hashed,
-			TimeoutMs:     timeoutMs,
-			Approved:      approved,
-			ApprovalID:    approvalID,
-			PreparedState: preparedState,
-			Limits:        dec.Limits,
-			Egress:        e.egressGrantFor(hashed),
+			Generation:      mod.Generation,
+			CallID:          callID,
+			CallToken:       permit.Token(),
+			Tool:            toolName,
+			Arguments:       argsRaw,
+			Connection:      hashed,
+			TimeoutMs:       timeoutMs,
+			Approved:        approved,
+			ApprovalID:      approvalID,
+			PreparedState:   preparedState,
+			ApprovedPayload: approvedPayload,
+			Limits:          dec.Limits,
+			Egress:          e.egressGrantFor(hashed),
 		})
 		if err != nil {
 			return gpp.ToolResult{}, 0, errors.New(e.masker.Text(err.Error(), callTaint.taint, dec.Mask).Text)
@@ -2042,6 +2085,10 @@ func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 		}
 	}
 
+	if connCfg.Type == "pinecone" {
+		addHost("api.pinecone.io")
+		addTCP("api.pinecone.io", 443)
+	}
 	allowPrivate := []string{
 		"127.0.0.0/8",
 		"::1/128",

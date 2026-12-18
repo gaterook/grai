@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/gaterook/grai/internal/catalog"
@@ -25,8 +26,11 @@ func packagedRuntime(home string, index packages.Index) (*RuntimeDiscovery, erro
 	}
 	d.PluginHostJar = packages.ActivePath(home, host)
 	for _, asset := range index.Assets {
-		if asset.Platform != "" || asset.ID == "plugin-host" {
+		if asset.ID == "plugin-host" {
 			continue
+		}
+		if packages.ActivePath(home, asset) == "" {
+			return nil, fmt.Errorf("invalid package for this platform: %s", asset.ID)
 		}
 		var manifest ModuleManifest
 		if err := json.Unmarshal(asset.Manifest, &manifest); err != nil {
@@ -36,12 +40,15 @@ func packagedRuntime(home string, index packages.Index) (*RuntimeDiscovery, erro
 			return nil, fmt.Errorf("mismatched packaged module %q", asset.ID)
 		}
 		for _, info := range moduleDescriptors(manifest, packages.ActivePath(home, asset), asset.RawSHA256) {
+			if slices.Contains(asset.ExcludedTypes, info.ConnectorType) {
+				continue
+			}
 			if _, dup := d.ByType[info.ConnectorType]; dup {
 				return nil, fmt.Errorf("duplicate packaged type %s", info.ConnectorType)
 			}
 			d.ByType[info.ConnectorType] = info
 		}
-		if packages.Active(home, asset) {
+		if asset.Platform == "" && packages.Active(home, asset) {
 			d.JarCount++
 		}
 	}
@@ -130,7 +137,16 @@ func (e *Engine) configurePackagedHost(spec *gpp.HostSpec, mod ModuleInfo) error
 	spec.Native = asset.Platform != ""
 	spec.Prepare = func(ctx context.Context, startup *gpp.HostSpec) error {
 		startup.TypeToolHashes = make(map[string]map[string]string)
-		for id, info := range e.runtime.ByType {
+		expected := e.runtime.ByType
+		if len(asset.ExcludedTypes) > 0 {
+			// Verify every definition served by this JAR, including the types
+			// routed elsewhere. No unverified declarations can disappear at load.
+			expected = map[string]ModuleInfo{}
+			for _, info := range moduleDescriptors(*mod.Manifest, mod.JARPath, mod.SHA256) {
+				expected[info.ConnectorType] = info
+			}
+		}
+		for id, info := range expected {
 			if info.ModuleID != mod.ModuleID {
 				continue
 			}
@@ -175,4 +191,41 @@ func (e *Engine) recheckPackageAccess(ctx context.Context, grant store.ClientGra
 		return fmt.Errorf("%w: tool access changed during connector startup", ErrAccessDenied)
 	}
 	return ctx.Err()
+}
+
+// noChange stops a prepared call before creating an approval or dispatching it.
+type noChange string
+
+func (n noChange) Error() string { return string(n) }
+
+func (e *Engine) nativeModule(mod *ModuleInfo) bool {
+	if mod == nil || !e.runtime.managed() {
+		return false
+	}
+	a, ok := e.runtime.index.Find(mod.ModuleID)
+	return ok && a.Platform != ""
+}
+
+// The core includes PreparedState in the approval digest. Bind the selected
+// worker and the preview payload so an update cannot change either at dispatch.
+type nativeAction struct {
+	Generation string          `json:"graiNativeGeneration"`
+	SHA256     string          `json:"sha256"`
+	State      json.RawMessage `json:"state,omitempty"`
+	Payload    json.RawMessage `json:"payload,omitempty"`
+}
+
+func bindNativeAction(mod ModuleInfo, state, payload json.RawMessage) (json.RawMessage, error) {
+	return json.Marshal(nativeAction{mod.Generation, mod.SHA256, state, payload})
+}
+func unpackNativeAction(mod *ModuleInfo, native bool, data json.RawMessage) (json.RawMessage, json.RawMessage, error) {
+	var envelope nativeAction
+	bound := json.Unmarshal(data, &envelope) == nil && envelope.Generation != ""
+	if !bound && !native {
+		return data, nil, nil
+	}
+	if !native || !bound || mod == nil || mod.Generation != envelope.Generation || mod.SHA256 != envelope.SHA256 {
+		return nil, nil, fmt.Errorf("%w: connector changed after approval", ErrAccessDenied)
+	}
+	return envelope.State, envelope.Payload, nil
 }

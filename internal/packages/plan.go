@@ -6,13 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 )
 
 func (idx Index) Driver(kind string) (Asset, bool) {
 	for _, a := range idx.Assets {
-		if len(a.Manifest) == 0 || a.Platform != "" {
+		if len(a.Manifest) == 0 || !currentPlatform(a) || slices.Contains(a.ExcludedTypes, kind) {
 			continue
 		}
 		var m struct {

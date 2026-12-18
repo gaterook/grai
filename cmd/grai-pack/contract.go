@@ -20,7 +20,7 @@ const contractPath = "cmd/grai-pack/testdata/contract.json"
 func buildContract(idx packages.Index) (map[string]string, error) {
 	digests := make(map[string]string)
 	for _, a := range idx.Assets {
-		if a.ID == "plugin-host" || a.Platform != "" {
+		if a.ID == "plugin-host" {
 			continue
 		}
 		var m struct {
@@ -45,8 +45,14 @@ func buildContract(idx packages.Index) (map[string]string, error) {
 		}
 		for _, desc := range m.Types {
 			var id string
-			if json.Unmarshal(desc["id"], &id) != nil || id == "" || strings.Contains(id, "/") || digests[id] != "" {
+			if json.Unmarshal(desc["id"], &id) != nil || id == "" || strings.Contains(id, "/") {
 				return nil, fmt.Errorf("%s: invalid or duplicate connector %q", a.ID, id)
+			}
+			if slices.Contains(a.ExcludedTypes, id) {
+				continue
+			}
+			if digests[id] != "" {
+				return nil, fmt.Errorf("%s: duplicate connector %q", a.ID, id)
 			}
 			var tools []json.RawMessage
 			if err := json.Unmarshal(desc["tools"], &tools); err != nil || len(tools) == 0 {

@@ -29,8 +29,17 @@ func TestPackagedConnectors(t *testing.T) {
 	if len(idx.Assets) == 0 {
 		t.Fatal("missing release overlay")
 	}
-	for _, pilot := range []bool{false, true} {
+	sqlite, _ := idx.Driver("sqlite")
+	cases := []bool{false}
+	if _, err := os.Stat(filepath.Join(root, "pilot", "worker.json")); err == nil && sqlite.Platform == "" {
+		cases = append(cases, true)
+	}
+	for _, pilot := range cases {
 		label := "jdbc"
+		native := pilot || sqlite.Platform != ""
+		if native {
+			label = "native"
+		}
 		if pilot {
 			label = "go"
 		}
@@ -98,13 +107,22 @@ func TestPackagedConnectors(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := int32(2)
-			if pilot {
+			if native {
 				want = 1
 			}
 			if calls.Load() != want {
 				t.Fatalf("got %d downloads, want %d", calls.Load(), want)
 			}
-			st, err := eng.ConnectorPackage("postgres")
+			cachedKind, activeKind := "postgres", "mysql"
+			if !pilot {
+				if a, _ := idx.Driver(cachedKind); a.ID != sqlite.ID {
+					cachedKind = "sqlite"
+				}
+				if a, _ := idx.Driver(activeKind); a.ID != sqlite.ID {
+					activeKind = "sqlite"
+				}
+			}
+			st, err := eng.ConnectorPackage(cachedKind)
 			if err != nil || st.State != "cached" {
 				t.Fatalf("shared package not cached: %v %v", st, err)
 			}
@@ -130,16 +148,16 @@ func TestPackagedConnectors(t *testing.T) {
 					t.Fatalf("query: %v %s", err, result)
 				}
 			}
-			if st, err := eng.ConnectorPackage("mysql"); err != nil || st.State != "active" {
+			if st, err := eng.ConnectorPackage(activeKind); err != nil || st.State != "active" {
 				t.Fatalf("active: %v,%v", st, err)
 			}
-			if host, ok := idx.Find("plugin-host"); pilot && ok && packages.Active(home, host) {
-				t.Fatal("Go pilot started Java")
+			if host, ok := idx.Find("plugin-host"); native && ok && packages.Active(home, host) {
+				t.Fatal("native worker started Java")
 			}
 			if st, _ := eng.ConnectorPackage("redis"); st.State != "missing" {
 				t.Fatal("unrelated module activated")
 			}
-			if pilot {
+			if pilot && len(eng.runtime.ByType["sqlite"].ToolDefs) < 10 {
 				write, err := eng.CallTool(ctx, ToolCallRequest{ClientName: "codex", Connection: "local-sqlite", ToolName: "sql_execute", Arguments: json.RawMessage(`{"connection":"local-sqlite","sql":"DELETE FROM notes"}`)})
 				if err == nil && write.Status == "ok" {
 					t.Fatal("read-only pilot accepted a mutation")
@@ -215,7 +233,11 @@ func TestPackageAccess(t *testing.T) {
 		t.Fatalf("disabled call: %+v, requests %d, %v", out, requests.Load(), err)
 	}
 	call.ToolName = "sql_query"
-	if out, err := eng.CallTool(ctx, call); err != nil || out.Status != "denied" || !strings.Contains(out.Reason, "client access changed") || requests.Load() != 2 {
+	want := int32(2)
+	if a, ok := eng.runtime.index.Driver("sqlite"); ok && a.Platform != "" {
+		want = 1
+	}
+	if out, err := eng.CallTool(ctx, call); err != nil || out.Status != "denied" || !strings.Contains(out.Reason, "client access changed") || requests.Load() != want {
 		t.Fatalf("revoked call: %+v, requests %d, %v", out, requests.Load(), err)
 	}
 }
@@ -252,7 +274,9 @@ func selectSQLPilot(t *testing.T, eng *Engine, dir string) packages.Asset {
 		m.JARPath = packages.ActivePath(home, worker)
 		m.SHA256 = worker.RawSHA256
 		m.ToolDefs = tt.Tools
-		m.Capabilities = nil
+		if len(tt.Tools) < 10 {
+			m.Capabilities = nil
+		}
 		m.Manifest = nil
 		d.ByType[tt.Type] = m
 	}

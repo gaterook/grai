@@ -83,3 +83,15 @@ func TestSafeError(t *testing.T) {
 		t.Fatal("missing diagnostic")
 	}
 }
+
+func TestPineconeGrant(t *testing.T) {
+	c := gpp.ConnectionConfig{Type: "pinecone"}
+	g := gpp.EgressGrant{Hosts: []string{"api.pinecone.io"}, TCP: []string{"api.pinecone.io:443"}, AllowPrivate: []string{"127.0.0.0/8"}}
+	for _, address := range []string{"api.pinecone.io:443", "name.svc.region.pinecone.io:443", "name.svc.region.pinecone.io.com:443", "data.pinecone.io:443", "api.pinecone.io:80", "localhost:443"} {
+		got := httpGrant(c, g, address)
+		want := address == "api.pinecone.io:443" || address == "name.svc.region.pinecone.io:443"
+		if _, _, err := checkEndpoint(address, got); (err == nil) != want || len(got.AllowPrivate) != 0 {
+			t.Errorf("%s grant %+v", address, got)
+		}
+	}
+}

@@ -209,7 +209,7 @@ func removeCache(root *os.Root) error {
 			generated = strings.HasSuffix(name, ".lock") && validDigest(strings.TrimSuffix(name, ".lock"))
 		default:
 			generated = strings.HasPrefix(dir, "packages/active/") &&
-				(strings.HasSuffix(name, ".jar") || name == "grai-sql" || name == "grai-sql.exe")
+				(strings.HasSuffix(name, ".jar") || name == "grai-sql" || name == "grai-sql.exe" || name == "grai-worker" || name == "grai-worker.exe")
 		}
 		if generated {
 			return root.Remove(path)

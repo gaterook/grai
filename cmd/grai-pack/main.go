@@ -28,16 +28,17 @@ func main() {
 	out := flag.String("out", "dist/packages", "output directory")
 	version := flag.String("version", "", "release version")
 	worker := flag.String("worker", "", "optional Go SQL executable")
-	target := flag.String("target", runtime.GOOS+"-"+runtime.GOARCH, "SQL executable platform")
+	native := flag.String("candidate-types", "", "build a test index with the specified comma-separated native connector types")
+	target := flag.String("target", runtime.GOOS+"-"+runtime.GOARCH, "worker platform")
 	write := flag.Bool("write-contract", false, "regenerate the checked-in connector contract for review")
 	flag.Parse()
-	if err := pack(*root, *out, *version, *worker, *target, *write); err != nil {
+	if err := pack(*root, *out, *version, *worker, *target, *write, *native); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func pack(root, out, version, worker, target string, write bool) error {
+func pack(root, out, version, worker, target string, write bool, candidates string) error {
 	if version == "" {
 		return fmt.Errorf("version is required")
 	}
@@ -138,6 +139,14 @@ func pack(root, out, version, worker, target string, write bool) error {
 	}
 	if err := checkContract(idx, write); err != nil {
 		return err
+	}
+	if candidates != "" {
+		if err := buildCandidates(&idx, out, target, candidates, add); err != nil {
+			return err
+		}
+		if err := checkContract(idx, false); err != nil {
+			return err
+		}
 	}
 	if worker != "" {
 		tools, err := os.ReadFile("workers/sql/tools.json")

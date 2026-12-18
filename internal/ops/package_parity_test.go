@@ -92,7 +92,14 @@ func TestPackageParity(t *testing.T) {
 	for _, kind := range slices.Sorted(maps.Keys(local.Runtime().ByType)) {
 		want := local.Runtime().ByType[kind]
 		got, ok := discovery.ByType[kind]
-		a, exists := idx.Find(want.ModuleID)
+		a, exists := idx.Driver(kind)
+		if exists && a.Platform != "" {
+			want.ModuleID = a.ID
+			want.SHA256 = a.RawSHA256
+			want.Version = idx.Version
+			want.Generation = a.ID + "@" + idx.Version
+			want.Resources = ModuleResources{}
+		}
 		if !ok || !exists || got.JARPath != packages.ActivePath(home, a) || got.SHA256 != want.SHA256 ||
 			got.ModuleID != want.ModuleID || got.Generation != want.Generation || got.Version != want.Version || got.Resources != want.Resources {
 			t.Fatalf("incorrect artifact or generation for %s", kind)
@@ -112,7 +119,7 @@ func TestPackageParity(t *testing.T) {
 		byModule[want.ModuleID] = append(byModule[want.ModuleID], kind)
 		requests["/"+a.File] = 1
 	}
-	if total != tools || len(byModule) != modules {
+	if total != tools || len(byModule) != len(idx.Assets)-1 {
 		t.Fatalf("unexpected source totals: %d tools in %d modules", total, len(byModule))
 	}
 	mu.Lock()
@@ -147,7 +154,8 @@ func TestPackageParity(t *testing.T) {
 					t.Errorf("stop %s: %v", id, err)
 				}
 			}()
-			if hp.Spec.Native || hp.Spec.JarPath != mod.JARPath || hp.Loaded.Generation != mod.Generation {
+			asset, _ := idx.Find(id)
+			if hp.Spec.Native != (asset.Platform != "") || hp.Spec.JarPath != mod.JARPath || hp.Loaded.Generation != mod.Generation {
 				t.Fatalf("loaded unexpected worker %s for %s", hp.Loaded.Generation, mod.Generation)
 			}
 			_, reference, err := local.getConnectorHost(ctx, kinds[0])
@@ -162,6 +170,10 @@ func TestPackageParity(t *testing.T) {
 			}
 			seen := map[string]bool{}
 			for _, typ := range loaded {
+				if slices.Contains(asset.ExcludedTypes, typ.Type) {
+					comparePackageTools(t, "shared/"+typ.Type, local.Runtime().ByType[typ.Type].ToolDefs, typ.Tools)
+					continue
+				}
 				if seen[typ.Type] || !slices.Contains(kinds, typ.Type) {
 					t.Fatalf("unexpected or duplicate loaded type %q, expected %v", typ.Type, kinds)
 				}
@@ -192,7 +204,7 @@ func TestPackageParity(t *testing.T) {
 	if loadedTypes != types || loadedTools != tools || len(e.hosts.RunningHostIDs()) != 0 {
 		t.Fatalf("loaded %d types with %d tools, remaining hosts %v", loadedTypes, loadedTools, e.hosts.RunningHostIDs())
 	}
-	t.Logf("offline parity for %d JARs, %d types and %d tools", modules, loadedTypes, loadedTools)
+	t.Logf("offline parity for %d packages, %d types and %d tools", len(byModule), loadedTypes, loadedTools)
 }
 
 func comparePackageTools(t *testing.T, source string, want, got []gpp.ToolDefinition) {

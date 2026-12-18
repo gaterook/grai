@@ -69,7 +69,7 @@ func newHost(raw []byte, drivers map[string]Driver) (*host, error) {
 		if len(names) != 0 {
 			return nil, fmt.Errorf("incomplete tool set for %s", id)
 		}
-		implements := map[string]bool{"prepare": d.Prepare != nil, "health": d.Health != nil, "describe": d.Describe != nil, "suggest": d.Suggest != nil}
+		implements := map[string]bool{"supportsTool": d.Supports != nil, "masked": d.Masked, "discoverProjects": d.DiscoverProjects != nil, "prepare": d.Prepare != nil, "health": d.Health != nil, "describe": d.Describe != nil, "suggest": d.Suggest != nil}
 		for _, c := range def.Capabilities {
 			if !implements[c] {
 				return nil, fmt.Errorf("%s missing capability %s", id, c)
@@ -155,6 +155,9 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 		if json.Unmarshal(raw, &v) != nil {
 			return nil, badParams
 		}
+		if d.Supports != nil {
+			return d.Supports(v), nil
+		}
 		out := gpp.SupportsToolResult{Supported: []string{}}
 		for _, name := range d.Tools {
 			if slices.Contains(v.Tools, name) {
@@ -191,6 +194,12 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 		}
 		return v.Value, nil
 	}}
+	s.Taint = func(value string) error {
+		if len(value) > gpp.MaxTaintChars {
+			return PublicError("Derived credential exceeds masking limit.")
+		}
+		return h.peer.Notify(gpp.MethodTaintAdd, gpp.TaintAddParams{CallToken: p.CallToken, Value: value})
+	}
 	s.Do = transport(ctx, p.Connection, p.Egress, s)
 	switch method {
 	case gpp.MethodConnectorExecute:
@@ -199,13 +208,19 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 			return nil, badParams
 		}
 		return safe(d.Execute(ctx, s, v))
-	case gpp.MethodConnectorTest, gpp.MethodConnectorHealth:
+	case gpp.MethodConnectorTest, gpp.MethodConnectorHealth, gpp.MethodConnectorDiscoverProjects:
 		var v gpp.TestParams
 		if json.Unmarshal(raw, &v) != nil {
 			return nil, badParams
 		}
 		if method == gpp.MethodConnectorTest {
 			return d.Test(ctx, s, v), nil
+		}
+		if method == gpp.MethodConnectorDiscoverProjects {
+			if d.DiscoverProjects == nil {
+				return nil, unknownMethod
+			}
+			return d.DiscoverProjects(ctx, s, v), nil
 		}
 		if d.Health != nil {
 			return d.Health(ctx, s, v), nil

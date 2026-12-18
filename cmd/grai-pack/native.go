@@ -1,0 +1,150 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/gaterook/grai/internal/packages"
+)
+
+// These are build targets, not a runtime override. Keep new ports out of
+// production until their behavioral comparison has passed.
+type nativeGroup struct{ module, library string }
+
+func groupFor(kind string) (nativeGroup, error) {
+	switch kind {
+	case "postgres", "mysql", "sqlite":
+		return nativeGroup{"sql", "sql"}, nil
+	case "prometheus", "alertmanager":
+		return nativeGroup{"monitoring", "monitoring"}, nil
+	case "chroma", "qdrant", "milvus", "pinecone", "weaviate":
+		return nativeGroup{kind, "vector"}, nil
+	default:
+		return nativeGroup{}, fmt.Errorf("no native build target for %q", kind)
+	}
+}
+
+type addArchive func(string, string, string, json.RawMessage, string) error
+
+func buildCandidates(idx *packages.Index, out, target, selection string, add addArchive) error {
+	selected := map[string]bool{}
+	groups := map[string][]string{}
+	for _, kind := range strings.Split(selection, ",") {
+		g, err := groupFor(kind)
+		if err != nil {
+			return err
+		}
+		if selected[kind] {
+			return fmt.Errorf("duplicate native target %q", kind)
+		}
+		selected[kind] = true
+		groups[g.module] = append(groups[g.module], kind)
+	}
+	descriptors := map[string]json.RawMessage{}
+	var keep []packages.Asset
+	for _, asset := range idx.Assets {
+		if asset.ID == "plugin-host" {
+			keep = append(keep, asset)
+			continue
+		}
+		var m struct{ Types []json.RawMessage }
+		if err := json.Unmarshal(asset.Manifest, &m); err != nil {
+			return err
+		}
+		for _, desc := range m.Types {
+			var t struct{ ID string }
+			if err := json.Unmarshal(desc, &t); err != nil {
+				return err
+			}
+			if selected[t.ID] {
+				descriptors[t.ID] = desc
+				asset.ExcludedTypes = append(asset.ExcludedTypes, t.ID)
+			}
+		}
+		if len(m.Types) > 0 && len(asset.ExcludedTypes) == len(m.Types) {
+			continue
+		}
+		keep = append(keep, asset)
+	}
+	idx.Assets = keep
+	for _, name := range slices.Sorted(maps.Keys(groups)) {
+		kinds := groups[name]
+		slices.Sort(kinds)
+		g, _ := groupFor(kinds[0])
+		var types []json.RawMessage
+		for _, id := range kinds {
+			if descriptors[id] == nil {
+				return fmt.Errorf("missing native descriptor %s", id)
+			}
+			types = append(types, descriptors[id])
+		}
+		id := "go-" + name
+		if _, ok := idx.Find(id); ok {
+			return fmt.Errorf("duplicate worker %q", id)
+		}
+		m, err := json.Marshal(map[string]any{"id": id, "version": idx.Version, "types": types})
+		if err != nil {
+			return err
+		}
+		if err := compileArchive(g, kinds, types, target, func(path string) error { return add(out, id, path, m, target) }); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func compileArchive(g nativeGroup, kinds []string, types []json.RawMessage, target string, save func(string) error) error {
+	goos, arch, ok := strings.Cut(target, "-")
+	if !ok || goos == "" || arch == "" {
+		return fmt.Errorf("invalid target %q", target)
+	}
+	// Named Go files must be inside this module to import internal/worker.
+	dir, err := os.MkdirTemp("workers", ".build-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	binary, err := filepath.Abs(filepath.Join(dir, "grai-worker"))
+	if err != nil {
+		return err
+	}
+	if goos == "windows" {
+		binary += ".exe"
+	}
+	var cmd *exec.Cmd
+	if g.library == "sql" {
+		flags := "-s -w -X main.enabledTypes=" + strings.Join(kinds, ",")
+		cmd = exec.Command("go", "build", "-trimpath", "-ldflags", flags, "-o", binary, ".")
+		cmd.Dir = "workers/sql"
+	} else {
+		raw, err := json.Marshal(types)
+		if err != nil {
+			return err
+		}
+		entry := filepath.Join(dir, "main.go")
+		code := fmt.Sprintf(`package main
+import (
+ "github.com/gaterook/grai/internal/worker"
+ driver "github.com/gaterook/grai/workers/%s"
+)
+func main(){worker.Serve(%s,driver.Drivers())}
+`, g.library, strconv.Quote(string(raw)))
+		if err := os.WriteFile(entry, []byte(code), 0600); err != nil {
+			return err
+		}
+		cmd = exec.Command("go", "build", "-trimpath", "-ldflags", "-s -w", "-o", binary, entry)
+	}
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS="+goos, "GOARCH="+arch)
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("build %s for %s: %w", g.module, target, err)
+	}
+	return save(binary)
+}
