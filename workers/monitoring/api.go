@@ -23,7 +23,7 @@ import (
 )
 
 func Drivers() map[string]worker.Driver {
-	return map[string]worker.Driver{"prometheus": prometheus()}
+	return map[string]worker.Driver{"prometheus": prometheus(), "alertmanager": alertmanager()}
 }
 
 type obj = map[string]any
