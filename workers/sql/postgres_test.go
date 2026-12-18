@@ -81,3 +81,22 @@ func TestTunnelPinning(t *testing.T) {
 		t.Fatal("key changed without rejection")
 	}
 }
+
+func TestSQLDockerTunnelConfig(t *testing.T) {
+	cfg := gpp.ConnectionConfig{Type: "postgres", Config: js(object{
+		"connection": object{"host": "db", "database": "app"},
+		"sshTunnel": object{"host": "bastion", "username": "fixture", "legacyAlgorithms": true,
+			"docker": object{"mode": "api", "network": "shop_db", "apiAddress": "127.0.0.1:2375"}},
+	})}
+	q, e := newQuery(cfg, "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	tunnel := q.cfg.SSHTunnel
+	if !tunnel.LegacyAlgorithms || tunnel.Docker.APIAddress != "127.0.0.1:2375" || tunnel.Docker.Network != "shop_db" || tunnel.Docker.Mode != "api" {
+		t.Fatal("Docker tunnel settings discarded")
+	}
+	if _, err := tunnel.Docker.Resolve(t.Context(), nil, "db", gpp.EgressGrant{}); err == nil {
+		t.Fatal("ungranted service resolved")
+	}
+}

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gaterook/grai/internal/gpp"
+	shared "github.com/gaterook/grai/internal/worker"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 )
@@ -31,8 +32,8 @@ type tunnelOptions struct {
 		Method, Certificate, PrivateKeyPath string
 		Vault                               json.RawMessage
 	}
-	LegacyAlgorithms json.RawMessage
-	Docker           struct{ Mode, Network, APIAddress string }
+	LegacyAlgorithms bool
+	Docker           shared.DockerTunnel
 }
 
 type hostConfirmation struct{ data gpp.TestConfirmation }
@@ -146,6 +147,16 @@ func (w *worker) tunnelAuth(ctx context.Context, p gpp.ExecuteParams, t tunnelOp
 	if err != nil {
 		return nil, errCredentials
 	}
+	if signer.PublicKey().Type() == ssh.KeyAlgoRSA && !t.LegacyAlgorithms {
+		rsaSigner, ok := signer.(ssh.AlgorithmSigner)
+		if !ok {
+			return nil, errCredentials
+		}
+		signer, err = ssh.NewSignerWithAlgorithms(rsaSigner, []string{ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256})
+		if err != nil {
+			return nil, errCredentials
+		}
+	}
 	if cert != "" {
 		public, _, _, _, e := ssh.ParseAuthorizedKey([]byte(cert))
 		signed, ok := public.(*ssh.Certificate)
@@ -171,7 +182,7 @@ func (c *tunnelConn) Close() error { defer c.client.Close(); return c.Conn.Close
 // does not have to resolve on the workstation and no local port is opened.
 func (w *worker) tunnel(ctx context.Context, p gpp.ExecuteParams, q query, timeout time.Duration) (net.Conn, error) {
 	t := q.cfg.SSHTunnel
-	if t.Docker.Mode != "" && t.Docker.Mode != "off" || t.Username == "" {
+	if t.Username == "" {
 		return nil, errConfig
 	}
 	if t.Port == 0 {
@@ -197,13 +208,20 @@ func (w *worker) tunnel(ctx context.Context, p gpp.ExecuteParams, q query, timeo
 	_ = raw.SetDeadline(time.Now().Add(timeout))
 	stop := context.AfterFunc(ctx, func() { raw.Close() })
 	defer stop()
-	sshConn, chans, reqs, err := ssh.NewClientConn(raw, addr, &ssh.ClientConfig{User: t.Username, Auth: []ssh.AuthMethod{auth}, HostKeyCallback: t.verify, Timeout: timeout})
+	config := &ssh.ClientConfig{User: t.Username, Auth: []ssh.AuthMethod{auth}, HostKeyCallback: t.verify, Timeout: timeout}
+	shared.ConfigureTunnelAlgorithms(config, t.LegacyAlgorithms)
+	sshConn, chans, reqs, err := ssh.NewClientConn(raw, addr, config)
 	if err != nil {
 		raw.Close()
 		return nil, err
 	}
 	client := ssh.NewClient(sshConn, chans, reqs)
-	dest := net.JoinHostPort(q.cfg.Connection.Host, strconv.Itoa(q.port()))
+	target, err := t.Docker.Resolve(ctx, client, q.cfg.Connection.Host, p.Egress)
+	if err != nil {
+		client.Close()
+		return nil, err
+	}
+	dest := net.JoinHostPort(target, strconv.Itoa(q.port()))
 	channel, err := client.DialContext(ctx, "tcp", dest)
 	if err != nil {
 		client.Close()
