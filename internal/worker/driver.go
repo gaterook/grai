@@ -18,16 +18,17 @@ func (e PublicError) Error() string { return string(e) }
 
 // Session is scoped to a single call token and egress grant.
 type Session struct {
-	SignSSH     func(context.Context, gpp.SecretSSHCertParams) (gpp.SecretSSHCertResult, error)
-	Dial        func(context.Context, string) (net.Conn, error)
-	Acquire     func(context.Context, string, int) (bool, error)
-	UserHome    string
-	DoAWS       func(*http.Request) (*http.Response, error)
-	CallerScope func(context.Context) (string, error)
-	Seal        func(context.Context, string, json.RawMessage, int64) (string, error)
-	Open        func(context.Context, string, string) (json.RawMessage, error)
-	Mask        func(context.Context, json.RawMessage) (json.RawMessage, error)
-	Secret      func(context.Context, string) (string, error)
+	confirmTunnel func(gpp.TestConfirmation)
+	SignSSH       func(context.Context, gpp.SecretSSHCertParams) (gpp.SecretSSHCertResult, error)
+	Dial          func(context.Context, string) (net.Conn, error)
+	Acquire       func(context.Context, string, int) (bool, error)
+	UserHome      string
+	DoAWS         func(*http.Request) (*http.Response, error)
+	CallerScope   func(context.Context) (string, error)
+	Seal          func(context.Context, string, json.RawMessage, int64) (string, error)
+	Open          func(context.Context, string, string) (json.RawMessage, error)
+	Mask          func(context.Context, json.RawMessage) (json.RawMessage, error)
+	Secret        func(context.Context, string) (string, error)
 	// Login resolves the configured database user and /credentials/password together.
 	Login func(ctx context.Context, username string) (string, string, error)
 	Do    func(*http.Request) (*http.Response, error)

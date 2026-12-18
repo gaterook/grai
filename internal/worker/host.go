@@ -277,6 +277,26 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 		}
 		return h.peer.Notify(gpp.MethodTaintAdd, gpp.TaintAddParams{CallToken: p.CallToken, Value: value})
 	}
+	// Several drivers collapse dial failures into a generic test error.
+	// Preserve the SSH trust challenge at the transport boundary, only for
+	// an explicit connection test. Concurrent dial attempts share one slot.
+	var tunnelKey chan gpp.TestConfirmation
+	if method == gpp.MethodConnectorTest {
+		tunnelKey = make(chan gpp.TestConfirmation, 1)
+		s.confirmTunnel = func(challenge gpp.TestConfirmation) {
+			var host gpp.AutoTrustedHostKey
+			if json.Unmarshal(challenge.Data, &host) != nil || !json.Valid(challenge.ConfigPatch) {
+				return
+			}
+			host.Tunnel = true
+			challenge.Data, _ = json.Marshal(host)
+			challenge.ConfigPatch, _ = json.Marshal(map[string]json.RawMessage{"sshTunnel": challenge.ConfigPatch})
+			select {
+			case tunnelKey <- challenge:
+			default:
+			}
+		}
+	}
 	s.UserHome = os.Getenv("GRAI_WORKER_USER_HOME")
 	s.Do = transport(ctx, p.Connection, p.Egress, s)
 	s.Dial = databaseDial(p.Connection, p.Egress, s)
@@ -321,7 +341,13 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 			return nil, badParams
 		}
 		if method == gpp.MethodConnectorTest {
-			return d.Test(ctx, s, v), nil
+			result := d.Test(ctx, s, v)
+			select {
+			case challenge := <-tunnelKey:
+				return gpp.TestResult{NeedsConfirmation: &challenge}, nil
+			default:
+				return result, nil
+			}
 		}
 		if method == gpp.MethodConnectorDiscoverDatabases {
 			if d.DiscoverDatabases == nil {

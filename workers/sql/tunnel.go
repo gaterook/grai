@@ -171,13 +171,6 @@ func (w *worker) tunnelAuth(ctx context.Context, p gpp.ExecuteParams, t tunnelOp
 	return ssh.PublicKeys(signer), nil
 }
 
-type tunnelConn struct {
-	net.Conn
-	client *ssh.Client
-}
-
-func (c *tunnelConn) Close() error { defer c.client.Close(); return c.Conn.Close() }
-
 // Open a direct-tcpip channel only to the configured database. The address
 // does not have to resolve on the workstation and no local port is opened.
 func (w *worker) tunnel(ctx context.Context, p gpp.ExecuteParams, q query, timeout time.Duration) (net.Conn, error) {
@@ -228,7 +221,7 @@ func (w *worker) tunnel(ctx context.Context, p gpp.ExecuteParams, q query, timeo
 		return nil, errDestination
 	}
 	_ = raw.SetDeadline(time.Time{})
-	return &tunnelConn{channel, client}, nil
+	return shared.ForwardedConn(channel, client, raw), nil
 }
 
 func (q query) port() int {

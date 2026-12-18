@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/packages"
 	"github.com/gaterook/grai/internal/secretimport"
 	"golang.org/x/crypto/ssh"
 )
@@ -321,9 +322,6 @@ func TestVaultSSHCACertificateSigning(t *testing.T) {
 // ── Live End-to-End SSH Tunnel Test (Real JVM redis-2.1.1.jar + In-Process SSH + Mock RESP Redis) ──
 
 func TestLiveEndToEndSSHTunnelWithTOFUAutoTrustAndStrictMode(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
 	eng := newTestEngine(t)
 	if eng.javaPath == "" || eng.Runtime().PluginHostJar == "" {
 		t.Skip("Java 25+ or plugin-host.jar unavailable")
@@ -332,6 +330,30 @@ func TestLiveEndToEndSSHTunnelWithTOFUAutoTrustAndStrictMode(t *testing.T) {
 		t.Skip("redis-2.1.1.jar unavailable")
 	}
 
+	testRedisSSHTunnel(t, eng)
+}
+
+func TestPackagedConnectorsRedisSSHTunnel(t *testing.T) {
+	root := os.Getenv("GRAI_TEST_PACKAGE_DIR")
+	a, ok := packages.Release().Driver("redis")
+	if root == "" || !ok || a.Platform == "" {
+		t.Skip("requires packaged Go Redis worker")
+	}
+	server := httptest.NewServer(http.FileServer(http.Dir(root)))
+	defer server.Close()
+	t.Setenv("GRAI_BASE_URL", server.URL)
+	t.Setenv("GRAI_RUNTIME_DIR", "")
+	eng, err := Open(Config{HomeDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close(context.Background())
+	testRedisSSHTunnel(t, eng)
+}
+
+func testRedisSSHTunnel(t *testing.T, eng *Engine) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
 	// 1. Start a local in-process mock RESP2 Redis server.
 	redisPort, stopRedis := startMockRESPServer(t)
 	defer stopRedis()
@@ -404,8 +426,8 @@ func TestLiveEndToEndSSHTunnelWithTOFUAutoTrustAndStrictMode(t *testing.T) {
 		t.Fatalf("TestDraft over SSH tunnel: %v", err)
 	}
 	if !testRes.OK {
-		t.Fatalf("expected TestDraft over SSH tunnel to succeed via TOFU auto-trust, got err=%+v confirm=%+v checks=%+v",
-			testRes.Error, testRes.NeedsConfirmation, testRes.Checks)
+		t.Fatalf("expected TestDraft over SSH tunnel to succeed via TOFU auto-trust, got err=%+v confirm=%+v checks=%+v pins=%d forwards=%d",
+			testRes.Error, testRes.NeedsConfirmation, testRes.Checks, len(testRes.AutoTrustedHostKeys), sshSrv.ForwardCount())
 	}
 	if len(testRes.AutoTrustedHostKeys) != 1 {
 		t.Fatalf("expected 1 auto-trusted SSH host key, got %+v", testRes.AutoTrustedHostKeys)

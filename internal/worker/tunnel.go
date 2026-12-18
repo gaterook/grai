@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"time"
 
 	"github.com/gaterook/grai/internal/gpp"
 	"golang.org/x/crypto/ssh"
@@ -24,7 +25,18 @@ type Tunnel struct {
 type forwarded struct {
 	net.Conn
 	client *ssh.Client
+	socket net.Conn
 }
+
+// ForwardedConn owns one direct-tcpip channel on a dedicated SSH socket.
+// SSH channels do not implement deadlines. Database drivers set a fresh
+// deadline for each operation, so delegate those to the underlying socket.
+func ForwardedConn(conn net.Conn, client *ssh.Client, socket net.Conn) net.Conn {
+	return &forwarded{conn, client, socket}
+}
+func (c *forwarded) SetReadDeadline(t time.Time) error  { return c.socket.SetReadDeadline(t) }
+func (c *forwarded) SetWriteDeadline(t time.Time) error { return c.socket.SetWriteDeadline(t) }
+func (c *forwarded) SetDeadline(t time.Time) error      { return c.socket.SetDeadline(t) }
 
 func (c *forwarded) Close() error {
 	defer c.client.Close()
@@ -70,5 +82,5 @@ func (t Tunnel) Dial(ctx context.Context, s Session, target string, g gpp.Egress
 		client.Close()
 		return nil, err
 	}
-	return &forwarded{conn, client}, nil
+	return ForwardedConn(conn, client, raw), nil
 }
