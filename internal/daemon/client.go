@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gaterook/grai/internal/packages"
 	"github.com/gaterook/grai/internal/platform"
 	"github.com/gaterook/grai/internal/updater"
 	"github.com/gaterook/grai/internal/version"
@@ -77,7 +78,7 @@ func EnsureDaemon(ctx context.Context, homeDir, exePath string) (Meta, error) {
 	// exact same single daemon PID without spawning duplicate daemons.
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		if meta, alive := probeDaemon(homeDir); alive {
+		if meta, alive := probeDaemon(homeDir); alive && !needsRestart(meta) {
 			return meta, nil
 		}
 		select {
@@ -103,16 +104,23 @@ func probeDaemon(homeDir string) (Meta, bool) {
 }
 
 func needsRestart(meta Meta) bool {
+	return needsRestartFor(meta, version.Current(), packages.Release())
+}
+
+func needsRestartFor(meta Meta, current version.Info, index packages.Index) bool {
 	if meta.Version == "" {
 		return false
 	}
-	if updater.CompareSemver(meta.Version, version.Version) < 0 {
+	cmp := updater.CompareSemver(meta.Version, current.Version)
+	if cmp > 0 || meta.ProtocolVersion > current.ProtocolVersion {
+		return false
+	}
+	if cmp < 0 || (meta.ProtocolVersion > 0 && meta.ProtocolVersion < current.ProtocolVersion) {
 		return true
 	}
-	if meta.ProtocolVersion > 0 && meta.ProtocolVersion < version.ProtocolVersion {
-		return true
-	}
-	return false
+	// A JVM-only build can have the same SemVer and IPC protocol as the
+	// installed Go release. Older daemon.json files omit this capability.
+	return !meta.GoWorkers && hasGoWorkers(index)
 }
 
 func waitUntilStopped(homeDir string, timeout time.Duration) {

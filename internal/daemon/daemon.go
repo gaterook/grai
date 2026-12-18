@@ -21,6 +21,7 @@ import (
 
 	"github.com/gaterook/grai/internal/mcp"
 	"github.com/gaterook/grai/internal/ops"
+	"github.com/gaterook/grai/internal/packages"
 	"github.com/gaterook/grai/internal/platform"
 	"github.com/gaterook/grai/internal/store"
 	"github.com/gaterook/grai/internal/updater"
@@ -34,8 +35,18 @@ type Meta struct {
 	PID             int       `json:"pid"`
 	Version         string    `json:"version"`
 	ProtocolVersion int       `json:"protocolVersion"`
+	GoWorkers       bool      `json:"goWorkers,omitempty"`
 	Address         string    `json:"address"`
 	StartedAt       time.Time `json:"startedAt"`
+}
+
+func hasGoWorkers(index packages.Index) bool {
+	for _, asset := range index.Assets {
+		if asset.Platform != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // RunConfig configures daemon startup.
@@ -168,6 +179,7 @@ func Run(ctx context.Context, cfg RunConfig) error {
 			PID:             os.Getpid(),
 			Version:         version.Version,
 			ProtocolVersion: version.ProtocolVersion,
+			GoWorkers:       cfg.RuntimeDir == "" && hasGoWorkers(packages.Release()),
 			Address:         addr,
 			StartedAt:       time.Now().UTC(),
 		},

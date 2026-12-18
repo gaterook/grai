@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/gaterook/grai/internal/ops"
+	"github.com/gaterook/grai/internal/packages"
+	"github.com/gaterook/grai/internal/version"
 )
 
 func shortTempDir(t *testing.T) string {
@@ -21,6 +23,33 @@ func shortTempDir(t *testing.T) string {
 		t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	}
 	return dir
+}
+
+func TestDaemonGoWorkerUpgrade(t *testing.T) {
+	current := version.Info{Version: "0.6.0+native", ProtocolVersion: 1}
+	legacy := packages.Index{Assets: []packages.Asset{{ID: "plugin-host"}, {ID: "sql"}}}
+	native := packages.Index{Assets: []packages.Asset{{ID: "plugin-host"}, {ID: "go-sql", Platform: "linux-amd64"}}}
+	for _, tc := range []struct {
+		name  string
+		index packages.Index
+		meta  Meta
+		want  bool
+	}{
+		{"same version JVM daemon", native, Meta{Version: "0.6.0", ProtocolVersion: 1}, true},
+		{"same version Go daemon", native, Meta{Version: "0.6.0", ProtocolVersion: 1, GoWorkers: true}, false},
+		{"source build", packages.Index{}, Meta{Version: "0.6.0", ProtocolVersion: 1}, false},
+		{"JVM package build", legacy, Meta{Version: "0.6.0", ProtocolVersion: 1}, false},
+		{"older client", legacy, Meta{Version: "0.6.0", ProtocolVersion: 1, GoWorkers: true}, false},
+		{"older daemon", native, Meta{Version: "0.5.0", ProtocolVersion: 1, GoWorkers: true}, true},
+		{"newer daemon", native, Meta{Version: "0.7.0", ProtocolVersion: 1}, false},
+		{"newer protocol", native, Meta{Version: "0.6.0", ProtocolVersion: 2}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := needsRestartFor(tc.meta, current, tc.index); got != tc.want {
+				t.Fatalf("restart = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestDaemonCLIRPCAndConcurrentMCPSessions(t *testing.T) {
@@ -43,13 +72,18 @@ func TestDaemonCLIRPCAndConcurrentMCPSessions(t *testing.T) {
 
 	select {
 	case meta := <-readyCh:
-		if meta.PID == 0 || meta.Address == "" {
+		if meta.PID == 0 || meta.Address == "" || meta.GoWorkers != hasGoWorkers(packages.Release()) {
 			t.Fatalf("unexpected daemon meta: %+v", meta)
 		}
 	case err := <-errCh:
 		t.Fatalf("daemon exited early: %v", err)
 	case <-time.After(5 * time.Second):
 		t.Fatalf("timed out waiting for daemon OnReady")
+	}
+
+	// The client reads capability metadata from disk on every attachment.
+	if meta, err := ReadMeta(home); err != nil || needsRestart(meta) || meta.GoWorkers != hasGoWorkers(packages.Release()) {
+		t.Fatalf("daemon cannot be reused: %+v, %v", meta, err)
 	}
 
 	// 1. CLI RPC status & open loopback console URL.
