@@ -86,7 +86,7 @@ func TestAlertmanagerTools(t *testing.T) {
 
 func TestAlertmanagerChanges(t *testing.T) {
 	h := jvmReference(t)
-	d := alertmanager()
+	d := Drivers()["alertmanager"]
 	for _, tc := range []struct{ name, args, method, path string }{
 		{"create_silence", createArgs, "POST", silencesPath}, {"expire_silence", expireArgs, "DELETE", silencePath + silenceID},
 	} {
@@ -240,7 +240,7 @@ func TestSilenceCannotRunAfterEnd(t *testing.T) {
 	x.Approved = true
 	x.PreparedState = encode(obj{"at": iso(at)})
 	x.ApprovedPayload = p.payload()
-	if _, err := executeAM(context.Background(), worker.Session{}, x); err == nil {
+	if _, err := Drivers()["alertmanager"].Execute(context.Background(), worker.Session{}, x); err == nil {
 		t.Fatal("expired approval executed")
 	}
 }
