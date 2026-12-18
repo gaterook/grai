@@ -100,12 +100,22 @@ func suggestSearch(ctx context.Context, session worker.Session, x gpp.SuggestPar
 		m["auth"] = obj{"mode": "none"}
 		cfg.Config = raw(m)
 	}
+	named := texts(m["indices"])
+	if cfg.Type == "logs" && len(named) == 0 {
+		delete(m, "indices")
+		m["apiAccess"] = "full"
+		cfg.Config = raw(m)
+	}
 	s, e := searchConfig(service, cfg)
 	if e != nil {
 		out.Notes = []string{e.Error()}
 		return out
 	}
 	c := client{s, session}
+	if c.usesProfileCommand(ctx) {
+		out.Notes = append(out.Notes, "Run Test connection to authorize the selected AWS credential process.")
+		return out
+	}
 	r, e := c.request(ctx, "GET", "/", "", nil)
 	if e != nil {
 		out.Notes = []string{e.Error()}
@@ -140,6 +150,9 @@ func suggestSearch(ctx context.Context, session worker.Session, x gpp.SuggestPar
 		if e != nil {
 			note += " answered, but listing indices failed."
 		} else {
+			if cfg.Type == "logs" {
+				c.suggestMappings(ctx, &out, indices, named)
+			}
 			var names []string
 			for _, index := range array(indices["indices"]) {
 				if len(names) == 4 {

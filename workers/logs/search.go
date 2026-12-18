@@ -41,6 +41,9 @@ func (p plan) timestampField() string {
 	return "@timestamp"
 }
 func searchConfig(service string, cfg gpp.ConnectionConfig) (config, error) {
+	if cfg.Type == "logs" && service == "opensearch" {
+		return legacySearch(cfg)
+	}
 	s, e := settings(service, cfg)
 	if e != nil {
 		return s, e
@@ -164,6 +167,9 @@ func isDiscovery(s config, tool string) bool {
 func fieldPlan(s config, call gpp.ToolCall, policy gpp.PolicyView) (plan, gpp.Classification) {
 	a := object(decode(call.Arguments))
 	p := plan{config: s, op: "logs" + strings.TrimPrefix(call.Tool, s.service), source: field(a, "source")}
+	if p.source != "" && s.restricted() && !slices.Contains(s.search.indices, p.source) {
+		return p, deny(policy, "source_not_allowed", "Choose a configured index pattern.")
+	}
 	if p.source != "" && (len(p.source) > 4096 || !indexExpression.MatchString(p.source) || strings.HasPrefix(p.source, "-") || p.source == "." || p.source == "..") {
 		return p, deny(policy, "source_not_allowed", "Use an index, alias, stream or pattern without a URL or path.")
 	}
@@ -272,18 +278,18 @@ func (p plan) discoverSearch(ctx context.Context, c client, l gpp.Limits) (gpp.T
 			}
 			items = append(items, obj{"name": name, "type": cut(clean(strings.Join(slices.Sorted(maps.Keys(types)), "|")), 128), "kind": "field", "aggregatable": aggregatable(types)})
 		}
-		p.notes = append(p.notes, "Fields from the mappings of "+p.target()+"; "+p.service+"_field_values counts the values of an aggregatable one.")
+		p.notes = append(p.notes, "Fields from the mappings of "+p.target()+"; "+p.toolPrefix()+"_field_values counts the values of an aggregatable one.")
 		return p.discoveryResult(ctx, c, l, items, false, false, 1)
 	}
 	name := p.field
 	if _, exists := names[name]; !exists {
-		p.notes = append(p.notes, "No index of "+p.target()+" maps "+name+": "+p.service+"_fields lists the fields.")
+		p.notes = append(p.notes, "No index of "+p.target()+" maps "+name+": "+p.toolPrefix()+"_fields lists the fields.")
 		return p.discoveryResult(ctx, c, l, nil, false, false, 1)
 	}
 	if !aggregatable(names[name]) {
 		keyword := name + ".keyword"
 		if !aggregatable(names[keyword]) {
-			p.notes = append(p.notes, name+" is "+strings.Join(slices.Sorted(maps.Keys(object(names[name]))), "|")+", which "+p.title()+" can't count values of: pick an aggregatable field (a keyword, number, date or boolean) from "+p.service+"_fields.")
+			p.notes = append(p.notes, name+" is "+strings.Join(slices.Sorted(maps.Keys(object(names[name]))), "|")+", which "+p.title()+" can't count values of: pick an aggregatable field (a keyword, number, date or boolean) from "+p.toolPrefix()+"_fields.")
 			return p.discoveryResult(ctx, c, l, nil, false, false, 1)
 		}
 		p.notes = append(p.notes, name+" is text: its values are counted from "+keyword+".")

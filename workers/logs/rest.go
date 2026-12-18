@@ -40,7 +40,11 @@ func (r rest) preview() gpp.ActionPreview {
 	if r.body != nil {
 		line += "\n\n" + string(r.body)
 	}
-	return gpp.ActionPreview{Kind: "HTTP", Language: "http", Text: line, Target: r.cfg.Name + " · " + r.host, Summary: r.method + " " + r.path, Fields: []gpp.ActionField{{Label: "API access", Value: "Full API; server permissions apply"}}, Payload: raw(r.payload())}
+	access := "Full API; server permissions apply"
+	if r.restricted() {
+		access = "Configured log indices"
+	}
+	return gpp.ActionPreview{Kind: "HTTP", Language: "http", Text: line, Target: r.cfg.Name + " · " + r.host, Summary: r.method + " " + r.path, Fields: []gpp.ActionField{{Label: "API access", Value: access}}, Payload: raw(r.payload())}
 }
 
 var indexSelector = regexp.MustCompile(`^[a-zA-Z0-9.*_?,:-]+$`)
@@ -230,6 +234,13 @@ func restPlan(s config, call gpp.ToolCall, limits *gpp.Limits) (rest, error) {
 		if a["index"] != nil {
 			index = str(a["index"])
 		}
+		if s.restricted() {
+			if a["index"] == nil {
+				index = strings.Join(s.search.indices, ",")
+			} else if !slices.Contains(s.search.indices, index) {
+				return r, worker.PublicError("Choose a configured log index pattern.")
+			}
+		}
 		if a["expandWildcards"] != nil {
 			expand = str(a["expandWildcards"])
 		}
@@ -241,6 +252,9 @@ func restPlan(s config, call gpp.ToolCall, limits *gpp.Limits) (rest, error) {
 			return r, worker.PublicError("Invalid index selector.")
 		}
 		return r, nil
+	}
+	if s.restricted() {
+		return r, worker.PublicError("Full API access is disabled.")
 	}
 	if call.Tool != s.service+"_request" && call.Tool != s.service+"_query" {
 		return r, worker.PublicError("Unknown search operation.")
