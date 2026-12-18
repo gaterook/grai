@@ -178,6 +178,9 @@ func remember(s worker.Session, values ...string) error {
 }
 
 func (v Spec) Resolve(ctx context.Context, s worker.Session, label, policy string) (aws.Credentials, error) {
+	return v.resolve(ctx, s, label, policy, true)
+}
+func (v Spec) resolve(ctx context.Context, s worker.Session, label, policy string, apply bool) (aws.Credentials, error) {
 	keys, e := v.base(ctx, s)
 	if e != nil {
 		return aws.Credentials{}, e
@@ -188,14 +191,17 @@ func (v Spec) Resolve(ctx context.Context, s worker.Session, label, policy strin
 	if v.RoleARN == "" {
 		return keys, nil
 	}
-	if policy == "" {
-		return aws.Credentials{}, worker.PublicError("Missing role session policy.")
+	if apply && (policy == "" || len(policy) > 2048) {
+		return aws.Credentials{}, worker.PublicError("Missing or oversized role session policy.")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	api := v.stsClient(s, keys)
 	name := badSessionChar.ReplaceAllString("gaterook-"+label, "-")
-	in := &sts.AssumeRoleInput{RoleArn: aws.String(v.RoleARN), RoleSessionName: aws.String(name[:min(64, len(name))]), DurationSeconds: aws.Int32(int32(v.SessionSeconds)), Policy: aws.String(policy)}
+	in := &sts.AssumeRoleInput{RoleArn: aws.String(v.RoleARN), RoleSessionName: aws.String(name[:min(64, len(name))]), DurationSeconds: aws.Int32(int32(v.SessionSeconds))}
+	if apply {
+		in.Policy = aws.String(policy)
+	}
 	if v.ExternalID != "" {
 		in.ExternalId = aws.String(v.ExternalID)
 	}
