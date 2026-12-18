@@ -193,14 +193,14 @@ func (r *request) emulate() error {
 	r.emulator = "http://" + net.JoinHostPort(host, u.Port())
 	return nil
 }
-func (r *request) send(method, endpoint string, body any) ([]byte, int, error) {
+func (r *request) do(method, endpoint string, body any) (*http.Response, error) {
 	var data []byte
 	if body != nil {
 		data = raw(body)
 	}
 	req, e := http.NewRequestWithContext(r.ctx, method, endpoint, bytes.NewReader(data))
 	if e != nil || r.s.Do == nil {
-		return nil, 0, invalid
+		return nil, invalid
 	}
 	req.Header.Set("User-Agent", "GateRook")
 	req.Header.Set("Accept", "application/json")
@@ -209,16 +209,16 @@ func (r *request) send(method, endpoint string, body any) ([]byte, int, error) {
 	}
 	if r.emulator == "" {
 		if req.URL.Scheme != "https" || req.URL.User != nil || !strings.HasSuffix(req.URL.Host, ".googleapis.com") {
-			return nil, 0, denied
+			return nil, denied
 		}
 		if r.token == "" {
 			scope := r.scope
 			if scope == "" {
 				scope = gcpauth.CloudPlatform
 			}
-			token, e := r.auth.Token(r.ctx, r.s, scope)
+			token, e := r.auth.Token(r.ctx, r.s, strings.Fields(scope)...)
 			if e != nil {
-				return nil, 0, e
+				return nil, e
 			}
 			r.token = token
 		}
@@ -227,16 +227,23 @@ func (r *request) send(method, endpoint string, body any) ([]byte, int, error) {
 			req.Header.Set("X-Goog-User-Project", r.auth.QuotaProject)
 		}
 	} else if !strings.HasPrefix(endpoint, r.emulator+"/") {
-		return nil, 0, denied
+		return nil, denied
 	}
 	resp, e := r.s.Do(req)
 	if e != nil {
-		return nil, 0, failed
+		return nil, failed
+	}
+	return resp, nil
+}
+func (r *request) send(method, endpoint string, body any) ([]byte, int, error) {
+	resp, e := r.do(method, endpoint, body)
+	if e != nil {
+		return nil, 0, e
 	}
 	defer resp.Body.Close()
 	status := resp.StatusCode
 	const cap = 32 << 20
-	data, e = io.ReadAll(io.LimitReader(resp.Body, cap+1))
+	data, e := io.ReadAll(io.LimitReader(resp.Body, cap+1))
 	if e != nil || len(data) > cap {
 		return nil, status, malformed
 	}
@@ -277,6 +284,7 @@ type adapter struct {
 func Drivers() map[string]worker.Driver {
 	return map[string]worker.Driver{
 		"bigquery": bigqueryDriver(),
+		"spanner":  spannerDriver(),
 	}
 }
 func driver(kind string, build func(*request) (provider, error), ops ...string) worker.Driver {
