@@ -209,11 +209,8 @@ func TestMCPInitializeResourcesPromptsAndZeroSecretFlow(t *testing.T) {
 	// 7. Codex regression: commit_connection_draft returns actionRequired, handle, approvalHandle,
 	//    whatToConfirm, approvalsUrl, pendingCount, and userInstructions; approval_card works with BOTH
 	//    canonical ap_... handle AND ah_... approvalHandle, and approval_card_action approves cleanly!
-	eng.SetWebURLFunc(func(ticketID string) (string, error) {
-		return "http://127.0.0.1:41234/t/" + ticketID, nil
-	})
 	eng.SetApprovalsURLFunc(func() (string, error) {
-		return "http://127.0.0.1:41234/approvals?token=testtok", nil
+		return "http://127.0.0.1:41234/approvals", nil
 	})
 
 	draftRes := rpc(9, "tools/call", map[string]any{
@@ -247,6 +244,13 @@ func TestMCPInitializeResourcesPromptsAndZeroSecretFlow(t *testing.T) {
 	}
 	if commitSC["actionRequired"] != true || commitSC["approvalsUrl"] == "" || commitSC["reviewUrl"] == "" || commitSC["whatToConfirm"] == "" || commitSC["userInstructions"] == "" {
 		t.Fatalf("missing confirmation UX fields in commit_connection_draft: %+v", commitSC)
+	}
+	// Page addresses that reach the model carry no credentials and no one-time links.
+	if commitSC["reviewUrl"] != "http://127.0.0.1:41234/approvals?id="+apID {
+		t.Fatalf("expected the clean review address, got %v", commitSC["reviewUrl"])
+	}
+	if raw, _ := json.Marshal(commitRes); strings.Contains(string(raw), "token") || strings.Contains(string(raw), "/t/") {
+		t.Fatalf("commit_connection_draft must not return a sign-in link: %s", raw)
 	}
 
 	// Simulate Codex calling approval_card using ah_... approvalHandle (exact live failure mode!).
@@ -493,11 +497,8 @@ func TestMCPInlineApprovalCardPrimaryInstructionsAndActivityDetail(t *testing.T)
 		t.Fatalf("ops.Open: %v", err)
 	}
 	defer eng.Close(ctx)
-	eng.SetWebURLFunc(func(ticketID string) (string, error) {
-		return "http://127.0.0.1:41999/t/" + ticketID, nil
-	})
 	eng.SetApprovalsURLFunc(func() (string, error) {
-		return "http://127.0.0.1:41999/approvals?token=tok", nil
+		return "http://127.0.0.1:41999/approvals", nil
 	})
 
 	c2sR, c2sW := io.Pipe()

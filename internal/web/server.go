@@ -6,7 +6,9 @@ package web
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -31,14 +33,32 @@ const (
 	sessionCookieName = "grai_session"
 	csrfHeaderName    = "X-GRAI-CSRF"
 	maxJSONBodyBytes  = 1 << 20 // 1 MiB
+
+	sessionIdleTimeout = 12 * time.Hour
+	sessionMaxAge      = 7 * 24 * time.Hour
+	maxSessions        = 32
+	signInTicketTTL    = 2 * time.Minute
+	signInTicketKind   = "signin"
 )
 
+// webSession is one browser that GRAI signed in. Every session has its own CSRF token.
+type webSession struct {
+	csrf     string
+	created  time.Time
+	lastSeen time.Time
+}
+
 // Server is a lazily started 127.0.0.1 ephemeral-port HTTP server backed by ops.Engine.
+//
+// A browser gets a session only through a one-time sign-in link that GRAI itself opens
+// in the person's browser (OpenInBrowser, or `grai open` on the command line). Links
+// that GRAI returns anywhere else, including over MCP, carry no credentials.
 type Server struct {
-	engine       *ops.Engine
-	sessionToken string
-	csrfToken    string
-	downloads    *packageDownloads
+	engine    *ops.Engine
+	downloads *packageDownloads
+
+	sessMu   sync.Mutex
+	sessions map[string]*webSession
 
 	mu      sync.Mutex
 	ln      net.Listener
@@ -57,19 +77,7 @@ func New(engine *ops.Engine) (*Server, error) {
 	if engine == nil {
 		return nil, errors.New("web: ops.Engine is required")
 	}
-	sess, err := randomHexToken(32)
-	if err != nil {
-		return nil, err
-	}
-	csrf, err := randomHexToken(32)
-	if err != nil {
-		return nil, err
-	}
-	return &Server{
-		engine:       engine,
-		sessionToken: sess,
-		csrfToken:    csrf,
-	}, nil
+	return &Server{engine: engine}, nil
 }
 
 // EnsureStarted binds 127.0.0.1:0 if not already listening and returns http://127.0.0.1:<port>.
@@ -132,8 +140,8 @@ func (s *Server) Close(ctx context.Context) error {
 	return srv.Shutdown(ctx)
 }
 
-// TicketURL lazily starts the loopback server and returns http://127.0.0.1:<port>/t/<ticketID>.
-func (s *Server) TicketURL(ticketID string) (string, error) {
+// ticketURL lazily starts the loopback server and returns http://127.0.0.1:<port>/t/<ticketID>.
+func (s *Server) ticketURL(ticketID string) (string, error) {
 	base, err := s.EnsureStarted()
 	if err != nil {
 		return "", err
@@ -141,31 +149,55 @@ func (s *Server) TicketURL(ticketID string) (string, error) {
 	return base + "/t/" + url.PathEscape(ticketID), nil
 }
 
-// ConsoleURL lazily starts the server and returns an authenticated URL to the local console.
+// ConsoleURL lazily starts the server and returns the console's address. It carries no
+// credentials: it opens only in a browser that GRAI has signed in.
 func (s *Server) ConsoleURL() (string, error) {
 	base, err := s.EnsureStarted()
 	if err != nil {
 		return "", err
 	}
-	return base + "/console?token=" + url.QueryEscape(s.sessionToken), nil
+	return base + "/console", nil
 }
 
-// ConnectURL lazily starts the server and returns an authenticated URL to the connection form.
+// ConnectURL lazily starts the server and returns the connection form's address, without credentials.
 func (s *Server) ConnectURL() (string, error) {
 	base, err := s.EnsureStarted()
 	if err != nil {
 		return "", err
 	}
-	return base + "/connect?token=" + url.QueryEscape(s.sessionToken), nil
+	return base + "/connect", nil
 }
 
-// ApprovalsURL lazily starts the server and returns an authenticated URL to the approvals view.
+// ApprovalsURL lazily starts the server and returns the approvals queue's address, without credentials.
 func (s *Server) ApprovalsURL() (string, error) {
 	base, err := s.EnsureStarted()
 	if err != nil {
 		return "", err
 	}
-	return base + "/approvals?token=" + url.QueryEscape(s.sessionToken), nil
+	return base + "/approvals", nil
+}
+
+// OneTimeSignInURL returns a link that signs one browser in to GRAI and then shows
+// target, a path on this server. The link works once and for two minutes. It is for
+// the person's browser and the local command line only: never return it over MCP.
+func (s *Server) OneTimeSignInURL(ctx context.Context, target string) (string, error) {
+	if !isLocalPath(target) {
+		return "", fmt.Errorf("%w: sign-in target must be a path on GRAI's page, got %q", ops.ErrInvalidInput, target)
+	}
+	ft, err := s.engine.CreateFormTicket(ctx, "loopback", signInTicketKind, target, "", signInTicketTTL)
+	if err != nil {
+		return "", err
+	}
+	return s.ticketURL(ft.Ticket)
+}
+
+// isLocalPath accepts "/path?query" on this server and nothing that could leave it.
+func isLocalPath(target string) bool {
+	if !strings.HasPrefix(target, "/") || strings.HasPrefix(target, "//") || strings.ContainsAny(target, "\\\r\n") {
+		return false
+	}
+	u, err := url.Parse(target)
+	return err == nil && u.Scheme == "" && u.Host == "" && strings.HasPrefix(u.Path, "/")
 }
 
 // Pages that OpenInBrowser can show in the person's browser.
@@ -268,7 +300,18 @@ func openKey(screen, id, connType string) string {
 	}
 }
 
+// browserTarget returns a one-time sign-in link to the page: it goes from the daemon
+// straight to the person's browser.
 func (s *Server) browserTarget(ctx context.Context, screen, id, connType string) (string, error) {
+	path, err := s.ScreenPath(ctx, screen, id, connType)
+	if err != nil {
+		return "", err
+	}
+	return s.OneTimeSignInURL(ctx, path)
+}
+
+// ScreenPath returns the path of one of GRAI's pages on this server.
+func (s *Server) ScreenPath(ctx context.Context, screen, id, connType string) (string, error) {
 	switch screen {
 	case ScreenApproval:
 		if id == "" {
@@ -278,24 +321,19 @@ func (s *Server) browserTarget(ctx context.Context, screen, id, connType string)
 		if err != nil {
 			return "", err
 		}
-		ft, err := s.engine.CreateFormTicket(ctx, "loopback", "approval", ap.ID, "", 10*time.Minute)
-		if err != nil {
-			return "", err
-		}
-		return s.TicketURL(ft.Ticket)
+		return "/approvals?id=" + url.QueryEscape(ap.ID), nil
 	case ScreenApprovals:
-		return s.ApprovalsURL()
-	case ScreenConsole:
-		return s.ConsoleURL()
+		return "/approvals", nil
+	case ScreenConsole, "":
+		return "/console", nil
 	case ScreenConnect:
-		u, err := s.ConnectURL()
-		if err != nil || connType == "" {
-			return u, err
+		if connType == "" {
+			return "/connect", nil
 		}
 		if _, err := s.engine.GetConnectorSchema(connType); err != nil {
 			return "", err
 		}
-		return u + "&type=" + url.QueryEscape(connType), nil
+		return "/connect?type=" + url.QueryEscape(connType), nil
 	case ScreenConnection:
 		if id == "" {
 			return "", fmt.Errorf("%w: a connection name or ID is required", ops.ErrInvalidInput)
@@ -304,11 +342,7 @@ func (s *Server) browserTarget(ctx context.Context, screen, id, connType string)
 		if err != nil {
 			return "", err
 		}
-		base, err := s.EnsureStarted()
-		if err != nil {
-			return "", err
-		}
-		return base + "/connections/" + url.PathEscape(detail.ID) + "?token=" + url.QueryEscape(s.sessionToken), nil
+		return "/connections/" + url.PathEscape(detail.ID), nil
 	default:
 		return "", fmt.Errorf("%w: unknown GRAI page %q (use approval, approvals, console, connect or connection)", ops.ErrInvalidInput, screen)
 	}
@@ -335,52 +369,58 @@ func (s *Server) routes() http.Handler {
 	})
 
 	// Authenticated JSON API routes
-	mux.HandleFunc("GET /api/status", s.apiGuard(false, s.apiStatus))
-	mux.HandleFunc("GET /api/catalog", s.apiGuard(false, s.apiCatalog))
-	mux.HandleFunc("GET /api/schema/{type}", s.apiGuard(false, s.apiSchema))
-	mux.HandleFunc("GET /api/connector-types/{type}/form", s.apiGuard(false, s.apiConnectorFormSchema))
-	mux.HandleFunc("GET /api/connector-types/{type}/package", s.apiGuard(false, s.downloads.handle))
-	mux.HandleFunc("POST /api/connector-types/{type}/package", s.apiGuard(true, s.downloads.handle))
-	mux.HandleFunc("POST /api/form-tickets", s.apiGuard(true, s.apiCreateFormTicket))
+	mux.HandleFunc("GET /api/status", s.apiGuard(s.apiStatus))
+	mux.HandleFunc("GET /api/catalog", s.apiGuard(s.apiCatalog))
+	mux.HandleFunc("GET /api/schema/{type}", s.apiGuard(s.apiSchema))
+	mux.HandleFunc("GET /api/connector-types/{type}/form", s.apiGuard(s.apiConnectorFormSchema))
+	mux.HandleFunc("GET /api/connector-types/{type}/package", s.apiGuard(s.downloads.handle))
+	mux.HandleFunc("POST /api/connector-types/{type}/package", s.apiGuard(s.downloads.handle))
+	mux.HandleFunc("POST /api/form-tickets", s.apiGuard(s.apiCreateFormTicket))
 
-	mux.HandleFunc("GET /api/connections", s.apiGuard(false, s.apiListConnections))
-	mux.HandleFunc("POST /api/connections", s.apiGuard(true, s.apiSaveDirectConnection))
-	mux.HandleFunc("POST /api/connections/health", s.apiGuard(true, s.apiCheckAllConnectionsHealth))
-	mux.HandleFunc("POST /api/connections/test", s.apiGuard(true, s.apiTestDirectConnection))
-	mux.HandleFunc("POST /api/connections/suggest", s.apiGuard(true, s.apiSuggestConnection))
-	mux.HandleFunc("POST /api/connections/databases", s.apiGuard(true, s.apiDiscoverDatabases))
-	mux.HandleFunc("POST /api/connections/projects", s.apiGuard(true, s.apiDiscoverProjects))
-	mux.HandleFunc("POST /api/connections/browse-files", s.apiGuard(true, s.apiBrowseRemoteFiles))
-	mux.HandleFunc("GET /api/connections/{id}", s.apiGuard(false, s.apiGetConnectionDetail))
-	mux.HandleFunc("PUT /api/connections/{id}", s.apiGuard(true, s.apiUpdateConnection))
-	mux.HandleFunc("DELETE /api/connections/{id}", s.apiGuard(true, s.apiDeleteConnection))
-	mux.HandleFunc("POST /api/connections/{id}/update", s.apiGuard(true, s.apiUpdateConnection))
-	mux.HandleFunc("POST /api/connections/{id}/test-edit", s.apiGuard(true, s.apiTestConnectionEdit))
-	mux.HandleFunc("POST /api/connections/{id}/secrets", s.apiGuard(true, s.apiReplaceConnectionSecret))
-	mux.HandleFunc("POST /api/connections/{id}/tools/mode", s.apiGuard(true, s.apiSetConnectionToolMode))
-	mux.HandleFunc("POST /api/connections/{id}/delete", s.apiGuard(true, s.apiDeleteConnection))
-	mux.HandleFunc("POST /api/connections/{id}/health", s.apiGuard(true, s.apiCheckConnectionHealth))
-	mux.HandleFunc("POST /api/connections/{id}/test", s.apiGuard(true, s.apiTestConnectionByID))
-	mux.HandleFunc("POST /api/connections/{id}/disable", s.apiGuard(true, s.apiDisableConnection))
-	mux.HandleFunc("POST /api/connections/{id}/enable", s.apiGuard(true, s.apiEnableConnection))
+	mux.HandleFunc("GET /api/connections", s.apiGuard(s.apiListConnections))
+	mux.HandleFunc("POST /api/connections", s.apiGuard(s.apiSaveDirectConnection))
+	mux.HandleFunc("POST /api/connections/health", s.apiGuard(s.apiCheckAllConnectionsHealth))
+	mux.HandleFunc("POST /api/connections/test", s.apiGuard(s.apiTestDirectConnection))
+	mux.HandleFunc("POST /api/connections/suggest", s.apiGuard(s.apiSuggestConnection))
+	mux.HandleFunc("POST /api/connections/databases", s.apiGuard(s.apiDiscoverDatabases))
+	mux.HandleFunc("POST /api/connections/projects", s.apiGuard(s.apiDiscoverProjects))
+	mux.HandleFunc("POST /api/connections/browse-files", s.apiGuard(s.apiBrowseRemoteFiles))
+	mux.HandleFunc("GET /api/connections/{id}", s.apiGuard(s.apiGetConnectionDetail))
+	mux.HandleFunc("PUT /api/connections/{id}", s.apiGuard(s.apiUpdateConnection))
+	mux.HandleFunc("DELETE /api/connections/{id}", s.apiGuard(s.apiDeleteConnection))
+	mux.HandleFunc("POST /api/connections/{id}/update", s.apiGuard(s.apiUpdateConnection))
+	mux.HandleFunc("POST /api/connections/{id}/test-edit", s.apiGuard(s.apiTestConnectionEdit))
+	mux.HandleFunc("POST /api/connections/{id}/secrets", s.apiGuard(s.apiReplaceConnectionSecret))
+	mux.HandleFunc("POST /api/connections/{id}/tools/mode", s.apiGuard(s.apiSetConnectionToolMode))
+	mux.HandleFunc("POST /api/connections/{id}/delete", s.apiGuard(s.apiDeleteConnection))
+	mux.HandleFunc("POST /api/connections/{id}/health", s.apiGuard(s.apiCheckConnectionHealth))
+	mux.HandleFunc("POST /api/connections/{id}/test", s.apiGuard(s.apiTestConnectionByID))
+	mux.HandleFunc("POST /api/connections/{id}/disable", s.apiGuard(s.apiDisableConnection))
+	mux.HandleFunc("POST /api/connections/{id}/enable", s.apiGuard(s.apiEnableConnection))
 
-	mux.HandleFunc("GET /api/approvals", s.apiGuard(false, s.apiListApprovals))
-	mux.HandleFunc("GET /api/approvals/{id}", s.apiGuard(false, s.apiGetApproval))
-	mux.HandleFunc("POST /api/approvals/{id}/decide", s.apiGuard(true, s.apiDecideApproval))
+	mux.HandleFunc("GET /api/approvals", s.apiGuard(s.apiListApprovals))
+	mux.HandleFunc("GET /api/approvals/{id}", s.apiGuard(s.apiGetApproval))
+	mux.HandleFunc("POST /api/approvals/{id}/decide", s.apiGuard(s.apiDecideApproval))
 
-	mux.HandleFunc("GET /api/activity", s.apiGuard(false, s.apiActivity))
-	mux.HandleFunc("GET /api/activity/{id}", s.apiGuard(false, s.apiActivityDetail))
-	mux.HandleFunc("GET /api/audit", s.apiGuard(false, s.apiActivity))
-	mux.HandleFunc("GET /api/audit/verify", s.apiGuard(false, s.apiVerifyAudit))
-	mux.HandleFunc("GET /api/audit/{id}", s.apiGuard(false, s.apiActivityDetail))
+	mux.HandleFunc("GET /api/activity", s.apiGuard(s.apiActivity))
+	mux.HandleFunc("GET /api/activity/{id}", s.apiGuard(s.apiActivityDetail))
+	mux.HandleFunc("GET /api/audit", s.apiGuard(s.apiActivity))
+	mux.HandleFunc("GET /api/audit/verify", s.apiGuard(s.apiVerifyAudit))
+	mux.HandleFunc("GET /api/audit/{id}", s.apiGuard(s.apiActivityDetail))
 
-	mux.HandleFunc("GET /api/clients", s.apiGuard(false, s.apiListClients))
-	mux.HandleFunc("POST /api/clients/{id}/revoke", s.apiGuard(true, s.apiRevokeClient))
+	mux.HandleFunc("GET /api/clients", s.apiGuard(s.apiListClients))
+	mux.HandleFunc("POST /api/clients/{id}/revoke", s.apiGuard(s.apiRevokeClient))
 
-	mux.HandleFunc("POST /api/drafts/test", s.apiGuard(true, s.apiTestDirectConnection))
-	mux.HandleFunc("POST /api/drafts/save", s.apiGuard(true, s.apiSaveDirectConnection))
+	mux.HandleFunc("POST /api/drafts/test", s.apiGuard(s.apiTestDirectConnection))
+	mux.HandleFunc("POST /api/drafts/save", s.apiGuard(s.apiSaveDirectConnection))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// GRAI listens on 127.0.0.1 only; any other Host means a page on another site
+		// reached it through DNS rebinding.
+		if !isLoopbackHost(r.Host) {
+			http.Error(w, "Misdirected request.", http.StatusMisdirectedRequest)
+			return
+		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
@@ -399,11 +439,44 @@ func (s *Server) handleTicketEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ticket.Consumed || s.engine.Store().Now().UnixMilli() >= ticket.ExpiresAt {
+		// A browser that opens its sign-in link a second time is already signed in: give it
+		// its session's token again, in case its storage lost it, and show the page.
+		if csrf, ok := s.sessionFromRequest(r); ok && ticket.Kind == signInTicketKind && isLocalPath(ticket.TargetID) {
+			renderSignInPage(w, csrf, ticket.TargetID)
+			return
+		}
 		http.Error(w, "This one-time link has expired or was already used.", http.StatusGone)
 		return
 	}
 
-	s.setSessionCookie(w)
+	if ticket.Kind == signInTicketKind {
+		// A sign-in link works once: it gives this browser a session, then shows the page.
+		if _, err := s.engine.Store().ConsumeFormTicket(r.Context(), ticket.ID); err != nil {
+			http.Error(w, "This one-time link has expired or was already used.", http.StatusGone)
+			return
+		}
+		csrf, ok := s.sessionFromRequest(r)
+		if !ok {
+			id, token, err := s.newSession()
+			if err != nil {
+				http.Error(w, "Could not sign in.", http.StatusInternalServerError)
+				return
+			}
+			s.setSessionCookie(w, id)
+			csrf = token
+		}
+		target := ticket.TargetID
+		if !isLocalPath(target) {
+			target = "/console"
+		}
+		renderSignInPage(w, csrf, target)
+		return
+	}
+
+	// Any other ticket only opens its page in a browser that GRAI already signed in.
+	if !s.authenticatePage(w, r) {
+		return
+	}
 
 	switch ticket.Kind {
 	case "approval":
@@ -416,7 +489,6 @@ func (s *Server) handleTicketEntry(w http.ResponseWriter, r *http.Request) {
 		pendingCards := s.pendingApprovalCards(r.Context())
 		s.renderScreen(w, "approval-card", map[string]any{
 			"mode":         "loopback",
-			"csrfToken":    s.csrfToken,
 			"ticket":       ticket.ID,
 			"initialData":  card,
 			"pendingQueue": pendingCards,
@@ -431,7 +503,6 @@ func (s *Server) handleTicketEntry(w http.ResponseWriter, r *http.Request) {
 		}
 		s.renderScreen(w, "console", map[string]any{
 			"mode":        "loopback",
-			"csrfToken":   s.csrfToken,
 			"ticket":      ticket.ID,
 			"initialData": snap,
 		})
@@ -450,7 +521,6 @@ func (s *Server) handleTicketEntry(w http.ResponseWriter, r *http.Request) {
 		}
 		s.renderScreen(w, "connection-form", map[string]any{
 			"mode":               "loopback",
-			"csrfToken":          s.csrfToken,
 			"ticket":             ticket.ID,
 			"ephemeralPublicKey": s.engine.Vault().WidgetPublicKeyJWK(),
 			"initialData":        initial,
@@ -460,7 +530,6 @@ func (s *Server) handleTicketEntry(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleConsolePage(w http.ResponseWriter, r *http.Request) {
 	if !s.authenticatePage(w, r) {
-		http.Error(w, "Unauthorized. Open GRAI using `grai open` or a ticket link.", http.StatusUnauthorized)
 		return
 	}
 	snap, err := s.engine.ConsoleSnapshot(r.Context())
@@ -470,26 +539,29 @@ func (s *Server) handleConsolePage(w http.ResponseWriter, r *http.Request) {
 	}
 	s.renderScreen(w, "console", map[string]any{
 		"mode":        "loopback",
-		"csrfToken":   s.csrfToken,
 		"initialData": snap,
 	})
 }
 
 func (s *Server) handleApprovalsPage(w http.ResponseWriter, r *http.Request) {
 	if !s.authenticatePage(w, r) {
-		http.Error(w, "Unauthorized. Open GRAI using `grai open approvals` or a ticket link.", http.StatusUnauthorized)
 		return
 	}
 	pendingCards := s.pendingApprovalCards(r.Context())
 	bootstrap := map[string]any{
 		"mode":         "loopback",
-		"csrfToken":    s.csrfToken,
 		"queueMode":    true,
 		"pendingQueue": pendingCards,
 		"consoleUrl":   "/console",
 	}
 	if len(pendingCards) > 0 {
 		bootstrap["initialData"] = pendingCards[0]
+	}
+	// /approvals?id=ap_... shows that request first.
+	if id := strings.TrimSpace(r.URL.Query().Get("id")); id != "" {
+		if ap, err := s.engine.GetApproval(r.Context(), id); err == nil {
+			bootstrap["initialData"] = s.engine.BuildApprovalCard(r.Context(), ap)
+		}
 	}
 	s.renderScreen(w, "approval-card", bootstrap)
 }
@@ -508,7 +580,6 @@ func (s *Server) pendingApprovalCards(ctx context.Context) []ops.ApprovalCardVie
 
 func (s *Server) handleConnectPage(w http.ResponseWriter, r *http.Request) {
 	if !s.authenticatePage(w, r) {
-		http.Error(w, "Unauthorized. Open GRAI using `grai open connect` or a ticket link.", http.StatusUnauthorized)
 		return
 	}
 	if editID := strings.TrimSpace(r.URL.Query().Get("edit")); editID != "" {
@@ -541,7 +612,6 @@ func (s *Server) handleConnectPage(w http.ResponseWriter, r *http.Request) {
 	}
 	s.renderScreen(w, "connection-form", map[string]any{
 		"mode":               "loopback",
-		"csrfToken":          s.csrfToken,
 		"ticket":             ft.Ticket,
 		"ephemeralPublicKey": ft.EphemeralPublicKey,
 		"initialData":        initial,
@@ -550,7 +620,6 @@ func (s *Server) handleConnectPage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleConnectionEditPage(w http.ResponseWriter, r *http.Request) {
 	if !s.authenticatePage(w, r) {
-		http.Error(w, "Unauthorized. Open GRAI using `grai open` or a ticket link.", http.StatusUnauthorized)
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -558,8 +627,7 @@ func (s *Server) handleConnectionEditPage(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		if errors.Is(err, ops.ErrNotFound) {
 			s.renderScreenStatus(w, http.StatusNotFound, "connection-edit", map[string]any{
-				"mode":      "loopback",
-				"csrfToken": s.csrfToken,
+				"mode": "loopback",
 				"initialData": map[string]any{
 					"notFound":    true,
 					"requestedId": id,
@@ -572,7 +640,6 @@ func (s *Server) handleConnectionEditPage(w http.ResponseWriter, r *http.Request
 	}
 	s.renderScreen(w, "connection-edit", map[string]any{
 		"mode":        "loopback",
-		"csrfToken":   s.csrfToken,
 		"initialData": detail,
 	})
 }
@@ -599,45 +666,148 @@ func (s *Server) renderScreenStatus(w http.ResponseWriter, status int, name stri
 
 // ── Auth & CSRF Guards ──────────────────────────────────────────────────────────────────────────
 
+// authenticatePage admits a browser that GRAI signed in, or answers that it must sign
+// in first. Pages carry no CSRF token: the sign-in page stored it in GRAI's origin.
 func (s *Server) authenticatePage(w http.ResponseWriter, r *http.Request) bool {
-	if s.hasValidSessionCookie(r) {
-		return true
+	if _, ok := s.sessionFromRequest(r); !ok {
+		s.signInRequired(w)
+		return false
 	}
-	tok := strings.TrimSpace(r.URL.Query().Get("token"))
-	if tok != "" && secureEqual(tok, s.sessionToken) {
-		s.setSessionCookie(w)
-		return true
-	}
-	return false
+	return true
 }
 
-func (s *Server) hasValidSessionCookie(r *http.Request) bool {
+// signInScript stores the session's CSRF token in the storage of GRAI's origin, which
+// is bound to GRAI's port, and then shows the page. Its hash is the page's only script source.
+const signInScript = `(function () {
+  var data = JSON.parse(document.getElementById('grai-signin').textContent);
+  try { window.localStorage.setItem('grai.csrf', data.csrf); } catch (e) {
+    try { window.sessionStorage.setItem('grai.csrf', data.csrf); } catch (e2) {}
+  }
+  window.location.replace(data.target);
+})();`
+
+var signInScriptHash = func() string {
+	sum := sha256.Sum256([]byte(signInScript))
+	return "sha256-" + base64.StdEncoding.EncodeToString(sum[:])
+}()
+
+// renderSignInPage answers a one-time sign-in link. Only the browser that opened the
+// link receives the session's CSRF token.
+func renderSignInPage(w http.ResponseWriter, csrf, target string) {
+	data, err := json.Marshal(map[string]string{"csrf": csrf, "target": target})
+	if err != nil {
+		http.Error(w, "Could not sign in.", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src '"+signInScriptHash+"'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = io.WriteString(w, `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Signing in to GRAI</title></head><body>`+
+		`<p>Signing in to GRAI…</p><noscript><p>GRAI needs JavaScript to sign in.</p></noscript>`+
+		`<script id="grai-signin" type="application/json">`+string(data)+`</script>`+
+		`<script>`+signInScript+`</script></body></html>`)
+}
+
+func (s *Server) signInRequired(w http.ResponseWriter) {
+	http.Error(w, "Sign in to GRAI first. GRAI signs your browser in when it opens a page for you: press "+
+		"Approve in GRAI or Open in GRAI on GRAI's card in your AI app, or run `grai open` in a terminal.", http.StatusUnauthorized)
+}
+
+// newSession starts a session for one browser and returns its cookie value and CSRF token.
+func (s *Server) newSession() (string, string, error) {
+	id, err := randomHexToken(32)
+	if err != nil {
+		return "", "", err
+	}
+	csrf, err := randomHexToken(32)
+	if err != nil {
+		return "", "", err
+	}
+	now := time.Now()
+	s.sessMu.Lock()
+	defer s.sessMu.Unlock()
+	if s.sessions == nil {
+		s.sessions = make(map[string]*webSession)
+	}
+	for key, sess := range s.sessions {
+		if sessionExpired(sess, now) {
+			delete(s.sessions, key)
+		}
+	}
+	for len(s.sessions) >= maxSessions {
+		oldest := ""
+		for key, sess := range s.sessions {
+			if oldest == "" || sess.lastSeen.Before(s.sessions[oldest].lastSeen) {
+				oldest = key
+			}
+		}
+		delete(s.sessions, oldest)
+	}
+	s.sessions[id] = &webSession{csrf: csrf, created: now, lastSeen: now}
+	return id, csrf, nil
+}
+
+// sessionFromRequest returns the CSRF token of the request's session.
+func (s *Server) sessionFromRequest(r *http.Request) (string, bool) {
 	c, err := r.Cookie(sessionCookieName)
-	return err == nil && secureEqual(c.Value, s.sessionToken)
+	if err != nil || c.Value == "" {
+		return "", false
+	}
+	now := time.Now()
+	s.sessMu.Lock()
+	defer s.sessMu.Unlock()
+	sess, ok := s.sessions[c.Value]
+	if !ok {
+		return "", false
+	}
+	if sessionExpired(sess, now) {
+		delete(s.sessions, c.Value)
+		return "", false
+	}
+	sess.lastSeen = now
+	return sess.csrf, true
 }
 
-func (s *Server) setSessionCookie(w http.ResponseWriter) {
+func sessionExpired(sess *webSession, now time.Time) bool {
+	return now.Sub(sess.lastSeen) > sessionIdleTimeout || now.Sub(sess.created) > sessionMaxAge
+}
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, id string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
-		Value:    s.sessionToken,
+		Value:    id,
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
 	})
 }
 
-func (s *Server) apiGuard(requireCSRF bool, next http.HandlerFunc) http.HandlerFunc {
+// isLoopbackHost accepts the Host header of a request made to GRAI's own address.
+func isLoopbackHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	host = strings.ToLower(host)
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+// apiGuard admits a request that carries a session cookie and that session's CSRF token.
+// The browser sends the cookie to every server on 127.0.0.1, whatever the port, so the
+// cookie alone proves nothing: the token lives only in the storage of GRAI's own origin,
+// where the sign-in page put it, and is never part of a page.
+func (s *Server) apiGuard(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.hasValidSessionCookie(r) {
+		csrf, ok := s.sessionFromRequest(r)
+		if !ok {
 			writeJSONError(w, http.StatusUnauthorized, "Missing or invalid GRAI session cookie.")
 			return
 		}
-		if requireCSRF {
-			hdr := strings.TrimSpace(r.Header.Get(csrfHeaderName))
-			if !secureEqual(hdr, s.csrfToken) {
-				writeJSONError(w, http.StatusForbidden, "Missing or invalid X-GRAI-CSRF token.")
-				return
-			}
+		hdr := strings.TrimSpace(r.Header.Get(csrfHeaderName))
+		if !secureEqual(hdr, csrf) {
+			writeJSONError(w, http.StatusForbidden, "Missing or invalid X-GRAI-CSRF token. Sign in again: run `grai open` in a terminal.")
+			return
 		}
 		next(w, r)
 	}
@@ -700,11 +870,11 @@ func (s *Server) apiCreateFormTicket(w http.ResponseWriter, r *http.Request) {
 		Kind string `json:"kind"`
 	}
 	_ = decodeJSONBody(r, &body)
-	kind := body.Kind
-	if kind == "" {
-		kind = "connection-form"
+	if body.Kind != "" && body.Kind != "connection-form" {
+		writeJSONError(w, http.StatusBadRequest, "The page can ask only for a connection-form ticket.")
+		return
 	}
-	ft, err := s.engine.CreateFormTicket(r.Context(), "loopback", kind, body.Type, "", 15*time.Minute)
+	ft, err := s.engine.CreateFormTicket(r.Context(), "loopback", "connection-form", body.Type, "", 15*time.Minute)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return

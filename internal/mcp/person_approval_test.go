@@ -116,8 +116,8 @@ func TestOpenInGRAIOpensTheBrowserWithoutReturningAnAddress(t *testing.T) {
 		t.Fatalf("open_in_grai must never return the signed-in address, got %s", raw)
 	}
 	mu.Lock()
-	if len(opened) != 1 || !strings.Contains(opened[0], "/t/") {
-		t.Fatalf("expected one approval page opened in the browser, got %v", opened)
+	if len(opened) != 1 || signInTarget(t, s, opened[0]) != "/approvals?id="+handle {
+		t.Fatalf("expected one sign-in link to the approval opened in the browser, got %v", opened)
 	}
 	mu.Unlock()
 
@@ -131,7 +131,6 @@ func TestOpenInGRAIOpensTheBrowserWithoutReturningAnAddress(t *testing.T) {
 		t.Fatalf("expected the repeated open to be skipped, got %v", opened)
 	}
 	mu.Unlock()
-
 
 	if bad := discoveryRPC(t, s, "open_in_grai", map[string]any{"screen": "settings"}); bad["isError"] != true {
 		t.Fatalf("expected an unknown page to be refused, got %+v", bad)
@@ -151,7 +150,7 @@ func TestOpenInGRAIOpensTheBrowserWithoutReturningAnAddress(t *testing.T) {
 		t.Fatalf("enable_connection over MCP must not turn the connection on, got %+v, %v", got, err)
 	}
 	mu.Lock()
-	if len(opened) != 2 || !strings.Contains(opened[1], "/connections/id-off") {
+	if len(opened) != 2 || signInTarget(t, s, opened[1]) != "/connections/id-off" {
 		t.Fatalf("expected the connection page opened in the browser, got %v", opened)
 	}
 	mu.Unlock()
@@ -192,6 +191,20 @@ func TestOpenInGRAIWithoutAWebServerPointsToTheCLI(t *testing.T) {
 	if res["isError"] != true || !strings.Contains(toolText(res), "grai open approvals") {
 		t.Fatalf("expected a pointer to `grai open approvals`, got %+v", res)
 	}
+}
+
+// signInTarget returns the page a one-time sign-in link opens.
+func signInTarget(t *testing.T, s *Session, link string) string {
+	t.Helper()
+	i := strings.LastIndex(link, "/t/")
+	if i < 0 {
+		t.Fatalf("expected a one-time sign-in link, got %s", link)
+	}
+	ft, err := s.engine.Store().GetFormTicket(context.Background(), link[i+3:])
+	if err != nil || ft.Kind != "signin" {
+		t.Fatalf("expected a sign-in ticket behind %s, got %+v, %v", link, ft, err)
+	}
+	return ft.TargetID
 }
 
 func toolText(res map[string]any) string {

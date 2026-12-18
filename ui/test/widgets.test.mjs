@@ -640,6 +640,40 @@ test('loopback transport sends ticket & CSRF headers, tracks nextTicket, and blo
   await assert.rejects(() => tr.requestHttp('GET', '//evil.example/steal'), /same-origin relative path/);
 });
 
+test('loopback transport sends the CSRF token that the sign-in page stored, not one from the page', async t => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init });
+    return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+  };
+  const h = createWindow(approvalHtml, {
+    mode: 'loopback',
+    bootstrap: { mode: 'loopback' },
+    fetchImpl,
+  });
+  const stored = new Map();
+  h.win.localStorage = {
+    getItem: key => (stored.has(key) ? stored.get(key) : null),
+    setItem: (key, value) => stored.set(key, String(value)),
+  };
+  const tr = createTransport(h.win);
+  t.after(() => tr.destroy());
+
+  await tr.requestHttp('GET', '/api/status');
+  assert.equal(calls[0].init.headers['X-GRAI-CSRF'], undefined);
+
+  // A sign-in in another tab stores a token: the next request uses it.
+  stored.set('grai.csrf', 'csrf_from_signin');
+  await tr.requestHttp('GET', '/api/status');
+  assert.equal(calls[1].init.headers['X-GRAI-CSRF'], 'csrf_from_signin');
+
+  // Storage that throws does not break the page.
+  h.win.localStorage = { getItem() { throw new Error('denied'); } };
+  h.win.sessionStorage = { getItem: key => (key === 'grai.csrf' ? 'csrf_session' : null) };
+  await tr.requestHttp('GET', '/api/status');
+  assert.equal(calls[2].init.headers['X-GRAI-CSRF'], 'csrf_session');
+});
+
 // ── 4. Approval & Change Request Card Tests ──
 
 const BASE_TIME = Date.parse('2026-12-17T12:00:00Z');
@@ -1260,8 +1294,8 @@ test('Codex regression: approval-card accepts ah_... approvalHandle in tool-inpu
     connection: 'pb-mongodb-dev',
     environment: 'dev',
     whatToConfirm: 'Add mongodb connection "pb-mongodb-dev" (DEV) targeting 10.128.0.2:27017',
-    reviewUrl: 'http://127.0.0.1:65373/t/ft_123456',
-    approvalsUrl: 'http://127.0.0.1:65373/approvals?token=abc',
+    reviewUrl: 'http://127.0.0.1:65373/approvals?id=ap_b870bf2c2b288f21e98930bd',
+    approvalsUrl: 'http://127.0.0.1:65373/approvals',
     pendingCount: 6,
   }));
 
@@ -1276,6 +1310,9 @@ test('Codex regression: approval-card accepts ah_... approvalHandle in tool-inpu
   assert.match(h.el('action-banner-summary').textContent, /pb-mongodb-dev/);
   assert.match(h.el('action-cta-hint').textContent, /activate this connection/);
   assert.equal(h.el('external-links-bar').hidden, false);
+  // The queue opens through GRAI, never through a link in the card.
+  assert.equal(h.el('external-links-actions').querySelectorAll('a').length, 0);
+  assert.equal(h.el('open-queue-button').textContent, 'Open all 6 in GRAI');
 
   // Clicking Approve in GRAI asks GRAI to open the canonical ap_... handle in the person's browser.
   h.el('approve-button').click();
@@ -1284,6 +1321,14 @@ test('Codex regression: approval-card accepts ah_... approvalHandle in tool-inpu
   assert.equal(h.calls()[0].params.arguments.handle, 'ap_b870bf2c2b288f21e98930bd');
   assert.equal(h.calls()[0].params.arguments.action, 'open');
   assert.equal(h.calls()[0].params.arguments.digest, undefined);
+  await h.reply(h.calls()[0], { structuredContent: { opened: true, screen: 'approval' } });
+
+  h.el('open-queue-button').click();
+  assert.equal(h.calls().length, 2);
+  assert.equal(h.calls()[1].params.name, 'open_in_grai');
+  assert.deepEqual(h.calls()[1].params.arguments, { screen: 'approvals' });
+  await h.reply(h.calls()[1], { structuredContent: { opened: true, screen: 'approvals' } });
+  assert.match(h.el('card-notice').textContent, /opened your pending requests/);
 });
 
 test('Codex regression: genuine handle mismatch shows error AND keeps Refresh button enabled to recover', async t => {

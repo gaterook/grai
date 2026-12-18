@@ -378,7 +378,6 @@ type FormTicketInfo struct {
 	Ticket             string            `json:"ticket"`
 	ExpiresAt          string            `json:"expiresAt"`
 	EphemeralPublicKey map[string]string `json:"ephemeralPublicKey"`
-	URL                string            `json:"url,omitempty"`
 }
 
 // ApprovalCardRequestView matches ui/screens/approval-card.js `request` block.

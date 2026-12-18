@@ -265,6 +265,21 @@ export function createTransport(win, options = {}) {
     let ephemeralPublicKey = isRecord(bootstrap?.ephemeralPublicKey) ? bootstrap.ephemeralPublicKey : null;
     const controllers = new Set();
 
+    // GRAI's sign-in page keeps the session's CSRF token in this origin's storage, which
+    // is bound to GRAI's port; pages never carry it. Read it at each request, so a sign-in
+    // in another tab applies here too.
+    const storedCsrfToken = () => {
+      for (const area of ['localStorage', 'sessionStorage']) {
+        try {
+          const value = win[area]?.getItem('grai.csrf');
+          if (typeof value === 'string' && value) return value;
+        } catch {
+          // Storage is unavailable in this browser context.
+        }
+      }
+      return '';
+    };
+
     const sanitizePath = path => {
       if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//') || path.includes('://')) {
         throw new Error('Loopback API path must be a same-origin relative path');
@@ -276,7 +291,8 @@ export function createTransport(win, options = {}) {
       if (destroyed) throw new Error('The page has closed.');
       const url = sanitizePath(path);
       const headers = { Accept: 'application/json', ...extraHeaders };
-      if (csrfToken) headers['X-GRAI-CSRF'] = csrfToken;
+      const csrf = csrfToken || storedCsrfToken();
+      if (csrf) headers['X-GRAI-CSRF'] = csrf;
       if (ticket) headers['X-GRAI-Ticket'] = ticket;
       const init = { method, credentials: 'same-origin', headers };
       if (body !== undefined) {

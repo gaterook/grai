@@ -187,7 +187,6 @@ func Run(ctx context.Context, cfg RunConfig) error {
 		sessions: make(map[*mcp.Session]mcpBridge),
 	}
 
-	eng.SetWebURLFunc(webSrv.TicketURL)
 	eng.SetApprovalsURLFunc(webSrv.ApprovalsURL)
 	eng.SetToolsChangedCallback(d.broadcastToolsChanged)
 
@@ -717,20 +716,29 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 			Screen string `json:"screen"` // "console" | "connect" | "approvals"
 		}
 		_ = json.Unmarshal(params, &p)
-		var targetURL string
+		var targetURL, path string
 		var err error
 		switch strings.ToLower(strings.TrimSpace(p.Screen)) {
 		case "connect", "connection", "connection-form":
 			targetURL, err = d.webSrv.ConnectURL()
+			path = "/connect"
 		case "approvals", "approval":
 			targetURL, err = d.webSrv.ApprovalsURL()
+			path = "/approvals"
 		default:
 			targetURL, err = d.webSrv.ConsoleURL()
+			path = "/console"
 		}
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"url": targetURL}, nil
+		// The local command line opens the one-time sign-in link in the person's browser
+		// and prints only the page's address.
+		signIn, err := d.webSrv.OneTimeSignInURL(ctx, path)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"url": targetURL, "signInUrl": signIn}, nil
 
 	case "update/check":
 		var p struct {

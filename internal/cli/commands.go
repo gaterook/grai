@@ -947,7 +947,7 @@ func (a *App) cmdClients(ctx context.Context, args []string) error {
 
 func (a *App) cmdOpen(ctx context.Context, args []string) error {
 	fs := a.newFlagSet("open")
-	noBrowser := fs.Bool("no-browser", false, "Print URL without launching browser")
+	noBrowser := fs.Bool("no-browser", false, "Print a one-time sign-in link instead of opening a browser")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -960,9 +960,20 @@ func (a *App) cmdOpen(ctx context.Context, args []string) error {
 		return err
 	}
 	u := res["url"]
+	signIn := res["signInUrl"]
+	if signIn == "" {
+		signIn = u
+	}
+	if *noBrowser {
+		fmt.Fprintf(a.Stdout, "%s\n", signIn)
+		fmt.Fprintln(a.Stderr, "This link signs one browser in to GRAI. It works once, within two minutes.")
+		return nil
+	}
 	fmt.Fprintf(a.Stdout, "%s\n", u)
-	if !*noBrowser && u != "" {
-		_ = platform.OpenBrowser(u)
+	if signIn != "" {
+		if err := platform.OpenBrowser(signIn); err != nil {
+			fmt.Fprintf(a.Stderr, "Could not open a browser (%v). Run `grai open --no-browser %s` and open the printed link within two minutes.\n", err, screen)
+		}
 	}
 	return nil
 }

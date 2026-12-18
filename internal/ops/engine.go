@@ -77,7 +77,6 @@ type Engine struct {
 	corePortsFn func() []int
 
 	mu             sync.RWMutex
-	webURLFn       func(ticketID string) (string, error)
 	approvalsURLFn func() (string, error)
 	onToolsChanged func()
 	waiters        map[string][]chan struct{}
@@ -349,13 +348,6 @@ func (e *Engine) Approvals() *approval.Service { return e.approvals }
 func (e *Engine) Runtime() *RuntimeDiscovery   { return e.runtime }
 func (e *Engine) Updater() *updater.Updater    { return e.updater }
 
-// SetWebURLFunc registers the callback that creates a loopback URL for a one-time ticket.
-func (e *Engine) SetWebURLFunc(fn func(ticketID string) (string, error)) {
-	e.mu.Lock()
-	e.webURLFn = fn
-	e.mu.Unlock()
-}
-
 // SetApprovalsURLFunc registers the callback that returns the unified /approvals queue URL.
 func (e *Engine) SetApprovalsURLFunc(fn func() (string, error)) {
 	e.mu.Lock()
@@ -363,7 +355,8 @@ func (e *Engine) SetApprovalsURLFunc(fn func() (string, error)) {
 	e.mu.Unlock()
 }
 
-// ApprovalsURL returns the authenticated loopback URL for the unified pending approvals queue.
+// ApprovalsURL returns the address of the pending approvals queue. It carries no
+// credentials: the page opens only in a browser that GRAI has signed in.
 func (e *Engine) ApprovalsURL() string {
 	e.mu.RLock()
 	fn := e.approvalsURLFn
@@ -401,20 +394,6 @@ func (e *Engine) emitToolsChanged() {
 	if fn != nil {
 		fn()
 	}
-}
-
-func (e *Engine) makeTicketURL(ticketID string) string {
-	e.mu.RLock()
-	fn := e.webURLFn
-	e.mu.RUnlock()
-	if fn == nil || ticketID == "" {
-		return ""
-	}
-	u, err := fn(ticketID)
-	if err != nil {
-		return ""
-	}
-	return u
 }
 
 // ── Background Maintenance ──────────────────────────────────────────────────────────────────────
@@ -924,10 +903,10 @@ func (e *Engine) BuildApprovalCard(ctx context.Context, a store.Approval) Approv
 	reviewURL := ""
 	approvalsURL := e.ApprovalsURL()
 	pendingCount := e.PendingApprovalCount(ctx)
-	if a.Status == store.ApprovalStatusPending {
-		if ticket, err := e.CreateFormTicket(ctx, a.ClientID, "approval", a.ID, "", 10*time.Minute); err == nil {
-			reviewURL = ticket.URL
-		}
+	if a.Status == store.ApprovalStatusPending && approvalsURL != "" {
+		// The page's address only: it carries no credentials and opens in a browser
+		// that GRAI has signed in.
+		reviewURL = approvalsURL + "?id=" + url.QueryEscape(a.ID)
 	}
 
 	whatToConfirm := formatWhatToConfirm(a, preview, changeType, toolLabel, connLabel, envStr)
@@ -999,17 +978,12 @@ func FormatInlineApprovalInstructions(handle, whatToConfirm, reviewURL, approval
 	if strings.TrimSpace(whatToConfirm) != "" {
 		fmt.Fprintf(&b, " Action to confirm: %s.", strings.TrimSpace(whatToConfirm))
 	}
-	if pendingCount > 1 && approvalsURL != "" {
-		fmt.Fprintf(&b, " Fallback ONLY for non-widget CLI hosts or batch setup (%d pending): unified queue %s", pendingCount, approvalsURL)
-		if reviewURL != "" {
-			fmt.Fprintf(&b, " (single request: %s)", reviewURL)
-		}
-		b.WriteByte('.')
-	} else if reviewURL != "" {
-		fmt.Fprintf(&b, " Fallback ONLY if this host cannot render inline MCP widgets (CLI-only): %s.", reviewURL)
-	} else if approvalsURL != "" {
-		fmt.Fprintf(&b, " Fallback ONLY if this host cannot render inline MCP widgets (CLI-only): %s.", approvalsURL)
+	if pendingCount > 1 {
+		fmt.Fprintf(&b, ` %d requests are pending: to show them all to the person, call open_in_grai(screen: "approvals") once.`, pendingCount)
 	}
+	// reviewURL and approvalsURL are page addresses without credentials; they open only
+	// in a browser GRAI has signed in, so the guidance sends the person through open_in_grai.
+	_, _ = reviewURL, approvalsURL
 	return b.String()
 }
 
@@ -1618,7 +1592,6 @@ func (e *Engine) CreateFormTicket(ctx context.Context, clientID, kind, targetID,
 		Ticket:             id,
 		ExpiresAt:          exp.UTC().Format(time.RFC3339),
 		EphemeralPublicKey: e.vault.WidgetPublicKeyJWK(),
-		URL:                e.makeTicketURL(id),
 	}, nil
 }
 
@@ -1627,6 +1600,13 @@ func (e *Engine) CreateFormTicket(ctx context.Context, clientID, kind, targetID,
 func (e *Engine) DecryptWidgetSecrets(ctx context.Context, ticketID string, envelopes map[string]vault.WidgetEnvelope) (map[string][]byte, error) {
 	if strings.TrimSpace(ticketID) == "" {
 		return nil, fmt.Errorf("%w: ticket is required", ErrInvalidInput)
+	}
+	if t, err := e.store.GetFormTicket(ctx, ticketID); errors.Is(err, store.ErrNotFound) {
+		return nil, store.ErrTicketInvalid
+	} else if err != nil {
+		return nil, err
+	} else if t.Kind != "connection-form" {
+		return nil, fmt.Errorf("%w: this ticket cannot carry secrets", ErrAccessDenied)
 	}
 	if _, err := e.store.ConsumeFormTicket(ctx, ticketID); err != nil {
 		return nil, err

@@ -46,17 +46,22 @@ func (f *blockingPackageSource) PrefetchConnector(ctx context.Context, kind stri
 
 func TestPackagePreparationAuthAndRetry(t *testing.T) {
 	src := &blockingPackageSource{started: make(chan struct{}), release: make(chan struct{})}
-	s := Server{sessionToken: "session", csrfToken: "csrf", downloads: newPackageDownloads(src)}
+	s := Server{downloads: newPackageDownloads(src)}
 	defer s.Close(context.Background())
+	sessionID, sessionCSRF, err := s.newSession()
+	if err != nil {
+		t.Fatal(err)
+	}
 	h := s.routes()
 	do := func(method, kind string, session, csrf bool) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, "/api/connector-types/"+kind+"/package", nil)
+		req.Host = "127.0.0.1:1"
 		if session {
-			req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: s.sessionToken})
+			req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sessionID})
 		}
 		if csrf {
-			req.Header.Set(csrfHeaderName, s.csrfToken)
+			req.Header.Set(csrfHeaderName, sessionCSRF)
 		}
 		r := httptest.NewRecorder()
 		h.ServeHTTP(r, req)
@@ -66,10 +71,11 @@ func TestPackagePreparationAuthAndRetry(t *testing.T) {
 		return r
 	}
 	if do("GET", "mysql", false, false).Code != 401 || do("POST", "mysql", true, false).Code != 403 ||
+		do("GET", "mysql", true, false).Code != 403 ||
 		do("POST", "unknown", true, true).Code != 404 || do("POST", "mcp-server", true, true).Code != 200 {
 		t.Fatal("missing session, CSRF, type or built-in guard")
 	}
-	if got := do("GET", "mysql", true, false); got.Code != 200 || !strings.Contains(got.Body.String(), "missing") || src.attempts.Load() != 0 {
+	if got := do("GET", "mysql", true, true); got.Code != 200 || !strings.Contains(got.Body.String(), "missing") || src.attempts.Load() != 0 {
 		t.Fatalf("GET must have no side effects: %d %s", got.Code, got.Body)
 	}
 	if got := do("POST", "mysql", true, true); got.Code != 202 {
@@ -90,7 +96,7 @@ func TestPackagePreparationAuthAndRetry(t *testing.T) {
 		t.Helper()
 		end := time.Now().Add(3 * time.Second)
 		for {
-			got := do("GET", "mysql", true, false)
+			got := do("GET", "mysql", true, true)
 			if got.Code == 200 && strings.Contains(got.Body.String(), state) {
 				return
 			}

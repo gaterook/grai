@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/cookiejar"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -53,7 +54,7 @@ func TestLoopbackServerAuthCSRFTicketsAndWebCryptoSave(t *testing.T) {
 		t.Fatalf("expected 401 without session cookie, got %d", resp.StatusCode)
 	}
 
-	// 2. Authenticate via ticket entry /t/<ticketId> and capture session cookie + CSRF token.
+	// 2. A form ticket alone never signs a browser in: only a one-time sign-in link does.
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar}
 
@@ -61,10 +62,14 @@ func TestLoopbackServerAuthCSRFTicketsAndWebCryptoSave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ticketURL, err := srv.TicketURL(ft.Ticket)
+	ticketURL, err := srv.ticketURL(ft.Ticket)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if code, cookies := getNoSession(t, ticketURL); code != http.StatusUnauthorized || cookies != 0 {
+		t.Fatalf("a form ticket must not sign a browser in: status %d, %d cookies", code, cookies)
+	}
+	csrf := signIn(t, srv, client, "/connect?type=postgres")
 	tResp, err := client.Get(ticketURL)
 	if err != nil {
 		t.Fatal(err)
@@ -72,20 +77,22 @@ func TestLoopbackServerAuthCSRFTicketsAndWebCryptoSave(t *testing.T) {
 	bodyBytes, _ := io.ReadAll(tResp.Body)
 	tResp.Body.Close()
 	if tResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 for /t/<ticket>, got %d", tResp.StatusCode)
+		t.Fatalf("expected 200 for /t/<ticket> in a signed-in browser, got %d", tResp.StatusCode)
 	}
 	if !strings.Contains(string(bodyBytes), "grai-bootstrap") {
 		t.Fatalf("expected grai-bootstrap JSON in loopback HTML")
 	}
-
-	// 3. GET /api/status succeeds with session cookie.
-	stResp, err := client.Get(baseURL + "/api/status")
-	if err != nil {
-		t.Fatal(err)
+	if strings.Contains(string(bodyBytes), csrf) {
+		t.Fatalf("pages must not carry the session's CSRF token")
 	}
-	stResp.Body.Close()
-	if stResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on /api/status with cookie, got %d", stResp.StatusCode)
+
+	// 3. GET /api/status needs the session's CSRF token besides the cookie: the browser
+	// sends the cookie to every server on 127.0.0.1.
+	if code := getAPI(t, client, baseURL+"/api/status", "").StatusCode; code != http.StatusForbidden {
+		t.Fatalf("expected 403 on /api/status with the cookie alone, got %d", code)
+	}
+	if code := getAPI(t, client, baseURL+"/api/status", csrf).StatusCode; code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/status with cookie and CSRF token, got %d", code)
 	}
 
 	// 4. POST /api/drafts/save WITHOUT X-GRAI-CSRF must return 403.
@@ -122,7 +129,7 @@ func TestLoopbackServerAuthCSRFTicketsAndWebCryptoSave(t *testing.T) {
 	})
 	reqSave, _ := http.NewRequest(http.MethodPost, baseURL+"/api/drafts/save", bytes.NewReader(savePayload))
 	reqSave.Header.Set("Content-Type", "application/json")
-	reqSave.Header.Set(csrfHeaderName, srv.csrfToken)
+	reqSave.Header.Set(csrfHeaderName, csrf)
 	saveResp, err := client.Do(reqSave)
 	if err != nil {
 		t.Fatal(err)
@@ -166,7 +173,7 @@ func TestLoopbackServerAuthCSRFTicketsAndWebCryptoSave(t *testing.T) {
 	})
 	reqDecide, _ := http.NewRequest(http.MethodPost, baseURL+"/api/approvals/"+ap.ID+"/decide", bytes.NewReader(decideBody))
 	reqDecide.Header.Set("Content-Type", "application/json")
-	reqDecide.Header.Set(csrfHeaderName, srv.csrfToken)
+	reqDecide.Header.Set(csrfHeaderName, csrf)
 	decResp, err := client.Do(reqDecide)
 	if err != nil {
 		t.Fatal(err)
@@ -180,8 +187,9 @@ func TestLoopbackServerAuthCSRFTicketsAndWebCryptoSave(t *testing.T) {
 		t.Fatalf("expected completed status in approval response, got %s", string(decBytes))
 	}
 
-	// 7. Verify /approvals?token=... renders the interactive approval queue directly (queueMode=true)
-	// and /t/<ticket> for an approval also includes pendingQueue!
+	// 7. Verify /approvals renders the interactive approval queue for a signed-in browser
+	// (queueMode=true), /approvals?id= shows that request first, and /t/<ticket> for an
+	// approval also includes pendingQueue.
 	_, apPending, err := eng.RequestPolicyChange(ctx, ops.RequestPolicyChangeRequest{
 		ClientName: "codex",
 		Connection: "pg-web",
@@ -209,12 +217,18 @@ func TestLoopbackServerAuthCSRFTicketsAndWebCryptoSave(t *testing.T) {
 	if !strings.Contains(qBody, `"queueMode":true`) || !strings.Contains(qBody, `"pendingQueue"`) || !strings.Contains(qBody, apPending.ID) {
 		t.Fatalf("expected /approvals to render interactive approval-card queue with %s, got snippet: %s", apPending.ID, qBody[:min(len(qBody), 400)])
 	}
+	if strings.Contains(approvalsURL, "token") {
+		t.Fatalf("ApprovalsURL must carry no credentials, got %s", approvalsURL)
+	}
+	if code, cookies := getNoSession(t, approvalsURL+"?token=anything"); code != http.StatusUnauthorized || cookies != 0 {
+		t.Fatalf("a ?token= address must not sign a browser in: status %d, %d cookies", code, cookies)
+	}
 
 	apTicket, err := eng.CreateFormTicket(ctx, "codex", "approval", apPending.ID, "", 5*time.Minute)
 	if err != nil {
 		t.Fatalf("CreateFormTicket approval: %v", err)
 	}
-	apURL, err := srv.TicketURL(apTicket.Ticket)
+	apURL, err := srv.ticketURL(apTicket.Ticket)
 	if err != nil {
 		t.Fatalf("TicketURL: %v", err)
 	}
@@ -229,6 +243,9 @@ func TestLoopbackServerAuthCSRFTicketsAndWebCryptoSave(t *testing.T) {
 	}
 	if !strings.Contains(string(apBodyBytes), `"pendingQueue"`) || !strings.Contains(string(apBodyBytes), `"action-banner"`) {
 		t.Fatalf("expected /t/approval to include pendingQueue and action-banner")
+	}
+	if code, cookies := getNoSession(t, apURL); code != http.StatusUnauthorized || cookies != 0 {
+		t.Fatalf("an approval ticket must not sign a browser in: status %d, %d cookies", code, cookies)
 	}
 }
 
@@ -293,18 +310,7 @@ func TestIntegrationIconsAndHealthEndpoints(t *testing.T) {
 	// 3. Authenticate a loopback browser client.
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar}
-	consoleURL, err := srv.ConsoleURL()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cResp, err := client.Get(consoleURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cResp.Body.Close()
-	if cResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on console URL, got %d", cResp.StatusCode)
-	}
+	csrf := signIn(t, srv, client, "/console")
 
 	// 4. Create a live SQLite connection and an unreachable MCP connection.
 	dbPath := filepath.Join(t.TempDir(), "web-health.sqlite")
@@ -344,7 +350,7 @@ func TestIntegrationIconsAndHealthEndpoints(t *testing.T) {
 	// 5. POST /api/connections/health checks all connections and returns health map + enriched connections list.
 	reqAll, _ := http.NewRequest(http.MethodPost, baseURL+"/api/connections/health", bytes.NewReader([]byte(`{}`)))
 	reqAll.Header.Set("Content-Type", "application/json")
-	reqAll.Header.Set(csrfHeaderName, srv.csrfToken)
+	reqAll.Header.Set(csrfHeaderName, csrf)
 	allResp, err := client.Do(reqAll)
 	if err != nil {
 		t.Fatalf("POST /api/connections/health: %v", err)
@@ -371,7 +377,7 @@ func TestIntegrationIconsAndHealthEndpoints(t *testing.T) {
 	// 6. POST /api/connections/{id}/health checks single connection cleanly.
 	reqOne, _ := http.NewRequest(http.MethodPost, baseURL+"/api/connections/"+c1.Connection.ID+"/health", bytes.NewReader([]byte(`{}`)))
 	reqOne.Header.Set("Content-Type", "application/json")
-	reqOne.Header.Set(csrfHeaderName, srv.csrfToken)
+	reqOne.Header.Set(csrfHeaderName, csrf)
 	oneResp, err := client.Do(reqOne)
 	if err != nil {
 		t.Fatalf("POST /api/connections/{id}/health: %v", err)
@@ -423,15 +429,7 @@ func TestActivityDetailEndpointAllowedBlockedAndError(t *testing.T) {
 
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar}
-	consoleURL, err := srv.ConsoleURL()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp, err := client.Get(consoleURL); err != nil {
-		t.Fatal(err)
-	} else {
-		resp.Body.Close()
-	}
+	csrf := signIn(t, srv, client, "/console")
 
 	// Stage a live SQLite connection.
 	dbPath := filepath.Join(t.TempDir(), "web-act.sqlite")
@@ -487,10 +485,7 @@ func TestActivityDetailEndpointAllowedBlockedAndError(t *testing.T) {
 	}
 
 	// GET /api/activity returns enriched rows with iconUrl & summaryReason.
-	actResp, err := client.Get(baseURL + "/api/activity")
-	if err != nil {
-		t.Fatal(err)
-	}
+	actResp := getAPI(t, client, baseURL+"/api/activity", csrf)
 	actBytes, _ := io.ReadAll(actResp.Body)
 	actResp.Body.Close()
 	if actResp.StatusCode != http.StatusOK {
@@ -504,10 +499,7 @@ func TestActivityDetailEndpointAllowedBlockedAndError(t *testing.T) {
 	var gotAllowed, gotBlocked, gotError, gotSetup bool
 	for _, item := range rep.Items {
 		u := baseURL + "/api/activity/" + strings.TrimSpace(jsonNumber(item.ID)) + "?kind=" + item.Kind
-		detResp, err := client.Get(u)
-		if err != nil {
-			t.Fatal(err)
-		}
+		detResp := getAPI(t, client, u, csrf)
 		detBytes, _ := io.ReadAll(detResp.Body)
 		detResp.Body.Close()
 		if detResp.StatusCode != http.StatusOK {
@@ -547,10 +539,7 @@ func TestActivityDetailEndpointAllowedBlockedAndError(t *testing.T) {
 	}
 
 	// Verify /api/audit/verify STILL resolves cleanly (not shadowed by /api/audit/{id}).
-	verResp, err := client.Get(baseURL + "/api/audit/verify")
-	if err != nil {
-		t.Fatal(err)
-	}
+	verResp := getAPI(t, client, baseURL+"/api/audit/verify", csrf)
 	verBytes, _ := io.ReadAll(verResp.Body)
 	verResp.Body.Close()
 	if verResp.StatusCode != http.StatusOK || !strings.Contains(string(verBytes), `"valid":true`) {
@@ -558,21 +547,11 @@ func TestActivityDetailEndpointAllowedBlockedAndError(t *testing.T) {
 	}
 
 	// Unknown ID -> 404, invalid ID -> 400.
-	if r404, err := client.Get(baseURL + "/api/activity/999999?kind=tool_call"); err != nil {
-		t.Fatal(err)
-	} else {
-		r404.Body.Close()
-		if r404.StatusCode != http.StatusNotFound {
-			t.Fatalf("expected 404 for unknown activity id, got %d", r404.StatusCode)
-		}
+	if r404 := getAPI(t, client, baseURL+"/api/activity/999999?kind=tool_call", csrf); r404.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown activity id, got %d", r404.StatusCode)
 	}
-	if r400, err := client.Get(baseURL + "/api/activity/not-a-number"); err != nil {
-		t.Fatal(err)
-	} else {
-		r400.Body.Close()
-		if r400.StatusCode != http.StatusBadRequest {
-			t.Fatalf("expected 400 for invalid activity id, got %d", r400.StatusCode)
-		}
+	if r400 := getAPI(t, client, baseURL+"/api/activity/not-a-number", csrf); r400.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid activity id, got %d", r400.StatusCode)
 	}
 }
 
@@ -638,15 +617,7 @@ func TestConnectionEditAndHelperEndpoints(t *testing.T) {
 	// 3. Authenticate loopback browser client.
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar}
-	consoleURL, err := srv.ConsoleURL()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp, err := client.Get(consoleURL); err != nil {
-		t.Fatal(err)
-	} else {
-		resp.Body.Close()
-	}
+	csrf := signIn(t, srv, client, "/console")
 
 	doJSON := func(method, path string, payload any, withCSRF bool) (int, []byte) {
 		t.Helper()
@@ -663,7 +634,7 @@ func TestConnectionEditAndHelperEndpoints(t *testing.T) {
 			req.Header.Set("Content-Type", "application/json")
 		}
 		if withCSRF {
-			req.Header.Set(csrfHeaderName, srv.csrfToken)
+			req.Header.Set(csrfHeaderName, csrf)
 		}
 		resp, err := client.Do(req)
 		if err != nil {
@@ -832,8 +803,101 @@ func TestConnectionEditAndHelperEndpoints(t *testing.T) {
 	if status != http.StatusOK || !strings.Contains(string(delBytes), `"deleted":true`) {
 		t.Fatalf("DELETE /api/connections/{id} failed: status=%d body=%s", status, string(delBytes))
 	}
-	status, _ = doJSON(http.MethodGet, "/api/connections/"+connID, nil, false)
+	status, _ = doJSON(http.MethodGet, "/api/connections/"+connID, nil, true)
 	if status != http.StatusNotFound {
 		t.Fatalf("expected 404 after DELETE, got %d", status)
 	}
+}
+
+// signIn opens a one-time sign-in link the way the person's browser does: it reads the
+// CSRF token the sign-in page stores in GRAI's origin, then opens the target page.
+func signIn(t *testing.T, srv *Server, client *http.Client, target string) string {
+	t.Helper()
+	link, err := srv.OneTimeSignInURL(context.Background(), target)
+	if err != nil {
+		t.Fatalf("OneTimeSignInURL: %v", err)
+	}
+	csrf, landed := openSignInPage(t, client, link)
+	if landed != target {
+		t.Fatalf("sign-in page leads to %q, want %q", landed, target)
+	}
+	base, err := url.Parse(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Get(base.Scheme + "://" + base.Host + target)
+	if err != nil {
+		t.Fatalf("GET %s after sign-in: %v", target, err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s after sign-in: status %d", target, resp.StatusCode)
+	}
+	return csrf
+}
+
+// openSignInPage opens a sign-in link and returns the CSRF token and the target that
+// the page hands to its script.
+func openSignInPage(t *testing.T, client *http.Client, link string) (string, string) {
+	t.Helper()
+	resp, err := client.Get(link)
+	if err != nil {
+		t.Fatalf("GET sign-in link: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("sign-in link: status %d: %s", resp.StatusCode, body)
+	}
+	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "script-src '"+signInScriptHash+"'") || !strings.Contains(csp, "default-src 'none'") {
+		t.Fatalf("sign-in page must allow only its own script, got CSP %q", csp)
+	}
+	page := string(body)
+	const open = `<script id="grai-signin" type="application/json">`
+	i := strings.Index(page, open)
+	j := strings.Index(page[i+len(open):], "</script>")
+	if i < 0 || j < 0 || !strings.Contains(page, "<script>"+signInScript+"</script>") {
+		t.Fatalf("unexpected sign-in page: %s", page)
+	}
+	var data struct {
+		CSRF   string `json:"csrf"`
+		Target string `json:"target"`
+	}
+	if err := json.Unmarshal([]byte(page[i+len(open):i+len(open)+j]), &data); err != nil || data.CSRF == "" {
+		t.Fatalf("sign-in page data: %v %+v", err, data)
+	}
+	return data.CSRF, data.Target
+}
+
+// getAPI calls a GET endpoint the way GRAI's page script does, with the CSRF header.
+func getAPI(t *testing.T, client *http.Client, link, csrf string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, link, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if csrf != "" {
+		req.Header.Set(csrfHeaderName, csrf)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", link, err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	return resp
+}
+
+// getNoSession requests a page from a browser that GRAI never signed in and returns the
+// status and the number of cookies the answer sets.
+func getNoSession(t *testing.T, link string) (int, int) {
+	t.Helper()
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Get(link)
+	if err != nil {
+		t.Fatalf("GET %s: %v", link, err)
+	}
+	resp.Body.Close()
+	return resp.StatusCode, len(resp.Cookies())
 }

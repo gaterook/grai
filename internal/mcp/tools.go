@@ -149,7 +149,7 @@ func coreTools() []mcpToolDef {
 		},
 		{
 			Name:        "open_connection_import",
-			Description: "Open the encrypted WebCrypto connection setup widget (and loopback URL fallback) so the human can enter or select secrets without ever placing credentials in chat.",
+			Description: "Open the encrypted WebCrypto connection setup widget so the human can enter or select secrets without ever placing credentials in chat. Hosts without cards: call open_in_grai(screen: \"connect\", type) instead.",
 			InputSchema: objSchema(map[string]any{
 				"type":    strProp("Optional connector type to preselect (e.g. 'postgres')"),
 				"variant": strProp("Optional compatible service variant (e.g. 'supabase')"),
@@ -565,7 +565,6 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			"ticket":             ft.Ticket,
 			"expiresAt":          ft.ExpiresAt,
 			"ephemeralPublicKey": ft.EphemeralPublicKey,
-			"url":                ft.URL,
 			"connectors":         types,
 			"cards":              cards,
 			"iconDataUris":       ui.IconDataURIMap(iconFiles, 48*1024),
@@ -573,9 +572,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			"preselectVariant":   a.Variant,
 		}
 		summary := fmt.Sprintf("Connection setup form ready (ticket %s, expires %s).", ft.Ticket, ft.ExpiresAt)
-		if ft.URL != "" {
-			summary += " Loopback URL: " + ft.URL
-		}
+		summary += fmt.Sprintf(` If this host shows no cards, call open_in_grai(screen: "connect", type: %q) so GRAI opens the form in the person's browser.`, a.Type)
 		return structuredToolResult(summary, data), nil
 
 	case "find_tools":
@@ -618,11 +615,8 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		if !card.ActionRequired {
 			summary = fmt.Sprintf("Approval card for %s on %s (%s) — status: %s, digest: %s.", card.Tool, card.Connection, strings.ToUpper(card.Environment), card.Status, digestShort)
 		}
-		if card.ReviewURL != "" {
-			summary += " Browser fallback: " + card.ReviewURL
-		}
-		if card.ActionRequired && card.PendingCount > 1 && card.ApprovalsURL != "" {
-			summary += fmt.Sprintf(" · All pending (%d): %s", card.PendingCount, card.ApprovalsURL)
+		if card.ActionRequired && card.PendingCount > 1 {
+			summary += fmt.Sprintf(` %d requests are pending: open_in_grai(screen: "approvals") shows them all to the person in GRAI.`, card.PendingCount)
 		}
 		return structuredToolResult(summary, card), nil
 

@@ -69,8 +69,8 @@ Using connector tools & approvals:
   3. Then poll approval_status(handle, wait_seconds: 15) until decided.
   4. NEVER repeat a mutating tool call while an approval is pending or running. You cannot approve anything yourself (no PIN or password is involved; the person decides in GRAI).
 - Local credentials (a key file, an environment variable, a secret store) are chosen by the person: run the grai secret import command for them, or call open_in_grai(screen: "connect", type: "<type>").
-- Browser links (fallbackReviewUrl / reviewUrl / approvalsUrl) are FALLBACK ONLY for non-widget CLI hosts (e.g. terminal-only Claude Code CLI / Codex CLI) or when reviewing many batch setup approvals together:
-  - Only when inline widgets are unavailable or multiple batch setup approvals are pending, provide a clear Action Required section with the unified queue link (👉 [Open GRAI Approvals Queue & Confirm All (N pending)](<approvalsUrl>)) or single fallback link (→ [Open & Confirm <name>](<reviewUrl>)) — never bury links inside terse word lists.`
+- Page addresses in results (reviewUrl, approvalsUrl) carry no credentials: they open only in a browser that GRAI has signed in. To bring the person to GRAI, call open_in_grai; GRAI signs their browser in and opens the page.
+  - When several setup approvals are pending, call open_in_grai(screen: "approvals") once and give a clear Action Required section with one bullet per item (name, type, DEV/PROD, target or action, expiry) — never bury them inside terse word lists.`
 
 // SessionOptions configures a single MCP client connection inside grai daemon.
 type SessionOptions struct {

@@ -123,7 +123,7 @@ grai status [--json]            # Daemon, vault, Go workers, JVM host, connectio
 grai doctor [--json]            # Permissions, vault, audit chain, Java 25+, module checks
 grai stop                       # Gracefully stop the shared local daemon
 grai scan [path] [--json]       # Zero-disclosure repository connector scanner
-grai open [console|connect|approvals]  # Open authenticated 127.0.0.1 loopback UI
+grai open [console|connect|approvals]  # Sign this computer's browser in to GRAI's 127.0.0.1 page and open it
 
 grai connections list|show|draft|test|enable|disable|delete
 grai secret import --draft <id> [--field /credentials/password] --from-file <abs-path> [--dotenv KEY|--properties KEY|--yaml PATH|--json PTR|--pgpass SPEC|--whole] [--parse-dsn] [--apply]

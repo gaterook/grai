@@ -707,31 +707,39 @@ export function mountApprovalCard(win, options = {}) {
     if (!bar || !actions) return;
 
     clearNode(actions);
-    if (transport.mode !== 'mcp-app' || (!next.reviewUrl && !next.approvalsUrl)) {
+    // GRAI's page addresses open only in a browser GRAI has signed in, so the card asks
+    // GRAI to open the queue instead of linking to it. Approve in GRAI opens this request.
+    const pending = next.pendingCount ?? 0;
+    if (transport.mode !== 'mcp-app' || next.status !== 'pending' || pending <= 1) {
       bar.hidden = true;
       return;
     }
+    if (label) label.textContent = `${pending} pending confirmations in GRAI:`;
+    const button = doc.createElement('button');
+    button.className = 'gw-btn gw-btn--secondary gw-btn--sm';
+    button.type = 'button';
+    button.id = 'open-queue-button';
+    button.textContent = `Open all ${pending} in GRAI`;
+    button.addEventListener('click', () => { openQueueInGrai(button); });
+    actions.appendChild(button);
+    bar.hidden = false;
+  };
 
-    const addLink = (href, text) => {
-      const a = doc.createElement('a');
-      a.className = 'grai-link';
-      a.setAttribute('href', href);
-      a.setAttribute('target', '_blank');
-      a.setAttribute('rel', 'noopener noreferrer');
-      a.textContent = text;
-      actions.appendChild(a);
-    };
-
-    if (next.approvalsUrl && (next.pendingCount ?? 0) > 1) {
-      if (label) label.textContent = `${next.pendingCount} pending confirmations in GRAI:`;
-      addLink(next.approvalsUrl, `Open all ${next.pendingCount} in GRAI Queue`);
-    } else if (label) {
-      label.textContent = 'Prefer reviewing in your browser?';
+  const openQueueInGrai = async button => {
+    button.disabled = true;
+    try {
+      const response = await transport.callTool('open_in_grai', { screen: 'approvals' });
+      if (destroyed) return;
+      if (response?.isError === true) {
+        showError(extractToolErrorText(response) || 'GRAI could not open the queue. Run `grai open approvals` in a terminal.');
+        return;
+      }
+      showNotice('GRAI opened your pending requests in your browser. Approve them there; this card updates on its own.');
+    } catch (error) {
+      if (!destroyed) showError(error?.message || 'GRAI could not open the queue. Run `grai open approvals` in a terminal.');
+    } finally {
+      button.disabled = false;
     }
-    if (next.reviewUrl) {
-      addLink(next.reviewUrl, 'Open this request in browser');
-    }
-    bar.hidden = actions.childElementCount === 0;
   };
 
   const renderExecutionResult = next => {

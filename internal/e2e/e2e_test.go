@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -803,18 +804,65 @@ func TestZeroSecretRepoOnboardingAndApprovalE2E(t *testing.T) {
 		t.Fatalf("unexpected change_request approval_card: %+v", cardSC)
 	}
 	reviewURL, _ := cardSC["reviewUrl"].(string)
-	if !strings.HasPrefix(reviewURL, "http://127.0.0.1:") {
-		t.Fatalf("expected loopback reviewUrl on approval_card, got %q", reviewURL)
+	if !strings.HasPrefix(reviewURL, "http://127.0.0.1:") || !strings.HasSuffix(reviewURL, "/approvals?id="+crHandle) {
+		t.Fatalf("expected the clean loopback reviewUrl on approval_card, got %q", reviewURL)
+	}
+	// The address the model sees opens nothing by itself: no credentials travel with it.
+	anonResp, err := http.Get(reviewURL)
+	if err != nil {
+		t.Fatalf("GET loopback reviewUrl %s: %v", reviewURL, err)
+	}
+	_ = anonResp.Body.Close()
+	if anonResp.StatusCode != http.StatusUnauthorized || len(anonResp.Cookies()) != 0 {
+		t.Fatalf("reviewUrl must not open GRAI without sign-in: status=%d cookies=%d", anonResp.StatusCode, len(anonResp.Cookies()))
+	}
+	// The person's browser signs in through the one-time link that `grai open` gives.
+	code, signInOut, signInErr := runCLI(t, binPath, home, "", nil, "open", "approvals", "--no-browser")
+	signInLink := strings.TrimSpace(signInOut)
+	if code != 0 || !strings.Contains(signInLink, "/t/") {
+		t.Fatalf("grai open --no-browser failed: code=%d out=%q err=%q", code, signInOut, signInErr)
+	}
+	jar, _ := cookiejar.New(nil)
+	browser := &http.Client{Jar: jar}
+	signInResp, err := browser.Get(signInLink)
+	if err != nil {
+		t.Fatalf("GET sign-in link: %v", err)
+	}
+	signInPage, _ := io.ReadAll(signInResp.Body)
+	_ = signInResp.Body.Close()
+	// The sign-in page hands the session's CSRF token to GRAI's origin storage and then
+	// shows the page; the token is never part of a GRAI page.
+	var signInData struct {
+		CSRF   string `json:"csrf"`
+		Target string `json:"target"`
+	}
+	const dataOpen = `<script id="grai-signin" type="application/json">`
+	if i := strings.Index(string(signInPage), dataOpen); i >= 0 {
+		rest := string(signInPage)[i+len(dataOpen):]
+		if j := strings.Index(rest, "</script>"); j >= 0 {
+			_ = json.Unmarshal([]byte(rest[:j]), &signInData)
+		}
+	}
+	if signInResp.StatusCode != http.StatusOK || signInData.CSRF == "" || signInData.Target != "/approvals" {
+		t.Fatalf("sign-in page unexpected: status=%d data=%+v", signInResp.StatusCode, signInData)
+	}
+	if again, err := http.Get(signInLink); err != nil || again.StatusCode != http.StatusGone {
+		t.Fatalf("the sign-in link must work once: %v %+v", err, again)
+	} else {
+		_ = again.Body.Close()
 	}
 	// Verify loopback approval page renders cleanly with NO PIN prompt!
-	httpResp, err := http.Get(reviewURL)
+	httpResp, err := browser.Get(reviewURL)
 	if err != nil {
 		t.Fatalf("GET loopback reviewUrl %s: %v", reviewURL, err)
 	}
 	pageBytes, _ := io.ReadAll(httpResp.Body)
 	_ = httpResp.Body.Close()
-	if httpResp.StatusCode != http.StatusOK || !strings.Contains(string(pageBytes), "approval-card") {
+	if httpResp.StatusCode != http.StatusOK || !strings.Contains(string(pageBytes), "approval-card") || !strings.Contains(string(pageBytes), crHandle) {
 		t.Fatalf("loopback approval page unexpected: status=%d len=%d", httpResp.StatusCode, len(pageBytes))
+	}
+	if strings.Contains(string(pageBytes), signInData.CSRF) {
+		t.Fatalf("the approval page must not carry the session's CSRF token")
 	}
 	lowerPage := strings.ToLower(string(pageBytes))
 	if strings.Contains(lowerPage, "enter pin") || strings.Contains(lowerPage, "passphrase") {
