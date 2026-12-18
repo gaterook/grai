@@ -65,7 +65,14 @@ func (q query) remoteObjects(ctx context.Context, tx *sql.Tx, limits gpp.Limits,
 			skipped = append(skipped, object{"kind": kind, "reason": "This server does not support this kind."})
 			continue
 		}
-		items, err := objects(ctx, tx, stmt, schema, pattern, q.table, describe)
+		var detail any = describe
+		if q.kind == "oracle" {
+			detail = 0
+			if describe {
+				detail = 1
+			}
+		}
+		items, err := objects(ctx, tx, stmt, schema, pattern, q.table, detail)
 		if err != nil {
 			return empty, err
 		}
@@ -87,6 +94,14 @@ func (q query) remoteObjects(ctx context.Context, tx *sql.Tx, limits gpp.Limits,
 				if q.kind == "mysql" {
 					if definition, err := q.mysqlDefinition(ctx, tx, kind, sch, name); err == nil && definition != "" {
 						obj["definition"] = definition
+					}
+				}
+				if q.kind == "oracle" {
+					var ddl string
+					if err := tx.QueryRowContext(ctx, "SELECT DBMS_METADATA.GET_DDL(:1,:2,:3) FROM DUAL", strings.ToUpper(kind), name, sch).Scan(&ddl); err == nil {
+						obj["definition"] = ddl
+					} else {
+						obj["note"] = "The database did not expose this object's definition."
 					}
 				}
 				if def, ok := obj["definition"].(string); ok {
@@ -210,6 +225,24 @@ func (q query) remoteTable(ctx context.Context, tx *sql.Tx, queries map[string]s
 			})
 		default:
 			out[key] = rows
+		}
+	}
+	if q.kind == "oracle" {
+		defaults := map[string]*string{}
+		err := scan(ctx, tx, "SELECT COLUMN_NAME, DATA_DEFAULT FROM ALL_TAB_COLUMNS WHERE OWNER=:1 AND TABLE_NAME=:2", func(rs *sql.Rows) error {
+			var name string
+			var value *string
+			if err := rs.Scan(&name, &value); err != nil {
+				return err
+			}
+			defaults[name] = value
+			return nil
+		}, q.schema, q.table)
+		if err != nil {
+			return empty, err
+		}
+		for _, col := range out["columns"].([]object) {
+			col["default"] = defaults[col["name"].(string)]
 		}
 	}
 	if q.args.IndexHealth {

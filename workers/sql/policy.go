@@ -52,6 +52,9 @@ func match(pattern, value string) bool {
 }
 
 func (q query) allowed(schema, table string) bool {
+	if q.kind == "oracle" && schema == "SYS" && table == "DUAL" {
+		return true
+	}
 	if q.kind == "mysql" && schema != q.database && !slices.Contains(q.cfg.Connection.Databases, schema) {
 		return false
 	}
@@ -152,6 +155,13 @@ func (q query) preparePlan(tool string, a arguments, section json.RawMessage) (q
 		if err != nil || len(tokens) != 1 && len(tokens) != 3 || !tokens[0].ident {
 			return q, errObject
 		}
+		if q.kind == "oracle" {
+			for i := range tokens {
+				if !tokens[i].quoted {
+					tokens[i].text = strings.ToUpper(tokens[i].text)
+				}
+			}
+		}
 		if q.kind == "postgres" {
 			for i := range tokens {
 				if !tokens[i].quoted {
@@ -173,7 +183,7 @@ func (q query) preparePlan(tool string, a arguments, section json.RawMessage) (q
 		if tool == "sql_query" && a.Limit == nil {
 			q.limit = 50
 		}
-		if q.kind == "sqlite" && a.Analyze {
+		if (q.kind == "sqlite" || q.kind == "oracle") && a.Analyze {
 			return q, errStatement
 		}
 		if a.Rehearse && q.kind != "sqlite" {

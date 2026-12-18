@@ -12,6 +12,7 @@ require (
 	github.com/microsoft/go-mssqldb v1.12.0
 	github.com/pganalyze/pg_query_go/v6 v6.2.5
 	github.com/pingcap/tidb/pkg/parser v0.0.0-20261217151629-e237fcccf765
+	github.com/sijms/go-ora/v2 v2.9.0
 	github.com/wasilibs/go-pgquery v0.0.0-20261201015026-6cf36888cb11
 	golang.org/x/crypto v0.62.0
 	google.golang.org/protobuf v1.36.12

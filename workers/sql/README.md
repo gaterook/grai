@@ -21,3 +21,9 @@ Run `GRAI_SQL_TEST_DOCKER=1 go test -count=1 -run TestRemoteDatabases ./...` to 
 Build the separate SQL Server executable from this directory with `CGO_ENABLED=0 go build -tags sqlserver .`. It uses the Microsoft driver, the Bytebase T-SQL grammar, and the published SQL Server definitions. SQL Server has no server-enforced read-only transaction flag. Use a SELECT-only login for read-only access. The worker parses the complete batch, rejects unknown functions, external sources and dynamic execution, and rolls reads back.
 
 Run `go test -race -tags sqlserver ./...` for the classification corpus and all ten operations through GPP with offline database fixtures. These tests do not validate a live SQL Server installation.
+
+## Oracle build
+
+Build the separate Oracle executable with `CGO_ENABLED=0 go build -tags oracle .`. It uses go-ora and the Bytebase PL/SQL grammar. The connector accepts one analyzed SQL statement per call and blocks anonymous PL/SQL, database links and stored functions. It starts read-only transactions explicitly and rejects SYS logins. EXPLAIN PLAN uses a generated statement ID and rolls back plan table changes.
+
+Run `GRAI_SQL_TEST_DOCKER=1 CGO_ENABLED=0 go test -tags oracle ./...` for all ten tools against a disposable Oracle Free container. The fixture requires the cached image digest in oracle_test.go.
