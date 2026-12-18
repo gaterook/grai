@@ -163,3 +163,14 @@ func TestHTTPResourcePins(t *testing.T) {
 		}
 	}
 }
+
+func TestSignedAWSOrigins(t *testing.T) {
+	c := gpp.ConnectionConfig{Type: "aws"}
+	g := gpp.EgressGrant{TCP: []string{"sts.eu-west-1.amazonaws.com:443"}, AllowPrivate: []string{"10.0.0.0/8"}}
+	for addr, want := range map[string]bool{"iam.amazonaws.com:443": true, "queue.eu-west-1.api.aws:443": true, "s3.cn-north-1.amazonaws.com.cn:443": true, "runtime.sagemaker.eu-west-1.amazonaws.com:8443": true, "iam.amazonaws.com:8443": false, "api.amazonaws.com.invalid:443": false, "a.notamazonaws.com:443": false} {
+		got := httpGrant(c, g, addr)
+		if (len(got.Hosts) > 0) != want || len(got.AllowPrivate) > 0 {
+			t.Errorf("grant %s = %v", addr, got)
+		}
+	}
+}

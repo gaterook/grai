@@ -22,6 +22,9 @@ import (
 
 var pineconeData = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,127}\.svc\.[a-z0-9][a-z0-9.-]{0,127}\.pinecone\.io$`)
 
+var awsService = regexp.MustCompile("^(?:[a-z0-9][a-z0-9-]{0,62}[.])+(?:amazonaws[.]com(?:[.]cn)?|api[.]aws|api[.]amazonwebservices[.]com[.]cn)$")
+var awsRuntime = regexp.MustCompile("^runtime[.]sagemaker[.][a-z0-9-]+[.]amazonaws[.]com(?:[.]cn)?$")
+var stsGrant = regexp.MustCompile("^sts[.][a-z0-9-]+[.]amazonaws[.]com(?:[.]cn)?:443$")
 var googleService = regexp.MustCompile(`^([a-z0-9][a-z0-9-]{0,62}\.)+googleapis\.com$`)
 var googleWorkload = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}\.(?:[a-z0-9-]+\.)?(?:run\.app|cloudfunctions\.net)$`)
 
@@ -30,6 +33,13 @@ var bucketLabel = regexp.MustCompile("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 // Permit virtual buckets only below the configured S3 endpoint. Pinecone
 // data hosts are restricted to the service namespace and public addresses.
 func httpGrant(c gpp.ConnectionConfig, grant gpp.EgressGrant, address string) gpp.EgressGrant {
+	if c.Type == "aws" {
+		host, port, e := net.SplitHostPort(address)
+		if e != nil || !slices.ContainsFunc(grant.TCP, stsGrant.MatchString) || !(port == "443" && awsService.MatchString(host) || port == "8443" && awsRuntime.MatchString(host)) {
+			return gpp.EgressGrant{}
+		}
+		return gpp.EgressGrant{Hosts: []string{host}, TCP: []string{address}, CorePorts: grant.CorePorts}
+	}
 	if c.Type == "azure" {
 		host, port, err := net.SplitHostPort(address)
 		if err != nil || port != "443" {
@@ -274,6 +284,9 @@ func transport(ctx context.Context, c gpp.ConnectionConfig, g gpp.EgressGrant, s
 	// ambiguous write. Each transport belongs to one call, including its secrets.
 	return func(r *http.Request) (*http.Response, error) {
 		if configErr != nil || r == nil || r.URL == nil || r.URL.User != nil || r.Host != "" && r.Host != r.URL.Host || r.URL.Scheme != "http" && r.URL.Scheme != "https" {
+			return nil, forbidden
+		}
+		if c.Type == "aws" && (r.URL.Scheme != "https" || ca != "" || config.SSHTunnel.Host != "" || !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ")) {
 			return nil, forbidden
 		}
 		if c.Type == "gcp" {
