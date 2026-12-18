@@ -190,18 +190,12 @@ func describe(_ context.Context, _ worker.Session, v gpp.DescribeConnectionParam
 func suggest(ctx context.Context, s worker.Session, v gpp.SuggestParams) gpp.Suggestions {
 	var cfg settings
 	json.Unmarshal(v.Connection.Config, &cfg)
-	fields := map[string]gpp.SuggestedField{}
-	for _, u := range cfg.BaseURLs {
-		if b, e := base(u); e == nil {
-			fields["name"] = gpp.SuggestedField{Value: b.Hostname(), Source: "local"}
-			break
-		}
-	}
+	local := localSuggestions(v.Connection, cfg)
 	if v.Scope == gpp.SuggestScopeService {
 		t := test(ctx, s, gpp.TestParams{Connection: v.Connection})
 		if !t.OK {
-			return gpp.Suggestions{Fields: fields, Notes: []string{"Check the test path and authentication."}}
+			local.Notes = append(local.Notes, "Check the test path and authentication.")
 		}
 	}
-	return gpp.Suggestions{Fields: fields}
+	return local
 }

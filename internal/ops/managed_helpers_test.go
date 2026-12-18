@@ -115,7 +115,12 @@ func TestPackagedConnectorsManualHealthAndSuggestions(t *testing.T) {
 	if res, err := e.SuggestConnection(ctx, req); err != nil || res.Skipped || res.Fields["/auth/headerName"].Value != "x-api-key" {
 		t.Fatalf("explicit connector suggestions: %+v, %v", res, err)
 	}
-	if requests.Load() != 3 {
-		t.Fatalf("expected only plugin host, SQL and HTTP, got %d requests", requests.Load())
+	sqlite, httpModule := e.runtime.ByType["sqlite"], e.runtime.ByType["http"]
+	want := int32(2)
+	if !e.nativeModule(&sqlite) || !e.nativeModule(&httpModule) {
+		want++
+	} // shared JVM host
+	if requests.Load() != want {
+		t.Fatalf("expected %d requests for SQL, HTTP and their dependencies, got %d", want, requests.Load())
 	}
 }
