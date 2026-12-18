@@ -1,3 +1,5 @@
+//go:build !sqlserver && !oracle
+
 package main
 
 import (
@@ -17,8 +19,6 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 )
-
-const generation = "go-sql@0.1.0"
 
 // Run the actual program in another process, without running any database
 // services. The test binary must never write test harness output to stdout.
@@ -79,14 +79,6 @@ func rpc(t *testing.T, home string, handler gpp.PeerHandler) *gpp.JsonRpcPeer {
 		}
 	}
 	return peer
-}
-
-func js(v any) json.RawMessage {
-	b, err := json.Marshal(v)
-	if err != nil {
-		panic(err)
-	}
-	return b
 }
 
 func fileConnection(path string) gpp.ConnectionConfig {

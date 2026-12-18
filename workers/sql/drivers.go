@@ -1,0 +1,218 @@
+//go:build !sqlserver && !oracle
+
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"database/sql"
+	_ "embed"
+	"fmt"
+	"github.com/gaterook/grai/internal/gpp"
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// The published SQL module tool definitions. Keep definition hashes
+// identical so existing endpoint rules continue to refer to these tools.
+//
+//go:embed tools.json
+var manifest []byte
+
+func (q *query) analyzeNative() error {
+	switch q.kind {
+	case "mysql":
+		return q.analyzeMySQL()
+	case "postgres":
+		return q.analyzePostgres()
+	case "sqlite":
+		return q.analyzeSQLite()
+	}
+	return errConfig
+}
+func (q query) connect(ip string, port int, user, pw string, timeout time.Duration, encryption *tls.Config, dial dialFunc) (*sql.DB, error) {
+	addr := net.JoinHostPort(ip, strconv.Itoa(port))
+	if q.kind == "mysql" {
+		cfg := mysql.NewConfig()
+		cfg.ColumnsWithAlias = true
+		cfg.User, cfg.Passwd, cfg.DBName = user, pw, q.database
+		cfg.Net, cfg.Addr, cfg.TLS, cfg.Timeout, cfg.DialFunc = "tcp", addr, encryption, timeout, dial.DialContext
+		connector, err := mysql.NewConnector(cfg)
+		if err != nil {
+			return nil, err
+		}
+		return sql.OpenDB(connector), nil
+	}
+	// pgx requires ParseConfig to initialize its internal defaults. Do not
+	// interpolate any user, password or database data into connection strings.
+	cfg, err := pgx.ParseConfig("host=127.0.0.1 user=grai dbname=postgres sslmode=disable")
+	if err != nil {
+		return nil, err
+	}
+	cfg.Host, cfg.Port, cfg.User, cfg.Password, cfg.Database = ip, uint16(port), user, pw, q.database
+	cfg.TLSConfig, cfg.Fallbacks, cfg.ConnectTimeout, cfg.DialFunc = encryption, nil, timeout, dial.DialContext
+	cfg.RuntimeParams = map[string]string{"search_path": q.quote(q.schema), "standard_conforming_strings": "on", "application_name": "grai"}
+	return stdlib.OpenDB(*cfg), nil
+}
+
+func (w *worker) runNative(ctx context.Context, p gpp.ExecuteParams, q query, conn *sql.Conn, cancel context.CancelFunc) (gpp.ToolResult, error) {
+	var empty gpp.ToolResult
+	var err error
+	if q.kind == "sqlite" {
+		if _, err = sqlite.Limit(conn, sqlite3.SQLITE_LIMIT_ATTACHED, 0); err != nil {
+			return empty, err
+		}
+		// Bound each SQLite row before the driver allocates it. Per-call row and
+		// byte limits below apply to the entire result.
+		if _, err = sqlite.Limit(conn, sqlite3.SQLITE_LIMIT_LENGTH, gpp.MaxFrameBytes/2); err != nil {
+			return empty, err
+		}
+	}
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: q.tool != "sql_execute"})
+	if err != nil {
+		return empty, err
+	}
+	defer tx.Rollback()
+	if p.Limits.MaxRows <= 0 || p.Limits.MaxResponseBytes <= 0 {
+		return empty, errConfig
+	}
+	q.limit = min(q.limit, p.Limits.MaxRows)
+	maria := false
+	if q.kind == "mysql" {
+		var version, mode string
+		if err := tx.QueryRowContext(ctx, "SELECT VERSION(),@@SESSION.sql_mode").Scan(&version, &mode); err != nil {
+			return empty, err
+		}
+		if strings.Contains(mode, "NO_BACKSLASH_ESCAPES") || strings.Contains(mode, "ANSI_QUOTES") {
+			return empty, errConfig
+		}
+		maria = strings.Contains(strings.ToLower(version), "mariadb")
+		switch q.tool {
+		case "sql_list_schemas", "sql_describe_table", "sql_list_objects", "sql_describe_object":
+			return q.mysqlCatalog(ctx, tx, p.Limits, maria)
+		case "sql_execute":
+			if q.human {
+				if err := q.mysqlBatch(ctx, tx, maria); err != nil {
+					return empty, err
+				}
+			}
+		}
+	}
+	if q.kind == "postgres" {
+		switch q.tool {
+		case "sql_list_schemas", "sql_describe_table", "sql_list_objects", "sql_describe_object":
+			return q.postgresCatalog(ctx, tx, p.Limits)
+		case "sql_query":
+			if err := q.pgOrigins(ctx, conn); err != nil {
+				return empty, err
+			}
+		}
+	}
+	if q.kind == "sqlite" {
+		switch q.tool {
+		case "sql_list_objects", "sql_describe_object":
+			return q.sqliteObjects(ctx, tx, p.Limits)
+		case "sql_describe_table":
+			return q.sqliteTable(ctx, tx)
+		case "sql_list_schemas":
+			return q.sqliteList(ctx, tx)
+		default:
+			if err = q.guardSQLite(ctx, conn, tx); err != nil {
+				return empty, err
+			}
+		}
+	}
+	if q.tool == "sql_query" || q.tool == "sql_explain" {
+		defer w.track(q.owner, p.CallID, cancel)()
+	}
+	switch q.tool {
+	case "sql_explain":
+		if q.kind == "postgres" {
+			return q.pgExplain(ctx, tx)
+		}
+		if q.kind == "mysql" {
+			return q.mysqlExplain(ctx, tx, maria)
+		}
+		return q.sqliteExplain(ctx, tx)
+	case "sql_execute":
+		return q.change(ctx, tx, p.Limits)
+	case "sql_query":
+		return q.run(ctx, tx, p.Limits)
+	}
+	return empty, errStatement
+}
+
+func (q query) probe(ctx context.Context, db *sql.DB, discover bool, result *gpp.TestResult) error {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	identify := "SELECT version(), current_user"
+	list := "SELECT datname FROM pg_catalog.pg_database WHERE datallowconn AND NOT datistemplate AND has_database_privilege(oid,'CONNECT') ORDER BY datname LIMIT 1001"
+	if q.kind == "mysql" {
+		identify = "SELECT VERSION(), CURRENT_USER()"
+		list = "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY SCHEMA_NAME LIMIT 1001"
+	}
+	if err := tx.QueryRowContext(ctx, identify).Scan(&result.ServerVersion, &result.Identity); err != nil {
+		return err
+	}
+	if discover {
+		names := []string{}
+		err := scan(ctx, tx, list, func(rows *sql.Rows) error {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				return err
+			}
+			names = append(names, name)
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		result.Details = encode(object{"databases": names[:min(1000, len(names))], "discoveryComplete": len(names) <= 1000})
+		return nil
+	}
+	metadata := object{"serverVersion": result.ServerVersion}
+	var readable, writable int
+	if q.kind == "postgres" {
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE has_table_privilege(c.oid,'SELECT')), count(*) FILTER (WHERE has_table_privilege(c.oid,'INSERT,UPDATE,DELETE')) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','p','v','m','f') AND `+pgVisible).Scan(&readable, &writable); err != nil {
+			return err
+		}
+		var builtins []string
+		err := scan(ctx, tx, `SELECT DISTINCT proname FROM pg_catalog.pg_proc WHERE pronamespace='pg_catalog'::regnamespace ORDER BY proname LIMIT 10000`, func(rows *sql.Rows) error {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				return err
+			}
+			builtins = append(builtins, name)
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		metadata["builtinFunctions"] = builtins
+	} else {
+		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema=?", q.database).Scan(&readable); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM information_schema.SCHEMA_PRIVILEGES WHERE table_schema=? AND PRIVILEGE_TYPE IN ('INSERT','UPDATE','DELETE')", q.database).Scan(&writable); err != nil {
+			return err
+		}
+	}
+	permissions := &gpp.TestPermissions{Level: "READ_ONLY", Read: fmt.Sprintf("%d accessible tables and views", readable)}
+	if writable > 0 {
+		permissions.Level = "READ_WRITE"
+		permissions.Write = "Changes require approval."
+	}
+	result.Permissions = permissions
+	result.MetadataUpdate = encode(metadata)
+	return nil
+}

@@ -117,3 +117,56 @@ system_user version connection_id found_rows row_count last_insert_id charset
 collation coercibility icu_version roles_graphml current_role is_free_lock is_used_lock
 name_const values default statement_digest statement_digest_text
 `)
+var sqlserverBuiltins = strings.Fields(`
+avg checksum_agg count count_big grouping grouping_id max
+min stdev stdevp sum var varp string_agg
+row_number rank dense_rank ntile cume_dist first_value last_value
+lag lead percent_rank percentile_cont percentile_disc ascii char
+charindex concat concat_ws datalength difference format left
+len lower ltrim nchar patindex quotename replace
+replicate reverse right rtrim soundex space str
+string_escape string_split stuff substring translate trim unicode
+upper abs acos asin atan atn2 ceiling
+cos cot degrees exp floor log log10
+pi power radians round sign sin sqrt
+square tan cast convert try_cast try_convert parse
+try_parse choose coalesce iif isnull nullif greatest
+least isnumeric isdate dateadd datediff datediff_big datefromparts
+datename datepart datetrunc datetime2fromparts datetimefromparts datetimeoffsetfromparts day
+eomonth getdate getutcdate month smalldatetimefromparts switchoffset sysdatetime
+sysdatetimeoffset sysutcdatetime timefromparts todatetimeoffset year isjson json_value
+json_query json_modify json_path_exists json_object json_array openjson binary_checksum
+checksum hashbytes newid db_id db_name schema_id schema_name
+object_id object_name object_schema_name col_length col_name type_id type_name
+user_id user_name suser_id suser_sname original_login session_context serverproperty
+databasepropertyex objectproperty objectpropertyex has_perms_by_name is_member is_rolemember is_srvrolemember
+host_name app_name scope_identity ident_current ident_incr ident_seed
+`)
+
+var oracleBuiltins = strings.Fields(`
+abs acos asin atan atan2 bitand ceil
+cos cosh exp floor ln log mod
+nanvl power remainder round sign sin sinh
+sqrt tan tanh trunc width_bucket ascii asciistr
+chr concat initcap instr instrb instrc instr2
+instr4 length lengthb lengthc length2 length4 lower
+lpad ltrim nchr nls_initcap nls_lower nls_upper nlssort
+regexp_count regexp_instr regexp_replace regexp_substr replace rpad rtrim
+soundex substr substrb substrc substr2 substr4 translate
+trim unistr upper add_months current_date current_timestamp dbtimezone
+extract from_tz last_day localtimestamp months_between new_time next_day
+numtodsinterval numtoyminterval sessiontimezone sysdate systimestamp sys_extract_utc to_char
+to_date to_dsinterval to_number to_timestamp to_timestamp_tz to_yminterval to_binary_double
+to_binary_float to_clob to_nchar to_nclob cast convert hextoraw
+rawtohex rawtonhex rowidtochar chartorowid coalesce decode greatest
+least nvl nvl2 nullif avg count max
+min sum median listagg stddev stddev_pop stddev_samp
+variance var_pop var_samp corr covar_pop covar_samp grouping
+grouping_id group_id dense_rank rank row_number percent_rank cume_dist
+ntile lag lead first_value last_value nth_value percentile_cont
+percentile_disc ratio_to_report regr_slope regr_intercept regr_count regr_r2 regr_avgx
+regr_avgy regr_sxx regr_syy regr_sxy json_array json_arrayagg json_object
+json_objectagg json_value json_query json_serialize json_exists json_table standard_hash
+ora_hash sys_context userenv uid user vsize dump
+sys_connect_by_path lnnvl
+`)

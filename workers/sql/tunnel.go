@@ -220,6 +220,12 @@ func (q query) port() int {
 	if q.kind == "mysql" {
 		return 3306
 	}
+	if q.kind == "sqlserver" {
+		return 1433
+	}
+	if q.kind == "oracle" {
+		return 1521
+	}
 	return 5432
 }
 func (q query) granted(grant gpp.EgressGrant) bool {

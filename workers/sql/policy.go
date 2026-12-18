@@ -180,14 +180,7 @@ func (q query) preparePlan(tool string, a arguments, section json.RawMessage) (q
 			return q, errRehearse
 		}
 		q.statement = a.SQL
-		var err error
-		if q.kind == "postgres" {
-			err = q.analyzePostgres()
-		} else if q.kind == "mysql" {
-			err = q.analyzeMySQL()
-		} else {
-			err = q.analyzeSQLite()
-		}
+		err := q.analyzeNative()
 		if err != nil {
 			return q, err
 		}

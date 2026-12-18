@@ -239,3 +239,39 @@ func (q query) remoteTable(ctx context.Context, tx *sql.Tx, queries map[string]s
 	}
 	return structured(out, false)
 }
+
+// Get the actual source declaration, including the routine body and
+// parameters. A login may see a catalog entry but lack SHOW CREATE rights.
+func (q query) mysqlDefinition(ctx context.Context, tx *sql.Tx, kind, schema, name string) (string, error) {
+	switch kind {
+	case "view", "function", "procedure", "trigger", "sequence":
+	default:
+		return "", errObject
+	}
+	rows, err := tx.QueryContext(ctx, "SHOW CREATE "+strings.ToUpper(kind)+" "+q.quote(schema)+"."+q.quote(name))
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	names, err := rows.Columns()
+	if err != nil {
+		return "", err
+	}
+	if !rows.Next() {
+		return "", errObject
+	}
+	values := make([]sql.NullString, len(names))
+	dest := make([]any, len(names))
+	for i := range dest {
+		dest[i] = &values[i]
+	}
+	if err := rows.Scan(dest...); err != nil {
+		return "", err
+	}
+	for i, col := range names {
+		if strings.HasPrefix(strings.ToLower(col), "create ") || strings.EqualFold(col, "SQL Original Statement") {
+			return values[i].String, nil
+		}
+	}
+	return "", errObject
+}

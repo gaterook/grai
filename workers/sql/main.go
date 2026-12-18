@@ -4,7 +4,7 @@ package main
 
 import (
 	"context"
-	_ "embed"
+
 	"encoding/json"
 	"errors"
 	"os"
@@ -15,12 +15,6 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 )
-
-// The published SQL module tool definitions. Keep definition hashes
-// identical so existing endpoint rules continue to refer to these tools.
-//
-//go:embed tools.json
-var manifest []byte
 
 // Release archives may limit registration to the migrated dialects.
 var enabledTypes string

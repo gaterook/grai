@@ -2,10 +2,10 @@ package main
 
 import (
 	"context"
-	"database/sql"
+
 	"encoding/json"
 	"errors"
-	"fmt"
+
 	"github.com/gaterook/grai/internal/gpp"
 	"time"
 )
@@ -39,6 +39,12 @@ func (w *worker) remoteProbe(ctx context.Context, p gpp.TestParams, discover boo
 	}
 	if discover {
 		base := cfg.Advanced.DiscoveryDatabase
+		if p.Connection.Type == "sqlserver" {
+			base = "master"
+		}
+		if p.Connection.Type == "oracle" {
+			return failure(errConfig)
+		}
 		if base == "" || p.Connection.Type == "mysql" {
 			base = "postgres"
 		}
@@ -73,73 +79,8 @@ func (w *worker) probeDatabase(ctx context.Context, p gpp.TestParams, q query, d
 		return err
 	}
 	defer db.Close()
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	identify := "SELECT version(), current_user"
-	list := "SELECT datname FROM pg_catalog.pg_database WHERE datallowconn AND NOT datistemplate AND has_database_privilege(oid,'CONNECT') ORDER BY datname LIMIT 1001"
-	if q.kind == "mysql" {
-		identify = "SELECT VERSION(), CURRENT_USER()"
-		list = "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY SCHEMA_NAME LIMIT 1001"
-	}
-	if err := tx.QueryRowContext(ctx, identify).Scan(&result.ServerVersion, &result.Identity); err != nil {
-		return err
-	}
-	if discover {
-		names := []string{}
-		err := scan(ctx, tx, list, func(rows *sql.Rows) error {
-			var name string
-			if err := rows.Scan(&name); err != nil {
-				return err
-			}
-			names = append(names, name)
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		result.Details = encode(object{"databases": names[:min(1000, len(names))], "discoveryComplete": len(names) <= 1000})
-		return nil
-	}
-	metadata := object{"serverVersion": result.ServerVersion}
-	var readable, writable int
-	if q.kind == "postgres" {
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE has_table_privilege(c.oid,'SELECT')), count(*) FILTER (WHERE has_table_privilege(c.oid,'INSERT,UPDATE,DELETE')) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','p','v','m','f') AND `+pgVisible).Scan(&readable, &writable); err != nil {
-			return err
-		}
-		var builtins []string
-		err := scan(ctx, tx, `SELECT DISTINCT proname FROM pg_catalog.pg_proc WHERE pronamespace='pg_catalog'::regnamespace ORDER BY proname LIMIT 10000`, func(rows *sql.Rows) error {
-			var name string
-			if err := rows.Scan(&name); err != nil {
-				return err
-			}
-			builtins = append(builtins, name)
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		metadata["builtinFunctions"] = builtins
-	} else {
-		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema=?", q.database).Scan(&readable); err != nil {
-			return err
-		}
-		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM information_schema.SCHEMA_PRIVILEGES WHERE table_schema=? AND PRIVILEGE_TYPE IN ('INSERT','UPDATE','DELETE')", q.database).Scan(&writable); err != nil {
-			return err
-		}
-	}
-	permissions := &gpp.TestPermissions{Level: "READ_ONLY", Read: fmt.Sprintf("%d accessible tables and views", readable)}
-	if writable > 0 {
-		permissions.Level = "READ_WRITE"
-		permissions.Write = "Changes require approval."
-	}
-	result.Permissions = permissions
-	result.MetadataUpdate = encode(metadata)
-	return nil
+	return q.probe(ctx, db, discover, result)
 }
-
 func (w *worker) remoteSuggest(ctx context.Context, p gpp.SuggestParams) gpp.Suggestions {
 	fields := map[string]gpp.SuggestedField{}
 	out := gpp.Suggestions{Fields: fields}

@@ -18,6 +18,7 @@ var (
 	errObject    = errors.New("Choose an accessible object in the selected database.")
 )
 
+type tableName struct{ schema, name string }
 type options struct {
 	SSHTunnel  tunnelOptions
 	Connection struct {
@@ -82,7 +83,7 @@ func newQuery(c gpp.ConnectionConfig, database string) (query, error) {
 			return q, errConfig
 		}
 		q.schema = "main"
-	case "postgres", "mysql":
+	case "postgres", "mysql", "sqlserver", "oracle":
 		if target.Host == "" || target.File != "" || target.Port < 0 || target.Port > 65535 {
 			return q, errConfig
 		}
@@ -99,10 +100,15 @@ func newQuery(c gpp.ConnectionConfig, database string) (query, error) {
 		if q.database == "" || len(q.database) > 128 || strings.IndexByte(q.database, 0) >= 0 || database != "" && database != q.database {
 			return q, errConfig
 		}
-		if c.Type == "postgres" {
+		if c.Type == "postgres" || c.Type == "sqlserver" || c.Type == "oracle" {
 			q.schema = adv.DefaultSchema
 			if q.schema == "" {
 				q.schema = "public"
+				if c.Type == "sqlserver" {
+					q.schema = "dbo"
+				} else if c.Type == "oracle" {
+					q.schema = strings.ToUpper(q.cfg.Credentials.User)
+				}
 			}
 		} else {
 			q.schema = q.database

@@ -1,3 +1,5 @@
+//go:build !sqlserver && !oracle
+
 package main
 
 import (

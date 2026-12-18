@@ -1,3 +1,5 @@
+//go:build !sqlserver && !oracle
+
 package main
 
 import (
@@ -5,7 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
+
 	"fmt"
 	"net"
 	"os"
@@ -17,25 +19,6 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 )
-
-type testSecrets string
-
-func (secret testSecrets) HandleNotification(string, json.RawMessage) {}
-func (secret testSecrets) HandleRequest(_ context.Context, method string, raw json.RawMessage) (any, error) {
-	var p gpp.SecretFieldParams
-	if method == gpp.MethodCallerScope && json.Unmarshal(raw, &p) == nil {
-		return object{"scope": p.CallToken}, nil
-	}
-	if json.Unmarshal(raw, &p) == nil && p.CallToken == "test-token" && (p.Field == "/credentials/password" || method == gpp.MethodCallerScope) {
-		switch method {
-		case gpp.MethodSecretsMeta:
-			return gpp.SecretMetaResult{Set: true, Source: "local"}, nil
-		case gpp.MethodSecretsGet:
-			return gpp.SecretResult{Encoding: "utf8", Value: string(secret)}, nil
-		}
-	}
-	return nil, errors.New("secret denied")
-}
 
 // GRAI_SQL_TEST_DOCKER=1 go test -run TestRemoteDatabases
 // Uses local images only, with disposable volumes and a new loopback port.

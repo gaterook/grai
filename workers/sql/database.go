@@ -20,11 +20,6 @@ import (
 	"time"
 
 	"github.com/gaterook/grai/internal/gpp"
-	"github.com/go-sql-driver/mysql"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/stdlib"
-	"modernc.org/sqlite"
-	sqlite3 "modernc.org/sqlite/lib"
 )
 
 var (
@@ -180,13 +175,7 @@ func permitted(ip netip.Addr, grant gpp.EgressGrant, plaintext bool) bool {
 // lookup must not change the target after checking the egress grant.
 func (q query) target(ctx context.Context, grant gpp.EgressGrant) (string, int, error) {
 	c := q.cfg.Connection
-	port := c.Port
-	if port == 0 {
-		port = 5432
-		if q.kind == "mysql" {
-			port = 3306
-		}
-	}
+	port := q.port()
 
 	if !q.granted(grant) {
 		return "", 0, errDestination
@@ -240,27 +229,13 @@ func (w *worker) open(ctx context.Context, p gpp.ExecuteParams, q query) (*sql.D
 		}
 		return (&net.Dialer{Timeout: timeout}).DialContext(ctx, network, addr)
 	}
-	if q.kind == "mysql" {
-		cfg := mysql.NewConfig()
-		cfg.ColumnsWithAlias = true
-		cfg.User, cfg.Passwd, cfg.DBName = user, pw, q.database
-		cfg.Net, cfg.Addr, cfg.TLS, cfg.Timeout, cfg.DialFunc = "tcp", addr, encryption, timeout, dial
-		connector, err := mysql.NewConnector(cfg)
-		if err != nil {
-			return nil, err
-		}
-		return sql.OpenDB(connector), nil
-	}
-	// pgx requires ParseConfig to initialize its internal defaults. Do not
-	// interpolate any user, password or database data into connection strings.
-	cfg, err := pgx.ParseConfig("host=127.0.0.1 user=grai dbname=postgres sslmode=disable")
-	if err != nil {
-		return nil, err
-	}
-	cfg.Host, cfg.Port, cfg.User, cfg.Password, cfg.Database = ip, uint16(port), user, pw, q.database
-	cfg.TLSConfig, cfg.Fallbacks, cfg.ConnectTimeout, cfg.DialFunc = encryption, nil, timeout, dial
-	cfg.RuntimeParams = map[string]string{"search_path": q.quote(q.schema), "standard_conforming_strings": "on", "application_name": "grai"}
-	return stdlib.OpenDB(*cfg), nil
+	return q.connect(ip, port, user, pw, timeout, encryption, dial)
+}
+
+type dialFunc func(context.Context, string, string) (net.Conn, error)
+
+func (d dialFunc) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return d(ctx, network, address)
 }
 
 func (w *worker) perform(parent context.Context, p gpp.ExecuteParams, q query) (gpp.ToolResult, error) {
@@ -287,86 +262,9 @@ func (w *worker) perform(parent context.Context, p gpp.ExecuteParams, q query) (
 		return empty, err
 	}
 	defer conn.Close()
-	if q.kind == "sqlite" {
-		if _, err = sqlite.Limit(conn, sqlite3.SQLITE_LIMIT_ATTACHED, 0); err != nil {
-			return empty, err
-		}
-		// Bound each SQLite row before the driver allocates it. Per-call row and
-		// byte limits below apply to the entire result.
-		if _, err = sqlite.Limit(conn, sqlite3.SQLITE_LIMIT_LENGTH, gpp.MaxFrameBytes/2); err != nil {
-			return empty, err
-		}
-	}
-	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: q.tool != "sql_execute"})
-	if err != nil {
-		return empty, err
-	}
-	defer tx.Rollback()
 	if p.Limits.MaxRows <= 0 || p.Limits.MaxResponseBytes <= 0 {
 		return empty, errConfig
 	}
 	q.limit = min(q.limit, p.Limits.MaxRows)
-	maria := false
-	if q.kind == "mysql" {
-		var version, mode string
-		if err := tx.QueryRowContext(ctx, "SELECT VERSION(),@@SESSION.sql_mode").Scan(&version, &mode); err != nil {
-			return empty, err
-		}
-		if strings.Contains(mode, "NO_BACKSLASH_ESCAPES") || strings.Contains(mode, "ANSI_QUOTES") {
-			return empty, errConfig
-		}
-		maria = strings.Contains(strings.ToLower(version), "mariadb")
-		switch q.tool {
-		case "sql_list_schemas", "sql_describe_table", "sql_list_objects", "sql_describe_object":
-			return q.mysqlCatalog(ctx, tx, p.Limits, maria)
-		case "sql_execute":
-			if q.human {
-				if err := q.mysqlBatch(ctx, tx, maria); err != nil {
-					return empty, err
-				}
-			}
-		}
-	}
-	if q.kind == "postgres" {
-		switch q.tool {
-		case "sql_list_schemas", "sql_describe_table", "sql_list_objects", "sql_describe_object":
-			return q.postgresCatalog(ctx, tx, p.Limits)
-		case "sql_query":
-			if err := q.pgOrigins(ctx, conn); err != nil {
-				return empty, err
-			}
-		}
-	}
-	if q.kind == "sqlite" {
-		switch q.tool {
-		case "sql_list_objects", "sql_describe_object":
-			return q.sqliteObjects(ctx, tx, p.Limits)
-		case "sql_describe_table":
-			return q.sqliteTable(ctx, tx)
-		case "sql_list_schemas":
-			return q.sqliteList(ctx, tx)
-		default:
-			if err = q.guardSQLite(ctx, conn, tx); err != nil {
-				return empty, err
-			}
-		}
-	}
-	if q.tool == "sql_query" || q.tool == "sql_explain" {
-		defer w.track(q.owner, p.CallID, cancel)()
-	}
-	switch q.tool {
-	case "sql_explain":
-		if q.kind == "postgres" {
-			return q.pgExplain(ctx, tx)
-		}
-		if q.kind == "mysql" {
-			return q.mysqlExplain(ctx, tx, maria)
-		}
-		return q.sqliteExplain(ctx, tx)
-	case "sql_execute":
-		return q.change(ctx, tx, p.Limits)
-	case "sql_query":
-		return q.run(ctx, tx, p.Limits)
-	}
-	return empty, errStatement
+	return w.runNative(ctx, p, q, conn, cancel)
 }

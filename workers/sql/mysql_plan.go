@@ -1,3 +1,5 @@
+//go:build !sqlserver && !oracle
+
 package main
 
 import (
@@ -10,7 +12,6 @@ import (
 	_ "github.com/pingcap/tidb/pkg/parser/test_driver"
 )
 
-type tableName struct{ schema, name string }
 type mysqlInspector struct {
 	q       *query
 	st      *statement

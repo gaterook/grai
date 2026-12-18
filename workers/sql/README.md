@@ -15,3 +15,9 @@ This module builds a separate GPP/1 executable. It has its own Go module graph t
 From this directory, run `CGO_ENABLED=0 go test ./...`, `go test -race ./...` and `go vet ./...`. Tests include a real SQLite database and a GPP subprocess. The native host test also builds a binary and runs it through the core's host manager.
 
 Run `GRAI_SQL_TEST_DOCKER=1 go test -count=1 -run TestRemoteDatabases ./...` to exercise local PostgreSQL, MySQL and MariaDB containers. The test requires the locally cached images named in `remote_test.go`. It binds ephemeral ports to loopback, uses disposable credentials and removes the containers when done.
+
+## SQL Server build
+
+Build the separate SQL Server executable from this directory with `CGO_ENABLED=0 go build -tags sqlserver .`. It uses the Microsoft driver, the Bytebase T-SQL grammar, and the published SQL Server definitions. SQL Server has no server-enforced read-only transaction flag. Use a SELECT-only login for read-only access. The worker parses the complete batch, rejects unknown functions, external sources and dynamic execution, and rolls reads back.
+
+Run `go test -race -tags sqlserver ./...` for the classification corpus and all ten operations through GPP with offline database fixtures. These tests do not validate a live SQL Server installation.
