@@ -103,7 +103,9 @@ func (a *App) cmdStatus(ctx context.Context, args []string) error {
 	fmt.Fprintf(a.Stdout, "Home:        %s\n", st.HomeDir)
 	fmt.Fprintf(a.Stdout, "IPC:         %s\n", st.SocketPath)
 	fmt.Fprintf(a.Stdout, "Vault:       %s (gen %d)\n", st.VaultStatus, st.VaultGeneration)
-	fmt.Fprintf(a.Stdout, "JVM host:    %s (%d module types)\n", st.JVMHostStatus, st.ModuleTypesLoaded)
+	fmt.Fprintf(a.Stdout, "Connectors:  %d types, %d active modules\n", st.ModuleTypesLoaded, st.ModulesDiscovered)
+	fmt.Fprintf(a.Stdout, "Go workers:  %d running\n", len(st.RunningGoWorkers))
+	fmt.Fprintf(a.Stdout, "JVM host:    %s\n", st.JVMHostStatus)
 	fmt.Fprintf(a.Stdout, "Connections: %d  |  Pending approvals: %d  |  Active clients: %d\n", st.ConnectionCount, st.PendingApprovals, st.ActiveClients)
 	if st.Update != nil && st.Update.UpdateAvailable {
 		fmt.Fprintf(a.Stdout, "Update:      v%s available — run `grai update --apply`\n", st.Update.LatestVersion)

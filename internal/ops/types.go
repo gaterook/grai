@@ -16,29 +16,30 @@ import (
 
 // StatusReport summarizes local GRAI daemon, vault, runtime, connections, and update state.
 type StatusReport struct {
-	Running           bool                 `json:"running"`
-	PID               int                  `json:"pid"`
-	Version           string               `json:"version"`
-	ProtocolVersion   int                  `json:"protocolVersion"`
-	HomeDir           string               `json:"homeDir"`
+	Running             bool                 `json:"running"`
+	PID                 int                  `json:"pid"`
+	Version             string               `json:"version"`
+	ProtocolVersion     int                  `json:"protocolVersion"`
+	HomeDir             string               `json:"homeDir"`
 	SocketPath          string               `json:"socketPath"`
 	VaultStatus         string               `json:"vaultStatus"`
 	VaultProtection     string               `json:"vaultProtection"`
 	VaultFallbackReason string               `json:"vaultFallbackReason,omitempty"`
 	VaultID             string               `json:"vaultId"`
 	VaultGeneration     int64                `json:"vaultGeneration"`
-	JavaPath          string               `json:"javaPath,omitempty"`
-	JavaMajor         int                  `json:"javaMajor,omitempty"`
-	PluginHostJar     string               `json:"pluginHostJar,omitempty"`
-	ModulesDiscovered int                  `json:"modulesDiscovered"`
-	ModuleTypesLoaded int                  `json:"moduleTypesLoaded"`
-	RunningJVMHosts   []string             `json:"runningJvmHosts"`
-	JVMHostStatus     string               `json:"jvmHostStatus"`
-	ConnectionCount   int                  `json:"connectionCount"`
-	PendingApprovals  int                  `json:"pendingApprovals"`
-	ActiveClients     int                  `json:"activeClients"`
-	Update            *updater.CheckResult `json:"update,omitempty"`
-	QuickActions      []QuickAction        `json:"quickActions,omitempty"`
+	JavaPath            string               `json:"javaPath,omitempty"`
+	JavaMajor           int                  `json:"javaMajor,omitempty"`
+	PluginHostJar       string               `json:"pluginHostJar,omitempty"`
+	ModulesDiscovered   int                  `json:"modulesDiscovered"`
+	ModuleTypesLoaded   int                  `json:"moduleTypesLoaded"`
+	RunningGoWorkers    []string             `json:"runningGoWorkers"`
+	RunningJVMHosts     []string             `json:"runningJvmHosts"`
+	JVMHostStatus       string               `json:"jvmHostStatus"`
+	ConnectionCount     int                  `json:"connectionCount"`
+	PendingApprovals    int                  `json:"pendingApprovals"`
+	ActiveClients       int                  `json:"activeClients"`
+	Update              *updater.CheckResult `json:"update,omitempty"`
+	QuickActions        []QuickAction        `json:"quickActions,omitempty"`
 }
 
 // DoctorCheck is one diagnostic check item in DoctorReport.
@@ -191,16 +192,16 @@ type ConnectorTypeSummary struct {
 
 // ConnectorSchemaResponse returns schema, secret pointers, and catalog info for a connector type.
 type ConnectorSchemaResponse struct {
-	Type             string         `json:"type"`
-	Name             string         `json:"name"`
-	Description      string         `json:"description"`
-	Available        bool           `json:"available"`
-	Schema           map[string]any `json:"schema"`
-	PolicySchema     map[string]any `json:"policySchema,omitempty"`
-	SecretFields     []string       `json:"secretFields"`
-	Capabilities     []string       `json:"capabilities,omitempty"`
-	Tools            []string       `json:"tools,omitempty"`
-	CompatibleCards  []catalog.Card `json:"compatibleCards,omitempty"`
+	Type            string         `json:"type"`
+	Name            string         `json:"name"`
+	Description     string         `json:"description"`
+	Available       bool           `json:"available"`
+	Schema          map[string]any `json:"schema"`
+	PolicySchema    map[string]any `json:"policySchema,omitempty"`
+	SecretFields    []string       `json:"secretFields"`
+	Capabilities    []string       `json:"capabilities,omitempty"`
+	Tools           []string       `json:"tools,omitempty"`
+	CompatibleCards []catalog.Card `json:"compatibleCards,omitempty"`
 }
 
 // ToolSummary describes one configured tool × connection pair on an endpoint.
@@ -233,20 +234,20 @@ type ToolCallRequest struct {
 
 // ToolCallResponse is the outcome of CallTool (completed result, pending approval, or denial).
 type ToolCallResponse struct {
-	Status           string              `json:"status"` // "ok" | "pending" | "denied" | "error"
-	Result           *gpp.ToolResult     `json:"result,omitempty"`
-	Approval         *store.Approval     `json:"approval,omitempty"`
-	ApprovalCard     *ApprovalCardView   `json:"approvalCard,omitempty"`
-	Inspection       *inspect.Inspection `json:"inspection,omitempty"`
-	ReviewURL        string              `json:"reviewUrl,omitempty"`
-	ApprovalsURL     string              `json:"approvalsUrl,omitempty"`
-	PendingCount     int                 `json:"pendingCount,omitempty"`
-	RuleID           string              `json:"ruleId,omitempty"`
-	Reason           string              `json:"reason,omitempty"`
-	Hint             string              `json:"hint,omitempty"`
-	MaskedCount      int                 `json:"maskedCount,omitempty"`
-	Truncated        bool                `json:"truncated,omitempty"`
-	Reused           bool                `json:"reused,omitempty"`
+	Status       string              `json:"status"` // "ok" | "pending" | "denied" | "error"
+	Result       *gpp.ToolResult     `json:"result,omitempty"`
+	Approval     *store.Approval     `json:"approval,omitempty"`
+	ApprovalCard *ApprovalCardView   `json:"approvalCard,omitempty"`
+	Inspection   *inspect.Inspection `json:"inspection,omitempty"`
+	ReviewURL    string              `json:"reviewUrl,omitempty"`
+	ApprovalsURL string              `json:"approvalsUrl,omitempty"`
+	PendingCount int                 `json:"pendingCount,omitempty"`
+	RuleID       string              `json:"ruleId,omitempty"`
+	Reason       string              `json:"reason,omitempty"`
+	Hint         string              `json:"hint,omitempty"`
+	MaskedCount  int                 `json:"maskedCount,omitempty"`
+	Truncated    bool                `json:"truncated,omitempty"`
+	Reused       bool                `json:"reused,omitempty"`
 }
 
 // CreateDraftRequest creates a staged non-secret connection draft.
@@ -399,30 +400,30 @@ type ApprovalCardChangeItem struct {
 
 // ApprovalCardView strictly conforms to ui/screens/approval-card.js readApprovalCard().
 type ApprovalCardView struct {
-	Kind             string                   `json:"kind"`        // "grai.approval-card"
-	Version          int                      `json:"version"`     // 1
-	RequestKind      string                   `json:"requestKind"` // "tool_approval" | "change_request"
-	ChangeType       string                   `json:"changeType,omitempty"`
-	Summary          string                   `json:"summary,omitempty"`
-	WhatToConfirm    string                   `json:"whatToConfirm,omitempty"`
-	ActionRequired   bool                     `json:"actionRequired"`
-	Handle           string                   `json:"handle"` // matches ^(?:ap|cr)_
-	ApprovalHandle   string                   `json:"approvalHandle,omitempty"`
-	Tool             string                   `json:"tool"`
-	Connection       string                   `json:"connection"`
-	ConnectorType    string                   `json:"connectorType,omitempty"`
-	IconURL          string                   `json:"iconUrl,omitempty"`
-	IconDataURI      string                   `json:"iconDataUri,omitempty"`
-	Environment      string                   `json:"environment"` // "dev" | "stage" | "prod"
-	Endpoint         string                   `json:"endpoint,omitempty"`
-	Client           string                   `json:"client,omitempty"`
-	Status           string                   `json:"status"` // lowercase: pending|running|completed|rejected|expired|failed|cancelled
-	Digest           string                   `json:"digest"`
-	ExpiresAt        string                   `json:"expiresAt"`
-	ServerTime       string                   `json:"serverTime"`
-	Request          ApprovalCardRequestView  `json:"request"`
-	Changes          []ApprovalCardChangeItem `json:"changes"`
-	CommentRequired  bool                     `json:"commentRequired"`
+	Kind              string                   `json:"kind"`        // "grai.approval-card"
+	Version           int                      `json:"version"`     // 1
+	RequestKind       string                   `json:"requestKind"` // "tool_approval" | "change_request"
+	ChangeType        string                   `json:"changeType,omitempty"`
+	Summary           string                   `json:"summary,omitempty"`
+	WhatToConfirm     string                   `json:"whatToConfirm,omitempty"`
+	ActionRequired    bool                     `json:"actionRequired"`
+	Handle            string                   `json:"handle"` // matches ^(?:ap|cr)_
+	ApprovalHandle    string                   `json:"approvalHandle,omitempty"`
+	Tool              string                   `json:"tool"`
+	Connection        string                   `json:"connection"`
+	ConnectorType     string                   `json:"connectorType,omitempty"`
+	IconURL           string                   `json:"iconUrl,omitempty"`
+	IconDataURI       string                   `json:"iconDataUri,omitempty"`
+	Environment       string                   `json:"environment"` // "dev" | "stage" | "prod"
+	Endpoint          string                   `json:"endpoint,omitempty"`
+	Client            string                   `json:"client,omitempty"`
+	Status            string                   `json:"status"` // lowercase: pending|running|completed|rejected|expired|failed|cancelled
+	Digest            string                   `json:"digest"`
+	ExpiresAt         string                   `json:"expiresAt"`
+	ServerTime        string                   `json:"serverTime"`
+	Request           ApprovalCardRequestView  `json:"request"`
+	Changes           []ApprovalCardChangeItem `json:"changes"`
+	CommentRequired   bool                     `json:"commentRequired"`
 	CanApprove        bool                     `json:"canApprove"`
 	CanDecline        bool                     `json:"canDecline"`
 	ReviewURL         string                   `json:"reviewUrl,omitempty"`
@@ -531,15 +532,15 @@ type AuditChainUI struct {
 
 // ClientSummary matches ui/screens/console.js renderClients().
 type ClientSummary struct {
-	ID           string `json:"id"`
-	GrantID      string `json:"grantId"`
-	Name         string `json:"name"`
-	Endpoint     string `json:"endpoint"`
-	EndpointID   string `json:"endpointId"`
-	Status       string `json:"status"`
-	GrantedAt    string `json:"grantedAt"`
-	LastSeenAt   string `json:"lastSeenAt"`
-	RevokedAt    string `json:"revokedAt,omitempty"`
+	ID         string `json:"id"`
+	GrantID    string `json:"grantId"`
+	Name       string `json:"name"`
+	Endpoint   string `json:"endpoint"`
+	EndpointID string `json:"endpointId"`
+	Status     string `json:"status"`
+	GrantedAt  string `json:"grantedAt"`
+	LastSeenAt string `json:"lastSeenAt"`
+	RevokedAt  string `json:"revokedAt,omitempty"`
 }
 
 // ConsoleSnapshot matches ui/screens/console.js applySnapshot().

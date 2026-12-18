@@ -479,9 +479,13 @@ func (e *Engine) Status(ctx context.Context) (StatusReport, error) {
 		}
 	}
 
-	runningHosts := e.hosts.RunningHostIDs()
-	if runningHosts == nil {
-		runningHosts = []string{}
+	runningHosts, goWorkers := []string{}, []string{}
+	for _, id := range e.hosts.RunningHostIDs() {
+		if asset, ok := e.runtime.index.Find(id); ok && asset.Platform != "" {
+			goWorkers = append(goWorkers, id)
+		} else {
+			runningHosts = append(runningHosts, id)
+		}
 	}
 	modules := e.runtime.JarCount
 	if e.runtime.managed() {
@@ -496,7 +500,7 @@ func (e *Engine) Status(ctx context.Context) (StatusReport, error) {
 	if len(runningHosts) > 0 {
 		jvmStatus = fmt.Sprintf("%d module host(s) running (%s)", len(runningHosts), strings.Join(runningHosts, ", "))
 	} else if e.runtime.managed() {
-		jvmStatus = "Managed connector archives (activate on first use)"
+		jvmStatus = "Idle (starts on first H2 or Microsoft Access call)"
 	} else if e.javaPath == "" || e.runtime.PluginHostJar == "" {
 		jvmStatus = "JVM runtime unavailable (external MCP connectors still active)"
 	}
@@ -524,6 +528,7 @@ func (e *Engine) Status(ctx context.Context) (StatusReport, error) {
 		ModulesDiscovered:   modules,
 		ModuleTypesLoaded:   len(e.runtime.ByType),
 		RunningJVMHosts:     runningHosts,
+		RunningGoWorkers:    goWorkers,
 		JVMHostStatus:       jvmStatus,
 		ConnectionCount:     len(conns),
 		PendingApprovals:    len(pending),
@@ -570,7 +575,7 @@ func (e *Engine) Doctor(ctx context.Context) (DoctorReport, error) {
 
 	// 3. Java 25+ runtime.
 	if e.runtime.managed() && e.javaPath == "" {
-		add("java_runtime", true, "Java 25+ is provisioned automatically for JVM connectors", "")
+		add("java_runtime", true, "Java 25+ is provisioned automatically for H2 and Microsoft Access", "")
 	} else if e.javaPath != "" && e.javaMajor >= gpp.MinJavaMajor {
 		add("java_runtime", true, fmt.Sprintf("Java %d at %s", e.javaMajor, e.javaPath), "")
 	} else {

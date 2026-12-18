@@ -33,6 +33,7 @@ import (
 
 var (
 	buildOnce       sync.Once
+	packageMirror   *httptest.Server
 	builtBinaryPath string
 	builtBinarySize int64
 	builtBinaryErr  error
@@ -67,12 +68,21 @@ func getBuiltBinary(t *testing.T) (string, int64) {
 			}
 		}
 
-		cmd := exec.Command(goBin, "build",
-			"-trimpath",
+		// Exercise the same embedded catalog and worker hashes as the CLI.
+		// Keep the legacy path for unpackaged developer checkouts.
+		args := []string{"build"}
+		dir := filepath.Join(repoRootDir, "dist", "packages")
+		overlay := filepath.Join(dir, "overlay.json")
+		if _, err := os.Stat(overlay); err == nil {
+			packageMirror = httptest.NewServer(http.FileServer(http.Dir(dir)))
+			args = append(args, "-overlay", overlay)
+		}
+		args = append(args, "-trimpath",
 			"-ldflags", "-s -w -X github.com/gaterook/grai/internal/version.Version="+version.Version,
 			"-o", binPath,
 			"./cmd/grai",
 		)
+		cmd := exec.Command(goBin, args...)
 		cmd.Dir = repoRootDir
 		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 		out, err := cmd.CombinedOutput()
@@ -96,6 +106,9 @@ func getBuiltBinary(t *testing.T) (string, int64) {
 
 func TestMain(m *testing.M) {
 	code := m.Run()
+	if packageMirror != nil {
+		packageMirror.Close()
+	}
 	if builtBinaryPath != "" {
 		_ = os.RemoveAll(filepath.Dir(builtBinaryPath))
 	}
@@ -164,6 +177,10 @@ func isolatedEnv(graiHome, fakeUserHome string) []string {
 	overrides := map[string]string{
 		"GRAI_HOME":           graiHome,
 		"GRAI_NO_AUTO_UPDATE": "1",
+	}
+	if packageMirror != nil {
+		overrides["GRAI_BASE_URL"] = packageMirror.URL
+		overrides["GRAI_JAVA_BASE_URL"] = packageMirror.URL + "/unexpected-java"
 	}
 	if fakeUserHome != "" {
 		overrides["HOME"] = fakeUserHome
@@ -491,11 +508,13 @@ func TestStage0GateMeasurements(t *testing.T) {
 		t.Fatalf("grai status failed: code=%d err=%s", code, stErr)
 	}
 	var st struct {
-		Running         bool     `json:"running"`
-		PID             int      `json:"pid"`
-		RunningJVMHosts []string `json:"runningJvmHosts"`
-		PluginHostJar   string   `json:"pluginHostJar"`
-		ModulesFound    int      `json:"modulesDiscovered"`
+		Running           bool     `json:"running"`
+		PID               int      `json:"pid"`
+		RunningGoWorkers  []string `json:"runningGoWorkers"`
+		ModuleTypesLoaded int      `json:"moduleTypesLoaded"`
+		RunningJVMHosts   []string `json:"runningJvmHosts"`
+		PluginHostJar     string   `json:"pluginHostJar"`
+		ModulesFound      int      `json:"modulesDiscovered"`
 	}
 	if err := json.Unmarshal([]byte(stOut), &st); err != nil {
 		t.Fatalf("decode status: %v", err)
@@ -503,7 +522,11 @@ func TestStage0GateMeasurements(t *testing.T) {
 	if !st.Running || st.PID != meta.PID || len(st.RunningJVMHosts) != 0 {
 		t.Fatalf("unexpected pre-JVM daemon status: %+v", st)
 	}
-	if st.PluginHostJar == "" || st.ModulesFound < 22 {
+	if packageMirror != nil {
+		if st.ModulesFound != 0 || st.ModuleTypesLoaded != 52 || len(st.RunningGoWorkers) != 0 {
+			t.Fatalf("unexpected activation on empty home: %+v", st)
+		}
+	} else if st.PluginHostJar == "" || st.ModulesFound < 22 {
 		t.Fatalf("expected plugin-host.jar + >=22 modules discovered, got jar=%q count=%d", st.PluginHostJar, st.ModulesFound)
 	}
 
@@ -513,7 +536,7 @@ func TestStage0GateMeasurements(t *testing.T) {
 		t.Fatalf("Stage 0 gate failed: daemon RSS %.2f MB >= 60 MB", rssMB)
 	}
 
-	// Measure cold JVM first SQLite call latency (plugin-host.jar + sql-2.1.1.jar under macOS sandbox-exec).
+	// Measure cold SQLite worker startup including archive activation.
 	dbPath := filepath.Join(t.TempDir(), "stage0.db")
 	createNotesSQLiteDB(t, dbPath)
 
@@ -532,7 +555,7 @@ func TestStage0GateMeasurements(t *testing.T) {
 	coldStart := time.Now()
 	code, testOut, testErr := runCLI(t, binPath, home, "", nil, "connections", "test", draft.ID, "--json")
 	coldMs := time.Since(coldStart).Milliseconds()
-	t.Logf("STAGE0_COLD_JVM_SQLITE_MS=%d", coldMs)
+	t.Logf("STAGE0_COLD_SQLITE_MS=%d", coldMs)
 	if code != 0 {
 		t.Fatalf("cold SQLite connections test failed: code=%d out=%s err=%s", code, testOut, testErr)
 	}
@@ -542,8 +565,14 @@ func TestStage0GateMeasurements(t *testing.T) {
 	if err := json.Unmarshal([]byte(testOut), &testRes); err != nil || !testRes.OK {
 		t.Fatalf("expected cold SQLite test ok=true, got out=%s", testOut)
 	}
+	if packageMirror != nil {
+		code, out, stderr := runCLI(t, binPath, home, "", nil, "status", "--json")
+		if code != 0 || json.Unmarshal([]byte(out), &st) != nil || st.ModulesFound != 1 || len(st.RunningJVMHosts) != 0 || len(st.RunningGoWorkers) != 1 || st.RunningGoWorkers[0] != "go-sql" {
+			t.Fatalf("expected only go-sql after SQLite call: %s %s", out, stderr)
+		}
+	}
 	if coldMs >= 3000 {
-		t.Fatalf("Stage 0 gate failed: cold JVM first SQLite call took %d ms (>= 3000 ms)", coldMs)
+		t.Fatalf("Stage 0 gate failed: cold first SQLite call took %d ms (>= 3000 ms)", coldMs)
 	}
 }
 
@@ -750,7 +779,7 @@ func TestZeroSecretRepoOnboardingAndApprovalE2E(t *testing.T) {
 	sqliteDraftSC := toolStructured(t, sqliteDraftResp)
 	sqliteDraftID, _ := sqliteDraftSC["id"].(string)
 
-	// 4. test_connection_draft (live JVM sql-2.1.1.jar test!).
+	// 4. test_connection_draft (live SQLite worker).
 	testResp := mc.CallTool("test_connection_draft", map[string]any{"draft_id": sqliteDraftID})
 	testSC := toolStructured(t, testResp)
 	if testSC["ok"] != true {
@@ -1083,7 +1112,9 @@ func TestSecuritySuitePlanSection5(t *testing.T) {
 		if c != 0 {
 			t.Fatalf("create draft: %s", dErr)
 		}
-		var d struct{ ID string `json:"id"` }
+		var d struct {
+			ID string `json:"id"`
+		}
 		_ = json.Unmarshal([]byte(dOut), &d)
 
 		atkDir := t.TempDir()
@@ -1126,7 +1157,9 @@ func TestSecuritySuitePlanSection5(t *testing.T) {
 		if c != 0 {
 			t.Fatalf("draft grant-sql failed")
 		}
-		var d2 struct{ ID string `json:"id"` }
+		var d2 struct {
+			ID string `json:"id"`
+		}
 		_ = json.Unmarshal([]byte(dOut), &d2)
 		cr2 := toolStructured(t, mc.CallTool("commit_connection_draft", map[string]any{"draft_id": d2.ID}))
 		c, _, errStr := runCLI(t, binPath, home, "", nil, "approvals", "approve", cr2["changeRequestHandle"].(string), "--yes")
