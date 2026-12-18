@@ -918,6 +918,15 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec) (*HostProces
 	cmd.Dir = dataDir
 	// Minimal cleared environment (preserving required Windows system vars so JVM/Winsock work).
 	cmd.Env = minimalHostEnv(tmpDir, sandboxKind)
+	if spec.Native && spec.ID == "go-duckdb" {
+		if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
+			key := "HOME"
+			if runtime.GOOS == "windows" {
+				key = "USERPROFILE"
+			}
+			cmd.Env = append(cmd.Env, key+"="+home)
+		}
+	}
 	if spec.Native && spec.ID == "go-opensearch" {
 		if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
 			cmd.Env = append(cmd.Env, "GRAI_AWS_USER_HOME="+home)

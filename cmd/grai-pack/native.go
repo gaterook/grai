@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,7 +29,7 @@ func groupFor(kind string) (nativeGroup, error) {
 		return nativeGroup{kind, "logs"}, nil
 	case "algolia", "typesense", "meilisearch", "azure-ai-search":
 		return nativeGroup{kind, "search"}, nil
-	case "clickhouse":
+	case "duckdb", "clickhouse":
 		return nativeGroup{kind, kind}, nil
 	case "firebase-rtdb":
 		return nativeGroup{kind, "firebase"}, nil
@@ -114,7 +115,18 @@ func compileArchive(g nativeGroup, kinds []string, types []json.RawMessage, targ
 		return fmt.Errorf("invalid target %q", target)
 	}
 	// Named Go files must be inside this module to import internal/worker.
-	dir, err := os.MkdirTemp("workers", ".build-")
+	dirRoot := "workers"
+	cgo := "0"
+	if g.library == "duckdb" {
+		if target != runtime.GOOS+"-"+runtime.GOARCH {
+			return fmt.Errorf("build DuckDB natively on %s", target)
+		}
+		cgo = "1"
+	}
+	if _, err := os.Stat(filepath.Join("workers", g.library, "go.mod")); err == nil {
+		dirRoot = filepath.Join("workers", g.library)
+	}
+	dir, err := os.MkdirTemp(dirRoot, ".build-")
 	if err != nil {
 		return err
 	}
@@ -147,9 +159,10 @@ func main(){worker.Serve(%s,driver.Drivers())}
 		if err := os.WriteFile(entry, []byte(code), 0600); err != nil {
 			return err
 		}
-		cmd = exec.Command("go", "build", "-trimpath", "-ldflags", "-s -w", "-o", binary, entry)
+		cmd = exec.Command("go", "build", "-trimpath", "-ldflags", "-s -w", "-o", binary, "main.go")
+		cmd.Dir = dir
 	}
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS="+goos, "GOARCH="+arch)
+	cmd.Env = append(os.Environ(), "CGO_ENABLED="+cgo, "GOOS="+goos, "GOARCH="+arch)
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("build %s for %s: %w", g.module, target, err)
