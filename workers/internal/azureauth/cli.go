@@ -117,8 +117,15 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 	}
 	return b.b.Write(p)
 }
-func (b *cappedBuffer) Bytes() []byte { return b.b.Bytes() }
-func Local(s worker.Session, source string) gpp.Suggestions {
+func (b *cappedBuffer) Bytes() []byte                       { return b.b.Bytes() }
+func Local(s worker.Session, source string) gpp.Suggestions { return local(s, source, nil, false) }
+
+// LocalSubscriptions reads subscription choices from the profile without running az.
+func LocalSubscriptions(s worker.Session, source string, chosen []string) gpp.Suggestions {
+	return local(s, source, chosen, true)
+}
+
+func local(s worker.Session, source string, chosen []string, subscriptions bool) gpp.Suggestions {
 	var result gpp.Suggestions
 	dir := os.Getenv("AZURE_CONFIG_DIR")
 	if dir == "" {
@@ -141,7 +148,10 @@ func Local(s worker.Session, source string) gpp.Suggestions {
 		return result
 	}
 	var profile struct {
-		Subscriptions []struct{ TenantID, Name string }
+		Subscriptions []struct {
+			TenantID, Name, ID, EnvironmentName string
+			IsDefault                           bool
+		}
 	}
 	if json.Unmarshal(bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf}), &profile) != nil {
 		return result
@@ -158,5 +168,48 @@ func Local(s worker.Session, source string) gpp.Suggestions {
 		field.Value = field.Options[0].Value
 	}
 	result.Fields = map[string]gpp.SuggestedField{"/tenantId": field}
+	if subscriptions {
+		choices := gpp.SuggestedField{Source: field.Source}
+		selected := map[string]bool{}
+		for _, id := range chosen {
+			selected[strings.ToLower(id)] = true
+		}
+		for _, sub := range profile.Subscriptions {
+			if !guid.MatchString(sub.ID) {
+				continue
+			}
+			choices.Options = append(choices.Options, gpp.SuggestedOption{Value: sub.ID, Label: sub.Name, Detail: sub.EnvironmentName})
+			if len(chosen) == 0 && sub.IsDefault {
+				choices.Value = sub.ID
+				selected[strings.ToLower(sub.ID)] = true
+			}
+		}
+		if len(choices.Options) > 0 {
+			result.Fields["/subscriptions"] = choices
+		}
+		tenants, envs := map[string]bool{}, map[string]bool{}
+		for _, sub := range profile.Subscriptions {
+			if !selected[strings.ToLower(sub.ID)] {
+				continue
+			}
+			if guid.MatchString(sub.TenantID) {
+				tenants[sub.TenantID] = true
+			}
+			if _, ok := clouds[sub.EnvironmentName]; ok {
+				envs[sub.EnvironmentName] = true
+			}
+		}
+		if len(tenants) == 1 {
+			for id := range tenants {
+				field.Value = id
+			}
+			result.Fields["/tenantId"] = field
+		}
+		if len(envs) == 1 {
+			for name := range envs {
+				result.Fields["/cloud"] = gpp.SuggestedField{Value: name, Source: field.Source, Options: []gpp.SuggestedOption{{Value: name}}}
+			}
+		}
+	}
 	return result
 }

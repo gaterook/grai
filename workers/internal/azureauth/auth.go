@@ -31,17 +31,21 @@ const (
 	ARM Audience = iota
 	LogAnalytics
 	Search
+	Storage
+	ServiceBus
+	KeyVault
+	AppConfig
 )
 
 type endpoints struct {
 	login     string
-	resources [3]string
+	resources [7]string
 }
 
 var clouds = map[string]endpoints{
-	"AzureCloud":        {"login.microsoftonline.com", [3]string{"https://management.azure.com/", "https://api.loganalytics.io", "https://search.azure.com"}},
-	"AzureUSGovernment": {"login.microsoftonline.us", [3]string{"https://management.usgovcloudapi.net/", "https://api.loganalytics.us", "https://search.azure.us"}},
-	"AzureChinaCloud":   {"login.chinacloudapi.cn", [3]string{"https://management.chinacloudapi.cn/", "https://api.loganalytics.azure.cn", "https://search.azure.cn"}},
+	"AzureCloud":        {"login.microsoftonline.com", [7]string{"https://management.azure.com/", "https://api.loganalytics.io", "https://search.azure.com", "https://storage.azure.com", "https://servicebus.azure.net", "https://vault.azure.net", "https://appconfig.azure.com"}},
+	"AzureUSGovernment": {"login.microsoftonline.us", [7]string{"https://management.usgovcloudapi.net/", "https://api.loganalytics.us", "https://search.azure.us", "https://storage.azure.com", "https://servicebus.azure.net", "https://vault.usgovcloudapi.net", "https://appconfig.azure.us"}},
+	"AzureChinaCloud":   {"login.chinacloudapi.cn", [7]string{"https://management.chinacloudapi.cn/", "https://api.loganalytics.azure.cn", "https://search.azure.cn", "https://storage.azure.com", "https://servicebus.azure.net", "https://vault.azure.cn", "https://appconfig.azure.cn"}},
 }
 var guid = regexp.MustCompile(`^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$`)
 var domain = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
@@ -146,7 +150,7 @@ func (a *Account) post(ctx context.Context, s worker.Session, path string, form 
 	return out, nil
 }
 func (a *Account) Base(aud Audience) string {
-	if aud < ARM || aud > Search {
+	if aud < ARM || aud > AppConfig {
 		return ""
 	}
 	return strings.TrimSuffix(a.hosts.resources[aud], "/")
@@ -165,7 +169,7 @@ func (a *Account) checkTenant(id string) bool {
 	return true
 }
 func (a *Account) Token(ctx context.Context, s worker.Session, aud Audience) (string, error) {
-	if aud < ARM || aud > Search {
+	if aud < ARM || aud > AppConfig {
 		return "", denied
 	}
 	var token string
