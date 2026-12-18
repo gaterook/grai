@@ -1,10 +1,12 @@
 package gpp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -521,3 +523,53 @@ func TestTaint24KiBCapAndSSHCertVaultFieldValidation(t *testing.T) {
 		t.Fatalf("expected 25 KiB taint to trip TaintOverLimit()")
 	}
 }
+
+// Q-04: a request or notification that makes the handler panic fails alone; the peer and
+// the process keep serving.
+func TestPeerSurvivesAPanickingHandler(t *testing.T) {
+	var logged bytes.Buffer
+	var logMu sync.Mutex
+	log.SetOutput(writerFunc(func(p []byte) (int, error) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		return logged.Write(p)
+	}))
+	defer log.SetOutput(os.Stderr)
+	aToB, aToBW := io.Pipe()
+	bToA, bToAW := io.Pipe()
+	caller := NewPeer(bToA, aToBW, funcHandler{req: func(context.Context, string, json.RawMessage) (any, error) { return nil, nil }}, PeerOptions{}).Start()
+	defer caller.Close()
+	server := NewPeer(aToB, bToAW, funcHandler{
+		req: func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+			if method == "boom" {
+				var s []int
+				_ = s[len(method)]
+			}
+			return map[string]string{"ok": method}, nil
+		},
+		notif: func(string, json.RawMessage) { panic("hostile notification") },
+	}, PeerOptions{}).Start()
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := caller.Call(ctx, "boom", map[string]any{})
+	var rpcErr *RPCError
+	if !errors.As(err, &rpcErr) || rpcErr.Code != ErrCodeInternalError || strings.Contains(rpcErr.Message, "index out of range") {
+		t.Fatalf("panicking request: %v", err)
+	}
+	_ = caller.Notify("anything", map[string]any{})
+	raw, err := caller.Call(ctx, "fine", map[string]any{})
+	if err != nil || !strings.Contains(string(raw), "fine") {
+		t.Fatalf("the peer stopped serving: %s %v", raw, err)
+	}
+	logMu.Lock()
+	defer logMu.Unlock()
+	if out := logged.String(); !strings.Contains(out, `the handler for "boom" panicked (runtime.boundsError)`) || !strings.Contains(out, `the handler for "anything" panicked (string)`) || strings.Contains(out, "hostile notification") {
+		t.Fatalf("panic log: %s", out)
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }

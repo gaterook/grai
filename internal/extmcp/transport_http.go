@@ -28,13 +28,26 @@ type httpTransport struct {
 	sessionID       string
 	protocolVersion string
 	closed          bool
+	// sessionLost is set when the server answers 404 for the session: it restarted or
+	// ended the session, and only a new initialize starts another.
+	sessionLost bool
+}
+
+func (t *httpTransport) Alive() bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return !t.closed && !t.sessionLost
 }
 
 func newHTTPTransport(cfg Config, secrets SecretResolver) *httpTransport {
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: cfg.callTimeout()}
+	client := &http.Client{Timeout: cfg.callTimeout()}
+	if cfg.HTTPClient != nil {
+		copied := *cfg.HTTPClient
+		client = &copied
 	}
+	// Streamable HTTP needs no redirects, and following one would carry the secret headers,
+	// the session and the request body to wherever the server points.
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &httpTransport{
 		cfg:     cfg,
 		secrets: secrets,
@@ -140,6 +153,7 @@ func (t *httpTransport) post(ctx context.Context, msg rpcMessage, expectedID *in
 	if resp.StatusCode == http.StatusNotFound && sid != "" && msg.Method != "initialize" {
 		t.mu.Lock()
 		t.sessionID = ""
+		t.sessionLost = true
 		t.mu.Unlock()
 		return nil, fmt.Errorf("%w: server returned 404 for session", ErrSessionExpired)
 	}
@@ -167,6 +181,10 @@ func (t *httpTransport) post(ctx context.Context, msg rpcMessage, expectedID *in
 		return nil, fmt.Errorf("extmcp: unexpected HTTP %d without response body for %s", resp.StatusCode, msg.Method)
 	}
 
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("extmcp: the server answered HTTP %d, a redirect; GRAI does not follow redirects to MCP servers: use the address it redirects to", resp.StatusCode)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := readBoundedBody(resp.Body, 4096)
 		return nil, fmt.Errorf("extmcp: upstream HTTP %d: %s", resp.StatusCode, truncateSnippet(string(body), 300))

@@ -659,7 +659,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			"fallbackReviewUrl": card.ReviewURL,
 			"approvalsUrl":      approvalsURL,
 			"pendingCount":      card.PendingCount,
-			"errorText":         ap.ErrorText,
+			"errorText":         card.ErrorText,
 			"decidedVia":        ap.DecidedVia,
 		}
 		if isPending {

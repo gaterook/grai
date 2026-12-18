@@ -235,8 +235,8 @@ func TestUnifiedEndpointServesDevStageAndProdWithConnectionEnvRules(t *testing.T
 		if prodRead.Outcome != OutcomeAllow || prodRead.RuleID != "" {
 			t.Fatalf("unified epEnv=%q prod read denied: %+v", epEnv, prodRead)
 		}
-		if prodRead.View.Env != gpp.EnvProd || prodRead.Limits.MaxRows != 100 || prodRead.Limits.ToolTimeoutMs != 5000 || prodRead.RatePerToken != 60 || prodRead.RatePerTool != 20 {
-			t.Fatalf("unified epEnv=%q prod read did not get PROD limits/view: view=%+v limits=%+v rate=%d/%d", epEnv, prodRead.View, prodRead.Limits, prodRead.RatePerToken, prodRead.RatePerTool)
+		if prodRead.View.Env != gpp.EnvProd || prodRead.Limits.MaxRows != 100 || prodRead.Limits.ToolTimeoutMs != 5000 {
+			t.Fatalf("unified epEnv=%q prod read did not get PROD limits/view: view=%+v limits=%+v", epEnv, prodRead.View, prodRead.Limits)
 		}
 		if !prodRead.Mask.HasPII(mask.PiiEmail) || !prodRead.Mask.HasPII(mask.PiiPhone) || !prodRead.Mask.HasPII(mask.PiiCard) {
 			t.Fatalf("unified epEnv=%q prod read missing PROD PII masking: %+v", epEnv, prodRead.Mask)
@@ -260,7 +260,7 @@ func TestUnifiedEndpointServesDevStageAndProdWithConnectionEnvRules(t *testing.T
 			Mode: gpp.ModeReadOnly,
 		}
 		devRead := eng.Decide(devReadPair, &gpp.ConnectionConfig{ID: "cn_dev", Name: "pb-mongodb-dev", Type: "postgres", Env: gpp.EnvDev}, &gpp.Classification{Kind: gpp.ClassificationRead})
-		if devRead.Outcome != OutcomeAllow || devRead.View.Env != gpp.EnvDev || devRead.Limits.MaxRows != 1000 || devRead.Limits.ToolTimeoutMs != 30000 || devRead.RatePerToken != 120 {
+		if devRead.Outcome != OutcomeAllow || devRead.View.Env != gpp.EnvDev || devRead.Limits.MaxRows != 1000 || devRead.Limits.ToolTimeoutMs != 30000 {
 			t.Fatalf("unified epEnv=%q dev read unexpected: %+v", epEnv, devRead)
 		}
 		if devRead.Mask.HasPII(mask.PiiEmail) {

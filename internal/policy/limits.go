@@ -83,24 +83,6 @@ func LimitsFrom(sections map[string]any, env gpp.Env, section string) gpp.Limits
 	}
 }
 
-// RatePerToken returns per-minute calls allowed for one principal on env.
-func RatePerToken(sections map[string]any, env gpp.Env) int {
-	def := int64(120)
-	if env == gpp.EnvProd {
-		def = 60
-	}
-	return int(int64Val(subMap(sections, "limits"), "rateLimitPerToken", def))
-}
-
-// RatePerTool returns per-minute calls allowed for one principal × tool on env.
-func RatePerTool(sections map[string]any, env gpp.Env) int {
-	def := int64(30)
-	if env == gpp.EnvProd {
-		def = 20
-	}
-	return int(int64Val(subMap(sections, "limits"), "rateLimitPerTool", def))
-}
-
 func subMap(m map[string]any, key string) map[string]any {
 	if m == nil {
 		return nil

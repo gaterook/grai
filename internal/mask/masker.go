@@ -106,7 +106,7 @@ func (m *Masker) Result(res gpp.ToolResult, taint *Taint, policy MaskPolicy) Mas
 
 	content := make([]gpp.Content, 0, len(res.Content))
 	for _, c := range res.Content {
-		if c.Binary() && p.carriesSecret(*c.Data) {
+		if c.Binary() && (p.carriesSecret(*c.Data) || p.decodesToSecret(*c.Data)) {
 			mime := ""
 			if c.MimeType != nil && *c.MimeType != "" {
 				mime = " " + p.maskString(*c.MimeType, policy.Entropy)
@@ -355,6 +355,30 @@ func (p *pass) carriesSecret(b64 string) bool {
 		p.fields++
 	}
 	return found
+}
+
+// decodesToSecret reports whether binary data decodes to text a secret rule matches: a
+// private key sent as "image" data is still a private key. Data that is not base64 is
+// checked as it is.
+func (p *pass) decodesToSecret(b64 string) bool {
+	text := b64
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if raw, err := enc.DecodeString(strings.TrimSpace(b64)); err == nil {
+			text = string(raw)
+			break
+		}
+	}
+	counter := NewCounter()
+	if ApplySecretRules(text, Mask, counter) == text {
+		return false
+	}
+	for id, n := range counter.byRule {
+		for i := 0; i < n; i++ {
+			p.counter.Hit(id)
+		}
+	}
+	p.fields++
+	return true
 }
 
 func (p *pass) maskString(value string, checkEntropy bool) string {

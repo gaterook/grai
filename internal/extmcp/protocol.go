@@ -120,5 +120,8 @@ type transport interface {
 	Request(ctx context.Context, method string, params any) (json.RawMessage, error)
 	Notify(ctx context.Context, method string, params any) error
 	SetProtocolVersion(version string)
+	// Alive reports whether requests can still succeed: false once a stdio server exited
+	// or an HTTP server ended the session, so the client starts a new one.
+	Alive() bool
 	Close() error
 }

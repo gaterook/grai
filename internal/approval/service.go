@@ -86,13 +86,16 @@ type NewRequest struct {
 	ToolName      string
 	ToolKey       string
 	Arguments     json.RawMessage // for tool_call
-	Template      *gpp.TemplateBinding
-	ChangeRequest json.RawMessage // for change_request (e.g. create/update connection, mode change)
-	Preview       gpp.ActionPreview
-	PreparedState json.RawMessage
-	RuleID        string
-	CommentPolicy string        // "optional" | "recommended" | "required"
-	Timeout       time.Duration // defaults to 5m (dev) / 10m (stage/prod)
+	// ArgumentsMasked is what the audit log keeps of Arguments, masked by the caller;
+	// without it the log keeps none.
+	ArgumentsMasked json.RawMessage
+	Template        *gpp.TemplateBinding
+	ChangeRequest   json.RawMessage // for change_request (e.g. create/update connection, mode change)
+	Preview         gpp.ActionPreview
+	PreparedState   json.RawMessage
+	RuleID          string
+	CommentPolicy   string        // "optional" | "recommended" | "required"
+	Timeout         time.Duration // defaults to 5m (dev) / 10m (stage/prod)
 }
 
 // Ticket is returned by RequestOrReuse.
@@ -463,7 +466,7 @@ func (s *Service) writeReceivedAuditTx(ctx context.Context, tx *sql.Tx, req NewR
 		Env:            row.Env,
 		Client:         row.ClientID,
 		TokenLabel:     row.ClientLabel,
-		ArgsMaskedJSON: req.Arguments,
+		ArgsMaskedJSON: req.ArgumentsMasked,
 		Decision:       "pending",
 		RuleID:         row.RuleID,
 		ApprovalID:     row.ID,

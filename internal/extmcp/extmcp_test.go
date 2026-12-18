@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -716,5 +720,425 @@ func TestVerifiedProfileMatchesOnlyItsServer(t *testing.T) {
 		if got := map[bool]string{true: prof.ID}[ok]; got != tc.want {
 			t.Errorf("%s: matched %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+// X-07: the external MCP HTTP transport follows no redirect, so secret headers, the session
+// and the request body never reach the address a server points to.
+func TestHTTPTransportFollowsNoRedirect(t *testing.T) {
+	var reached atomic.Bool
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached.Store(true)
+		http.Error(w, "nothing here", http.StatusNotFound)
+	}))
+	defer other.Close()
+	for _, code := range []int{http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, other.URL+"/mcp", code)
+		}))
+		secrets := SecretResolverFunc(func(context.Context, string) ([]byte, error) { return []byte("SECRET-key"), nil })
+		cl, err := NewClient(Config{Name: "redirect", Transport: TransportHTTP, URL: first.URL + "/mcp",
+			SecretHeaders: map[string]string{"X-Api-Key": "/auth/key"}}, secrets)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = cl.ListTools(t.Context())
+		if err == nil || !strings.Contains(err.Error(), "does not follow redirects") {
+			t.Fatalf("HTTP %d: %v", code, err)
+		}
+		_ = cl.Close()
+		first.Close()
+	}
+	if reached.Load() {
+		t.Fatal("a redirect reached the other server")
+	}
+}
+
+// toolListServer serves pages of tools: pages[i] tools on page i, each with a description
+// of pad bytes.
+func toolListServer(t *testing.T, pad int, pages ...int) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var msg struct {
+			ID     any             `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&msg)
+		w.Header().Set("Content-Type", "application/json")
+		var result any
+		switch msg.Method {
+		case "initialize":
+			result = map[string]any{"protocolVersion": ProtocolVersionLatest, "serverInfo": map[string]any{"name": "lists", "version": "1"}, "capabilities": map[string]any{"tools": map[string]any{}}}
+		case "tools/list":
+			var p struct{ Cursor string }
+			_ = json.Unmarshal(msg.Params, &p)
+			page, _ := strconv.Atoi(p.Cursor)
+			tools := make([]map[string]any, pages[page])
+			for i := range tools {
+				tools[i] = map[string]any{"name": fmt.Sprintf("t%d_%d", page, i), "description": strings.Repeat("d", pad), "inputSchema": map[string]any{"type": "object"}}
+			}
+			res := map[string]any{"tools": tools}
+			if page+1 < len(pages) {
+				res["nextCursor"] = strconv.Itoa(page + 1)
+			}
+			result = res
+		default:
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": result})
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// X-08: GRAI loads at most 2000 tools and 16 MiB of tool lists from a server, across pages.
+func TestToolListsAreBounded(t *testing.T) {
+	list := func(srv *httptest.Server) (int, error) {
+		cl, err := NewClient(Config{Name: "lists", Transport: TransportHTTP, URL: srv.URL}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cl.Close()
+		tools, err := cl.ListTools(t.Context())
+		return len(tools), err
+	}
+	if n, err := list(toolListServer(t, 1, 1000, 1000)); err != nil || n != 2000 {
+		t.Fatalf("2000 tools: %d, %v", n, err)
+	}
+	if _, err := list(toolListServer(t, 1, 2001)); err == nil || !strings.Contains(err.Error(), "more than 2000 tools") {
+		t.Fatalf("2001 tools on one page: %v", err)
+	}
+	if _, err := list(toolListServer(t, 1, 1500, 600)); err == nil || !strings.Contains(err.Error(), "more than 2000 tools") {
+		t.Fatalf("2100 tools on two pages: %v", err)
+	}
+	if _, err := list(toolListServer(t, 9<<20, 1, 1)); err == nil || !strings.Contains(err.Error(), "larger than 16 MiB") {
+		t.Fatalf("18 MiB on two pages: %v", err)
+	}
+	for _, raw := range []string{`[]`, `{"tools":{}}`, `{"tools":[],"tools":[]}`, `{"tools":[{"name":1}]}`, `{"tools":[]`, `{"tools":[]]`} {
+		if _, _, err := decodeToolsPage([]byte(raw), 10); err == nil {
+			t.Errorf("%s: decoded", raw)
+		}
+	}
+	if tools, next, err := decodeToolsPage([]byte(`{"tools":null,"nextCursor":null,"x":[1]}`), 10); err != nil || len(tools) != 0 || next != "" {
+		t.Fatalf("null tools: %v %q %v", tools, next, err)
+	}
+}
+
+// TestHelperStdioX09 is a stdio MCP server started by the X-09 tests. HELPER_MODE picks how
+// it misbehaves: exit-after-call ends the process after answering a call, hang-list never
+// answers tools/list, ask-roots asks GRAI for roots/list (with a string id) before it
+// answers tools/list.
+func TestHelperStdioX09(t *testing.T) {
+	if os.Getenv("GO_WANT_HELPER_STDIO_X09") != "1" {
+		return
+	}
+	mode := os.Getenv("HELPER_MODE")
+	if starts := os.Getenv("HELPER_STARTS"); starts != "" {
+		f, _ := os.OpenFile(starts, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		_, _ = f.WriteString("start\n")
+		_ = f.Close()
+	}
+	if mode == "exit-at-start" {
+		os.Exit(0)
+	}
+	in := bufio.NewScanner(os.Stdin)
+	in.Buffer(make([]byte, 4096), 4*1024*1024)
+	out := json.NewEncoder(os.Stdout)
+	answer := func(id json.RawMessage, result any) {
+		_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
+	}
+	for in.Scan() {
+		var msg struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if json.Unmarshal(in.Bytes(), &msg) != nil || len(msg.ID) == 0 {
+			continue
+		}
+		switch msg.Method {
+		case "initialize":
+			answer(msg.ID, map[string]any{"protocolVersion": ProtocolVersionLatest, "serverInfo": map[string]any{"name": "x09", "version": "1"}, "capabilities": map[string]any{"tools": map[string]any{}}})
+		case "tools/list":
+			switch mode {
+			case "hang-list":
+				continue
+			case "flood-roots":
+				// Floods GRAI with requests and never reads its input again.
+				for i := 0; i < 20000; i++ {
+					_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": i, "method": "roots/list"})
+				}
+				select {}
+			case "ask-roots":
+				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": "roots-1", "method": "roots/list"})
+				for in.Scan() {
+					var reply struct {
+						ID    json.RawMessage `json:"id"`
+						Error *RPCError       `json:"error"`
+					}
+					if json.Unmarshal(in.Bytes(), &reply) == nil && string(reply.ID) == `"roots-1"` {
+						if reply.Error == nil || reply.Error.Code != -32601 {
+							os.Exit(3)
+						}
+						break
+					}
+				}
+			}
+			answer(msg.ID, map[string]any{"tools": []map[string]any{{"name": "echo", "inputSchema": map[string]any{"type": "object"}}}})
+		case "tools/call":
+			answer(msg.ID, map[string]any{"content": []map[string]any{{"type": "text", "text": "ok"}}})
+			if mode == "exit-after-call" {
+				os.Exit(0)
+			}
+		}
+	}
+}
+
+func x09Config(mode string, callTimeout int) Config {
+	return Config{
+		Name: "x09", Transport: TransportStdio, Command: os.Args[0], Args: []string{"-test.run=^TestHelperStdioX09$"},
+		Env:                map[string]string{"GO_WANT_HELPER_STDIO_X09": "1", "HELPER_MODE": mode},
+		CallTimeoutSeconds: callTimeout,
+	}
+}
+
+func x09StdioClient(t *testing.T, mode string, callTimeout int) *Client {
+	t.Helper()
+	cl, err := NewClient(x09Config(mode, callTimeout), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cl.Close() })
+	return cl
+}
+
+// X-09: a stdio server that exits is started again on the next request, directly or
+// through the manager, instead of "transport closed" forever.
+func TestStdioServerIsStartedAgainAfterItExits(t *testing.T) {
+	ctx := t.Context()
+	cl := x09StdioClient(t, "exit-after-call", 5)
+	if _, err := cl.ListTools(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cl.CallTool(ctx, "x09_echo", json.RawMessage(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	waitDead := func() {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			cl.mu.Lock()
+			alive := cl.tr != nil && cl.tr.Alive()
+			cl.mu.Unlock()
+			if !alive {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the server process did not exit")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	waitDead()
+	if tools, err := cl.ListTools(ctx); err != nil || len(tools) != 1 {
+		t.Fatalf("after the server exited: %v %v", tools, err)
+	}
+
+	m := NewManager()
+	defer m.ShutdownAll()
+	cfg := cl.cfg
+	first, err := m.GetOrConnect(ctx, "cn_x09", "v1", cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.CallTool(ctx, "x09_echo", json.RawMessage(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	cl = first
+	waitDead()
+	again, err := m.GetOrConnect(ctx, "cn_x09", "v1", cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := again.CallTool(ctx, "x09_echo", json.RawMessage(`{}`)); err != nil {
+		t.Fatalf("a call after the server exited: %v", err)
+	}
+}
+
+// X-09: a stdio server that never answers tools/list holds the session no longer than the
+// call timeout, and a server that asks GRAI for roots gets an answer at once.
+func TestStdioServerCannotHoldTheSession(t *testing.T) {
+	ctx := t.Context()
+	start := time.Now()
+	if _, err := x09StdioClient(t, "hang-list", 1).ListTools(ctx); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 8*time.Second {
+		t.Fatalf("a tool list that never comes: %v after %s", err, time.Since(start))
+	}
+	if tools, err := x09StdioClient(t, "ask-roots", 5).ListTools(ctx); err != nil || len(tools) != 1 {
+		t.Fatalf("a server that asks for roots: %v %v", tools, err)
+	}
+}
+
+// X-09: when an HTTP server restarts and forgets the session (404 for it), a tool list
+// starts a new session at once; a call fails once and the next one starts a new session.
+func TestHTTPSessionIsStartedAgainAfterTheServerForgetsIt(t *testing.T) {
+	var mu sync.Mutex
+	sessions := map[string]bool{}
+	next := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var msg struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&msg)
+		mu.Lock()
+		defer mu.Unlock()
+		sid := r.Header.Get("Mcp-Session-Id")
+		if msg.Method == "initialize" {
+			next++
+			sid = fmt.Sprintf("s%d", next)
+			sessions[sid] = true
+			w.Header().Set("Mcp-Session-Id", sid)
+		} else if sid == "" {
+			http.Error(w, "Bad Request: missing session", http.StatusBadRequest)
+			return
+		} else if !sessions[sid] {
+			http.Error(w, "Session not found", http.StatusNotFound)
+			return
+		}
+		if len(msg.ID) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		var result any
+		switch msg.Method {
+		case "initialize":
+			result = map[string]any{"protocolVersion": ProtocolVersionLatest, "serverInfo": map[string]any{"name": "sessions", "version": "1"}, "capabilities": map[string]any{"tools": map[string]any{}}}
+		case "tools/list":
+			result = map[string]any{"tools": []map[string]any{{"name": "echo", "inputSchema": map[string]any{"type": "object"}}}}
+		case "tools/call":
+			result = map[string]any{"content": []map[string]any{{"type": "text", "text": "ok"}}}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": result})
+	}))
+	defer srv.Close()
+	restart := func() {
+		mu.Lock()
+		clear(sessions)
+		mu.Unlock()
+	}
+	ctx := t.Context()
+	cl, err := NewClient(Config{Name: "sessions", Transport: TransportHTTP, URL: srv.URL}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	if _, err := cl.ListTools(ctx); err != nil {
+		t.Fatal(err)
+	}
+	restart()
+	if tools, err := cl.ListTools(ctx); err != nil || len(tools) != 1 {
+		t.Fatalf("a tool list after the server forgot the session: %v %v", tools, err)
+	}
+	restart()
+	if _, err := cl.CallTool(ctx, "sessions_echo", json.RawMessage(`{}`)); !errors.Is(err, ErrSessionExpired) {
+		t.Fatalf("a call on a forgotten session: %v", err)
+	}
+	if _, err := cl.CallTool(ctx, "sessions_echo", json.RawMessage(`{}`)); err != nil {
+		t.Fatalf("the next call: %v", err)
+	}
+}
+
+func TestConfiguredTimeoutsAreBounded(t *testing.T) {
+	for _, tc := range []struct {
+		seconds int
+		want    time.Duration
+	}{{0, defaultCallTimeout}, {-5, defaultCallTimeout}, {7, 7 * time.Second}, {600, maxCallTimeout}, {601, maxCallTimeout}, {1 << 40, maxCallTimeout}, {math.MaxInt, maxCallTimeout}} {
+		if got := (Config{CallTimeoutSeconds: tc.seconds}).callTimeout(); got != tc.want {
+			t.Errorf("callTimeoutSeconds %d: %s, want %s", tc.seconds, got, tc.want)
+		}
+	}
+	if got := (Config{StartTimeoutSeconds: 1 << 40}).startTimeout(); got != maxStartTimeout {
+		t.Errorf("startTimeoutSeconds 2^40: %s", got)
+	}
+}
+
+// X-09 review: a server that floods GRAI with requests while it doesn't read its input
+// can't block GRAI's writes: calls end within their timeouts, at most 16 replies wait, and
+// the transport ends so the next request starts the server again.
+func TestStdioServerThatStopsReadingCannotBlockWrites(t *testing.T) {
+	ctx := t.Context()
+	cl := x09StdioClient(t, "flood-roots", 1)
+	bounded := func(what string) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() { _, err := cl.ListTools(ctx); done <- err }()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatalf("%s: a tool list from a flooding server succeeded", what)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatalf("%s: the call did not end", what)
+		}
+	}
+	bounded("first call")
+	bounded("second call")
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		cl.mu.Lock()
+		tr, _ := cl.tr.(*stdioTransport)
+		cl.mu.Unlock()
+		if tr != nil && tr.answering.Load() > maxPendingAnswers {
+			t.Fatalf("%d replies waiting", tr.answering.Load())
+		}
+		if tr != nil && !tr.Alive() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the transport to a server that stopped reading never ended")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// X-09 review: a server that exits at start-up is not started again on every request.
+func TestFailedStartsBackOff(t *testing.T) {
+	ctx := t.Context()
+	starts := filepath.Join(t.TempDir(), "starts")
+	cfg := x09Config("exit-at-start", 5)
+	cfg.Env["HELPER_STARTS"] = starts
+	count := func() int {
+		b, _ := os.ReadFile(starts)
+		return strings.Count(string(b), "start")
+	}
+	m := NewManager()
+	defer m.ShutdownAll()
+	for i := 0; i < 5; i++ {
+		if _, err := m.GetOrConnect(ctx, "cn_crash", "v1", cfg, nil); err == nil {
+			t.Fatal("a server that exits at start-up connected")
+		}
+	}
+	if n := count(); n != 1 {
+		t.Fatalf("5 requests started the server %d times", n)
+	}
+	cl, err := NewClient(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	if _, err := cl.ListTools(ctx); err == nil {
+		t.Fatal("a tool list from a server that exits at start-up succeeded")
+	}
+	if n := count(); n != 2 {
+		t.Fatalf("one tool list started the server %d times", n-1)
+	}
+	time.Sleep(connectBackoff + 200*time.Millisecond)
+	if _, err := m.GetOrConnect(ctx, "cn_crash", "v1", cfg, nil); err == nil {
+		t.Fatal("connected")
+	}
+	if n := count(); n != 3 {
+		t.Fatalf("after the back-off: %d starts, want 3", n)
 	}
 }

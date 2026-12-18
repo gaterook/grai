@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -394,7 +396,16 @@ func (p *JsonRpcPeer) onNotification(method string, params json.RawMessage) {
 	if p.handler != nil {
 		// Copy params so handler owns memory past buffer wipe.
 		cp := append(json.RawMessage(nil), params...)
-		p.handler.HandleNotification(method, cp)
+		// A notification that makes the handler panic is dropped: the other side must not
+		// be able to end this process with one message.
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					logPanic(method, r)
+				}
+			}()
+			p.handler.HandleNotification(method, cp)
+		}()
 	}
 }
 
@@ -429,6 +440,14 @@ func (p *JsonRpcPeer) startIncoming(id RequestID, method string, params json.Raw
 			p.inFlight.Add(-1)
 			p.wg.Done()
 		}()
+		// A request that makes the handler panic (a driver decoding a hostile server's
+		// answer, say) fails alone instead of ending the process and every call in it.
+		defer func() {
+			if r := recover(); r != nil {
+				logPanic(method, r)
+				p.respondError(id, ErrCodeInternalError, "The connector failed while handling this request.", nil)
+			}
+		}()
 		if p.handler == nil {
 			p.respondError(id, ErrCodeMethodNotFound, "Unknown method: "+method, nil)
 			return
@@ -453,6 +472,12 @@ func (p *JsonRpcPeer) startIncoming(id RequestID, method string, params json.Raw
 		}
 		p.respondResult(id, method, res)
 	}()
+}
+
+// logPanic writes a recovered panic's type and stack to the local log for diagnosis; the
+// panic value itself may hold data, so it is not written.
+func logPanic(method string, r any) {
+	log.Printf("gpp: the handler for %q panicked (%T)\n%s", method, r, debug.Stack())
 }
 
 func (p *JsonRpcPeer) respondResult(id RequestID, method string, res any) {

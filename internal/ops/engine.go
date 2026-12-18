@@ -1095,7 +1095,7 @@ func (e *Engine) buildApprovalCard(ctx context.Context, a store.Approval, inFull
 		PendingCount:      pendingCount,
 		UserInstructions:  userInstructions,
 		Result:            a.ResultJSON,
-		ErrorText:         a.ErrorText,
+		ErrorText:         e.maskedErrorText(a.ErrorText),
 		WhatYouCanDoNow:   whatNow,
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gaterook/grai/internal/ops"
 	"github.com/gaterook/grai/internal/store"
@@ -796,5 +797,92 @@ func TestMCPUpdateDraftRepoDeltaAndQuickActions(t *testing.T) {
 	_ = c2sW.Close()
 	if err := <-errCh; err != nil {
 		t.Fatalf("ServeSession returned error: %v", err)
+	}
+}
+
+// X-09: the client can cancel the request that runs (a long approval wait) and one that
+// waits behind it; neither is answered, and the session goes on at once.
+func TestClientCancelsRequestsWithNotificationsCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	eng, err := ops.Open(ops.Config{HomeDir: t.TempDir(), DisableSandbox: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close(ctx)
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	defer c2sW.Close()
+	go func() {
+		_ = ServeSession(ctx, eng, nil, c2sR, s2cW, SessionOptions{ClientName: "codex", EndpointSlug: "default"})
+	}()
+	lines := make(chan map[string]any, 16)
+	go func() {
+		reader := bufio.NewReader(s2cR)
+		for {
+			line, err := reader.ReadBytes('\n')
+			if err != nil {
+				close(lines)
+				return
+			}
+			var msg map[string]any
+			_ = json.Unmarshal(line, &msg)
+			lines <- msg
+		}
+	}()
+	write := func(msg map[string]any) {
+		t.Helper()
+		msg["jsonrpc"] = "2.0"
+		b, _ := json.Marshal(msg)
+		if _, err := c2sW.Write(append(b, '\n')); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next := func() map[string]any {
+		t.Helper()
+		select {
+		case msg, ok := <-lines:
+			if !ok {
+				t.Fatal("the session ended")
+			}
+			return msg
+		case <-time.After(10 * time.Second):
+			t.Fatal("no answer within 10 s")
+		}
+		return nil
+	}
+	call := func(id int, tool string, args map[string]any) map[string]any {
+		t.Helper()
+		write(map[string]any{"id": id, "method": "tools/call", "params": map[string]any{"name": tool, "arguments": args}})
+		msg := next()
+		if msg["id"] != float64(id) || msg["error"] != nil {
+			t.Fatalf("answer to %d: %v", id, msg)
+		}
+		return msg["result"].(map[string]any)["structuredContent"].(map[string]any)
+	}
+	write(map[string]any{"id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": "2026-07-28", "clientInfo": map[string]any{"name": "codex", "version": "1"}}})
+	next()
+	write(map[string]any{"method": "notifications/initialized"})
+	draft := call(2, "create_connection_draft", map[string]any{"name": "cancel-db", "type": "postgres", "env": "dev",
+		"config": map[string]any{"connection": map[string]any{"host": "10.0.0.5", "port": 5432, "database": "app"}}})
+	handle, _ := call(3, "commit_connection_draft", map[string]any{"draft_id": draft["id"]})["handle"].(string)
+	if handle == "" {
+		t.Fatal("no pending approval")
+	}
+
+	wait := map[string]any{"name": "approval_status", "arguments": map[string]any{"handle": handle, "waitSeconds": 60}}
+	write(map[string]any{"id": 4, "method": "tools/call", "params": wait})
+	write(map[string]any{"id": "five", "method": "tools/call", "params": wait})
+	write(map[string]any{"method": "notifications/cancelled", "params": map[string]any{"requestId": "five", "reason": "user pressed Esc"}})
+	time.Sleep(200 * time.Millisecond) // request 4 is waiting on the approval now
+	write(map[string]any{"method": "notifications/cancelled", "params": map[string]any{"requestId": 4}})
+	start := time.Now()
+	write(map[string]any{"id": 6, "method": "ping"})
+	if msg := next(); msg["id"] != float64(6) || time.Since(start) > 5*time.Second {
+		t.Fatalf("after the cancellations the session answered %v after %s", msg, time.Since(start))
+	}
+	write(map[string]any{"id": 7, "method": "ping"})
+	if msg := next(); msg["id"] != float64(7) {
+		t.Fatalf("a cancelled request was answered: %v", msg)
 	}
 }

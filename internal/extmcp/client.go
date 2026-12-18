@@ -21,9 +21,16 @@ type Client struct {
 	secrets SecretResolver
 	profile *catalog.VerifiedProfile
 
-	mu                sync.Mutex
-	tr                transport
-	connected         bool
+	// connectMu lets one caller at a time start a session, so two calls that find the
+	// server gone don't both start it.
+	connectMu sync.Mutex
+	mu        sync.Mutex
+	tr        transport
+	connected bool
+	// failedAt and failedErr hold the last failed start: within connectBackoff of it,
+	// Connect returns that error instead of starting the server again.
+	failedAt          time.Time
+	failedErr         error
 	initRes           InitializeResult
 	exposedToUpstream map[string]string
 }
@@ -71,13 +78,36 @@ func (c *Client) ServerInfo() ServerInfo {
 // Connect starts the transport and performs the MCP initialize + notifications/initialized handshake.
 // Negotiates ProtocolVersionLatest ("2026-07-28") with automatic fallback to ProtocolVersionFallback ("2025-11-25").
 func (c *Client) Connect(ctx context.Context) (InitializeResult, error) {
+	c.connectMu.Lock()
+	defer c.connectMu.Unlock()
 	c.mu.Lock()
-	if c.connected && c.tr != nil {
+	if c.connected && c.tr != nil && c.tr.Alive() {
 		res := c.initRes
 		c.mu.Unlock()
 		return res, nil
 	}
+	if c.failedErr != nil && time.Since(c.failedAt) < connectBackoff {
+		err := c.failedErr
+		c.mu.Unlock()
+		return InitializeResult{}, err
+	}
 	c.mu.Unlock()
+	res, err := c.start(ctx)
+	c.mu.Lock()
+	if err != nil {
+		c.failedAt, c.failedErr = time.Now(), err
+	} else {
+		c.failedErr = nil
+	}
+	c.mu.Unlock()
+	return res, err
+}
+
+// connectBackoff is how long a failed start is reported again instead of retried: a
+// server that exits at start-up is not started on every request.
+const connectBackoff = 2 * time.Second
+
+func (c *Client) start(ctx context.Context) (InitializeResult, error) {
 
 	startCtx, cancel := context.WithTimeout(ctx, c.cfg.startTimeout())
 	defer cancel()
@@ -180,7 +210,7 @@ func shouldFallbackProtocol(err error) bool {
 
 func (c *Client) ensureTransport(ctx context.Context) (transport, error) {
 	c.mu.Lock()
-	if c.connected && c.tr != nil {
+	if c.connected && c.tr != nil && c.tr.Alive() {
 		tr := c.tr
 		c.mu.Unlock()
 		return tr, nil
@@ -211,12 +241,34 @@ func (c *Client) ListToolSnapshots(ctx context.Context) ([]ReviewedToolSnapshot,
 }
 
 func (c *Client) listToolsInternal(ctx context.Context) ([]gpp.ToolDefinition, []ReviewedToolSnapshot, error) {
-	tr, err := c.ensureTransport(ctx)
+	all, err := c.listUpstreamTools(ctx)
+	if err != nil && (errors.Is(err, ErrTransportClosed) || errors.Is(err, ErrSessionExpired)) {
+		// tools/list only reads: when the server restarted or ended the session, GRAI
+		// starts a new session and asks once more.
+		all, err = c.listUpstreamTools(ctx)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
+	defs, snaps, mapping := mapUpstreamTools(c.cfg, all, c.profile)
+	c.mu.Lock()
+	c.exposedToUpstream = mapping
+	c.mu.Unlock()
+	return defs, snaps, nil
+}
+
+// listUpstreamTools reads every page of the server's tool list, within one call timeout
+// for all pages.
+func (c *Client) listUpstreamTools(ctx context.Context) ([]UpstreamTool, error) {
+	tr, err := c.ensureTransport(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.callTimeout())
+	defer cancel()
 	var all []UpstreamTool
 	cursor := ""
+	listed := 0
 	for page := 0; page < 32; page++ {
 		var params any
 		if cursor != "" {
@@ -226,27 +278,86 @@ func (c *Client) listToolsInternal(ctx context.Context) ([]gpp.ToolDefinition, [
 		}
 		raw, err := tr.Request(ctx, "tools/list", params)
 		if err != nil {
-			return nil, nil, fmt.Errorf("extmcp: tools/list: %w", err)
+			return nil, fmt.Errorf("extmcp: tools/list: %w", err)
 		}
-		var resp struct {
-			Tools      []UpstreamTool `json:"tools"`
-			NextCursor string         `json:"nextCursor"`
+		if listed += len(raw); listed > maxToolListBytes {
+			return nil, fmt.Errorf("extmcp: the server's tool list is larger than %d MiB; GRAI does not load it", maxToolListBytes>>20)
 		}
-		if err := json.Unmarshal(raw, &resp); err != nil {
-			return nil, nil, fmt.Errorf("extmcp: decode tools/list: %w", err)
+		tools, next, err := decodeToolsPage(raw, maxUpstreamTools-len(all))
+		if err != nil {
+			return nil, err
 		}
-		all = append(all, resp.Tools...)
-		if resp.NextCursor == "" || resp.NextCursor == cursor {
+		all = append(all, tools...)
+		if next == "" || next == cursor {
 			break
 		}
-		cursor = resp.NextCursor
+		cursor = next
 	}
+	return all, nil
+}
 
-	defs, snaps, mapping := mapUpstreamTools(c.cfg, all, c.profile)
-	c.mu.Lock()
-	c.exposedToUpstream = mapping
-	c.mu.Unlock()
-	return defs, snaps, nil
+// decodeToolsPage reads one tools/list result, tool by tool, and fails as soon as it holds
+// more than room tools: a page of a few megabytes can list hundreds of thousands.
+func decodeToolsPage(raw []byte, room int) ([]UpstreamTool, string, error) {
+	invalid := errors.New("extmcp: decode tools/list: the result is not a tool list")
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, "", invalid
+	}
+	var tools []UpstreamTool
+	cursor := ""
+	seen := map[string]bool{}
+	for dec.More() {
+		tok, err := dec.Token()
+		key, _ := tok.(string)
+		if err != nil || seen[key] {
+			return nil, "", invalid
+		}
+		seen[key] = true
+		switch key {
+		case "tools":
+			tok, err := dec.Token()
+			if err != nil {
+				return nil, "", invalid
+			}
+			if tok == nil {
+				continue
+			}
+			if tok != json.Delim('[') {
+				return nil, "", invalid
+			}
+			for dec.More() {
+				if len(tools) >= room {
+					return nil, "", fmt.Errorf("extmcp: the server lists more than %d tools; GRAI does not load so many: limit the tools it offers", maxUpstreamTools)
+				}
+				var tool UpstreamTool
+				if err := dec.Decode(&tool); err != nil {
+					return nil, "", fmt.Errorf("extmcp: decode tools/list: %w", err)
+				}
+				tools = append(tools, tool)
+			}
+			if _, err := dec.Token(); err != nil {
+				return nil, "", invalid
+			}
+		case "nextCursor":
+			var next *string
+			if err := dec.Decode(&next); err != nil {
+				return nil, "", invalid
+			}
+			if next != nil {
+				cursor = *next
+			}
+		default:
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				return nil, "", invalid
+			}
+		}
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return nil, "", invalid
+	}
+	return tools, cursor, nil
 }
 
 // VerifyBeforeCall refreshes live upstream tool definitions and verifies that toolName's
@@ -335,13 +446,21 @@ func (c *Client) resolveUpstreamToolName(name string) string {
 	return name
 }
 
+// boundedRequest sends a request other than tools/call within the call timeout: a server
+// that never answers must not hold the session.
+func (c *Client) boundedRequest(ctx context.Context, tr transport, method string, params any) (json.RawMessage, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.callTimeout())
+	defer cancel()
+	return tr.Request(ctx, method, params)
+}
+
 // ListResources calls upstream resources/list.
 func (c *Client) ListResources(ctx context.Context) ([]Resource, error) {
 	tr, err := c.ensureTransport(ctx)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := tr.Request(ctx, "resources/list", map[string]any{})
+	raw, err := c.boundedRequest(ctx, tr, "resources/list", map[string]any{})
 	if err != nil {
 		return nil, fmt.Errorf("extmcp: resources/list: %w", err)
 	}
@@ -360,7 +479,7 @@ func (c *Client) ReadResource(ctx context.Context, uri string) (ResourceReadResu
 	if err != nil {
 		return ResourceReadResult{}, err
 	}
-	raw, err := tr.Request(ctx, "resources/read", map[string]any{"uri": uri})
+	raw, err := c.boundedRequest(ctx, tr, "resources/read", map[string]any{"uri": uri})
 	if err != nil {
 		return ResourceReadResult{}, fmt.Errorf("extmcp: resources/read: %w", err)
 	}
@@ -377,7 +496,7 @@ func (c *Client) ListPrompts(ctx context.Context) ([]Prompt, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, err := tr.Request(ctx, "prompts/list", map[string]any{})
+	raw, err := c.boundedRequest(ctx, tr, "prompts/list", map[string]any{})
 	if err != nil {
 		return nil, fmt.Errorf("extmcp: prompts/list: %w", err)
 	}
@@ -400,7 +519,7 @@ func (c *Client) GetPrompt(ctx context.Context, name string, args map[string]str
 	if len(args) > 0 {
 		params["arguments"] = args
 	}
-	raw, err := tr.Request(ctx, "prompts/get", params)
+	raw, err := c.boundedRequest(ctx, tr, "prompts/get", params)
 	if err != nil {
 		return PromptGetResult{}, fmt.Errorf("extmcp: prompts/get: %w", err)
 	}
@@ -537,40 +656,37 @@ func NewManager() *Manager {
 }
 
 // GetOrConnect returns a connected Client for connID, re-creating it if configHash changed.
+// A client stays cached when it fails to start, so its back-off holds and concurrent
+// callers share one start.
 func (m *Manager) GetOrConnect(ctx context.Context, connID, configHash string, cfg Config, secrets SecretResolver) (*Client, error) {
 	m.mu.Lock()
-	if mc, ok := m.clients[connID]; ok && mc.configHash == configHash {
-		cl := mc.client
-		m.mu.Unlock()
-		if _, err := cl.Connect(ctx); err == nil {
-			return cl, nil
-		}
-		_ = cl.Close()
-	} else if ok {
-		old := mc.client
+	var old *Client
+	mc, ok := m.clients[connID]
+	if ok && mc.configHash != configHash {
+		old = mc.client
 		delete(m.clients, connID)
-		m.mu.Unlock()
-		_ = old.Close()
-	} else {
-		m.mu.Unlock()
+		ok = false
 	}
-
-	cl, err := NewClient(cfg, secrets)
-	if err != nil {
-		return nil, err
+	if !ok {
+		cl, err := NewClient(cfg, secrets)
+		if err != nil {
+			m.mu.Unlock()
+			if old != nil {
+				_ = old.Close()
+			}
+			return nil, err
+		}
+		mc = &managedClient{configHash: configHash, client: cl}
+		m.clients[connID] = mc
+	}
+	cl := mc.client
+	m.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
 	}
 	if _, err := cl.Connect(ctx); err != nil {
-		_ = cl.Close()
 		return nil, err
 	}
-
-	m.mu.Lock()
-	if prev, ok := m.clients[connID]; ok && prev.client != cl {
-		old := prev.client
-		go func() { _ = old.Close() }()
-	}
-	m.clients[connID] = &managedClient{configHash: configHash, client: cl}
-	m.mu.Unlock()
 	return cl, nil
 }
 

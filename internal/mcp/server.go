@@ -6,6 +6,7 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -99,6 +100,124 @@ type Session struct {
 
 	// Only the sequential request loop accesses the last tools/list names.
 	advertised map[string]bool
+
+	cancels requestCancels
+}
+
+// sessionFrame is one message from the client, or the error that ended reading.
+type sessionFrame struct {
+	req      rpcRequest
+	parseErr error
+	err      error
+}
+
+// readFrames reads the client's messages for the request loop. It handles
+// notifications/cancelled itself, at once, since the loop is busy with the request it
+// cancels.
+func (s *Session) readFrames(ctx context.Context, br *bufio.Reader, out chan<- sessionFrame) {
+	for {
+		var f sessionFrame
+		line, err := readLineLimited(br, maxMCPFrameBytes)
+		if err != nil {
+			f.err = err
+		} else {
+			trimmed := strings.TrimSpace(string(line))
+			if trimmed == "" {
+				continue
+			}
+			if err := json.Unmarshal([]byte(trimmed), &f.req); err != nil {
+				f.parseErr = err
+			} else if !isRequest(f.req.ID) && f.req.Method == "notifications/cancelled" {
+				var p struct {
+					RequestID json.RawMessage `json:"requestId"`
+				}
+				if json.Unmarshal(f.req.Params, &p) == nil && isRequest(p.RequestID) {
+					s.cancels.cancel(requestKey(p.RequestID))
+				}
+				continue
+			} else if isRequest(f.req.ID) {
+				s.cancels.wait(requestKey(f.req.ID))
+			}
+		}
+		select {
+		case out <- f:
+		case <-ctx.Done():
+			return
+		}
+		if f.err != nil {
+			return
+		}
+	}
+}
+
+func isRequest(id json.RawMessage) bool {
+	id = bytes.TrimSpace(id)
+	return len(id) > 0 && string(id) != "null"
+}
+
+func requestKey(id json.RawMessage) string {
+	return string(bytes.TrimSpace(id))
+}
+
+// requestCancels tracks the request that runs and those waiting behind it, for
+// notifications/cancelled.
+type requestCancels struct {
+	mu        sync.Mutex
+	running   string
+	stop      context.CancelFunc
+	cancelled bool
+	waiting   map[string]bool // id → cancelled before it ran
+}
+
+func (c *requestCancels) wait(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.waiting == nil {
+		c.waiting = map[string]bool{}
+	}
+	if _, ok := c.waiting[id]; !ok {
+		c.waiting[id] = false
+	}
+}
+
+func (c *requestCancels) cancel(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stop != nil && id == c.running {
+		c.stop()
+		c.cancelled = true
+		return
+	}
+	if _, ok := c.waiting[id]; ok {
+		c.waiting[id] = true
+	}
+}
+
+// start makes the context the request runs with; false when the client cancelled it
+// while it waited.
+func (c *requestCancels) start(parent context.Context, id string) (context.Context, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cancelled := c.waiting[id]
+	delete(c.waiting, id)
+	if cancelled {
+		return nil, false
+	}
+	ctx, stop := context.WithCancel(parent)
+	c.running, c.stop, c.cancelled = id, stop, false
+	return ctx, true
+}
+
+// finish ends the running request and reports whether the client cancelled it.
+func (c *requestCancels) finish() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stop != nil {
+		c.stop()
+	}
+	cancelled := c.cancelled
+	c.running, c.stop, c.cancelled = "", nil, false
+	return cancelled
 }
 
 type rpcRequest struct {
@@ -150,47 +269,52 @@ func ServeSession(ctx context.Context, engine *ops.Engine, webSrv *web.Server, r
 		}
 	}()
 
-	br := bufio.NewReaderSize(r, 64*1024)
+	// Requests run one at a time, in order. A reader ahead of them takes each
+	// notifications/cancelled as it arrives, so the client can stop the request that runs
+	// or drop one that waits.
+	frames := make(chan sessionFrame, 32)
+	go sess.readFrames(ctx, bufio.NewReaderSize(r, 64*1024), frames)
 	for {
+		var f sessionFrame
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		default:
+		case f = <-frames:
 		}
-
-		line, err := readLineLimited(br, maxMCPFrameBytes)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
+		if f.err != nil {
+			if errors.Is(f.err, io.EOF) {
 				return nil
 			}
-			return err
+			return f.err
 		}
-		trimmed := strings.TrimSpace(string(line))
-		if trimmed == "" {
-			continue
-		}
-
-		var req rpcRequest
-		if err := json.Unmarshal([]byte(trimmed), &req); err != nil {
+		if f.parseErr != nil {
 			_ = sess.send(rpcResponse{
 				JSONRPC: "2.0",
-				Error:   &rpcError{Code: -32700, Message: "Parse error: " + err.Error()},
+				Error:   &rpcError{Code: -32700, Message: "Parse error: " + f.parseErr.Error()},
 			})
 			continue
 		}
+		req := f.req
 
 		// JSON-RPC notification (no ID).
-		if len(req.ID) == 0 || string(req.ID) == "null" {
+		if !isRequest(req.ID) {
 			sess.handleNotification(req.Method, req.Params)
 			continue
 		}
 
+		reqCtx, run := sess.cancels.start(ctx, requestKey(req.ID))
+		if !run {
+			continue // cancelled while it waited: MCP asks for no answer
+		}
 		if opts.OnActiveCallInc != nil {
 			opts.OnActiveCallInc()
 		}
-		res, rpcErr := sess.handleRequest(ctx, req.Method, req.Params)
+		res, rpcErr := sess.handleRequest(reqCtx, req.Method, req.Params)
 		if opts.OnActiveCallDec != nil {
 			opts.OnActiveCallDec()
+		}
+		if sess.cancels.finish() {
+			continue // the client cancelled it and expects no answer
 		}
 
 		resp := rpcResponse{JSONRPC: "2.0", ID: req.ID}

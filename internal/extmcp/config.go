@@ -34,6 +34,17 @@ const (
 	maxHTTPBodyBytes    = 16 * 1024 * 1024
 )
 
+const (
+	// The longest a configuration may set: a server that never answers holds a session
+	// no longer than this.
+	maxStartTimeout = 2 * time.Minute
+	maxCallTimeout  = 10 * time.Minute
+	// A server's tool list is read again before every call and stored one row per tool:
+	// GRAI loads at most this many tools and bytes across all pages.
+	maxUpstreamTools = 2000
+	maxToolListBytes = 16 * 1024 * 1024
+)
+
 var (
 	ErrInvalidConfig   = errors.New("extmcp: invalid configuration")
 	ErrTransportClosed = errors.New("extmcp: transport closed")
@@ -137,17 +148,23 @@ func (c Config) Validate() error {
 }
 
 func (c Config) startTimeout() time.Duration {
-	if c.StartTimeoutSeconds > 0 {
-		return time.Duration(c.StartTimeoutSeconds) * time.Second
-	}
-	return defaultStartTimeout
+	return boundedSeconds(c.StartTimeoutSeconds, defaultStartTimeout, maxStartTimeout)
 }
 
 func (c Config) callTimeout() time.Duration {
-	if c.CallTimeoutSeconds > 0 {
-		return time.Duration(c.CallTimeoutSeconds) * time.Second
+	return boundedSeconds(c.CallTimeoutSeconds, defaultCallTimeout, maxCallTimeout)
+}
+
+// boundedSeconds is seconds as a duration, def when unset and at most limit. It compares
+// in seconds, so a huge value can't overflow into a negative duration.
+func boundedSeconds(seconds int, def, limit time.Duration) time.Duration {
+	switch {
+	case seconds <= 0:
+		return def
+	case seconds >= int(limit/time.Second):
+		return limit
 	}
-	return defaultCallTimeout
+	return time.Duration(seconds) * time.Second
 }
 
 // EffectivePrefix returns the sanitized tool prefix when ToolPrefix or Name is set,

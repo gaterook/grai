@@ -989,6 +989,9 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 			}
 		}
 		res, maskedCnt, err := e.executeConnectorTool(ctx, conn, *connCfg, mod, grant.ID, callID, toolName, argsRaw, bypass, "", preparedState, dec, recheck)
+		// The call ran, or failed, at the server: its audit rows are written even if the
+		// client cancels the request now.
+		ctx = context.WithoutCancel(ctx)
 		elapsedMs := time.Since(start).Milliseconds()
 		maskedArgs, _, _ := e.masker.TreeJSON(argsRaw, nil, dec.Mask)
 		if err != nil {
@@ -1137,9 +1140,12 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 			ToolName:      toolName,
 			ToolKey:       toolName,
 			Arguments:     argsRaw,
-			Preview:       preview,
-			PreparedState: preparedState,
-			RuleID:        dec.RuleID,
+			// The hash-chained audit log can't be scrubbed later: it keeps the arguments
+			// masked, as every other audit writer does.
+			ArgumentsMasked: maskedArgs,
+			Preview:         preview,
+			PreparedState:   preparedState,
+			RuleID:          dec.RuleID,
 		})
 		if err != nil {
 			return ToolCallResponse{Status: "error", Reason: err.Error()}, nil
@@ -1216,6 +1222,10 @@ func (e *Engine) DecideApproval(ctx context.Context, req DecideApprovalRequest) 
 		actor = "local-user"
 	}
 
+	// Once decided, the decision and the approved action finish even if the page or
+	// terminal that asked goes away: a cancelled request must not leave the change made
+	// and its approval RUNNING with the result lost.
+	ctx = context.WithoutCancel(ctx)
 	decided, err := e.approvals.Decide(ctx, approval.DecideRequest{
 		ID:           ap.ID,
 		Action:       action,
@@ -1275,7 +1285,7 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 			ApprovalID:    ap.ID,
 			MaskMode:      mask.SecretsOnly,
 		})
-		failed, _ := e.approvals.Fail(ctx, ap.ID, ap.Version, errMsg, false)
+		failed := e.failApproval(ctx, ap, errMsg)
 		e.notifyApproval(ap.ID, ap.Handle)
 		return failed, nil
 	}
@@ -1314,7 +1324,7 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 			ApprovalID:     ap.ID,
 			MaskMode:       mask.SecretsOnly,
 		})
-		failed, _ := e.approvals.Fail(ctx, ap.ID, ap.Version, err.Error(), false)
+		failed := e.failApproval(ctx, ap, err.Error())
 		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 		e.notifyApproval(ap.ID, ap.Handle)
 		return failed, nil
@@ -1333,7 +1343,7 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 			ApprovalID:     ap.ID,
 			MaskMode:       mask.SecretsOnly,
 		})
-		failed, _ := e.approvals.Fail(ctx, ap.ID, ap.Version, argErr.Error(), false)
+		failed := e.failApproval(ctx, ap, argErr.Error())
 		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 		e.notifyApproval(ap.ID, ap.Handle)
 		return failed, nil
@@ -1381,7 +1391,7 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 			ApprovalID:     ap.ID,
 			MaskMode:       verified.Decision.Mask,
 		})
-		failed, _ := e.approvals.Fail(ctx, ap.ID, ap.Version, execErr.Error(), false)
+		failed := e.failApproval(ctx, ap, execErr.Error())
 		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 		e.notifyApproval(ap.ID, ap.Handle)
 		return failed, nil
@@ -1413,7 +1423,7 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 
 func (e *Engine) executeApprovedChangeRequest(ctx context.Context, ap store.Approval, actor string) (store.Approval, error) {
 	if _, err := e.approvals.VerifyBeforeExecute(ctx, ap.ID, approval.VerifyOptions{}); err != nil {
-		failed, _ := e.approvals.Fail(ctx, ap.ID, ap.Version, err.Error(), false)
+		failed := e.failApproval(ctx, ap, err.Error())
 		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 		e.notifyApproval(ap.ID, ap.Handle)
 		return failed, nil
@@ -1425,7 +1435,7 @@ func (e *Engine) executeApprovedChangeRequest(ctx context.Context, ap store.Appr
 		ChangeRequest map[string]any `json:"changeRequest"`
 	}
 	if err := json.Unmarshal(ap.CallJSON, &call); err != nil || call.ChangeRequest == nil {
-		failed, _ := e.approvals.Fail(ctx, ap.ID, ap.Version, "invalid change request payload", false)
+		failed := e.failApproval(ctx, ap, "invalid change request payload")
 		e.notifyApproval(ap.ID, ap.Handle)
 		return failed, nil
 	}
@@ -1477,7 +1487,7 @@ func (e *Engine) executeApprovedChangeRequest(ctx context.Context, ap store.Appr
 	}
 
 	if applyErr != nil {
-		failed, _ := e.approvals.Fail(ctx, ap.ID, ap.Version, applyErr.Error(), false)
+		failed := e.failApproval(ctx, ap, applyErr.Error())
 		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 		e.notifyApproval(ap.ID, ap.Handle)
 		return failed, nil
@@ -1906,6 +1916,20 @@ func (e *Engine) applyPolicyChange(ctx context.Context, ap store.Approval, cr ma
 
 // ── Internal Execution & Classification Helpers ─────────────────────────────────────────────────
 
+// failApproval records that an approved action failed. The text reaches the model through
+// approval_status and the card, and errors of drivers and external servers can echo
+// credentials, so it is masked first.
+func (e *Engine) failApproval(ctx context.Context, ap store.Approval, text string) store.Approval {
+	failed, _ := e.approvals.Fail(ctx, ap.ID, ap.Version, e.maskedErrorText(text), false)
+	return failed
+}
+
+// maskedErrorText masks an error text for the model: secrets GRAI holds, secret patterns
+// and secret-looking runs.
+func (e *Engine) maskedErrorText(text string) string {
+	return e.masker.Text(text, nil, mask.SecretsOnly).Text
+}
+
 func (e *Engine) checkExtMCPRugPull(ctx context.Context, ep store.Endpoint, conn store.Connection, tp *store.ToolPair, clientLabel string) (ToolCallResponse, bool) {
 	// The generic wrappers must not give the model access to hidden app actions.
 	if snap, ok := reviewedTool(*tp); !ok || !snap.UI.ModelVisible() {
@@ -1914,15 +1938,15 @@ func (e *Engine) checkExtMCPRugPull(ctx context.Context, ep store.Endpoint, conn
 	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
 	cfg, err := parseExtMCPConfig(conn.Name, conn.ConfigJSON, fields)
 	if err != nil {
-		return ToolCallResponse{Status: "error", Reason: err.Error()}, true
+		return ToolCallResponse{Status: "error", Reason: e.maskedErrorText(err.Error())}, true
 	}
 	cl, err := e.extmcp.GetOrConnect(ctx, conn.ID, fmt.Sprintf("v%d", conn.ConfigVersion), cfg, e.extMCPSecretResolver(conn.ID))
 	if err != nil {
-		return ToolCallResponse{Status: "error", Reason: err.Error()}, true
+		return ToolCallResponse{Status: "error", Reason: e.maskedErrorText(err.Error())}, true
 	}
 	check, err := cl.VerifyBeforeCall(ctx, tp.ToolName, *tp)
 	if err != nil {
-		return ToolCallResponse{Status: "error", Reason: err.Error()}, true
+		return ToolCallResponse{Status: "error", Reason: e.maskedErrorText(err.Error())}, true
 	}
 	if check.Allowed {
 		return ToolCallResponse{}, false

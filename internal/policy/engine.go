@@ -26,15 +26,13 @@ const (
 
 // Decision is the complete policy verdict for one call.
 type Decision struct {
-	Outcome      Outcome
-	RuleID       string
-	Reason       string
-	Hint         string
-	View         gpp.PolicyView
-	Limits       gpp.Limits
-	RatePerToken int
-	RatePerTool  int
-	Mask         mask.MaskPolicy
+	Outcome Outcome
+	RuleID  string
+	Reason  string
+	Hint    string
+	View    gpp.PolicyView
+	Limits  gpp.Limits
+	Mask    mask.MaskPolicy
 }
 
 // PairView describes one tool × connection pair on an endpoint as seen by PolicyEngine.
@@ -98,8 +96,6 @@ func DefaultSchemas() *SchemaRegistry {
 				"fields":  {Stricter: "union", Default: []any{}},
 			}},
 			"limits": {Keys: map[string]KeySpec{
-				"rateLimitPerToken":  {Stricter: "min", Default: 120, Defaults: map[gpp.Env]any{gpp.EnvProd: 60}},
-				"rateLimitPerTool":   {Stricter: "min", Default: 30, Defaults: map[gpp.Env]any{gpp.EnvProd: 20}},
 				"maxResponseKb":      {Stricter: "min", Default: 512, Defaults: map[gpp.Env]any{gpp.EnvProd: 256}},
 				"toolTimeoutSeconds": {Stricter: "min", Default: 30, Defaults: map[gpp.Env]any{gpp.EnvProd: 5}},
 				"logLines":           {Stricter: "min", Default: 1000, Defaults: map[gpp.Env]any{gpp.EnvProd: 200}},
@@ -279,8 +275,6 @@ func (e *Engine) Decide(pair PairView, cfg *gpp.ConnectionConfig, cls *gpp.Class
 	view := e.viewFrom(pair, sections)
 	maskPol := mask.PolicyFromSection(subMap(sections, "masking"), mask.DefaultPolicy(pair.ConnectionEnv))
 	env := pair.ConnectionEnv
-	perToken := RatePerToken(sections, env)
-	perTool := RatePerTool(sections, env)
 	limits := *view.Limits
 
 	// Step 0: Policy integrity check (connection env, plus explicit endpoint env if scoped).
@@ -292,7 +286,7 @@ func (e *Engine) Decide(pair PairView, cfg *gpp.ConnectionConfig, cls *gpp.Class
 		if checkEnv != "" && !e.source.Verified(checkEnv) {
 			return Decision{
 				Outcome: OutcomeDeny, RuleID: IntegrityRule, Reason: IntegrityReason(checkEnv),
-				View: view, Limits: limits, RatePerToken: perToken, RatePerTool: perTool, Mask: maskPol,
+				View: view, Limits: limits, Mask: maskPol,
 			}
 		}
 	}
@@ -303,7 +297,7 @@ func (e *Engine) Decide(pair PairView, cfg *gpp.ConnectionConfig, cls *gpp.Class
 	if mode == gpp.ModeOff {
 		return Decision{
 			Outcome: OutcomeUnknownTool, Reason: "Unknown tool " + pair.Tool.Name,
-			View: view, Limits: limits, RatePerToken: perToken, RatePerTool: perTool, Mask: maskPol,
+			View: view, Limits: limits, Mask: maskPol,
 		}
 	}
 
@@ -312,7 +306,7 @@ func (e *Engine) Decide(pair PairView, cfg *gpp.ConnectionConfig, cls *gpp.Class
 		return Decision{
 			Outcome: OutcomeDeny, RuleID: "core.classify-error",
 			Reason: "The call couldn't be classified, so it was not run.",
-			View: view, Limits: limits, RatePerToken: perToken, RatePerTool: perTool, Mask: maskPol,
+			View: view, Limits: limits, Mask: maskPol,
 		}
 	}
 
@@ -324,7 +318,7 @@ func (e *Engine) Decide(pair PairView, cfg *gpp.ConnectionConfig, cls *gpp.Class
 		}
 		return Decision{
 			Outcome: OutcomeDeny, RuleID: rule, Reason: cls.Reason, Hint: cls.Hint,
-			View: view, Limits: limits, RatePerToken: perToken, RatePerTool: perTool, Mask: maskPol,
+			View: view, Limits: limits, Mask: maskPol,
 		}
 	}
 
@@ -336,7 +330,7 @@ func (e *Engine) Decide(pair PairView, cfg *gpp.ConnectionConfig, cls *gpp.Class
 		return Decision{
 			Outcome: OutcomeDeny, RuleID: "core.prod-isolation",
 			Reason: "Prod connections are used only through prod endpoints.",
-			View: view, Limits: limits, RatePerToken: perToken, RatePerTool: perTool, Mask: maskPol,
+			View: view, Limits: limits, Mask: maskPol,
 		}
 	}
 
@@ -351,7 +345,7 @@ func (e *Engine) Decide(pair PairView, cfg *gpp.ConnectionConfig, cls *gpp.Class
 		return Decision{
 			Outcome: OutcomeDeny, RuleID: string(ruleEnv) + ".endpoint.read-only",
 			Reason: pair.EndpointSlug + " is read only: it doesn't allow Bypass or anything that changes data.",
-			View: view, Limits: limits, RatePerToken: perToken, RatePerTool: perTool, Mask: maskPol,
+			View: view, Limits: limits, Mask: maskPol,
 		}
 	}
 
@@ -360,7 +354,7 @@ func (e *Engine) Decide(pair PairView, cfg *gpp.ConnectionConfig, cls *gpp.Class
 		return Decision{
 			Outcome: OutcomeApproval, RuleID: view.Rule("human-approval"),
 			Reason: "A person must approve this action on " + pair.ConnectionName + ".",
-			View: view, Limits: limits, RatePerToken: perToken, RatePerTool: perTool, Mask: maskPol,
+			View: view, Limits: limits, Mask: maskPol,
 		}
 	}
 
@@ -369,7 +363,7 @@ func (e *Engine) Decide(pair PairView, cfg *gpp.ConnectionConfig, cls *gpp.Class
 		return Decision{
 			Outcome: OutcomeAllow, RuleID: "core.bypass",
 			Reason: "Bypass is enabled for this tool on " + pair.EndpointSlug,
-			View: view, Limits: limits, RatePerToken: perToken, RatePerTool: perTool, Mask: maskPol,
+			View: view, Limits: limits, Mask: maskPol,
 		}
 	}
 
@@ -381,7 +375,7 @@ func (e *Engine) Decide(pair PairView, cfg *gpp.ConnectionConfig, cls *gpp.Class
 		}
 		return Decision{
 			Outcome: OutcomeApproval, RuleID: view.Rule("write-approval"), Reason: reason,
-			View: view, Limits: limits, RatePerToken: perToken, RatePerTool: perTool, Mask: maskPol,
+			View: view, Limits: limits, Mask: maskPol,
 		}
 	}
 
@@ -390,14 +384,14 @@ func (e *Engine) Decide(pair PairView, cfg *gpp.ConnectionConfig, cls *gpp.Class
 		return Decision{
 			Outcome: OutcomeApproval, RuleID: view.Rule("approval-mode"),
 			Reason: "The tool is set to Approval on " + pair.EndpointSlug,
-			View: view, Limits: limits, RatePerToken: perToken, RatePerTool: perTool, Mask: maskPol,
+			View: view, Limits: limits, Mask: maskPol,
 		}
 	}
 
 	// Step 10: READ on READ_ONLY -> ALLOW
 	return Decision{
 		Outcome: OutcomeAllow,
-		View: view, Limits: limits, RatePerToken: perToken, RatePerTool: perTool, Mask: maskPol,
+		View: view, Limits: limits, Mask: maskPol,
 	}
 }
 

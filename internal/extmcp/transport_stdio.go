@@ -30,8 +30,11 @@ type stdioTransport struct {
 	stdin  io.WriteCloser
 	stdout io.ReadCloser
 
-	writeMu sync.Mutex
-	nextID  atomic.Int64
+	// writeSem lets one frame be written at a time; a writer waits for it no longer than
+	// its context allows.
+	writeSem  chan struct{}
+	answering atomic.Int32 // replies to server requests on their way
+	nextID    atomic.Int64
 
 	mu         sync.Mutex
 	pending    map[int64]chan stdioOutcome
@@ -84,6 +87,7 @@ func startStdioTransport(ctx context.Context, cfg Config, secrets SecretResolver
 		stdin:      stdin,
 		stdout:     stdout,
 		pending:    make(map[int64]chan stdioOutcome),
+		writeSem:   make(chan struct{}, 1),
 		doneCh:     make(chan struct{}),
 		waitDoneCh: make(chan struct{}),
 	}
@@ -166,6 +170,12 @@ func buildSubprocessEnv(ctx context.Context, cfg Config, secrets SecretResolver)
 
 func (t *stdioTransport) SetProtocolVersion(string) {}
 
+func (t *stdioTransport) Alive() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return !t.closed
+}
+
 func (t *stdioTransport) Request(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	id := t.nextID.Add(1)
 	ch := make(chan stdioOutcome, 1)
@@ -198,7 +208,7 @@ func (t *stdioTransport) Request(ctx context.Context, method string, params any)
 		Method:  method,
 		Params:  rawParams,
 	}
-	if err := t.writeMessage(msg); err != nil {
+	if err := t.writeMessage(ctx, msg); err != nil {
 		t.removePending(id)
 		return nil, err
 	}
@@ -208,15 +218,17 @@ func (t *stdioTransport) Request(ctx context.Context, method string, params any)
 		return out.result, out.err
 	case <-ctx.Done():
 		t.removePending(id)
-		_ = t.Notify(context.Background(), "notifications/cancelled", map[string]any{
-			"requestId": id,
-			"reason":    ctx.Err().Error(),
-		})
+		reason := ctx.Err().Error()
+		go func() {
+			nctx, cancel := context.WithTimeout(context.Background(), answerWriteTimeout)
+			defer cancel()
+			_ = t.Notify(nctx, "notifications/cancelled", map[string]any{"requestId": id, "reason": reason})
+		}()
 		return nil, ctx.Err()
 	}
 }
 
-func (t *stdioTransport) Notify(_ context.Context, method string, params any) error {
+func (t *stdioTransport) Notify(ctx context.Context, method string, params any) error {
 	var rawParams json.RawMessage
 	if params != nil {
 		b, err := json.Marshal(params)
@@ -225,14 +237,45 @@ func (t *stdioTransport) Notify(_ context.Context, method string, params any) er
 		}
 		rawParams = b
 	}
-	return t.writeMessage(rpcMessage{
+	return t.writeMessage(ctx, rpcMessage{
 		JSONRPC: "2.0",
 		Method:  method,
 		Params:  rawParams,
 	})
 }
 
-func (t *stdioTransport) writeMessage(msg rpcMessage) error {
+const (
+	// maxPendingAnswers replies to server requests may wait to be written at a time; a
+	// server that sends more while it doesn't read its input gets no more replies.
+	maxPendingAnswers = 16
+	// answerWriteTimeout bounds writing a reply or a cancellation notice.
+	answerWriteTimeout = 5 * time.Second
+)
+
+// answer sends a reply to a server request without holding up the read loop.
+func (t *stdioTransport) answer(msg any) {
+	for {
+		n := t.answering.Load()
+		if n >= maxPendingAnswers {
+			return
+		}
+		if t.answering.CompareAndSwap(n, n+1) {
+			break
+		}
+	}
+	go func() {
+		defer t.answering.Add(-1)
+		ctx, cancel := context.WithTimeout(context.Background(), answerWriteTimeout)
+		defer cancel()
+		_ = t.writeMessage(ctx, msg)
+	}()
+}
+
+// writeMessage writes one frame, waiting no longer than ctx allows. A frame that can't be
+// written in that time means the server stopped reading its input: the transport ends, so
+// the stuck write and every waiting call return, and the next request starts the server
+// again.
+func (t *stdioTransport) writeMessage(ctx context.Context, msg any) error {
 	frame, err := json.Marshal(msg)
 	if err != nil {
 		return err
@@ -242,19 +285,34 @@ func (t *stdioTransport) writeMessage(msg rpcMessage) error {
 	}
 	frame = append(frame, '\n')
 
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-
+	select {
+	case t.writeSem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	t.mu.Lock()
 	closed := t.closed
 	t.mu.Unlock()
 	if closed {
+		<-t.writeSem
 		return ErrTransportClosed
 	}
-	if _, err := t.stdin.Write(frame); err != nil {
-		return fmt.Errorf("%w: %v", ErrTransportClosed, err)
+	written := make(chan error, 1)
+	go func() {
+		_, err := t.stdin.Write(frame)
+		<-t.writeSem
+		written <- err
+	}()
+	select {
+	case err := <-written:
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrTransportClosed, err)
+		}
+		return nil
+	case <-ctx.Done():
+		go func() { _ = t.Close() }()
+		return fmt.Errorf("%w: the server stopped reading its input", ErrTransportClosed)
 	}
-	return nil
 }
 
 func (t *stdioTransport) readLoop() {
@@ -298,17 +356,27 @@ func (t *stdioTransport) dispatchLine(line []byte) {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return
 	}
-	var msg rpcMessage
-	if err := json.Unmarshal(trimmed, &msg); err != nil {
+	// A request from the server (its id may be a string) is answered at once: a ping
+	// with an empty result, anything else (roots, sampling, elicitation: GRAI offers
+	// none) with an error, so the server never waits for an answer that won't come.
+	var req struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+	}
+	if json.Unmarshal(trimmed, &req) == nil && req.Method != "" {
+		if id := bytes.TrimSpace(req.ID); len(id) > 0 && string(id) != "null" {
+			answer := map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(id)}
+			if req.Method == "ping" {
+				answer["result"] = json.RawMessage(`{}`)
+			} else {
+				answer["error"] = RPCError{Code: -32601, Message: "Method not found: GRAI does not offer " + truncateSnippet(req.Method, 80)}
+			}
+			t.answer(answer)
+		}
 		return
 	}
-	// Handle server-initiated ping requests cleanly.
-	if msg.Method == "ping" && msg.ID != nil {
-		_ = t.writeMessage(rpcMessage{
-			JSONRPC: "2.0",
-			ID:      msg.ID,
-			Result:  json.RawMessage(`{}`),
-		})
+	var msg rpcMessage
+	if err := json.Unmarshal(trimmed, &msg); err != nil {
 		return
 	}
 	if msg.ID != nil && msg.Method == "" {

@@ -11,7 +11,7 @@ import (
 	"github.com/gaterook/grai/internal/gpp"
 )
 
-func TestAll18SecretRules(t *testing.T) {
+func TestAllSecretRules(t *testing.T) {
 	m := NewMasker(NewSecretFingerprints())
 	cases := []struct {
 		rule  string
@@ -33,6 +33,15 @@ func TestAll18SecretRules(t *testing.T) {
 		{"bearer-token", "Authorization: Bearer abcdefghij0123456789KLMNOP", "Authorization: Bearer ‹masked›"},
 		{"basic-auth", "Authorization: Basic dXNlcjpwYXNzd29yZA==", "Authorization: Basic ‹masked›"},
 		{"url-credentials", "dsn postgres://app:s3cr3t-pw@db.dev.internal:5432/app", "dsn postgres://app:‹masked›@db.dev.internal:5432/app"},
+		{"url-credentials", "dsn postgres://app:pa/ss?w#1@db:5432/app", "dsn postgres://app:‹masked›@db:5432/app"},
+		{"pem-private-key", "key\n-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nlQOYBGXk2pQBCAC7\n=Ab3x\n-----END PGP PRIVATE KEY BLOCK-----\ndone", "key\n‹masked›\ndone"},
+		{"gitlab", "pushed with gl" + "pat-AbCdEfGhIjKlMnOpQrSt12 today", "pushed with ‹masked› today"},
+		{"gitlab", "runner gl" + "rt-0123456789abcdefABCDEF_x registered", "runner ‹masked› registered"},
+		{"key-shaped-value", "LICENSE_KEY=3f2504e0-4f89-11d3-9a0c-0305e82c3301 ok", "LICENSE_KEY=‹masked› ok"},
+		{"key-shaped-value", `{"hmacKey": "` + strings.Repeat("9f86d081", 8) + `"}`, `{"hmacKey": "‹masked›"}`},
+		{"key-shaped-value", "X-License-Key: 0123456789abcdef0123456789abcdef", "X-License-Key: ‹masked›"},
+		{"key-shaped-value", `stripeApiKey: "3f2504e0-4f89-11d3-9a0c-0305e82c3301"`, `stripeApiKey: "‹masked›"`},
+		{"gitlab", "routable gl" + "pat-AbCdEfGhIjKlMnOpQrSt12.01.1a2b3c4d5. Done", "routable ‹masked›. Done"},
 		{"kv-password", "login failed password=hunter22 user=bob", "login failed password=‹masked› user=bob"},
 		{"kv-password", `DB_PASSWORD: "S3cret!"`, `DB_PASSWORD: "‹masked›"`},
 		{"kv-password", "PGPASSWORD=hunter2-prod-db psql -h db", "PGPASSWORD=‹masked› psql -h db"},
@@ -81,6 +90,19 @@ func TestOrdinaryDataUntouched(t *testing.T) {
 		"sshpass -P assword: -f pwfile ssh app@host",
 		"<secret hidden=\"true\"/> has no value",
 		"<token>ab</token> is two chars",
+		"http://localhost:3000/api?redirect=user@example.com",
+		"https://cdn.example.com:443/npm/pkg@1.2.3/dist",
+		"https://[::1]:8080/x@y",
+		"partition_key: 3f2504e0-4f89-11d3-9a0c-0305e82c3301",
+		"public_key = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		"image: repo@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		"glpat-short",
+		"grootkey: 3f2504e0-4f89-11d3-9a0c-0305e82c3301",
+		// account_key is a common surrogate key name in warehouses: its UUIDs and hashes are ids.
+		"account_key = 9e107d9d372bb6826bd81d3542a419d6",
+		// Cache and object keys are often hashes or UUIDs: a bare "key" is not a secret's name.
+		`{"key": "9e107d9d372bb6826bd81d3542a419d6", "Key": "3f2504e0-4f89-11d3-9a0c-0305e82c3301"}`,
+		"cache_key=9e107d9d372bb6826bd81d3542a419d6",
 	}
 	for _, s := range clean {
 		res := m.Text(s, NewTaint(), SecretsOnly)
@@ -286,5 +308,36 @@ func TestKnownSecretsMasksOnlyHeldSecrets(t *testing.T) {
 	taint.Add("call-only-secret")
 	if got := m.KnownSecrets("token call-only-secret here", taint).Text; got != "token ‹masked› here" {
 		t.Fatalf("taint not masked: %q", got)
+	}
+}
+
+// V-06: a binary block that decodes to a secret is withheld even when GRAI does not hold
+// the secret; ordinary binary data passes.
+func TestBinaryBlocksThatAreSecretsAreWithheld(t *testing.T) {
+	m := NewMasker(NewSecretFingerprints())
+	key := base64.StdEncoding.EncodeToString([]byte("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\n-----END OPENSSH PRIVATE KEY-----\n"))
+	png := base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01"))
+	unpadded := base64.RawStdEncoding.EncodeToString([]byte("token: glpat-AbCdEfGhIjKlMnOpQrSt12"))
+	urlSafe := base64.URLEncoding.EncodeToString([]byte("\xfb\xff\xfe-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE\n"))
+	if !strings.ContainsAny(urlSafe, "-_") {
+		t.Fatal("the URL-safe sample needs - or _")
+	}
+	res := gpp.ToolResult{Content: []gpp.Content{
+		gpp.ImageContent(key, "image/png"),
+		gpp.ImageContent(png, "image/png"),
+		gpp.ImageContent(unpadded, "image/png"),
+		gpp.ImageContent(urlSafe, "image/png"),
+	}}
+	mr := m.Result(res, NewTaint(), SecretsOnly)
+	for _, i := range []int{0, 2, 3} {
+		if c := mr.Result.Content[i]; c.Data != nil || c.Text == nil || !strings.Contains(*c.Text, "withheld by GateRook") {
+			t.Fatalf("block %d not withheld: %+v", i, c)
+		}
+	}
+	if c := mr.Result.Content[1]; c.Data == nil || *c.Data != png {
+		t.Fatalf("an ordinary image was changed: %+v", c)
+	}
+	if mr.Outcome.ByRule["pem-private-key"] == 0 || mr.Outcome.ByRule["gitlab"] == 0 {
+		t.Fatalf("rules not counted: %v", mr.Outcome.ByRule)
 	}
 }

@@ -16,6 +16,9 @@ type secretRegexRule struct {
 	beforeCheck func(b byte) bool // returns true if byte before match is forbidden
 	afterCheck  func(b byte) bool // returns true if byte after match is forbidden
 	literals    []string          // fast lowercase ASCII prefilter
+	// skip, when set, rejects a match the expression alone can't tell apart: m holds the
+	// submatch indexes into text.
+	skip func(text string, m []int) bool
 }
 
 func isUpperAlnum(b byte) bool {
@@ -51,9 +54,9 @@ func isBase64StdChar(b byte) bool {
 var regexSecretRules = []secretRegexRule{
 	{
 		id:       "pem-private-key",
-		re:       regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]{0,30}PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]{0,30}PRIVATE KEY-----|\z)`),
+		re:       regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]{0,30}PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z0-9 ]{0,30}PRIVATE KEY(?: BLOCK)?-----|\z)`),
 		group:    0,
-		literals: []string{"private key-----"},
+		literals: []string{"private key-----", "private key block-----"},
 	},
 	{
 		id:          "aws-access-key-id",
@@ -90,6 +93,23 @@ var regexSecretRules = []secretRegexRule{
 		group:       0,
 		beforeCheck: isWordASCII,
 		literals:    []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"},
+	},
+	{
+		id:          "gitlab",
+		re:          regexp.MustCompile(`gl(?:pat|oas|dt|rt|cbt|ptt|ft|imt|agent|soat|ffct)-[0-9A-Za-z_-]{20,}(?:\.[0-9A-Za-z_-]{1,64}){0,4}`),
+		group:       0,
+		beforeCheck: isWordASCII,
+		literals:    []string{"glpat-", "gloas-", "gldt-", "glrt-", "glcbt-", "glptt-", "glft-", "glimt-", "glagent-", "glsoat-", "glffct-"},
+	},
+	{
+		// A UUID or a long hex value under a key-like name: API, license and signing keys
+		// often have these shapes. A bare UUID or hash stays: they are ordinary IDs.
+		id:         "key-shaped-value",
+		re:         regexp.MustCompile(`(?i)((?:x-)?(?:api|access|secret|private|licen[cs]e|master|encryption|signing|hmac|client|auth|app|service|admin|sdk|integration|webhook|deploy|root|server)[_.-]?key)["']?\s*[:=]\s*["']?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32,128})`),
+		group:      2,
+		afterCheck: isAlnumASCII,
+		literals:   []string{"key"},
+		skip:       inWord,
 	},
 	{
 		id:          "slack",
@@ -143,10 +163,13 @@ var regexSecretRules = []secretRegexRule{
 		literals:    []string{"basic"},
 	},
 	{
+		// The password may hold "/", "?" or "#" written as is; a port and path before an "@"
+		// further on ("host:8080/a?b=c@d") is not a password.
 		id:       "url-credentials",
-		re:       regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]{1,30}://[^\s/:@?#'"]{1,256}:)([^\s/@?#'"]{1,256})(@)`),
+		re:       regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]{1,30}://[^\s/:@?#'"]{1,256}:)([^\s@'"]{1,256})(@)`),
 		group:    2,
 		literals: []string{"://"},
+		skip:     looksLikePortAndPath,
 	},
 	{
 		id:          "sql-password",
@@ -157,15 +180,45 @@ var regexSecretRules = []secretRegexRule{
 	},
 }
 
-// RuleIDs lists all 18 secret rule identifiers in canonical order.
-var RuleIDs = []string{
-	"pem-private-key", "aws-access-key-id", "aws-secret-key", "jwt", "gateway-token",
-	"github", "slack", "google-api-key", "gcp-oauth", "vault-token", "stripe",
-	"bearer-token", "basic-auth", "url-credentials", "kv-password", "xml-password",
-	"cli-password", "sql-password",
+// inWord reports whether a key name match starts inside a word ("snapkey"), except at a
+// camelCase boundary ("stripeApiKey").
+func inWord(text string, m []int) bool {
+	start := m[2]
+	if start == 0 || !isAlnumASCII(text[start-1]) {
+		return false
+	}
+	prev, first := text[start-1], text[start]
+	return !(prev >= 'a' && prev <= 'z' || prev >= '0' && prev <= '9') || !(first >= 'A' && first <= 'Z')
 }
 
-// ApplySecretRules runs all 18 secret rules over text and replaces every matched secret span
+// looksLikePortAndPath reports whether a url-credentials match is a host, a port and a path
+// rather than a user and a password: what precedes the first "/", "?" or "#" is a port.
+func looksLikePortAndPath(text string, m []int) bool {
+	if strings.Contains(text[m[2]:m[3]], "://[") {
+		return true // an IPv6 address, not a user name
+	}
+	password := text[m[4]:m[5]]
+	cut := strings.IndexAny(password, "/?#")
+	if cut < 0 {
+		return false
+	}
+	for i := 0; i < cut; i++ {
+		if password[i] < '0' || password[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// RuleIDs lists all 20 secret rule identifiers in canonical order.
+var RuleIDs = []string{
+	"pem-private-key", "aws-access-key-id", "aws-secret-key", "jwt", "gateway-token",
+	"github", "gitlab", "key-shaped-value", "slack", "google-api-key", "gcp-oauth",
+	"vault-token", "stripe", "bearer-token", "basic-auth", "url-credentials", "kv-password",
+	"xml-password", "cli-password", "sql-password",
+}
+
+// ApplySecretRules runs all 20 secret rules over text and replaces every matched secret span
 // (merging overlapping spans) with maskStr.
 func ApplySecretRules(text, maskStr string, counter *Counter) string {
 	if len(text) < 8 {
@@ -189,6 +242,9 @@ func ApplySecretRules(text, maskStr string, counter *Counter) string {
 				continue
 			}
 			if rule.afterCheck != nil && gEnd < len(text) && rule.afterCheck(text[gEnd]) {
+				continue
+			}
+			if rule.skip != nil && rule.skip(text, m) {
 				continue
 			}
 			if strings.HasPrefix(text[gStart:], maskStr) {

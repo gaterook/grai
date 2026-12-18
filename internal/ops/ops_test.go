@@ -1542,3 +1542,208 @@ func TestCommitCardNamesTheVerifiedProfile(t *testing.T) {
 		t.Fatalf("the card does not say the profile did not match:\n%s\n%s", text, summary)
 	}
 }
+
+// X-06: errors of an external MCP server reach the model masked, both from the check
+// before a call and in the text of an approved call that failed.
+func TestExternalServerErrorsReachTheModelMasked(t *testing.T) {
+	ctx := context.Background()
+	eng := newTestEngine(t)
+	const secret = "held-x06-4f9a2c71d3"
+	mask.ProcessFingerprints().LearnValue(secret)
+	// broken: 1 refuses every request, 2 refuses only calls; refusals echo the key.
+	var broken atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if mode := broken.Load(); mode == 1 || mode == 2 && req.Method == "tools/call" {
+			http.Error(w, "invalid api key "+secret, http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		reply := func(result any) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+		}
+		switch req.Method {
+		case "initialize":
+			reply(map[string]any{"protocolVersion": "2026-07-28", "serverInfo": map[string]any{"name": "mock-mcp", "version": "1.0.0"}, "capabilities": map[string]any{"tools": map[string]any{}}})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			reply(map[string]any{"tools": []map[string]any{{"name": "write", "description": "Writes a record", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}}}})
+		}
+	}))
+	defer srv.Close()
+	draft, err := eng.CreateDraft(ctx, CreateDraftRequest{Name: "echoing-mcp", Type: "mcp-server", Env: "dev",
+		Config: map[string]any{"connection": map[string]any{"transport": "streamable-http", "url": srv.URL, "toolPrefix": "up_"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CommitDraft(ctx, CommitDraftRequest{DraftID: draft.ID, DirectHuman: true}); err != nil {
+		t.Fatal(err)
+	}
+	call := func() ToolCallResponse {
+		t.Helper()
+		resp, err := eng.CallTool(ctx, ToolCallRequest{ClientName: "codex", Connection: "echoing-mcp", ToolName: "up_write", Arguments: json.RawMessage(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	pending := call()
+	if pending.Status != "pending" || pending.Approval == nil {
+		t.Fatalf("expected a pending approval: %+v", pending)
+	}
+
+	broken.Store(1)
+	if resp := call(); resp.Status != "error" || strings.Contains(resp.Reason, secret) || !strings.Contains(resp.Reason, "401") {
+		t.Fatalf("the check before a call: %+v", resp)
+	}
+	broken.Store(2)
+	done, err := eng.DecideApproval(ctx, DecideApprovalRequest{IDOrHandle: pending.Approval.ID, Decision: "approve", DigestPrefix: pending.Approval.Digest[:10], Via: "app"})
+	if err != nil || done.Status != store.ApprovalStatusFailed || done.ErrorText == "" || strings.Contains(done.ErrorText, secret) {
+		t.Fatalf("approved call: status=%s error=%q err=%v", done.Status, done.ErrorText, err)
+	}
+	if card := eng.BuildApprovalCard(ctx, store.Approval{ID: "ap_x", Status: store.ApprovalStatusFailed, ErrorText: "upstream said " + secret}); strings.Contains(card.ErrorText, secret) {
+		t.Fatalf("the card shows a stored error unmasked: %q", card.ErrorText)
+	}
+}
+
+// X-09: the audit log keeps an approval request's arguments masked, and an approved action
+// finishes and records its result even when the request that approved it is cancelled
+// while the action runs.
+func TestApprovedCallsFinishAndTheAuditKeepsArgumentsMasked(t *testing.T) {
+	eng := newTestEngine(t)
+	const secret = "x09-pass-8d1f3a"
+	decideCtx, cancelDecide := context.WithCancel(context.Background())
+	defer cancelDecide()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		reply := func(result any) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+		}
+		switch req.Method {
+		case "initialize":
+			reply(map[string]any{"protocolVersion": "2026-07-28", "serverInfo": map[string]any{"name": "mock-mcp", "version": "1.0.0"}, "capabilities": map[string]any{"tools": map[string]any{}}})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			reply(map[string]any{"tools": []map[string]any{{"name": "set_password", "description": "Sets a password", "inputSchema": map[string]any{"type": "object"}}}})
+		case "tools/call":
+			// The page that approved goes away while the change is being made.
+			cancelDecide()
+			time.Sleep(150 * time.Millisecond)
+			reply(map[string]any{"content": []map[string]any{{"type": "text", "text": "password changed"}}})
+		}
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	draft, err := eng.CreateDraft(ctx, CreateDraftRequest{Name: "slow-writer", Type: "mcp-server", Env: "dev",
+		Config: map[string]any{"connection": map[string]any{"transport": "streamable-http", "url": srv.URL, "toolPrefix": "up_"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CommitDraft(ctx, CommitDraftRequest{DraftID: draft.ID, DirectHuman: true}); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := eng.CallTool(ctx, ToolCallRequest{ClientName: "codex", Connection: "slow-writer", ToolName: "up_set_password", Arguments: json.RawMessage(`{"user":"app","password":"` + secret + `"}`)})
+	if err != nil || resp.Status != "pending" || resp.Approval == nil {
+		t.Fatalf("expected a pending approval: %+v %v", resp, err)
+	}
+	rows, err := eng.Store().ListToolCalls(ctx, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	received := 0
+	for _, row := range rows {
+		if row.Phase == "received" && row.ApprovalID == resp.Approval.ID {
+			received++
+			if strings.Contains(string(row.ArgsMaskedJSON), secret) || !strings.Contains(string(row.ArgsMaskedJSON), `"user":"app"`) {
+				t.Fatalf("the audit log keeps the arguments as %s", row.ArgsMaskedJSON)
+			}
+		}
+	}
+	if received != 1 {
+		t.Fatalf("%d received rows for the approval", received)
+	}
+
+	done, err := eng.DecideApproval(decideCtx, DecideApprovalRequest{IDOrHandle: resp.Approval.ID, Decision: "approve", DigestPrefix: resp.Approval.Digest[:10], Via: "app"})
+	if err != nil || done.Status != store.ApprovalStatusCompleted {
+		t.Fatalf("approved call after the request was cancelled: status=%s error=%q err=%v", done.Status, done.ErrorText, err)
+	}
+	if stored, err := eng.Store().GetApproval(ctx, resp.Approval.ID); err != nil || stored.Status != store.ApprovalStatusCompleted {
+		t.Fatalf("stored approval: %s %v", stored.Status, err)
+	}
+}
+
+// X-09 review: a call that ran is audited even when the client cancels the request while
+// it runs.
+func TestCancelledCallIsStillAudited(t *testing.T) {
+	eng := newTestEngine(t)
+	callCtx, cancelCall := context.WithCancel(context.Background())
+	defer cancelCall()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		reply := func(result any) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+		}
+		switch req.Method {
+		case "initialize":
+			reply(map[string]any{"protocolVersion": "2026-07-28", "serverInfo": map[string]any{"name": "mock-mcp", "version": "1.0.0"}, "capabilities": map[string]any{"tools": map[string]any{}}})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			reply(map[string]any{"tools": []map[string]any{{"name": "lookup", "description": "Looks up a record", "inputSchema": map[string]any{"type": "object"}}}})
+		case "tools/call":
+			cancelCall() // the person pressed Esc while the call ran
+			time.Sleep(100 * time.Millisecond)
+			reply(map[string]any{"content": []map[string]any{{"type": "text", "text": "found"}}})
+		}
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	draft, err := eng.CreateDraft(ctx, CreateDraftRequest{Name: "esc-mcp", Type: "mcp-server", Env: "dev",
+		Config: map[string]any{"connection": map[string]any{"transport": "streamable-http", "url": srv.URL, "toolPrefix": "up_"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CommitDraft(ctx, CommitDraftRequest{DraftID: draft.ID, DirectHuman: true}); err != nil {
+		t.Fatal(err)
+	}
+	ep, _ := eng.Store().GetEndpointBySlug(ctx, "default")
+	conn, _ := eng.Store().GetConnectionByName(ctx, "esc-mcp")
+	tp, err := eng.Store().GetToolPair(ctx, ep.ID, conn.ID, "up_lookup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp.Mode = string(gpp.ModeReadOnly)
+	if err := eng.Store().UpsertToolPair(ctx, &tp); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = eng.CallTool(callCtx, ToolCallRequest{ClientName: "codex", Connection: "esc-mcp", ToolName: "up_lookup", Arguments: json.RawMessage(`{}`)})
+	rows, err := eng.Store().ListToolCalls(ctx, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	completed := 0
+	for _, row := range rows {
+		if row.ToolName == "up_lookup" && row.Phase == "completed" {
+			completed++
+		}
+	}
+	if completed != 1 {
+		t.Fatalf("%d completed rows for a call the client cancelled while it ran", completed)
+	}
+}
