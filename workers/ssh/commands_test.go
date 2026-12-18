@@ -117,6 +117,13 @@ func TestShellOperations(t *testing.T) {
 		if strings.Contains(b, "PRIVATE") || strings.Contains(b, "forbidden") {
 			t.Fatal("mask", name)
 		}
+		switch name {
+		case execTool, runTool, hostTool, unitTool, journalTool, restartTool:
+			var out obj
+			if decode(v.StructuredContent, &out) != nil || fmt.Sprint(out["exitCode"]) != "0" || out["stdout"] != "stdout ***\n" || out["stderr"] != "stderr ***\n" || fmt.Sprint(out["stdoutBytes"]) != "15" || fmt.Sprint(out["stderrBytes"]) != "15" {
+				t.Fatalf("bad shell output for %s: %s", name, b)
+			}
+		}
 		ran[name] = true
 		return b
 	}
@@ -124,6 +131,13 @@ func TestShellOperations(t *testing.T) {
 		run(op, obj{"unit": "app.service"})
 	}
 	run(execTool, obj{"command": "id"})
+	limited := plan(execTool, obj{"command": "id"})
+	limited.Limits = gpp.Limits{MaxOutputBytes: 6, MaxStderrBytes: 3}
+	v, e := d.Execute(ctx, f.session, limited)
+	var clipped obj
+	if e != nil || !v.Truncated || v.TruncatedReason != "output_limit" || decode(v.StructuredContent, &clipped) != nil || clipped["stdout"] != "stdout" || clipped["stderr"] != "std" || fmt.Sprint(clipped["stdoutBytes"]) != "15" {
+		t.Fatalf("output budget: %s %v", v.StructuredContent, e)
+	}
 	if v := run(runTool, obj{"runbook": "echo", "params": obj{"name": "hello world"}}); !strings.Contains(v, "echo 'hello world'") {
 		t.Fatal(v)
 	}
@@ -134,7 +148,9 @@ func TestShellOperations(t *testing.T) {
 	}
 	target := filepath.Join(f.root, "new.txt")
 	run(writeTool, obj{"path": target, "content": "first", "mode": "create", "note": "test"})
-	run(listTool, obj{"path": f.root})
+	if v := run(listTool, obj{"path": f.root}); !strings.Contains(v, `"name":"new.txt"`) {
+		t.Fatal(v)
+	}
 	if v := run(readTool, obj{"path": target}); !strings.Contains(v, "first") {
 		t.Fatal(v)
 	}
@@ -153,8 +169,12 @@ func TestShellOperations(t *testing.T) {
 	if b, _ := os.ReadFile(target); string(b) != "second" {
 		t.Fatal("replace")
 	}
-	run(psTool, obj{})
-	run(inspectTool, obj{"container": "test"})
+	if v := run(psTool, obj{}); !strings.Contains(v, `"name":"test"`) {
+		t.Fatal(v)
+	}
+	if v := run(inspectTool, obj{"container": "test"}); !strings.Contains(v, `"environment":["SECRET"]`) {
+		t.Fatal(v)
+	}
 	if v := run(logsTool, obj{"container": "test"}); !strings.Contains(v, "line ***") {
 		t.Fatal(v)
 	}

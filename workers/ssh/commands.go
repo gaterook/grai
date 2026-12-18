@@ -289,15 +289,17 @@ func (d *shell) execute(ctx context.Context, s worker.Session, p gpp.ExecutePara
 	}
 }
 
+// Keep Buffer unexported and unembedded so io.Copy cannot bypass Write via ReadFrom.
 type capture struct {
-	bytes.Buffer
+	buf          bytes.Buffer
 	limit, total int64
 }
 
+func (c *capture) String() string { return c.buf.String() }
 func (c *capture) Write(b []byte) (int, error) {
 	n := len(b)
 	c.total += int64(n)
-	c.Buffer.Write(b[:min(int64(n), c.limit-int64(c.Len()))])
+	c.buf.Write(b[:min(int64(n), c.limit-int64(c.buf.Len()))])
 	return n, nil
 }
 func (r request) run(ctx context.Context, s worker.Session, x *session) (gpp.ToolResult, error) {
