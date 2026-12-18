@@ -46,6 +46,14 @@ func (a *App) cmdMCP(ctx context.Context, args []string) error {
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
+	// The opt-in belongs to this extension launch, never to the shared daemon.
+	optIn := os.Getenv("GRAI_MCPB_INSTALL_CLI")
+	if optIn != "" {
+		_ = os.Unsetenv("GRAI_MCPB_INSTALL_CLI")
+		if err := a.setupBundleCLI(ctx, *client, optIn); err != nil {
+			fmt.Fprintf(a.Stderr, "grai: optional CLI setup: %v\n", err)
+		}
+	}
 	return daemon.ProxyMCPStdio(ctx, a.HomeDir, a.ExePath, *client, *endpoint, a.Stdin, a.Stdout)
 }
 

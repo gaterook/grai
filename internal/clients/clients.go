@@ -183,18 +183,15 @@ func buildMCPBManifest(targetOS string) ([]byte, error) {
 		return nil, err
 	}
 	doc["version"] = version.Version
-	doc["compatibility"] = map[string]any{
-		"platforms": []string{"darwin", "linux", "win32"},
+	// Preserve the template's user configuration, environment and arguments.
+	server, _ := doc["server"].(map[string]any)
+	config, _ := server["mcp_config"].(map[string]any)
+	if config == nil {
+		return nil, errors.New("clients: missing MCPB server configuration")
 	}
-	binName := binaryFilename(targetOS)
-	doc["server"] = map[string]any{
-		"type":        "binary",
-		"entry_point": "server/" + binName,
-		"mcp_config": map[string]any{
-			"command": "${__dirname}/server/" + binName,
-			"args":    []string{"mcp", "--client", "claude-desktop"},
-		},
-	}
+	entry := "server/" + binaryFilename(targetOS)
+	server["entry_point"] = entry
+	config["command"] = "${__dirname}/" + entry
 	out, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return nil, err

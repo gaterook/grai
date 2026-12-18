@@ -276,6 +276,7 @@ func removeInstallation(root *os.Root, purge bool) error {
 		return err
 	}
 	if purge {
+		files = append(files, "run/mcpb-cli-installed")
 		// A standalone runtime install is not proof that an arbitrary vault
 		// or plugin-data directory in a custom home belongs to GRAI.
 		_, keyErr := root.Lstat("vault/keyring.json")

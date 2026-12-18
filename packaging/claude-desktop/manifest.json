@@ -13,12 +13,24 @@
   "compatibility": {
     "platforms": ["darwin", "linux", "win32"]
   },
+  "user_config": {
+    "install_cli": {
+      "type": "boolean",
+      "title": "Install CLI",
+      "description": "On first launch, install the bundled grai command for your account and add its folder to PATH in your shell profile or Windows user settings. Existing commands are preserved. Open a new terminal to use grai.",
+      "default": true,
+      "required": false
+    }
+  },
   "server": {
     "type": "binary",
     "entry_point": "server/grai",
     "mcp_config": {
       "command": "${__dirname}/server/grai",
-      "args": ["mcp", "--client", "claude-desktop"]
+      "args": ["mcp", "--client", "claude-desktop"],
+      "env": {
+        "GRAI_MCPB_INSTALL_CLI": "${user_config.install_cli}"
+      }
     }
   },
   "tools": [
