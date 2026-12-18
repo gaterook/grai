@@ -154,6 +154,8 @@ Build on the target platform with Go 1.27.5 or later, a C/C++ toolchain for Duck
 bash scripts/build.sh
 ```
 
+On Apple silicon, `GRAI_TARGET_ARCH=amd64 bash scripts/build.sh` builds the Intel macOS release. The script runs the Go build tools under Rosetta 2, so DuckDB is compiled and validated as on an Intel Mac. Other architectures still need a machine of the target platform.
+
 The build creates a CLI archive containing just `grai` or `grai.exe` with a separate `checksums.txt` in `dist/cli/`. The second artifact, `dist/grai.mcpb`, contains the same executable and a Claude Desktop manifest. CI saves these two formats per platform. Use `grai clients connect` to create Codex and Claude Code integrations locally.
 
 The [default distribution](docs/go-connector-matrix.md) packages 461 tools across 50 Go connector types in 24 archives. The eight tools for H2 and Microsoft Access use two JDBC archives and a shared Java host. Only those two connector modules are compiled by Maven for distribution. The CLI embeds the catalog and hashes. Keep the matching `dist/packages/grai-runtime-*.gz` files with the release. A plain `go build` skips release packaging and is intended for source development.
