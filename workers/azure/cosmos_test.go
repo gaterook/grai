@@ -249,7 +249,7 @@ func TestCosmosTools(t *testing.T) {
 
 func TestCosmosDenials(t *testing.T) {
 	c := cosmosCfg(nil)
-	d := cosmosDriver()
+	d := Drivers()["cosmosdb"]
 	for _, endpoint := range []string{"http://localhost:8081", "https://localhost", "https://invalid.example", "https://acme.documents.azure.com@host", "https://acme.documents.azure.com/a", "https://acme.documents.azure.com:445"} {
 		if cosmosSettings(cosmosCfg(obj{"endpoint": endpoint})) != nil {
 			t.Fatal(endpoint)
@@ -313,6 +313,7 @@ func TestCosmosDenials(t *testing.T) {
 }
 
 func TestCosmosPaging(t *testing.T) {
+	d := Drivers()["cosmosdb"]
 	ctx := context.Background()
 	f := &cosmosFixture{t: t}
 	w := f.session()
@@ -330,7 +331,7 @@ func TestCosmosPaging(t *testing.T) {
 		res.Header.Set("x-ms-continuation", "hidden")
 		return res
 	}
-	result, e := cosmosExecute(ctx, w, p)
+	result, e := d.Execute(ctx, w, p)
 	if e != nil || strings.Contains(string(result.StructuredContent), "hidden") {
 		t.Fatal(e)
 	}
@@ -339,17 +340,17 @@ func TestCosmosPaging(t *testing.T) {
 		t.Fatal(string(result.StructuredContent))
 	}
 	p.Arguments = raw(args)
-	if _, e := cosmosExecute(ctx, w, p); e != nil {
+	if _, e := d.Execute(ctx, w, p); e != nil {
 		t.Fatal(e)
 	}
 	args["query"] = "SELECT COUNT(1) FROM c"
 	p.Arguments = raw(args)
-	if _, e := cosmosExecute(ctx, w, p); e != errCursor {
+	if _, e := d.Execute(ctx, w, p); e != errCursor {
 		t.Fatal("cursor substituted", e)
 	}
 	delete(args, "cursor")
 	p.Arguments = raw(args)
-	if _, e := cosmosExecute(ctx, w, p); e == nil {
+	if _, e := d.Execute(ctx, w, p); e == nil {
 		t.Fatal("incomplete aggregate")
 	}
 	p.Tool = cFeed
@@ -366,23 +367,24 @@ func TestCosmosPaging(t *testing.T) {
 		res.Header.Set("etag", "v3")
 		return res
 	}
-	result, e = cosmosExecute(ctx, w, p)
+	result, e = d.Execute(ctx, w, p)
 	if e != nil {
 		t.Fatal(e)
 	}
 	args["cursor"] = object(decode(result.StructuredContent))["nextCursor"]
 	p.Arguments = raw(args)
-	result, e = cosmosExecute(ctx, w, p)
+	result, e = d.Execute(ctx, w, p)
 	if e != nil || len(list(object(decode(result.StructuredContent))["changes"])) != 0 {
 		t.Fatal(string(result.StructuredContent), e)
 	}
 	args["range"] = "4"
 	p.Arguments = raw(args)
-	if _, e := cosmosExecute(ctx, w, p); e != errCursor {
+	if _, e := d.Execute(ctx, w, p); e != errCursor {
 		t.Fatal("feed range substituted", e)
 	}
 }
 func TestCosmosEntraAndRBAC(t *testing.T) {
+	d := Drivers()["cosmosdb"]
 	ctx := context.Background()
 	n := 0
 	p := gpp.ExecuteParams{Connection: cosmosCfg(obj{"auth": obj{"method": "entra", "clientId": sub, "tenantId": tenant}, "databases": []string{"App"}}), Tool: cDBs, Arguments: raw(obj{}), Limits: limits}
@@ -417,26 +419,27 @@ func TestCosmosEntraAndRBAC(t *testing.T) {
 		}
 		return answer(200, obj{"id": "App"}), nil
 	}
-	r, e := cosmosExecute(ctx, w, p)
+	r, e := d.Execute(ctx, w, p)
 	if e != nil || n != 4 || !strings.Contains(string(r.StructuredContent), "App") {
 		t.Fatal(n, string(r.StructuredContent), e)
 	}
 }
 func TestCosmosBatchRollbackAndLostResponse(t *testing.T) {
+	d := Drivers()["cosmosdb"]
 	args := cosmosArgs(obj{"partitionKey": "T", "operations": []obj{{"operation": "delete", "id": "one"}, {"operation": "delete", "id": "two"}}})
 	p := gpp.ExecuteParams{Connection: cosmosCfg(nil), Tool: cBatch, Approved: true, ApprovalID: "a", Limits: limits}
-	p.ApprovedPayload = cosmosPreview(gpp.DescribeActionParams{Connection: p.Connection, Call: gpp.ToolCall{Tool: p.Tool, Arguments: raw(args)}}).Payload
+	p.ApprovedPayload = d.Preview(gpp.DescribeActionParams{Connection: p.Connection, Call: gpp.ToolCall{Tool: p.Tool, Arguments: raw(args)}}).Payload
 	f := &cosmosFixture{t: t, do: func(*http.Request, obj) *http.Response {
 		return answer(207, []obj{{"statusCode": 424}, {"statusCode": 412}})
 	}}
 	w := f.session()
 	ctx := context.Background()
-	if _, e := cosmosExecute(ctx, w, p); e == nil || !strings.Contains(e.Error(), "operation 2") {
+	if _, e := d.Execute(ctx, w, p); e == nil || !strings.Contains(e.Error(), "operation 2") {
 		t.Fatal(e)
 	}
 	n := 0
 	w.Do = func(*http.Request) (*http.Response, error) { n++; return nil, io.ErrUnexpectedEOF }
-	if _, e := cosmosExecute(ctx, w, p); e != cosmosUnknown || n != 1 {
+	if _, e := d.Execute(ctx, w, p); e != cosmosUnknown || n != 1 {
 		t.Fatal(n, e)
 	}
 }
