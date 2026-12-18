@@ -16,7 +16,7 @@ export GRAI_TEST_PACKAGE_DIR="$packages" GRAI_TEST_GO_PROFILE=1
 CGO_ENABLED=0 go test -count=1 -overlay "$packages/overlay.json" ./internal/ops \
   -run '^Test(PackagedConnectors.*|PackageParity|PackageAccess)$'
 export GRAI_FIREBASE_JVM="$runtime" GRAI_LOGS_JVM="$runtime" GRAI_MONITORING_JVM="$runtime"
-export GRAI_AWS_JVM="$runtime" GRAI_HTTP_JVM="$runtime"
+export GRAI_AWS_JVM="$runtime" GRAI_HTTP_JVM="$runtime" GRAI_SEARCH_JVM="$runtime"
 export CGO_ENABLED=1
 go vet ./workers/...
 go test -count=1 -race ./workers/...
