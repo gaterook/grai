@@ -3,6 +3,7 @@
 # Downloads the GRAI binary archive and portable JVM connector runtime from
 # GitHub Releases, verifies SHA-256 checksums against checksums.txt, installs
 # `grai` into ~/.local/bin/grai and runtime JARs into ~/.grai/runtime/.
+# Installs a checksum-pinned private JRE if no usable Java 25+ is found.
 set -eu
 
 GRAI_REPO="${GRAI_REPO:-gaterook/grai}"
@@ -21,13 +22,14 @@ Usage:
 Options:
   --version <ver>   Release version to install (e.g. v0.6.0 or 0.6.0). Defaults to latest release.
   --bin-dir <dir>   Target directory for the `grai` binary (default: ~/.local/bin).
-  --home <dir>      Target GRAI home for runtime JARs (default: $GRAI_HOME or ~/.grai).
-  --no-runtime      Skip downloading JVM connector runtime JARs (~/.grai/runtime/).
+  --home <dir>      Target GRAI home for JARs and Java (default: $GRAI_HOME or ~/.grai).
+  --no-runtime      Skip JVM connector JARs and Java setup.
   --repo <o/r>      GitHub repository slug (default: gaterook/grai).
   -h, --help        Show this help text.
 
 Environment variables:
   GRAI_VERSION, GRAI_BIN_DIR, GRAI_HOME, GRAI_SKIP_RUNTIME=1, GRAI_REPO
+  GRAI_BASE_URL, GRAI_JAVA_BASE_URL (optional release and JRE mirrors)
 EOF
 }
 
@@ -144,12 +146,114 @@ verify_checksum() {
   ' "$checksums_file")"
 
   [ -n "$expected" ] || fail "Missing SHA-256 entry for ${archive_name} in checksums.txt"
-  actual="$(sha256_file "$archive_path")"
-  if [ "$actual" != "$expected" ]; then
-    fail "SHA-256 mismatch for ${archive_name}: got ${actual}, expected ${expected}"
-  fi
-  echo "  ✓ Verified SHA-256 for ${archive_name}"
+  verify_sha256 "$archive_path" "$expected"
 }
+
+verify_sha256() {
+  actual="$(sha256_file "$1")"
+  if [ "$actual" != "$2" ]; then
+    fail "SHA-256 mismatch for ${1##*/}: got ${actual}, expected $2"
+  fi
+  echo "  ✓ Verified SHA-256 for ${1##*/}"
+}
+
+compatible_java() {
+  [ -f "$1" ] && [ -x "$1" ] || return 1
+  # macOS ships a launcher stub even without a JVM. Running it can open a dialog.
+  if [ "$OS" = darwin ] && [ "$1" -ef /usr/bin/java ]; then
+    return 1
+  fi
+  if command -v timeout >/dev/null 2>&1; then
+    version_output="$(timeout -k 1 5 "$1" -version </dev/null 2>&1)" || return 1
+  else
+    # Older macOS versions do not ship timeout.
+    version_output="$("$1" -version </dev/null 2>&1)" || return 1
+  fi
+  printf '%s\n' "$version_output" | awk -F'"' '
+    /version "[0-9]+/ { found = ($2 + 0 >= 25); exit }
+    END { exit !found }
+  ' || return 1
+  java_path="$1"
+}
+
+java_in_home() {
+  [ -n "$1" ] || return 1
+  compatible_java "$1/bin/java" || compatible_java "$1/Contents/Home/bin/java"
+}
+
+# Match the plugin host's search order in internal/gpp/host.go.
+find_java() {
+  java_in_home "$GRAI_HOME/runtime" && return 0
+  java_in_home "$GRAI_HOME/runtime/jre" && return 0
+  if [ "$OS" = darwin ]; then
+    for v in '25+' 25; do
+      java_in_home "$(/usr/libexec/java_home -v "$v" 2>/dev/null || true)" && return 0
+    done
+  fi
+  java_in_home "$HOME/.gaterook/runtimes/java" && return 0
+  for dir in "$HOME/.gaterook/runtimes/java"/*; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+    java_in_home "$dir" && return 0
+  done
+  java_in_home "${JAVA_HOME:-}" && return 0
+  path_java="$(command -v java || true)"
+  case "$path_java" in
+    /*) compatible_java "$path_java" ;;
+    *) return 1 ;;
+  esac
+}
+
+ensure_java() (
+  if find_java; then
+    echo "  ✓ Using Java 25+: $java_path"
+    exit 0
+  fi
+
+  # Azul Zulu Community JRE. Update names and SHA-256 pins together from
+  # https://api.azul.com/metadata/v1/zulu/packages/ (include_fields=sha256_hash).
+  case "$ARCH" in
+    amd64) cpu=x64; loader=x86_64 ;;
+    arm64) cpu=aarch64; loader=aarch64 ;;
+  esac
+  platform=linux
+  if [ "$OS" = darwin ]; then
+    platform=macosx
+  elif [ -e "/lib/ld-musl-$loader.so.1" ] && ! getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
+    platform=linux_musl
+  fi
+  target="${platform}_${cpu}"
+  case "$target" in
+    macosx_x64)         hash=f108d12af15002038c45b892a3615580b946deba911f57346fa66e15160e7f18 ;;
+    macosx_aarch64)     hash=fd5472b22068508afa656ac46da8ea984e180500882dfab8f9fe6253a2acd70e ;;
+    linux_x64)          hash=12277af4957cd249dc7aa50017ddde967a826fa48971b2411752fefe48e5ca8b ;;
+    linux_aarch64)      hash=164c7293bc17dcd21e56f84778cacfe57501a66c7ad3265b7f9f36c4cd9ec1e0 ;;
+    linux_musl_x64)     hash=866e7af83b5cd6d0441ff48bb160c64737c05ef993743ab70d1bc185092fe5f9 ;;
+    linux_musl_aarch64) hash=35fd9fa64d06c069a4a6bc5991a08db6fed0b738d3068ddaed5adaf26e2bf56f ;;
+  esac
+  package="zulu25.38.201-ca-jre25.0.5.1-$target"
+  java_base="${GRAI_JAVA_BASE_URL:-https://cdn.azul.com/zulu/bin}"
+  archive="$TMPDIR_WORK/$package.tar.gz"
+  echo "  -> No working Java 25+ found. Downloading $package.tar.gz..."
+  download_file "${java_base%/}/$package.tar.gz" "$archive"
+  verify_sha256 "$archive" "$hash"
+
+  # Validate on the destination filesystem before publishing or moving an old JRE.
+  stage="$(mktemp -d "$GRAI_HOME/runtime/.jre.XXXXXX")"
+  trap 'rm -rf "$stage"' EXIT
+  tar -xzf "$archive" -C "$stage"
+  java_in_home "$stage/$package" || fail "Downloaded Java runtime failed its version check on $target."
+  jre="$GRAI_HOME/runtime/jre"
+  backup="$jre.backup-${stage##*.}"
+  if [ -e "$jre" ] || [ -L "$jre" ]; then
+    mv "$jre" "$backup"
+    echo "  -> Saved previous Java runtime at $backup"
+  fi
+  if ! mv "$stage/$package" "$jre"; then
+    if [ -e "$backup" ] || [ -L "$backup" ]; then mv "$backup" "$jre"; fi
+    fail "Cannot install Java in $jre."
+  fi
+  echo "  ✓ Installed private Java 25: $jre"
+)
 
 need_cmd tar
 need_cmd awk
@@ -195,12 +299,6 @@ mkdir -p "${TMPDIR_WORK}/bin-extract"
 tar -xzf "${TMPDIR_WORK}/${BIN_ARCHIVE}" -C "${TMPDIR_WORK}/bin-extract"
 [ -f "${TMPDIR_WORK}/bin-extract/grai" ] || fail "Archive ${BIN_ARCHIVE} did not contain expected 'grai' binary."
 
-TMP_BIN="${GRAI_BIN_DIR}/.grai.tmp.$$"
-cp "${TMPDIR_WORK}/bin-extract/grai" "$TMP_BIN"
-chmod 0755 "$TMP_BIN"
-mv -f "$TMP_BIN" "${GRAI_BIN_DIR}/grai"
-echo "  ✓ Installed binary: ${GRAI_BIN_DIR}/grai"
-
 if [ "$GRAI_SKIP_RUNTIME" != "1" ]; then
   echo "  -> Downloading ${RUNTIME_ARCHIVE}..."
   download_file "${BASE_URL}/${RUNTIME_ARCHIVE}" "${TMPDIR_WORK}/${RUNTIME_ARCHIVE}"
@@ -214,6 +312,7 @@ if [ "$GRAI_SKIP_RUNTIME" != "1" ]; then
 
   mkdir -p "${GRAI_HOME}/runtime/modules"
   chmod 0700 "${GRAI_HOME}/runtime" "${GRAI_HOME}/runtime/modules"
+  ensure_java
 
   cp "${TMPDIR_WORK}/rt-extract/runtime/plugin-host.jar" "${GRAI_HOME}/runtime/.plugin-host.jar.tmp.$$"
   chmod 0644 "${GRAI_HOME}/runtime/.plugin-host.jar.tmp.$$"
@@ -231,6 +330,12 @@ if [ "$GRAI_SKIP_RUNTIME" != "1" ]; then
   echo "  ✓ Installed JVM connector runtime: ${GRAI_HOME}/runtime/ (plugin-host.jar + ${MOD_COUNT} modules)"
 fi
 
+TMP_BIN="${GRAI_BIN_DIR}/.grai.tmp.$$"
+cp "${TMPDIR_WORK}/bin-extract/grai" "$TMP_BIN"
+chmod 0755 "$TMP_BIN"
+mv -f "$TMP_BIN" "${GRAI_BIN_DIR}/grai"
+echo "  ✓ Installed binary: ${GRAI_BIN_DIR}/grai"
+
 echo ""
 "${GRAI_BIN_DIR}/grai" version
 
@@ -242,12 +347,6 @@ case ":${PATH}:" in
     echo "  export PATH=\"${GRAI_BIN_DIR}:\$PATH\""
     ;;
 esac
-
-if ! command -v java >/dev/null 2>&1; then
-  echo ""
-  echo "NOTE: Java 25+ was not detected on PATH. Native Go / MCP features work immediately;"
-  echo "      install Java 25 (e.g. Amazon Corretto 25 or Temurin 25) to run JVM connectors."
-fi
 
 cat <<'EOF'
 

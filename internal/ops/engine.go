@@ -538,7 +538,7 @@ func (e *Engine) Doctor(ctx context.Context) (DoctorReport, error) {
 	if e.javaPath != "" && e.javaMajor >= gpp.MinJavaMajor {
 		add("java_runtime", true, fmt.Sprintf("Java %d at %s", e.javaMajor, e.javaPath), "")
 	} else {
-		add("java_runtime", false, "Java 25+ not found on PATH or JAVA_HOME", "Install Java 25+ (e.g. Amazon Corretto 25) or set JAVA_HOME")
+		add("java_runtime", false, "No working Java 25+ runtime found", "Run the current GRAI installer with runtime setup enabled to download Java automatically")
 	}
 
 	// 4. plugin-host.jar & connector module JARs.

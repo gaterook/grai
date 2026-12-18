@@ -6,10 +6,12 @@
     Downloads the GRAI Windows binary zip and portable JVM connector runtime zip
     from GitHub Releases, verifies SHA-256 checksums against checksums.txt,
     installs grai.exe into %LOCALAPPDATA%\grai\bin (added to User PATH) and
-    runtime JARs into %USERPROFILE%\.grai\runtime\.
+    runtime JARs into %USERPROFILE%\.grai\runtime\. If Java 25+ is unavailable,
+    installs a SHA-256 verified Azul Zulu JRE there without changing system Java.
+    Use -NoRuntime to skip both the JARs and Java.
 
 .EXAMPLE
-    irm https://raw.githubusercontent.com/gaterook/grai/v0.6.0/scripts/install.ps1 | iex
+    irm https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.ps1 | iex
 
 .EXAMPLE
     .\install.ps1 -Version v0.6.0
@@ -92,11 +94,108 @@ function Assert-Checksum([string]$ChecksumsPath, [string]$ArchivePath, [string]$
     if (-not $expected) {
         throw "Missing SHA-256 entry for $ArchiveName in checksums.txt."
     }
-    $actual = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actual -ne $expected) {
-        throw "SHA-256 mismatch for ${ArchiveName}: got $actual, expected $expected."
+    Assert-ArchiveHash $ArchivePath $ArchiveName $expected
+}
+
+function Assert-ArchiveHash([string]$ArchivePath, [string]$ArchiveName, [string]$Expected) {
+    $actual = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $Expected) {
+        throw "SHA-256 mismatch for ${ArchiveName}: got $actual, expected $Expected."
     }
     Write-Host "  [ok] Verified SHA-256 for $ArchiveName"
+}
+
+function Test-GraiJava([string]$Java) {
+    if (-not [IO.File]::Exists($Java)) { return $false }
+    # java -version writes to stderr. Capture both streams without PowerShell 5.1
+    # treating the version as an error, and bound probes of broken launchers.
+    $process = New-Object System.Diagnostics.Process
+    try {
+        $process.StartInfo = New-Object System.Diagnostics.ProcessStartInfo($Java, "-version")
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.CreateNoWindow = $true
+        $process.StartInfo.RedirectStandardError = $true
+        $process.StartInfo.RedirectStandardOutput = $true
+        $null = $process.Start()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        if (-not $process.WaitForExit(5000)) {
+            $process.Kill()
+            return $false
+        }
+        if ($process.ExitCode -ne 0) { return $false }
+        return ($stderr.Result + $stdout.Result) -match 'version "(\d+)' -and [int]$Matches[1] -ge 25
+    } catch {
+        return $false
+    } finally {
+        $process.Dispose()
+    }
+}
+
+function Find-GraiJava([string]$RuntimeDir) {
+    # Match the Windows search order in gpp.LocateJava.
+    $gateRookJava = Join-Path $HOME ".gaterook\runtimes\java"
+    $homes = @($RuntimeDir, (Join-Path $RuntimeDir "jre"), $gateRookJava)
+    $homes += Get-ChildItem -LiteralPath $gateRookJava -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
+    if ($env:JAVA_HOME) { $homes += $env:JAVA_HOME }
+    foreach ($dir in $homes) {
+        if (-not $dir) { continue }
+        foreach ($suffix in @("bin\java.exe", "Contents\Home\bin\java.exe")) {
+            $java = Join-Path $dir $suffix -ErrorAction SilentlyContinue
+            if (Test-GraiJava $java) { return $java }
+        }
+    }
+    $command = Get-Command java.exe -CommandType Application -ErrorAction SilentlyContinue
+    if ($command -and (Test-GraiJava $command.Source)) { return $command.Source }
+}
+
+function Install-GraiJava([string]$RuntimeDir, [string]$Arch, [string]$TmpDir) {
+    $java = Find-GraiJava $RuntimeDir
+    if ($java) {
+        Write-Host "  [ok] Using Java 25+ at $java"
+        return
+    }
+
+    # Pin the Azul Zulu Community Availability JRE and its vendor SHA-256 together.
+    if ($Arch -eq "arm64") {
+        $package = "zulu25.38.201-ca-jre25.0.5.1-win_aarch64"
+        $sha256 = "deab7c8838b0d50b82b5cafebcc53e41f55c2efea200c26f508a6c21a3c422d1"
+    } else {
+        $package = "zulu25.38.201-ca-jre25.0.5.1-win_x64"
+        $sha256 = "6c2c84c1541ea2db58bf15387454b21911505ede8d02cfcb7afba2de680ae379"
+    }
+    $url = if ($env:GRAI_JAVA_BASE_URL) { $env:GRAI_JAVA_BASE_URL.TrimEnd('/') } else { "https://cdn.azul.com/zulu/bin" }
+    $zip = Join-Path $TmpDir "$package.zip"
+    Write-Host "  -> Java 25+ not found. Downloading $package.zip..."
+    Invoke-WebRequest -Uri "$url/$package.zip" -OutFile $zip -UseBasicParsing
+    Assert-ArchiveHash $zip "$package.zip" $sha256
+
+    # Stage on the same volume for an atomic directory rename. Preserve any
+    # incompatible runtime, which may have been installed by the user.
+    $id = [Guid]::NewGuid().ToString("N")
+    $stage = Join-Path $RuntimeDir ".jre-$id"
+    $dest = Join-Path $RuntimeDir "jre"
+    $backup = Join-Path $RuntimeDir "jre.backup-$id"
+    try {
+        Expand-Archive -LiteralPath $zip -DestinationPath $stage
+        $source = Join-Path $stage $package
+        if (-not (Test-GraiJava (Join-Path $source "bin\java.exe"))) {
+            throw "Downloaded Java runtime failed its Java 25+ version check."
+        }
+        if (Test-Path -LiteralPath $dest) {
+            [IO.Directory]::Move($dest, $backup)
+            Write-Host "  -> Preserved previous runtime at $backup"
+        }
+        try {
+            [IO.Directory]::Move($source, $dest)
+        } catch {
+            if (Test-Path -LiteralPath $backup) { [IO.Directory]::Move($backup, $dest) }
+            throw
+        }
+        Write-Host "  [ok] Installed private Java 25 runtime: $dest"
+    } finally {
+        Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 $Arch = Get-WindowsArch
@@ -134,6 +233,23 @@ try {
         throw "Archive $BinArchive did not contain expected grai.exe."
     }
 
+    if (-not $NoRuntime) {
+        $RuntimeZipPath = Join-Path $TmpDir $RuntimeArchive
+        Write-Host "  -> Downloading $RuntimeArchive..."
+        Invoke-WebRequest -Uri "$BaseUrl/$RuntimeArchive" -OutFile $RuntimeZipPath -UseBasicParsing
+        Assert-Checksum -ChecksumsPath $ChecksumsFile -ArchivePath $RuntimeZipPath -ArchiveName $RuntimeArchive
+
+        $RtExtract = Join-Path $TmpDir "rt"
+        Expand-Archive -Path $RuntimeZipPath -DestinationPath $RtExtract -Force
+        $SrcHostJar = Join-Path $RtExtract "runtime\plugin-host.jar"
+        if (-not (Test-Path $SrcHostJar)) {
+            throw "Runtime archive missing runtime\plugin-host.jar."
+        }
+
+        $DstRuntime = (New-Item -ItemType Directory -Path (Join-Path $GraiHome "runtime") -Force).FullName
+        Install-GraiJava $DstRuntime $Arch $TmpDir
+    }
+
     New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
     $TargetExe = Join-Path $BinDir "grai.exe"
     $OldExe = "$TargetExe.old"
@@ -152,19 +268,6 @@ try {
     Write-Host "  [ok] Installed binary: $TargetExe"
 
     if (-not $NoRuntime) {
-        $RuntimeZipPath = Join-Path $TmpDir $RuntimeArchive
-        Write-Host "  -> Downloading $RuntimeArchive..."
-        Invoke-WebRequest -Uri "$BaseUrl/$RuntimeArchive" -OutFile $RuntimeZipPath -UseBasicParsing
-        Assert-Checksum -ChecksumsPath $ChecksumsFile -ArchivePath $RuntimeZipPath -ArchiveName $RuntimeArchive
-
-        $RtExtract = Join-Path $TmpDir "rt"
-        Expand-Archive -Path $RuntimeZipPath -DestinationPath $RtExtract -Force
-        $SrcHostJar = Join-Path $RtExtract "runtime\plugin-host.jar"
-        if (-not (Test-Path $SrcHostJar)) {
-            throw "Runtime archive missing runtime\plugin-host.jar."
-        }
-
-        $DstRuntime = Join-Path $GraiHome "runtime"
         $DstModules = Join-Path $DstRuntime "modules"
         New-Item -ItemType Directory -Path $DstModules -Force | Out-Null
 
@@ -201,12 +304,6 @@ try {
 
     Write-Host ""
     & $TargetExe version
-
-    if (-not (Get-Command java -ErrorAction SilentlyContinue)) {
-        Write-Host ""
-        Write-Host "NOTE: Java 25+ was not detected on PATH. Native Go / MCP features work immediately;"
-        Write-Host "      install Java 25 (e.g. Amazon Corretto 25 or Temurin 25) to run JVM connectors."
-    }
 
     Write-Host ""
     Write-Host "Next steps - connect your AI client(s):"

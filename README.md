@@ -10,33 +10,37 @@ GRAI is a Go + JVM local MCP gateway connecting **53 connector types** (52 JVM c
 - **Single shared local daemon:** Multiple MCP hosts (Codex + Claude Desktop + Claude Code + Cursor) multiplex cleanly onto one lightweight daemon (`~/.grai/run/daemon.sock` on macOS/Linux; owner-only Named Pipe on Windows). The JVM plugin host starts lazily only on the first JVM connector call and idles down automatically.
 - **Verified self-updater:** `grai update --check` / `grai update --apply` verifies SHA-256 checksums, atomically swaps the binary (with Windows `.old` cleanup), and triggers graceful daemon drain/restart handoff.
 
-## Quick Install (`v0.6.0`)
+## Quick Install
 
-Each installer downloads the platform binary archive + portable JVM connector runtime (`plugin-host.jar` and all 22 connector modules), verifies SHA-256 against `checksums.txt`, and installs `grai` and `~/.grai/runtime/`.
+The installers below download the latest release of `grai`, `plugin-host.jar` and the connector modules. They verify the release archives against `checksums.txt`.
+
+**You don't need to install Java yourself.** The installer checks for a working Java 25+ runtime. If none is available, it downloads [Azul Zulu JRE 25](https://www.azul.com/downloads/) for your OS and CPU, verifies the SHA-256 pinned in the script and tests the runtime before installing it in `~/.grai/runtime/jre`. GRAI reuses this copy on subsequent installs. No administrator privileges or changes to system Java or `JAVA_HOME` are needed.
+
+To install just the native tools, pass `--no-runtime` on macOS/Linux or `-NoRuntime` on Windows, or set `GRAI_SKIP_RUNTIME=1`. This skips both Java and the connector JARs. Set `GRAI_HOME` to use a custom home for installation and subsequent runs.
 
 ### macOS & Linux
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gaterook/grai/v0.6.0/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.sh | sh
 ```
 
-To pin a specific version or custom directory:
+To install a specific release with the current installer, use the version flag.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gaterook/grai/v0.6.0/scripts/install.sh | sh -s -- --version v0.6.0
+curl -fsSL https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.sh | sh -s -- --version v0.6.0
 ```
 
 ### Windows (PowerShell)
 
 ```powershell
-irm https://raw.githubusercontent.com/gaterook/grai/v0.6.0/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.ps1 | iex
 ```
 
 ### Manual Download (GitHub Releases)
 
 Download prebuilt archives, per-platform Claude Desktop `.mcpb` bundles, `grai-runtime-0.6.0.{tar.gz,zip}`, `checksums.txt`, and `manifest.json` from [GitHub Releases (`v0.6.0`)](https://github.com/gaterook/grai/releases/tag/v0.6.0).
 
-> **Note:** Native Go features and external MCP servers require no extra runtime. Running the 52 JVM connector modules requires **Java 25+** (e.g. Amazon Corretto 25 or Eclipse Temurin 25). Run `grai doctor` to verify your setup.
+> **Note:** Manual archives and the original `v0.6.0` scripts omit Java. Run the current installer above for automatic Java setup. Run `grai doctor` to check the selected Java path and connector JARs.
 
 ## Quick Start
 
