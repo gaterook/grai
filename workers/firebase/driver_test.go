@@ -1,6 +1,7 @@
 package firebase
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -39,6 +40,8 @@ func emulator(endpoint string, paths ...string) gpp.ConnectionConfig {
 }
 func TestRealtime(t *testing.T) {
 	h := reference(t)
+	driver := Drivers()["firebase-rtdb"]
+	seen := map[string]bool{}
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
@@ -62,16 +65,20 @@ func TestRealtime(t *testing.T) {
 				t.Errorf("unexpected GET %s", r.URL.Path)
 			}
 		case "POST":
+			body, _ := io.ReadAll(r.Body)
+			if r.URL.Path != "/notes.json" || string(body) != "1" {
+				t.Errorf("unexpected push %s %s", r.URL.Path, body)
+			}
 			fmt.Fprint(w, `{"name":"new"}`)
 		case "PATCH", "PUT", "DELETE":
 			if r.URL.Query().Get("print") != "silent" {
 				t.Error("missing print=silent")
 			}
-			if r.Method != "DELETE" {
-				body, _ := io.ReadAll(r.Body)
-				if !json.Valid(body) {
-					t.Errorf("invalid body %q", body)
-				}
+			body, _ := io.ReadAll(r.Body)
+			expected := map[string]string{"PUT": `/notes.json {"x":42}`, "PATCH": `/.json {"notes/x":null}`, "DELETE": "/notes.json "}
+			var compact bytes.Buffer
+			if len(body) > 0 && json.Compact(&compact, body) != nil || r.URL.Path+" "+compact.String() != expected[r.Method] {
+				t.Errorf("unexpected %s %s %s", r.Method, r.URL.Path, body)
 			}
 			w.WriteHeader(204)
 		default:
@@ -98,29 +105,30 @@ func TestRealtime(t *testing.T) {
 			x := gpp.ExecuteParams{Generation: "gcp@2.1.1", CallID: "a", CallToken: "test-token", Connection: emulator(server.URL), Tool: tc.tool, Arguments: json.RawMessage(tc.args), Limits: lim, TimeoutMs: 5000, Egress: gpp.EgressGrant{Hosts: []string{uri.Hostname()}, TCP: []string{uri.Host}, AllowPrivate: []string{"127.0.0.0/8"}}}
 			call := gpp.ToolCall{CallID: x.CallID, Connection: x.Connection.Name, Tool: x.Tool, Arguments: x.Arguments}
 			p := gpp.ClassifyParams{Generation: x.Generation, Call: call, Connection: x.Connection, Policy: gpp.PolicyView{Section: json.RawMessage("{}"), Env: gpp.EnvDev, Limits: &lim}}
-			c := classify(p)
-			if c.Kind == gpp.ClassificationDeny {
+			c := driver.Classify(p)
+			if c.Kind == gpp.ClassificationDeny || (c.Kind == gpp.ClassificationMutation) != (tc.tool == write) {
 				t.Fatal(c)
 			}
 			pp := gpp.DescribeActionParams{Generation: x.Generation, Call: call, Connection: x.Connection}
-			prev := preview(pp)
+			prev := driver.Preview(pp)
 			if x.Tool == write {
 				before := requests.Load()
-				if _, err := execute(t.Context(), session, x); err == nil {
+				if _, err := driver.Execute(t.Context(), session, x); err == nil {
 					t.Fatal("unapproved")
 				}
 				x.Approved = true
 				x.ApprovalID = "test"
 				x.ApprovedPayload = json.RawMessage(`{"operation":"delete","path":"/other"}`)
-				if _, err := execute(t.Context(), session, x); err == nil || requests.Load() != before {
+				if _, err := driver.Execute(t.Context(), session, x); err == nil || requests.Load() != before {
 					t.Fatal("payload substitution")
 				}
 				x.ApprovedPayload = prev.Payload
 			}
-			got, err := execute(t.Context(), session, x)
-			if err != nil || !strings.Contains(string(got.StructuredContent), tc.part) {
+			got, err := driver.Execute(t.Context(), session, x)
+			if err != nil || got.IsError || !strings.Contains(string(got.StructuredContent), tc.part) {
 				t.Fatalf("result %s %v", got.StructuredContent, err)
 			}
+			seen[tc.tool] = true
 			if h != nil {
 				ref, err := h.Classify(t.Context(), p)
 				if err != nil || ref.Kind != c.Kind {
@@ -139,18 +147,23 @@ func TestRealtime(t *testing.T) {
 			}
 		})
 	}
+	for _, tool := range driver.Tools {
+		if !seen[tool] {
+			t.Errorf("missing successful execution for %s", tool)
+		}
+	}
 	conn := emulator(server.URL, "not*")
-	v, err := execute(t.Context(), session, gpp.ExecuteParams{Tool: read, Arguments: json.RawMessage("{}"), Connection: conn})
+	v, err := driver.Execute(t.Context(), session, gpp.ExecuteParams{Tool: read, Arguments: json.RawMessage("{}"), Connection: conn})
 	if err != nil || strings.Contains(string(v.StructuredContent), "hidden") {
 		t.Fatalf("leaked root: %s", v.StructuredContent)
 	}
-	if !test(t.Context(), session, gpp.TestParams{Connection: conn}).OK || health(t.Context(), session, gpp.TestParams{Connection: conn}).State != "healthy" {
+	if !driver.Test(t.Context(), session, gpp.TestParams{Connection: conn}).OK || driver.Health(t.Context(), session, gpp.TestParams{Connection: conn}).State != "healthy" {
 		t.Fatal("probe")
 	}
-	if got := suggest(t.Context(), session, gpp.SuggestParams{Connection: conn, Scope: gpp.SuggestScopeService}); len(got.Fields["/paths"].Options) != 1 {
+	if got := driver.Suggest(t.Context(), session, gpp.SuggestParams{Connection: conn, Scope: gpp.SuggestScopeService}); len(got.Fields["/paths"].Options) != 1 {
 		t.Fatalf("suggestions %+v", got)
 	}
-	if got, err := describe(t.Context(), session, gpp.DescribeConnectionParams{Connection: conn}); err != nil || !strings.Contains(string(got.Value), "emulator") {
+	if got, err := driver.Describe(t.Context(), session, gpp.DescribeConnectionParams{Connection: conn}); err != nil || !strings.Contains(string(got.Value), "emulator") {
 		t.Fatal("description")
 	}
 }
@@ -213,8 +226,9 @@ func TestCredentials(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(data)), Header: http.Header{"Content-Type": []string{"application/json"}}}, nil
 	}}
-	conn := gpp.ConnectionConfig{Config: json.RawMessage(`{"databaseUrl":"https://demo.firebaseio.com","credentials":{"source":"adc","impersonate":"dev@dev.iam.gserviceaccount.com"}}`)}
-	if _, err := execute(t.Context(), session, gpp.ExecuteParams{Tool: read, Connection: conn, Arguments: json.RawMessage("{}")}); err != nil {
+	driver := Drivers()["firebase-rtdb"]
+	conn := gpp.ConnectionConfig{Type: "firebase-rtdb", Config: json.RawMessage(`{"databaseUrl":"https://demo.firebaseio.com","credentials":{"source":"adc","impersonate":"dev@dev.iam.gserviceaccount.com"}}`)}
+	if _, err := driver.Execute(t.Context(), session, gpp.ExecuteParams{Tool: read, Connection: conn, Arguments: json.RawMessage("{}")}); err != nil {
 		t.Fatal(err)
 	}
 	if len(contacted) != 3 || strings.Join(tainted, ",") != "short,borrowed" {
