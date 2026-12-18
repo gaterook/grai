@@ -31,7 +31,7 @@ func groupFor(kind string) (nativeGroup, error) {
 		return nativeGroup{kind, "logs"}, nil
 	case "algolia", "typesense", "meilisearch", "azure-ai-search":
 		return nativeGroup{kind, "search"}, nil
-	case "neo4j", "cassandra", "mongodb", "duckdb", "clickhouse":
+	case "redis", "neo4j", "cassandra", "mongodb", "duckdb", "clickhouse":
 		return nativeGroup{kind, kind}, nil
 	case "firebase-rtdb":
 		return nativeGroup{kind, "firebase"}, nil
@@ -172,6 +172,13 @@ func main(){worker.Serve(%s,driver.Drivers())}
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("build %s for %s: %w", g.module, target, err)
+	}
+	// With stdin closed, the worker checks its complete tool and capability
+	// registrations and exits without starting a connection.
+	if goos == runtime.GOOS && arch == runtime.GOARCH {
+		if out, err := exec.Command(binary).CombinedOutput(); err != nil {
+			return fmt.Errorf("validate %s registrations: %w: %s", g.module, err, out)
+		}
 	}
 	return save(binary)
 }

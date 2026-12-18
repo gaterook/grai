@@ -23,6 +23,20 @@ func grantDBTargets(kind string, m map[string]any, add func(string, int)) {
 		}
 	}
 	switch kind {
+	case "databricks":
+		host, _ := m["host"].(string)
+		if u, err := url.Parse(host); err == nil && u.Scheme == "https" && u.User == nil && u.Hostname() != "" {
+			endpoint(u.Host, 443)
+		}
+	case "snowflake":
+		account, _ := m["account"].(string)
+		account = strings.ToLower(strings.ReplaceAll(account, "_", "-"))
+		if account != "" && strings.Trim(account, "abcdefghijklmnopqrstuvwxyz0123456789-.") == "" {
+			if m["privateLink"] == true {
+				account += ".privatelink"
+			}
+			add(account+".snowflakecomputing.com", 443)
+		}
 	case "neo4j":
 		uri, _ := m["uri"].(string)
 		if u, err := url.Parse(uri); err == nil && u.Hostname() != "" {

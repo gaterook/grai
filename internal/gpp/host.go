@@ -927,7 +927,7 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec) (*HostProces
 			cmd.Env = append(cmd.Env, key+"="+home)
 		}
 	}
-	if spec.Native && (spec.ID == "go-opensearch" || spec.ID == "go-logs" || spec.ID == "go-cloudwatch" || spec.ID == "go-gcp-logging" || spec.ID == "go-azure-monitor") {
+	if spec.Native && (spec.ID == "go-opensearch" || spec.ID == "go-logs" || spec.ID == "go-cloudwatch" || spec.ID == "go-gcp-logging" || spec.ID == "go-azure-monitor" || spec.ID == "go-azure-ai-search") {
 		if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
 			cmd.Env = append(cmd.Env, "GRAI_WORKER_USER_HOME="+home)
 		}
