@@ -252,3 +252,10 @@ func TestLokiProbes(t *testing.T) {
 		t.Fatal(suggestion)
 	}
 }
+
+func TestLokiProjectDiscovery(t *testing.T) {
+	r := Drivers()["loki"].DiscoverProjects(t.Context(), worker.Session{}, gpp.TestParams{})
+	if r.OK || r.Error == nil || r.Error.Code != "discovery-unavailable" {
+		t.Fatal(r)
+	}
+}

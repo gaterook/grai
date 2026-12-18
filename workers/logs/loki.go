@@ -141,6 +141,7 @@ func loki() worker.Driver {
 	cache := decisions{byCall: map[string]decision{}}
 	return worker.Driver{
 		Tools: lokiTools, Masked: true, Supports: supports("loki", lokiTools),
+		DiscoverProjects: noProjects,
 		Classify: func(x gpp.ClassifyParams) gpp.Classification {
 			_, c := lokiPlan(x.Connection, x.Call, x.Policy, cache.policy(x.Connection, x.Call.CallID, &x.Policy))
 			return c

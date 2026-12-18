@@ -238,3 +238,9 @@ func suggestLoki(ctx context.Context, s worker.Session, x gpp.SuggestParams) gpp
 	out.Notes = append(out.Notes, fmt.Sprintf("Loki%s at %s reported %d labels in the last hour (%s).", version, cfg.host, len(values), strings.Join(names, ", ")))
 	return out
 }
+
+// The shared JVM logs module advertises project discovery for all backends,
+// but only the Google Cloud backend can actually enumerate projects.
+func noProjects(context.Context, worker.Session, gpp.TestParams) gpp.TestResult {
+	return gpp.TestResult{Error: &gpp.TestError{Code: "discovery-unavailable", Message: "This connector can't list projects."}}
+}
