@@ -88,12 +88,18 @@ func TestPackageParity(t *testing.T) {
 	}
 	requests := map[string]int{"/" + host.File: 1}
 	byModule := map[string][]string{}
+	nativeTypes, nativeTools := 0, 0
 	total := 0
 	for _, kind := range slices.Sorted(maps.Keys(local.Runtime().ByType)) {
 		want := local.Runtime().ByType[kind]
 		got, ok := discovery.ByType[kind]
 		a, exists := idx.Driver(kind)
+		if os.Getenv("GRAI_TEST_GO_PROFILE") == "1" && (a.Platform != "") != (kind != "h2" && kind != "msaccess") {
+			t.Fatalf("wrong runtime for %s", kind)
+		}
 		if exists && a.Platform != "" {
+			nativeTypes++
+			nativeTools += len(want.ToolDefs)
 			want.ModuleID = a.ID
 			want.SHA256 = a.RawSHA256
 			want.Version = idx.Version
@@ -119,6 +125,21 @@ func TestPackageParity(t *testing.T) {
 		byModule[want.ModuleID] = append(byModule[want.ModuleID], kind)
 		requests["/"+a.File] = 1
 	}
+	if os.Getenv("GRAI_TEST_GO_PROFILE") == "1" {
+		if nativeTypes != 50 || nativeTools != 461 {
+			t.Fatalf("native profile has %d types with %d tools", nativeTypes, nativeTools)
+		}
+		files, err := filepath.Glob(filepath.Join(root, "grai-runtime-*.gz"))
+		if err != nil || len(files) != len(idx.Assets) {
+			t.Fatalf("found %d archives for %d assets: %v", len(files), len(idx.Assets), err)
+		}
+		for _, f := range files {
+			if requests["/"+filepath.Base(f)] != 1 {
+				t.Errorf("unexpected runtime payload %s", filepath.Base(f))
+			}
+		}
+	}
+	t.Logf("%d native types serving %d type/tool pairs", nativeTypes, nativeTools)
 	if total != tools || len(byModule) != len(idx.Assets)-1 {
 		t.Fatalf("unexpected source totals: %d tools in %d modules", total, len(byModule))
 	}

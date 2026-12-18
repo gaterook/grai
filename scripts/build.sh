@@ -106,6 +106,10 @@ fi
 
 cd "$ROOT"
 overlay=()
+if [[ "${SKIP_JVM:-0}" == "1" && "${GRAI_CONNECTOR_BUILD:-jvm}" == "go" ]]; then
+  echo "The Go profile needs the original contracts and the H2 and Access JARs." >&2
+  exit 1
+fi
 if [[ "${SKIP_JVM:-0}" != "1" ]]; then
   echo "==> Building JVM plugin-host and connector module JARs..."
   (cd "$ROOT/jvm" && "$MVN_BIN" -q -DskipTests package)
@@ -119,13 +123,23 @@ if [[ "${SKIP_JVM:-0}" != "1" ]]; then
     cp "$jar" "$DIST/runtime/modules/$base"
   done
 
-  echo "==> Building the separate read-only Go SQL pilot..."
-  ext=""
-  if [[ "$("$GO_BIN" env GOOS)" == windows ]]; then ext=".exe"; fi
-  (cd workers/sql && CGO_ENABLED=0 GOWORK=off "$GO_BIN" build -trimpath -ldflags "-s -w" -o "$DIST/grai-sql$ext" .)
   rm -f "$DIST/packages/"grai-runtime-*.gz
-  "$GO_BIN" run ./cmd/grai-pack -runtime "$DIST/runtime" -out "$DIST/packages" \
-    -worker "$DIST/grai-sql$ext" -version "$VERSION"
+  case "${GRAI_CONNECTOR_BUILD:-jvm}" in
+    go)
+      echo "==> Building the Go migration candidate for the current platform..."
+      "$GO_BIN" run ./cmd/grai-pack -runtime "$DIST/runtime" -out "$DIST/packages" \
+        -candidate-types all -version "$VERSION"
+      ;;
+    jvm)
+      echo "==> Building the separate read-only Go SQL pilot..."
+      ext=""
+      if [[ "$("$GO_BIN" env GOOS)" == windows ]]; then ext=".exe"; fi
+      (cd workers/sql && CGO_ENABLED=0 GOWORK=off "$GO_BIN" build -trimpath -ldflags "-s -w" -o "$DIST/grai-sql$ext" .)
+      "$GO_BIN" run ./cmd/grai-pack -runtime "$DIST/runtime" -out "$DIST/packages" \
+        -worker "$DIST/grai-sql$ext" -version "$VERSION"
+      ;;
+    *) echo "GRAI_CONNECTOR_BUILD must be jvm or go." >&2; exit 1 ;;
+  esac
   overlay=(-overlay "$DIST/packages/overlay.json")
 fi
 

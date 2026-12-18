@@ -32,11 +32,8 @@ jobs:
         run: |
           GRAI_TEST_PACKAGE_DIR="$PWD/dist/packages" go test -count=1 -overlay dist/packages/overlay.json \
             -run '^Test(PackageParity|PackagedConnectors.*|PackageAccess)$' ./internal/ops
-      - name: Verify isolated native SQL worker
-        working-directory: workers/sql
-        run: |
-          go vet ./...
-          go test -race -count=1 ./...
+      - name: Build and verify all native connector candidates
+        run: bash scripts/check-go-connectors.sh
       - name: Vet (CGO_ENABLED=0)
         env:
           CGO_ENABLED: "0"
