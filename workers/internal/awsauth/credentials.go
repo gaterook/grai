@@ -235,7 +235,7 @@ func (v Spec) SignWith(ctx context.Context, s worker.Session, keys aws.Credentia
 	// The SDK canonicalizes query parameter order for the signature. Transmit
 	// the approved byte-for-byte request target, preserving repeated values.
 	signed := req.Clone(ctx)
-	if e := v4.NewSigner().SignHTTP(ctx, keys, signed, hash, service, v.region, time.Now().UTC()); e != nil {
+	if e := v4.NewSigner().SignHTTP(ctx, keys, signed, hash, service, v.region, time.Now().UTC(), func(o *v4.SignerOptions) { o.DisableURIPathEscaping = service == "s3" }); e != nil {
 		return worker.PublicError("AWS request signing failed.")
 	}
 	req.Header = signed.Header
@@ -262,3 +262,16 @@ func (v Spec) CallerIdentity(ctx context.Context, s worker.Session, keys aws.Cre
 	}
 	return *out.Arn, *out.Account, nil
 }
+
+// CompatibleS3 accepts a provider-specific signing region and static key ID.
+// A custom S3 endpoint never receives an AWS profile or assumed role.
+func CompatibleS3(data json.RawMessage, pointer, region string) (Spec, error) {
+	v := Spec{Source: "accessKey", region: region, pointer: pointer}
+	if json.Unmarshal(data, &v) != nil || v.Source != "accessKey" || v.RoleARN != "" || !s3Region.MatchString(region) || !s3Key.MatchString(v.AccessKeyID) {
+		return v, worker.PublicError("Use a provider access key and signing region for this S3-compatible endpoint.")
+	}
+	return v, nil
+}
+
+var s3Region = regexp.MustCompile("^[a-z0-9][a-z0-9-]{0,62}$")
+var s3Key = regexp.MustCompile("^[A-Za-z0-9._+-]{3,128}$")
