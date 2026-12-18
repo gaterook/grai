@@ -104,27 +104,41 @@ if [[ -z "${CGO_ENABLED:-}" ]]; then
   fi
 fi
 
-echo "==> Building GRAI binary (CGO_ENABLED=${CGO_ENABLED})..."
-CGO_ENABLED="$CGO_ENABLED" "$GO_BIN" build \
-  -trimpath \
-  -ldflags "-s -w -X github.com/gaterook/grai/internal/version.Version=$VERSION -X github.com/gaterook/grai/internal/version.Commit=$COMMIT -X github.com/gaterook/grai/internal/version.BuildDate=$BUILD_DATE" \
-  -o "$DIST/grai" \
-  "$ROOT/cmd/grai"
-
+cd "$ROOT"
+overlay=()
 if [[ "${SKIP_JVM:-0}" != "1" ]]; then
   echo "==> Building JVM plugin-host and connector module JARs..."
   (cd "$ROOT/jvm" && "$MVN_BIN" -q -DskipTests package)
+  cp "$ROOT/jvm/plugin-host/target/plugin-host.jar" "$DIST/runtime/plugin-host.jar"
+  # Only ship artifacts from the current build.
+  rm -f "$DIST/runtime/modules/"*.jar
+  for jar in "$ROOT"/jvm/modules/*/target/*.jar; do
+    [[ -f "$jar" ]] || continue
+    base="$(basename "$jar")"
+    [[ "$base" == original-* ]] && continue
+    cp "$jar" "$DIST/runtime/modules/$base"
+  done
+
+  echo "==> Building the separate read-only Go SQL pilot..."
+  ext=""
+  if [[ "$("$GO_BIN" env GOOS)" == windows ]]; then ext=".exe"; fi
+  (cd workers/sql && CGO_ENABLED=0 GOWORK=off "$GO_BIN" build -trimpath -ldflags "-s -w" -o "$DIST/grai-sql$ext" .)
+  rm -f "$DIST/packages/"grai-runtime-*.gz
+  "$GO_BIN" run ./cmd/grai-pack -runtime "$DIST/runtime" -out "$DIST/packages" \
+    -worker "$DIST/grai-sql$ext" -version "$VERSION"
+  overlay=(-overlay "$DIST/packages/overlay.json")
 fi
 
-if [[ -f "$ROOT/jvm/plugin-host/target/plugin-host.jar" ]]; then
-  cp "$ROOT/jvm/plugin-host/target/plugin-host.jar" "$DIST/runtime/plugin-host.jar"
-fi
-for jar in "$ROOT"/jvm/modules/*/target/*.jar; do
-  [[ -f "$jar" ]] || continue
-  base="$(basename "$jar")"
-  [[ "$base" == original-* ]] && continue
-  cp "$jar" "$DIST/runtime/modules/$base"
-done
+echo "==> Building GRAI binary (CGO_ENABLED=${CGO_ENABLED})..."
+CGO_ENABLED="$CGO_ENABLED" "$GO_BIN" build \
+  ${overlay[@]+"${overlay[@]}"} -trimpath \
+  -ldflags "-s -w -X github.com/gaterook/grai/internal/version.Version=$VERSION -X github.com/gaterook/grai/internal/version.Commit=$COMMIT -X github.com/gaterook/grai/internal/version.BuildDate=$BUILD_DATE" \
+  -o "$DIST/grai" \
+  "$ROOT/cmd/grai"
+# Client bundle creation must not write a full runtime into the builder's home.
+stage_home="$(mktemp -d)"
+trap 'rm -rf "$stage_home"' EXIT
+export GRAI_HOME="$stage_home"
 
 echo "==> Staging Codex, Claude Code, and Claude Desktop (.mcpb) packages..."
 "$DIST/grai" clients connect codex --output "$DIST/codex" --no-cli --no-open >/dev/null

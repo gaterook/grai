@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gaterook/grai/internal/packages"
 	"github.com/gaterook/grai/internal/platform"
 	"github.com/gaterook/grai/internal/version"
 	"github.com/gaterook/grai/packaging"
@@ -461,6 +462,9 @@ func ConnectCursor(opts Options) (Result, error) {
 // ── Shared Staging & Config Merge Helpers ───────────────────────────────────────────────────────
 
 func appendSyncedRuntimeNote(res *Result, homeDir, binaryPath string) error {
+	if len(packages.Release().Assets) > 0 {
+		return nil
+	}
 	synced, err := syncRuntimeIfPresent(homeDir, binaryPath)
 	if err != nil {
 		return err

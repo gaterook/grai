@@ -1,0 +1,292 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gaterook/grai/internal/gpp"
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+)
+
+var (
+	errFile        = errors.New("Choose an existing local SQLite file outside GRAI's private directory.")
+	errCredentials = errors.New("The SQL worker could not obtain a scoped database login.")
+	errDestination = errors.New("Database destination or TLS settings are outside the SQL worker's network grant.")
+)
+
+// Resolve links for every open, including aliases of the core's own database.
+func sqliteFile(file, home string) (string, error) {
+	if !filepath.IsAbs(file) || len(file) > 4096 || strings.HasPrefix(file, "//") || strings.HasPrefix(file, `\\`) || strings.ContainsAny(file, "?#") || strings.IndexFunc(file, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
+		return "", errFile
+	}
+	if runtime.GOOS == "windows" && strings.Contains(strings.TrimPrefix(file, filepath.VolumeName(file)), ":") {
+		return "", errFile
+	}
+	path, err := filepath.EvalSymlinks(file)
+	if err != nil || strings.HasPrefix(path, `\\`) {
+		return "", errFile
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", errFile
+	}
+	private, err := os.Stat(home)
+	if err != nil || !private.IsDir() {
+		return "", errFile
+	}
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		d, err := os.Stat(dir)
+		if err != nil || os.SameFile(d, private) {
+			return "", errFile
+		}
+		if dir == filepath.Dir(dir) {
+			break
+		}
+	}
+	for _, base := range []string{"grai.db", "gateway.db"} {
+		db, err := os.Stat(filepath.Join(home, base))
+		if err == nil && os.SameFile(db, info) {
+			return "", errFile
+		}
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", errFile
+	}
+	defer f.Close()
+	head := make([]byte, 16)
+	if _, err = io.ReadFull(f, head); err != nil || !bytes.Equal(head, []byte("SQLite format 3\x00")) {
+		return "", errFile
+	}
+	return path, nil
+}
+
+func (q query) sqlite(home string) (*sql.DB, error) {
+	path, err := sqliteFile(q.cfg.Connection.File, home)
+	if err != nil {
+		return nil, err
+	}
+	path = filepath.ToSlash(path)
+	if runtime.GOOS == "windows" {
+		path = "/" + path
+	}
+	busy := 2000
+	if q.cfg.Advanced.BusyTimeoutMs != nil {
+		busy = *q.cfg.Advanced.BusyTimeoutMs
+	}
+	if busy < 0 || busy > 30000 {
+		return nil, errConfig
+	}
+	u := url.URL{Scheme: "file", Path: path}
+	opts := url.Values{
+		"mode":        {"ro"},
+		"_defensive":  {"1"},
+		"_dqs":        {"0"},
+		"_query_only": {"1"},
+		"_pragma":     {"trusted_schema(0)", "temp_store(memory)", "busy_timeout(" + strconv.Itoa(busy) + ")"},
+	}
+	u.RawQuery = opts.Encode()
+	return sql.Open("sqlite", u.String())
+}
+
+func (w *worker) login(ctx context.Context, p gpp.ExecuteParams, username string) (string, string, error) {
+	const field = "/credentials/password"
+	params := gpp.SecretFieldParams{CallToken: p.CallToken, Field: field}
+	raw, err := w.peer.Call(ctx, gpp.MethodSecretsMeta, params)
+	var meta gpp.SecretMetaResult
+	if err != nil || json.Unmarshal(raw, &meta) != nil {
+		return "", "", errCredentials
+	}
+	if !meta.Set {
+		if username == "" || slices.Contains(p.Connection.SecretFields, field) {
+			return "", "", errCredentials
+		}
+		return username, "", nil
+	}
+	if meta.Source == "dynamic" || slices.Contains(p.Connection.SecretFields, "/credentials/user") {
+		raw, err = w.peer.Call(ctx, gpp.MethodSecretsLogin, params)
+		var login gpp.SecretLoginResult
+		if err != nil || json.Unmarshal(raw, &login) != nil || login.Encoding != "utf8" || login.Username == "" {
+			return "", "", errCredentials
+		}
+		return login.Username, login.Password, nil
+	}
+	raw, err = w.peer.Call(ctx, gpp.MethodSecretsGet, params)
+	var secret gpp.SecretResult
+	if username == "" || err != nil || json.Unmarshal(raw, &secret) != nil || secret.Encoding != "utf8" {
+		return "", "", errCredentials
+	}
+	return username, secret.Value, nil
+}
+
+func permitted(ip netip.Addr, grant gpp.EgressGrant, plaintext bool) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.Zone() != "" || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	if plaintext && !ip.IsLoopback() {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() {
+		for _, cidr := range grant.AllowPrivate {
+			if p, err := netip.ParsePrefix(cidr); err == nil && p.Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
+	return ip.IsGlobalUnicast()
+}
+
+// Resolve once and give the driver a pinned numeric destination. A second DNS
+// lookup must not change the target after checking the egress grant.
+func (q query) target(ctx context.Context, grant gpp.EgressGrant) (string, int, error) {
+	c := q.cfg.Connection
+	port := c.Port
+	if port == 0 {
+		port = 5432
+		if q.kind == "mysql" {
+			port = 3306
+		}
+	}
+	address := net.JoinHostPort(c.Host, strconv.Itoa(port))
+	if !slices.Contains(grant.Hosts, c.Host) || slices.Contains(grant.CorePorts, port) ||
+		(c.Port != 0 || len(grant.TCP) > 0) && !slices.Contains(grant.TCP, address) {
+		return "", 0, errDestination
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", c.Host)
+	if err != nil || len(ips) == 0 {
+		return "", 0, errDestination
+	}
+	for _, ip := range ips {
+		if !permitted(ip, grant, c.SSLMode == "disable") {
+			return "", 0, errDestination
+		}
+	}
+	return ips[0].Unmap().String(), port, nil
+}
+
+func (w *worker) open(ctx context.Context, p gpp.ExecuteParams, q query) (*sql.DB, error) {
+	if q.kind == "sqlite" {
+		return q.sqlite(w.home)
+	}
+	ip, port, err := q.target(ctx, p.Egress)
+	if err != nil {
+		return nil, err
+	}
+	user, pw, err := w.login(ctx, p, q.cfg.Credentials.User)
+	if err != nil {
+		return nil, err
+	}
+	timeout := time.Duration(q.cfg.Advanced.ConnectTimeoutMs) * time.Millisecond
+	if timeout == 0 {
+		timeout = 5 * time.Second
+	}
+	var encryption *tls.Config
+	if q.cfg.Connection.SSLMode != "disable" {
+		encryption = &tls.Config{ServerName: q.cfg.Connection.Host, MinVersion: tls.VersionTLS12}
+	}
+	addr := net.JoinHostPort(ip, strconv.Itoa(port))
+	dial := func(ctx context.Context, network, target string) (net.Conn, error) {
+		if network != "tcp" || target != addr {
+			return nil, errDestination
+		}
+		return (&net.Dialer{Timeout: timeout}).DialContext(ctx, network, addr)
+	}
+	if q.kind == "mysql" {
+		cfg := mysql.NewConfig()
+		cfg.User, cfg.Passwd, cfg.DBName = user, pw, q.database
+		cfg.Net, cfg.Addr, cfg.TLS, cfg.Timeout, cfg.DialFunc = "tcp", addr, encryption, timeout, dial
+		connector, err := mysql.NewConnector(cfg)
+		if err != nil {
+			return nil, err
+		}
+		return sql.OpenDB(connector), nil
+	}
+	// pgx requires ParseConfig to initialize its internal defaults. Do not
+	// interpolate any user, password or database data into connection strings.
+	cfg, err := pgx.ParseConfig("host=127.0.0.1 user=pilot dbname=postgres sslmode=disable")
+	if err != nil {
+		return nil, err
+	}
+	cfg.Host, cfg.Port, cfg.User, cfg.Password, cfg.Database = ip, uint16(port), user, pw, q.database
+	cfg.TLSConfig, cfg.Fallbacks, cfg.ConnectTimeout, cfg.DialFunc = encryption, nil, timeout, dial
+	cfg.RuntimeParams = map[string]string{"search_path": "pg_catalog"}
+	return stdlib.OpenDB(*cfg), nil
+}
+
+func (w *worker) perform(parent context.Context, p gpp.ExecuteParams, q query) (gpp.ToolResult, error) {
+	var empty gpp.ToolResult
+	ms := int64(30000)
+	for _, timeout := range []int64{p.TimeoutMs, p.Limits.StatementTimeoutMs, p.Limits.ToolTimeoutMs, int64(q.cfg.Advanced.StatementTimeoutMs)} {
+		if timeout > 0 {
+			ms = min(ms, timeout)
+		}
+	}
+	ctx, cancel := context.WithTimeout(parent, time.Duration(ms)*time.Millisecond)
+	defer cancel()
+	db, err := w.open(ctx, p, q)
+	if err != nil {
+		return empty, err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return empty, err
+	}
+	defer conn.Close()
+	if q.kind == "sqlite" {
+		// Bound each SQLite row before the driver allocates it. Per-call row and
+		// byte limits below apply to the entire result.
+		if _, err = sqlite.Limit(conn, sqlite3.SQLITE_LIMIT_LENGTH, gpp.MaxFrameBytes/2); err != nil {
+			return empty, err
+		}
+	}
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return empty, err
+	}
+	defer tx.Rollback()
+	if q.tool == "test" {
+		var n int
+		query := "SELECT 1"
+		if q.kind == "sqlite" {
+			query = "SELECT count(*) FROM sqlite_schema"
+		}
+		err = tx.QueryRowContext(ctx, query).Scan(&n)
+		return empty, err
+	}
+	if p.Limits.MaxRows <= 0 || p.Limits.MaxResponseBytes <= 0 {
+		return empty, errConfig
+	}
+	q.limit = min(q.limit, p.Limits.MaxRows)
+	switch q.tool {
+	case "sql_list_schemas":
+		return q.list(ctx, tx)
+	case "sql_describe_table":
+		return q.describe(ctx, tx)
+	case "sql_query":
+		return q.run(ctx, tx, p.Limits)
+	}
+	return empty, errStatement
+}

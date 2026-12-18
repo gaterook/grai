@@ -1986,7 +1986,7 @@ export function createDatabasePicker(opts = {}) {
     render();
   };
 
-  const load = async (trustHostKey = false) => {
+  const load = async (trustHostKey = false, automatic = false) => {
     if (!canDiscover() || loading || destroyed) return;
     loading = true;
     statusText = 'Loading databases…';
@@ -2002,10 +2002,15 @@ export function createDatabasePicker(opts = {}) {
     };
     const existing = opts.getExisting?.() || '';
     if (existing) body.existing = existing;
+    if (automatic) body.automatic = true;
 
     try {
       const res = await doRequest(body);
       if (destroyed) return;
+      if (automatic && res?.skipped) {
+        statusText = '';
+        return;
+      }
 
       if (fhIsRecord(res?.autoTrustedConfigPatch)) {
         opts.onConfigPatch?.(res.autoTrustedConfigPatch);
@@ -2054,7 +2059,7 @@ export function createDatabasePicker(opts = {}) {
     autoTimer = win.setTimeout(() => {
       autoTimer = null;
       lastAutoFp = fp;
-      void load(false);
+      void load(false, true);
     }, autoLoadDelayMs);
   };
 

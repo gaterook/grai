@@ -2696,6 +2696,79 @@ test('createSuggestionController merges local + service, drops stale responses, 
   assert.match(notesEl.textContent, /Checking service/);
 });
 
+test('package preparation runs only after explicit selection, preserves input and polls without testing', async t => {
+  const calls = [];
+  const replies = [
+    { state: 'pending' },
+    { state: 'downloading', received: 512, total: 1024 },
+    { state: 'failed' },
+    { state: 'cached' },
+    { state: 'pending' },
+  ];
+  const h = createWindow(connHtml, {
+    mode: 'loopback',
+    bootstrap: { mode: 'loopback', csrfToken: 'csrf', initialData: { preselectType: 'postgres' } },
+    fetchImpl: async (url, init) => {
+      let response = {};
+      if (url.endsWith('/package')) {
+        assert.equal(init.headers['X-GRAI-CSRF'], 'csrf');
+        assert.equal(init.body, undefined, 'package requests contain no connection data');
+        calls.push(init.method);
+        response = replies.shift();
+      }
+      if (url.includes('/form?')) response = { schema: REAL_TUNNEL_POSTGRES_SCHEMA, ticket: 'local' };
+      if (url.includes('/connections/test')) calls.push('unexpected-test');
+      return { ok: true, text: async () => JSON.stringify(response) };
+    },
+  });
+  const form = mountConnectionForm(h.win);
+  t.after(() => form.destroy());
+  await settle();
+  assert.deepEqual(calls, [], 'preselection should not start a download');
+  h.el('back-button').click();
+  const card = buildConnectorCatalog().flatMap(g => g.cards).find(c => c.type === 'postgres' && !c.variant);
+  await form.selectConnector(card);
+  await settle();
+  assert.deepEqual(calls, ['POST']);
+  assert.equal(h.el('test-connection-button').disabled, true);
+  h.el('conn-name').value = 'orders-live';
+  await h.advance(800);
+  assert.match(h.el('package-status').textContent, /50%/);
+  await h.advance(800);
+  assert.equal(h.el('package-retry').hidden, false);
+  h.el('package-retry').click();
+  await settle();
+  assert.equal(h.el('conn-name').value, 'orders-live');
+  assert.match(h.el('package-status').textContent, /downloaded/i);
+  assert.equal(h.el('test-connection-button').disabled, false);
+  await form.selectConnector(card);
+  h.el('back-button').click();
+  await h.advance(2000);
+  assert.equal(h.el('package-panel').hidden, true);
+  assert.deepEqual(calls, ['POST', 'GET', 'GET', 'POST', 'POST'], 'back cancels polling without sending a test');
+});
+
+test('automatic database discovery can be skipped without affecting manual loading', async t => {
+  const h = createWindow(connHtml, { mode: 'loopback', bootstrap: { mode: 'loopback' } });
+  const calls = [];
+  const picker = createDatabasePicker({
+    win: h.win, doc: h.document, mode: 'create',
+    getType: () => 'postgres',
+    getConfig: () => ({ connection: { host: 'db.local' }, credentials: { user: 'reader' } }),
+    requestDatabases: async body => {
+      calls.push(body.automatic);
+      return body.automatic ? { skipped: true } : { ok: true, databases: ['orders'] };
+    },
+  });
+  t.after(() => picker.destroy());
+  picker.scheduleAutoLoad();
+  await h.advance(1600);
+  assert.doesNotMatch(picker.element.textContent, /Could not load|Loading databases/);
+  await picker.load();
+  assert.deepEqual(calls, [true, undefined]);
+  assert.ok(picker.element.querySelector('[data-db-checkbox="orders"]'));
+});
+
 test('createDatabasePicker, createProjectPicker, and createFileBrowser handle discovery, search > 8 DBs, legacy migration, partial warnings, and selection', async t => {
   const h = createWindow(connHtml, { mode: 'loopback', bootstrap: { mode: 'loopback' } });
 

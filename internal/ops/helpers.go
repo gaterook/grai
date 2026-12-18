@@ -39,6 +39,7 @@ const (
 // When Existing is set (connection ID or name), untouched stored secrets are resolved from
 // vault server-side without ever sending secret values to the browser.
 type HelperRequest struct {
+	Automatic    bool           `json:"automatic,omitempty"`
 	Type         string         `json:"type"`
 	Env          string         `json:"env,omitempty"`
 	Config       map[string]any `json:"config,omitempty"`
@@ -69,6 +70,7 @@ func (r SuggestResult) MarshalJSON() ([]byte, error) {
 
 // DiscoverDatabasesResult is returned by DiscoverDatabases.
 type DiscoverDatabasesResult struct {
+	Skipped                bool                     `json:"skipped,omitempty"`
 	OK                     bool                     `json:"ok"`
 	Databases              []string                 `json:"databases"`
 	DiscoveryComplete      bool                     `json:"discoveryComplete"`
@@ -264,6 +266,9 @@ func (e *Engine) SuggestConnection(ctx context.Context, req HelperRequest) (*Sug
 		return nil, err
 	}
 	defer prep.cleanup()
+	if e.inactivePackage(prep.connType) {
+		return &SuggestResult{Fields: map[string]gpp.SuggestedField{}, Notes: []string{}}, nil
+	}
 
 	callTaint := newDraftCallTaint()
 	defer callTaint.Clear()
@@ -299,7 +304,7 @@ func (e *Engine) SuggestConnection(ctx context.Context, req HelperRequest) (*Sug
 			SecretFields: prep.allSecretFields,
 		}.WithComputedHash()
 
-		mod, hp, herr := e.getJVMHostForType(ctx, prep.connType, localDBWriteDirs(connCfg, e.homeDir)...)
+		mod, hp, herr := e.getConnectorHost(ctx, prep.connType, localDBWriteDirs(connCfg, e.homeDir)...)
 		if herr == nil {
 			provider := &overlaySecretProvider{
 				base:            prep.baseProvider,
@@ -805,6 +810,9 @@ func (e *Engine) DiscoverDatabases(ctx context.Context, req HelperRequest) (*Dis
 	}
 	defer prep.cleanup()
 
+	if req.Automatic && e.inactivePackage(prep.connType) {
+		return &DiscoverDatabasesResult{Skipped: true, Databases: []string{}}, nil
+	}
 	out := &DiscoverDatabasesResult{
 		Databases: []string{},
 	}
@@ -845,7 +853,7 @@ func (e *Engine) DiscoverDatabases(ctx context.Context, req HelperRequest) (*Dis
 			SecretFields: prep.allSecretFields,
 		}.WithComputedHash()
 
-		mod, hp, herr := e.getJVMHostForType(ctx, prep.connType, localDBWriteDirs(connCfg, e.homeDir)...)
+		mod, hp, herr := e.getConnectorHost(ctx, prep.connType, localDBWriteDirs(connCfg, e.homeDir)...)
 		if herr != nil {
 			out.Error = &gpp.TestError{Code: "RUNTIME_UNAVAILABLE", Message: e.masker.Text(herr.Error(), callTaint.taint, mask.SecretsOnly).Text}
 			return out, nil
@@ -1000,7 +1008,7 @@ func (e *Engine) DiscoverProjects(ctx context.Context, req HelperRequest) (*Disc
 		SecretFields: prep.allSecretFields,
 	}.WithComputedHash()
 
-	mod, hp, herr := e.getJVMHostForType(ctx, prep.connType, localDBWriteDirs(connCfg, e.homeDir)...)
+	mod, hp, herr := e.getConnectorHost(ctx, prep.connType, localDBWriteDirs(connCfg, e.homeDir)...)
 	if herr != nil {
 		out.Error = &gpp.TestError{Code: "RUNTIME_UNAVAILABLE", Message: e.masker.Text(herr.Error(), callTaint.taint, mask.SecretsOnly).Text}
 		return out, nil
@@ -1156,7 +1164,7 @@ func (e *Engine) BrowseRemoteFiles(ctx context.Context, req HelperRequest) (*Bro
 			SecretFields: prep.allSecretFields,
 		}.WithComputedHash()
 
-		mod, hp, herr := e.getJVMHostForType(ctx, prep.connType, localDBWriteDirs(connCfg, e.homeDir)...)
+		mod, hp, herr := e.getConnectorHost(ctx, prep.connType, localDBWriteDirs(connCfg, e.homeDir)...)
 		if herr != nil {
 			out.Error = &gpp.TestError{Code: "RUNTIME_UNAVAILABLE", Message: e.masker.Text(herr.Error(), callTaint.taint, mask.SecretsOnly).Text}
 			return out, nil

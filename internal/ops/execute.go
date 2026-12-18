@@ -120,7 +120,7 @@ func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionCon
 		return res, nil
 	}
 
-	mod, hp, err := e.getJVMHostForType(ctx, connCfg.Type, localDBWriteDirs(connCfg, e.homeDir)...)
+	mod, hp, err := e.getConnectorHost(ctx, connCfg.Type, localDBWriteDirs(connCfg, e.homeDir)...)
 	if err != nil {
 		return gpp.TestResult{OK: false, Error: &gpp.TestError{Code: "RUNTIME_UNAVAILABLE", Message: err.Error()}}, nil
 	}
@@ -333,7 +333,7 @@ func (e *Engine) CheckConnectionHealth(ctx context.Context, idOrName string) (Co
 	}.WithComputedHash()
 
 	startCtx, startCancel := context.WithTimeout(ctx, healthHostStartTimeout)
-	mod, hp, err := e.getJVMHostForType(startCtx, conn.Type, localDBWriteDirs(connCfg, e.homeDir)...)
+	mod, hp, err := e.getConnectorHost(startCtx, conn.Type, localDBWriteDirs(connCfg, e.homeDir)...)
 	startCancel()
 	if err != nil {
 		h := ConnectionHealth{
@@ -446,6 +446,14 @@ func (e *Engine) CheckAllConnectionsHealth(ctx context.Context) map[string]Conne
 			case <-ctx.Done():
 				return
 			}
+			if conn.Enabled && e.inactivePackage(conn.Type) {
+				h := ConnectionHealth{State: "idle", Message: "Connector starts on first use", CheckedAt: e.store.Now().UTC()}
+				e.setConnectionHealth(conn.ID, h)
+				mu.Lock()
+				results[conn.ID] = h
+				mu.Unlock()
+				return
+			}
 			h, herr := e.CheckConnectionHealth(ctx, conn.ID)
 			if herr != nil {
 				h = ConnectionHealth{
@@ -519,7 +527,7 @@ func (e *Engine) ListConnectorResources(ctx context.Context, idOrName string) (j
 		b, _ := json.Marshal(res)
 		return json.RawMessage(b), nil
 	}
-	mod, hp, err := e.getJVMHostForType(ctx, conn.Type)
+	mod, hp, err := e.getConnectorHost(ctx, conn.Type)
 	if err != nil {
 		return nil, err
 	}
@@ -580,7 +588,7 @@ func (e *Engine) ReadConnectorResource(ctx context.Context, idOrName, uri string
 		}
 		return masked, nil
 	}
-	mod, hp, err := e.getJVMHostForType(ctx, conn.Type)
+	mod, hp, err := e.getConnectorHost(ctx, conn.Type)
 	if err != nil {
 		return nil, err
 	}
@@ -624,7 +632,7 @@ func (e *Engine) FetchLiveConnectorTools(ctx context.Context, endpointSlug, conn
 	if err != nil {
 		return nil, err
 	}
-	mod, hp, err := e.getJVMHostForType(ctx, connType)
+	mod, hp, err := e.getConnectorHost(ctx, connType)
 	if err != nil {
 		return nil, err
 	}
@@ -1661,7 +1669,7 @@ func (e *Engine) classifyAndDescribe(
 		return cls, preview, nil, nil
 	}
 
-	_, hp, err := e.getJVMHostForType(ctx, conn.Type, localDBWriteDirs(*connCfg, e.homeDir)...)
+	_, hp, err := e.getConnectorHost(ctx, conn.Type, localDBWriteDirs(*connCfg, e.homeDir)...)
 	if err != nil {
 		return nil, gpp.ActionPreview{}, nil, err
 	}
@@ -1750,7 +1758,7 @@ func (e *Engine) executeConnectorTool(
 			return gpp.ToolResult{}, 0, err
 		}
 	} else {
-		m, hp, err := e.getJVMHostForType(ctx, conn.Type, localDBWriteDirs(connCfg, e.homeDir)...)
+		m, hp, err := e.getConnectorHost(ctx, conn.Type, localDBWriteDirs(connCfg, e.homeDir)...)
 		if err != nil {
 			return gpp.ToolResult{}, 0, err
 		}
@@ -1800,12 +1808,15 @@ func (e *Engine) executeConnectorTool(
 	return limited, masked.Outcome.Fields, nil
 }
 
-func (e *Engine) getJVMHostForType(ctx context.Context, connType string, rwPaths ...string) (ModuleInfo, *gpp.HostProcess, error) {
+func (e *Engine) getConnectorHost(ctx context.Context, connType string, rwPaths ...string) (ModuleInfo, *gpp.HostProcess, error) {
 	mod, ok := e.runtime.ByType[strings.ToLower(strings.TrimSpace(connType))]
 	if !ok {
 		return ModuleInfo{}, nil, fmt.Errorf("no JVM module JAR discovered for connector type %q", connType)
 	}
 	spec := mod.HostSpec(e.homeDir)
+	if err := e.configurePackagedHost(&spec, mod); err != nil {
+		return ModuleInfo{}, nil, err
+	}
 	if len(rwPaths) > 0 {
 		spec.ReadWritePaths = append(spec.ReadWritePaths, rwPaths...)
 	}

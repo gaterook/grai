@@ -1841,8 +1841,63 @@ export function mountConnectionForm(win, options = {}) {
     updateSecurityBadge();
   };
 
-  const selectConnector = async (card, parsedPasteToApply = null) => {
+  let selection = 0;
+  let packageTimer = null;
+  let packagePending = false;
+  const clearPackage = () => {
+    selection++;
+    if (packageTimer !== null) win.clearTimeout(packageTimer);
+    packageTimer = null;
+    packagePending = false;
+    byId('package-panel').hidden = true;
+  };
+
+  // Only an explicit selection may request bytes. Polls carry no form
+  // values and never trigger a connection test, including on completion.
+  const watchPackage = async (id, start) => {
+    if (transport.mode !== 'loopback' || destroyed || !selectedCard || id !== selection) return;
+    const panel = byId('package-panel');
+    const label = byId('package-status');
+    const retry = byId('package-retry');
+    if (start) {
+      packagePending = true;
+      setBusy(busy);
+      retry.hidden = true;
+      label.textContent = 'Checking connector package…';
+      panel.hidden = false;
+    }
+    let result;
+    try {
+      const path = `/api/connector-types/${encodeURIComponent(selectedCard.type)}/package`;
+      result = await transport.requestHttp(start ? 'POST' : 'GET', path);
+    } catch {
+      result = { state: 'failed' };
+    }
+    if (destroyed || id !== selection) return;
+    const state = result?.state;
+    packagePending = state === 'pending' || state === 'downloading';
+    setBusy(busy);
+    if (packagePending) {
+      const percent = result.total > 0 ? Math.min(100, Math.floor(100 * result.received / result.total)) : 0;
+      label.textContent = state === 'pending' ? 'Preparing connector download…'
+        : percent === 100 ? 'Checking connector dependencies…'
+        : percent > 0 ? `Downloading connector… ${percent}%` : 'Downloading connector…';
+      packageTimer = win.setTimeout(() => void watchPackage(id, false), 800);
+    } else if (state === 'failed' || state === 'missing') {
+      label.textContent = 'Connector download incomplete. Check your network and retry.';
+      retry.hidden = false;
+    } else {
+      panel.hidden = state !== 'cached' && state !== 'active';
+      label.textContent = state === 'active' ? 'Connector ready.' : 'Connector downloaded. It will start on first use.';
+    }
+  };
+  const retryPackage = () => void watchPackage(selection, true);
+
+  const selectConnector = async (card, parsedPasteToApply = null, explicit = true) => {
+    clearPackage();
+    const id = selection;
     selectedCard = card;
+    currentSpec = null;
     secretState.clear();
     nameTouched = false;
     validationErrors = {};
@@ -1870,6 +1925,7 @@ export function mountConnectionForm(win, options = {}) {
     baseBadge.hidden = !card.compatibleWith;
     if (card.compatibleWith) baseBadge.textContent = `Uses ${card.compatibleWith} connector`;
     byId('selected-connector-desc').textContent = card.description;
+    if (explicit && card.type !== 'mcp-server') void watchPackage(id, true);
 
     const baseSlug = slugifyName(card.variant || card.type) || 'conn';
     byId('conn-name').value = `${baseSlug}-dev`;
@@ -1887,6 +1943,7 @@ export function mountConnectionForm(win, options = {}) {
         const res = transport.mode === 'loopback'
           ? await transport.requestHttp('GET', `/api/connector-types/${encodeURIComponent(card.type)}/form?env=${encodeURIComponent(env)}`)
           : await transport.callTool('connection_form_schema', { type: card.type, env });
+        if (destroyed || id !== selection) return;
         const data = isRecord(res?.structuredContent) ? res.structuredContent : res;
         if (isRecord(data) && isRecord(data.schema)) {
           schema = data.schema;
@@ -1901,7 +1958,9 @@ export function mountConnectionForm(win, options = {}) {
         // Fallback schema keeps form responsive when offline or in preview mode.
       }
     }
+    if (destroyed || id !== selection) return;
     currentSpec = { schema, secretFields };
+    setBusy(busy);
     renderSchemaForm(schema, secretFields, card.presetConfig);
     if (parsedPasteToApply?.matched) {
       applyParsedConnection(parsedPasteToApply);
@@ -1914,8 +1973,8 @@ export function mountConnectionForm(win, options = {}) {
 
   const setBusy = nextBusy => {
     busy = nextBusy;
-    byId('test-connection-button').disabled = busy || !selectedCard;
-    byId('save-connection-button').disabled = busy || !selectedCard;
+    byId('test-connection-button').disabled = busy || !currentSpec || packagePending;
+    byId('save-connection-button').disabled = busy || !currentSpec;
     byId('test-connection-button').setAttribute('aria-busy', String(busy));
     byId('save-connection-button').setAttribute('aria-busy', String(busy));
   };
@@ -2022,7 +2081,7 @@ export function mountConnectionForm(win, options = {}) {
   };
 
   const submit = async action => {
-    if (!selectedCard || busy || destroyed) return;
+    if (!selectedCard || !currentSpec || busy || destroyed || (action === 'test' && packagePending)) return;
     showError('');
     showSuccess('');
     const name = byId('conn-name').value.trim();
@@ -2135,7 +2194,7 @@ export function mountConnectionForm(win, options = {}) {
       const target = catalog.flatMap(g => g.cards).find(
         c => c.type === data.preselectType && (data.preselectVariant ? c.variant === data.preselectVariant : !c.variant),
       );
-      if (target) void selectConnector(target);
+      if (target) void selectConnector(target, null, false);
     }
   };
 
@@ -2253,6 +2312,7 @@ export function mountConnectionForm(win, options = {}) {
   };
 
   const onBack = () => {
+    clearPackage();
     selectedCard = null;
     suggestionCtrl?.destroy();
     suggestionCtrl = null;
@@ -2307,6 +2367,7 @@ export function mountConnectionForm(win, options = {}) {
   byId('quick-paste-input')?.addEventListener('paste', onQuickPasteEvent);
   byId('conn-name')?.addEventListener('input', onNameInput);
   byId('change-connector-button').addEventListener('click', onBack);
+  byId('package-retry').addEventListener('click', retryPackage);
   byId('back-button').addEventListener('click', onBack);
   byId('conn-env').addEventListener('change', onEnvChange);
   byId('test-connection-button').addEventListener('click', onTest);
@@ -2319,6 +2380,7 @@ export function mountConnectionForm(win, options = {}) {
   function destroy() {
     if (destroyed) return;
     destroyed = true;
+    clearPackage();
     if (nameTimer !== null) {
       win.clearTimeout(nameTimer);
       nameTimer = null;
@@ -2335,6 +2397,7 @@ export function mountConnectionForm(win, options = {}) {
     byId('quick-paste-input')?.removeEventListener('paste', onQuickPasteEvent);
     byId('conn-name')?.removeEventListener('input', onNameInput);
     byId('change-connector-button').removeEventListener('click', onBack);
+    byId('package-retry').removeEventListener('click', retryPackage);
     byId('back-button').removeEventListener('click', onBack);
     byId('conn-env').removeEventListener('change', onEnvChange);
     byId('test-connection-button').removeEventListener('click', onTest);

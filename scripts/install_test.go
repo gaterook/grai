@@ -19,6 +19,22 @@ import (
 // The local release and the simulated system Java both use this test executable.
 // This also works on Windows, where a script cannot stand in for java.exe.
 func TestMain(m *testing.M) {
+	if len(os.Args) >= 3 && os.Args[1] == "packages" {
+		switch os.Args[2] {
+		case "supported":
+			if os.Getenv("TEST_GRAI_PACKAGES") == "1" {
+				fmt.Println("packages-v1")
+			}
+			return // Some older CLIs may accept unknown arguments.
+		case "prefetch", "configure":
+			call := append(os.Args[1:], os.Getenv("GRAI_HOME"), os.Getenv("GRAI_JAVA_BASE_URL"))
+			if err := os.WriteFile(os.Getenv("TEST_PREFETCH_CALL"), []byte(strings.Join(call, "\n")), 0600); err != nil {
+				panic(err)
+			}
+			return
+		}
+		os.Exit(2)
+	}
 	if len(os.Args) == 2 {
 		switch os.Args[1] {
 		case "version":
@@ -35,7 +51,7 @@ func TestMain(m *testing.M) {
 func TestInstallerJava(t *testing.T) {
 	exe, ext := "", ".tar.gz"
 	installer := []string{"sh", "install.sh"}
-	skip := "--no-runtime"
+	skip, homeFlag := "--no-runtime", "--home"
 	switch runtime.GOOS {
 	case "darwin":
 		// Hide macOS JVM registrations even on a machine with a JDK.
@@ -43,7 +59,7 @@ func TestInstallerJava(t *testing.T) {
 	case "windows":
 		exe, ext = ".exe", ".zip"
 		installer = []string{"powershell.exe", "-NoProfile", "-NonInteractive", "-File", "install.ps1", "-NoPathUpdate"}
-		skip = "-NoRuntime"
+		skip, homeFlag = "-NoRuntime", "-GraiHome"
 	case "linux":
 	default:
 		t.Skip("unsupported installer platform")
@@ -124,13 +140,43 @@ func TestInstallerJava(t *testing.T) {
 		}
 	}
 
+	call := filepath.Join(root, "called")
+	t.Setenv("TEST_PREFETCH_CALL", call)
+	t.Setenv("TEST_GRAI_PACKAGES", "1")
+	checkConfigured := func() {
+		t.Helper()
+		want := strings.Join([]string{"packages", "configure", "--base-url", server.URL, home, server.URL + "/java"}, "\n")
+		if data, err := os.ReadFile(call); err != nil || string(data) != want {
+			t.Fatalf("bad configure invocation: %q, %v, want %q", data, err, want)
+		}
+		if err := os.Remove(call); err != nil {
+			t.Fatal(err)
+		}
+	}
 	run("", skip)
+	checkConfigured()
 	t.Setenv("GRAI_SKIP_RUNTIME", "1")
 	run("")
+	checkConfigured()
 	t.Setenv("GRAI_SKIP_RUNTIME", "0")
 	if _, err := os.Stat(filepath.Join(home, "runtime")); !os.IsNotExist(err) {
 		t.Fatal("skipping runtime setup created a runtime directory")
 	}
+	packagesHome := filepath.Join(root, "packages home")
+	preserved := filepath.Join(packagesHome, "runtime", "modules", "unrelated.jar")
+	write(preserved, []byte("existing"))
+	run("", homeFlag, packagesHome)
+	want := strings.Join([]string{"packages", "prefetch", "--background", "--base-url", server.URL, packagesHome, server.URL + "/java"}, "\n")
+	if data, err := os.ReadFile(call); err != nil || string(data) != want {
+		t.Fatalf("bad prefetch invocation: %q, %v, want %q", data, err, want)
+	}
+	if data, err := os.ReadFile(preserved); err != nil || string(data) != "existing" {
+		t.Fatal("package install replaced existing module files")
+	}
+	if _, err := os.Stat(filepath.Join(packagesHome, "runtime", "plugin-host.jar")); !os.IsNotExist(err) {
+		t.Fatal("package install unpacked the legacy runtime")
+	}
+	t.Setenv("TEST_GRAI_PACKAGES", "0")
 	t.Setenv("TEST_JAVA_MAJOR", "25")
 	run("") // A valid Java on PATH needs no download.
 	jar := filepath.Join(home, "runtime", "plugin-host.jar")

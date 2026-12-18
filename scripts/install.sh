@@ -1,9 +1,7 @@
 #!/bin/sh
 # GRAI installer for macOS and Linux (POSIX sh).
-# Downloads the GRAI binary archive and portable JVM connector runtime from
-# GitHub Releases, verifies SHA-256 checksums against checksums.txt, installs
-# `grai` into ~/.local/bin/grai and runtime JARs into ~/.grai/runtime/.
-# Installs a checksum-pinned private JRE if no usable Java 25+ is found.
+# Install the verified CLI first. Package-aware builds download connector archives
+# and any required JRE in the background. Older builds use the full runtime below.
 set -eu
 
 GRAI_REPO="${GRAI_REPO:-gaterook/grai}"
@@ -22,8 +20,8 @@ Usage:
 Options:
   --version <ver>   Release version to install (e.g. v0.6.0 or 0.6.0). Defaults to latest release.
   --bin-dir <dir>   Target directory for the `grai` binary (default: ~/.local/bin).
-  --home <dir>      Target GRAI home for JARs and Java (default: $GRAI_HOME or ~/.grai).
-  --no-runtime      Skip JVM connector JARs and Java setup.
+  --home <dir>      Target GRAI home for packages and Java (default: $GRAI_HOME or ~/.grai).
+  --no-runtime      Skip install-time connector downloads and Java setup.
   --repo <o/r>      GitHub repository slug (default: gaterook/grai).
   -h, --help        Show this help text.
 
@@ -281,7 +279,8 @@ TAG="v${VER}"
 BASE_URL="${GRAI_BASE_URL:-https://github.com/${GRAI_REPO}/releases/download/${TAG}}"
 
 TMPDIR_WORK="$(mktemp -d "${TMPDIR:-/tmp}/grai-install.XXXXXX")"
-trap 'rm -rf "$TMPDIR_WORK"' EXIT INT TERM
+TMP_BIN=""
+trap 'rm -rf "$TMPDIR_WORK"; [ -z "$TMP_BIN" ] || rm -f "$TMP_BIN"' EXIT INT TERM
 
 BIN_ARCHIVE="grai-${VER}-${OS}-${ARCH}.tar.gz"
 RUNTIME_ARCHIVE="grai-runtime-${VER}.tar.gz"
@@ -299,7 +298,17 @@ mkdir -p "${TMPDIR_WORK}/bin-extract"
 tar -xzf "${TMPDIR_WORK}/${BIN_ARCHIVE}" -C "${TMPDIR_WORK}/bin-extract"
 [ -f "${TMPDIR_WORK}/bin-extract/grai" ] || fail "Archive ${BIN_ARCHIVE} did not contain expected 'grai' binary."
 
-if [ "$GRAI_SKIP_RUNTIME" != "1" ]; then
+# Probe on the destination volume in case the temporary directory is noexec.
+TMP_BIN="$(mktemp "${GRAI_BIN_DIR}/.grai.XXXXXX")"
+cp "${TMPDIR_WORK}/bin-extract/grai" "$TMP_BIN"
+chmod 0755 "$TMP_BIN"
+PACKAGE_CLI=0
+if capability="$(GRAI_HOME="$GRAI_HOME" "$TMP_BIN" packages supported </dev/null 2>/dev/null)" &&
+    [ "$capability" = "packages-v1" ]; then
+  PACKAGE_CLI=1
+fi
+
+if [ "$GRAI_SKIP_RUNTIME" != "1" ] && [ "$PACKAGE_CLI" = 0 ]; then
   echo "  -> Downloading ${RUNTIME_ARCHIVE}..."
   download_file "${BASE_URL}/${RUNTIME_ARCHIVE}" "${TMPDIR_WORK}/${RUNTIME_ARCHIVE}"
   verify_checksum "${TMPDIR_WORK}/checksums.txt" "${TMPDIR_WORK}/${RUNTIME_ARCHIVE}" "${RUNTIME_ARCHIVE}"
@@ -330,11 +339,17 @@ if [ "$GRAI_SKIP_RUNTIME" != "1" ]; then
   echo "  ✓ Installed JVM connector runtime: ${GRAI_HOME}/runtime/ (plugin-host.jar + ${MOD_COUNT} modules)"
 fi
 
-TMP_BIN="${GRAI_BIN_DIR}/.grai.tmp.$$"
-cp "${TMPDIR_WORK}/bin-extract/grai" "$TMP_BIN"
-chmod 0755 "$TMP_BIN"
 mv -f "$TMP_BIN" "${GRAI_BIN_DIR}/grai"
+TMP_BIN=""
 echo "  ✓ Installed binary: ${GRAI_BIN_DIR}/grai"
+
+if [ "$PACKAGE_CLI" = 1 ]; then
+  if [ "$GRAI_SKIP_RUNTIME" = 1 ]; then
+    GRAI_HOME="$GRAI_HOME" "${GRAI_BIN_DIR}/grai" packages configure --base-url "$BASE_URL" </dev/null
+  elif ! GRAI_HOME="$GRAI_HOME" "${GRAI_BIN_DIR}/grai" packages prefetch --background --base-url "$BASE_URL" </dev/null; then
+    echo "WARNING: Could not start the background download. Retry with grai packages prefetch." >&2
+  fi
+fi
 
 echo ""
 "${GRAI_BIN_DIR}/grai" version
@@ -355,5 +370,5 @@ Next steps — connect your AI client(s):
   grai clients connect claude-desktop   # Builds & opens grai.mcpb (or add --config-json)
   grai clients connect claude-code      # Claude Code local plugin marketplace
   grai clients connect cursor           # Merges into ~/.cursor/mcp.json
-  grai doctor                           # Verify vault, permissions, Java 25+, and runtime JARs
+  grai doctor                           # Check this installation
 EOF

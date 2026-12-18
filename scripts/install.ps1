@@ -3,12 +3,10 @@
     Install GRAI (GateRook AI Development Kit) on Windows.
 
 .DESCRIPTION
-    Downloads the GRAI Windows binary zip and portable JVM connector runtime zip
-    from GitHub Releases, verifies SHA-256 checksums against checksums.txt,
-    installs grai.exe into %LOCALAPPDATA%\grai\bin (added to User PATH) and
-    runtime JARs into %USERPROFILE%\.grai\runtime\. If Java 25+ is unavailable,
-    installs a SHA-256 verified Azul Zulu JRE there without changing system Java.
-    Use -NoRuntime to skip both the JARs and Java.
+    Installs the verified CLI into %LOCALAPPDATA%\grai\bin (added to User PATH).
+    Package-aware builds download connector archives and any required JRE in
+    the background. Older builds use the full runtime. Use -NoRuntime to skip
+    install-time connector downloads and Java setup.
 
 .EXAMPLE
     irm https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.ps1 | iex
@@ -103,6 +101,15 @@ function Assert-ArchiveHash([string]$ArchivePath, [string]$ArchiveName, [string]
         throw "SHA-256 mismatch for ${ArchiveName}: got $actual, expected $Expected."
     }
     Write-Host "  [ok] Verified SHA-256 for $ArchiveName"
+}
+
+function Test-GraiPackages([string]$Exe) {
+    # Older releases reject this command. Suppress their usage text even on
+    # PowerShell versions that promote native stderr to an error record.
+    $ErrorActionPreference = "Continue"
+    $PSNativeCommandUseErrorActionPreference = $false
+    $capability = & $Exe packages supported 2>$null
+    return ($LASTEXITCODE -eq 0 -and $capability -is [string] -and $capability -ceq "packages-v1")
 }
 
 function Test-GraiJava([string]$Java) {
@@ -214,7 +221,9 @@ $RuntimeArchive = "grai-runtime-$Ver.zip"
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("grai-install-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
 
+$previousGraiHome = $env:GRAI_HOME
 try {
+    $env:GRAI_HOME = $GraiHome
     Write-Host "==> Installing GRAI $Tag (windows/$Arch) from $Repo"
 
     $ChecksumsFile = Join-Path $TmpDir "checksums.txt"
@@ -233,7 +242,8 @@ try {
         throw "Archive $BinArchive did not contain expected grai.exe."
     }
 
-    if (-not $NoRuntime) {
+    $packageCli = Test-GraiPackages $ExtractedExe
+    if (-not $NoRuntime -and -not $packageCli) {
         $RuntimeZipPath = Join-Path $TmpDir $RuntimeArchive
         Write-Host "  -> Downloading $RuntimeArchive..."
         Invoke-WebRequest -Uri "$BaseUrl/$RuntimeArchive" -OutFile $RuntimeZipPath -UseBasicParsing
@@ -267,7 +277,17 @@ try {
     Remove-Item -Path $OldExe -Force -ErrorAction SilentlyContinue
     Write-Host "  [ok] Installed binary: $TargetExe"
 
-    if (-not $NoRuntime) {
+    if ($packageCli -and $NoRuntime) {
+        & $TargetExe packages configure --base-url $BaseUrl
+        if ($LASTEXITCODE -ne 0) { throw "Failed to configure the connector package source." }
+    } elseif ($packageCli) {
+        try {
+            & $TargetExe packages prefetch --background --base-url $BaseUrl
+            if ($LASTEXITCODE -ne 0) { throw "Background download did not start." }
+        } catch {
+            Write-Warning "Could not start the background download. Retry with grai packages prefetch."
+        }
+    } elseif (-not $NoRuntime) {
         $DstModules = Join-Path $DstRuntime "modules"
         New-Item -ItemType Directory -Path $DstModules -Force | Out-Null
 
@@ -311,7 +331,8 @@ try {
     Write-Host "  grai clients connect claude-desktop   # Builds & opens grai.mcpb (or add --config-json)"
     Write-Host "  grai clients connect claude-code      # Claude Code local plugin marketplace"
     Write-Host "  grai clients connect cursor           # Merges into ~/.cursor/mcp.json"
-    Write-Host "  grai doctor                           # Verify vault, permissions, Java 25+, and runtime JARs"
+    Write-Host "  grai doctor                           # Check this installation"
 } finally {
+    $env:GRAI_HOME = $previousGraiHome
     Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
 }

@@ -39,21 +39,23 @@ const (
 	SandboxTrustedFirstParty  SandboxProfileMode = "trusted-first-party"
 )
 
-// HostSpec defines one plugin or connector module JAR to run in a JVM plugin-host subprocess.
+// HostSpec identifies one verified Go worker or a module loaded by the JVM host.
 type HostSpec struct {
-	ID              string
-	Version         string
-	JarPath         string
-	SHA256          string // hex SHA-256; verified before launch when non-empty
-	DataDir         string // defaults to <graiHome>/plugin-data/<ID>
-	MaxHeapMB       int    // clamped to [64, 1024], default 256
-	MaxMetaspaceMB  int    // clamped to [64, 512], default 128
-	MaxInFlight     int    // default 16
-	SandboxMode     SandboxProfileMode
-	ReadOnlyPaths   []string
-	ReadWritePaths  []string
-	ExpectedHashes  map[string]string            // optional tool -> definitionHash check
-	TypeToolHashes  map[string]map[string]string // optional module type -> tool -> definitionHash
+	Native         bool
+	Prepare        func(context.Context) error `json:"-"`
+	ID             string
+	Version        string
+	JarPath        string
+	SHA256         string // hex SHA-256; verified before launch when non-empty
+	DataDir        string // defaults to <graiHome>/plugin-data/<ID>
+	MaxHeapMB      int    // clamped to [64, 1024], default 256
+	MaxMetaspaceMB int    // clamped to [64, 512], default 128
+	MaxInFlight    int    // default 16
+	SandboxMode    SandboxProfileMode
+	ReadOnlyPaths  []string
+	ReadWritePaths []string
+	ExpectedHashes map[string]string            // optional tool -> definitionHash check
+	TypeToolHashes map[string]map[string]string // optional module type -> tool -> definitionHash
 }
 
 func (s HostSpec) Generation() string {
@@ -373,6 +375,11 @@ func LocateJava(explicitPath, graiHome string) (string, int, error) {
 		}
 		if runtime.GOOS != "windows" && fi.Mode()&0o111 == 0 {
 			continue
+		}
+		if runtime.GOOS == "darwin" {
+			if stub, err := os.Stat("/usr/bin/java"); err == nil && os.SameFile(fi, stub) {
+				continue
+			}
 		}
 		major, err := probeJavaMajor(abs)
 		if err != nil {
@@ -808,14 +815,21 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec) (*HostProces
 	if spec.ID == "" || spec.JarPath == "" {
 		return nil, errors.New("gpp: HostSpec requires ID and JarPath")
 	}
-	if m.cfg.PluginHostJar == "" {
-		return nil, errors.New("gpp: PluginHostJar is not configured")
+	if spec.Prepare != nil {
+		if err := spec.Prepare(ctx); err != nil {
+			return nil, fmt.Errorf("prepare %s: %w", spec.ID, err)
+		}
+		spec.Prepare = nil
 	}
-	if _, err := os.Stat(m.cfg.PluginHostJar); err != nil {
-		return nil, fmt.Errorf("gpp: plugin-host.jar missing: %w", err)
+	if !spec.Native {
+		if m.cfg.PluginHostJar == "" {
+			return nil, errors.New("gpp: PluginHostJar is not configured")
+		}
+		if _, err := os.Stat(m.cfg.PluginHostJar); err != nil {
+			return nil, fmt.Errorf("gpp: plugin-host.jar missing: %w", err)
+		}
 	}
-
-	// Verify JAR SHA-256 before launching.
+	// Verify the payload once more at launch, regardless of where it came from.
 	actualSHA, err := sha256File(spec.JarPath)
 	if err != nil {
 		return nil, fmt.Errorf("gpp: read plugin jar %s: %w", spec.JarPath, err)
@@ -827,9 +841,12 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec) (*HostProces
 		spec.SHA256 = actualSHA
 	}
 
-	javaExe, _, err := LocateJava(m.cfg.JavaPath, m.cfg.GraiHome)
-	if err != nil {
-		return nil, err
+	executable := spec.JarPath
+	if !spec.Native {
+		executable, _, err = LocateJava(m.cfg.JavaPath, m.cfg.GraiHome)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	dataDir := spec.DataDir
@@ -871,6 +888,9 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec) (*HostProces
 		"--protocol", strconv.Itoa(ProtocolVersion),
 	}
 
+	if spec.Native {
+		jvmArgs = nil
+	}
 	sandboxKind := ""
 	var cmdName string
 	var cmdArgs []string
@@ -884,11 +904,11 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec) (*HostProces
 			}
 			profile := BuildMacSandboxProfile(m.cfg.GraiHome, userHome, dataDir, spec, ports)
 			cmdName = "/usr/bin/sandbox-exec"
-			cmdArgs = append([]string{"-p", profile, javaExe}, jvmArgs...)
+			cmdArgs = append([]string{"-p", profile, executable}, jvmArgs...)
 		}
 	}
 	if cmdName == "" {
-		cmdName = javaExe
+		cmdName = executable
 		cmdArgs = jvmArgs
 	}
 

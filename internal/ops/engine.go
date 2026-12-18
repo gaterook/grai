@@ -27,6 +27,7 @@ import (
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/inspect"
 	"github.com/gaterook/grai/internal/mask"
+	"github.com/gaterook/grai/internal/packages"
 	"github.com/gaterook/grai/internal/platform"
 	"github.com/gaterook/grai/internal/policy"
 	"github.com/gaterook/grai/internal/secretimport"
@@ -118,8 +119,23 @@ func Open(cfg Config) (*Engine, error) {
 	// Reconcile any orphaned RUNNING approvals from a prior crash/stop.
 	_, _ = appSvc.ReconcileOnStartup(context.Background())
 
-	disc := DiscoverRuntime(home, cfg.RuntimeDir)
-	javaExe, javaMajor, _ := gpp.LocateJava(cfg.JavaPath, home)
+	var disc *RuntimeDiscovery
+	var javaExe string
+	var javaMajor int
+	if index := packages.Release(); len(index.Assets) > 0 && cfg.RuntimeDir == "" && os.Getenv("GRAI_RUNTIME_DIR") == "" {
+		disc, err = packagedRuntime(home, index)
+		if err != nil {
+			st.Close()
+			v.Close()
+			return nil, err
+		}
+		if cfg.JavaPath != "" {
+			javaExe, javaMajor, _ = gpp.LocateJava(cfg.JavaPath, home)
+		}
+	} else {
+		disc = DiscoverRuntime(home, cfg.RuntimeDir)
+		javaExe, javaMajor, _ = gpp.LocateJava(cfg.JavaPath, home)
+	}
 
 	reg := gpp.NewSecretCallbackRegistry()
 	hm := gpp.NewHostManager(gpp.HostManagerConfig{
@@ -463,6 +479,8 @@ func (e *Engine) Status(ctx context.Context) (StatusReport, error) {
 	jvmStatus := "Idle (starts on first connector call)"
 	if len(runningHosts) > 0 {
 		jvmStatus = fmt.Sprintf("%d module host(s) running (%s)", len(runningHosts), strings.Join(runningHosts, ", "))
+	} else if e.runtime.managed() {
+		jvmStatus = "Managed connector archives (activate on first use)"
 	} else if e.javaPath == "" || e.runtime.PluginHostJar == "" {
 		jvmStatus = "JVM runtime unavailable (external MCP connectors still active)"
 	}
@@ -535,19 +553,25 @@ func (e *Engine) Doctor(ctx context.Context) (DoctorReport, error) {
 	}
 
 	// 3. Java 25+ runtime.
-	if e.javaPath != "" && e.javaMajor >= gpp.MinJavaMajor {
+	if e.runtime.managed() && e.javaPath == "" {
+		add("java_runtime", true, "Java 25+ is provisioned automatically for JVM connectors", "")
+	} else if e.javaPath != "" && e.javaMajor >= gpp.MinJavaMajor {
 		add("java_runtime", true, fmt.Sprintf("Java %d at %s", e.javaMajor, e.javaPath), "")
 	} else {
 		add("java_runtime", false, "No working Java 25+ runtime found", "Run the current GRAI installer with runtime setup enabled to download Java automatically")
 	}
 
 	// 4. plugin-host.jar & connector module JARs.
-	if e.runtime.PluginHostJar != "" {
+	if e.runtime.managed() {
+		add("plugin_host", true, "Verified package activated on demand", "")
+	} else if e.runtime.PluginHostJar != "" {
 		add("plugin_host", true, e.runtime.PluginHostJar, "")
 	} else {
 		add("plugin_host", false, "plugin-host.jar not found", "Run scripts/build.sh or set GRAI_RUNTIME_DIR")
 	}
-	if len(e.runtime.ByType) > 0 {
+	if e.runtime.managed() {
+		add("connector_modules", true, fmt.Sprintf("%d types in the embedded package index (+ native mcp-server)", len(e.runtime.ByType)), "")
+	} else if len(e.runtime.ByType) > 0 {
 		add("connector_modules", true, fmt.Sprintf("%d module JARs covering %d JVM connector types (+ native mcp-server)", e.runtime.JarCount, len(e.runtime.ByType)), "")
 	} else {
 		add("connector_modules", false, "No JVM connector module JARs discovered", "Run scripts/build.sh or place module JARs in ~/.grai/runtime/modules/")

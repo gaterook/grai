@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/packages"
 )
 
 // ModuleManifest mirrors mcp-gateway-plugin.json embedded inside each JVM connector module JAR.
@@ -90,6 +91,7 @@ func (m ModuleInfo) HostSpec(graiHome string) gpp.HostSpec {
 
 // RuntimeDiscovery holds located JVM plugin-host.jar and indexed connector modules.
 type RuntimeDiscovery struct {
+	index         packages.Index
 	PluginHostJar string
 	ModuleDirs    []string
 	ByType        map[string]ModuleInfo
@@ -261,6 +263,10 @@ func inspectModuleJar(jarPath string) ([]ModuleInfo, error) {
 		return nil, err
 	}
 
+	return moduleDescriptors(manifest, jarPath, sha), nil
+}
+
+func moduleDescriptors(manifest ModuleManifest, jarPath, sha string) []ModuleInfo {
 	gen := manifest.ID
 	if manifest.Version != "" {
 		gen = manifest.ID + "@" + manifest.Version
@@ -312,7 +318,7 @@ func inspectModuleJar(jarPath string) ([]ModuleInfo, error) {
 			Manifest:       &manifest,
 		})
 	}
-	return out, nil
+	return out
 }
 
 func fileSHA256Hex(path string) (string, error) {

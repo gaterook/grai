@@ -83,6 +83,8 @@ func Run(ctx context.Context, app *App, args []string) int {
 		err = app.cmdStop(ctx)
 	case "doctor":
 		err = app.cmdDoctor(ctx, rest)
+	case "packages":
+		err = app.cmdPackages(ctx, rest)
 	case "scan":
 		err = app.cmdScan(rest)
 	case "connections", "connection", "conn":
@@ -131,6 +133,7 @@ Core commands:
   status        Show daemon, vault, JVM runtime, connections, and update status
   stop          Gracefully stop the running GRAI daemon
   doctor        Run local diagnostics (permissions, vault, audit chain, Java 25+, modules)
+  packages      Cache or activate connector archives (status|prefetch|prepare)
   scan [path]   Safely scan a repo for databases/services (ZERO secrets disclosed)
   connections   Manage connections (list|show|draft|test|health|enable|disable|delete)
   secret        Import or set connection secrets safely (import|set)

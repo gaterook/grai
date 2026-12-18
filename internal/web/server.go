@@ -37,6 +37,7 @@ type Server struct {
 	engine       *ops.Engine
 	sessionToken string
 	csrfToken    string
+	downloads    *packageDownloads
 
 	mu      sync.Mutex
 	ln      net.Listener
@@ -81,6 +82,7 @@ func (s *Server) EnsureStarted() (string, error) {
 	s.ln = ln
 	s.port = tcpAddr.Port
 	s.baseURL = fmt.Sprintf("http://127.0.0.1:%d", s.port)
+	s.downloads = newPackageDownloads(s.engine)
 	s.srv = &http.Server{
 		Handler:           s.routes(),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -104,6 +106,10 @@ func (s *Server) Port() int {
 func (s *Server) Close(ctx context.Context) error {
 	s.mu.Lock()
 	srv := s.srv
+	if s.downloads != nil {
+		s.downloads.cancel()
+		s.downloads = nil
+	}
 	s.srv = nil
 	s.ln = nil
 	s.baseURL = ""
@@ -181,6 +187,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/catalog", s.apiGuard(false, s.apiCatalog))
 	mux.HandleFunc("GET /api/schema/{type}", s.apiGuard(false, s.apiSchema))
 	mux.HandleFunc("GET /api/connector-types/{type}/form", s.apiGuard(false, s.apiConnectorFormSchema))
+	mux.HandleFunc("GET /api/connector-types/{type}/package", s.apiGuard(false, s.downloads.handle))
+	mux.HandleFunc("POST /api/connector-types/{type}/package", s.apiGuard(true, s.downloads.handle))
 	mux.HandleFunc("POST /api/form-tickets", s.apiGuard(true, s.apiCreateFormTicket))
 
 	mux.HandleFunc("GET /api/connections", s.apiGuard(false, s.apiListConnections))
