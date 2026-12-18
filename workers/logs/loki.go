@@ -191,10 +191,10 @@ func internal(tool string) string {
 
 type plan struct {
 	config
-	op, query, source, cursor, field, match string
-	from, to                                time.Time
-	limit, wait                             int
-	notes                                   []string
+	op, query, source, cursor, field, match, partial string
+	from, to                                         time.Time
+	limit, wait                                      int
+	notes                                            []string
 }
 
 func lokiPlan(cfg gpp.ConnectionConfig, call gpp.ToolCall, policy gpp.PolicyView, d decision) (plan, gpp.Classification) {
@@ -397,7 +397,7 @@ func (p plan) preview(tool string) gpp.ActionPreview {
 				line += " with query " + p.query
 			}
 		} else if p.values() {
-			line = "terms aggregation of " + p.field + " over " + p.source
+			line = "terms aggregation of " + p.field + " over " + p.target()
 		}
 		lines = append(lines, line)
 		if p.match != "" {

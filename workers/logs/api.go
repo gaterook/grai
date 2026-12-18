@@ -23,7 +23,7 @@ import (
 )
 
 func Drivers() map[string]worker.Driver {
-	return map[string]worker.Driver{"loki": loki()}
+	return map[string]worker.Driver{"loki": loki(), "elasticsearch": search("elasticsearch")}
 }
 
 type obj = map[string]any
@@ -193,10 +193,14 @@ type response struct {
 	status  int
 	body    []byte
 	headers http.Header
+	cut     bool
 }
 
 func (r response) ok() bool { return r.status >= 200 && r.status < 300 }
 func (c client) request(ctx context.Context, method, path, contentType string, body []byte) (response, error) {
+	return c.bounded(ctx, method, path, contentType, body, 0)
+}
+func (c client) bounded(ctx context.Context, method, path, contentType string, body []byte, limit int64) (response, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	req, e := http.NewRequestWithContext(ctx, method, c.base+path, bytes.NewReader(body))
@@ -234,12 +238,15 @@ func (c client) request(ctx context.Context, method, path, contentType string, b
 		return response{}, worker.PublicError("The server did not answer. Check the URL, certificate and network connection.")
 	}
 	defer r.Body.Close()
-	const cap = 32 << 20
+	cap := int64(32 << 20)
+	if limit > 0 {
+		cap = min(cap, limit)
+	}
 	b, e := io.ReadAll(io.LimitReader(r.Body, cap+1))
-	if e != nil || len(b) > cap {
+	if e != nil || limit == 0 && int64(len(b)) > cap {
 		return response{}, worker.PublicError("Incomplete response or more than 32 MB. Narrow the query.")
 	}
-	return response{r.StatusCode, b, r.Header}, nil
+	return response{r.StatusCode, b[:min(int64(len(b)), cap)], r.Header, int64(len(b)) > cap}, nil
 }
 func (c client) get(ctx context.Context, path string) (obj, error) {
 	r, e := c.request(ctx, "GET", path, "", nil)

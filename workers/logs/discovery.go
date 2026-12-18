@@ -15,7 +15,7 @@ import (
 
 func (p plan) discoveryPath() string {
 	if p.service != "loki" {
-		return "/" + p.source + "/_field_caps"
+		return "/" + p.target() + "/_field_caps"
 	}
 	if p.values() {
 		return lokiBase + "label/" + p.field + "/values"
@@ -131,6 +131,9 @@ func (p plan) discoveryResult(ctx context.Context, c client, l gpp.Limits, items
 		}
 		lines = append(lines, line)
 		rows = append(rows, r)
+	}
+	if reason == "" {
+		reason = p.partial
 	}
 	if reason == "" && more {
 		reason = "limit"
