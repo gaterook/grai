@@ -18,7 +18,7 @@ import (
 func (f *fixture) cursors() {
 	sealed := map[string]json.RawMessage{}
 	f.s.Seal = func(_ context.Context, purpose string, data json.RawMessage, ttl int64) (string, error) {
-		if ttl <= 0 {
+		if ttl <= 0 || strings.Contains(purpose, "_") {
 			return "", invalidCursor
 		}
 		sealed[purpose] = data

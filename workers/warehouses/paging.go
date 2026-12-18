@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
@@ -21,6 +22,7 @@ type position struct {
 
 const invalidCursor = worker.PublicError("Use a current cursor for this statement and connection.")
 
+func (r *request) cursorPurpose() string { return strings.ReplaceAll(r.cfg.Type+"."+r.op, "_", "-") }
 func (r *request) hash() string {
 	args := obj{}
 	for k, v := range r.args {
@@ -40,7 +42,7 @@ func (r *request) position() (position, error) {
 	if r.session.Open == nil {
 		return pos, invalidCursor
 	}
-	data, e := r.session.Open(r.ctx, r.cfg.Type+"."+r.op, cursor)
+	data, e := r.session.Open(r.ctx, r.cursorPurpose(), cursor)
 	if e != nil || decode(data, &pos) != nil || pos.Hash != r.hash() || pos.ID == "" || pos.Chunk < 0 || pos.Offset < 0 {
 		return pos, invalidCursor
 	}
@@ -51,7 +53,7 @@ func (r *request) seal(pos position) (string, error) {
 		return "", invalidCursor
 	}
 	pos.Hash = r.hash()
-	return r.session.Seal(r.ctx, r.cfg.Type+"."+r.op, raw(pos), 3600)
+	return r.session.Seal(r.ctx, r.cursorPurpose(), raw(pos), 3600)
 }
 func number(v any, def int) int {
 	n, e := strconv.Atoi(fmt.Sprint(v))
