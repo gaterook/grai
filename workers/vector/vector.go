@@ -66,6 +66,7 @@ type store struct {
 func Drivers() map[string]worker.Driver {
 	return map[string]worker.Driver{
 		"chroma": chroma.driver(),
+		"qdrant": qdrant.driver(),
 	}
 }
 func (s store) driver() worker.Driver {
@@ -393,7 +394,7 @@ func (c *call) run(p gpp.ExecuteParams) (object, string, error) {
 		}
 		var missing []any
 		for _, id := range c.ids {
-			if !slices.ContainsFunc(recs, func(row object) bool { return row["id"] == id }) {
+			if !slices.ContainsFunc(recs, func(row object) bool { return c.sameID(row["id"], id) }) {
 				missing = append(missing, id)
 			}
 		}
@@ -425,4 +426,14 @@ func fit(limits gpp.Limits, out object, key string, items rows) int {
 		out["truncatedReason"] = "The answer reached the call's size limit: ask for fewer records, or leave the vectors out."
 	}
 	return n
+}
+
+func (c *call) sameID(got, want any) bool {
+	if got == want {
+		return true
+	}
+	if c.name == "Qdrant" && str(got) != "" && str(want) != "" {
+		return strings.EqualFold(strings.ReplaceAll(str(got), "-", ""), strings.ReplaceAll(str(want), "-", ""))
+	}
+	return false
 }

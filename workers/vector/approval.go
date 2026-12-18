@@ -259,7 +259,7 @@ func (c *call) existing() ([]any, error) {
 	}
 	var found []any
 	for _, id := range lookup.ids {
-		if slices.ContainsFunc(records, func(r object) bool { return r["id"] == id }) {
+		if slices.ContainsFunc(records, func(r object) bool { return c.sameID(r["id"], id) }) {
 			found = append(found, id)
 		}
 	}
