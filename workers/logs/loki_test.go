@@ -173,7 +173,7 @@ func TestLokiTools(t *testing.T) {
 }
 
 func TestLokiCursorRangeAndMask(t *testing.T) {
-	d := loki()
+	d := Drivers()["loki"]
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/values") {
 			io.WriteString(w, `{"data":["never-show"]}`)
@@ -236,7 +236,7 @@ func TestLokiProbes(t *testing.T) {
 		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(b))}, nil
 	}}
 	x := fixture("loki", "http://localhost", "labels", "{}")
-	d := loki()
+	d := Drivers()["loki"]
 	p := gpp.TestParams{Connection: x.Connection}
 	result := d.Test(t.Context(), s, p)
 	if !result.OK || result.Permissions.Level != "READ" || !slices.Equal(requests, []string{"/ready", lokiBase + "status/buildinfo", lokiBase + "labels", lokiBase + "push"}) {
