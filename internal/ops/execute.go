@@ -960,7 +960,24 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 
 	case policy.OutcomeAllow:
 		start := time.Now()
-		res, maskedCnt, err := e.executeConnectorTool(ctx, conn, *connCfg, mod, grant.ID, callID, toolName, argsRaw, false, "", nil, dec, recheck)
+		// Explicit bypass authorizes a mutation, but never supplies a human
+		// approval ID. Prepare and bind it just as for a reviewed change.
+		bypass := dec.RuleID == "core.bypass" && cls.Kind == gpp.ClassificationMutation && e.nativeModule(mod)
+		if bypass {
+			current, action, state, prepErr := e.classifyAndDescribe(ctx, conn, connCfg, pv, mod, grant.ID, callID, toolName, argsRaw, true, recheck)
+			var unchanged noChange
+			if errors.As(prepErr, &unchanged) {
+				return ToolCallResponse{Status: "ok", RuleID: dec.RuleID, Result: &gpp.ToolResult{Content: []gpp.Content{gpp.TextContent(string(unchanged))}}}, nil
+			}
+			if prepErr != nil || current == nil || current.Kind != cls.Kind || e.policy.Decide(pv, connCfg, current).RuleID != "core.bypass" {
+				return ToolCallResponse{Status: "denied", RuleID: "core.prepare-error", Reason: "Connector rejected bypass preparation."}, nil
+			}
+			preparedState, err = bindNativeAction(*mod, state, action.Payload)
+			if err != nil {
+				return ToolCallResponse{Status: "denied", RuleID: "core.prepare-error", Reason: "Unable to bind connector action."}, nil
+			}
+		}
+		res, maskedCnt, err := e.executeConnectorTool(ctx, conn, *connCfg, mod, grant.ID, callID, toolName, argsRaw, bypass, "", preparedState, dec, recheck)
 		elapsedMs := time.Since(start).Milliseconds()
 		maskedArgs, _, _ := e.masker.TreeJSON(argsRaw, nil, dec.Mask)
 		if err != nil {
@@ -1777,7 +1794,12 @@ func (e *Engine) classifyAndDescribe(
 			if perr == nil {
 				defer permit.Close()
 				lim := *view.Limits
+				var nativeView gpp.PolicyView
+				if hp.Spec.Native {
+					nativeView = view
+				}
 				prep, err := hp.Prepare(ctx, gpp.PrepareParams{
+					Policy:     nativeView,
 					Generation: mod.Generation, CallToken: permit.Token(), Call: tc, Connection: hashed,
 					TimeoutMs: lim.ToolTimeoutMs, Limits: lim, Egress: e.egressGrantFor(hashed),
 				})
@@ -1884,7 +1906,12 @@ func (e *Engine) executeConnectorTool(
 		if timeoutMs <= 0 {
 			timeoutMs = 30000
 		}
+		var nativeView gpp.PolicyView
+		if hp.Spec.Native {
+			nativeView = dec.View
+		}
 		rawRes, err = hp.Execute(ctx, gpp.ExecuteParams{
+			Policy:          nativeView,
 			Generation:      mod.Generation,
 			CallID:          callID,
 			CallToken:       permit.Token(),

@@ -141,8 +141,8 @@ type RequestID struct {
 	Str      string
 }
 
-func NumID(n int64) RequestID   { return RequestID{Num: n} }
-func StrID(s string) RequestID  { return RequestID{IsString: true, Str: s} }
+func NumID(n int64) RequestID  { return RequestID{Num: n} }
+func StrID(s string) RequestID { return RequestID{IsString: true, Str: s} }
 func (id RequestID) Key() string {
 	if id.IsString {
 		return "s:" + id.Str
@@ -435,10 +435,14 @@ type Limits struct {
 	MaxRangeMs         int64 `json:"maxRangeMs"`
 }
 
-func (l Limits) StatementTimeout() time.Duration { return time.Duration(l.StatementTimeoutMs) * time.Millisecond }
-func (l Limits) CommandTimeout() time.Duration   { return time.Duration(l.CommandTimeoutMs) * time.Millisecond }
-func (l Limits) ToolTimeout() time.Duration      { return time.Duration(l.ToolTimeoutMs) * time.Millisecond }
-func (l Limits) MaxRange() time.Duration         { return time.Duration(l.MaxRangeMs) * time.Millisecond }
+func (l Limits) StatementTimeout() time.Duration {
+	return time.Duration(l.StatementTimeoutMs) * time.Millisecond
+}
+func (l Limits) CommandTimeout() time.Duration {
+	return time.Duration(l.CommandTimeoutMs) * time.Millisecond
+}
+func (l Limits) ToolTimeout() time.Duration { return time.Duration(l.ToolTimeoutMs) * time.Millisecond }
+func (l Limits) MaxRange() time.Duration    { return time.Duration(l.MaxRangeMs) * time.Millisecond }
 
 type PolicyView struct {
 	Env        Env             `json:"env"`
@@ -828,6 +832,7 @@ func (g EgressGrant) MarshalJSON() ([]byte, error) {
 }
 
 type ExecuteParams struct {
+	Policy          PolicyView       `json:"policy,omitzero"`
 	Generation      string           `json:"generation"`
 	CallID          string           `json:"callId"`
 	CallToken       string           `json:"callToken"`
@@ -909,6 +914,7 @@ type ToolsResult struct {
 }
 
 type PrepareParams struct {
+	Policy      PolicyView       `json:"policy,omitzero"`
 	Generation  string           `json:"generation"`
 	CallToken   string           `json:"callToken"`
 	Call        ToolCall         `json:"call"`
