@@ -48,7 +48,7 @@ func (c *call) payload() object {
 		p["connectionId"] = c.conn.ID
 		p["connectionVersion"] = c.conn.Version
 	case "deleteWhere":
-		p["spec"] = object{"filter": c.filter.mongo()}
+		p["spec"] = object{"filter": c.filter.Mongo()}
 	case "create":
 		spec := object{}
 		for _, k := range []string{"dimension", "metric", "cloud", "region"} {
@@ -203,7 +203,7 @@ func (c *call) buildPreview(live bool) (gpp.ActionPreview, string, error) {
 				return a, "No record of " + c.target + " matches the filter now.", nil
 			}
 		}
-		a.Fields = append(a.Fields, field("Filter", string(raw(c.filter.mongo()))), field("Matching now", matched))
+		a.Fields = append(a.Fields, field("Filter", string(raw(c.filter.Mongo()))), field("Matching now", matched))
 		a.Impact = append(a.Impact, field("Deletes", "Every record of "+c.target+" that matches the filter at execution time"))
 	default:
 		a.AuditFacets["records"] = strconv.Itoa(c.size())

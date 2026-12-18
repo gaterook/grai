@@ -24,7 +24,7 @@ var (
 var weaviate = store{
 	name: "Weaviate", noun: "collection", namespace: "tenant", port: 8080, paths: []string{"/v1"},
 	validName: weavClass.MatchString, validID: func(v any) bool { return uuid.MatchString(str(v)) },
-	validFilter: func(n condition) bool { return weavProperty.MatchString(n.field) },
+	validFilter: func(n condition) bool { return weavProperty.MatchString(n.Field) },
 	validate: func(c *call) error {
 		if c.tool == create && c.args["dimension"] != nil {
 			return unsupported("Weaviate takes the dimension from the first object.")
@@ -61,8 +61,8 @@ var weaviate = store{
 		types := object{}
 		var collect func(*condition)
 		collect = func(n *condition) {
-			put(types, n.field, s.types[n.field])
-			for _, child := range n.children {
+			put(types, n.Field, s.types[n.Field])
+			for _, child := range n.Children {
 				collect(child)
 			}
 		}
@@ -226,11 +226,11 @@ func weavDescribe(c *call) (object, error) {
 // Build one typed filter for both paths. The GraphQL encoding uses enum
 // operators and list values. The REST batch API uses value*Array fields.
 func weavWhere(n *condition, types object) (object, error) {
-	op := map[string]string{"$and": "And", "$or": "Or", "$eq": "Equal", "$ne": "NotEqual", "$gt": "GreaterThan", "$gte": "GreaterThanEqual", "$lt": "LessThan", "$lte": "LessThanEqual", "$exists": "IsNull", "$in": "ContainsAny", "$nin": "ContainsAny"}[n.op]
+	op := map[string]string{"$and": "And", "$or": "Or", "$eq": "Equal", "$ne": "NotEqual", "$gt": "GreaterThan", "$gte": "GreaterThanEqual", "$lt": "LessThan", "$lte": "LessThanEqual", "$exists": "IsNull", "$in": "ContainsAny", "$nin": "ContainsAny"}[n.Op]
 	out := object{"operator": op}
-	if len(n.children) > 0 {
+	if len(n.Children) > 0 {
 		parts := rows{}
-		for _, child := range n.children {
+		for _, child := range n.Children {
 			part, err := weavWhere(child, types)
 			if err != nil {
 				return nil, err
@@ -240,17 +240,17 @@ func weavWhere(n *condition, types object) (object, error) {
 		out["operands"] = parts
 		return out, nil
 	}
-	out["path"] = []string{n.field}
-	if n.op == "$exists" {
-		out["valueBoolean"] = !flag(n.value)
+	out["path"] = []string{n.Field}
+	if n.Op == "$exists" {
+		out["valueBoolean"] = !flag(n.Value)
 		return out, nil
 	}
-	values := arr(n.value)
+	values := arr(n.Value)
 	if values == nil {
-		values = []any{n.value}
+		values = []any{n.Value}
 	}
-	kind := strings.TrimSuffix(str(types[n.field]), "[]")
-	if n.field == "id" {
+	kind := strings.TrimSuffix(str(types[n.Field]), "[]")
+	if n.Field == "id" {
 		kind = "uuid"
 	}
 	if kind == "" {
@@ -289,12 +289,12 @@ func weavWhere(n *condition, types object) (object, error) {
 		}
 		rendered = append(rendered, v)
 	}
-	if arr(n.value) != nil {
+	if arr(n.Value) != nil {
 		out[key+"Array"] = rendered
 	} else {
 		out[key] = rendered[0]
 	}
-	if n.op == "$nin" {
+	if n.Op == "$nin" {
 		return object{"operator": "Not", "operands": rows{out}}, nil
 	}
 	return out, nil

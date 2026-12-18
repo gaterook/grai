@@ -18,7 +18,7 @@ var chromaName = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{1,510}[A-Za-z0-9
 var chroma = store{
 	name: "Chroma", noun: "collection", port: 8000, paths: []string{"/api/v2", "/api/v1"}, metadata: true,
 	validName: func(s string) bool { return chromaName.MatchString(s) && !strings.Contains(s, "..") },
-	validID:   func(v any) bool { return str(v) != "" }, validFilter: func(n condition) bool { return n.op != "$exists" && !strings.HasPrefix(n.field, "#") },
+	validID:   func(v any) bool { return str(v) != "" }, validFilter: func(n condition) bool { return n.Op != "$exists" && !strings.HasPrefix(n.Field, "#") },
 	validate: func(c *call) error {
 		if c.tool == query && (c.args["text"] != nil || c.args["vectorName"] != nil) {
 			return unsupported("Chroma searches by embedding or record id.")
@@ -66,7 +66,7 @@ var chroma = store{
 		return object{"collectionId": id}, err
 	},
 	matching: func(c *call) (string, error) {
-		response, err := c.post(chromaPath(c)+"/"+str(c.resolved["collectionId"])+"/get", object{"where": c.filter.mongo(), "include": []string{}, "limit": 1001})
+		response, err := c.post(chromaPath(c)+"/"+str(c.resolved["collectionId"])+"/get", object{"where": c.filter.Mongo(), "include": []string{}, "limit": 1001})
 		if err != nil {
 			return "", err
 		}
@@ -167,7 +167,7 @@ func chromaRead(c *call) (rows, string, error) {
 	}
 	body := object{}
 	if c.filter != nil {
-		body["where"] = c.filter.mongo()
+		body["where"] = c.filter.Mongo()
 	}
 	skip := 0
 	op := "get"
@@ -248,7 +248,7 @@ func chromaRequest(c *call) (request, error) {
 	path += "/" + id + "/"
 	switch c.op {
 	case "deleteWhere":
-		return request{"POST", path + "delete", object{"where": c.filter.mongo()}}, nil
+		return request{"POST", path + "delete", object{"where": c.filter.Mongo()}}, nil
 	case "delete":
 		return request{"POST", path + "delete", object{"ids": c.ids}}, nil
 	case "metadata":

@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
+	checks "github.com/gaterook/grai/workers/internal/store"
 	"regexp"
 	"slices"
 	"strconv"
@@ -49,22 +49,6 @@ func offset(cursor any) (int, error) {
 	}
 	return strconv.Atoi(str(cursor))
 }
-func validVector(v any) bool {
-	a := arr(v)
-	if len(a) < 1 || len(a) > 20000 {
-		return false
-	}
-	for _, n := range a {
-		num, ok := n.(json.Number)
-		if !ok {
-			return false
-		}
-		if _, err := num.Float64(); err != nil {
-			return false
-		}
-	}
-	return true
-}
 func (c *call) checkID(v any) error {
 	if (!integer(v) && !validText(str(v), 512)) || !c.validID(v) {
 		return errors.New("Invalid record id for " + c.name + ".")
@@ -106,8 +90,7 @@ func (c *call) parse(tool string, data json.RawMessage, maxRows int) error {
 	}
 	if tool == get || tool == query || tool == remove {
 		if f := a["filter"]; f != nil && (obj(f) == nil || len(obj(f)) != 0) {
-			n := 0
-			c.filter, err = c.parseFilter(obj(f), 1, &n)
+			c.filter, err = checks.ParseFilter(f, c.validFilter)
 			if err != nil {
 				return refused{"bad-filter", err.Error(), ""}
 			}
@@ -180,7 +163,7 @@ func (c *call) parse(tool string, data json.RawMessage, maxRows int) error {
 		if n != 1 {
 			return errors.New("Search near exactly one of vector, id or text.")
 		}
-		if a["vector"] != nil && !validVector(a["vector"]) {
+		if a["vector"] != nil && !checks.ValidVector(a["vector"]) {
 			return errors.New("vector is a list of 1 to 20,000 finite numbers.")
 		}
 		if a["id"] != nil {
@@ -269,12 +252,12 @@ func (c *call) parseRecords(records []any) error {
 			return errors.New("Duplicate record id.")
 		}
 		seen[id] = true
-		if v := r["vector"]; v != nil && !validVector(v) {
+		if v := r["vector"]; v != nil && !checks.ValidVector(v) {
 			if len(obj(v)) < 1 || len(obj(v)) > 16 {
 				return errors.New("Invalid record vector.")
 			}
 			for _, vec := range obj(v) {
-				if !validVector(vec) {
+				if !checks.ValidVector(vec) {
 					return errors.New("Invalid named vector.")
 				}
 			}
@@ -298,123 +281,7 @@ func (c *call) parseRecords(records []any) error {
 	return nil
 }
 
-// A checked tree is shared by reads, approval payloads and deletes. Backends
-// render it into their own filter language, never interpolating raw filters.
-type condition struct {
-	field, op string
-	value     any
-	children  []*condition
-}
+type condition = checks.Condition
 
-func (n *condition) mongo() object {
-	if n == nil {
-		return nil
-	}
-	if n.field != "" {
-		return object{n.field: object{n.op: n.value}}
-	}
-	nodes := rows{}
-	for _, child := range n.children {
-		nodes = append(nodes, child.mongo())
-	}
-	return object{n.op: nodes}
-}
-func group(op string, children []*condition) *condition {
-	if len(children) == 1 {
-		return children[0]
-	}
-	return &condition{op: op, children: children}
-}
-func scalar(v any) string {
-	switch x := v.(type) {
-	case string:
-		if utf8.RuneCountInString(x) <= 1024 && !control.MatchString(x) {
-			return "text"
-		}
-	case bool:
-		return "bool"
-	case json.Number:
-		if integer(x) {
-			return "number"
-		}
-		if strings.ContainsAny(string(x), ".eE") {
-			if _, err := x.Float64(); err == nil {
-				return "number"
-			}
-		}
-	}
-	return ""
-}
-func validCondition(op string, v any) bool {
-	switch op {
-	case "$exists":
-		_, ok := v.(bool)
-		return ok
-	case "$in", "$nin":
-		values := arr(v)
-		if len(values) == 0 || len(values) > 100 {
-			return false
-		}
-		kind := scalar(values[0])
-		if kind == "" {
-			return false
-		}
-		for _, x := range values {
-			if scalar(x) != kind {
-				return false
-			}
-		}
-		return true
-	case "$eq", "$ne":
-		return scalar(v) != ""
-	case "$gt", "$gte", "$lt", "$lte":
-		return scalar(v) == "text" || scalar(v) == "number"
-	}
-	return false
-}
-func (c *call) parseFilter(m object, depth int, total *int) (*condition, error) {
-	if depth > 6 || len(m) == 0 {
-		return nil, errors.New("A filter is a nonempty object nested at most 6 levels.")
-	}
-	var all []*condition
-	for _, field := range slices.Sorted(maps.Keys(m)) {
-		value := m[field]
-		if field == "$and" || field == "$or" {
-			if len(arr(value)) == 0 {
-				return nil, errors.New("Expected a list of filters.")
-			}
-			var children []*condition
-			for _, sub := range arr(value) {
-				child, err := c.parseFilter(obj(sub), depth+1, total)
-				if err != nil {
-					return nil, err
-				}
-				children = append(children, child)
-			}
-			all = append(all, group(field, children))
-			continue
-		}
-		if !validText(field, 255) || strings.HasPrefix(field, "$") {
-			return nil, errors.New("Invalid filter field.")
-		}
-		ops := obj(value)
-		if ops == nil {
-			ops = object{"$eq": value}
-		}
-		if len(ops) == 0 {
-			return nil, errors.New("Empty filter condition.")
-		}
-		for _, op := range slices.Sorted(maps.Keys(ops)) {
-			*total++
-			if *total > 64 {
-				return nil, errors.New("A filter has at most 64 conditions.")
-			}
-			n := condition{field: field, op: op, value: ops[op]}
-			if !validCondition(op, n.value) || !c.validFilter(n) {
-				return nil, errors.New("Unsupported filter condition for " + c.name + ".")
-			}
-			all = append(all, &n)
-		}
-	}
-	return group("$and", all), nil
-}
+func validVector(v any) bool { return checks.ValidVector(v) }
+func scalar(v any) string    { return checks.Scalar(v) }

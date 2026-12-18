@@ -23,7 +23,7 @@ var (
 )
 var pinecone = store{
 	name: "Pinecone", noun: "index", namespace: "namespace", endpoint: "https://api.pinecone.io", metadata: true,
-	validName: pineName.MatchString, validID: func(v any) bool { return str(v) != "" }, validFilter: func(n condition) bool { return !strings.HasPrefix(n.field, "$") },
+	validName: pineName.MatchString, validID: func(v any) bool { return str(v) != "" }, validFilter: func(n condition) bool { return !strings.HasPrefix(n.Field, "$") },
 	validate: func(c *call) error {
 		a := c.args
 		if c.tool == query && (a["vectorName"] != nil || a["text"] != nil && strings.EqualFold(str(a["textMode"]), "hybrid")) {
@@ -76,7 +76,7 @@ var pinecone = store{
 		if obj(c.schema["spec"])["pod"] == nil {
 			return "Serverless indexes do not count by filter.", nil
 		}
-		v, err := c.send(request{"POST", "https://" + str(c.resolved["host"]) + "/describe_index_stats", object{"filter": c.filter.mongo()}}, false)
+		v, err := c.send(request{"POST", "https://" + str(c.resolved["host"]) + "/describe_index_stats", object{"filter": c.filter.Mongo()}}, false)
 		if err != nil {
 			return "", err
 		}
@@ -246,7 +246,7 @@ func pineRead(c *call) (rows, string, error) {
 	if c.tool == query {
 		b := object{}
 		if c.filter != nil {
-			b["filter"] = c.filter.mongo()
+			b["filter"] = c.filter.Mongo()
 		}
 		if s := str(c.args["text"]); s != "" {
 			key := pineField(c.schema)
@@ -290,7 +290,7 @@ func pineRead(c *call) (rows, string, error) {
 		return out, "", nil
 	}
 	if c.filter != nil {
-		b := object{"namespace": c.ns, "limit": c.limit, "filter": c.filter.mongo()}
+		b := object{"namespace": c.ns, "limit": c.limit, "filter": c.filter.Mongo()}
 		put(b, "paginationToken", c.args["cursor"])
 		response, err := data.post("/vectors/fetch_by_metadata", b)
 		if errors.Is(err, httpFailure{404}) || errors.Is(err, httpFailure{405}) {
@@ -365,7 +365,7 @@ func pineRequest(c *call) (request, error) {
 		return request{"POST", base + "/vectors/update", b}, nil
 	case "delete", "deleteWhere":
 		if c.filter != nil {
-			b["filter"] = c.filter.mongo()
+			b["filter"] = c.filter.Mongo()
 		} else {
 			b["ids"] = c.ids
 		}

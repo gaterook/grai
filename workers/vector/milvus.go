@@ -20,7 +20,7 @@ const milvusBase = "/v2/vectordb/"
 var milvusField = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,254}$`)
 var milvus = store{
 	name: "Milvus", noun: "collection", namespace: "partition", port: 19530, paths: []string{"/v2/vectordb", "/v1/vector"},
-	validName: milvusField.MatchString, validID: func(v any) bool { return true }, validFilter: func(n condition) bool { return milvusField.MatchString(n.field) },
+	validName: milvusField.MatchString, validID: func(v any) bool { return true }, validFilter: func(n condition) bool { return milvusField.MatchString(n.Field) },
 	validate: func(c *call) error {
 		if c.tool == query && c.args["text"] != nil && strings.EqualFold(str(c.args["textMode"]), "hybrid") {
 			return unsupported("Milvus text search supports keyword or semantic mode.")
@@ -238,31 +238,31 @@ func milvusExpr(n *condition) string {
 	if n == nil {
 		return ""
 	}
-	switch n.op {
+	switch n.Op {
 	case "$and", "$or":
 		var parts []string
-		for _, child := range n.children {
+		for _, child := range n.Children {
 			parts = append(parts, "("+milvusExpr(child)+")")
 		}
-		return strings.Join(parts, " "+n.op[1:]+" ")
+		return strings.Join(parts, " "+n.Op[1:]+" ")
 	case "$exists":
-		if flag(n.value) {
-			return n.field + " is not null"
+		if flag(n.Value) {
+			return n.Field + " is not null"
 		}
-		return n.field + " is null"
+		return n.Field + " is null"
 	case "$in", "$nin":
 		op := " in ["
-		if n.op == "$nin" {
+		if n.Op == "$nin" {
 			op = " not in ["
 		}
 		var parts []string
-		for _, v := range arr(n.value) {
+		for _, v := range arr(n.Value) {
 			parts = append(parts, milvusLiteral(v))
 		}
-		return n.field + op + strings.Join(parts, ", ") + "]"
+		return n.Field + op + strings.Join(parts, ", ") + "]"
 	default:
-		op := map[string]string{"$eq": "==", "$ne": "!=", "$lt": "<", "$lte": "<=", "$gt": ">", "$gte": ">="}[n.op]
-		return n.field + " " + op + " " + milvusLiteral(n.value)
+		op := map[string]string{"$eq": "==", "$ne": "!=", "$lt": "<", "$lte": "<=", "$gt": ">", "$gte": ">="}[n.Op]
+		return n.Field + " " + op + " " + milvusLiteral(n.Value)
 	}
 }
 func (s milvusSchema) id(v any) (any, error) {

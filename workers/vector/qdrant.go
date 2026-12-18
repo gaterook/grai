@@ -27,7 +27,7 @@ var qdrant = store{
 	validID: func(v any) bool {
 		return integer(v) && !strings.HasPrefix(fmt.Sprint(v), "-") || qdrantUUID.MatchString(str(v))
 	},
-	validFilter: func(n condition) bool { return qdrantField.MatchString(n.field) },
+	validFilter: func(n condition) bool { return qdrantField.MatchString(n.Field) },
 	validate: func(c *call) error {
 		if c.tool == query && c.args["text"] != nil {
 			return unsupported("Qdrant searches by vector or by point id.")
@@ -185,48 +185,48 @@ func qdrantRead(c *call) (rows, string, error) {
 	return out, cursor, nil
 }
 func qdrantFilter(n *condition) object {
-	if len(n.children) == 0 {
+	if len(n.Children) == 0 {
 		return object{"must": rows{qdrantClause(n)}}
 	}
 	key := "must"
-	if n.op == "$or" {
+	if n.Op == "$or" {
 		key = "should"
 	}
 	parts := rows{}
-	for _, child := range n.children {
+	for _, child := range n.Children {
 		parts = append(parts, qdrantClause(child))
 	}
 	return object{key: parts}
 }
 func qdrantClause(n *condition) object {
-	if len(n.children) > 0 {
+	if len(n.Children) > 0 {
 		return qdrantFilter(n)
 	}
-	item := object{"key": n.field}
-	switch n.op {
+	item := object{"key": n.Field}
+	switch n.Op {
 	case "$eq", "$ne":
-		if number(n.value) && !integer(n.value) {
-			item["range"] = object{"gte": n.value, "lte": n.value}
+		if number(n.Value) && !integer(n.Value) {
+			item["range"] = object{"gte": n.Value, "lte": n.Value}
 		} else {
-			item["match"] = object{"value": n.value}
+			item["match"] = object{"value": n.Value}
 		}
-		if n.op == "$ne" {
+		if n.Op == "$ne" {
 			return object{"must_not": rows{item}}
 		}
 	case "$in", "$nin":
 		key := "any"
-		if n.op == "$nin" {
+		if n.Op == "$nin" {
 			key = "except"
 		}
-		item["match"] = object{key: n.value}
+		item["match"] = object{key: n.Value}
 	case "$exists":
 		empty := object{"is_empty": item}
-		if flag(n.value) {
+		if flag(n.Value) {
 			return object{"must_not": rows{empty}}
 		}
 		return empty
 	default:
-		item["range"] = object{n.op[1:]: n.value}
+		item["range"] = object{n.Op[1:]: n.Value}
 	}
 	return item
 }
