@@ -55,7 +55,7 @@ func TestTypesense(t *testing.T) {
 	f.requestHas("vec:([1,2], k:1)", "name:=\x60red\x60", `"query_by":"title"`)
 	f.run(create, `{"index":"new","fields":[{"name":"year","type":"integer"}]}`, `"fields":1`)
 	f.requestHas(`"type":"int64"`)
-	f.run(index, `{"index":"docs","mode":"merge","documents":[{"id":1},{"id":2}]}`, `"indexed":1`, `"failed":[`)
+	f.run(index, `{"index":"docs","mode":"merge","documents":[{"id":1},{"id":2}]}`, `"indexed":1`, `"error":"failed"`)
 	f.requestHas("action=emplace", "{\"id\":\"1\"}\n{\"id\":\"2\"}\n")
 	f.run(remove, `{"index":"docs","ids":["a","b"]}`, `"deleted":1`, `"note"`)
 	f.requestHas("filter_by=id%3A%5B%60a%60%2C%60b%60%5D")
@@ -78,5 +78,15 @@ func TestTypesense(t *testing.T) {
 	f.denied(updateShared, change)
 	if _, err := f.Execute(t.Context(), f.session, f.params(shared, read)); err == nil {
 		t.Fatal("revealed an unlisted binding")
+	}
+}
+
+func TestTypesenseBatchFailureRedactsKey(t *testing.T) {
+	c := &call{tool: index, writeCredential: "secret", docs: []any{object{"id": "a"}, object{"id": "b"}}}
+	results := []byte(`{"success":true}
+{"success":false,"error":"invalid secret"}`)
+	out, err := typesChanged(c, results)
+	if err != nil || !strings.Contains(string(raw(out)), "invalid [redacted]") {
+		t.Fatalf("%v %v", out, err)
 	}
 }

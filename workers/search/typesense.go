@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/workers/internal/store"
 )
 
 var typesense = engine{
@@ -445,7 +446,7 @@ func typesChanged(c *call, v any) (object, error) {
 				return nil, errors.New("Unconfirmed import. Check documents before retrying.")
 			}
 			if !flag(obj(data)["success"]) {
-				failures = append(failures, object{"id": fmt.Sprint(obj(c.docs[i])["id"]), "error": "Typesense refused this document."})
+				failures = append(failures, object{"id": fmt.Sprint(obj(c.docs[i])["id"]), "error": store.BatchError(str(obj(data)["error"]), c.writeCredential, "Typesense refused this document.")})
 			}
 		}
 		if len(failures) == len(c.docs) {

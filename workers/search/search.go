@@ -93,6 +93,7 @@ type call struct {
 	token                             string
 	azure                             *azureAccount
 	responseStatus                    int
+	writeCredential                   string
 }
 type hits struct {
 	items    rows
@@ -338,6 +339,7 @@ func (c *call) send(r request, write bool) (any, error) {
 	failure := errors.New("Could not read " + c.name + ".")
 	maxBytes := 16 << 20
 	if write {
+		c.writeCredential = h.Get("X-TYPESENSE-API-KEY")
 		maxBytes = 1 << 20
 		req.GetBody = nil
 		if req.Body == nil {
