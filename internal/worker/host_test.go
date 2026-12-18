@@ -51,4 +51,23 @@ func TestWorkerContract(t *testing.T) {
 	call(gpp.MethodConnectorTools, gpp.ToolsParams{Generation: "other", Type: "a"}, false)
 	call(gpp.MethodConnectorTools, gpp.ToolsParams{Generation: "one", Type: "a"}, true)
 	call(gpp.MethodConnectorExecute, gpp.ExecuteParams{Generation: "one", Connection: gpp.ConnectionConfig{Type: "a"}, CallToken: "ok", Tool: "no"}, false)
+
+	template := gpp.TemplateParams{Generation: "one", RunsOn: gpp.ConnectionConfig{Type: "a"}, Kind: "openapi", Definition: json.RawMessage("{}")}
+	call(gpp.MethodTemplateCompile, template, false)
+	d.TemplateCompile = func(v gpp.TemplateParams) gpp.CompileResult { return gpp.CompileResult{Digest: v.Kind} }
+	d.TemplatePreview = func(v gpp.TemplateParams) gpp.ActionPreview { return gpp.ActionPreview{Target: v.RunsOn.Type} }
+	h.drivers["a"] = d
+	if call(gpp.MethodTemplateCompile, template, true).(gpp.CompileResult).Digest != "openapi" {
+		t.Fatal("wrong compiler")
+	}
+	if call(gpp.MethodTemplatePreview, template, true).(gpp.ActionPreview).Target != "a" {
+		t.Fatal("wrong preview")
+	}
+	b := &gpp.TemplateBinding{TemplateID: "sample", Version: 1, Binding: json.RawMessage("{}")}
+	x := gpp.ExecuteParams{Generation: "one", CallToken: "ok", Connection: template.RunsOn, Tool: "dynamic", Template: b}
+	call(gpp.MethodConnectorExecute, x, true)
+	x.Tool = "write"
+	call(gpp.MethodConnectorExecute, x, false)
+	template.RunsOn.Type = "b"
+	call(gpp.MethodTemplateCompile, template, false)
 }

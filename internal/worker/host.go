@@ -137,6 +137,23 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 	if !ready {
 		return nil, &gpp.RPCError{Code: gpp.ErrCodePluginNotLoaded, Message: "Connector generation not loaded."}
 	}
+	if method == gpp.MethodTemplateCompile || method == gpp.MethodTemplatePreview {
+		var v gpp.TemplateParams
+		if json.Unmarshal(raw, &v) != nil || v.Kind == "" || len(v.Definition) == 0 {
+			return nil, badParams
+		}
+		driver, ok := h.drivers[v.RunsOn.Type]
+		if !ok {
+			return nil, badParams
+		}
+		if method == gpp.MethodTemplateCompile && driver.TemplateCompile != nil {
+			return driver.TemplateCompile(v), nil
+		}
+		if method == gpp.MethodTemplatePreview && driver.TemplatePreview != nil {
+			return driver.TemplatePreview(v), nil
+		}
+		return nil, unknownMethod
+	}
 	if method == gpp.MethodConnectorTools {
 		for _, t := range h.types {
 			if t.Type == p.Type || p.Type == "" && len(h.types) == 1 {
@@ -175,13 +192,13 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 		return out, nil
 	case gpp.MethodConnectorClassify:
 		var v gpp.ClassifyParams
-		if json.Unmarshal(raw, &v) != nil || !slices.Contains(d.Tools, v.Call.Tool) {
+		if json.Unmarshal(raw, &v) != nil || !d.accepts(v.Call.Tool, v.Call.Template) {
 			return nil, badParams
 		}
 		return d.Classify(v), nil
 	case gpp.MethodConnectorDescribeAction:
 		var v gpp.DescribeActionParams
-		if json.Unmarshal(raw, &v) != nil || !slices.Contains(d.Tools, v.Call.Tool) {
+		if json.Unmarshal(raw, &v) != nil || !d.accepts(v.Call.Tool, v.Call.Template) {
 			return nil, badParams
 		}
 		return d.Preview(v), nil
@@ -291,7 +308,7 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 		}
 	case gpp.MethodConnectorExecute:
 		var v gpp.ExecuteParams
-		if json.Unmarshal(raw, &v) != nil || !slices.Contains(d.Tools, v.Tool) {
+		if json.Unmarshal(raw, &v) != nil || !d.accepts(v.Tool, v.Template) {
 			return nil, badParams
 		}
 		return safe(d.Execute(ctx, s, v))
@@ -320,7 +337,7 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 		}
 	case gpp.MethodConnectorPrepare:
 		var v gpp.PrepareParams
-		if json.Unmarshal(raw, &v) != nil || !slices.Contains(d.Tools, v.Call.Tool) {
+		if json.Unmarshal(raw, &v) != nil || !d.accepts(v.Call.Tool, v.Call.Template) {
 			return nil, badParams
 		}
 		if d.Prepare != nil {
@@ -364,4 +381,14 @@ func safe(v any, err error) (any, error) {
 		msg = string(public)
 	}
 	return nil, &gpp.RPCError{Code: code, Message: msg}
+}
+
+// A binding is supplied by the trusted core, never by tool arguments. Keep
+// dynamic operations separate from the static contract and require the
+// driver to revalidate its binding against the connection before use.
+func (d Driver) accepts(name string, b *gpp.TemplateBinding) bool {
+	if b == nil {
+		return slices.Contains(d.Tools, name)
+	}
+	return d.TemplateCompile != nil && name != "" && !slices.Contains(d.Tools, name) && b.TemplateID != "" && b.Version > 0 && len(b.Binding) > 0 && string(b.Binding) != "null"
 }

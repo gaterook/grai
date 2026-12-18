@@ -34,6 +34,8 @@ type Session struct {
 }
 
 type Driver struct {
+	TemplateCompile   func(gpp.TemplateParams) gpp.CompileResult
+	TemplatePreview   func(gpp.TemplateParams) gpp.ActionPreview
 	BrowseFiles       func(context.Context, Session, gpp.BrowseFilesParams) gpp.TestResult
 	Resources         func(context.Context, Session, gpp.TestParams) (json.RawMessage, error)
 	ReadResource      func(context.Context, Session, gpp.ReadResourceParams) (json.RawMessage, error)
