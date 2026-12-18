@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"database/sql"
 	_ "embed"
+	"errors"
 	"fmt"
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/go-sql-driver/mysql"
@@ -114,6 +115,19 @@ func (w *worker) runNative(ctx context.Context, p gpp.ExecuteParams, q query, co
 		}
 	}
 	if q.kind == "postgres" {
+		if q.args.IndexHealth {
+			err := conn.Raw(func(c any) error {
+				pg, ok := c.(*stdlib.Conn)
+				if !ok {
+					return errObject
+				}
+				q.cockroach = pg.Conn().PgConn().ParameterStatus("crdb_version") != ""
+				return nil
+			})
+			if err != nil {
+				return empty, err
+			}
+		}
 		switch q.tool {
 		case "sql_list_schemas", "sql_describe_table", "sql_list_objects", "sql_describe_object":
 			return q.postgresCatalog(ctx, tx, p.Limits)
@@ -223,4 +237,13 @@ func (q query) probe(ctx context.Context, db *sql.DB, discover bool, result *gpp
 	result.Permissions = permissions
 	result.MetadataUpdate = encode(metadata)
 	return nil
+}
+
+func unavailableStats(err error) bool {
+	var pg interface{ SQLState() string }
+	if errors.As(err, &pg) {
+		return pg.SQLState() == "42501" || pg.SQLState() == "42P01"
+	}
+	var my *mysql.MySQLError
+	return errors.As(err, &my) && (my.Number == 1044 || my.Number == 1142 || my.Number == 1146)
 }

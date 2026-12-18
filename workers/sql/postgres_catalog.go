@@ -30,11 +30,9 @@ var pgTableQueries = map[string]string{
  FROM pg_constraint co JOIN pg_class rc ON rc.oid=co.confrelid JOIN pg_namespace rn ON rn.oid=rc.relnamespace WHERE co.contype='f' AND co.conrelid=(SELECT oid FROM target) ORDER BY co.conname`,
 	"referencedBy": pgRelation + `SELECT json_build_object('schema',n.nspname,'table',c.relname,'name',co.conname) FROM pg_constraint co JOIN pg_class c ON c.oid=co.conrelid
  JOIN pg_namespace n ON n.oid=c.relnamespace WHERE co.confrelid=(SELECT oid FROM target) AND co.contype='f' ORDER BY c.relname`,
-	"indexes":           pgRelation + `SELECT json_build_object('name',c.relname,'unique',i.indisunique,'primary',i.indisprimary,'definition',pg_get_indexdef(i.indexrelid)) FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE i.indrelid=(SELECT oid FROM target) ORDER BY c.relname`,
-	"checks":            pgRelation + `SELECT json_build_object('name',co.conname,'definition',pg_get_constraintdef(co.oid,true)) FROM pg_constraint co WHERE co.conrelid=(SELECT oid FROM target) AND co.contype='c' ORDER BY co.conname`,
-	"issues":            pgRelation + `SELECT json_build_object('index',c.relname,'state',CASE WHEN NOT i.indisvalid THEN 'invalid' WHEN NOT i.indisready THEN 'not_ready' ELSE 'being_dropped' END) FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE i.indrelid=(SELECT oid FROM target) AND NOT(i.indisvalid AND i.indisready AND i.indislive) ORDER BY c.relname`,
-	"usage":             `SELECT json_build_object('index',indexrelname,'index_scans',idx_scan::text) FROM pg_stat_all_indexes WHERE schemaname=$1 AND relname=$2 ORDER BY indexrelname LIMIT 100`,
-	"heapTupleEstimate": `SELECT json_build_object('live',n_live_tup::text,'dead',n_dead_tup::text) FROM pg_stat_all_tables WHERE schemaname=$1 AND relname=$2 AND current_setting('track_counts')='on'`,
+	"indexes": pgRelation + `SELECT json_build_object('name',c.relname,'unique',i.indisunique,'primary',i.indisprimary,'definition',pg_get_indexdef(i.indexrelid)) FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE i.indrelid=(SELECT oid FROM target) ORDER BY c.relname`,
+	"checks":  pgRelation + `SELECT json_build_object('name',co.conname,'definition',pg_get_constraintdef(co.oid,true)) FROM pg_constraint co WHERE co.conrelid=(SELECT oid FROM target) AND co.contype='c' ORDER BY co.conname`,
+	"issues":  pgRelation + `SELECT json_build_object('index',c.relname,'state',CASE WHEN NOT i.indisvalid THEN 'invalid' WHEN NOT i.indisready THEN 'not_ready' ELSE 'being_dropped' END) FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE i.indrelid=(SELECT oid FROM target) AND NOT(i.indisvalid AND i.indisready AND i.indislive) ORDER BY c.relname`,
 }
 
 func pgObjects() map[string]string {

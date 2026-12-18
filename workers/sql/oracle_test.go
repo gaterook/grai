@@ -98,6 +98,12 @@ func TestOracleContainer(t *testing.T) {
 	c.check(t, "sql_execute", object{"sql": "CREATE VIEW notes_view AS SELECT * FROM notes"}, "committed")
 	c.check(t, "sql_list_schemas", object{"pattern": "not%"}, "NOTES")
 	c.check(t, "sql_describe_table", object{"table": "notes", "indexHealth": true}, "BODY", "indexHealth")
+	grantCounter := exec.CommandContext(ctx, "docker", "exec", "-i", name, "sqlplus", "-s", "/ as sysdba")
+	grantCounter.Stdin = strings.NewReader("WHENEVER SQLERROR EXIT FAILURE\nALTER SESSION SET CONTAINER=FREEPDB1;\nGRANT SELECT ON SYS.DBA_INDEX_USAGE TO APPUSER;\nEXIT;\n")
+	if output, e := grantCounter.CombinedOutput(); e != nil {
+		t.Fatalf("statistics fixture grant %v: %s", e, output)
+	}
+	c.check(t, "sql_describe_table", object{"table": "notes", "indexHealth": true}, "recorded_accesses", "indexUsage")
 	c.check(t, "sql_list_objects", object{}, "NOTES_VIEW")
 	c.check(t, "sql_describe_object", object{"object": "notes_view"}, "NOTES_VIEW", "CREATE")
 	c.check(t, "sql_explain", object{"sql": "SELECT * FROM notes"}, "PLAN_TABLE", "NOTES")

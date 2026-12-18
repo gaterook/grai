@@ -38,6 +38,11 @@ func TestRemoteDatabases(t *testing.T) {
 			name := "grai-sql-probe-" + secret[:8]
 			env := []string{"-e", "MYSQL_USER=reader", "-e", "MYSQL_PASSWORD=" + secret, "-e", "MYSQL_DATABASE=app", "-e", "MYSQL_RANDOM_ROOT_PASSWORD=yes"}
 			seed := []string{"exec", "-e", "MYSQL_PWD=" + secret, name, "mysql", "-ureader", "app", "-e"}
+			var temporaryAdmin string
+			if strings.HasPrefix(image, "mysql:") {
+				temporaryAdmin = rand.Text()
+				env[len(env)-1] = "MYSQL_ROOT_PASSWORD=" + temporaryAdmin
+			}
 			if strings.HasPrefix(image, "postgres") {
 				kind, port = "postgres", "5432"
 				env = []string{"-e", "POSTGRES_USER=reader", "-e", "POSTGRES_PASSWORD=" + secret, "-e", "POSTGRES_DB=app"}
@@ -94,7 +99,7 @@ func TestRemoteDatabases(t *testing.T) {
 			if kind == "postgres" {
 				c := client{peer: peer, token: "test-token", grant: grant, conn: conn}
 				c.check(t, "sql_list_schemas", object{"pattern": "not%"}, "notes")
-				c.check(t, "sql_describe_table", object{"table": "notes", "indexHealth": true}, "notes_pkey", "indexHealth")
+				c.check(t, "sql_describe_table", object{"table": "notes", "indexHealth": true}, "notes_pkey", "indexHealth", "index_scans", "observedReads", "heapTupleEstimate")
 				c.check(t, "sql_query", object{"sql": "SELECT body AS alias FROM notes WHERE id=1"}, "hello", "sourceColumn", "notes")
 				c.check(t, "sql_explain", object{"sql": "SELECT * FROM notes", "analyze": true}, "Seq Scan", "actualTimeMs")
 				c.check(t, "sql_execute", object{"sql": "UPDATE notes SET body='new' WHERE id=1 RETURNING id,body"}, "new", "committed")
@@ -112,6 +117,15 @@ func TestRemoteDatabases(t *testing.T) {
 			c.check(t, "sql_list_schemas", object{"pattern": "not%"}, "notes")
 			c.check(t, "sql_describe_table", object{"table": "notes", "indexHealth": true}, "PRIMARY", "indexHealth")
 			c.check(t, "sql_query", object{"sql": "SELECT body AS alias FROM notes WHERE id=1"}, "hello", "sourceColumn", "notes")
+			if temporaryAdmin != "" {
+				// Check the optional counters both before and after granting
+				// access to only the two relevant monitoring views.
+				stmt := "GRANT SELECT ON performance_schema.setup_instruments TO 'reader'@'%'; GRANT SELECT ON performance_schema.table_io_waits_summary_by_index_usage TO 'reader'@'%';"
+				if err := exec.CommandContext(ctx, "docker", "exec", "-e", "MYSQL_PWD="+temporaryAdmin, name, "mysql", "-uroot", "-e", stmt).Run(); err != nil {
+					t.Fatal("test grants", err)
+				}
+				c.check(t, "sql_describe_table", object{"table": "notes", "indexHealth": true}, "recorded_fetches", "observedReads")
+			}
 			c.check(t, "sql_explain", object{"sql": "SELECT * FROM notes"}, "notes", "fullScans")
 			c.check(t, "sql_explain", object{"sql": "SELECT * FROM notes", "analyze": true}, "notes", "analyzed")
 			c.check(t, "sql_execute", object{"sql": "UPDATE notes SET body='new' WHERE id=1"}, "committed")

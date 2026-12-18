@@ -47,6 +47,7 @@ type arguments struct {
 }
 
 type query struct {
+	cockroach                                    bool
 	kind, tool, database, schema, table, pattern string
 	cfg                                          options
 	limit                                        int

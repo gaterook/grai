@@ -248,26 +248,20 @@ func (q query) remoteTable(ctx context.Context, tx *sql.Tx, queries map[string]s
 	if q.args.IndexHealth {
 		h := indexHealth(len(out["indexes"].([]object)), len(out["primaryKey"].([]string)))
 		out["indexHealth"] = h
-		if stmt := queries["issues"]; stmt != "" {
+		if stmt := queries["issues"]; stmt != "" && !q.cockroach {
 			issues, err := objects(ctx, tx, stmt, q.schema, q.table)
 			if err != nil {
 				return empty, err
 			}
+			if limit := min(100, max(1, q.limit)); len(issues) > limit {
+				h["truncated"] = true
+				issues = issues[:limit]
+			}
 			h["issues"] = append(h["issues"].([]object), issues...)
 			h["checkedIndexStatus"] = true
 		}
-		for _, key := range []string{"usage", "heapTupleEstimate"} {
-			if stmt := queries[key]; stmt != "" {
-				rows, err := objects(ctx, tx, stmt, q.schema, q.table)
-				if err != nil {
-					return empty, err
-				}
-				if key == "usage" {
-					h["indexUsage"] = rows
-				} else if len(rows) > 0 {
-					h[key] = rows[0]
-				}
-			}
+		if err := q.indexStatistics(ctx, tx, h); err != nil {
+			return empty, err
 		}
 	}
 	return structured(out, false)

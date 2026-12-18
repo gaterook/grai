@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	_ "embed"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -234,4 +235,9 @@ func (q query) sqlServerExplain(ctx context.Context, tx *sql.Tx) (gpp.ToolResult
 		}
 	}
 	return e.result()
+}
+
+func unavailableStats(err error) bool {
+	var e mssql.Error
+	return errors.As(err, &e) && (e.Number == 208 || e.Number == 229 || e.Number == 297 || e.Number == 300)
 }

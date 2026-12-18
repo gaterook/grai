@@ -8,6 +8,8 @@ import (
 	"crypto/tls"
 	"database/sql"
 	_ "embed"
+	"errors"
+	"github.com/sijms/go-ora/v2/network"
 	"regexp"
 	"strconv"
 	"strings"
@@ -151,4 +153,9 @@ func (q query) oracleExplain(ctx context.Context, tx *sql.Tx) (gpp.ToolResult, e
 		return empty, err
 	}
 	return e.result()
+}
+
+func unavailableStats(err error) bool {
+	var e *network.OracleError
+	return errors.As(err, &e) && (e.ErrCode == 942 || e.ErrCode == 1031)
 }

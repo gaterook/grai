@@ -63,7 +63,7 @@ func TestSQLServerContainer(t *testing.T) {
 		c.check(t, "sql_execute", object{"sql": "INSERT INTO dbo.notes VALUES(2, N'second'); UPDATE dbo.notes SET body=N'changed' WHERE id=2"}, "committed")
 		c.check(t, "sql_query", object{"sql": "SELECT body FROM dbo.all_notes WHERE id=2"}, "changed")
 		c.check(t, "sql_list_schemas", object{}, "notes")
-		c.check(t, "sql_describe_table", object{"table": "dbo.notes", "indexHealth": true}, "body", "primaryKey", "indexHealth")
+		c.check(t, "sql_describe_table", object{"table": "dbo.notes", "indexHealth": true}, "body", "primaryKey", "indexHealth", "missingIndexSuggestions", "seeks_scans_lookups", "observedReads")
 		c.check(t, "sql_list_objects", object{}, "all_notes")
 		c.check(t, "sql_describe_object", object{"object": "dbo.all_notes", "kind": "view"}, "all_notes", "CREATE")
 		for _, analyze := range []bool{false, true} {
