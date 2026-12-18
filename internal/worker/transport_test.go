@@ -1,0 +1,85 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/gaterook/grai/internal/gpp"
+)
+
+func TestTransport(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Redirect(w, r, "/another-path", http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+	host, port, _ := net.SplitHostPort(server.Listener.Addr().String())
+	n, _ := strconv.Atoi(port)
+	grant := gpp.EgressGrant{Hosts: []string{host}, TCP: []string{server.Listener.Addr().String()}, AllowPrivate: []string{"127.0.0.0/8"}}
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	cfg, _ := json.Marshal(map[string]any{"advanced": map[string]any{"caCertificate": string(cert)}})
+	c := gpp.ConnectionConfig{Config: cfg}
+	for _, tc := range []struct {
+		name   string
+		change func(*gpp.EgressGrant)
+	}{
+		{"unspecified-host", func(g *gpp.EgressGrant) { g.Hosts = nil }},
+		{"missing-port", func(g *gpp.EgressGrant) { g.TCP = nil }},
+		{"core-port", func(g *gpp.EgressGrant) { g.CorePorts = []int{n} }},
+		{"denied-local", func(g *gpp.EgressGrant) { g.AllowPrivate = nil }},
+		{"permitted", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := grant
+			if tc.change != nil {
+				tc.change(&g)
+			}
+			req, _ := http.NewRequestWithContext(t.Context(), "POST", server.URL, nil)
+			resp, err := transport(t.Context(), c, g, Session{})(req)
+			if err == nil {
+				defer resp.Body.Close()
+			}
+			if tc.change != nil && err == nil {
+				t.Error("sent denied request")
+			}
+			if tc.change == nil && (err != nil || resp.StatusCode != 307) {
+				t.Fatalf("redirect: %v, %v", resp, err)
+			}
+		})
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("%d requests", calls.Load())
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	req, _ := http.NewRequestWithContext(t.Context(), "GET", server.URL, nil)
+	if _, err := transport(ctx, c, grant, Session{})(req); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	for _, ip := range []string{"0.0.0.0", "169.254.169.254", "::ffff:169.254.169.254", "fd00:ec2::254", "100.100.100.200", "ff02::1", "fe80::1"} {
+		if permitted(netip.MustParseAddr(ip), gpp.EgressGrant{AllowPrivate: []string{"0.0.0.0/0", "::/0"}}) {
+			t.Errorf("accepted %s", ip)
+		}
+	}
+}
+func TestSafeError(t *testing.T) {
+	_, err := safe(nil, errors.New("secret embedded by a downstream library"))
+	if strings.Contains(err.Error(), "secret") {
+		t.Fatal("driver error leaked")
+	}
+	_, err = safe(nil, PublicError("safe summary"))
+	if !strings.Contains(err.Error(), "safe summary") {
+		t.Fatal("missing diagnostic")
+	}
+}

@@ -1,0 +1,115 @@
+package worker
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gaterook/grai/internal/gpp"
+)
+
+const forbidden = PublicError("Destination is outside the connection grant.")
+
+func permitted(ip netip.Addr, grant gpp.EgressGrant) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.Zone() != "" || (!ip.IsGlobalUnicast() && !ip.IsLoopback()) || ip.IsLinkLocalUnicast() || ip == netip.MustParseAddr("100.100.100.200") || ip == netip.MustParseAddr("fd00:ec2::254") {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || netip.MustParsePrefix("100.64.0.0/10").Contains(ip) {
+		for _, s := range grant.AllowPrivate {
+			if p, err := netip.ParsePrefix(s); err == nil && p.Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func checkEndpoint(address string, g gpp.EgressGrant) (string, string, error) {
+	host, port, err := net.SplitHostPort(address)
+	n, e := strconv.Atoi(port)
+	if err != nil || e != nil || n <= 0 || n > 65535 || slices.Contains(g.CorePorts, n) || !slices.ContainsFunc(g.Hosts, func(h string) bool { return strings.EqualFold(host, h) }) {
+		return "", "", forbidden
+	}
+	if !slices.ContainsFunc(g.TCP, func(entry string) bool { return strings.EqualFold(entry, address) }) && (n != 80 && n != 443 || slices.ContainsFunc(g.TCP, func(entry string) bool { h, _, _ := net.SplitHostPort(entry); return strings.EqualFold(host, h) })) {
+		return "", "", forbidden
+	}
+	return host, port, nil
+}
+
+// Dial only an IP checked against this call's grant. The HTTP transport keeps
+// the original hostname for SNI and certificate validation.
+func Dial(ctx context.Context, address string, g gpp.EgressGrant) (net.Conn, error) {
+	host, port, err := checkEndpoint(address, g)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil || len(ips) == 0 {
+		return nil, forbidden
+	}
+	for _, ip := range ips {
+		if !permitted(ip, g) {
+			return nil, forbidden
+		}
+	}
+	var dialer net.Dialer
+	for _, ip := range ips {
+		var c net.Conn
+		c, err = dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.Unmap().String(), port))
+		if err == nil {
+			return c, nil
+		}
+	}
+	return nil, err
+}
+
+func transport(ctx context.Context, c gpp.ConnectionConfig, g gpp.EgressGrant, s Session) func(*http.Request) (*http.Response, error) {
+	var config struct {
+		CACertificate string
+		Advanced      struct{ CACertificate string }
+		SSHTunnel     Tunnel
+	}
+	configErr := json.Unmarshal(c.Config, &config)
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	ca := strings.TrimSpace(config.CACertificate)
+	if ca == "" {
+		ca = strings.TrimSpace(config.Advanced.CACertificate)
+	}
+	if ca != "" {
+		tlsConfig.RootCAs = x509.NewCertPool()
+		if !tlsConfig.RootCAs.AppendCertsFromPEM([]byte(ca)) {
+			configErr = PublicError("Invalid CA certificate.")
+		}
+	}
+	t := &http.Transport{
+		TLSClientConfig: tlsConfig, DisableKeepAlives: true, TLSHandshakeTimeout: 10 * time.Second,
+		MaxResponseHeaderBytes: 1 << 20,
+		DialContext: func(_ context.Context, _, address string) (net.Conn, error) {
+			if config.SSHTunnel.Host != "" {
+				return config.SSHTunnel.Dial(ctx, s, address, g)
+			}
+			return Dial(ctx, address, g)
+		},
+	}
+	// Use RoundTrip directly. No redirects, proxy environment or replay of an
+	// ambiguous write. Each transport belongs to one call, including its secrets.
+	return func(r *http.Request) (*http.Response, error) {
+		if configErr != nil || r == nil || r.URL == nil || r.URL.User != nil || r.Host != "" && r.Host != r.URL.Host || r.URL.Scheme != "http" && r.URL.Scheme != "https" {
+			return nil, forbidden
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return t.RoundTrip(r)
+	}
+}

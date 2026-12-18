@@ -1,0 +1,34 @@
+// Package worker implements the GPP host for standalone Go connectors.
+package worker
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/gaterook/grai/internal/gpp"
+)
+
+// PublicError contains a diagnostic safe to return to the caller. Driver
+// errors of any other type may contain credentials or query text.
+type PublicError string
+
+func (e PublicError) Error() string { return string(e) }
+
+// Session is scoped to a single call token and egress grant.
+type Session struct {
+	Secret func(context.Context, string) (string, error)
+	Do     func(*http.Request) (*http.Response, error)
+	Home   string
+}
+
+type Driver struct {
+	Tools    []string
+	Classify func(gpp.ClassifyParams) gpp.Classification
+	Preview  func(gpp.DescribeActionParams) gpp.ActionPreview
+	Execute  func(context.Context, Session, gpp.ExecuteParams) (gpp.ToolResult, error)
+	Test     func(context.Context, Session, gpp.TestParams) gpp.TestResult
+	Suggest  func(context.Context, Session, gpp.SuggestParams) gpp.Suggestions
+	Prepare  func(context.Context, Session, gpp.PrepareParams) (gpp.PreparedAction, error)
+	Describe func(context.Context, Session, gpp.DescribeConnectionParams) (gpp.DescribeConnectionResult, error)
+	Health   func(context.Context, Session, gpp.TestParams) gpp.HealthResult
+}
