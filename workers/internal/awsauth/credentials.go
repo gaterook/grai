@@ -275,3 +275,10 @@ func CompatibleS3(data json.RawMessage, pointer, region string) (Spec, error) {
 
 var s3Region = regexp.MustCompile("^[a-z0-9][a-z0-9-]{0,62}$")
 var s3Key = regexp.MustCompile("^[A-Za-z0-9._+-]{3,128}$")
+
+// SignRegion uses a model's signing region, keeping STS and credentials bound
+// to the connection region, including for global services.
+func (v Spec) SignRegion(ctx context.Context, s worker.Session, keys aws.Credentials, req *http.Request, body []byte, service, region string) error {
+	v.region = region
+	return v.SignWith(ctx, s, keys, req, body, service)
+}
