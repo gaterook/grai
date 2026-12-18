@@ -270,3 +270,19 @@ paths:
 		}
 	}
 }
+
+func TestSuggestedScopeIncludesParent(t *testing.T) {
+	c, policy := config(billingURL)
+	c.Config = raw(object{"baseUrls": []string{billingURL}, "auth": object{"type": "none"}, "allowedPaths": []string{"/invoices/**"}, "mutatingGetPaths": []string{"/invoices/recalculate/**"}})
+	for _, tc := range []struct {
+		path    string
+		allowed bool
+	}{
+		{"/invoices", true}, {"/invoices/1", true}, {"/invoices-other", false}, {"/invoices/recalculate", false}, {"/invoices/Recalculate;id", false},
+	} {
+		call := gpp.ToolCall{Tool: get, Arguments: raw(object{"path": tc.path})}
+		if _, e := makePlan(c, call, &policy); (e == nil) != tc.allowed {
+			t.Fatal(tc, e)
+		}
+	}
+}

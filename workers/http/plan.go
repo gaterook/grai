@@ -109,9 +109,17 @@ func match(globs []string, p, r string, broad bool) bool {
 			if !strings.HasPrefix(g, "/") || len(g) > 2048 {
 				continue
 			}
-			expr := strings.NewReplacer("\\*\\*", ".*", "\\*", "[^/]*", "\\?", "[^/]").Replace(regexp.QuoteMeta(g))
-			if ok, _ := regexp.MatchString("^"+expr+"$", s); ok {
-				return true
+			// A trailing /** includes the parent itself, for both allowed
+			// paths and mutating GETs. Discovery suggests this exact form.
+			for {
+				expr := strings.NewReplacer("\\*\\*", ".*", "\\*", "[^/]*", "\\?", "[^/]").Replace(regexp.QuoteMeta(g))
+				if ok, _ := regexp.MatchString("^"+expr+"$", s); ok {
+					return true
+				}
+				if len(g) <= 3 || !strings.HasSuffix(g, "/**") {
+					break
+				}
+				g = strings.TrimSuffix(g, "/**")
 			}
 		}
 		return false
