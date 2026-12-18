@@ -2117,6 +2117,50 @@ func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 	}
 	grantService := func(host string) { addHost(host); addTCP(host, 443) }
 	switch kind {
+	case "http":
+		bases, _ := m["baseUrls"].([]any)
+		for _, base := range bases {
+			extractFromSection(map[string]any{"url": base}, 0)
+		}
+	case "aws", "s3", "dynamodb", "athena", "redshift":
+		region, _ := m["region"].(string)
+		if regions, ok := m["regions"].([]any); kind == "aws" && ok && len(regions) > 0 {
+			region, _ = regions[0].(string)
+		}
+		if kind == "s3" && region == "" {
+			region = "us-east-1"
+		}
+		if kind == "dynamodb" {
+			advanced, _ := m["advanced"].(map[string]any)
+			if endpoint, _ := advanced["endpoint"].(string); endpoint != "" {
+				if u, err := url.Parse(endpoint); err == nil && connCfg.Env != gpp.EnvProd && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1" || u.Hostname() == "::1") {
+					port, _ := strconv.Atoi(u.Port())
+					addHost(u.Hostname())
+					addTCP(u.Hostname(), port)
+				}
+				break
+			}
+		}
+		if len(region) > 0 && len(region) <= 32 && strings.Trim(region, "abcdefghijklmnopqrstuvwxyz0123456789-") == "" {
+			domain := region + ".amazonaws.com"
+			if strings.HasPrefix(region, "cn-") {
+				domain += ".cn"
+			}
+			grantService("sts." + domain)
+			switch kind {
+			case "s3":
+				if endpoint, _ := m["endpoint"].(string); endpoint == "" {
+					grantService("s3." + domain)
+				}
+			case "dynamodb":
+				grantService("dynamodb." + domain)
+				grantService("streams.dynamodb." + domain)
+			case "redshift":
+				grantService("redshift-data." + domain)
+			case "athena":
+				grantService("athena." + domain)
+			}
+		}
 	case "cloudwatch":
 		region, _ := m["region"].(string)
 		if len(region) > 0 && len(region) <= 32 && strings.Trim(region, "abcdefghijklmnopqrstuvwxyz0123456789-") == "" {
@@ -2196,7 +2240,17 @@ func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 		allowPrivate = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}
 	}
 	switch kind {
-	case "azure-monitor", "cloudwatch", "gcp-logging", "algolia", "azure-ai-search", "pinecone":
+	case "s3":
+		if endpoint, _ := m["endpoint"].(string); endpoint == "" {
+			allowPrivate = nil
+		}
+	case "dynamodb":
+		adv, _ := m["advanced"].(map[string]any)
+		allowPrivate = nil
+		if endpoint, _ := adv["endpoint"].(string); endpoint != "" && connCfg.Env != gpp.EnvProd {
+			allowPrivate = []string{"127.0.0.0/8", "::1/128"}
+		}
+	case "aws", "athena", "redshift", "azure-monitor", "cloudwatch", "gcp-logging", "algolia", "azure-ai-search", "pinecone":
 		allowPrivate = nil
 	}
 	if connCfg.Type == "firebase-rtdb" {

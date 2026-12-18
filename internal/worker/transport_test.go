@@ -104,3 +104,13 @@ func TestSeedGrants(t *testing.T) {
 		}
 	}
 }
+
+func TestS3BucketGrant(t *testing.T) {
+	c := gpp.ConnectionConfig{Type: "s3", Config: json.RawMessage(`{"region":"us-east-1"}`)}
+	g := gpp.EgressGrant{Hosts: []string{"s3.us-east-1.amazonaws.com", "sts.us-east-1.amazonaws.com"}, TCP: []string{"s3.us-east-1.amazonaws.com:443", "sts.us-east-1.amazonaws.com:443"}}
+	for addr, allow := range map[string]bool{"logs.s3.us-east-1.amazonaws.com:443": true, "logs.s3.us-east-1.amazonaws.com:80": false, "logs.sts.us-east-1.amazonaws.com:443": false, "logs.s3.us-east-1.amazonaws.com.evil.test:443": false, "logs..s3.us-east-1.amazonaws.com:443": false} {
+		if _, _, err := checkEndpoint(addr, httpGrant(c, g, addr)); (err == nil) != allow {
+			t.Fatalf("%s: %v", addr, err)
+		}
+	}
+}

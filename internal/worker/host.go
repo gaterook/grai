@@ -261,7 +261,7 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 	s.Do = transport(ctx, p.Connection, p.Egress, s)
 	s.Dial = databaseDial(p.Connection, p.Egress, s)
 	switch p.Connection.Type {
-	case "opensearch", "logs", "cloudwatch":
+	case "opensearch", "logs", "cloudwatch", "athena", "redshift", "aws", "s3", "dynamodb":
 		s.DoAWS = awsTransport(ctx, p.Egress, s)
 	}
 	switch method {

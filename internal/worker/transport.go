@@ -20,9 +20,60 @@ import (
 
 var pineconeData = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,127}\.svc\.[a-z0-9][a-z0-9.-]{0,127}\.pinecone\.io$`)
 
-// Only Pinecone's control plane may introduce a service-specific data
-// endpoint. Never extend the local/private address grant to a remote service.
+var bucketLabel = regexp.MustCompile("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
+
+// Permit virtual buckets only below the configured S3 endpoint. Pinecone
+// data hosts are restricted to the service namespace and public addresses.
 func httpGrant(c gpp.ConnectionConfig, grant gpp.EgressGrant, address string) gpp.EgressGrant {
+	if c.Type == "s3" {
+		var cfg struct {
+			Endpoint, Region string
+			PathStyle        bool
+		}
+		if json.Unmarshal(c.Config, &cfg) != nil {
+			return gpp.EgressGrant{}
+		}
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return gpp.EgressGrant{}
+		}
+		base, def := "", "443"
+		if cfg.Endpoint != "" {
+			u, err := url.Parse(cfg.Endpoint)
+			if err != nil || u.User != nil || u.Hostname() == "" {
+				return gpp.EgressGrant{}
+			}
+			base = u.Hostname()
+			if u.Scheme == "http" {
+				def = "80"
+			}
+			if u.Port() != "" {
+				def = u.Port()
+			}
+		} else {
+			if cfg.Region == "" {
+				cfg.Region = "us-east-1"
+			}
+			base = "s3." + cfg.Region + ".amazonaws.com"
+			if strings.HasPrefix(cfg.Region, "cn-") {
+				base += ".cn"
+			}
+		}
+		if port != def {
+			return gpp.EgressGrant{}
+		}
+		if _, _, e := checkEndpoint(net.JoinHostPort(base, def), grant); e != nil {
+			return gpp.EgressGrant{}
+		}
+		if strings.EqualFold(host, base) {
+			return grant
+		}
+		bucket, ok := strings.CutSuffix(strings.ToLower(host), "."+strings.ToLower(base))
+		if !ok || cfg.PathStyle || !bucketLabel.MatchString(bucket) || strings.Contains(bucket, "..") {
+			return gpp.EgressGrant{}
+		}
+		return gpp.EgressGrant{Hosts: []string{host}, TCP: []string{address}, CorePorts: grant.CorePorts, AllowPrivate: grant.AllowPrivate}
+	}
 	if c.Type != "pinecone" {
 		return grant
 	}
