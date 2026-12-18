@@ -198,3 +198,6 @@ func suggestAzure(ctx context.Context, s worker.Session, x gpp.SuggestParams) gp
 	out.Notes = []string{fmt.Sprintf("Found %d workspaces and %d Application Insights components in %d subscriptions.", len(groups["/workspaces"]), len(groups["/applicationInsights"]), len(names))}
 	return out
 }
+
+// AzureMonitorDriver exposes the standalone log tools to the Azure resource worker.
+func AzureMonitorDriver() worker.Driver { return azureDriver() }
