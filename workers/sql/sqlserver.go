@@ -27,17 +27,20 @@ func (q query) connect(ip string, port int, user, pw string, timeout time.Durati
 	if q.kind != "sqlserver" {
 		return nil, errConfig
 	}
-	cfg, err := msdsn.Parse("sqlserver://127.0.0.1?app+name=grai&encrypt=true")
+	dsn := "sqlserver://127.0.0.1?app+name=grai&encrypt=true"
+	if encryption == nil {
+		// SQL Server still negotiates a TLS handshake at login when only the
+		// session encryption is disabled. Match JDBC's explicit disable mode.
+		dsn = "sqlserver://127.0.0.1?app+name=grai&encrypt=false&TrustServerCertificate=true"
+	}
+	cfg, err := msdsn.Parse(dsn)
 	if err != nil {
 		return nil, err
 	}
 	cfg.Host, cfg.Port, cfg.Database, cfg.User, cfg.Password = ip, uint64(port), q.database, user, pw
 	cfg.DisableRetry = true
 	cfg.DialTimeout = timeout
-	if encryption == nil {
-		cfg.Encryption = msdsn.EncryptionOff
-	} else {
-		cfg.Encryption = msdsn.EncryptionRequired
+	if encryption != nil {
 		cfg.TLSConfig = encryption
 		cfg.HostInCertificateProvided = true
 	}
