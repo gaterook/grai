@@ -1,0 +1,2192 @@
+{
+  "capabilities": [
+    "prepare",
+    "describe",
+    "discoverDatabases",
+    "health",
+    "suggest"
+  ],
+  "configSchema": {
+    "$defs": {
+      "sshTunnelCredentials": {
+        "$comment": "As the SSH connector's credentialFields: each method declares its own fields in its then branch (the form shows them only for that method); the properties above name them with true, so additionalProperties still refuses other keys.",
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "vaultSshCa"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "vault": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "mount": {
+                      "default": "ssh-client-signer",
+                      "title": "SSH secrets engine mount",
+                      "type": "string"
+                    },
+                    "principal": {
+                      "description": "Empty: the SSH user",
+                      "title": "Principal",
+                      "type": "string"
+                    },
+                    "role": {
+                      "default": "gw-runbooks",
+                      "description": "The role must allow the permit-port-forwarding extension.",
+                      "title": "Vault role",
+                      "type": "string"
+                    },
+                    "store": {
+                      "description": "A Vault from Secrets › External stores",
+                      "title": "Vault store",
+                      "type": "string"
+                    },
+                    "ttl": {
+                      "default": "5m",
+                      "enum": [
+                        "1m",
+                        "2m",
+                        "5m",
+                        "10m"
+                      ],
+                      "title": "Certificate lifetime"
+                    }
+                  },
+                  "required": [
+                    "store"
+                  ],
+                  "title": "Vault SSH CA",
+                  "type": "object"
+                }
+              },
+              "required": [
+                "vault"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "privateKey"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "privateKey": {
+                  "description": "OpenSSH or PEM (PKCS#1, PKCS#8): ed25519, ECDSA or RSA ≥ 2048.",
+                  "maxLength": 20000,
+                  "title": "Private key",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "pem",
+                  "x-widget": "textarea"
+                }
+              },
+              "required": [
+                "privateKey"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "privateKeyFile"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "privateKeyPath": {
+                  "description": "An absolute path on this computer or ~/…; OpenSSH or PEM. The file is read locally and is never uploaded.",
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "title": "Private key file",
+                  "type": "string",
+                  "x-file-picker": "ssh-private-key"
+                }
+              },
+              "required": [
+                "privateKeyPath"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "enum": [
+                    "privateKey",
+                    "privateKeyFile"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "certificate": {
+                  "description": "Optional user certificate for this key (…-cert.pub).",
+                  "maxLength": 20000,
+                  "title": "User certificate",
+                  "type": "string"
+                },
+                "passphrase": {
+                  "format": "password",
+                  "title": "Key passphrase",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "password"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "password": {
+                  "format": "password",
+                  "title": "Password",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                }
+              },
+              "required": [
+                "password"
+              ]
+            }
+          }
+        ],
+        "properties": {
+          "certificate": true,
+          "method": true,
+          "passphrase": true,
+          "password": true,
+          "privateKey": true,
+          "privateKeyPath": true,
+          "vault": true
+        },
+        "required": [
+          "method"
+        ],
+        "type": "object"
+      },
+      "sshTunnelDocker": {
+        "$comment": "Docker mode (docs/ssh-tunnels.md, \"A server in Docker on the SSH server\"). One choice, mode, decides both branches; as in sshTunnelCredentials, each branch declares its fields and the properties above name them with true, so additionalProperties still refuses other keys.",
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "mode": {
+                  "enum": [
+                    "cli",
+                    "sudo",
+                    "api"
+                  ]
+                }
+              },
+              "required": [
+                "mode"
+              ]
+            },
+            "then": {
+              "properties": {
+                "network": {
+                  "description": "The container's network as docker network ls names it on the SSH server. Compose names it \u003cproject\u003e_\u003cnetwork\u003e, such as shop_db. Once GateRook can sign in to the SSH server, it fills in the network where Host answers and lists the others; Test connection names it too.",
+                  "maxLength": 255,
+                  "pattern": "^([A-Za-z0-9][A-Za-z0-9_.-]{0,254})?$",
+                  "title": "Docker network",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "mode": {
+                  "const": "api"
+                }
+              },
+              "required": [
+                "mode"
+              ]
+            },
+            "then": {
+              "properties": {
+                "apiAddress": {
+                  "description": "A read-only Docker API proxy on the SSH server's own loopback, such as 127.0.0.1:2375. GateRook asks it over plain HTTP, and only to read containers and networks.",
+                  "maxLength": 64,
+                  "pattern": "^(localhost|127\\.0\\.0\\.1|\\[::1\\]):[0-9]{1,5}$",
+                  "title": "Docker API address",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "apiAddress"
+              ]
+            }
+          }
+        ],
+        "properties": {
+          "apiAddress": true,
+          "mode": true,
+          "network": true
+        },
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "advanced": {
+        "additionalProperties": false,
+        "description": "CA certificate, timeouts, pool and schema allowlist. Policies can tighten limits per environment.",
+        "properties": {
+          "allowPublicKeyRetrieval": {
+            "default": true,
+            "description": "Lets a fake server capture the password; prefer TLS. Needed without TLS for caching_sha2_password users.",
+            "title": "Allow public key retrieval",
+            "type": "boolean"
+          },
+          "allowedFunctions": {
+            "description": "Your own functions that only read: a name for calls without a database, database.name for calls with one. Reads may call built-in functions; any other one waits for approval, and on prod it is refused.",
+            "items": {
+              "maxLength": 200,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_$]*(\\.[A-Za-z_][A-Za-z0-9_$]*)?$",
+              "type": "string"
+            },
+            "maxItems": 200,
+            "title": "Functions reads may call",
+            "type": "array",
+            "uniqueItems": true
+          },
+          "connectTimeoutMs": {
+            "default": 5000,
+            "maximum": 30000,
+            "minimum": 1000,
+            "title": "Connect timeout",
+            "type": "integer",
+            "x-unit": "ms"
+          },
+          "poolSize": {
+            "default": 2,
+            "maximum": 10,
+            "minimum": 1,
+            "title": "Pool size",
+            "type": "integer",
+            "x-unit": "connections"
+          },
+          "schemaAllowlist": {
+            "description": "Only these databases are available to agents, within the selected ones. Empty: every database the user may use.",
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 100,
+            "title": "Database allowlist",
+            "type": "array",
+            "uniqueItems": true,
+            "x-stricter": "intersect"
+          },
+          "statementTimeoutMs": {
+            "description": "The database cancels slower statements. Empty: the environment policy.",
+            "maximum": 600000,
+            "minimum": 100,
+            "title": "Statement timeout",
+            "type": "integer",
+            "x-stricter": "min",
+            "x-unit": "ms"
+          }
+        },
+        "title": "Advanced",
+        "type": "object",
+        "x-collapsed": true
+      },
+      "connection": {
+        "additionalProperties": false,
+        "description": "Where the core reaches the database. It connects from this machine, so your VPN and hosts file apply.",
+        "properties": {
+          "caCertificate": {
+            "description": "For a private CA with verify-ca or verify-full. Empty: the system trust store.",
+            "maxLength": 20000,
+            "title": "CA certificate (PEM)",
+            "type": "string",
+            "x-section": "/advanced",
+            "x-widget": "textarea"
+          },
+          "database": {
+            "description": "The default database. Empty: none; qualify tables with their database.",
+            "pattern": "^[A-Za-z0-9_$.-]{1,63}$",
+            "title": "Database",
+            "type": "string"
+          },
+          "databases": {
+            "description": "Only these databases are available through this connection.",
+            "items": {
+              "maxLength": 63,
+              "minLength": 1,
+              "pattern": "^[^\\u0000]+$",
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Databases",
+            "type": "array",
+            "uniqueItems": true
+          },
+          "host": {
+            "maxLength": 253,
+            "pattern": "^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$|^\\d{1,3}(?:\\.\\d{1,3}){3}$|^\\[[0-9A-Fa-f:.]+\\]$",
+            "title": "Host",
+            "type": "string"
+          },
+          "port": {
+            "default": 3306,
+            "maximum": 65535,
+            "minimum": 1,
+            "title": "Port",
+            "type": "integer"
+          },
+          "sslMode": {
+            "default": "auto",
+            "description": "Auto encrypts when the server offers TLS, without checking its certificate, and connects unencrypted when it doesn't. verify-full checks the certificate and host name.",
+            "enum": [
+              "auto",
+              "disable",
+              "require",
+              "verify-ca",
+              "verify-full"
+            ],
+            "title": "SSL mode",
+            "type": "string",
+            "x-enumTitles": [
+              "Auto (TLS when the server offers it, not verified)",
+              "Off (disable)",
+              "Encrypt, don't verify (require)",
+              "Verify the CA (verify-ca)",
+              "Verify the CA and host name (verify-full)"
+            ],
+            "x-section": "/advanced"
+          }
+        },
+        "required": [
+          "host",
+          "port"
+        ],
+        "title": "Connection",
+        "type": "object"
+      },
+      "credentials": {
+        "additionalProperties": false,
+        "properties": {
+          "password": {
+            "description": "Leave empty when the server permits this user to connect without a password.",
+            "format": "password",
+            "title": "Password",
+            "type": "string",
+            "writeOnly": true
+          },
+          "user": {
+            "description": "Use a user that can only read wherever you can. The test below shows what it may do.",
+            "maxLength": 63,
+            "title": "User",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user"
+        ],
+        "title": "Credentials",
+        "type": "object",
+        "x-gateway-secret": "login"
+      },
+      "sshTunnel": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "host": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "host"
+              ]
+            },
+            "then": {
+              "properties": {
+                "credentials": {
+                  "$ref": "#/$defs/sshTunnelCredentials",
+                  "properties": {
+                    "method": {
+                      "default": "privateKeyFile",
+                      "enum": [
+                        "privateKeyFile",
+                        "privateKey",
+                        "password",
+                        "vaultSshCa"
+                      ],
+                      "title": "Authentication",
+                      "x-enumTitles": [
+                        "Private key file",
+                        "Private key",
+                        "Password",
+                        "Vault SSH CA: a fresh certificate per session"
+                      ]
+                    }
+                  },
+                  "title": "SSH sign-in"
+                },
+                "docker": {
+                  "$ref": "#/$defs/sshTunnelDocker",
+                  "properties": {
+                    "mode": {
+                      "default": "off",
+                      "description": "For a container in Docker on the SSH server: Host above is then its name or Compose service in the network below, and Port its port inside that network. GateRook asks Docker for the container's address each time it connects, so no port needs to be published. The Docker CLI, with or without sudo, needs an SSH user that may use Docker, which is close to root; a read-only Docker API proxy on the SSH server's loopback needs no Docker access.",
+                      "enum": [
+                        "off",
+                        "cli",
+                        "sudo",
+                        "api"
+                      ],
+                      "title": "Server runs in Docker there",
+                      "type": "string",
+                      "x-enumTitles": [
+                        "No",
+                        "Yes: ask Docker with docker system dial-stdio",
+                        "Yes: ask Docker with sudo -n docker system dial-stdio",
+                        "Yes: ask a Docker API address on the SSH server"
+                      ]
+                    }
+                  },
+                  "title": "Docker on the SSH server"
+                },
+                "hostKeys": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "knownHosts": {
+                      "description": "Optional known_hosts lines for the SSH server, hashed lines too.",
+                      "maxLength": 64000,
+                      "title": "Known hosts",
+                      "type": "string",
+                      "x-person-only": true,
+                      "x-widget": "textarea"
+                    },
+                    "pinned": {
+                      "description": "Filled by Test connection after you confirm the SSH server's fingerprint.",
+                      "items": {
+                        "maxLength": 16000,
+                        "type": "string"
+                      },
+                      "maxItems": 8,
+                      "title": "Trusted SSH host keys",
+                      "type": "array",
+                      "x-person-only": true
+                    }
+                  },
+                  "title": "SSH host key",
+                  "type": "object",
+                  "x-gateway-hostkey": true
+                },
+                "legacyAlgorithms": {
+                  "default": false,
+                  "description": "Allow ssh-rsa (SHA-1), CBC ciphers and hmac-sha1 for an old SSH server.",
+                  "title": "Allow legacy SSH algorithms",
+                  "type": "boolean"
+                },
+                "port": {
+                  "default": 22,
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "title": "SSH port",
+                  "type": "integer"
+                },
+                "username": {
+                  "description": "A user that may forward ports. It needs no shell.",
+                  "maxLength": 64,
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,63}$",
+                  "title": "SSH user",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "username",
+                "credentials"
+              ]
+            }
+          }
+        ],
+        "description": "For a server that only an SSH server can reach: GateRook signs in to it and connects from there, so the server's address above is as the SSH server sees it. The SSH server needs AllowTcpForwarding; a Vault certificate gets permit-port-forwarding.",
+        "patternProperties": {
+          "^(port|username|credentials|hostKeys|docker|legacyAlgorithms)$": {}
+        },
+        "properties": {
+          "host": {
+            "description": "The SSH server's host name or IP address, not a ~/.ssh/config alias. Empty: connect directly.",
+            "maxLength": 253,
+            "title": "SSH host",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host"
+        ],
+        "title": "SSH tunnel",
+        "type": "object",
+        "x-collapsed": true
+      }
+    },
+    "required": [
+      "connection",
+      "credentials"
+    ],
+    "type": "object",
+    "x-card": {
+      "description": "MySQL 8 and MariaDB. Read queries, schema, EXPLAIN."
+    },
+    "x-database-selection": {
+      "legacyPath": "/connection/database",
+      "path": "/connection/databases"
+    }
+  },
+  "description": "MySQL 8 and MariaDB: schemas, tables, views, routines, queries and their plans. Writes wait for approval.",
+  "group": "Databases",
+  "icon": "database",
+  "id": "mysql",
+  "maxConcurrency": 4,
+  "name": "MySQL",
+  "policySchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "allowlist": {
+        "description": "schema.table or schema.*. Empty: every table the user can read.",
+        "items": {
+          "maxLength": 200,
+          "type": "string"
+        },
+        "maxItems": 500,
+        "title": "Tables agents may use",
+        "type": "array",
+        "uniqueItems": true,
+        "x-empty": "all",
+        "x-stricter": "intersect"
+      },
+      "deniedFunctions": {
+        "description": "Added to the built-in denylist.",
+        "items": {
+          "maxLength": 128,
+          "type": "string"
+        },
+        "maxItems": 500,
+        "title": "More denied functions",
+        "type": "array",
+        "uniqueItems": true,
+        "x-stricter": "union"
+      },
+      "denyDdl": {
+        "default": false,
+        "description": "Off: CREATE, ALTER, DROP and TRUNCATE wait for approval like other changes. On: they are denied instead.",
+        "title": "Block DDL",
+        "type": "boolean",
+        "x-stricter": "or"
+      },
+      "maxResponseKb": {
+        "default": 1024,
+        "maximum": 10240,
+        "minimum": 1,
+        "title": "Max response size",
+        "type": "integer",
+        "x-stricter": "min",
+        "x-unit": "KB"
+      },
+      "readOnlyTransactions": {
+        "const": true,
+        "default": true,
+        "description": "Always on: reads end with ROLLBACK. PostgreSQL, MySQL and Oracle enforce READ ONLY transactions, SQLite a read-only file handle; SQL Server enforces strict SELECT validation and needs a SELECT-only login for server-enforced protection.",
+        "readOnly": true,
+        "title": "Keep query calls read-only",
+        "type": "boolean"
+      },
+      "rowLimit": {
+        "default": 1000,
+        "maximum": 100000,
+        "minimum": 1,
+        "title": "Row limit",
+        "type": "integer",
+        "x-env-default": {
+          "prod": 100
+        },
+        "x-stricter": "min",
+        "x-unit": "rows"
+      },
+      "statementTimeoutMs": {
+        "default": 5000,
+        "maximum": 600000,
+        "minimum": 100,
+        "title": "Statement timeout",
+        "type": "integer",
+        "x-env-default": {
+          "prod": 3000
+        },
+        "x-stricter": "min",
+        "x-unit": "ms"
+      }
+    },
+    "title": "SQL",
+    "type": "object",
+    "x-policy-section": "sql"
+  },
+  "templateKinds": [
+    {
+      "connectionTypes": [
+        "mysql"
+      ],
+      "definitionSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "A saved SQL statement with typed :name parameters. The agent calls it with arguments and never sees or writes the SQL.",
+        "properties": {
+          "database": {
+            "description": "A selected database on the connection. Required when more than one database is selected.",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Database",
+            "type": "string"
+          },
+          "description": {
+            "description": "The agent reads this to decide when to call the tool.",
+            "maxLength": 2000,
+            "title": "Description for the agent",
+            "type": "string",
+            "x-widget": "textarea"
+          },
+          "maxRows": {
+            "description": "Rows a read returns at most. The environment's row limit still applies.",
+            "maximum": 100000,
+            "minimum": 1,
+            "title": "Max rows",
+            "type": "integer",
+            "x-unit": "rows"
+          },
+          "name": {
+            "description": "What the agent calls. Lowercase letters, digits and _.",
+            "pattern": "^[a-z][a-z0-9_]{0,63}$",
+            "title": "Tool name",
+            "type": "string"
+          },
+          "params": {
+            "description": "Typed and validated before the query runs. The agent sees them as the input schema of the tool.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "default": {
+                  "description": "A default can be a time or an ISO 8601 duration relative to now: -PT24H means 24 hours ago.",
+                  "title": "Default",
+                  "type": [
+                    "string",
+                    "number",
+                    "integer",
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "description": {
+                  "maxLength": 500,
+                  "title": "Description",
+                  "type": "string"
+                },
+                "maxLength": {
+                  "default": 256,
+                  "maximum": 4000,
+                  "minimum": 1,
+                  "title": "Max length",
+                  "type": "integer"
+                },
+                "maximum": {
+                  "title": "Maximum",
+                  "type": "number"
+                },
+                "minimum": {
+                  "title": "Minimum",
+                  "type": "number"
+                },
+                "name": {
+                  "pattern": "^[a-z_][a-z0-9_]{0,31}$",
+                  "title": "Name",
+                  "type": "string"
+                },
+                "pattern": {
+                  "maxLength": 500,
+                  "title": "Pattern",
+                  "type": "string"
+                },
+                "required": {
+                  "default": true,
+                  "title": "Required",
+                  "type": "boolean"
+                },
+                "type": {
+                  "enum": [
+                    "string",
+                    "enum",
+                    "integer",
+                    "number",
+                    "boolean",
+                    "timestamp",
+                    "date"
+                  ],
+                  "title": "Type",
+                  "type": "string",
+                  "x-enumTitles": [
+                    "String",
+                    "Enum",
+                    "Integer",
+                    "Number",
+                    "Boolean",
+                    "Timestamp",
+                    "Date"
+                  ]
+                },
+                "values": {
+                  "items": {
+                    "maxLength": 200,
+                    "type": "string"
+                  },
+                  "maxItems": 200,
+                  "title": "Allowed values",
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "name",
+                "type"
+              ],
+              "type": "object"
+            },
+            "maxItems": 20,
+            "title": "Parameters",
+            "type": "array"
+          },
+          "sql": {
+            "description": "Write :name for a parameter. Values are bound by the driver, never pasted into the SQL.",
+            "maxLength": 20000,
+            "minLength": 1,
+            "title": "SQL",
+            "type": "string",
+            "x-language": "sql",
+            "x-widget": "code"
+          },
+          "title": {
+            "maxLength": 120,
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "sql"
+        ],
+        "title": "SQL query",
+        "type": "object"
+      },
+      "kind": "sql-query"
+    }
+  ],
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "List the schemas the connection user can see.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "A database selected for this connection. Required when the connection has more than one selected database.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "default": 500,
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "pattern": {
+            "description": "Table name filter, SQL LIKE syntax: order%",
+            "maxLength": 128,
+            "type": "string"
+          },
+          "schema": {
+            "description": "Only this schema (MySQL: database).",
+            "maxLength": 128,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "sql_list_schemas",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "schemas": {
+            "items": {
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "tables": {
+                  "type": "integer"
+                },
+                "views": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "tables": {
+            "items": {
+              "properties": {
+                "comment": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "estimatedRows": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "schema",
+                "name",
+                "kind"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "schemas",
+          "tables",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List schemas and tables"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Columns, types, indexes and foreign keys of one table.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "A database selected for this connection. Required when the connection has more than one selected database.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "indexHealth": {
+            "default": false,
+            "description": "Include structural index diagnostics and available table-scoped usage, dead tuple estimates or optimizer suggestions.",
+            "type": "boolean"
+          },
+          "table": {
+            "description": "orders, billing.invoices or \"Mixed\".\"Case\". Without a schema: the connection's default schema.",
+            "maxLength": 300,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "table"
+        ],
+        "type": "object"
+      },
+      "name": "sql_describe_table",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "checks": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "columns": {
+            "items": {
+              "properties": {
+                "comment": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "default": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": "string"
+                },
+                "nullable": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "type",
+                "nullable"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "comment": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "estimatedRows": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "foreignKeys": {
+            "items": {
+              "properties": {
+                "columns": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "definition": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "refColumns": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "refSchema": {
+                  "type": "string"
+                },
+                "refTable": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "indexHealth": {
+            "additionalProperties": false,
+            "properties": {
+              "checkedIndexStatus": {
+                "type": "boolean"
+              },
+              "databaseStatisticsResetAt": {
+                "description": "PostgreSQL database-wide last statistics reset. A table or index can have a later reset.",
+                "format": "date-time",
+                "type": "string"
+              },
+              "declaredIndexes": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "hasPrimaryKey": {
+                "type": "boolean"
+              },
+              "heapTupleEstimate": {
+                "additionalProperties": false,
+                "description": "PostgreSQL estimated live and dead heap tuples, not physical reclaimable bytes.",
+                "properties": {
+                  "dead": {
+                    "pattern": "^[0-9]+$",
+                    "type": "string"
+                  },
+                  "live": {
+                    "pattern": "^[0-9]+$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "live",
+                  "dead"
+                ],
+                "type": "object"
+              },
+              "indexUsage": {
+                "description": "Observed engine counters. Zero describes recorded activity only. Counters can reset and do not establish that an index is unnecessary.",
+                "items": {
+                  "additionalProperties": false,
+                  "oneOf": [
+                    {
+                      "required": [
+                        "index"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "indexId"
+                      ]
+                    }
+                  ],
+                  "properties": {
+                    "index": {
+                      "type": "string"
+                    },
+                    "indexId": {
+                      "description": "Provider index ID within the selected CockroachDB table.",
+                      "pattern": "^[0-9]+$",
+                      "type": "string"
+                    },
+                    "observedReads": {
+                      "pattern": "^[0-9]+$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "observedReads"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "issues": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "index": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "enum": [
+                        "no_declared_index",
+                        "invalid",
+                        "not_ready",
+                        "being_dropped",
+                        "invisible",
+                        "disabled",
+                        "hypothetical",
+                        "unusable"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "missingIndexSuggestions": {
+                "description": "Current SQL Server optimizer suggestions for this table. Suggestions are volatile and may overlap.",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "tablePageSample": {
+                "additionalProperties": false,
+                "description": "SQLite space present in the sampled pages of this ordinary table B-tree. Unused bytes within pages are not a reclaimable file size.",
+                "properties": {
+                  "complete": {
+                    "type": "boolean"
+                  },
+                  "pageBytes": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "pages": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "unusedBytes": {
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "pages",
+                  "unusedBytes",
+                  "pageBytes",
+                  "complete"
+                ],
+                "type": "object"
+              },
+              "truncated": {
+                "type": "boolean"
+              },
+              "usageMetric": {
+                "enum": [
+                  "index_scans",
+                  "recorded_fetches",
+                  "seeks_scans_lookups",
+                  "recorded_accesses",
+                  "recorded_index_reads"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "declaredIndexes",
+              "hasPrimaryKey",
+              "checkedIndexStatus",
+              "truncated",
+              "issues"
+            ],
+            "type": "object"
+          },
+          "indexes": {
+            "items": {
+              "properties": {
+                "definition": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "primary": {
+                  "type": "boolean"
+                },
+                "unique": {
+                  "type": "boolean"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "primaryKey": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "referencedBy": {
+            "items": {
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "schema": {
+                  "type": "string"
+                },
+                "table": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "schema": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema",
+          "name",
+          "kind",
+          "columns"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Describe a table"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Run one validated read query and roll back its transaction. SQL Server accepts SELECT with known built-in functions. PII columns come back masked.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "A database selected for this connection. Required when the connection has more than one selected database.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "description": "Max rows; the endpoint caps it.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "sql": {
+            "description": "One SELECT, WITH … SELECT, VALUES, TABLE, SHOW or EXPLAIN. PostgreSQL, MySQL and Oracle use read-only transactions; SQLite reads through a read-only file handle. Oracle and SQL Server accept one SELECT or WITH SELECT using known built-in functions; every read is rolled back.",
+            "maxLength": 100000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "sql"
+        ],
+        "type": "object"
+      },
+      "name": "sql_query",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "elapsedMs": {
+            "type": "integer"
+          },
+          "masked": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "rowCount": {
+            "type": "integer"
+          },
+          "rows": {
+            "items": {
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "truncatedReason": {
+            "enum": [
+              "row_limit",
+              "size_limit",
+              "timeout",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "types": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "columns",
+          "rows",
+          "rowCount",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "TABLE",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Run a read-only SQL query"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "INSERT, UPDATE or DELETE. You approve the exact statement.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "A database selected for this connection. Required when the connection has more than one selected database.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "rehearse": {
+            "default": false,
+            "description": "SQLite only. Run approved DML on ordinary tables and roll back the entire transaction after reporting its result.",
+            "type": "boolean"
+          },
+          "sql": {
+            "description": "A reviewed change. PostgreSQL accepts up to 20 statements. MySQL, SQL Server and SQLite accept up to 20 plain DML statements on verified transactional tables. Oracle accepts one statement and commits DDL implicitly.",
+            "maxLength": 100000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "sql"
+        ],
+        "type": "object"
+      },
+      "name": "sql_execute",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Change data (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Show the plan of one read query, checked as sql_query checks it: its operators, full table scans, indexes used, estimated rows and cost, then the database's own plan. analyze runs the query as sql_query would and rolls it back, adding actual rows and time; SQLite and Oracle plan without running it and refuse analyze.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "analyze": {
+            "default": false,
+            "description": "Run the query to measure actual rows and time, as sql_query runs it: read-only where the database has that, rolled back, within the statement timeout. PostgreSQL, CockroachDB, MySQL 8.0.18+, MariaDB and SQL Server; SQLite and Oracle refuse it.",
+            "type": "boolean"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "A database selected for this connection. Required when the connection has more than one selected database.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "sql": {
+            "description": "One SELECT, WITH … SELECT, VALUES or TABLE, without EXPLAIN: it is checked as sql_query checks it.",
+            "maxLength": 100000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "sql"
+        ],
+        "type": "object"
+      },
+      "name": "sql_explain",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "analyzed": {
+            "type": "boolean"
+          },
+          "explain": {
+            "type": "string"
+          },
+          "format": {
+            "enum": [
+              "json",
+              "xml",
+              "text"
+            ],
+            "type": "string"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "plan": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "summary": {
+            "properties": {
+              "actualRows": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "actualTimeMs": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "estimatedCost": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "estimatedRows": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "fullScans": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "indexes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "missingIndexes": {
+                "items": {
+                  "properties": {
+                    "equality": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "impact": {
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "include": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "inequality": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "table": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "operators": {
+                "items": {
+                  "properties": {
+                    "actualRows": {
+                      "type": "number"
+                    },
+                    "actualTimeMs": {
+                      "type": "number"
+                    },
+                    "depth": {
+                      "type": "integer"
+                    },
+                    "estimatedCost": {
+                      "type": "number"
+                    },
+                    "estimatedRows": {
+                      "type": "number"
+                    },
+                    "fullScan": {
+                      "type": "boolean"
+                    },
+                    "index": {
+                      "type": "string"
+                    },
+                    "loops": {
+                      "type": "number"
+                    },
+                    "object": {
+                      "type": "string"
+                    },
+                    "operator": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "depth",
+                    "operator"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "operatorsTruncated": {
+                "type": "boolean"
+              },
+              "planningTimeMs": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "fullScans",
+              "indexes",
+              "operators",
+              "operatorsTruncated"
+            ],
+            "type": "object"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "explain",
+          "analyzed",
+          "summary",
+          "format",
+          "plan",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Explain a read query"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Views, materialized views, functions, procedures, triggers, sequences and types the connection user can see, with routine signatures and trigger tables. A kind the database doesn't have is skipped and named. With a table allowlist, only the schemas it names are listed, views only where it allows them and triggers only where it allows their table.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "A database selected for this connection. Required when the connection has more than one selected database.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "kinds": {
+            "description": "Only these kinds; every kind when left out.",
+            "items": {
+              "enum": [
+                "view",
+                "materialized_view",
+                "function",
+                "procedure",
+                "trigger",
+                "sequence",
+                "type"
+              ],
+              "type": "string"
+            },
+            "maxItems": 7,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "limit": {
+            "default": 200,
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "pattern": {
+            "description": "Object name filter, SQL LIKE syntax: order%",
+            "maxLength": 128,
+            "type": "string"
+          },
+          "schema": {
+            "description": "Only this schema (MySQL: database).",
+            "maxLength": 128,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "sql_list_objects",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "objects": {
+            "items": {
+              "properties": {
+                "comment": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "kind": {
+                  "enum": [
+                    "view",
+                    "materialized_view",
+                    "function",
+                    "procedure",
+                    "trigger",
+                    "sequence",
+                    "type"
+                  ],
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "returns": {
+                  "type": "string"
+                },
+                "schema": {
+                  "type": "string"
+                },
+                "signature": {
+                  "type": "string"
+                },
+                "table": {
+                  "type": "string"
+                },
+                "timing": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "schema",
+                "name",
+                "kind"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "skipped": {
+            "items": {
+              "properties": {
+                "kind": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "reason"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "objects",
+          "skipped",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List views, routines and other objects"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "The definition of one object: a view's query, a routine's signature and source, a trigger's definition and table, a sequence's parameters, a type's structure. Source text is data, cut to the call's limits. With a table allowlist, objects outside the schemas it names are refused, and a view it doesn't allow, or a trigger whose table it doesn't allow, isn't found.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "A database selected for this connection. Required when the connection has more than one selected database.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "kind": {
+            "description": "Only an object of this kind, where objects of different kinds share the name.",
+            "enum": [
+              "view",
+              "materialized_view",
+              "function",
+              "procedure",
+              "trigger",
+              "sequence",
+              "type"
+            ],
+            "type": "string"
+          },
+          "object": {
+            "description": "daily_totals, reporting.daily_totals or \"Mixed\".\"Case\". Without a schema: the connection's default schema.",
+            "maxLength": 300,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "object"
+        ],
+        "type": "object"
+      },
+      "name": "sql_describe_object",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "objects": {
+            "items": {
+              "properties": {
+                "comment": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "definition": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "definitionTruncated": {
+                  "type": "boolean"
+                },
+                "kind": {
+                  "enum": [
+                    "view",
+                    "materialized_view",
+                    "function",
+                    "procedure",
+                    "trigger",
+                    "sequence",
+                    "type"
+                  ],
+                  "type": "string"
+                },
+                "language": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "note": {
+                  "type": "string"
+                },
+                "parameters": {
+                  "type": "object"
+                },
+                "returns": {
+                  "type": "string"
+                },
+                "schema": {
+                  "type": "string"
+                },
+                "signature": {
+                  "type": "string"
+                },
+                "table": {
+                  "type": "string"
+                },
+                "timing": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "schema",
+                "name",
+                "kind",
+                "definition",
+                "definitionTruncated"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "objects",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Describe a view, routine or other object"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "List your running GateRook SQL reads on this connection and database, with elapsed times and query handles. Query text and parameter values are private.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "A database selected for this connection. Required when the connection has more than one selected database.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "sql_activity",
+      "nature": "READ",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "queries": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "blockedBy": {
+                  "description": "Other active query handles belonging to this client that PostgreSQL reports as blockers.",
+                  "items": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "callId": {
+                  "type": "string"
+                },
+                "cancellationRequested": {
+                  "type": "boolean"
+                },
+                "elapsedMs": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "queryHandle": {
+                  "description": "The query handle returned by sql_activity.",
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "transactionAgeMs": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "waitingOnLock": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "queryHandle",
+                "elapsedMs",
+                "cancellationRequested",
+                "callId"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "queries",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Show my active SQL reads"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Find your longest completed GateRook SQL reads on this connection and database in the last 15 minutes. Match call IDs to Activity. The gateway keeps timings in memory and omits SQL text.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "A database selected for this connection. Required when the connection has more than one selected database.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "sql_top_queries",
+      "nature": "READ",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "queries": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "callId": {
+                  "type": "string"
+                },
+                "elapsedMs": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "elapsedMs",
+                "callId"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "queries",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Show my slowest recent SQL reads"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Request cancellation of one running read listed by sql_activity on this connection and database. The single-use query handle expires when that read ends.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "A database selected for this connection. Required when the connection has more than one selected database.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "queryHandle": {
+            "description": "The query handle returned by sql_activity.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "queryHandle"
+        ],
+        "type": "object",
+        "x-requires-human-approval": true
+      },
+      "name": "sql_cancel_query",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Stop one of my active SQL reads"
+    }
+  ]
+}

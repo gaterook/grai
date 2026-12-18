@@ -14,6 +14,7 @@ import (
 	"github.com/gaterook/grai/internal/daemon"
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/ops"
+	"github.com/gaterook/grai/internal/packages"
 	"github.com/gaterook/grai/internal/platform"
 	"github.com/gaterook/grai/internal/secretimport"
 	"github.com/gaterook/grai/internal/updater"
@@ -51,9 +52,12 @@ func (a *App) cmdMCP(ctx context.Context, args []string) error {
 func (a *App) cmdDaemon(ctx context.Context, args []string) error {
 	fs := a.newFlagSet("daemon")
 	foreground := fs.Bool("foreground", false, "Run daemon in foreground (blocks until stopped)")
-	runtimeDir := fs.String("runtime-dir", "", "Optional explicit JVM runtime directory")
+	runtimeDir := fs.String("runtime-dir", "", "JVM reference runtime (unpackaged development builds only)")
 	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	if *runtimeDir != "" && len(packages.Release().Assets) > 0 {
+		return errors.New("--runtime-dir is only available in unpackaged development builds")
 	}
 	if *foreground {
 		return daemon.Run(ctx, daemon.RunConfig{

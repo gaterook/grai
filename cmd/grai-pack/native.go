@@ -15,8 +15,7 @@ import (
 	"github.com/gaterook/grai/internal/packages"
 )
 
-// These are build targets, not a runtime override. Keep new ports out of
-// production until their behavioral comparison has passed.
+// Each library is compiled once per platform and is loaded on first use.
 type nativeGroup struct{ module, library string }
 
 func groupFor(kind string) (nativeGroup, error) {
@@ -58,10 +57,10 @@ func groupFor(kind string) (nativeGroup, error) {
 
 type addArchive func(string, string, string, json.RawMessage, string) error
 
-func allCandidates(kinds map[string]bool) (string, error) {
+func allNativeTypes(kinds map[string]bool) (string, error) {
 	var targets []string
 	for _, kind := range slices.Sorted(maps.Keys(kinds)) {
-		if kind == "h2" || kind == "msaccess" {
+		if jdbc(kind) {
 			continue
 		}
 		if _, err := groupFor(kind); err != nil {
@@ -70,12 +69,12 @@ func allCandidates(kinds map[string]bool) (string, error) {
 		targets = append(targets, kind)
 	}
 	if len(targets) != 50 || !kinds["h2"] || !kinds["msaccess"] {
-		return "", fmt.Errorf("expected 50 native candidates plus H2 and Access, found %d candidates in %d types", len(targets), len(kinds))
+		return "", fmt.Errorf("expected 50 native drivers plus H2 and Access, found %d native drivers in %d types", len(targets), len(kinds))
 	}
 	return strings.Join(targets, ","), nil
 }
 
-func buildCandidates(idx *packages.Index, out, target, selection string, add addArchive) error {
+func buildNative(idx *packages.Index, out, target, selection string, descriptors map[string]json.RawMessage, add addArchive) error {
 	selected := map[string]bool{}
 	groups := map[string][]string{}
 	for _, kind := range strings.Split(selection, ",") {
@@ -89,33 +88,6 @@ func buildCandidates(idx *packages.Index, out, target, selection string, add add
 		selected[kind] = true
 		groups[g.module] = append(groups[g.module], kind)
 	}
-	descriptors := map[string]json.RawMessage{}
-	var keep []packages.Asset
-	for _, asset := range idx.Assets {
-		if asset.ID == "plugin-host" {
-			keep = append(keep, asset)
-			continue
-		}
-		var m struct{ Types []json.RawMessage }
-		if err := json.Unmarshal(asset.Manifest, &m); err != nil {
-			return err
-		}
-		for _, desc := range m.Types {
-			var t struct{ ID string }
-			if err := json.Unmarshal(desc, &t); err != nil {
-				return err
-			}
-			if selected[t.ID] {
-				descriptors[t.ID] = desc
-				asset.ExcludedTypes = append(asset.ExcludedTypes, t.ID)
-			}
-		}
-		if len(m.Types) > 0 && len(asset.ExcludedTypes) == len(m.Types) {
-			continue
-		}
-		keep = append(keep, asset)
-	}
-	idx.Assets = keep
 	for _, name := range slices.Sorted(maps.Keys(groups)) {
 		kinds := groups[name]
 		slices.Sort(kinds)
@@ -142,6 +114,16 @@ func buildCandidates(idx *packages.Index, out, target, selection string, add add
 	return nil
 }
 
+// Upstream supplies an x64 DuckDB library for Windows. Use the Windows
+// x64 emulation layer for this single worker on Arm. The CLI, index and
+// remaining Go workers retain the requested architecture.
+func duckDBArch(goos, arch string) string {
+	if goos == "windows" && arch == "arm64" {
+		return "amd64"
+	}
+	return arch
+}
+
 func compileArchive(g nativeGroup, kinds []string, types []json.RawMessage, target string, save func(string) error) error {
 	goos, arch, ok := strings.Cut(target, "-")
 	if !ok || goos == "" || arch == "" {
@@ -151,7 +133,8 @@ func compileArchive(g nativeGroup, kinds []string, types []json.RawMessage, targ
 	dirRoot := "workers"
 	cgo := "0"
 	if g.library == "duckdb" {
-		if target != runtime.GOOS+"-"+runtime.GOARCH {
+		arch = duckDBArch(goos, arch)
+		if goos != runtime.GOOS || (arch != runtime.GOARCH && goos != "windows") {
 			return fmt.Errorf("build DuckDB natively on %s", target)
 		}
 		cgo = "1"
@@ -206,7 +189,7 @@ func main(){worker.Serve(%s,driver.Drivers())}
 	}
 	// With stdin closed, the worker checks its complete tool and capability
 	// registrations and exits without starting a connection.
-	if goos == runtime.GOOS && arch == runtime.GOARCH {
+	if goos == runtime.GOOS && (arch == runtime.GOARCH || g.library == "duckdb") {
 		if out, err := exec.Command(binary).CombinedOutput(); err != nil {
 			return fmt.Errorf("validate %s registrations: %w: %s", g.module, err, out)
 		}

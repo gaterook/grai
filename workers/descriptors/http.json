@@ -1,0 +1,1898 @@
+{
+  "capabilities": [
+    "prepare",
+    "describe",
+    "supportsTool",
+    "health",
+    "suggest",
+    "masked"
+  ],
+  "configSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "advanced": {
+        "additionalProperties": false,
+        "properties": {
+          "allowPlainHttp": {
+            "default": false,
+            "description": "http:// only for private addresses you allowed in Policies",
+            "title": "Allow plain HTTP",
+            "type": "boolean",
+            "x-forbidden-env": [
+              "prod"
+            ]
+          },
+          "connectTimeoutSeconds": {
+            "default": 5,
+            "maximum": 30,
+            "minimum": 1,
+            "title": "Connect timeout",
+            "type": "integer",
+            "x-unit": "s"
+          },
+          "followRedirects": {
+            "default": "off",
+            "description": "same-origin: a read follows up to 3 redirects on the same host, each under the base URL and the allowed paths. Never on prod.",
+            "enum": [
+              "off",
+              "same-origin"
+            ],
+            "title": "Follow redirects",
+            "x-forbidden-env-values": {
+              "prod": [
+                "same-origin"
+              ]
+            }
+          },
+          "maxConcurrentCalls": {
+            "default": 4,
+            "maximum": 16,
+            "minimum": 1,
+            "title": "Concurrent calls",
+            "type": "integer",
+            "x-env-default": {
+              "prod": 2
+            }
+          },
+          "test": {
+            "additionalProperties": false,
+            "properties": {
+              "method": {
+                "default": "GET",
+                "enum": [
+                  "GET",
+                  "HEAD"
+                ],
+                "title": "Method"
+              },
+              "path": {
+                "default": "/",
+                "description": "Under the first base URL. A path that needs the credentials shows that they work.",
+                "title": "Path",
+                "type": "string"
+              }
+            },
+            "title": "Test request",
+            "type": "object"
+          }
+        },
+        "title": "Advanced",
+        "type": "object",
+        "x-collapsed": true
+      },
+      "allowedPaths": {
+        "default": [
+          "/**"
+        ],
+        "description": "Globs under the base path: /invoices/**, /refunds/*",
+        "items": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "title": "Allowed paths",
+        "type": "array",
+        "x-agent-visible": true
+      },
+      "auth": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "bearer"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            "then": {
+              "properties": {
+                "token": {
+                  "title": "Token",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                }
+              },
+              "required": [
+                "token"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "apiKeyHeader"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            "then": {
+              "properties": {
+                "apiKey": {
+                  "title": "API key",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                },
+                "headerName": {
+                  "default": "X-API-Key",
+                  "description": "The header the API reads the key from, such as X-API-Key or api-key.",
+                  "pattern": "^[A-Za-z0-9-]{1,64}$",
+                  "title": "Header name",
+                  "type": "string",
+                  "x-advanced": false
+                }
+              },
+              "required": [
+                "apiKey"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "apiKeyQuery"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            "then": {
+              "properties": {
+                "apiKey": {
+                  "title": "API key",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                },
+                "queryName": {
+                  "default": "api_key",
+                  "description": "The query parameter the API reads the key from, such as api_key or key.",
+                  "maxLength": 64,
+                  "title": "Query parameter name",
+                  "type": "string",
+                  "x-advanced": false
+                }
+              },
+              "required": [
+                "apiKey"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "basic"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            "then": {
+              "properties": {
+                "password": {
+                  "format": "password",
+                  "title": "Password",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                },
+                "username": {
+                  "description": "Empty sends only the password.",
+                  "maxLength": 256,
+                  "title": "User",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "password"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "oauthClient"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            "then": {
+              "properties": {
+                "clientId": {
+                  "maxLength": 256,
+                  "title": "Client ID",
+                  "type": "string",
+                  "x-person-only": true
+                },
+                "clientSecret": {
+                  "title": "Client secret",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                },
+                "resourceOrigin": {
+                  "description": "The exact HTTPS origin allowed to receive these credentials, for example https://api.example.com.",
+                  "title": "HTTPS resource origin",
+                  "type": "string",
+                  "x-person-only": true
+                },
+                "scope": {
+                  "maxLength": 1024,
+                  "title": "OAuth scopes",
+                  "type": "string",
+                  "x-person-only": true
+                },
+                "tokenUrl": {
+                  "title": "HTTPS token URL",
+                  "type": "string",
+                  "x-person-only": true
+                }
+              },
+              "required": [
+                "resourceOrigin",
+                "tokenUrl",
+                "clientId",
+                "clientSecret"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "sigv4"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            "then": {
+              "properties": {
+                "accessKeyId": {
+                  "title": "AWS access key ID",
+                  "type": "string",
+                  "x-person-only": true
+                },
+                "region": {
+                  "title": "AWS signing region",
+                  "type": "string",
+                  "x-person-only": true
+                },
+                "resourceOrigin": {
+                  "description": "The exact HTTPS origin allowed to receive these credentials, for example https://api.example.com.",
+                  "title": "HTTPS resource origin",
+                  "type": "string",
+                  "x-person-only": true
+                },
+                "secretAccessKey": {
+                  "title": "AWS secret access key",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                },
+                "service": {
+                  "title": "AWS signing service",
+                  "type": "string",
+                  "x-person-only": true
+                },
+                "sessionToken": {
+                  "title": "AWS session token (optional)",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                }
+              },
+              "required": [
+                "resourceOrigin",
+                "accessKeyId",
+                "secretAccessKey"
+              ]
+            }
+          }
+        ],
+        "patternProperties": {
+          "^(token|headerName|queryName|apiKey|username|password|resourceOrigin|tokenUrl|clientId|clientSecret|scope|service|region|accessKeyId|secretAccessKey|sessionToken)$": {}
+        },
+        "properties": {
+          "type": {
+            "default": "bearer",
+            "enum": [
+              "none",
+              "bearer",
+              "apiKeyHeader",
+              "apiKeyQuery",
+              "basic",
+              "oauthClient",
+              "sigv4"
+            ],
+            "title": "Authentication",
+            "x-agent-visible": true,
+            "x-enumTitles": [
+              "None",
+              "Bearer token",
+              "API key in a header",
+              "API key in the query (not on prod)",
+              "User and password",
+              "OAuth client credentials",
+              "AWS Signature Version 4"
+            ],
+            "x-forbidden-env-values": {
+              "prod": [
+                "apiKeyQuery"
+              ]
+            }
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "title": "Credentials",
+        "type": "object"
+      },
+      "baseUrls": {
+        "description": "Requests must start with one of these, path included: https://billing.stage.acme.dev/v1. Added to the allowlist of this environment in Policies.",
+        "items": {
+          "maxLength": 512,
+          "pattern": "^https?://[^/?#@\\s]+(/[^?#\\s]*)?$",
+          "type": "string"
+        },
+        "maxItems": 5,
+        "minItems": 1,
+        "title": "Base URLs",
+        "type": "array",
+        "x-agent-visible": true
+      },
+      "defaultHeaders": {
+        "additionalProperties": {
+          "maxLength": 1024,
+          "type": "string"
+        },
+        "description": "Not secret, e.g. Accept: application/json",
+        "maxProperties": 10,
+        "title": "Default headers",
+        "type": "object"
+      },
+      "graphqlPaths": {
+        "description": "GraphQL endpoints such as /graphql: a query that http_graphql POSTs here runs as a read without approval, a mutation asks a person first. Globs like allowedPaths, and within them. Only you set it: an AI import can't.",
+        "items": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "title": "GraphQL paths",
+        "type": "array",
+        "x-agent-visible": true,
+        "x-person-only": true
+      },
+      "mutatingGetPaths": {
+        "default": [],
+        "description": "GET requests here change state: http_get refuses them, every other tool asks a person first. Globs like allowedPaths.",
+        "items": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "title": "GET paths that change state",
+        "type": "array",
+        "x-agent-visible": true
+      },
+      "secretHeaders": {
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "methods": {
+              "description": "Empty: every request",
+              "items": {
+                "enum": [
+                  "GET",
+                  "HEAD",
+                  "POST",
+                  "PUT",
+                  "PATCH",
+                  "DELETE"
+                ]
+              },
+              "type": "array"
+            },
+            "name": {
+              "pattern": "^[A-Za-z0-9-]{1,64}$",
+              "type": "string"
+            },
+            "value": {
+              "type": "string",
+              "writeOnly": true,
+              "x-gateway-secret": "value"
+            }
+          },
+          "required": [
+            "name",
+            "value"
+          ],
+          "type": "object"
+        },
+        "maxItems": 5,
+        "title": "More secret headers",
+        "type": "array"
+      },
+      "tls": {
+        "additionalProperties": false,
+        "properties": {
+          "caCertificates": {
+            "description": "PEM of an internal CA or of one trusted certificate. Filled by Test connection after you trust it.",
+            "maxLength": 64000,
+            "title": "CA certificates",
+            "type": "string",
+            "x-person-only": true,
+            "x-widget": "textarea"
+          },
+          "minVersion": {
+            "default": "TLSv1.2",
+            "enum": [
+              "TLSv1.2",
+              "TLSv1.3"
+            ],
+            "title": "Minimum TLS version"
+          },
+          "pins": {
+            "items": {
+              "pattern": "^sha256/[A-Za-z0-9+/=]{44}$",
+              "type": "string"
+            },
+            "title": "Certificate pins",
+            "type": "array",
+            "x-person-only": true
+          }
+        },
+        "title": "TLS",
+        "type": "object",
+        "x-collapsed": true
+      }
+    },
+    "required": [
+      "baseUrls",
+      "auth"
+    ],
+    "type": "object"
+  },
+  "description": "One base URL with an allowlist. GET reads, and GraphQL queries on the paths you declare; every other request waits for approval.",
+  "group": "HTTP and MCP",
+  "icon": "globe",
+  "id": "http",
+  "maxConcurrency": 16,
+  "name": "HTTP API",
+  "policySchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "allowedBaseUrls": {
+        "default": [],
+        "description": "A request goes out only if it starts with a base URL of its connection and of this list. Never inherited.",
+        "items": {
+          "maxLength": 512,
+          "pattern": "^https?://[^/?#@\\s]+(/[^?#\\s]*)?$",
+          "type": "string"
+        },
+        "maxItems": 100,
+        "title": "Allowed base URLs",
+        "type": "array",
+        "uniqueItems": true,
+        "x-empty": "none",
+        "x-inherit": false,
+        "x-stricter": "intersect"
+      },
+      "allowedPrivateRanges": {
+        "default": [],
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "cidr": {
+              "maxLength": 49,
+              "type": "string"
+            },
+            "connections": {
+              "description": "Empty: every HTTP connection of the environment",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "cidr"
+          ],
+          "type": "object"
+        },
+        "maxItems": 100,
+        "title": "Allowed private addresses",
+        "type": "array",
+        "x-inherit": false
+      },
+      "maxRequestKb": {
+        "default": 256,
+        "maximum": 1024,
+        "minimum": 1,
+        "title": "Max request body",
+        "type": "integer",
+        "x-env-default": {
+          "prod": 64
+        },
+        "x-stricter": "min",
+        "x-unit": "KB"
+      },
+      "maxResponseKb": {
+        "default": 1024,
+        "maximum": 10240,
+        "minimum": 1,
+        "title": "Max response size",
+        "type": "integer",
+        "x-stricter": "min",
+        "x-unit": "KB"
+      },
+      "toolTimeoutSeconds": {
+        "default": 10,
+        "maximum": 60,
+        "minimum": 1,
+        "title": "Tool timeout",
+        "type": "integer",
+        "x-stricter": "min",
+        "x-unit": "s"
+      },
+      "writeApproval": {
+        "const": true,
+        "default": true,
+        "description": "Always on (rule \u003cenv\u003e.http.write-approval). A GraphQL query that http_graphql POSTs to a GraphQL path its connection declares is a read; a mutation waits.",
+        "readOnly": true,
+        "title": "POST, PUT, PATCH and DELETE wait for approval",
+        "type": "boolean"
+      }
+    },
+    "title": "HTTP egress",
+    "type": "object",
+    "x-policy-section": "http"
+  },
+  "templateKinds": [
+    {
+      "connectionTypes": [
+        "http"
+      ],
+      "definitionSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "One tool per selected operation of an OpenAPI 3.0 or 3.1 file. POST /api/templates/openapi/parse proposes it from the file; the file itself is not stored.",
+        "properties": {
+          "name": {
+            "description": "billing-api v2",
+            "maxLength": 64,
+            "title": "Name",
+            "type": "string"
+          },
+          "operations": {
+            "items": {
+              "properties": {
+                "body": {
+                  "properties": {
+                    "arg": {
+                      "type": "string"
+                    },
+                    "mediaType": {
+                      "type": "string"
+                    },
+                    "required": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "arg",
+                    "mediaType"
+                  ],
+                  "type": "object"
+                },
+                "description": {
+                  "description": "What the agent reads: shown here in full.",
+                  "maxLength": 1000,
+                  "type": "string"
+                },
+                "inputSchema": {
+                  "type": "object",
+                  "x-language": "json",
+                  "x-widget": "code"
+                },
+                "method": {
+                  "enum": [
+                    "GET",
+                    "HEAD",
+                    "POST",
+                    "PUT",
+                    "PATCH",
+                    "DELETE"
+                  ]
+                },
+                "name": {
+                  "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                  "type": "string"
+                },
+                "nature": {
+                  "description": "GET and HEAD read; mark a GET that changes state. A POST that only reads (a search) can be read only on dev and stage.",
+                  "enum": [
+                    "read",
+                    "mutation"
+                  ],
+                  "x-enumTitles": [
+                    "Read only",
+                    "Changes state: needs approval"
+                  ]
+                },
+                "opKey": {
+                  "description": "POST /refunds",
+                  "type": "string"
+                },
+                "operationId": {
+                  "type": "string"
+                },
+                "params": {
+                  "items": {
+                    "properties": {
+                      "arg": {
+                        "type": "string"
+                      },
+                      "explode": {
+                        "type": "boolean"
+                      },
+                      "in": {
+                        "enum": [
+                          "path",
+                          "query",
+                          "header"
+                        ]
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "required": {
+                        "type": "boolean"
+                      },
+                      "style": {
+                        "enum": [
+                          "simple",
+                          "form",
+                          "deepObject"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "arg",
+                      "in",
+                      "name"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "readOnlyConfirmed": {
+                  "title": "I confirm this operation doesn't change state",
+                  "type": "boolean",
+                  "x-confirm": "warning"
+                },
+                "tags": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "title": {
+                  "maxLength": 120,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "opKey",
+                "name",
+                "method",
+                "path",
+                "nature",
+                "inputSchema"
+              ],
+              "type": "object"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Operations",
+            "type": "array"
+          },
+          "prefix": {
+            "description": "Tool names start with it: billing_create_refund.",
+            "pattern": "^([a-z][a-z0-9]{0,15})?$",
+            "title": "Tool prefix",
+            "type": "string"
+          },
+          "server": {
+            "description": "The URL the tools call. It must lie under a base URL of the connection.",
+            "maxLength": 512,
+            "title": "Server",
+            "type": "string"
+          },
+          "source": {
+            "properties": {
+              "bytes": {
+                "type": "integer"
+              },
+              "openapi": {
+                "type": "string"
+              },
+              "sha256": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "readOnly": true,
+            "title": "File",
+            "type": "object"
+          }
+        },
+        "required": [
+          "name",
+          "server",
+          "operations"
+        ],
+        "title": "OpenAPI import",
+        "type": "object",
+        "x-card": {
+          "description": "Turn an OpenAPI 3 file into one tool per operation.",
+          "icon": "file-code",
+          "name": "OpenAPI import",
+          "toolsFrom": "file"
+        }
+      },
+      "kind": "openapi"
+    }
+  ],
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "GET or HEAD on the allowed paths of the API. GraphQL to a GraphQL path the connection declares goes through http_graphql.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "expect": {
+            "additionalProperties": false,
+            "description": "Check the response once. JSON paths support named fields and nonnegative array indices, e.g. $.items[0].id or $.data.order.id. Comparisons use masked, visible values.",
+            "minProperties": 1,
+            "properties": {
+              "headers": {
+                "additionalProperties": {
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                "maxProperties": 16,
+                "minProperties": 1,
+                "type": "object"
+              },
+              "json": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "equals": {
+                      "maxLength": 1024,
+                      "type": [
+                        "string",
+                        "number",
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "path": {
+                      "maxLength": 256,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "equals"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 16,
+                "minItems": 1,
+                "type": "array"
+              },
+              "maxElapsedMs": {
+                "maximum": 600000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "status": {
+                "maximum": 599,
+                "minimum": 100,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "headers": {
+            "additionalProperties": {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            "description": "Extra request headers. Authorization is added by the gateway.",
+            "maxProperties": 20,
+            "type": "object"
+          },
+          "method": {
+            "default": "GET",
+            "enum": [
+              "GET",
+              "HEAD"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "Path under the base URL with an optional query, e.g. /v1/invoices?limit=10. A full URL works only if it starts with an allowed base URL.",
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string"
+          },
+          "query": {
+            "additionalProperties": {
+              "items": {
+                "type": [
+                  "string",
+                  "number",
+                  "boolean"
+                ]
+              },
+              "type": [
+                "string",
+                "number",
+                "boolean",
+                "array"
+              ]
+            },
+            "description": "Extra query parameters; an array repeats the key.",
+            "maxProperties": 50,
+            "type": "object"
+          }
+        },
+        "required": [
+          "connection",
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "http_get",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "binary": {
+            "properties": {
+              "bytes": {
+                "type": "integer"
+              },
+              "sha256": {
+                "type": "string"
+              }
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "bytes": {
+            "type": "integer"
+          },
+          "checks": {
+            "items": {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "status",
+                    "maxElapsedMs",
+                    "header",
+                    "json"
+                  ]
+                },
+                "passed": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "kind",
+                "passed"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "contentType": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "elapsedMs": {
+            "type": "integer"
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": "object"
+          },
+          "headersRemoved": {
+            "description": "Set-Cookie headers the gateway removed.",
+            "type": "integer"
+          },
+          "json": {},
+          "method": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "redirect": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "redirects": {
+            "description": "Redirects followed (same origin, reads only).",
+            "type": "integer"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "truncatedReason": {
+            "enum": [
+              "size_limit",
+              "timeout",
+              null
+            ]
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "ok",
+          "method",
+          "url",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "CHANNEL",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "HTTP GET"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "POST, PUT, PATCH or DELETE on the allowed paths. You approve the exact request. On a GraphQL path the connection declares, http_graphql reads queries without approval.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "dependentSchemas": {
+          "contentType": {
+            "anyOf": [
+              {
+                "required": [
+                  "body"
+                ]
+              },
+              {
+                "required": [
+                  "base64"
+                ]
+              }
+            ]
+          }
+        },
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "json",
+                "body"
+              ]
+            },
+            {
+              "required": [
+                "json",
+                "form"
+              ]
+            },
+            {
+              "required": [
+                "json",
+                "base64"
+              ]
+            },
+            {
+              "required": [
+                "json",
+                "multipart"
+              ]
+            },
+            {
+              "required": [
+                "body",
+                "form"
+              ]
+            },
+            {
+              "required": [
+                "body",
+                "base64"
+              ]
+            },
+            {
+              "required": [
+                "body",
+                "multipart"
+              ]
+            },
+            {
+              "required": [
+                "form",
+                "base64"
+              ]
+            },
+            {
+              "required": [
+                "form",
+                "multipart"
+              ]
+            },
+            {
+              "required": [
+                "base64",
+                "multipart"
+              ]
+            }
+          ]
+        },
+        "properties": {
+          "base64": {
+            "description": "Inline binary bytes encoded as canonical base64.",
+            "maxLength": 349528,
+            "type": "string"
+          },
+          "body": {
+            "description": "A text body, sent with contentType.",
+            "maxLength": 262144,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "contentType": {
+            "default": "text/plain",
+            "description": "Media type for body or base64.",
+            "maxLength": 256,
+            "type": "string"
+          },
+          "expect": {
+            "additionalProperties": false,
+            "description": "Check the response once. JSON paths support named fields and nonnegative array indices, e.g. $.items[0].id or $.data.order.id. Comparisons use masked, visible values.",
+            "minProperties": 1,
+            "properties": {
+              "headers": {
+                "additionalProperties": {
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                "maxProperties": 16,
+                "minProperties": 1,
+                "type": "object"
+              },
+              "json": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "equals": {
+                      "maxLength": 1024,
+                      "type": [
+                        "string",
+                        "number",
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "path": {
+                      "maxLength": 256,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "equals"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 16,
+                "minItems": 1,
+                "type": "array"
+              },
+              "maxElapsedMs": {
+                "maximum": 600000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "status": {
+                "maximum": 599,
+                "minimum": 100,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "form": {
+            "additionalProperties": {
+              "type": [
+                "string",
+                "number",
+                "boolean"
+              ]
+            },
+            "description": "Sent as application/x-www-form-urlencoded.",
+            "maxProperties": 100,
+            "type": "object"
+          },
+          "headers": {
+            "additionalProperties": {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            "description": "Extra request headers. Authorization is added by the gateway.",
+            "maxProperties": 20,
+            "type": "object"
+          },
+          "json": {
+            "description": "A JSON body, sent as application/json."
+          },
+          "method": {
+            "enum": [
+              "GET",
+              "HEAD",
+              "POST",
+              "PUT",
+              "PATCH",
+              "DELETE"
+            ],
+            "type": "string"
+          },
+          "multipart": {
+            "items": {
+              "additionalProperties": false,
+              "oneOf": [
+                {
+                  "required": [
+                    "text"
+                  ]
+                },
+                {
+                  "required": [
+                    "base64"
+                  ]
+                }
+              ],
+              "properties": {
+                "base64": {
+                  "description": "Inline binary bytes encoded as canonical base64.",
+                  "maxLength": 349528,
+                  "type": "string"
+                },
+                "contentType": {
+                  "maxLength": 129,
+                  "type": "string"
+                },
+                "filename": {
+                  "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                "name": {
+                  "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                "text": {
+                  "maxLength": 262144,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
+          "note": {
+            "description": "Why you send it. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "path": {
+            "description": "Path under the base URL with an optional query, e.g. /v1/invoices?limit=10. A full URL works only if it starts with an allowed base URL.",
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string"
+          },
+          "query": {
+            "additionalProperties": {
+              "items": {
+                "type": [
+                  "string",
+                  "number",
+                  "boolean"
+                ]
+              },
+              "type": [
+                "string",
+                "number",
+                "boolean",
+                "array"
+              ]
+            },
+            "description": "Extra query parameters; an array repeats the key.",
+            "maxProperties": 50,
+            "type": "object"
+          }
+        },
+        "required": [
+          "connection",
+          "method",
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "http_request",
+      "nature": "MIXED",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "CHANNEL",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "HTTP request (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Runs one GraphQL query, introspection included, on a GraphQL path the connection declares, as a read without approval: the status, data and errors. Mutations go through http_graphql_mutation.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "expect": {
+            "additionalProperties": false,
+            "description": "Check the response once. JSON paths support named fields and nonnegative array indices, e.g. $.items[0].id or $.data.order.id. Comparisons use masked, visible values.",
+            "minProperties": 1,
+            "properties": {
+              "headers": {
+                "additionalProperties": {
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                "maxProperties": 16,
+                "minProperties": 1,
+                "type": "object"
+              },
+              "json": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "equals": {
+                      "maxLength": 1024,
+                      "type": [
+                        "string",
+                        "number",
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "path": {
+                      "maxLength": 256,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "equals"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 16,
+                "minItems": 1,
+                "type": "array"
+              },
+              "maxElapsedMs": {
+                "maximum": 600000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "status": {
+                "maximum": 599,
+                "minimum": 100,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "operationName": {
+            "description": "The operation to run when the document has several.",
+            "maxLength": 256,
+            "pattern": "^[_A-Za-z][_0-9A-Za-z]*$",
+            "type": "string"
+          },
+          "path": {
+            "description": "A GraphQL path of the connection, e.g. /graphql, without a ?query; describe_connection lists them as graphqlPaths. A full URL works only if it starts with an allowed base URL.",
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string"
+          },
+          "query": {
+            "description": "One GraphQL document whose operations are all queries, e.g. query Orders($first: Int) { orders(first: $first) { id total } }. Introspection (__schema, __type) is a query. Up to 256 KB, and no more than the call's request size. Mutations go through http_graphql_mutation; subscriptions, persisted queries and file uploads aren't supported.",
+            "maxLength": 262144,
+            "minLength": 1,
+            "type": "string"
+          },
+          "variables": {
+            "description": "The operation's variables by name, e.g. {\"first\": 10}.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "connection",
+          "path",
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "http_graphql",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "binary": {
+            "properties": {
+              "bytes": {
+                "type": "integer"
+              },
+              "sha256": {
+                "type": "string"
+              }
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "bytes": {
+            "type": "integer"
+          },
+          "checks": {
+            "items": {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "status",
+                    "maxElapsedMs",
+                    "header",
+                    "json"
+                  ]
+                },
+                "passed": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "kind",
+                "passed"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "contentType": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "data": {
+            "description": "The answer's data, as the server sent it.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "elapsedMs": {
+            "type": "integer"
+          },
+          "errors": {
+            "description": "The answer's GraphQL errors, as the server sent them. A 200 with errors is still an answer.",
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "extensions": {
+            "description": "The answer's extensions, when it has any."
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": "object"
+          },
+          "headersRemoved": {
+            "description": "Set-Cookie headers the gateway removed.",
+            "type": "integer"
+          },
+          "json": {
+            "description": "A JSON answer that isn't a GraphQL response."
+          },
+          "method": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "operation": {
+            "description": "The operation that was sent.",
+            "properties": {
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "enum": [
+                  "query",
+                  "mutation"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "redirect": {
+            "description": "A redirect's Location: GraphQL requests are never redirected.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "integer"
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "truncatedReason": {
+            "enum": [
+              "size_limit",
+              "timeout",
+              null
+            ]
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "ok",
+          "method",
+          "url",
+          "operation",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "CHANNEL",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "GraphQL query"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Runs one GraphQL mutation on a GraphQL path the connection declares. You approve the exact request: the operation, the document and the variables. Sent once, never retried.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "expect": {
+            "additionalProperties": false,
+            "description": "Check the response once. JSON paths support named fields and nonnegative array indices, e.g. $.items[0].id or $.data.order.id. Comparisons use masked, visible values.",
+            "minProperties": 1,
+            "properties": {
+              "headers": {
+                "additionalProperties": {
+                  "maxLength": 1024,
+                  "type": "string"
+                },
+                "maxProperties": 16,
+                "minProperties": 1,
+                "type": "object"
+              },
+              "json": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "equals": {
+                      "maxLength": 1024,
+                      "type": [
+                        "string",
+                        "number",
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "path": {
+                      "maxLength": 256,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "equals"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 16,
+                "minItems": 1,
+                "type": "array"
+              },
+              "maxElapsedMs": {
+                "maximum": 600000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "status": {
+                "maximum": 599,
+                "minimum": 100,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "operationName": {
+            "description": "The operation to run when the document has several.",
+            "maxLength": 256,
+            "pattern": "^[_A-Za-z][_0-9A-Za-z]*$",
+            "type": "string"
+          },
+          "path": {
+            "description": "A GraphQL path of the connection, e.g. /graphql, without a ?query; describe_connection lists them as graphqlPaths. A full URL works only if it starts with an allowed base URL.",
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string"
+          },
+          "query": {
+            "description": "One GraphQL document with the mutation to run, e.g. mutation CreateRefund($input: RefundInput!) { createRefund(input: $input) { id status } }. Its root fields run one after another. Up to 256 KB, and no more than the call's request size. A query goes through http_graphql; subscriptions, persisted queries and file uploads aren't supported.",
+            "maxLength": 262144,
+            "minLength": 1,
+            "type": "string"
+          },
+          "variables": {
+            "description": "The operation's variables by name, e.g. {\"input\": {\"orderId\": 48213}}.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "connection",
+          "path",
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "http_graphql_mutation",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "CHANNEL",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "GraphQL mutation (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Summarizes the schema of a GraphQL path the connection declares, by introspection: the query and mutation root fields with their arguments and the names of all types, or one type in full with type. A read without approval.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "path": {
+            "description": "A GraphQL path of the connection, e.g. /graphql, without a ?query; describe_connection lists them as graphqlPaths. A full URL works only if it starts with an allowed base URL.",
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": {
+            "description": "One type to describe in full: its fields with their arguments, input fields, enum values, interfaces and possible types, deprecations included. Without it: the query and mutation root fields with their arguments, and the names and kinds of all types.",
+            "maxLength": 256,
+            "pattern": "^[_A-Za-z][_0-9A-Za-z]*$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "http_graphql_schema",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "binary": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "bytes": {
+            "type": "integer"
+          },
+          "contentType": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "elapsedMs": {
+            "type": "integer"
+          },
+          "errors": {
+            "description": "The answer's GraphQL errors, as the server sent them.",
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "json": {
+            "description": "A JSON answer that isn't a GraphQL response."
+          },
+          "mutation": {
+            "description": "The mutation root fields: name, type and args (name, type, defaultValue).",
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "mutationType": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "query": {
+            "description": "The query root fields: name, type and args (name, type, defaultValue).",
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "queryType": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "redirect": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "integer"
+          },
+          "subscriptionType": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "truncatedReason": {
+            "enum": [
+              "size_limit",
+              "row_limit",
+              "timeout",
+              null
+            ]
+          },
+          "type": {
+            "description": "The type asked for: name, kind, description, fields, inputFields, enumValues, interfaces, possibleTypes.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "typeCount": {
+            "type": "integer"
+          },
+          "types": {
+            "description": "The schema's types by name and kind, without introspection types and built-in scalars.",
+            "items": {
+              "properties": {
+                "kind": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "ok",
+          "url",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "CHANNEL",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "GraphQL schema"
+    }
+  ]
+}

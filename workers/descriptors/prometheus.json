@@ -1,0 +1,1224 @@
+{
+  "capabilities": [
+    "describe",
+    "health",
+    "suggest"
+  ],
+  "configSchema": {
+    "$defs": {
+      "sshTunnelCredentials": {
+        "$comment": "As the SSH connector's credentialFields: each method declares its own fields in its then branch (the form shows them only for that method); the properties above name them with true, so additionalProperties still refuses other keys.",
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "vaultSshCa"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "vault": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "mount": {
+                      "default": "ssh-client-signer",
+                      "title": "SSH secrets engine mount",
+                      "type": "string"
+                    },
+                    "principal": {
+                      "description": "Empty: the SSH user",
+                      "title": "Principal",
+                      "type": "string"
+                    },
+                    "role": {
+                      "default": "gw-runbooks",
+                      "description": "The role must allow the permit-port-forwarding extension.",
+                      "title": "Vault role",
+                      "type": "string"
+                    },
+                    "store": {
+                      "description": "A Vault from Secrets › External stores",
+                      "title": "Vault store",
+                      "type": "string"
+                    },
+                    "ttl": {
+                      "default": "5m",
+                      "enum": [
+                        "1m",
+                        "2m",
+                        "5m",
+                        "10m"
+                      ],
+                      "title": "Certificate lifetime"
+                    }
+                  },
+                  "required": [
+                    "store"
+                  ],
+                  "title": "Vault SSH CA",
+                  "type": "object"
+                }
+              },
+              "required": [
+                "vault"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "privateKey"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "privateKey": {
+                  "description": "OpenSSH or PEM (PKCS#1, PKCS#8): ed25519, ECDSA or RSA ≥ 2048.",
+                  "maxLength": 20000,
+                  "title": "Private key",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "pem",
+                  "x-widget": "textarea"
+                }
+              },
+              "required": [
+                "privateKey"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "privateKeyFile"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "privateKeyPath": {
+                  "description": "An absolute path on this computer or ~/…; OpenSSH or PEM. The file is read locally and is never uploaded.",
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "title": "Private key file",
+                  "type": "string",
+                  "x-file-picker": "ssh-private-key"
+                }
+              },
+              "required": [
+                "privateKeyPath"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "enum": [
+                    "privateKey",
+                    "privateKeyFile"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "certificate": {
+                  "description": "Optional user certificate for this key (…-cert.pub).",
+                  "maxLength": 20000,
+                  "title": "User certificate",
+                  "type": "string"
+                },
+                "passphrase": {
+                  "format": "password",
+                  "title": "Key passphrase",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "password"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "password": {
+                  "format": "password",
+                  "title": "Password",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                }
+              },
+              "required": [
+                "password"
+              ]
+            }
+          }
+        ],
+        "properties": {
+          "certificate": true,
+          "method": true,
+          "passphrase": true,
+          "password": true,
+          "privateKey": true,
+          "privateKeyPath": true,
+          "vault": true
+        },
+        "required": [
+          "method"
+        ],
+        "type": "object"
+      },
+      "sshTunnelDocker": {
+        "$comment": "Docker mode (docs/ssh-tunnels.md, \"A server in Docker on the SSH server\"). One choice, mode, decides both branches; as in sshTunnelCredentials, each branch declares its fields and the properties above name them with true, so additionalProperties still refuses other keys.",
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "mode": {
+                  "enum": [
+                    "cli",
+                    "sudo",
+                    "api"
+                  ]
+                }
+              },
+              "required": [
+                "mode"
+              ]
+            },
+            "then": {
+              "properties": {
+                "network": {
+                  "description": "The container's network as docker network ls names it on the SSH server. Compose names it \u003cproject\u003e_\u003cnetwork\u003e, such as shop_db. Once GateRook can sign in to the SSH server, it fills in the network where Host answers and lists the others; Test connection names it too.",
+                  "maxLength": 255,
+                  "pattern": "^([A-Za-z0-9][A-Za-z0-9_.-]{0,254})?$",
+                  "title": "Docker network",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "mode": {
+                  "const": "api"
+                }
+              },
+              "required": [
+                "mode"
+              ]
+            },
+            "then": {
+              "properties": {
+                "apiAddress": {
+                  "description": "A read-only Docker API proxy on the SSH server's own loopback, such as 127.0.0.1:2375. GateRook asks it over plain HTTP, and only to read containers and networks.",
+                  "maxLength": 64,
+                  "pattern": "^(localhost|127\\.0\\.0\\.1|\\[::1\\]):[0-9]{1,5}$",
+                  "title": "Docker API address",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "apiAddress"
+              ]
+            }
+          }
+        ],
+        "properties": {
+          "apiAddress": true,
+          "mode": true,
+          "network": true
+        },
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "advanced": {
+        "additionalProperties": false,
+        "description": "Limits of one call. Policies also cap rows, answer sizes and timeouts per environment.",
+        "properties": {
+          "maxPoints": {
+            "default": 11000,
+            "description": "The most points a range query may ask for per series: (end - start) / step + 1. Prometheus itself stops at 11,000.",
+            "maximum": 11000,
+            "minimum": 10,
+            "title": "Points per series",
+            "type": "integer",
+            "x-stricter": "min"
+          },
+          "maxResponseMb": {
+            "default": 16,
+            "description": "The most GateRook reads of one answer of the server. A larger answer is cut there and reported as cut.",
+            "maximum": 64,
+            "minimum": 1,
+            "title": "Server answer size",
+            "type": "integer",
+            "x-stricter": "min",
+            "x-unit": "MB"
+          },
+          "maxSeries": {
+            "default": 1000,
+            "description": "The most series one query or series lookup returns; the endpoint's row limit may be lower.",
+            "maximum": 10000,
+            "minimum": 1,
+            "title": "Series per answer",
+            "type": "integer",
+            "x-stricter": "min"
+          }
+        },
+        "title": "Advanced",
+        "type": "object",
+        "x-collapsed": true
+      },
+      "auth": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "mode": {
+                  "const": "basic"
+                }
+              },
+              "required": [
+                "mode"
+              ]
+            },
+            "then": {
+              "properties": {
+                "secret": {
+                  "description": "Stored encrypted by GateRook. Grafana Cloud: an access policy token with metrics:read.",
+                  "format": "password",
+                  "minLength": 1,
+                  "title": "Password",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                },
+                "username": {
+                  "description": "Grafana Cloud: the numeric instance ID.",
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "pattern": "^[^:\\u0000-\\u001f\\u007f]*[^:\\s][^:\\u0000-\\u001f\\u007f]*$",
+                  "title": "Username",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "username",
+                "secret"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "mode": {
+                  "const": "bearer"
+                }
+              },
+              "required": [
+                "mode"
+              ]
+            },
+            "then": {
+              "properties": {
+                "secret": {
+                  "description": "Stored encrypted by GateRook. Use a token that can only read.",
+                  "format": "password",
+                  "minLength": 1,
+                  "title": "Bearer token",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                }
+              },
+              "required": [
+                "secret"
+              ]
+            }
+          }
+        ],
+        "patternProperties": {
+          "^(username|secret)$": {}
+        },
+        "properties": {
+          "mode": {
+            "default": "none",
+            "enum": [
+              "none",
+              "basic",
+              "bearer"
+            ],
+            "title": "Authentication",
+            "x-enumTitles": [
+              "No authentication",
+              "Username and password",
+              "Bearer token"
+            ]
+          }
+        },
+        "title": "Credentials",
+        "type": "object"
+      },
+      "caCertificate": {
+        "description": "Only for a server whose certificate a private CA signed. GateRook then trusts this CA as well as the system's.",
+        "maxLength": 20000,
+        "title": "CA certificate (PEM)",
+        "type": "string",
+        "x-widget": "textarea"
+      },
+      "sshTunnel": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "host": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "host"
+              ]
+            },
+            "then": {
+              "properties": {
+                "credentials": {
+                  "$ref": "#/$defs/sshTunnelCredentials",
+                  "properties": {
+                    "method": {
+                      "default": "privateKeyFile",
+                      "enum": [
+                        "privateKeyFile",
+                        "privateKey",
+                        "password",
+                        "vaultSshCa"
+                      ],
+                      "title": "Authentication",
+                      "x-enumTitles": [
+                        "Private key file",
+                        "Private key",
+                        "Password",
+                        "Vault SSH CA: a fresh certificate per session"
+                      ]
+                    }
+                  },
+                  "title": "SSH sign-in"
+                },
+                "docker": {
+                  "$ref": "#/$defs/sshTunnelDocker",
+                  "properties": {
+                    "mode": {
+                      "default": "off",
+                      "description": "For a container in Docker on the SSH server: Host above is then its name or Compose service in the network below, and Port its port inside that network. GateRook asks Docker for the container's address each time it connects, so no port needs to be published. The Docker CLI, with or without sudo, needs an SSH user that may use Docker, which is close to root; a read-only Docker API proxy on the SSH server's loopback needs no Docker access.",
+                      "enum": [
+                        "off",
+                        "cli",
+                        "sudo",
+                        "api"
+                      ],
+                      "title": "Server runs in Docker there",
+                      "type": "string",
+                      "x-enumTitles": [
+                        "No",
+                        "Yes: ask Docker with docker system dial-stdio",
+                        "Yes: ask Docker with sudo -n docker system dial-stdio",
+                        "Yes: ask a Docker API address on the SSH server"
+                      ]
+                    }
+                  },
+                  "title": "Docker on the SSH server"
+                },
+                "hostKeys": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "knownHosts": {
+                      "description": "Optional known_hosts lines for the SSH server, hashed lines too.",
+                      "maxLength": 64000,
+                      "title": "Known hosts",
+                      "type": "string",
+                      "x-person-only": true,
+                      "x-widget": "textarea"
+                    },
+                    "pinned": {
+                      "description": "Filled by Test connection after you confirm the SSH server's fingerprint.",
+                      "items": {
+                        "maxLength": 16000,
+                        "type": "string"
+                      },
+                      "maxItems": 8,
+                      "title": "Trusted SSH host keys",
+                      "type": "array",
+                      "x-person-only": true
+                    }
+                  },
+                  "title": "SSH host key",
+                  "type": "object",
+                  "x-gateway-hostkey": true
+                },
+                "legacyAlgorithms": {
+                  "default": false,
+                  "description": "Allow ssh-rsa (SHA-1), CBC ciphers and hmac-sha1 for an old SSH server.",
+                  "title": "Allow legacy SSH algorithms",
+                  "type": "boolean"
+                },
+                "port": {
+                  "default": 22,
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "title": "SSH port",
+                  "type": "integer"
+                },
+                "username": {
+                  "description": "A user that may forward ports. It needs no shell.",
+                  "maxLength": 64,
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,63}$",
+                  "title": "SSH user",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "username",
+                "credentials"
+              ]
+            }
+          }
+        ],
+        "description": "For a server that only an SSH server can reach: GateRook signs in to it and connects from there, so the server's address above is as the SSH server sees it. The SSH server needs AllowTcpForwarding; a Vault certificate gets permit-port-forwarding.",
+        "patternProperties": {
+          "^(port|username|credentials|hostKeys|docker|legacyAlgorithms)$": {}
+        },
+        "properties": {
+          "host": {
+            "description": "The SSH server's host name or IP address, not a ~/.ssh/config alias. Empty: connect directly.",
+            "maxLength": 253,
+            "title": "SSH host",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host"
+        ],
+        "title": "SSH tunnel",
+        "type": "object",
+        "x-collapsed": true
+      },
+      "tenant": {
+        "description": "For Grafana Mimir and Cortex, sent as X-Scope-OrgID. Several: team-a|team-b. Empty: no tenant header.",
+        "maxLength": 150,
+        "pattern": "^[A-Za-z0-9!._*'()|-]*$",
+        "title": "Tenant (X-Scope-OrgID)",
+        "type": "string"
+      },
+      "url": {
+        "description": "Where the server answers, with any path before /api/v1: https://mimir.example.com/prometheus for Mimir. Plain http:// only to this computer, or through an SSH tunnel to the SSH server's own computer.",
+        "examples": [
+          "https://prometheus.example.com"
+        ],
+        "format": "uri",
+        "maxLength": 2048,
+        "minLength": 8,
+        "pattern": "^https?://[^/?#@\\s]+(/[^?#\\s]*)?$",
+        "title": "Server URL",
+        "type": "string"
+      }
+    },
+    "required": [
+      "url"
+    ],
+    "title": "Prometheus",
+    "type": "object",
+    "x-card": {
+      "description": "PromQL queries, series, labels, targets, rules and alerts of Prometheus-compatible servers. Read only."
+    }
+  },
+  "description": "PromQL queries, series, labels, targets, rules and alerts of Prometheus-compatible servers. Read only.",
+  "group": "Databases",
+  "icon": "activity",
+  "id": "prometheus",
+  "maxConcurrency": 4,
+  "name": "Prometheus",
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Evaluates one PromQL expression at one time (default now): an instant vector, a range vector, a scalar or a string. Values stay as the server wrote them (NaN, +Inf), times are ISO 8601 in UTC.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "limit": {
+            "description": "Most series to return; the connection and the endpoint cap it.",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "description": "One PromQL expression, such as up or sum by (job) (rate(http_requests_total[5m])).",
+            "maxLength": 8192,
+            "minLength": 1,
+            "type": "string"
+          },
+          "time": {
+            "description": "When to evaluate it: ISO 8601 with an offset (2026-11-11T09:00:00Z) or relative to now (-1h, now-30m, now). Default: now.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "prometheus_query",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Run an instant PromQL query"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Evaluates one PromQL expression at every step from start to end (default the last hour, about 120 points per series). Each series has its labels and [time, value] points, oldest first.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "end": {
+            "description": "End of the range: ISO 8601 with an offset (2026-11-11T09:00:00Z) or relative to now (-1h, now-30m, now). Default: now.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "description": "Most series to return; the connection and the endpoint cap it.",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "description": "One PromQL expression that gives an instant vector or a scalar, such as rate(http_requests_total[5m]).",
+            "maxLength": 8192,
+            "minLength": 1,
+            "type": "string"
+          },
+          "start": {
+            "description": "Start of the range: ISO 8601 with an offset (2026-11-11T09:00:00Z) or relative to now (-1h, now-30m, now). Default: one hour before end.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "step": {
+            "description": "Time between points: a duration (30s, 5m, 1h) or seconds (15). Default: about 120 points over the range. (end - start) / step + 1 may not exceed the connection's points per series.",
+            "maxLength": 32,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "prometheus_query_range",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Run a PromQL range query"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Label sets of the series that match series selectors (match[]) within a time window (default the last hour).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "end": {
+            "description": "End of the window: ISO 8601 with an offset (2026-11-11T09:00:00Z) or relative to now (-1h, now-30m, now). Default: now.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "description": "Most series to return; the connection and the endpoint cap it.",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "match": {
+            "description": "Series selectors (match[]), such as up or {job=\"api\", __name__=~\"http_.*\"}. Series matching any of them are returned.",
+            "items": {
+              "maxLength": 2048,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "start": {
+            "description": "Start of the window: ISO 8601 with an offset (2026-11-11T09:00:00Z) or relative to now (-1h, now-30m, now). Default: one hour before end.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "match"
+        ],
+        "type": "object"
+      },
+      "name": "prometheus_series",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Find series"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Label names of the series within a time window (default the last hour), optionally only of series matching selectors.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "end": {
+            "description": "End of the window: ISO 8601 with an offset (2026-11-11T09:00:00Z) or relative to now (-1h, now-30m, now). Default: now.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "description": "Most label names to return; the endpoint caps it.",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "match": {
+            "description": "Optional series selectors (match[]): only label names of matching series.",
+            "items": {
+              "maxLength": 2048,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "start": {
+            "description": "Start of the window: ISO 8601 with an offset (2026-11-11T09:00:00Z) or relative to now (-1h, now-30m, now). Default: one hour before end.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "prometheus_labels",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List label names"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Values of one label within a time window (default the last hour); __name__ lists metric names.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "end": {
+            "description": "End of the window: ISO 8601 with an offset (2026-11-11T09:00:00Z) or relative to now (-1h, now-30m, now). Default: now.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "label": {
+            "description": "The label name, such as job, or __name__ for metric names.",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "description": "Most values to return; the endpoint caps it.",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "match": {
+            "description": "Optional series selectors (match[]): only values of matching series.",
+            "items": {
+              "maxLength": 2048,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "start": {
+            "description": "Start of the window: ISO 8601 with an offset (2026-11-11T09:00:00Z) or relative to now (-1h, now-30m, now). Default: one hour before end.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "label"
+        ],
+        "type": "object"
+      },
+      "name": "prometheus_label_values",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List label values"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Type (counter, gauge, histogram, summary), help text and unit of metrics, as their targets expose them.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "limit": {
+            "description": "Most metrics to return; the endpoint caps it.",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "metric": {
+            "description": "One metric name, such as http_requests_total. Default: every metric the server knows.",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "prometheus_metadata",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Describe metrics"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Targets the server scrapes, with their health, last scrape and last error; or the discovered targets relabeling dropped.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "limit": {
+            "description": "Most targets to return; the endpoint caps it.",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "scrapePool": {
+            "description": "Only targets of this scrape pool (usually the job name).",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "state": {
+            "default": "active",
+            "description": "active: targets being scraped, with their health and last error. dropped: discovered targets that relabeling dropped, with their discovered labels.",
+            "enum": [
+              "active",
+              "dropped",
+              "any"
+            ]
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "prometheus_targets",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List scrape targets"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Rule groups with each rule's PromQL expression, health, last error and, for alerting rules, its state.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "groups": {
+            "description": "Only rules of these groups (rule_group[]).",
+            "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 50,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "limit": {
+            "description": "Most rules to return; the endpoint caps it.",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "names": {
+            "description": "Only rules with these names (rule_name[]).",
+            "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 50,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "type": {
+            "description": "Only alerting or only recording rules. Default: both.",
+            "enum": [
+              "alert",
+              "record"
+            ]
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "prometheus_rules",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List alerting and recording rules"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Pending and firing alerts with their labels, annotations, value and since when they are active.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "limit": {
+            "description": "Most alerts to return; the endpoint caps it.",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "state": {
+            "default": "any",
+            "description": "Only firing or only pending alerts. Default: both.",
+            "enum": [
+              "firing",
+              "pending",
+              "any"
+            ]
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "prometheus_alerts",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List active alerts"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Read head statistics and bounded top series or label counts from a single-tenant Prometheus server.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "limit": {
+            "default": 10,
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "prometheus_tsdb_status",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Read TSDB cardinality"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Read build information or selected runtime indicators.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "section": {
+            "default": "build",
+            "enum": [
+              "build",
+              "runtime"
+            ]
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "prometheus_status",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Read Prometheus server status"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Read exemplars associated with matching series in a bounded time window. Exemplar and metric labels are untrusted data.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "end": {
+            "description": "End of the range: ISO 8601 with an offset (2026-11-11T09:00:00Z) or relative to now (-1h, now-30m, now). Default: now.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "description": "One PromQL expression that gives an instant vector or a scalar, such as rate(http_requests_total[5m]).",
+            "maxLength": 8192,
+            "minLength": 1,
+            "type": "string"
+          },
+          "start": {
+            "description": "Start of the range: ISO 8601 with an offset (2026-11-11T09:00:00Z) or relative to now (-1h, now-30m, now). Default: one hour before end.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "prometheus_exemplars",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Read exemplars"
+    }
+  ]
+}

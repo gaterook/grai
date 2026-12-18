@@ -19,8 +19,8 @@ import (
 	"github.com/gaterook/grai/internal/store"
 )
 
-// TestPackageParity compares the full release against the sibling runtime used
-// to generate it. The mirror is shut down before any JVM starts. No database,
+// TestPackageParity compares the full release against the original 22-module
+// test runtime. The mirror is shut down before any JVM starts. No database,
 // cloud credentials, connection records or service endpoints are required.
 func TestPackageParity(t *testing.T) {
 	root := os.Getenv("GRAI_TEST_PACKAGE_DIR")
@@ -49,7 +49,11 @@ func TestPackageParity(t *testing.T) {
 	// Stage an independent legacy installation. In particular the macOS
 	// sandbox can intentionally deny a worker access to the source checkout.
 	legacy := t.TempDir()
-	if err := os.CopyFS(legacy, os.DirFS(filepath.Join(filepath.Dir(root), "runtime"))); err != nil {
+	ref := os.Getenv("GRAI_TEST_REFERENCE_DIR")
+	if ref == "" {
+		t.Fatal("set GRAI_TEST_REFERENCE_DIR to the full reference runtime (scripts/check-go-connectors.sh)")
+	}
+	if err := os.CopyFS(legacy, os.DirFS(ref)); err != nil {
 		t.Fatal(err)
 	}
 	local, err := Open(Config{HomeDir: t.TempDir(), RuntimeDir: legacy, JavaPath: java})
@@ -95,7 +99,7 @@ func TestPackageParity(t *testing.T) {
 		want := local.Runtime().ByType[kind]
 		got, ok := discovery.ByType[kind]
 		a, exists := idx.Driver(kind)
-		if os.Getenv("GRAI_TEST_GO_PROFILE") == "1" && (a.Platform != "") != (kind != "h2" && kind != "msaccess") {
+		if (a.Platform != "") != (kind != "h2" && kind != "msaccess") {
 			t.Fatalf("wrong runtime for %s", kind)
 		}
 		if exists && a.Platform != "" {
@@ -126,18 +130,17 @@ func TestPackageParity(t *testing.T) {
 		byModule[want.ModuleID] = append(byModule[want.ModuleID], kind)
 		requests["/"+a.File] = 1
 	}
-	if os.Getenv("GRAI_TEST_GO_PROFILE") == "1" {
-		if nativeTypes != 50 || nativeTools != 461 {
-			t.Fatalf("native profile has %d types with %d tools", nativeTypes, nativeTools)
-		}
-		files, err := filepath.Glob(filepath.Join(root, "grai-runtime-*.gz"))
-		if err != nil || len(files) != len(idx.Assets) {
-			t.Fatalf("found %d archives for %d assets: %v", len(files), len(idx.Assets), err)
-		}
-		for _, f := range files {
-			if requests["/"+filepath.Base(f)] != 1 {
-				t.Errorf("unexpected runtime payload %s", filepath.Base(f))
-			}
+
+	if len(idx.Assets) != 27 || nativeTypes != 50 || nativeTools != 461 {
+		t.Fatalf("native profile has %d types with %d tools", nativeTypes, nativeTools)
+	}
+	archives, err := filepath.Glob(filepath.Join(root, "grai-runtime-*.gz"))
+	if err != nil || len(archives) != len(idx.Assets) {
+		t.Fatalf("found %d archives for %d assets: %v", len(archives), len(idx.Assets), err)
+	}
+	for _, f := range archives {
+		if requests["/"+filepath.Base(f)] != 1 {
+			t.Errorf("unexpected runtime payload %s", filepath.Base(f))
 		}
 	}
 	t.Logf("%d native types serving %d type/tool pairs", nativeTypes, nativeTools)
@@ -192,10 +195,6 @@ func TestPackageParity(t *testing.T) {
 			}
 			seen := map[string]bool{}
 			for _, typ := range loaded {
-				if slices.Contains(asset.ExcludedTypes, typ.Type) {
-					comparePackageTools(t, "shared/"+typ.Type, local.Runtime().ByType[typ.Type].ToolDefs, typ.Tools)
-					continue
-				}
 				if seen[typ.Type] || !slices.Contains(kinds, typ.Type) {
 					t.Fatalf("unexpected or duplicate loaded type %q, expected %v", typ.Type, kinds)
 				}

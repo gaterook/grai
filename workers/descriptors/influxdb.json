@@ -1,0 +1,1014 @@
+{
+  "capabilities": [
+    "prepare",
+    "describe",
+    "health",
+    "suggest"
+  ],
+  "configSchema": {
+    "$defs": {
+      "sshTunnelCredentials": {
+        "$comment": "As the SSH connector's credentialFields: each method declares its own fields in its then branch (the form shows them only for that method); the properties above name them with true, so additionalProperties still refuses other keys.",
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "vaultSshCa"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "vault": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "mount": {
+                      "default": "ssh-client-signer",
+                      "title": "SSH secrets engine mount",
+                      "type": "string"
+                    },
+                    "principal": {
+                      "description": "Empty: the SSH user",
+                      "title": "Principal",
+                      "type": "string"
+                    },
+                    "role": {
+                      "default": "gw-runbooks",
+                      "description": "The role must allow the permit-port-forwarding extension.",
+                      "title": "Vault role",
+                      "type": "string"
+                    },
+                    "store": {
+                      "description": "A Vault from Secrets › External stores",
+                      "title": "Vault store",
+                      "type": "string"
+                    },
+                    "ttl": {
+                      "default": "5m",
+                      "enum": [
+                        "1m",
+                        "2m",
+                        "5m",
+                        "10m"
+                      ],
+                      "title": "Certificate lifetime"
+                    }
+                  },
+                  "required": [
+                    "store"
+                  ],
+                  "title": "Vault SSH CA",
+                  "type": "object"
+                }
+              },
+              "required": [
+                "vault"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "privateKey"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "privateKey": {
+                  "description": "OpenSSH or PEM (PKCS#1, PKCS#8): ed25519, ECDSA or RSA ≥ 2048.",
+                  "maxLength": 20000,
+                  "title": "Private key",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "pem",
+                  "x-widget": "textarea"
+                }
+              },
+              "required": [
+                "privateKey"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "privateKeyFile"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "privateKeyPath": {
+                  "description": "An absolute path on this computer or ~/…; OpenSSH or PEM. The file is read locally and is never uploaded.",
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "title": "Private key file",
+                  "type": "string",
+                  "x-file-picker": "ssh-private-key"
+                }
+              },
+              "required": [
+                "privateKeyPath"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "enum": [
+                    "privateKey",
+                    "privateKeyFile"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "certificate": {
+                  "description": "Optional user certificate for this key (…-cert.pub).",
+                  "maxLength": 20000,
+                  "title": "User certificate",
+                  "type": "string"
+                },
+                "passphrase": {
+                  "format": "password",
+                  "title": "Key passphrase",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "password"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "password": {
+                  "format": "password",
+                  "title": "Password",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                }
+              },
+              "required": [
+                "password"
+              ]
+            }
+          }
+        ],
+        "properties": {
+          "certificate": true,
+          "method": true,
+          "passphrase": true,
+          "password": true,
+          "privateKey": true,
+          "privateKeyPath": true,
+          "vault": true
+        },
+        "required": [
+          "method"
+        ],
+        "type": "object"
+      },
+      "sshTunnelDocker": {
+        "$comment": "Docker mode (docs/ssh-tunnels.md, \"A server in Docker on the SSH server\"). One choice, mode, decides both branches; as in sshTunnelCredentials, each branch declares its fields and the properties above name them with true, so additionalProperties still refuses other keys.",
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "mode": {
+                  "enum": [
+                    "cli",
+                    "sudo",
+                    "api"
+                  ]
+                }
+              },
+              "required": [
+                "mode"
+              ]
+            },
+            "then": {
+              "properties": {
+                "network": {
+                  "description": "The container's network as docker network ls names it on the SSH server. Compose names it \u003cproject\u003e_\u003cnetwork\u003e, such as shop_db. Once GateRook can sign in to the SSH server, it fills in the network where Host answers and lists the others; Test connection names it too.",
+                  "maxLength": 255,
+                  "pattern": "^([A-Za-z0-9][A-Za-z0-9_.-]{0,254})?$",
+                  "title": "Docker network",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "mode": {
+                  "const": "api"
+                }
+              },
+              "required": [
+                "mode"
+              ]
+            },
+            "then": {
+              "properties": {
+                "apiAddress": {
+                  "description": "A read-only Docker API proxy on the SSH server's own loopback, such as 127.0.0.1:2375. GateRook asks it over plain HTTP, and only to read containers and networks.",
+                  "maxLength": 64,
+                  "pattern": "^(localhost|127\\.0\\.0\\.1|\\[::1\\]):[0-9]{1,5}$",
+                  "title": "Docker API address",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "apiAddress"
+              ]
+            }
+          }
+        ],
+        "properties": {
+          "apiAddress": true,
+          "mode": true,
+          "network": true
+        },
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "advanced": {
+        "additionalProperties": false,
+        "description": "Limits of one read and one write, and a private CA. Policies set row limits and timeouts per environment.",
+        "properties": {
+          "caCertificate": {
+            "description": "Only for a server whose certificate comes from a private CA.",
+            "maxLength": 20000,
+            "title": "CA certificate (PEM)",
+            "type": "string",
+            "x-widget": "textarea"
+          },
+          "maxResponseKb": {
+            "default": 1024,
+            "description": "The most data one answer carries; a longer answer is cut and says so.",
+            "maximum": 16384,
+            "minimum": 16,
+            "title": "Response size",
+            "type": "integer",
+            "x-stricter": "min",
+            "x-unit": "KB"
+          },
+          "maxRows": {
+            "default": 1000,
+            "description": "The most rows one read returns; the endpoint's row limit applies as well.",
+            "maximum": 10000,
+            "minimum": 1,
+            "title": "Rows per query",
+            "type": "integer",
+            "x-stricter": "min"
+          },
+          "maxWritePoints": {
+            "default": 1000,
+            "description": "The most points one approved write holds. A write is also at most 1 MiB of line protocol.",
+            "maximum": 10000,
+            "minimum": 1,
+            "title": "Points per write",
+            "type": "integer",
+            "x-stricter": "min"
+          }
+        },
+        "title": "Advanced",
+        "type": "object",
+        "x-collapsed": true
+      },
+      "auth": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "token"
+                }
+              },
+              "required": [
+                "method"
+              ]
+            },
+            "then": {
+              "properties": {
+                "token": {
+                  "description": "Stored encrypted by GateRook. Prefer a token that may only read the databases agents use.",
+                  "format": "password",
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "title": "API token",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                }
+              },
+              "required": [
+                "token"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "password"
+                }
+              },
+              "required": [
+                "method"
+              ]
+            },
+            "then": {
+              "properties": {
+                "password": {
+                  "description": "Stored encrypted by GateRook.",
+                  "format": "password",
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "title": "Password",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                },
+                "username": {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "pattern": "^[^\\u0000-\\u001f\\u007f:]+$",
+                  "title": "Username",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "username",
+                "password"
+              ]
+            }
+          }
+        ],
+        "patternProperties": {
+          "^(token|username|password)$": {}
+        },
+        "properties": {
+          "method": {
+            "default": "token",
+            "description": "InfluxDB 3 and 2.x sign in with a token, InfluxDB 1.x with a username and password. No authentication only for a server that checks none, never on prod.",
+            "enum": [
+              "token",
+              "password",
+              "none"
+            ],
+            "title": "Authentication",
+            "x-enumTitles": [
+              "API token (InfluxDB 3 and 2.x)",
+              "Username and password (InfluxDB 1.x)",
+              "No authentication"
+            ],
+            "x-forbidden-env-values": {
+              "prod": [
+                "none"
+              ]
+            }
+          }
+        },
+        "required": [
+          "method"
+        ],
+        "title": "Credentials",
+        "type": "object"
+      },
+      "databases": {
+        "description": "The databases agents may use (buckets on InfluxDB 2.x); * matches any characters, such as iot_*. Empty: every database the credentials may read.",
+        "examples": [
+          [
+            "telemetry",
+            "iot_*"
+          ]
+        ],
+        "items": {
+          "maxLength": 255,
+          "minLength": 1,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
+          "type": "string"
+        },
+        "maxItems": 100,
+        "title": "Databases",
+        "type": "array",
+        "uniqueItems": true
+      },
+      "organization": {
+        "description": "InfluxDB 2.x only: the organization of the buckets. InfluxDB OSS needs it for writes; InfluxDB Cloud takes it from the token.",
+        "examples": [
+          "acme"
+        ],
+        "maxLength": 256,
+        "pattern": "\\S",
+        "title": "Organization",
+        "type": "string"
+      },
+      "sshTunnel": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "host": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "host"
+              ]
+            },
+            "then": {
+              "properties": {
+                "credentials": {
+                  "$ref": "#/$defs/sshTunnelCredentials",
+                  "properties": {
+                    "method": {
+                      "default": "privateKeyFile",
+                      "enum": [
+                        "privateKeyFile",
+                        "privateKey",
+                        "password",
+                        "vaultSshCa"
+                      ],
+                      "title": "Authentication",
+                      "x-enumTitles": [
+                        "Private key file",
+                        "Private key",
+                        "Password",
+                        "Vault SSH CA: a fresh certificate per session"
+                      ]
+                    }
+                  },
+                  "title": "SSH sign-in"
+                },
+                "docker": {
+                  "$ref": "#/$defs/sshTunnelDocker",
+                  "properties": {
+                    "mode": {
+                      "default": "off",
+                      "description": "For a container in Docker on the SSH server: Host above is then its name or Compose service in the network below, and Port its port inside that network. GateRook asks Docker for the container's address each time it connects, so no port needs to be published. The Docker CLI, with or without sudo, needs an SSH user that may use Docker, which is close to root; a read-only Docker API proxy on the SSH server's loopback needs no Docker access.",
+                      "enum": [
+                        "off",
+                        "cli",
+                        "sudo",
+                        "api"
+                      ],
+                      "title": "Server runs in Docker there",
+                      "type": "string",
+                      "x-enumTitles": [
+                        "No",
+                        "Yes: ask Docker with docker system dial-stdio",
+                        "Yes: ask Docker with sudo -n docker system dial-stdio",
+                        "Yes: ask a Docker API address on the SSH server"
+                      ]
+                    }
+                  },
+                  "title": "Docker on the SSH server"
+                },
+                "hostKeys": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "knownHosts": {
+                      "description": "Optional known_hosts lines for the SSH server, hashed lines too.",
+                      "maxLength": 64000,
+                      "title": "Known hosts",
+                      "type": "string",
+                      "x-person-only": true,
+                      "x-widget": "textarea"
+                    },
+                    "pinned": {
+                      "description": "Filled by Test connection after you confirm the SSH server's fingerprint.",
+                      "items": {
+                        "maxLength": 16000,
+                        "type": "string"
+                      },
+                      "maxItems": 8,
+                      "title": "Trusted SSH host keys",
+                      "type": "array",
+                      "x-person-only": true
+                    }
+                  },
+                  "title": "SSH host key",
+                  "type": "object",
+                  "x-gateway-hostkey": true
+                },
+                "legacyAlgorithms": {
+                  "default": false,
+                  "description": "Allow ssh-rsa (SHA-1), CBC ciphers and hmac-sha1 for an old SSH server.",
+                  "title": "Allow legacy SSH algorithms",
+                  "type": "boolean"
+                },
+                "port": {
+                  "default": 22,
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "title": "SSH port",
+                  "type": "integer"
+                },
+                "username": {
+                  "description": "A user that may forward ports. It needs no shell.",
+                  "maxLength": 64,
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,63}$",
+                  "title": "SSH user",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "username",
+                "credentials"
+              ]
+            }
+          }
+        ],
+        "description": "For a server that only an SSH server can reach: GateRook signs in to it and connects from there, so the server's address above is as the SSH server sees it. The SSH server needs AllowTcpForwarding; a Vault certificate gets permit-port-forwarding.",
+        "patternProperties": {
+          "^(port|username|credentials|hostKeys|docker|legacyAlgorithms)$": {}
+        },
+        "properties": {
+          "host": {
+            "description": "The SSH server's host name or IP address, not a ~/.ssh/config alias. Empty: connect directly.",
+            "maxLength": 253,
+            "title": "SSH host",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host"
+        ],
+        "title": "SSH tunnel",
+        "type": "object",
+        "x-collapsed": true
+      },
+      "url": {
+        "description": "The server's address with https:// and its port, optionally with a path prefix. Plain http:// only to this computer, or through an SSH tunnel to the SSH server's own computer.",
+        "examples": [
+          "https://influxdb.example.com:8181"
+        ],
+        "format": "uri",
+        "maxLength": 2048,
+        "minLength": 8,
+        "pattern": "^https?://[^\\s?#]+$",
+        "title": "Server URL",
+        "type": "string"
+      },
+      "version": {
+        "default": "3",
+        "description": "The API GateRook uses, set from the server's /ping once the form can reach it; Test connection checks it. InfluxDB Cloud Serverless and Cloud Dedicated answer SQL only over Arrow Flight: choose InfluxDB 2.x for their InfluxQL and write APIs.",
+        "enum": [
+          "3",
+          "2",
+          "1"
+        ],
+        "title": "Server",
+        "x-enumTitles": [
+          "InfluxDB 3 Core or Enterprise",
+          "InfluxDB 2.x or InfluxDB Cloud",
+          "InfluxDB 1.x"
+        ],
+        "x-suggest": true
+      }
+    },
+    "required": [
+      "url",
+      "version",
+      "auth"
+    ],
+    "title": "InfluxDB",
+    "type": "object",
+    "x-card": {
+      "description": "Databases, measurements and SQL or InfluxQL reads of InfluxDB 3, 2.x and 1.x. Writes wait for approval."
+    }
+  },
+  "description": "Databases, measurements and SQL or InfluxQL reads of InfluxDB 3, 2.x and 1.x. Writes wait for approval.",
+  "group": "Databases",
+  "icon": "activity",
+  "id": "influxdb",
+  "maxConcurrency": 4,
+  "name": "InfluxDB",
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Databases agents may use (buckets on InfluxDB 2.x).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "influxdb_list_databases",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List InfluxDB databases"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Measurements of one database (tables on InfluxDB 3). Pages with nextCursor.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "nextCursor of the previous answer; leave it out for the first page.",
+            "maxLength": 8192,
+            "type": "string"
+          },
+          "database": {
+            "description": "A database of the connection (a bucket on InfluxDB 2.x).",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "default": 200,
+            "description": "Most measurements to return.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connection",
+          "database"
+        ],
+        "type": "object"
+      },
+      "name": "influxdb_list_measurements",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List measurements of a database"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Tags and fields with their types of one measurement.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "A database of the connection (a bucket on InfluxDB 2.x).",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "measurement": {
+            "description": "A measurement (a table on InfluxDB 3) of that database, as influxdb_list_measurements names it.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "database",
+          "measurement"
+        ],
+        "type": "object"
+      },
+      "name": "influxdb_describe",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Describe a measurement"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "One read: SQL on InfluxDB 3, or InfluxQL SELECT and SHOW. GateRook reads each statement first and runs only reads; the connection caps rows and size. Flux isn't supported.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "The database the query reads (a bucket on InfluxDB 2.x). Needed for every query but SHOW DATABASES.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "language": {
+            "description": "The query language. Default: sql on InfluxDB 3, influxql on InfluxDB 1.x and 2.x.",
+            "enum": [
+              "sql",
+              "influxql"
+            ]
+          },
+          "limit": {
+            "default": 100,
+            "description": "Most rows to return; the connection and the endpoint cap it.",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "parameters": {
+            "additionalProperties": {
+              "type": [
+                "string",
+                "number",
+                "boolean"
+              ]
+            },
+            "description": "Values of the query's $name placeholders, such as {\"host\": \"web-1\"}.",
+            "maxProperties": 50,
+            "propertyNames": {
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+            },
+            "type": "object"
+          },
+          "query": {
+            "description": "One read. SQL (InfluxDB 3 only): SELECT, WITH … SELECT, SHOW or EXPLAIN. InfluxQL: SELECT without INTO, or SHOW DATABASES, MEASUREMENTS, SERIES, TAG KEYS, TAG VALUES, FIELD KEYS or RETENTION POLICIES. Flux isn't supported.",
+            "maxLength": 20000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "influxdb_query",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "TABLE",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Run an InfluxDB query"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Create one permitted database or bucket with the default retention. Requires approval by default.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "The database the points go to (a bucket on InfluxDB 2.x).",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "database"
+        ],
+        "type": "object",
+        "x-requires-human-approval": true
+      },
+      "name": "influxdb_create_database",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Create an InfluxDB database"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Delete from one measurement in a fixed time range with optional exact tag matches on InfluxDB 1.x or 2.x. Requires approval by default.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "The database the points go to (a bucket on InfluxDB 2.x).",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "measurement": {
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "retentionPolicy": {
+            "description": "Required on InfluxDB 1.x only.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "start": {
+            "description": "Start of the deletion window, inclusive.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "stop": {
+            "description": "End of the deletion window, exclusive.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "tags": {
+            "additionalProperties": {
+              "maxLength": 255,
+              "minLength": 1,
+              "type": "string"
+            },
+            "description": "Optional exact tag matches combined with AND.",
+            "maxProperties": 16,
+            "type": "object"
+          }
+        },
+        "required": [
+          "connection",
+          "database",
+          "measurement",
+          "start",
+          "stop"
+        ],
+        "type": "object",
+        "x-requires-human-approval": true
+      },
+      "name": "influxdb_delete",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Delete matching points"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Line protocol for one database. You approve the exact points; a point with the same measurement, tags and timestamp as an existing one replaces its fields. Never retried.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "The database the points go to (a bucket on InfluxDB 2.x).",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "lines": {
+            "description": "Line protocol, one point per line: measurement,tag=value field=value timestamp. A person approves the exact points.",
+            "maxLength": 1048576,
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "precision": {
+            "default": "ns",
+            "description": "The unit of the timestamps: nanoseconds, microseconds, milliseconds or seconds.",
+            "enum": [
+              "ns",
+              "us",
+              "ms",
+              "s"
+            ]
+          },
+          "retentionPolicy": {
+            "description": "InfluxDB 1.x only: the retention policy the points go to. Empty: the database's default.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "database",
+          "lines"
+        ],
+        "type": "object"
+      },
+      "name": "influxdb_write",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Write points (needs approval)"
+    }
+  ]
+}

@@ -39,9 +39,9 @@ import (
 )
 
 var (
-	ErrInvalidInput      = errors.New("ops: invalid input")
-	ErrNotFound          = errors.New("ops: not found")
-	ErrAccessDenied      = errors.New("ops: access denied")
+	ErrInvalidInput   = errors.New("ops: invalid input")
+	ErrNotFound       = errors.New("ops: not found")
+	ErrAccessDenied   = errors.New("ops: access denied")
 	ErrSecretInConfig = errors.New("ops: secret values must not be passed in non-secret config; use grai secret import or the encrypted form widget")
 	ErrCannotWeaken   = errors.New("ops: tighten_tool_mode only allows strictly tighter transitions (BYPASS -> READ_ONLY -> APPROVAL -> OFF); use request_policy_change to widen access")
 
@@ -61,17 +61,17 @@ type Config struct {
 
 // Engine is the single typed control-plane & execution engine behind MCP, CLI, and Web UI.
 type Engine struct {
-	quotas    serviceQuotas
-	homeDir   string
-	vault     *vault.Vault
-	store     *store.Store
-	policy    *policy.Engine
-	approvals *approval.Service
-	masker    *mask.Masker
-	runtime   *RuntimeDiscovery
-	hosts     *gpp.HostManager
-	extmcp    *extmcp.Manager
-	updater   *updater.Updater
+	quotas      serviceQuotas
+	homeDir     string
+	vault       *vault.Vault
+	store       *store.Store
+	policy      *policy.Engine
+	approvals   *approval.Service
+	masker      *mask.Masker
+	runtime     *RuntimeDiscovery
+	hosts       *gpp.HostManager
+	extmcp      *extmcp.Manager
+	updater     *updater.Updater
 	javaPath    string
 	javaMajor   int
 	corePortsFn func() []int
@@ -117,7 +117,7 @@ func Open(cfg Config) (*Engine, error) {
 	var disc *RuntimeDiscovery
 	var javaExe string
 	var javaMajor int
-	if index := packages.Release(); len(index.Assets) > 0 && cfg.RuntimeDir == "" && os.Getenv("GRAI_RUNTIME_DIR") == "" {
+	if index := packages.Release(); len(index.Assets) > 0 && cfg.RuntimeDir == "" {
 		disc, err = packagedRuntime(home, index)
 		if err != nil {
 			st.Close()
@@ -164,16 +164,16 @@ func Open(cfg Config) (*Engine, error) {
 	})
 
 	eng := &Engine{
-		homeDir:   home,
-		vault:     v,
-		store:     st,
-		policy:    pol,
-		approvals: appSvc,
-		masker:    mask.Standard(),
-		runtime:   disc,
-		hosts:     hm,
-		extmcp:    extmcp.NewManager(),
-		updater:   upd,
+		homeDir:          home,
+		vault:            v,
+		store:            st,
+		policy:           pol,
+		approvals:        appSvc,
+		masker:           mask.Standard(),
+		runtime:          disc,
+		hosts:            hm,
+		extmcp:           extmcp.NewManager(),
+		updater:          upd,
 		javaPath:         javaExe,
 		javaMajor:        javaMajor,
 		corePortsFn:      cfg.CorePorts,
@@ -342,12 +342,12 @@ func (e *Engine) Close(ctx context.Context) error {
 	return err
 }
 
-func (e *Engine) HomeDir() string             { return e.homeDir }
-func (e *Engine) Store() *store.Store         { return e.store }
-func (e *Engine) Vault() *vault.Vault         { return e.vault }
+func (e *Engine) HomeDir() string              { return e.homeDir }
+func (e *Engine) Store() *store.Store          { return e.store }
+func (e *Engine) Vault() *vault.Vault          { return e.vault }
 func (e *Engine) Approvals() *approval.Service { return e.approvals }
-func (e *Engine) Runtime() *RuntimeDiscovery  { return e.runtime }
-func (e *Engine) Updater() *updater.Updater   { return e.updater }
+func (e *Engine) Runtime() *RuntimeDiscovery   { return e.runtime }
+func (e *Engine) Updater() *updater.Updater    { return e.updater }
 
 // SetWebURLFunc registers the callback that creates a loopback URL for a one-time ticket.
 func (e *Engine) SetWebURLFunc(fn func(ticketID string) (string, error)) {
@@ -518,17 +518,17 @@ func (e *Engine) Status(ctx context.Context) (StatusReport, error) {
 		VaultFallbackReason: e.vault.FallbackReason(),
 		VaultID:             kr.VaultID,
 		VaultGeneration:     kr.Generation,
-		JavaPath:          e.javaPath,
-		JavaMajor:         e.javaMajor,
-		PluginHostJar:     e.runtime.PluginHostJar,
-		ModulesDiscovered: modules,
-		ModuleTypesLoaded: len(e.runtime.ByType),
-		RunningJVMHosts:   runningHosts,
-		JVMHostStatus:     jvmStatus,
-		ConnectionCount:   len(conns),
-		PendingApprovals:  len(pending),
-		ActiveClients:     activeClients,
-		Update:            upd,
+		JavaPath:            e.javaPath,
+		JavaMajor:           e.javaMajor,
+		PluginHostJar:       e.runtime.PluginHostJar,
+		ModulesDiscovered:   modules,
+		ModuleTypesLoaded:   len(e.runtime.ByType),
+		RunningJVMHosts:     runningHosts,
+		JVMHostStatus:       jvmStatus,
+		ConnectionCount:     len(conns),
+		PendingApprovals:    len(pending),
+		ActiveClients:       activeClients,
+		Update:              upd,
 	}
 	connSums := make([]ConnectionSummary, 0, len(conns))
 	for _, c := range conns {

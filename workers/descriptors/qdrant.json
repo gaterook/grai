@@ -1,0 +1,1151 @@
+{
+  "capabilities": [
+    "prepare",
+    "describe",
+    "suggest"
+  ],
+  "configSchema": {
+    "$defs": {
+      "sshTunnelCredentials": {
+        "$comment": "As the SSH connector's credentialFields: each method declares its own fields in its then branch (the form shows them only for that method); the properties above name them with true, so additionalProperties still refuses other keys.",
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "vaultSshCa"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "vault": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "mount": {
+                      "default": "ssh-client-signer",
+                      "title": "SSH secrets engine mount",
+                      "type": "string"
+                    },
+                    "principal": {
+                      "description": "Empty: the SSH user",
+                      "title": "Principal",
+                      "type": "string"
+                    },
+                    "role": {
+                      "default": "gw-runbooks",
+                      "description": "The role must allow the permit-port-forwarding extension.",
+                      "title": "Vault role",
+                      "type": "string"
+                    },
+                    "store": {
+                      "description": "A Vault from Secrets › External stores",
+                      "title": "Vault store",
+                      "type": "string"
+                    },
+                    "ttl": {
+                      "default": "5m",
+                      "enum": [
+                        "1m",
+                        "2m",
+                        "5m",
+                        "10m"
+                      ],
+                      "title": "Certificate lifetime"
+                    }
+                  },
+                  "required": [
+                    "store"
+                  ],
+                  "title": "Vault SSH CA",
+                  "type": "object"
+                }
+              },
+              "required": [
+                "vault"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "privateKey"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "privateKey": {
+                  "description": "OpenSSH or PEM (PKCS#1, PKCS#8): ed25519, ECDSA or RSA ≥ 2048.",
+                  "maxLength": 20000,
+                  "title": "Private key",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "pem",
+                  "x-widget": "textarea"
+                }
+              },
+              "required": [
+                "privateKey"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "privateKeyFile"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "privateKeyPath": {
+                  "description": "An absolute path on this computer or ~/…; OpenSSH or PEM. The file is read locally and is never uploaded.",
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "title": "Private key file",
+                  "type": "string",
+                  "x-file-picker": "ssh-private-key"
+                }
+              },
+              "required": [
+                "privateKeyPath"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "enum": [
+                    "privateKey",
+                    "privateKeyFile"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "certificate": {
+                  "description": "Optional user certificate for this key (…-cert.pub).",
+                  "maxLength": 20000,
+                  "title": "User certificate",
+                  "type": "string"
+                },
+                "passphrase": {
+                  "format": "password",
+                  "title": "Key passphrase",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "password"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "password": {
+                  "format": "password",
+                  "title": "Password",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                }
+              },
+              "required": [
+                "password"
+              ]
+            }
+          }
+        ],
+        "properties": {
+          "certificate": true,
+          "method": true,
+          "passphrase": true,
+          "password": true,
+          "privateKey": true,
+          "privateKeyPath": true,
+          "vault": true
+        },
+        "required": [
+          "method"
+        ],
+        "type": "object"
+      },
+      "sshTunnelDocker": {
+        "$comment": "Docker mode (docs/ssh-tunnels.md, \"A server in Docker on the SSH server\"). One choice, mode, decides both branches; as in sshTunnelCredentials, each branch declares its fields and the properties above name them with true, so additionalProperties still refuses other keys.",
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "mode": {
+                  "enum": [
+                    "cli",
+                    "sudo",
+                    "api"
+                  ]
+                }
+              },
+              "required": [
+                "mode"
+              ]
+            },
+            "then": {
+              "properties": {
+                "network": {
+                  "description": "The container's network as docker network ls names it on the SSH server. Compose names it \u003cproject\u003e_\u003cnetwork\u003e, such as shop_db. Once GateRook can sign in to the SSH server, it fills in the network where Host answers and lists the others; Test connection names it too.",
+                  "maxLength": 255,
+                  "pattern": "^([A-Za-z0-9][A-Za-z0-9_.-]{0,254})?$",
+                  "title": "Docker network",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "mode": {
+                  "const": "api"
+                }
+              },
+              "required": [
+                "mode"
+              ]
+            },
+            "then": {
+              "properties": {
+                "apiAddress": {
+                  "description": "A read-only Docker API proxy on the SSH server's own loopback, such as 127.0.0.1:2375. GateRook asks it over plain HTTP, and only to read containers and networks.",
+                  "maxLength": 64,
+                  "pattern": "^(localhost|127\\.0\\.0\\.1|\\[::1\\]):[0-9]{1,5}$",
+                  "title": "Docker API address",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "apiAddress"
+              ]
+            }
+          }
+        ],
+        "properties": {
+          "apiAddress": true,
+          "mode": true,
+          "network": true
+        },
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "advanced": {
+        "additionalProperties": false,
+        "description": "A private CA. Policies set row limits and timeouts per environment.",
+        "properties": {
+          "caCertificate": {
+            "description": "Only for a server whose certificate comes from a private CA.",
+            "maxLength": 20000,
+            "title": "CA certificate (PEM)",
+            "type": "string",
+            "x-widget": "textarea"
+          }
+        },
+        "title": "Advanced",
+        "type": "object",
+        "x-collapsed": true
+      },
+      "auth": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "apiKey"
+                }
+              },
+              "required": [
+                "method"
+              ]
+            },
+            "then": {
+              "properties": {
+                "apiKey": {
+                  "description": "Stored encrypted by GateRook. Prefer Qdrant's read-only API key, or a JWT that may only read the collections agents use.",
+                  "format": "password",
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "title": "API key",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                }
+              },
+              "required": [
+                "apiKey"
+              ]
+            }
+          }
+        ],
+        "patternProperties": {
+          "^apiKey$": {}
+        },
+        "properties": {
+          "method": {
+            "default": "apiKey",
+            "description": "No authentication only for a server that checks no key, never on prod.",
+            "enum": [
+              "apiKey",
+              "none"
+            ],
+            "title": "Authentication",
+            "x-enumTitles": [
+              "API key",
+              "No authentication"
+            ],
+            "x-forbidden-env-values": {
+              "prod": [
+                "none"
+              ]
+            }
+          }
+        },
+        "required": [
+          "method"
+        ],
+        "title": "Credentials",
+        "type": "object"
+      },
+      "collections": {
+        "description": "The collections agents may use; * matches any characters, such as docs_*. Empty: every collection the credentials see.",
+        "examples": [
+          [
+            "docs",
+            "support_*"
+          ]
+        ],
+        "items": {
+          "maxLength": 255,
+          "minLength": 1,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
+          "type": "string"
+        },
+        "maxItems": 100,
+        "title": "Collections",
+        "type": "array",
+        "uniqueItems": true
+      },
+      "sshTunnel": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "host": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "host"
+              ]
+            },
+            "then": {
+              "properties": {
+                "credentials": {
+                  "$ref": "#/$defs/sshTunnelCredentials",
+                  "properties": {
+                    "method": {
+                      "default": "privateKeyFile",
+                      "enum": [
+                        "privateKeyFile",
+                        "privateKey",
+                        "password",
+                        "vaultSshCa"
+                      ],
+                      "title": "Authentication",
+                      "x-enumTitles": [
+                        "Private key file",
+                        "Private key",
+                        "Password",
+                        "Vault SSH CA: a fresh certificate per session"
+                      ]
+                    }
+                  },
+                  "title": "SSH sign-in"
+                },
+                "docker": {
+                  "$ref": "#/$defs/sshTunnelDocker",
+                  "properties": {
+                    "mode": {
+                      "default": "off",
+                      "description": "For a container in Docker on the SSH server: Host above is then its name or Compose service in the network below, and Port its port inside that network. GateRook asks Docker for the container's address each time it connects, so no port needs to be published. The Docker CLI, with or without sudo, needs an SSH user that may use Docker, which is close to root; a read-only Docker API proxy on the SSH server's loopback needs no Docker access.",
+                      "enum": [
+                        "off",
+                        "cli",
+                        "sudo",
+                        "api"
+                      ],
+                      "title": "Server runs in Docker there",
+                      "type": "string",
+                      "x-enumTitles": [
+                        "No",
+                        "Yes: ask Docker with docker system dial-stdio",
+                        "Yes: ask Docker with sudo -n docker system dial-stdio",
+                        "Yes: ask a Docker API address on the SSH server"
+                      ]
+                    }
+                  },
+                  "title": "Docker on the SSH server"
+                },
+                "hostKeys": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "knownHosts": {
+                      "description": "Optional known_hosts lines for the SSH server, hashed lines too.",
+                      "maxLength": 64000,
+                      "title": "Known hosts",
+                      "type": "string",
+                      "x-person-only": true,
+                      "x-widget": "textarea"
+                    },
+                    "pinned": {
+                      "description": "Filled by Test connection after you confirm the SSH server's fingerprint.",
+                      "items": {
+                        "maxLength": 16000,
+                        "type": "string"
+                      },
+                      "maxItems": 8,
+                      "title": "Trusted SSH host keys",
+                      "type": "array",
+                      "x-person-only": true
+                    }
+                  },
+                  "title": "SSH host key",
+                  "type": "object",
+                  "x-gateway-hostkey": true
+                },
+                "legacyAlgorithms": {
+                  "default": false,
+                  "description": "Allow ssh-rsa (SHA-1), CBC ciphers and hmac-sha1 for an old SSH server.",
+                  "title": "Allow legacy SSH algorithms",
+                  "type": "boolean"
+                },
+                "port": {
+                  "default": 22,
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "title": "SSH port",
+                  "type": "integer"
+                },
+                "username": {
+                  "description": "A user that may forward ports. It needs no shell.",
+                  "maxLength": 64,
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,63}$",
+                  "title": "SSH user",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "username",
+                "credentials"
+              ]
+            }
+          }
+        ],
+        "description": "For a server that only an SSH server can reach: GateRook signs in to it and connects from there, so the server's address above is as the SSH server sees it. The SSH server needs AllowTcpForwarding; a Vault certificate gets permit-port-forwarding.",
+        "patternProperties": {
+          "^(port|username|credentials|hostKeys|docker|legacyAlgorithms)$": {}
+        },
+        "properties": {
+          "host": {
+            "description": "The SSH server's host name or IP address, not a ~/.ssh/config alias. Empty: connect directly.",
+            "maxLength": 253,
+            "title": "SSH host",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host"
+        ],
+        "title": "SSH tunnel",
+        "type": "object",
+        "x-collapsed": true
+      },
+      "url": {
+        "description": "Qdrant's REST address with https:// and its port (6333 by default), optionally with a path prefix. Plain http:// only to this computer, or through an SSH tunnel to the SSH server's own computer.",
+        "examples": [
+          "https://xyz.us-east4-0.gcp.cloud.qdrant.io:6333"
+        ],
+        "format": "uri",
+        "maxLength": 2048,
+        "minLength": 8,
+        "pattern": "^https?://[^\\s?#]+$",
+        "title": "Server URL",
+        "type": "string"
+      }
+    },
+    "required": [
+      "url",
+      "auth"
+    ],
+    "title": "Qdrant",
+    "type": "object",
+    "x-card": {
+      "description": "Collections and points of Qdrant and Qdrant Cloud: filtered pages, nearest-neighbour search by vector or point. Upserts, deletes and collection changes wait for approval."
+    }
+  },
+  "description": "Collections and points of Qdrant and Qdrant Cloud: filtered pages, nearest-neighbour search by vector or point. Upserts, deletes and collection changes wait for approval.",
+  "group": "Databases",
+  "icon": "scan-search",
+  "id": "qdrant",
+  "maxConcurrency": 4,
+  "name": "Qdrant",
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Collections agents may use (indexes on Pinecone, classes on Weaviate), with their dimension, metric and size where the store says them cheaply.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "like": {
+            "description": "Only names that match, with * for any characters: docs_*.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "vector_list_collections",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List vector collections"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "One collection: its vectors (dimension, metric, named vectors), its fields or indexed metadata, its namespaces or tenants, and how many records it holds.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "description": "The collection (an index on Pinecone, a class on Weaviate). vector_list_collections lists them.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "collection"
+        ],
+        "type": "object"
+      },
+      "name": "vector_describe_collection",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Describe a vector collection"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Records by id, or a page of the records a metadata filter matches (all of them without a filter). Vectors only when asked for.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "description": "The collection (an index on Pinecone, a class on Weaviate). vector_list_collections lists them.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "nextCursor of the previous page.",
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string"
+          },
+          "filter": {
+            "description": "Records whose metadata match, in MongoDB's form: {\"genre\": \"drama\", \"year\": {\"$gte\": 2020}}. Operators $eq $ne $gt $gte $lt $lte $in $nin $exists, and $and / $or with a list. The store evaluates it; a field it doesn't index may be refused.",
+            "maxProperties": 64,
+            "type": "object"
+          },
+          "ids": {
+            "description": "The records to fetch. Leave out to page through the records a filter matches (or all of them).",
+            "items": {
+              "description": "A record id: text, or an integer where the store's ids are integers (Qdrant, Milvus with Int64 keys).",
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array"
+          },
+          "includeVectors": {
+            "default": false,
+            "description": "Also return each record's vector values.",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 10,
+            "description": "Records per page, when paging.",
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "namespace": {
+            "description": "Pinecone: the namespace (empty: the default one). Weaviate: the tenant of a multi-tenant collection. Milvus: the partition. Not used by Qdrant and Chroma.",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "collection"
+        ],
+        "type": "object"
+      },
+      "name": "vector_get",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Get records"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "The records nearest to a vector, to a stored record (id), or to a text where the store embeds or matches it itself. A metadata filter narrows them; topK caps them.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "description": "The collection (an index on Pinecone, a class on Weaviate). vector_list_collections lists them.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "filter": {
+            "description": "Records whose metadata match, in MongoDB's form: {\"genre\": \"drama\", \"year\": {\"$gte\": 2020}}. Operators $eq $ne $gt $gte $lt $lte $in $nin $exists, and $and / $or with a list. The store evaluates it; a field it doesn't index may be refused.",
+            "maxProperties": 64,
+            "type": "object"
+          },
+          "id": {
+            "description": "Search near the stored record with this id.",
+            "type": [
+              "string",
+              "integer"
+            ]
+          },
+          "includeVectors": {
+            "default": false,
+            "description": "Also return each record's vector values.",
+            "type": "boolean"
+          },
+          "namespace": {
+            "description": "Pinecone: the namespace (empty: the default one). Weaviate: the tenant of a multi-tenant collection. Milvus: the partition. Not used by Qdrant and Chroma.",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "text": {
+            "description": "Search by text where the store embeds or matches it itself: Pinecone's indexes with integrated embedding, Weaviate (with a vectorizer for semantic; keyword and hybrid with BM25), Milvus collections with a text function. Qdrant and Chroma need vector or id.",
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "textMode": {
+            "default": "semantic",
+            "description": "With text: semantic (embeddings), keyword (BM25) or hybrid (both, Weaviate).",
+            "enum": [
+              "semantic",
+              "keyword",
+              "hybrid"
+            ]
+          },
+          "topK": {
+            "default": 10,
+            "description": "How many nearest records.",
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "vector": {
+            "description": "Search near this vector; its length is the collection's dimension.",
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 20000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "vectorName": {
+            "description": "Which vector of a collection with several named vectors (Qdrant, Weaviate) or vector fields (Milvus).",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "collection"
+        ],
+        "type": "object"
+      },
+      "name": "vector_query",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Search nearest records"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Writes up to 100 records to one collection; a record with an existing id replaces it. You approve the exact records. Never retried.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "description": "The collection (an index on Pinecone, a class on Weaviate). vector_list_collections lists them.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "namespace": {
+            "description": "Pinecone: the namespace (empty: the default one). Weaviate: the tenant of a multi-tenant collection. Milvus: the partition. Not used by Qdrant and Chroma.",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "records": {
+            "description": "The records to write; a record with an existing id replaces it. A person approves the exact records.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "document": {
+                  "description": "Chroma: the record's document. Pinecone with integrated embedding: the text it embeds.",
+                  "maxLength": 100000,
+                  "type": "string"
+                },
+                "id": {
+                  "description": "A record id: text, or an integer where the store's ids are integers (Qdrant, Milvus with Int64 keys).",
+                  "type": [
+                    "string",
+                    "integer"
+                  ]
+                },
+                "metadata": {
+                  "description": "The record's fields (payload, properties, scalar fields).",
+                  "maxProperties": 200,
+                  "type": "object"
+                },
+                "vector": {
+                  "description": "The record's vector, or its named vectors as {\"name\": [...]} (Qdrant, Weaviate, Milvus). Leave out on Pinecone indexes with integrated embedding: they embed the document.",
+                  "oneOf": [
+                    {
+                      "items": {
+                        "type": "number"
+                      },
+                      "maxItems": 20000,
+                      "minItems": 1,
+                      "type": "array"
+                    },
+                    {
+                      "additionalProperties": {
+                        "items": {
+                          "type": "number"
+                        },
+                        "maxItems": 20000,
+                        "minItems": 1,
+                        "type": "array"
+                      },
+                      "maxProperties": 16,
+                      "minProperties": 1,
+                      "type": "object"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "connection",
+          "collection",
+          "records"
+        ],
+        "type": "object"
+      },
+      "name": "vector_upsert",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Upsert records (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Deletes records of one collection: up to 1,000 by id, or every record a metadata filter matches. You approve the exact ids or filter, with how many records match where the store counts them; nothing else is deleted. Never retried.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "description": "The collection (an index on Pinecone, a class on Weaviate). vector_list_collections lists them.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "filter": {
+            "description": "Instead of ids: delete every record whose metadata match, in MongoDB's form: {\"genre\": \"drama\", \"year\": {\"$lt\": 2020}}. Operators $eq $ne $gt $gte $lt $lte $in $nin $exists, and $and / $or with a list. A person approves the exact filter, with how many records match where the store counts them. Not empty: vector_delete_collection removes a whole collection.",
+            "maxProperties": 64,
+            "minProperties": 1,
+            "type": "object"
+          },
+          "ids": {
+            "description": "The records to delete. A person approves the exact ids; nothing else is deleted. Give ids or filter, not both.",
+            "items": {
+              "description": "A record id: text, or an integer where the store's ids are integers (Qdrant, Milvus with Int64 keys).",
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "maxItems": 1000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "namespace": {
+            "description": "Pinecone: the namespace (empty: the default one). Weaviate: the tenant of a multi-tenant collection. Milvus: the partition. Not used by Qdrant and Chroma.",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "collection"
+        ],
+        "type": "object"
+      },
+      "name": "vector_delete",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Delete records (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Creates an empty collection (an index on Pinecone, a class on Weaviate) with a dimension and a metric, for a test or a new set of records. Pinecone needs cloud and region; Weaviate and Chroma take the dimension from the first records. You approve the exact request. Never retried.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "cloud": {
+            "description": "Pinecone only, and required there: the cloud of the serverless index.",
+            "enum": [
+              "aws",
+              "gcp",
+              "azure"
+            ]
+          },
+          "collection": {
+            "description": "The new collection's name, which doesn't exist yet and matches the connection's list of collections. Pinecone: an index of lowercase letters, digits and hyphens. Weaviate: a class starting with a capital letter. Milvus: letters, digits and _. Chroma: 3 to 512 letters, digits, ., _ and -.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "dimension": {
+            "description": "How many numbers each vector has. Required for Pinecone, Qdrant and Milvus. Leave it out for Weaviate and Chroma: they take it from the first records.",
+            "maximum": 20000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "metric": {
+            "default": "cosine",
+            "description": "How nearness is measured: cosine, dot (the inner product) or euclidean (Weaviate and Chroma measure its square, which orders records the same way).",
+            "enum": [
+              "cosine",
+              "dot",
+              "euclidean"
+            ]
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "region": {
+            "description": "Pinecone only, and required there: the cloud region of the serverless index, such as us-east-1.",
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[a-z0-9][a-z0-9-]*$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "collection"
+        ],
+        "type": "object"
+      },
+      "name": "vector_create_collection",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Create a vector collection (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Deletes one collection with every record it holds. You approve the exact request after seeing how many records go with it; this can't be undone. Never retried.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "description": "The collection to delete with every record it holds (an index on Pinecone, a class on Weaviate). vector_list_collections lists them.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "collection"
+        ],
+        "type": "object"
+      },
+      "name": "vector_delete_collection",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Delete a vector collection (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Merge named metadata fields of one existing id. The request contains only those fields and the id. See the exact request before approval.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "description": "The collection (an index on Pinecone, a class on Weaviate). vector_list_collections lists them.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "id": {
+            "oneOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          },
+          "metadata": {
+            "description": "Named fields of one record to set.",
+            "minProperties": 1,
+            "type": "object"
+          },
+          "namespace": {
+            "description": "Pinecone: the namespace (empty: the default one). Weaviate: the tenant of a multi-tenant collection. Milvus: the partition. Not used by Qdrant and Chroma.",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "collection",
+          "id",
+          "metadata"
+        ],
+        "type": "object",
+        "x-requires-human-approval": true
+      },
+      "name": "vector_update_metadata",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Update record metadata (needs approval)"
+    }
+  ]
+}

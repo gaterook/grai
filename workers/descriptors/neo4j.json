@@ -1,0 +1,734 @@
+{
+  "capabilities": [
+    "prepare",
+    "describe",
+    "health",
+    "suggest"
+  ],
+  "configSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "advanced": {
+        "additionalProperties": false,
+        "description": "Policies set row limits and timeouts per environment; these can only tighten them.",
+        "properties": {
+          "connectTimeoutMs": {
+            "default": 5000,
+            "maximum": 30000,
+            "minimum": 1000,
+            "title": "Connect timeout",
+            "type": "integer",
+            "x-unit": "ms"
+          },
+          "maxRows": {
+            "description": "Empty: the environment policy's row limit; with both, the lower applies.",
+            "maximum": 10000,
+            "minimum": 1,
+            "title": "Rows per query",
+            "type": "integer",
+            "x-stricter": "min",
+            "x-unit": "rows"
+          },
+          "transactionTimeoutMs": {
+            "description": "Neo4j stops slower transactions. Empty: the environment policy's statement timeout; with both, the shorter applies.",
+            "maximum": 600000,
+            "minimum": 100,
+            "title": "Transaction timeout",
+            "type": "integer",
+            "x-stricter": "min",
+            "x-unit": "ms"
+          }
+        },
+        "title": "Advanced",
+        "type": "object",
+        "x-collapsed": true
+      },
+      "authentication": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "password"
+                }
+              },
+              "required": [
+                "method"
+              ]
+            },
+            "then": {
+              "properties": {
+                "password": {
+                  "format": "password",
+                  "maxLength": 1024,
+                  "title": "Password",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                },
+                "token": false,
+                "user": {
+                  "description": "Use a user with the reader role wherever you can. Test connection shows its roles.",
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "title": "User",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "user",
+                "password"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "token"
+                }
+              },
+              "required": [
+                "method"
+              ]
+            },
+            "then": {
+              "properties": {
+                "password": false,
+                "token": {
+                  "description": "An access token of the identity provider Neo4j trusts (OIDC). It expires: paste a new one when Test connection says so.",
+                  "format": "password",
+                  "maxLength": 16384,
+                  "title": "Bearer token",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                },
+                "user": false
+              },
+              "required": [
+                "token"
+              ]
+            }
+          }
+        ],
+        "patternProperties": {
+          "^(user|password|token)$": {}
+        },
+        "properties": {
+          "method": {
+            "default": "password",
+            "enum": [
+              "password",
+              "token"
+            ],
+            "title": "Sign in with",
+            "x-enumTitles": [
+              "User and password",
+              "Bearer token (single sign-on)"
+            ]
+          }
+        },
+        "required": [
+          "method"
+        ],
+        "title": "Authentication",
+        "type": "object"
+      },
+      "caCertificate": {
+        "description": "Only for a server whose certificate comes from a private CA, with neo4j+s:// or bolt+s://. GateRook still checks the host name. Empty: the system trust store.",
+        "maxLength": 20000,
+        "title": "CA certificate (PEM)",
+        "type": "string",
+        "x-section": "/advanced",
+        "x-widget": "textarea"
+      },
+      "database": {
+        "default": "neo4j",
+        "description": "Every call runs in this database. Not system.",
+        "pattern": "^[A-Za-z][A-Za-z0-9.-]{2,62}$",
+        "title": "Database",
+        "type": "string"
+      },
+      "uri": {
+        "description": "neo4j+s:// for a cluster or Aura, bolt+s:// for one server, with the host and port (7687 by default). neo4j:// and bolt:// without TLS reach only this computer. Typed without a scheme, the one the server needs is added.",
+        "examples": [
+          "neo4j+s://a1b2c3d4.databases.neo4j.io"
+        ],
+        "maxLength": 300,
+        "minLength": 1,
+        "pattern": "^(neo4j|bolt)(\\+s)?://[^/?#@\\s]+/?$",
+        "title": "Connection URI",
+        "type": "string"
+      }
+    },
+    "required": [
+      "uri",
+      "authentication"
+    ],
+    "title": "Neo4j",
+    "type": "object",
+    "x-card": {
+      "description": "Cypher reads in read-only transactions, the graph's schema and its nodes and paths. Writes wait for approval."
+    }
+  },
+  "description": "Cypher reads in read-only transactions, query plans, the graph's schema and its nodes and paths. Writes wait for approval.",
+  "group": "Databases",
+  "icon": "waypoints",
+  "id": "neo4j",
+  "maxConcurrency": 4,
+  "name": "Neo4j",
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Labels, relationship types, property keys, indexes and constraints of the connection's database; optionally which labels connect through which types.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "limit": {
+            "default": 200,
+            "description": "Most entries per list: labels, relationship types, property keys, indexes, constraints.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "visualization": {
+            "default": false,
+            "description": "Also which labels connect through which relationship types (db.schema.visualization).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "neo4j_schema",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Show the graph's schema"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "One Cypher read with $parameters, run in a READ transaction after Neo4j's EXPLAIN calls it read only. Nodes, relationships, paths, temporal and spatial values come back as JSON.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "cypher": {
+            "description": "One Cypher read, such as MATCH (p:Person {name: $name})-[:KNOWS]-\u003e(f) RETURN f LIMIT 25. Neo4j's EXPLAIN must call it read only. No semicolon, USE, LOAD CSV, or CALL of procedures other than db.labels, db.relationshipTypes, db.propertyKeys and db.schema.*.",
+            "maxLength": 100000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Most rows to return; the endpoint caps it.",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "parameters": {
+            "description": "Values of the statement's $parameters: strings, numbers, booleans, null, lists and maps. Build dates and points in Cypher: date($day), point({x: $x, y: $y}).",
+            "maxProperties": 100,
+            "propertyNames": {
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "connection",
+          "cypher"
+        ],
+        "type": "object"
+      },
+      "name": "neo4j_query",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "TABLE",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Run a Cypher read"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Neo4j's plan of one Cypher statement with $parameters, from EXPLAIN in a READ transaction: nothing runs, so a write's plan shows too. The operators with estimated rows, the indexes, labels and relationship types the plan uses, Neo4j's notifications and totals. profile runs a read that neo4j_query would run, with PROFILE in a READ transaction, and adds rows, db hits and page cache hits per operator; its rows are discarded.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "cypher": {
+            "description": "One Cypher statement without EXPLAIN or PROFILE, such as MATCH (p:Person {name: $name})-[:KNOWS]-\u003e(f) RETURN f. A write is planned, never run. No semicolon, USE, LOAD CSV, or CALL of procedures other than db.labels, db.relationshipTypes, db.propertyKeys and db.schema.*.",
+            "maxLength": 100000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "parameters": {
+            "description": "Values of the statement's $parameters, as neo4j_query takes them: strings, numbers, booleans, null, lists and maps. A plan can do without them (Neo4j warns); profile needs them.",
+            "maxProperties": 100,
+            "propertyNames": {
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+            },
+            "type": "object"
+          },
+          "profile": {
+            "default": false,
+            "description": "Also run the statement with PROFILE, in a READ transaction within the call's timeout, for the rows, db hits and page cache hits of each operator. Only a read that Neo4j's EXPLAIN calls read only; its rows are discarded, not returned.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "connection",
+          "cypher"
+        ],
+        "type": "object"
+      },
+      "name": "neo4j_explain",
+      "nature": "READ",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "cypherVersion": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "indexes": {
+            "description": "The indexes the plan uses, as its operators' details name them.",
+            "items": {
+              "properties": {
+                "entityType": {
+                  "enum": [
+                    "NODE",
+                    "RELATIONSHIP"
+                  ],
+                  "type": "string"
+                },
+                "index": {
+                  "description": "The index as the operator names it: RANGE INDEX p:Person(name).",
+                  "type": "string"
+                },
+                "labelOrType": {
+                  "type": "string"
+                },
+                "operator": {
+                  "type": "string"
+                },
+                "properties": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "operator",
+                "index"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "notifications": {
+            "description": "Neo4j's notifications: cartesian products, unknown labels, types or properties, missing parameters, deprecations.",
+            "items": {
+              "properties": {
+                "category": {
+                  "type": "string"
+                },
+                "code": {
+                  "description": "The GQL status, such as 03N90 for a cartesian product.",
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "position": {
+                  "properties": {
+                    "column": {
+                      "type": "integer"
+                    },
+                    "line": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                },
+                "severity": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code",
+                "description"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "operatorCounts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "description": "How often each operator occurs in the whole plan.",
+            "type": "object"
+          },
+          "operators": {
+            "description": "The plan's operators in pre-order from the root.",
+            "items": {
+              "properties": {
+                "cut": {
+                  "description": "A marker: operators deeper than the levels listed, in more branches than listed, or past what the answer holds.",
+                  "enum": [
+                    "depth",
+                    "width",
+                    "size"
+                  ],
+                  "type": "string"
+                },
+                "dbHits": {
+                  "type": "integer"
+                },
+                "depth": {
+                  "description": "0 for the root; an operator's children follow it one level deeper.",
+                  "type": "integer"
+                },
+                "details": {
+                  "type": "string"
+                },
+                "estimatedRows": {
+                  "type": [
+                    "number",
+                    "string"
+                  ]
+                },
+                "id": {
+                  "description": "Neo4j's id of the operator, as its own plans show it.",
+                  "type": "integer"
+                },
+                "identifiers": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "memoryBytes": {
+                  "type": "integer"
+                },
+                "operator": {
+                  "description": "The operator, or … for a marker of operators that were cut.",
+                  "type": "string"
+                },
+                "operatorsCut": {
+                  "description": "How many operators the marker stands for.",
+                  "type": "integer"
+                },
+                "order": {
+                  "description": "The order the operator's rows come in, where Neo4j says it.",
+                  "type": "string"
+                },
+                "pageCacheHits": {
+                  "type": "integer"
+                },
+                "pageCacheMisses": {
+                  "type": "integer"
+                },
+                "rows": {
+                  "description": "profile: the rows the operator produced.",
+                  "type": "integer"
+                },
+                "timeMs": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "depth",
+                "operator"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "plan": {
+            "description": "The plan as Neo4j sent it; null when it and the rest of the answer don't fit half the response size.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "planner": {
+            "type": "string"
+          },
+          "profiled": {
+            "description": "true: the statement ran with PROFILE and its rows were discarded; false: Neo4j only planned it.",
+            "type": "boolean"
+          },
+          "queryType": {
+            "description": "The query type Neo4j reports: r read only, rw read and write, w write only, s a schema change.",
+            "enum": [
+              "r",
+              "rw",
+              "w",
+              "s",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "relationshipTypes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "runtime": {
+            "type": "string"
+          },
+          "runtimeVersion": {
+            "type": "string"
+          },
+          "scans": {
+            "description": "Operators that read every node, every node of a label or every relationship of a type, without a property index.",
+            "items": {
+              "properties": {
+                "details": {
+                  "type": "string"
+                },
+                "operator": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "operator"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "statementType": {
+            "description": "The query type in words.",
+            "type": "string"
+          },
+          "totals": {
+            "description": "Over the whole plan, operators that were cut included.",
+            "properties": {
+              "dbHits": {
+                "type": "integer"
+              },
+              "estimatedRows": {
+                "type": [
+                  "number",
+                  "string"
+                ]
+              },
+              "memoryBytes": {
+                "type": "integer"
+              },
+              "operators": {
+                "type": "integer"
+              },
+              "pageCacheHits": {
+                "type": "integer"
+              },
+              "pageCacheMisses": {
+                "type": "integer"
+              },
+              "rows": {
+                "description": "profile: the rows the statement returned, discarded.",
+                "type": "integer"
+              },
+              "timeMs": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "operators"
+            ],
+            "type": "object"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "database",
+          "profiled",
+          "queryType",
+          "statementType",
+          "operators",
+          "operatorCounts",
+          "indexes",
+          "scans",
+          "labels",
+          "relationshipTypes",
+          "notifications",
+          "totals",
+          "plan",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Explain a Cypher statement"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "List procedure names and modes, or function names and categories, visible to the current database user.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "procedure",
+              "function"
+            ]
+          },
+          "limit": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "prefix": {
+            "maxLength": 128,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "name": "neo4j_list_routines",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "TABLE",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List executable procedures or functions"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "One Cypher write with $parameters. You approve the exact statement with Neo4j's plan of it; it runs once, in one transaction, and reports what it changed.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "cypher": {
+            "description": "One Cypher write: CREATE, MERGE, SET, DELETE, REMOVE or FOREACH, or a CREATE or DROP of an index or constraint. A person approves the exact statement with Neo4j's plan of it; it runs once, in one transaction.",
+            "maxLength": 100000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "parameters": {
+            "description": "Values of the statement's $parameters: strings, numbers, booleans, null, lists and maps.",
+            "maxProperties": 100,
+            "propertyNames": {
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "connection",
+          "cypher"
+        ],
+        "type": "object"
+      },
+      "name": "neo4j_execute",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Change the graph (needs approval)"
+    }
+  ]
+}

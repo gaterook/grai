@@ -1,0 +1,890 @@
+{
+  "capabilities": [
+    "prepare",
+    "describe",
+    "health",
+    "suggest"
+  ],
+  "configSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "credentials": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "source": {
+                  "const": "accessKey"
+                }
+              },
+              "required": [
+                "source"
+              ]
+            },
+            "then": {
+              "properties": {
+                "accessKeyId": {
+                  "pattern": "^AKIA[A-Z0-9]{16}$",
+                  "title": "Access key ID",
+                  "type": "string",
+                  "x-not-secret": true
+                },
+                "secretAccessKey": {
+                  "format": "password",
+                  "title": "Secret access key",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                }
+              },
+              "required": [
+                "accessKeyId",
+                "secretAccessKey"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "source": {
+                  "const": "profile"
+                }
+              },
+              "required": [
+                "source"
+              ]
+            },
+            "then": {
+              "properties": {
+                "profile": {
+                  "description": "A profile of ~/.aws/config or ~/.aws/credentials on this computer.",
+                  "maxLength": 128,
+                  "pattern": "\\S",
+                  "title": "Profile",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "profile"
+              ]
+            }
+          }
+        ],
+        "patternProperties": {
+          "^(accessKeyId|secretAccessKey|profile)$": {}
+        },
+        "properties": {
+          "externalId": {
+            "description": "Not a secret. Add it to the role's trust policy as sts:ExternalId",
+            "pattern": "^[\\w+=,.@:/-]{2,1224}$",
+            "title": "External ID",
+            "type": "string",
+            "x-generated": "gw-ext-\u003c12 hex\u003e"
+          },
+          "roleArn": {
+            "description": "With a role, GateRook limits each call to this warehouse, database and sign-in, enforced by AWS; empty: the credentials' own permissions apply.",
+            "examples": [
+              "arn:aws:iam::412398765012:role/gw-redshift"
+            ],
+            "pattern": "^arn:aws(-cn|-us-gov)?:iam::\\d{12}:role/[\\w+=,.@/-]{1,512}$",
+            "title": "Role to assume",
+            "type": "string"
+          },
+          "sessionPolicy": {
+            "default": "generated",
+            "enum": [
+              "generated",
+              "none"
+            ],
+            "title": "Session policy",
+            "x-enumTitles": [
+              "Each call's own permissions, enforced by AWS (recommended)",
+              "The role's permissions as they are"
+            ],
+            "x-forbidden-env-values": {
+              "prod": [
+                "none"
+              ]
+            }
+          },
+          "sessionSeconds": {
+            "default": 900,
+            "description": "How long a role session lasts, 900 to 3,600 seconds.",
+            "maximum": 3600,
+            "minimum": 900,
+            "title": "Session length",
+            "type": "integer",
+            "x-unit": "s"
+          },
+          "source": {
+            "default": "accessKey",
+            "enum": [
+              "accessKey",
+              "profile"
+            ],
+            "title": "Credentials source",
+            "x-enumTitles": [
+              "Access key",
+              "AWS profile on this computer"
+            ]
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "title": "Credentials",
+        "type": "object"
+      },
+      "database": {
+        "default": "dev",
+        "description": "The database the Data API connects to: dev unless the cluster or namespace was made with another.",
+        "examples": [
+          "dev"
+        ],
+        "pattern": "^[A-Za-z_][A-Za-z0-9_$]{0,126}$",
+        "title": "Database",
+        "type": "string",
+        "x-suggest": true
+      },
+      "databaseAuth": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "dbUser"
+                }
+              },
+              "required": [
+                "method"
+              ]
+            },
+            "then": {
+              "properties": {
+                "dbUser": {
+                  "description": "Give it SELECT on the schemas agents read, and nothing more for reads.",
+                  "examples": [
+                    "gw_reader"
+                  ],
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_+.@$-]{0,127}$",
+                  "title": "Database user",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "dbUser"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "secret"
+                }
+              },
+              "required": [
+                "method"
+              ]
+            },
+            "then": {
+              "properties": {
+                "secretArn": {
+                  "description": "Its ARN or name. The Data API reads its username and password; GateRook doesn't.",
+                  "examples": [
+                    "arn:aws:secretsmanager:eu-central-1:412398765012:secret:redshift/gw-reader-AbCdEf"
+                  ],
+                  "maxLength": 600,
+                  "pattern": "^(arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\\d{12}:secret:[A-Za-z0-9/_+=.@-]{1,512}|[A-Za-z0-9/_+=.@-]{1,512})$",
+                  "title": "Secret",
+                  "type": "string",
+                  "x-suggest": true
+                }
+              },
+              "required": [
+                "secretArn"
+              ]
+            }
+          }
+        ],
+        "patternProperties": {
+          "^(dbUser|secretArn)$": {}
+        },
+        "properties": {
+          "method": {
+            "default": "iam",
+            "description": "The Data API signs in for each call. GateRook never sees a database password.",
+            "enum": [
+              "iam",
+              "dbUser",
+              "secret"
+            ],
+            "title": "Sign in as",
+            "x-enumTitles": [
+              "The AWS identity (IAM:user or IAMR:role)",
+              "A database user, with temporary credentials (clusters)",
+              "The user of a Secrets Manager secret"
+            ]
+          }
+        },
+        "required": [
+          "method"
+        ],
+        "title": "Database sign-in",
+        "type": "object"
+      },
+      "region": {
+        "description": "The AWS region of the cluster or workgroup.",
+        "examples": [
+          "eu-central-1"
+        ],
+        "pattern": "^[a-z]{2}(-[a-z]+)+-\\d+$",
+        "title": "Region",
+        "type": "string"
+      },
+      "target": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "kind": {
+                  "const": "cluster"
+                }
+              },
+              "required": [
+                "kind"
+              ]
+            },
+            "then": {
+              "properties": {
+                "cluster": {
+                  "description": "The identifier of a provisioned cluster in the region.",
+                  "examples": [
+                    "acme-analytics"
+                  ],
+                  "maxLength": 63,
+                  "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$",
+                  "title": "Cluster identifier",
+                  "type": "string",
+                  "x-suggest": true
+                }
+              },
+              "required": [
+                "cluster"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "kind": {
+                  "const": "serverless"
+                }
+              },
+              "required": [
+                "kind"
+              ]
+            },
+            "then": {
+              "properties": {
+                "workgroup": {
+                  "description": "Its name, or its ARN: with the ARN, the session policy names this workgroup only.",
+                  "examples": [
+                    "acme-wg"
+                  ],
+                  "maxLength": 128,
+                  "pattern": "^([a-z0-9-]{3,63}|arn:aws[a-z-]*:redshift-serverless:[a-z0-9-]+:\\d{12}:workgroup/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$",
+                  "title": "Workgroup",
+                  "type": "string",
+                  "x-suggest": true
+                }
+              },
+              "required": [
+                "workgroup"
+              ]
+            }
+          }
+        ],
+        "patternProperties": {
+          "^(cluster|workgroup)$": {}
+        },
+        "properties": {
+          "kind": {
+            "default": "cluster",
+            "enum": [
+              "cluster",
+              "serverless"
+            ],
+            "title": "Type",
+            "x-enumTitles": [
+              "Provisioned cluster",
+              "Redshift Serverless workgroup"
+            ]
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "Warehouse",
+        "type": "object"
+      }
+    },
+    "required": [
+      "region",
+      "target",
+      "database",
+      "credentials"
+    ],
+    "title": "Amazon Redshift",
+    "type": "object",
+    "x-card": {
+      "description": "Schemas, tables and SQL queries in read-only transactions. Changes wait for approval."
+    }
+  },
+  "description": "Schemas, tables and SQL queries in read-only transactions on Amazon Redshift. Changes wait for approval.",
+  "group": "Databases",
+  "icon": "database",
+  "id": "redshift",
+  "maxConcurrency": 4,
+  "name": "Amazon Redshift",
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Schemas of the connection's database.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "nextCursor of the previous answer; leave it out for the first page.",
+            "maxLength": 8192,
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Most schemas to return.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "pattern": {
+            "description": "Only schemas whose names match this LIKE pattern: % matches any characters, _ one.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "redshift_list_schemas",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List Redshift schemas"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Tables, views and their kinds in one schema.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "nextCursor of the previous answer; leave it out for the first page.",
+            "maxLength": 8192,
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Most tables to return.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "pattern": {
+            "description": "Only tables whose names match this LIKE pattern: % matches any characters, _ one.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "schema": {
+            "description": "A schema of the connection's database; quote a name with capitals as \"Name\".",
+            "maxLength": 127,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "schema"
+        ],
+        "type": "object"
+      },
+      "name": "redshift_list_tables",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List tables of a schema"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Columns of one table or view with their types, nullability and defaults.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "table": {
+            "description": "schema.table, or a table of the public schema; quote a name with capitals as \"Name\".",
+            "maxLength": 300,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "table"
+        ],
+        "type": "object"
+      },
+      "name": "redshift_describe_table",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Describe a Redshift table"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "One SELECT, WITH, SHOW or EXPLAIN, run in a READ ONLY transaction that is rolled back. Values as :name parameters. Pages with nextCursor.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "nextCursor of the previous answer; leave it out for the first page.",
+            "maxLength": 8192,
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Most rows to return; the endpoint caps it.",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "parameters": {
+            "description": "Values of the statement's :name parameters. The Data API passes each as text and Redshift casts it; write NULL in the SQL itself.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "pattern": "^[0-9A-Za-z_]{1,128}$",
+                  "type": "string"
+                },
+                "value": {
+                  "type": [
+                    "string",
+                    "number",
+                    "boolean"
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "value"
+              ],
+              "type": "object"
+            },
+            "maxItems": 50,
+            "type": "array"
+          },
+          "sql": {
+            "description": "One SELECT, WITH, SHOW or EXPLAIN. It runs in a READ ONLY transaction that is rolled back; the endpoint caps rows.",
+            "maxLength": 100000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "sql"
+        ],
+        "type": "object"
+      },
+      "name": "redshift_query",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "TABLE",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Run a Redshift SQL query"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "One INSERT, UPDATE, DELETE, MERGE or DDL statement. You approve the exact text with Redshift's plan and row estimate.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "parameters": {
+            "description": "Values of the statement's :name parameters. The Data API passes each as text and Redshift casts it; write NULL in the SQL itself.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "pattern": "^[0-9A-Za-z_]{1,128}$",
+                  "type": "string"
+                },
+                "value": {
+                  "type": [
+                    "string",
+                    "number",
+                    "boolean"
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "value"
+              ],
+              "type": "object"
+            },
+            "maxItems": 50,
+            "type": "array"
+          },
+          "sql": {
+            "description": "One INSERT, UPDATE, DELETE, MERGE, TRUNCATE, CREATE, ALTER, DROP, COMMENT, VACUUM, ANALYZE or REFRESH MATERIALIZED VIEW statement. A person approves the exact text and sees Redshift's plan.",
+            "maxLength": 100000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "sql"
+        ],
+        "type": "object"
+      },
+      "name": "redshift_execute",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Change data or schema (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "The latest jobs this client started on this connection revision in this GateRook process, up to 24 hours ago. Use the handle for status or cancellation.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "limit": {
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "redshift_job_history",
+      "nature": "READ",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "jobs": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "bytesBilled": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "bytesScanned": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "checkedAt": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "errorCategory": {
+                  "maximum": 3,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "errorCode": {
+                  "pattern": "^[A-Za-z0-9_]{1,64}$",
+                  "type": "string"
+                },
+                "handle": {
+                  "description": "Opaque handle from this client's recent job history.",
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "jobId": {
+                  "type": "string"
+                },
+                "operation": {
+                  "type": "string"
+                },
+                "state": {
+                  "enum": [
+                    "QUEUED",
+                    "RUNNING",
+                    "SUCCEEDED",
+                    "FAILED",
+                    "CANCELLED",
+                    "UNKNOWN"
+                  ]
+                },
+                "submittedAt": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "handle",
+                "jobId",
+                "submittedAt",
+                "operation"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "jobs"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List my recent jobs"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Check the provider's status for one job from this client's history.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "handle": {
+            "description": "Opaque handle from this client's recent job history.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "handle"
+        ],
+        "type": "object"
+      },
+      "name": "redshift_job_status",
+      "nature": "READ",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "bytesBilled": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bytesScanned": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "errorCategory": {
+            "maximum": 3,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "errorCode": {
+            "pattern": "^[A-Za-z0-9_]{1,64}$",
+            "type": "string"
+          },
+          "handle": {
+            "description": "Opaque handle from this client's recent job history.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "QUEUED",
+              "RUNNING",
+              "SUCCEEDED",
+              "FAILED",
+              "CANCELLED",
+              "UNKNOWN"
+            ]
+          }
+        },
+        "required": [
+          "handle",
+          "state"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Get my job's status"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Ask a person to approve cancellation of one running job from this client's history.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "handle": {
+            "description": "Opaque handle from this client's recent job history.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this cancellation. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "handle"
+        ],
+        "type": "object",
+        "x-requires-human-approval": true
+      },
+      "name": "redshift_job_cancel",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Cancel my job"
+    }
+  ]
+}

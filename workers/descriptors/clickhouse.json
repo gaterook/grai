@@ -1,0 +1,684 @@
+{
+  "capabilities": [
+    "prepare",
+    "discoverDatabases",
+    "suggest"
+  ],
+  "configSchema": {
+    "additionalProperties": false,
+    "properties": {
+      "database": {
+        "default": "default",
+        "description": "The database queries run in when they don't name one",
+        "maxLength": 128,
+        "minLength": 1,
+        "title": "Database",
+        "type": "string",
+        "x-agent-visible": true
+      },
+      "databases": {
+        "description": "Databases selected for this connection.",
+        "items": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "maxItems": 100,
+        "minItems": 1,
+        "title": "Databases",
+        "type": "array",
+        "uniqueItems": true,
+        "x-agent-visible": true
+      },
+      "host": {
+        "description": "The ClickHouse server: clickhouse.acme.internal, or the host of a ClickHouse Cloud service",
+        "maxLength": 253,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9.:\\[\\]-]+$",
+        "title": "Host",
+        "type": "string",
+        "x-agent-visible": true
+      },
+      "options": {
+        "additionalProperties": false,
+        "properties": {
+          "maxExecutionSeconds": {
+            "default": 30,
+            "description": "ClickHouse stops a query that runs longer (max_execution_time)",
+            "maximum": 300,
+            "minimum": 1,
+            "title": "Max execution time (s)",
+            "type": "integer"
+          },
+          "maxRows": {
+            "default": 1000,
+            "description": "Rows a query returns at most; the environment's row limit still applies",
+            "maximum": 10000,
+            "minimum": 1,
+            "title": "Max rows",
+            "type": "integer"
+          },
+          "tls": {
+            "default": true,
+            "description": "https:// to the HTTP interface: on for port 8443, off for 8123. Without TLS the connector reaches only a private address the environment's policy allows.",
+            "title": "TLS",
+            "type": "boolean"
+          }
+        },
+        "title": "TLS and limits",
+        "type": "object",
+        "x-collapsed": true
+      },
+      "password": {
+        "description": "Leave empty for a user without a password, such as the default user of a local server.",
+        "format": "password",
+        "title": "Password",
+        "type": "string",
+        "writeOnly": true,
+        "x-gateway-secret": "value"
+      },
+      "port": {
+        "default": 8443,
+        "description": "The HTTP interface: 8443 with TLS (ClickHouse Cloud), 8123 without. The connector may reach only these two ports.",
+        "maximum": 65535,
+        "minimum": 1,
+        "title": "Port",
+        "type": "integer",
+        "x-advanced": false,
+        "x-agent-visible": true
+      },
+      "user": {
+        "default": "default",
+        "description": "Best a user that can only read. GateRook also sends readonly=1 with every query.",
+        "maxLength": 128,
+        "minLength": 1,
+        "title": "User",
+        "type": "string",
+        "x-agent-visible": true
+      }
+    },
+    "required": [
+      "host",
+      "user"
+    ],
+    "type": "object",
+    "x-card": {
+      "description": "Bounded analytics queries, approved row changes and cancellation of your active reads."
+    },
+    "x-database-selection": {
+      "legacyPath": "/database",
+      "path": "/databases"
+    }
+  },
+  "description": "Bounded analytics queries, approved row changes and cancellation of your active reads.",
+  "group": "Databases",
+  "icon": "database",
+  "id": "clickhouse",
+  "maxConcurrency": 4,
+  "name": "ClickHouse",
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Runs one read-only query: SELECT, WITH … SELECT, SHOW, DESCRIBE, EXPLAIN or EXISTS. ClickHouse runs it with readonly=1, a row limit and a time limit; table functions that reach other systems (url, s3, remote, file, …) and FORMAT, SETTINGS or INTO OUTFILE clauses are refused.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "A selected database. Required when the connection has more than one selected database.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Max rows; the connection and the endpoint cap it",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "sql": {
+            "description": "One SELECT, WITH … SELECT, SHOW, DESCRIBE, EXPLAIN or EXISTS statement",
+            "maxLength": 100000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "sql"
+        ],
+        "type": "object"
+      },
+      "name": "clickhouse_query",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "elapsedMs": {
+            "type": "integer"
+          },
+          "rowCount": {
+            "type": "integer"
+          },
+          "rows": {
+            "items": {
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "rowsRead": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "truncatedReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "types": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "columns",
+          "rows",
+          "rowCount",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "TABLE",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Run a read-only query"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "The databases this user can see, with their engines and how many tables each has.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "clickhouse_list_databases",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "TABLE",
+      "risk": {
+        "egress": "NONE",
+        "privateData": false,
+        "untrustedContent": false
+      },
+      "title": "List databases"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "The tables of one database (the connection's when not given): engine, rows, size on disk and comment, largest first.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "The database; the connection's when absent",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "like": {
+            "description": "Only tables whose name matches this LIKE pattern, for example events_%",
+            "maxLength": 200,
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 500,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "clickhouse_list_tables",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "TABLE",
+      "risk": {
+        "egress": "NONE",
+        "privateData": false,
+        "untrustedContent": true
+      },
+      "title": "List tables"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "The columns of one table with their types, defaults and comments, and its engine, sorting key, partition key and size.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "The database; the connection's when absent",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "table": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "table"
+        ],
+        "type": "object"
+      },
+      "name": "clickhouse_describe_table",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "columns": {
+            "items": {
+              "properties": {
+                "comment": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "defaultExpression": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "defaultKind": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "inPrimaryKey": {
+                  "type": "boolean"
+                },
+                "inSortingKey": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "type"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "comment": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "database": {
+            "type": "string"
+          },
+          "engine": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "partitionKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "primaryKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sortingKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "table": {
+            "type": "string"
+          },
+          "totalBytes": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "totalRows": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "database",
+          "table",
+          "columns"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": false,
+        "untrustedContent": true
+      },
+      "title": "Describe table"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "How ClickHouse would run a read-only query, without running it: the plan, the pipeline, an estimate of the rows and marks it reads, or the query as ClickHouse rewrites it.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "A selected database. Required when the connection has more than one selected database.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "kind": {
+            "default": "PLAN",
+            "description": "What to explain",
+            "enum": [
+              "PLAN",
+              "PIPELINE",
+              "ESTIMATE",
+              "SYNTAX"
+            ]
+          },
+          "sql": {
+            "description": "One SELECT or WITH … SELECT statement",
+            "maxLength": 100000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "sql"
+        ],
+        "type": "object"
+      },
+      "name": "clickhouse_explain",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "TABLE",
+      "risk": {
+        "egress": "NONE",
+        "privateData": false,
+        "untrustedContent": true
+      },
+      "title": "Explain a query"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Lists the active reads submitted by this client on this connection, with cancellation handles and elapsed time.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "clickhouse_running_queries",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "TABLE",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Running queries"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Insert rows, or update or delete rows matching every equality in where. A person approves the exact statement.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "operation": {
+            "enum": [
+              "insert",
+              "update",
+              "delete"
+            ]
+          },
+          "rows": {
+            "items": {
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "integer",
+                  "number",
+                  "boolean",
+                  "null"
+                ]
+              },
+              "maxProperties": 64,
+              "minProperties": 1,
+              "propertyNames": {
+                "pattern": "^[A-Za-z_][A-Za-z_0-9]{0,127}$"
+              },
+              "type": "object"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array"
+          },
+          "set": {
+            "additionalProperties": {
+              "type": [
+                "string",
+                "integer",
+                "number",
+                "boolean",
+                "null"
+              ]
+            },
+            "maxProperties": 64,
+            "minProperties": 1,
+            "propertyNames": {
+              "pattern": "^[A-Za-z_][A-Za-z_0-9]{0,127}$"
+            },
+            "type": "object"
+          },
+          "table": {
+            "pattern": "^[A-Za-z_][A-Za-z_0-9]{0,127}$",
+            "type": "string"
+          },
+          "where": {
+            "additionalProperties": {
+              "type": [
+                "string",
+                "integer",
+                "number",
+                "boolean",
+                "null"
+              ]
+            },
+            "maxProperties": 64,
+            "minProperties": 1,
+            "propertyNames": {
+              "pattern": "^[A-Za-z_][A-Za-z_0-9]{0,127}$"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "connection",
+          "operation",
+          "table"
+        ],
+        "type": "object",
+        "x-requires-human-approval": true
+      },
+      "name": "clickhouse_execute",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": false
+      },
+      "title": "Change table rows"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Cancels one active read submitted by this client and connection. A person approves the handle.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "handle": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "handle"
+        ],
+        "type": "object",
+        "x-requires-human-approval": true
+      },
+      "name": "clickhouse_cancel_query",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": false
+      },
+      "title": "Cancel an active query"
+    }
+  ]
+}

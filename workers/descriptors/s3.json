@@ -1,0 +1,1412 @@
+{
+  "capabilities": [
+    "prepare",
+    "describe",
+    "health",
+    "suggest",
+    "masked"
+  ],
+  "configSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "allOf": [
+      {
+        "else": {
+          "properties": {
+            "credentials": {
+              "additionalProperties": false,
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "source": {
+                        "const": "accessKey"
+                      }
+                    },
+                    "required": [
+                      "source"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "accessKeyId": {
+                        "pattern": "^AKIA[A-Z0-9]{16}$",
+                        "title": "Access key ID",
+                        "type": "string",
+                        "x-not-secret": true
+                      },
+                      "secretAccessKey": {
+                        "format": "password",
+                        "title": "Secret access key",
+                        "type": "string",
+                        "writeOnly": true,
+                        "x-gateway-secret": "value"
+                      }
+                    },
+                    "required": [
+                      "accessKeyId",
+                      "secretAccessKey"
+                    ]
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "source": {
+                        "const": "profile"
+                      }
+                    },
+                    "required": [
+                      "source"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "profile": {
+                        "description": "A profile of ~/.aws/config or ~/.aws/credentials on this computer.",
+                        "maxLength": 128,
+                        "pattern": "\\S",
+                        "title": "Profile",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ]
+                  }
+                }
+              ],
+              "patternProperties": {
+                "^(accessKeyId|secretAccessKey|profile)$": {}
+              },
+              "properties": {
+                "externalId": {
+                  "description": "Not a secret. Add it to the role's trust policy as sts:ExternalId",
+                  "pattern": "^[\\w+=,.@:/-]{2,1224}$",
+                  "title": "External ID",
+                  "type": "string",
+                  "x-generated": "gw-ext-\u003c12 hex\u003e"
+                },
+                "roleArn": {
+                  "description": "With a role, GateRook limits each call to what it needs, enforced by AWS; empty: the credentials' own permissions apply.",
+                  "examples": [
+                    "arn:aws:iam::412398765012:role/gw-s3"
+                  ],
+                  "pattern": "^arn:aws(-cn|-us-gov)?:iam::\\d{12}:role/[\\w+=,.@/-]{1,512}$",
+                  "title": "Role to assume",
+                  "type": "string"
+                },
+                "sessionPolicy": {
+                  "default": "generated",
+                  "enum": [
+                    "generated",
+                    "none"
+                  ],
+                  "title": "Session policy",
+                  "x-enumTitles": [
+                    "Each call's own permissions, enforced by AWS (recommended)",
+                    "The role's permissions as they are"
+                  ],
+                  "x-forbidden-env-values": {
+                    "prod": [
+                      "none"
+                    ]
+                  }
+                },
+                "sessionSeconds": {
+                  "default": 900,
+                  "description": "How long a role session lasts, 900 to 3,600 seconds.",
+                  "maximum": 3600,
+                  "minimum": 900,
+                  "title": "Session length",
+                  "type": "integer",
+                  "x-unit": "s"
+                },
+                "source": {
+                  "default": "accessKey",
+                  "enum": [
+                    "accessKey",
+                    "profile"
+                  ],
+                  "title": "Credentials source",
+                  "x-enumTitles": [
+                    "Access key",
+                    "AWS profile on this computer"
+                  ]
+                }
+              },
+              "required": [
+                "source"
+              ],
+              "title": "Credentials",
+              "type": "object"
+            },
+            "region": {
+              "description": "The AWS region of the buckets.",
+              "examples": [
+                "eu-central-1"
+              ],
+              "pattern": "^[a-z]{2}(-[a-z]+)+-\\d+$",
+              "title": "Region",
+              "type": "string",
+              "x-suggest": true
+            }
+          },
+          "required": [
+            "region",
+            "credentials"
+          ]
+        },
+        "if": {
+          "properties": {
+            "endpoint": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "endpoint"
+          ]
+        },
+        "then": {
+          "properties": {
+            "credentials": {
+              "additionalProperties": false,
+              "patternProperties": {
+                "^source$": {
+                  "const": "accessKey"
+                }
+              },
+              "properties": {
+                "accessKeyId": {
+                  "pattern": "^[A-Za-z0-9._+-]{3,128}$",
+                  "title": "Access key ID",
+                  "type": "string",
+                  "x-not-secret": true
+                },
+                "secretAccessKey": {
+                  "format": "password",
+                  "title": "Secret access key",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                }
+              },
+              "required": [
+                "accessKeyId",
+                "secretAccessKey"
+              ],
+              "title": "Credentials",
+              "type": "object"
+            },
+            "pathStyle": {
+              "default": true,
+              "description": "Requests go to the endpoint with the bucket in the path. Off: the bucket leads the host name, as some providers require.",
+              "title": "Path-style addressing",
+              "type": "boolean"
+            },
+            "region": {
+              "description": "The region the provider names for this endpoint: auto for Cloudflare R2, us-east-1 when it names none.",
+              "examples": [
+                "auto"
+              ],
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "title": "Region",
+              "type": "string"
+            }
+          },
+          "required": [
+            "region",
+            "credentials"
+          ]
+        }
+      }
+    ],
+    "patternProperties": {
+      "^(region|pathStyle|credentials)$": {}
+    },
+    "properties": {
+      "buckets": {
+        "description": "The buckets agents may use; * matches any characters, such as acme-reports-*. Empty: every bucket the credentials list, on Amazon S3 only buckets of the credentials' own account.",
+        "items": {
+          "pattern": "^[A-Za-z0-9._*-]{1,222}$",
+          "type": "string"
+        },
+        "maxItems": 50,
+        "title": "Buckets",
+        "type": "array",
+        "uniqueItems": true
+      },
+      "endpoint": {
+        "description": "Empty for Amazon S3. For other S3-compatible storage, its endpoint URL, such as https://s3.us-west-002.backblazeb2.com or http://minio.internal:9000.",
+        "examples": [
+          "https://\u003caccount-id\u003e.r2.cloudflarestorage.com"
+        ],
+        "maxLength": 2048,
+        "pattern": "^(https?://\\S+)?$",
+        "title": "Endpoint",
+        "type": "string",
+        "x-person-only": true
+      }
+    },
+    "required": [
+      "region",
+      "credentials"
+    ],
+    "title": "S3 object storage",
+    "type": "object",
+    "x-card": {
+      "description": "Buckets and objects on Amazon S3, Cloudflare R2, MinIO and other S3-compatible storage. Writes wait for approval."
+    }
+  },
+  "description": "Buckets and their settings, objects, versions, tags and text reads on Amazon S3 and S3-compatible storage. Writes, tag changes and deletes wait for approval.",
+  "group": "Cloud",
+  "icon": "archive",
+  "id": "s3",
+  "maxConcurrency": 4,
+  "name": "S3 object storage",
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Buckets agents may use on this connection, with their creation dates. Pages with nextCursor.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "nextCursor of the previous answer; leave it out for the first page.",
+            "maxLength": 8192,
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Most buckets to return.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "prefix": {
+            "description": "Only buckets whose names start with this.",
+            "maxLength": 222,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "s3_list_buckets",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List S3 buckets"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Region, versioning, default encryption, lifecycle and CORS rules, object lock and public access block of one bucket, or the sections you name. A setting the bucket doesn't have, the provider doesn't implement or the credentials may not read is reported in its section. Never reads bucket policies or ACLs.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "bucket": {
+            "description": "The bucket, such as acme-reports.",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{1,220}[A-Za-z0-9]$",
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "sections": {
+            "description": "The settings to read: location (region), versioning, encryption (default encryption), lifecycle (rules), cors (rules), objectLock (configuration), publicAccessBlock. Default: all of them.",
+            "items": {
+              "enum": [
+                "location",
+                "versioning",
+                "encryption",
+                "lifecycle",
+                "cors",
+                "objectLock",
+                "publicAccessBlock"
+              ],
+              "type": "string"
+            },
+            "maxItems": 7,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "connection",
+          "bucket"
+        ],
+        "type": "object"
+      },
+      "name": "s3_get_bucket",
+      "nature": "READ",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "bucket": {
+            "type": "string"
+          },
+          "cors": {
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "ruleCount": {
+                "type": "integer"
+              },
+              "rules": {
+                "items": {
+                  "properties": {
+                    "allowedHeaders": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "allowedMethods": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "allowedOrigins": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "exposeHeaders": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "maxAgeSeconds": {
+                      "type": [
+                        "integer",
+                        "string"
+                      ]
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "state": {
+                "enum": [
+                  "read",
+                  "absent",
+                  "not readable",
+                  "not supported"
+                ]
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          "encryption": {
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "ruleCount": {
+                "type": "integer"
+              },
+              "rules": {
+                "items": {
+                  "properties": {
+                    "applyServerSideEncryptionByDefault": {
+                      "properties": {
+                        "kmsMasterKeyId": {
+                          "type": "string"
+                        },
+                        "sseAlgorithm": {
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "bucketKeyEnabled": {
+                      "type": "boolean"
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "state": {
+                "enum": [
+                  "read",
+                  "absent",
+                  "not readable",
+                  "not supported"
+                ]
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          "lifecycle": {
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "ruleCount": {
+                "type": "integer"
+              },
+              "rules": {
+                "description": "S3's rules with its element names in lower camel case: id, status, filter, expiration, transitions, noncurrentVersionExpiration, noncurrentVersionTransitions, abortIncompleteMultipartUpload.",
+                "items": {
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "state": {
+                "enum": [
+                  "read",
+                  "absent",
+                  "not readable",
+                  "not supported"
+                ]
+              },
+              "transitionDefaultMinimumObjectSize": {
+                "type": "string"
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          "location": {
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "region": {
+                "type": "string"
+              },
+              "state": {
+                "enum": [
+                  "read",
+                  "absent",
+                  "not readable",
+                  "not supported"
+                ]
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "objectLock": {
+            "properties": {
+              "defaultRetention": {
+                "description": "mode (GOVERNANCE or COMPLIANCE) and days or years.",
+                "type": "object"
+              },
+              "message": {
+                "type": "string"
+              },
+              "objectLockEnabled": {
+                "type": "string"
+              },
+              "state": {
+                "enum": [
+                  "read",
+                  "absent",
+                  "not readable",
+                  "not supported"
+                ]
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          "publicAccessBlock": {
+            "properties": {
+              "blockPublicAcls": {
+                "type": "boolean"
+              },
+              "blockPublicPolicy": {
+                "type": "boolean"
+              },
+              "ignorePublicAcls": {
+                "type": "boolean"
+              },
+              "message": {
+                "type": "string"
+              },
+              "restrictPublicBuckets": {
+                "type": "boolean"
+              },
+              "state": {
+                "enum": [
+                  "read",
+                  "absent",
+                  "not readable",
+                  "not supported"
+                ]
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          "versioning": {
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "mfaDelete": {
+                "type": "string"
+              },
+              "state": {
+                "enum": [
+                  "read",
+                  "absent",
+                  "not readable",
+                  "not supported"
+                ]
+              },
+              "status": {
+                "description": "Enabled, Suspended, or Unversioned when versioning was never turned on.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "bucket"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Read a bucket's settings"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Keys, sizes and modification times under a prefix. With the default delimiter / deeper keys are grouped into prefixes, like folders; an empty delimiter lists every key. Pages with nextCursor.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "bucket": {
+            "description": "The bucket, such as acme-reports.",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{1,220}[A-Za-z0-9]$",
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "nextCursor of the previous answer; leave it out for the first page.",
+            "maxLength": 8192,
+            "type": "string"
+          },
+          "delimiter": {
+            "default": "/",
+            "description": "Groups keys that continue past it after the prefix into commonPrefixes. Default /; an empty string lists every key under the prefix.",
+            "maxLength": 16,
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Most keys and prefixes to return; the endpoint caps it.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "prefix": {
+            "description": "Only keys that start with this, such as reports/2026/.",
+            "maxLength": 1024,
+            "type": "string"
+          },
+          "startAfter": {
+            "description": "List keys after this one, in S3's order.",
+            "maxLength": 1024,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "bucket"
+        ],
+        "type": "object"
+      },
+      "name": "s3_list_objects",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List objects in a bucket"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Versions and delete markers of the keys under a prefix, newest first for each key: version id, whether it is the latest, size, modification time, ETag and storage class. Pages with nextCursor.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "bucket": {
+            "description": "The bucket, such as acme-reports.",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{1,220}[A-Za-z0-9]$",
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "nextCursor of the previous answer; leave it out for the first page.",
+            "maxLength": 8192,
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Most versions and delete markers to return; the endpoint caps it.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "prefix": {
+            "description": "Only keys that start with this, such as reports/2026/; a whole key lists that object's versions (and those of longer keys that start with it).",
+            "maxLength": 1024,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "bucket"
+        ],
+        "type": "object"
+      },
+      "name": "s3_list_object_versions",
+      "nature": "READ",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "bucket": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer"
+          },
+          "nextCursor": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "versions": {
+            "description": "In S3's order: by key, the newest version or delete marker of each key first.",
+            "items": {
+              "properties": {
+                "deleteMarker": {
+                  "type": "boolean"
+                },
+                "etag": {
+                  "type": "string"
+                },
+                "isLatest": {
+                  "type": "boolean"
+                },
+                "key": {
+                  "type": "string"
+                },
+                "lastModified": {
+                  "type": "string"
+                },
+                "size": {
+                  "type": "integer"
+                },
+                "storageClass": {
+                  "type": "string"
+                },
+                "versionId": {
+                  "description": "null for an object written before versioning was turned on.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key",
+                "isLatest",
+                "deleteMarker"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "bucket",
+          "prefix",
+          "versions",
+          "count"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List object versions"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Size, content type, ETag, version, storage class, encryption and user metadata of one object, without its content.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "bucket": {
+            "description": "The bucket, such as acme-reports.",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{1,220}[A-Za-z0-9]$",
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "key": {
+            "description": "The object's key, such as reports/2026-q3.csv.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "versionId": {
+            "description": "A version of the object. Default: the current one.",
+            "maxLength": 1024,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "bucket",
+          "key"
+        ],
+        "type": "object"
+      },
+      "name": "s3_head_object",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Read an object's metadata"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "The tag set of one object, or of one version of it. Values of tags named like secrets are masked.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "bucket": {
+            "description": "The bucket, such as acme-reports.",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{1,220}[A-Za-z0-9]$",
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "key": {
+            "description": "The object's key, such as reports/2026-q3.csv.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "versionId": {
+            "description": "A version of the object. Default: the current one.",
+            "maxLength": 1024,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "bucket",
+          "key"
+        ],
+        "type": "object"
+      },
+      "name": "s3_get_object_tags",
+      "nature": "READ",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "bucket": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer"
+          },
+          "key": {
+            "type": "string"
+          },
+          "maskedTags": {
+            "type": "integer"
+          },
+          "tags": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Tag names and values; the values of names that say they hold a secret are ‹masked›.",
+            "type": "object"
+          },
+          "versionId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "bucket",
+          "key",
+          "tags",
+          "count"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Read an object's tags"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Up to maxBytes of one text object (JSON, CSV, logs, configuration) from offset, within the endpoint's response size. Use format base64 for one complete bounded binary object.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "bucket": {
+            "description": "The bucket, such as acme-reports.",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{1,220}[A-Za-z0-9]$",
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "format": {
+            "default": "text",
+            "description": "Base64 returns one complete object with a known size within the response limit.",
+            "enum": [
+              "text",
+              "base64"
+            ]
+          },
+          "key": {
+            "description": "The object's key, such as reports/2026-q3.csv.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxBytes": {
+            "default": 65536,
+            "description": "Bytes to read at most, lowered to the endpoint's response size.",
+            "maximum": 262144,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "description": "The first byte to read; continue with nextOffset.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "versionId": {
+            "description": "A version of the object. Default: the current one.",
+            "maxLength": 1024,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "bucket",
+          "key"
+        ],
+        "type": "object"
+      },
+      "name": "s3_read_object",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Read an object"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Creates or replaces one object with text or base64-encoded bytes. You approve the exact request.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "else": {
+          "required": [
+            "content"
+          ]
+        },
+        "if": {
+          "required": [
+            "base64"
+          ]
+        },
+        "properties": {
+          "base64": {
+            "description": "Raw object bytes encoded as canonical base64. The request limit applies to decoded bytes.",
+            "maxLength": 6990508,
+            "type": "string"
+          },
+          "bucket": {
+            "description": "The bucket, such as acme-reports.",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{1,220}[A-Za-z0-9]$",
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "content": {
+            "description": "The object's text, sent as UTF-8; at most the endpoint's request size.",
+            "maxLength": 1048576,
+            "type": "string"
+          },
+          "contentType": {
+            "default": "text/plain; charset=utf-8",
+            "description": "A text media type, such as text/csv or application/json.",
+            "maxLength": 255,
+            "type": "string"
+          },
+          "ifMatch": {
+            "description": "Replace the object only while its ETag is this one (from s3_head_object).",
+            "maxLength": 1024,
+            "type": "string"
+          },
+          "key": {
+            "description": "The object's key, such as reports/2026-q3.csv.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "metadata": {
+            "additionalProperties": {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            "description": "User metadata, sent as x-amz-meta-\u003cname\u003e headers: lower-case names, printable ASCII values.",
+            "maxProperties": 20,
+            "type": "object"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "overwrite": {
+            "default": true,
+            "description": "false: only create the object; nothing changes when the key already holds one.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "connection",
+          "bucket",
+          "key"
+        ],
+        "then": {
+          "not": {
+            "required": [
+              "content"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "s3_put_object",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Write an object (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Replaces the whole tag set of one object, or of one version of it, with up to 10 tags; {} removes every tag. You approve the exact request.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "bucket": {
+            "description": "The bucket, such as acme-reports.",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{1,220}[A-Za-z0-9]$",
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "key": {
+            "description": "The object's key, such as reports/2026-q3.csv.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "tags": {
+            "additionalProperties": {
+              "maxLength": 256,
+              "type": "string"
+            },
+            "description": "The whole new tag set, such as {\"env\": \"test\", \"run\": \"42\"}: it replaces every tag the object has, and {} removes them all. Names of up to 128 and values of up to 256 letters, digits, spaces and + - = . _ : / @; names don't start with aws:.",
+            "maxProperties": 10,
+            "propertyNames": {
+              "maxLength": 128,
+              "minLength": 1
+            },
+            "type": "object"
+          },
+          "versionId": {
+            "description": "Tag this version. Default: the current one.",
+            "maxLength": 1024,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "bucket",
+          "key",
+          "tags"
+        ],
+        "type": "object"
+      },
+      "name": "s3_put_object_tags",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Replace an object's tags (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Copies one object to a key of a bucket of this connection, replacing what is there. You approve the exact request.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "bucket": {
+            "description": "The bucket to copy to.",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{1,220}[A-Za-z0-9]$",
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "contentType": {
+            "description": "A new content type. With it or metadata the copy gets them instead of the source's.",
+            "maxLength": 255,
+            "type": "string"
+          },
+          "key": {
+            "description": "The key to copy to; an object there is replaced.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "metadata": {
+            "additionalProperties": {
+              "maxLength": 1024,
+              "type": "string"
+            },
+            "description": "New user metadata instead of the source's: lower-case names, printable ASCII values.",
+            "maxProperties": 20,
+            "type": "object"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "sourceBucket": {
+            "description": "The bucket of the object to copy.",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{1,220}[A-Za-z0-9]$",
+            "type": "string"
+          },
+          "sourceKey": {
+            "description": "The key of the object to copy.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "sourceVersionId": {
+            "description": "A version of the source. Default: the current one.",
+            "maxLength": 1024,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "sourceBucket",
+          "sourceKey",
+          "bucket",
+          "key"
+        ],
+        "type": "object"
+      },
+      "name": "s3_copy_object",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Copy an object (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Deletes one object, or one version of it. You approve the exact request.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "bucket": {
+            "description": "The bucket, such as acme-reports.",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{1,220}[A-Za-z0-9]$",
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "key": {
+            "description": "The object's key.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "versionId": {
+            "description": "Delete this version permanently. Without it, a versioned bucket keeps earlier versions.",
+            "maxLength": 1024,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "bucket",
+          "key"
+        ],
+        "type": "object"
+      },
+      "name": "s3_delete_object",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Delete an object (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Deletes up to 100 objects of one bucket in one request and reports for each key whether it was deleted or failed. To delete one version, use s3_delete_object. You approve the exact request.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "bucket": {
+            "description": "The bucket, such as acme-test-artifacts.",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{1,220}[A-Za-z0-9]$",
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "keys": {
+            "description": "The keys of the objects to delete, 1 to 100. A versioned bucket keeps their versions behind delete markers; to delete one version, use s3_delete_object.",
+            "items": {
+              "maxLength": 1024,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "bucket",
+          "keys"
+        ],
+        "type": "object"
+      },
+      "name": "s3_delete_objects",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Delete several objects (needs approval)"
+    }
+  ]
+}

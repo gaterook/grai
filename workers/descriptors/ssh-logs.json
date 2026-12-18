@@ -1,0 +1,1073 @@
+{
+  "capabilities": [
+    "browseFiles",
+    "health",
+    "suggest",
+    "masked"
+  ],
+  "configSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "connection": {
+        "additionalProperties": false,
+        "description": "The core connects from this machine, so your VPN and hosts file apply.",
+        "properties": {
+          "host": {
+            "description": "The server's host name or IP address, not a ~/.ssh/config alias.",
+            "maxLength": 253,
+            "title": "Host",
+            "type": "string"
+          },
+          "port": {
+            "default": 22,
+            "maximum": 65535,
+            "minimum": 1,
+            "title": "Port",
+            "type": "integer"
+          },
+          "username": {
+            "description": "A dedicated account with read access to the selected logs.",
+            "pattern": "^[a-z_][a-z0-9_.-]{0,31}$",
+            "title": "User",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host",
+          "username"
+        ],
+        "title": "Connection",
+        "type": "object"
+      },
+      "credentials": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "password"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "password": {
+                  "format": "password",
+                  "title": "Password",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                }
+              },
+              "required": [
+                "password"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "privateKeyFile"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "passphrase": {
+                  "format": "password",
+                  "title": "Key passphrase",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                },
+                "privateKeyPath": {
+                  "description": "An absolute path on this computer or ~/…; OpenSSH or PEM. The file is read locally and is never uploaded.",
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "title": "Private key file",
+                  "type": "string",
+                  "x-file-picker": "ssh-private-key"
+                }
+              },
+              "required": [
+                "privateKeyPath"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "privateKey"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "passphrase": {
+                  "format": "password",
+                  "title": "Key passphrase",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                },
+                "privateKey": {
+                  "description": "OpenSSH or PEM (PKCS#1, PKCS#8): ed25519, ECDSA or RSA ≥ 2048. Stored encrypted by GateRook.",
+                  "maxLength": 20000,
+                  "title": "Private key",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "pem",
+                  "x-widget": "textarea"
+                }
+              },
+              "required": [
+                "privateKey"
+              ]
+            }
+          }
+        ],
+        "properties": {
+          "method": {
+            "default": "password",
+            "enum": [
+              "password",
+              "privateKeyFile",
+              "privateKey"
+            ],
+            "title": "Authentication",
+            "x-enumTitles": [
+              "Password",
+              "Private key file",
+              "Private key"
+            ]
+          },
+          "passphrase": true,
+          "password": true,
+          "privateKey": true,
+          "privateKeyPath": true
+        },
+        "required": [
+          "method"
+        ],
+        "title": "Credentials",
+        "type": "object"
+      },
+      "hostKeys": {
+        "additionalProperties": false,
+        "properties": {
+          "knownHosts": {
+            "description": "Optional known_hosts lines, hashed lines too.",
+            "maxLength": 64000,
+            "title": "Known hosts",
+            "type": "string",
+            "x-person-only": true,
+            "x-widget": "textarea"
+          },
+          "pinned": {
+            "description": "Filled by Test connection after you confirm the fingerprint.",
+            "items": {
+              "maxLength": 16000,
+              "type": "string"
+            },
+            "maxItems": 8,
+            "title": "Trusted host keys",
+            "type": "array",
+            "x-person-only": true
+          }
+        },
+        "title": "Host key",
+        "type": "object",
+        "x-collapsed": true,
+        "x-gateway-hostkey": true
+      },
+      "logs": {
+        "additionalProperties": false,
+        "description": "Parse text logs and JSON Lines for time and level filters. Each physical line is one record; timestamps without an offset use the configured time zone.",
+        "properties": {
+          "allowedFiles": {
+            "description": "Exact file paths relative to the selected folder. New or rotated names are not allowed automatically.",
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 500,
+            "title": "Allowed log files",
+            "type": "array",
+            "uniqueItems": true
+          },
+          "format": {
+            "default": "auto",
+            "description": "Auto detects JSON objects per line and otherwise reads plain text.",
+            "enum": [
+              "auto",
+              "text",
+              "jsonl"
+            ],
+            "title": "Format",
+            "type": "string",
+            "x-enumTitles": [
+              "Detect text or JSON Lines",
+              "Text",
+              "JSON Lines"
+            ]
+          },
+          "levelField": {
+            "description": "Optional exact field name, dotted path or JSON Pointer. Empty detects level, severity or log.level.",
+            "maxLength": 256,
+            "title": "JSON level field",
+            "type": "string"
+          },
+          "root": {
+            "description": "Choose an absolute folder on the SSH server. Symbolic links are not followed.",
+            "maxLength": 4096,
+            "title": "Remote log folder",
+            "type": "string"
+          },
+          "timestampField": {
+            "description": "Optional exact field name, dotted path or JSON Pointer, such as @timestamp, event.time or /event/time. Empty detects @timestamp, timestamp, time or ts.",
+            "maxLength": 256,
+            "title": "JSON timestamp field",
+            "type": "string"
+          },
+          "timestampPattern": {
+            "description": "Optional Java date-time pattern for the text prefix or JSON timestamp, for example uuuu-MM-dd HH:mm:ss,SSS. Empty recognizes ISO timestamps and common year-month-day text dates. Include the year; dates without a year are not inferred.",
+            "maxLength": 256,
+            "title": "Timestamp pattern",
+            "type": "string"
+          },
+          "timestampUnit": {
+            "default": "milliseconds",
+            "description": "Unit of numeric timestamps in JSON Lines. Text date strings are parsed independently.",
+            "enum": [
+              "milliseconds",
+              "seconds"
+            ],
+            "title": "Numeric timestamp unit",
+            "type": "string",
+            "x-enumTitles": [
+              "Unix milliseconds",
+              "Unix seconds"
+            ]
+          },
+          "timezone": {
+            "default": "UTC",
+            "description": "Used only when a timestamp has no UTC offset. Use an IANA zone such as Europe/Madrid or UTC. Ambiguous daylight-saving times are reported as unparsed.",
+            "maxLength": 100,
+            "title": "Time zone",
+            "type": "string"
+          }
+        },
+        "title": "Log format",
+        "type": "object",
+        "x-collapsed": true
+      }
+    },
+    "required": [
+      "connection",
+      "credentials"
+    ],
+    "type": "object",
+    "x-card": {
+      "description": "Read and search selected log files over SSH with bounded server-side commands."
+    },
+    "x-file-selection": {
+      "path": "/logs/allowedFiles",
+      "required": true,
+      "rootPath": "/logs/root"
+    }
+  },
+  "description": "Read and search selected log files over SSH with bounded server-side commands.",
+  "group": "Logs",
+  "icon": "file-text",
+  "id": "ssh-logs",
+  "maxConcurrency": 16,
+  "name": "SSH log files",
+  "policySchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "allowExec": {
+        "default": true,
+        "description": "On: every ssh_exec command, container action (ssh_docker_action) and file write (ssh_write_file) waits for approval. Off: only runbooks change the host; Docker and file reads stay available. Not inherited between environments.",
+        "title": "Allow any shell command (ssh_exec)",
+        "type": "boolean",
+        "x-confirm": "danger",
+        "x-inherit": false,
+        "x-stricter": "and"
+      },
+      "allowedCredentialMethods": {
+        "default": [
+          "vaultSshCa",
+          "privateKey",
+          "password"
+        ],
+        "items": {
+          "enum": [
+            "vaultSshCa",
+            "privateKey",
+            "password"
+          ]
+        },
+        "title": "Sign-in methods",
+        "type": "array",
+        "uniqueItems": true,
+        "x-empty": "none",
+        "x-env-default": {
+          "prod": [
+            "vaultSshCa",
+            "privateKey"
+          ]
+        },
+        "x-stricter": "intersect"
+      },
+      "commandTimeoutSeconds": {
+        "default": 30,
+        "maximum": 600,
+        "minimum": 1,
+        "title": "Command timeout",
+        "type": "integer",
+        "x-stricter": "min",
+        "x-unit": "s"
+      },
+      "maxConcurrentCalls": {
+        "default": 4,
+        "maximum": 16,
+        "minimum": 1,
+        "title": "Parallel calls per connection",
+        "type": "integer",
+        "x-env-default": {
+          "prod": 2
+        },
+        "x-stricter": "min"
+      },
+      "maxOutputKb": {
+        "default": 256,
+        "maximum": 4096,
+        "minimum": 1,
+        "title": "Max output",
+        "type": "integer",
+        "x-stricter": "min",
+        "x-unit": "KB"
+      },
+      "maxStderrKb": {
+        "default": 64,
+        "maximum": 1024,
+        "minimum": 1,
+        "title": "Max stderr",
+        "type": "integer",
+        "x-stricter": "min",
+        "x-unit": "KB"
+      },
+      "runbookApproval": {
+        "const": true,
+        "default": true,
+        "description": "Always on: a runbook not marked read only and every ssh_exec, ssh_docker_action and ssh_write_file call wait for a person.",
+        "readOnly": true,
+        "title": "Runbooks that change state wait for approval",
+        "type": "boolean"
+      }
+    },
+    "title": "SSH",
+    "type": "object",
+    "x-policy-section": "ssh"
+  },
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "List explicitly selected log files and their sizes. Optionally filter root-relative file names by literal text or a safe regular expression with query, matchMode and caseSensitive. Use returned file names with ssh_logs_read or ssh_logs_search.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "caseSensitive": {
+            "default": true,
+            "description": "Whether file-name matching is case-sensitive.",
+            "type": "boolean"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "matchMode": {
+            "default": "literal",
+            "description": "Literal substring or RE2 regex. Use anchors for an exact name or path. Regex supports alternation, groups and character classes; backreferences and look-around are not supported.",
+            "enum": [
+              "literal",
+              "regex"
+            ],
+            "type": "string"
+          },
+          "query": {
+            "description": "Literal substring or RE2 regular expression to find within an allowed root-relative file name, including its subfolders. Empty or omitted lists all allowed files. Matches file names, not log contents.",
+            "maxLength": 1024,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "ssh_logs_list",
+      "nature": "READ",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "files": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "file": {
+                  "type": "string"
+                },
+                "size": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "file",
+                "size"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "root": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "root",
+          "files",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List allowed log files"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Read complete UTF-8 lines from a selected log file. Set tail for the latest N lines, or startLine/endLine for a line range. Scanning, output and deadline limits return an explicit continuation cursor.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "Opaque nextCursor from the preceding response. Repeat the same connection, file(s), line range, filters, tail and limits. Relative time bounds stay anchored to the first call. Rotation, truncation or detected changes to the scanned snapshot invalidate the cursor; appends beyond the snapshot do not extend it.",
+            "maxLength": 8192,
+            "minLength": 1,
+            "type": "string"
+          },
+          "endLine": {
+            "description": "Last physical line to inspect, inclusive and not before startLine. Omit to read onward from startLine. maxLines still limits the matching records returned per page.",
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "file": {
+            "description": "An exact root-relative name from ssh_logs_list. Only explicitly allowed files can be read.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "from": {
+            "description": "Inclusive event timestamp, not file modification time: ISO-8601 with offset (2026-10-28T10:00:00+01:00), -15m, -1h, or now-2d. If supplied without to, to is now.",
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          },
+          "levels": {
+            "description": "Optional levels, for example [\"ERROR\",\"WARN\"]. Common aliases are normalized. Records with no recognized level do not match an explicit level filter.",
+            "items": {
+              "maxLength": 32,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 12,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "maxLines": {
+            "default": 200,
+            "description": "Maximum matching physical lines in this page, further bounded by policy and response size.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "description": "Legacy single-file forward byte offset. Prefer nextCursor for continuation with snapshot checks. A nonzero offset cannot be combined with tail, cursor or a line range.",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scanBytes": {
+            "default": 67108864,
+            "description": "Advanced optional source-work limit, independent of response size and SSH transfer volume. Omit for normal queries: GateRook chooses server-side commands and scans up to 64 MiB per call. Do not set 1 MiB merely to request a small answer; use maxLines. A capped scan returns scanComplete=false and nextCursor.",
+            "maximum": 67108864,
+            "minimum": 1048576,
+            "type": "integer"
+          },
+          "startLine": {
+            "description": "First physical line to inspect, numbered from 1 and inclusive. Defaults to 1 when only endLine is supplied. Cannot be combined with tail or a nonzero byte offset.",
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "tail": {
+            "default": false,
+            "description": "Read backwards to collect the last maxLines matching records. Continue towards older records with nextCursor. This is a snapshot, not a live subscription.",
+            "type": "boolean"
+          },
+          "to": {
+            "description": "Exclusive event timestamp in ISO-8601 or relative form. With only to, from is the maximum allowed range before to. Omit both to disable time filtering. Lines with missing/invalid timestamps are excluded when filtering by time. Diagnostic counts may be unknown when server-side filtering is used.",
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "file"
+        ],
+        "type": "object"
+      },
+      "name": "ssh_logs_read",
+      "nature": "READ",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "anchor": {
+            "description": "UTC instant used for relative time arguments; fixed across cursor pages.",
+            "type": "string"
+          },
+          "bytesRead": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "diagnosticCountsComplete": {
+            "description": "False when server-side filtering omits records from diagnostic accounting; skippedLines and unparsedLines are then null, never evidence of zero excluded records.",
+            "type": "boolean"
+          },
+          "entries": {
+            "description": "Matching complete physical lines in file order and ascending byte order within this page. Pages of a tail scan move towards older file positions. This is not a global timestamp sort.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "endOffset": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "file": {
+                  "type": "string"
+                },
+                "level": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "offset": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "timestamp": {
+                  "description": "Parsed event time in UTC, or null when it cannot be parsed.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "file",
+                "offset",
+                "endOffset",
+                "timestamp",
+                "level",
+                "text"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "file": {
+            "description": "The single selected file, or empty when multiple files are scanned. Each entry carries its own file.",
+            "type": "string"
+          },
+          "files": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "lines": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "maxLines": {
+            "description": "Effective page line limit after applying the environment policy.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "nextCursor": {
+            "description": "Repeat the same request with this cursor to continue. Null when no unread positions remain.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nextOffset": {
+            "description": "Legacy byte position. Use nextCursor to continue multi-file or reverse scans with snapshot validation.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offset": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "partialLine": {
+            "description": "False: only complete physical lines up to 256 KiB can be returned. See diagnosticCountsComplete and skippedLines for accounting coverage.",
+            "type": "boolean"
+          },
+          "scanComplete": {
+            "description": "Whether this query reached the end of its selected scan direction. False means remaining files or bytes must be examined using nextCursor, even if lines is empty. Check warnings and diagnosticCountsComplete before interpreting an empty result.",
+            "type": "boolean"
+          },
+          "scannedBytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skippedLines": {
+            "description": "Physical lines skipped because they exceed 256 KiB, or null when server-side filtering prevents a complete count.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "tail": {
+            "type": "boolean"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "truncationReason": {
+            "enum": [
+              "line_limit",
+              "output_limit",
+              "scan_limit",
+              "timeout",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unparsedLines": {
+            "description": "Lines excluded by the time filter because their timestamp cannot be parsed, or null when server-side filtering prevents a complete count. Zero without a time filter when diagnosticCountsComplete is true.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "offset",
+          "nextOffset",
+          "bytesRead",
+          "file",
+          "tail",
+          "truncated",
+          "partialLine",
+          "lines",
+          "files",
+          "entries",
+          "nextCursor",
+          "scannedBytes",
+          "scanComplete",
+          "truncationReason",
+          "warnings",
+          "skippedLines",
+          "unparsedLines",
+          "anchor",
+          "maxLines",
+          "diagnosticCountsComplete"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Read a log file"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Search selected text or JSONL logs by literal text or a safe regular expression, time range and level. GateRook selects server-side grep/head/tail commands, including for tail and level filters. Omit scanBytes for normal searches; use maxLines to bound the answer. Follow nextCursor with the same filters until scanComplete.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "not": {
+          "required": [
+            "file",
+            "files"
+          ]
+        },
+        "properties": {
+          "caseSensitive": {
+            "default": true,
+            "description": "Whether text and regular-expression matching is case-sensitive.",
+            "type": "boolean"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "Opaque nextCursor from the preceding response. Repeat the same connection, file(s), line range, filters, tail and limits. Relative time bounds stay anchored to the first call. Rotation, truncation or detected changes to the scanned snapshot invalidate the cursor; appends beyond the snapshot do not extend it.",
+            "maxLength": 8192,
+            "minLength": 1,
+            "type": "string"
+          },
+          "endLine": {
+            "description": "Last physical line to search, inclusive and not before startLine. Omit to search onward from startLine. maxLines still limits the matching records returned per page.",
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "file": {
+            "description": "Search one explicitly allowed file. Mutually exclusive with files; omit both to search all allowed files.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "files": {
+            "description": "Exact allowed root-relative file names in scan order. No wildcards or unselected files. Omit file and files for the configured allowlist order.",
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 500,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "from": {
+            "description": "Inclusive event timestamp, not file modification time: ISO-8601 with offset (2026-10-28T10:00:00+01:00), -15m, -1h, or now-2d. If supplied without to, to is now.",
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          },
+          "levels": {
+            "description": "Optional levels, for example [\"ERROR\",\"WARN\"]. Common aliases are normalized. Records with no recognized level do not match an explicit level filter.",
+            "items": {
+              "maxLength": 32,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 12,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "matchMode": {
+            "default": "literal",
+            "description": "Literal substring or RE2 regex. Regex supports alternation, groups, character classes and anchors; backreferences and look-around are not supported.",
+            "enum": [
+              "literal",
+              "regex"
+            ],
+            "type": "string"
+          },
+          "maxLines": {
+            "default": 200,
+            "description": "Maximum matching physical lines in this page, further bounded by policy and response size.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "description": "Legacy single-file forward byte offset. Prefer nextCursor for continuation with snapshot checks. A nonzero offset cannot be combined with tail, cursor or a line range.",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "query": {
+            "description": "Text or RE2 regular expression to match against the masked complete line. Empty or omitted matches all records meeting the other filters.",
+            "maxLength": 1024,
+            "type": "string"
+          },
+          "scanBytes": {
+            "default": 67108864,
+            "description": "Advanced optional source-work limit, independent of response size and SSH transfer volume. Omit for normal queries: GateRook chooses server-side commands and scans up to 64 MiB per call. Do not set 1 MiB merely to request a small answer; use maxLines. A capped scan returns scanComplete=false and nextCursor.",
+            "maximum": 67108864,
+            "minimum": 1048576,
+            "type": "integer"
+          },
+          "startLine": {
+            "description": "First physical line to search, numbered from 1 and inclusive. A range requires one selected file. Defaults to 1 when only endLine is supplied. Cannot be combined with tail or a nonzero byte offset.",
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "tail": {
+            "default": false,
+            "description": "Read backwards to collect the last maxLines matching records. Continue towards older records with nextCursor. This is a snapshot, not a live subscription.",
+            "type": "boolean"
+          },
+          "to": {
+            "description": "Exclusive event timestamp in ISO-8601 or relative form. With only to, from is the maximum allowed range before to. Omit both to disable time filtering. Lines with missing/invalid timestamps are excluded when filtering by time. Diagnostic counts may be unknown when server-side filtering is used.",
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "ssh_logs_search",
+      "nature": "READ",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "anchor": {
+            "description": "UTC instant used for relative time arguments; fixed across cursor pages.",
+            "type": "string"
+          },
+          "bytesRead": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "diagnosticCountsComplete": {
+            "description": "False when server-side filtering omits records from diagnostic accounting; skippedLines and unparsedLines are then null, never evidence of zero excluded records.",
+            "type": "boolean"
+          },
+          "entries": {
+            "description": "Matching complete physical lines in file order and ascending byte order within this page. Pages of a tail scan move towards older file positions. This is not a global timestamp sort.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "endOffset": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "file": {
+                  "type": "string"
+                },
+                "level": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "offset": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "timestamp": {
+                  "description": "Parsed event time in UTC, or null when it cannot be parsed.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "file",
+                "offset",
+                "endOffset",
+                "timestamp",
+                "level",
+                "text"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "file": {
+            "description": "The single selected file, or empty when multiple files are scanned. Each entry carries its own file.",
+            "type": "string"
+          },
+          "files": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "lines": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "maxLines": {
+            "description": "Effective page line limit after applying the environment policy.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "nextCursor": {
+            "description": "Repeat the same request with this cursor to continue. Null when no unread positions remain.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nextOffset": {
+            "description": "Legacy byte position. Use nextCursor to continue multi-file or reverse scans with snapshot validation.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offset": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "partialLine": {
+            "description": "False: only complete physical lines up to 256 KiB can be returned. See diagnosticCountsComplete and skippedLines for accounting coverage.",
+            "type": "boolean"
+          },
+          "scanComplete": {
+            "description": "Whether this query reached the end of its selected scan direction. False means remaining files or bytes must be examined using nextCursor, even if lines is empty. Check warnings and diagnosticCountsComplete before interpreting an empty result.",
+            "type": "boolean"
+          },
+          "scannedBytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skippedLines": {
+            "description": "Physical lines skipped because they exceed 256 KiB, or null when server-side filtering prevents a complete count.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "tail": {
+            "type": "boolean"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "truncationReason": {
+            "enum": [
+              "line_limit",
+              "output_limit",
+              "scan_limit",
+              "timeout",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unparsedLines": {
+            "description": "Lines excluded by the time filter because their timestamp cannot be parsed, or null when server-side filtering prevents a complete count. Zero without a time filter when diagnosticCountsComplete is true.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "offset",
+          "nextOffset",
+          "bytesRead",
+          "file",
+          "tail",
+          "truncated",
+          "partialLine",
+          "lines",
+          "files",
+          "entries",
+          "nextCursor",
+          "scannedBytes",
+          "scanComplete",
+          "truncationReason",
+          "warnings",
+          "skippedLines",
+          "unparsedLines",
+          "anchor",
+          "maxLines",
+          "diagnosticCountsComplete"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Search a log file"
+    }
+  ]
+}

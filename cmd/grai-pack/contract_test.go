@@ -111,7 +111,7 @@ func TestNativeRoutingContract(t *testing.T) {
 			pairs++
 		}
 	}
-	selection, e := allCandidates(kinds)
+	selection, e := allNativeTypes(kinds)
 	if e != nil || pairs != 461 {
 		t.Fatal(e, pairs)
 	}
@@ -132,7 +132,69 @@ func TestNativeRoutingContract(t *testing.T) {
 		}
 	}
 	delete(kinds, "sqlite")
-	if _, err := allCandidates(kinds); err == nil {
+	if _, err := allNativeTypes(kinds); err == nil {
 		t.Fatal("accepted incomplete routing")
+	}
+}
+
+func TestNativeDescriptorsAndDefaultRoutes(t *testing.T) {
+	data, err := nativeDescriptors("../../workers/descriptors")
+	if err != nil || len(data) != 50 {
+		t.Fatal(len(data), err)
+	}
+	raw, err := os.ReadFile("testdata/contract.json")
+	var contract map[string]string
+	if err != nil || json.Unmarshal(raw, &contract) != nil {
+		t.Fatal("missing contract")
+	}
+	idx := packages.Index{Assets: []packages.Asset{{ID: "plugin-host"}}}
+	groups := map[string][]json.RawMessage{}
+	for kind, desc := range data {
+		g, err := groupFor(kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		groups[g.module] = append(groups[g.module], desc)
+	}
+	const target = "linux-arm64"
+	for name, types := range groups {
+		manifest, err := json.Marshal(map[string]any{"types": types})
+		if err != nil {
+			t.Fatal(err)
+		}
+		idx.Assets = append(idx.Assets, packages.Asset{ID: "go-" + name, Platform: target, Manifest: manifest})
+	}
+	got, err := buildContract(idx)
+	if err != nil || len(got) != 50+461 {
+		t.Fatal(err, len(got))
+	}
+	for key, digest := range got {
+		if contract[key] != digest {
+			t.Errorf("descriptor drift: %s", key)
+		}
+	}
+	for _, id := range []string{"h2", "msaccess"} {
+		idx.Assets = append(idx.Assets, packages.Asset{ID: id, Manifest: json.RawMessage(`{"types":[{"id":"` + id + `"}]}`)})
+	}
+	if err := checkRouting(idx, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRouting(idx, "windows-amd64"); err == nil {
+		t.Fatal("accepted a foreign platform")
+	}
+	idx.Assets[1].Platform = ""
+	if err := checkRouting(idx, target); err == nil {
+		t.Fatal("accepted a third JVM connector")
+	}
+	idx.Assets[1].Platform = target
+	idx.Assets[len(idx.Assets)-1] = idx.Assets[len(idx.Assets)-2]
+	if err := checkRouting(idx, target); err == nil {
+		t.Fatal("accepted duplicate JDBC packages")
+	}
+}
+
+func TestDuckDBTarget(t *testing.T) {
+	if duckDBArch("windows", "arm64") != "amd64" || duckDBArch("linux", "arm64") != "arm64" || duckDBArch("darwin", "arm64") != "arm64" {
+		t.Fatal("unexpected DuckDB target")
 	}
 }

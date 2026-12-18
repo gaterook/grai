@@ -1,0 +1,391 @@
+{
+  "capabilities": [
+    "suggest"
+  ],
+  "configSchema": {
+    "additionalProperties": false,
+    "properties": {
+      "dataFolders": {
+        "description": "Folders whose Parquet, CSV and JSON files queries may read with read_parquet, read_csv and read_json, such as ~/projects/analytics/data; not the folder that holds the database file. Empty: queries read only the database file. Only you choose them: an AI import can't.",
+        "items": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "pattern": "^[^?;*\\u0000-\\u001f]+$",
+          "type": "string"
+        },
+        "maxItems": 16,
+        "title": "Data folders",
+        "type": "array",
+        "uniqueItems": true,
+        "x-advanced": false,
+        "x-person-only": true
+      },
+      "file": {
+        "description": "An absolute path or ~/…, such as ~/projects/analytics/warehouse.duckdb. Only you choose the file: an AI import can't.",
+        "maxLength": 4096,
+        "minLength": 1,
+        "pattern": "^[^?;\\u0000-\\u001f]+$",
+        "title": "Database file",
+        "type": "string",
+        "x-file-picker": "duckdb-database",
+        "x-person-only": true
+      },
+      "options": {
+        "additionalProperties": false,
+        "description": "Rows, time, memory and threads of each call. Policies can tighten rows and time per environment.",
+        "properties": {
+          "maxRows": {
+            "default": 1000,
+            "description": "Rows a query returns at most; the environment's row limit still applies",
+            "maximum": 10000,
+            "minimum": 1,
+            "title": "Max rows",
+            "type": "integer"
+          },
+          "memoryLimitMb": {
+            "default": 512,
+            "description": "Memory DuckDB may use for one call. A query that needs more fails: nothing spills to disk.",
+            "maximum": 16384,
+            "minimum": 64,
+            "title": "Memory limit",
+            "type": "integer",
+            "x-unit": "MB"
+          },
+          "statementTimeoutMs": {
+            "description": "GateRook stops slower statements. Empty: the environment policy.",
+            "maximum": 600000,
+            "minimum": 100,
+            "title": "Statement timeout",
+            "type": "integer",
+            "x-stricter": "min",
+            "x-unit": "ms"
+          },
+          "threads": {
+            "default": 2,
+            "description": "Threads DuckDB may use for one call",
+            "maximum": 16,
+            "minimum": 1,
+            "title": "Threads",
+            "type": "integer"
+          }
+        },
+        "title": "Limits",
+        "type": "object",
+        "x-collapsed": true
+      }
+    },
+    "required": [
+      "file"
+    ],
+    "type": "object",
+    "x-card": {
+      "description": "A DuckDB database file on this computer. Read-only queries; changes wait for approval."
+    }
+  },
+  "description": "A DuckDB database file on this computer: read-only queries with row, memory and time limits; changes wait for approval.",
+  "group": "Databases",
+  "icon": "database",
+  "id": "duckdb",
+  "maxConcurrency": 2,
+  "name": "DuckDB",
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Runs one read-only statement on the DuckDB database file: SELECT, WITH … SELECT, FROM …, VALUES, TABLE, PIVOT, UNPIVOT, DESCRIBE, SHOW, SUMMARIZE or EXPLAIN. DuckDB opens the file read-only, with external access off and its settings locked, and the call has row, memory and time limits. read_parquet, read_csv, read_json, read_text, read_blob and glob read only absolute paths inside the connection's data folders (current_setting('allowed_directories') lists them). ATTACH, COPY, EXPORT, INSTALL, LOAD, SET, PRAGMA, CALL, transactions and SQL run from text (query()) are refused.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Max rows; the connection and the endpoint cap it",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "sql": {
+            "description": "One read-only DuckDB statement",
+            "maxLength": 100000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "sql"
+        ],
+        "type": "object"
+      },
+      "name": "duckdb_query",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "TABLE",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Run a read-only query"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "The tables and views of the database file by schema: kind, estimated rows, number of columns and comment.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "like": {
+            "description": "Only names matching this ILIKE pattern, for example sales_%",
+            "maxLength": 200,
+            "type": "string"
+          },
+          "limit": {
+            "default": 200,
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "schema": {
+            "description": "Only this schema, for example main",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "duckdb_list_tables",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "TABLE",
+      "risk": {
+        "egress": "NONE",
+        "privateData": false,
+        "untrustedContent": true
+      },
+      "title": "List tables"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "The columns of one table or view with their types, nullability, defaults and comments, its primary key, constraints and indexes, and its CREATE statement.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "schema": {
+            "description": "The schema; needed when several schemas have a table of that name",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "table": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "table"
+        ],
+        "type": "object"
+      },
+      "name": "duckdb_describe_table",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "columns": {
+            "items": {
+              "properties": {
+                "comment": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "default": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": "string"
+                },
+                "nullable": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "type",
+                "nullable"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "comment": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "constraints": {
+            "items": {
+              "properties": {
+                "text": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "estimatedRows": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "indexes": {
+            "items": {
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "sql": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "unique": {
+                  "type": "boolean"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "primaryKey": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "schema": {
+            "type": "string"
+          },
+          "sql": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "schema",
+          "name",
+          "kind",
+          "columns"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": false,
+        "untrustedContent": true
+      },
+      "title": "Describe table"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Runs one INSERT, UPDATE, DELETE or DDL statement (CREATE, ALTER, DROP, TRUNCATE, COMMENT ON) on the database file, only after a person approved exactly this statement. DuckDB runs it as one transaction on its own read-write instance, with external access off and its settings locked. COPY, ATTACH, EXPORT, secrets, temporary objects and statements that change data inside a query are refused. A change is never retried.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "sql": {
+            "description": "One INSERT, UPDATE, DELETE or DDL statement. A person approves the exact text.",
+            "maxLength": 100000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "sql"
+        ],
+        "type": "object"
+      },
+      "name": "duckdb_execute",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Change the database"
+    }
+  ]
+}

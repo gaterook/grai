@@ -1,0 +1,863 @@
+{
+  "capabilities": [
+    "prepare",
+    "describe",
+    "health",
+    "suggest"
+  ],
+  "configSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "allOf": [
+      {
+        "if": {
+          "properties": {
+            "catalogs": {
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "required": [
+            "catalogs"
+          ]
+        },
+        "then": {
+          "required": [
+            "catalog"
+          ]
+        }
+      },
+      {
+        "if": {
+          "properties": {
+            "schemas": {
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "required": [
+            "schemas"
+          ]
+        },
+        "then": {
+          "required": [
+            "schema"
+          ]
+        }
+      }
+    ],
+    "properties": {
+      "auth": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "token"
+                }
+              },
+              "required": [
+                "method"
+              ]
+            },
+            "then": {
+              "properties": {
+                "token": {
+                  "format": "password",
+                  "maxLength": 4096,
+                  "title": "Personal access token",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                }
+              },
+              "required": [
+                "token"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "oauth"
+                }
+              },
+              "required": [
+                "method"
+              ]
+            },
+            "then": {
+              "properties": {
+                "clientId": {
+                  "description": "The service principal's application ID.",
+                  "examples": [
+                    "6f0e2c9a-1b3d-4e5f-8a7b-9c0d1e2f3a4b"
+                  ],
+                  "pattern": "^[A-Za-z0-9._-]{1,128}$",
+                  "title": "Client ID",
+                  "type": "string",
+                  "x-not-secret": true
+                },
+                "clientSecret": {
+                  "description": "An OAuth secret of the service principal. GateRook exchanges it for a token of this workspace only.",
+                  "format": "password",
+                  "maxLength": 4096,
+                  "title": "Client secret",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                }
+              },
+              "required": [
+                "clientId",
+                "clientSecret"
+              ]
+            }
+          }
+        ],
+        "patternProperties": {
+          "^(token|clientId|clientSecret)$": {}
+        },
+        "properties": {
+          "method": {
+            "default": "oauth",
+            "description": "Give a service principal USE CATALOG, USE SCHEMA and SELECT on what agents read, and CAN USE on the warehouse.",
+            "enum": [
+              "oauth",
+              "token"
+            ],
+            "title": "Sign in with",
+            "x-enumTitles": [
+              "A service principal (OAuth machine-to-machine, recommended)",
+              "A personal access token"
+            ]
+          }
+        },
+        "required": [
+          "method"
+        ],
+        "title": "Sign-in",
+        "type": "object"
+      },
+      "catalog": {
+        "description": "For tables named without a catalog; with Catalogs set, one of them. Empty: the workspace's default.",
+        "examples": [
+          "main"
+        ],
+        "pattern": "^[A-Za-z0-9_-]{1,255}$",
+        "title": "Default catalog",
+        "type": "string",
+        "x-suggest": true
+      },
+      "catalogs": {
+        "description": "The catalogs agents may use; * matches any characters. Empty: every catalog the identity may use.",
+        "items": {
+          "pattern": "^[A-Za-z0-9_*-]{1,255}$",
+          "type": "string"
+        },
+        "maxItems": 50,
+        "title": "Catalogs",
+        "type": "array",
+        "uniqueItems": true
+      },
+      "host": {
+        "description": "The workspace's https address, as the browser shows it.",
+        "examples": [
+          "https://dbc-a1b2c3d4-e5f6.cloud.databricks.com"
+        ],
+        "maxLength": 300,
+        "pattern": "^https://[^/?#@\\s]+/?$",
+        "title": "Workspace URL",
+        "type": "string"
+      },
+      "schema": {
+        "description": "For tables named without a schema; with Schemas set, one of them. Empty: default.",
+        "examples": [
+          "sales"
+        ],
+        "pattern": "^[A-Za-z0-9_-]{1,255}$",
+        "title": "Default schema",
+        "type": "string",
+        "x-suggest": true
+      },
+      "schemas": {
+        "description": "The schemas agents may use: schema or catalog.schema, * matching any characters. Empty: every schema of the catalogs.",
+        "items": {
+          "pattern": "^([A-Za-z0-9_*-]{1,255}\\.)?[A-Za-z0-9_*-]{1,255}$",
+          "type": "string"
+        },
+        "maxItems": 50,
+        "title": "Schemas",
+        "type": "array",
+        "uniqueItems": true
+      },
+      "warehouseId": {
+        "description": "From the warehouse's Connection details: the ID that ends its HTTP path, /sql/1.0/warehouses/\u003cID\u003e.",
+        "examples": [
+          "1a2b3c4d5e6f7a8b"
+        ],
+        "pattern": "^[A-Za-z0-9-]{1,64}$",
+        "title": "SQL warehouse ID",
+        "type": "string",
+        "x-suggest": true
+      }
+    },
+    "required": [
+      "host",
+      "warehouseId",
+      "auth"
+    ],
+    "title": "Databricks SQL",
+    "type": "object",
+    "x-card": {
+      "description": "Unity Catalog tables and Databricks SQL queries on a SQL warehouse. Changes wait for approval."
+    }
+  },
+  "description": "Unity Catalog tables and Databricks SQL queries on a SQL warehouse. Changes wait for approval.",
+  "group": "Databases",
+  "icon": "database",
+  "id": "databricks",
+  "maxConcurrency": 4,
+  "name": "Databricks SQL",
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Unity Catalog catalogs agents may use.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "nextCursor of the previous answer; leave it out for the first page.",
+            "maxLength": 8192,
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "description": "Most catalogs to return.",
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "databricks_list_catalogs",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List Databricks catalogs"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Schemas agents may use in one catalog.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "catalog": {
+            "description": "A catalog; leave it out for the connection's default catalog.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "nextCursor of the previous answer; leave it out for the first page.",
+            "maxLength": 8192,
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "description": "Most schemas to return.",
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "databricks_list_schemas",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List schemas of a catalog"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Tables, views and their kinds in one schema.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "catalog": {
+            "description": "A catalog; leave it out for the connection's default catalog.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "nextCursor of the previous answer; leave it out for the first page.",
+            "maxLength": 8192,
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "description": "Most tables to return.",
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "schema": {
+            "description": "A schema; leave it out for the connection's default schema.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "databricks_list_tables",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List tables of a schema"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Columns with their types, partitioning, format and comment of one table or view.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "table": {
+            "description": "catalog.schema.table, schema.table in the default catalog, or a table of the default schema.",
+            "maxLength": 800,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "table"
+        ],
+        "type": "object"
+      },
+      "name": "databricks_describe_table",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Describe a Databricks table"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "One SELECT, WITH, VALUES, SHOW, DESCRIBE or EXPLAIN on the connection's SQL warehouse. Values as :name parameters. Pages with nextCursor.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "nextCursor of the previous answer; leave it out for the first page.",
+            "maxLength": 8192,
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Most rows to return; the endpoint caps it.",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "parameters": {
+            "description": "Values of the statement's :name parameter markers. type defaults to STRING; null is NULL.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$",
+                  "type": "string"
+                },
+                "type": {
+                  "description": "The SQL type Databricks checks the value against, in upper case, such as INT, DATE or DECIMAL(10,2).",
+                  "pattern": "^(STRING|BOOLEAN|TINYINT|BYTE|SMALLINT|SHORT|INT|INTEGER|BIGINT|LONG|FLOAT|REAL|DOUBLE|DATE|TIMESTAMP|TIMESTAMP_NTZ|BINARY|DECIMAL(\\([0-9]{1,2}(, ?[0-9]{1,2})?\\))?)$",
+                  "type": "string"
+                },
+                "value": {
+                  "type": [
+                    "string",
+                    "number",
+                    "boolean",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "value"
+              ],
+              "type": "object"
+            },
+            "maxItems": 50,
+            "type": "array"
+          },
+          "sql": {
+            "description": "One SELECT, WITH, VALUES, TABLE, SHOW, DESCRIBE or EXPLAIN of a query in Databricks SQL. The endpoint caps rows.",
+            "maxLength": 100000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "sql"
+        ],
+        "type": "object"
+      },
+      "name": "databricks_query",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "TABLE",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Run a Databricks SQL query"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "One INSERT, UPDATE, DELETE, MERGE, DDL or table maintenance statement. You approve the exact text.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "parameters": {
+            "description": "Values of the statement's :name parameter markers. type defaults to STRING; null is NULL.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$",
+                  "type": "string"
+                },
+                "type": {
+                  "description": "The SQL type Databricks checks the value against, in upper case, such as INT, DATE or DECIMAL(10,2).",
+                  "pattern": "^(STRING|BOOLEAN|TINYINT|BYTE|SMALLINT|SHORT|INT|INTEGER|BIGINT|LONG|FLOAT|REAL|DOUBLE|DATE|TIMESTAMP|TIMESTAMP_NTZ|BINARY|DECIMAL(\\([0-9]{1,2}(, ?[0-9]{1,2})?\\))?)$",
+                  "type": "string"
+                },
+                "value": {
+                  "type": [
+                    "string",
+                    "number",
+                    "boolean",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "value"
+              ],
+              "type": "object"
+            },
+            "maxItems": 50,
+            "type": "array"
+          },
+          "sql": {
+            "description": "One INSERT, UPDATE, DELETE, MERGE, TRUNCATE, CREATE, ALTER, DROP, COMMENT, OPTIMIZE, VACUUM, ANALYZE, REFRESH or RESTORE statement. A person approves the exact text.",
+            "maxLength": 100000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "sql"
+        ],
+        "type": "object"
+      },
+      "name": "databricks_execute",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Change data or tables (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Start the stopped warehouse or stop the running warehouse. Starting it can incur costs. Stopping it can interrupt other users. Approval is the default.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "start",
+              "stop"
+            ],
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "action"
+        ],
+        "type": "object",
+        "x-requires-human-approval": true
+      },
+      "name": "databricks_warehouse_action",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Start or stop the configured SQL warehouse"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "The latest jobs this client started on this connection revision in this GateRook process, up to 24 hours ago. Use the handle for status or cancellation.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "limit": {
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "databricks_job_history",
+      "nature": "READ",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "jobs": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "bytesBilled": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "bytesScanned": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "checkedAt": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "errorCategory": {
+                  "maximum": 3,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "errorCode": {
+                  "pattern": "^[A-Za-z0-9_]{1,64}$",
+                  "type": "string"
+                },
+                "handle": {
+                  "description": "Opaque handle from this client's recent job history.",
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "jobId": {
+                  "type": "string"
+                },
+                "operation": {
+                  "type": "string"
+                },
+                "state": {
+                  "enum": [
+                    "QUEUED",
+                    "RUNNING",
+                    "SUCCEEDED",
+                    "FAILED",
+                    "CANCELLED",
+                    "UNKNOWN"
+                  ]
+                },
+                "submittedAt": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "handle",
+                "jobId",
+                "submittedAt",
+                "operation"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "jobs"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List my recent jobs"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Check the provider's status for one job from this client's history.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "handle": {
+            "description": "Opaque handle from this client's recent job history.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "handle"
+        ],
+        "type": "object"
+      },
+      "name": "databricks_job_status",
+      "nature": "READ",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "bytesBilled": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bytesScanned": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "errorCategory": {
+            "maximum": 3,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "errorCode": {
+            "pattern": "^[A-Za-z0-9_]{1,64}$",
+            "type": "string"
+          },
+          "handle": {
+            "description": "Opaque handle from this client's recent job history.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "QUEUED",
+              "RUNNING",
+              "SUCCEEDED",
+              "FAILED",
+              "CANCELLED",
+              "UNKNOWN"
+            ]
+          }
+        },
+        "required": [
+          "handle",
+          "state"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Get my job's status"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Ask a person to approve cancellation of one running job from this client's history.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "handle": {
+            "description": "Opaque handle from this client's recent job history.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this cancellation. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "handle"
+        ],
+        "type": "object",
+        "x-requires-human-approval": true
+      },
+      "name": "databricks_job_cancel",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Cancel my job"
+    }
+  ]
+}

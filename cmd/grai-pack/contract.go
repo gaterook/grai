@@ -48,9 +48,6 @@ func buildContract(idx packages.Index) (map[string]string, error) {
 			if json.Unmarshal(desc["id"], &id) != nil || id == "" || strings.Contains(id, "/") {
 				return nil, fmt.Errorf("%s: invalid or duplicate connector %q", a.ID, id)
 			}
-			if slices.Contains(a.ExcludedTypes, id) {
-				continue
-			}
 			if digests[id] != "" {
 				return nil, fmt.Errorf("%s: duplicate connector %q", a.ID, id)
 			}

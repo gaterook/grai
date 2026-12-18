@@ -1,0 +1,1275 @@
+{
+  "capabilities": [
+    "prepare",
+    "describe",
+    "health",
+    "suggest"
+  ],
+  "configSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "allOf": [
+      {
+        "if": {
+          "properties": {
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "schema"
+          ]
+        },
+        "then": {
+          "required": [
+            "database"
+          ]
+        }
+      }
+    ],
+    "properties": {
+      "account": {
+        "description": "orgname-accountname, or an account locator with its region (xy12345.eu-central-1). Not a URL: GateRook connects to \u003caccount\u003e.snowflakecomputing.com.",
+        "examples": [
+          "myorg-myaccount"
+        ],
+        "maxLength": 255,
+        "pattern": "^(?:[A-Za-z][A-Za-z0-9]{0,254}-[A-Za-z0-9_]{1,255}|[A-Za-z0-9]{1,64}(?:\\.[A-Za-z0-9-]{1,64}){0,2})$",
+        "title": "Account identifier",
+        "type": "string"
+      },
+      "advanced": {
+        "additionalProperties": false,
+        "description": "Policies set row limits and timeouts per environment.",
+        "properties": {
+          "statementTimeoutSeconds": {
+            "description": "Snowflake cancels slower statements. Empty: the environment policy's statement timeout; with both, the shorter applies.",
+            "maximum": 3600,
+            "minimum": 1,
+            "title": "Statement timeout",
+            "type": "integer",
+            "x-unit": "s"
+          }
+        },
+        "title": "Advanced",
+        "type": "object",
+        "x-collapsed": true
+      },
+      "authentication": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "keyPair"
+                }
+              },
+              "required": [
+                "method"
+              ]
+            },
+            "then": {
+              "properties": {
+                "privateKey": {
+                  "description": "An unencrypted RSA key of at least 2048 bits, PKCS#8 or PKCS#1. Its public key is the user's RSA_PUBLIC_KEY; Test connection shows its fingerprint.",
+                  "maxLength": 20000,
+                  "title": "Private key (PEM)",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "pem",
+                  "x-widget": "textarea"
+                }
+              },
+              "required": [
+                "privateKey"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "token"
+                }
+              },
+              "required": [
+                "method"
+              ]
+            },
+            "then": {
+              "properties": {
+                "token": {
+                  "description": "A token of the user, best restricted to a role that only reads. Snowflake accepts it only from addresses a network policy of the user allows.",
+                  "format": "password",
+                  "maxLength": 8192,
+                  "title": "Programmatic access token",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                }
+              },
+              "required": [
+                "token"
+              ]
+            }
+          }
+        ],
+        "patternProperties": {
+          "^(privateKey|token)$": {}
+        },
+        "properties": {
+          "method": {
+            "default": "keyPair",
+            "enum": [
+              "keyPair",
+              "token"
+            ],
+            "title": "Sign in with",
+            "x-enumTitles": [
+              "Key pair",
+              "Programmatic access token"
+            ]
+          }
+        },
+        "required": [
+          "method"
+        ],
+        "title": "Authentication",
+        "type": "object"
+      },
+      "database": {
+        "description": "Where names without a database resolve; required with a schema. Empty: the user's default namespace.",
+        "maxLength": 257,
+        "pattern": "^(?:[A-Za-z_][A-Za-z0-9_$]{0,254}|\"(?:[^\"]|\"\"){1,255}\")$",
+        "title": "Database",
+        "type": "string",
+        "x-advanced": true,
+        "x-suggest": true
+      },
+      "privateLink": {
+        "default": false,
+        "description": "Connect to \u003caccount\u003e.privatelink.snowflakecomputing.com: AWS PrivateLink, Azure Private Link or Google Private Service Connect.",
+        "title": "Private connectivity",
+        "type": "boolean"
+      },
+      "role": {
+        "description": "Use a role that can only read outside dev. Empty: the user's default role.",
+        "maxLength": 257,
+        "pattern": "^(?:[A-Za-z_][A-Za-z0-9_$]{0,254}|\"(?:[^\"]|\"\"){1,255}\")$",
+        "title": "Role",
+        "type": "string"
+      },
+      "schema": {
+        "description": "Where names without a schema resolve; needs Database. Write names with lower case or spaces in double quotes.",
+        "maxLength": 257,
+        "pattern": "^(?:[A-Za-z_][A-Za-z0-9_$]{0,254}|\"(?:[^\"]|\"\"){1,255}\")$",
+        "title": "Schema",
+        "type": "string",
+        "x-advanced": true
+      },
+      "tables": {
+        "description": "The tables agents may use, as DATABASE.SCHEMA.TABLE; * matches any characters, such as ANALYTICS.PUBLIC.*, and case doesn't matter. Empty: every table the role may read.",
+        "items": {
+          "maxLength": 767,
+          "pattern": "^[A-Za-z0-9_$*]{1,255}\\.[A-Za-z0-9_$*]{1,255}\\.[A-Za-z0-9_$*]{1,255}$",
+          "type": "string"
+        },
+        "maxItems": 100,
+        "title": "Tables",
+        "type": "array",
+        "uniqueItems": true
+      },
+      "user": {
+        "description": "The login name GateRook signs in as. Grant it only roles that read: Snowflake has no read-only transaction, so its roles are the boundary.",
+        "maxLength": 255,
+        "pattern": "^[A-Za-z0-9_.@$+-]{1,255}$",
+        "title": "User",
+        "type": "string"
+      },
+      "warehouse": {
+        "description": "Runs the statements: queries over tables need one. Empty: the user's default warehouse.",
+        "maxLength": 257,
+        "pattern": "^(?:[A-Za-z_][A-Za-z0-9_$]{0,254}|\"(?:[^\"]|\"\"){1,255}\")$",
+        "title": "Warehouse",
+        "type": "string",
+        "x-advanced": false
+      }
+    },
+    "required": [
+      "account",
+      "user",
+      "authentication"
+    ],
+    "title": "Snowflake",
+    "type": "object",
+    "x-card": {
+      "description": "Databases, schemas, tables, query plans and read queries. Changes wait for approval."
+    }
+  },
+  "description": "Databases, schemas, tables, query plans and read queries in Snowflake through its SQL API. Changes wait for approval.",
+  "group": "Databases",
+  "icon": "database",
+  "id": "snowflake",
+  "maxConcurrency": 4,
+  "name": "Snowflake",
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Databases the role sees, with their kind, owner and retention, and optionally the warehouses it may use with their state and size. SHOW only: needs no running warehouse. With a table list, only the databases it names.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "warehouses": {
+            "default": false,
+            "description": "Also list the warehouses the role may use, with their state and size.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "snowflake_list_databases",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "databases": {
+            "items": {
+              "properties": {
+                "comment": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "createdOn": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "current": {
+                  "description": "Whether it is the connection's database.",
+                  "type": "boolean"
+                },
+                "default": {
+                  "description": "Whether it is the user's default database.",
+                  "type": "boolean"
+                },
+                "kind": {
+                  "description": "STANDARD, IMPORTED DATABASE (from a share), APPLICATION, …",
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "origin": {
+                  "description": "The share an imported database comes from.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "owner": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "retentionDays": {
+                  "description": "Days of Time Travel.",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "kind",
+                "current"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "warehouses": {
+            "items": {
+              "properties": {
+                "autoResume": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "autoSuspendSeconds": {
+                  "description": "Idle seconds before it suspends; null: never.",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "comment": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "current": {
+                  "description": "Whether it is the connection's warehouse.",
+                  "type": "boolean"
+                },
+                "default": {
+                  "description": "Whether it is the user's default warehouse.",
+                  "type": "boolean"
+                },
+                "maxClusters": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "minClusters": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": "string"
+                },
+                "owner": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "queued": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "running": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "size": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "startedClusters": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "state": {
+                  "description": "STARTED, SUSPENDED or RESIZING.",
+                  "type": "string"
+                },
+                "type": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "state",
+                "current"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "databases",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List Snowflake databases"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Schemas and tables agents may use in one database, with row counts and sizes, from its INFORMATION_SCHEMA.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "A database other than the connection's, such as ANALYTICS; a name with lower case or spaces in double quotes.",
+            "maxLength": 257,
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "default": 500,
+            "description": "Most tables to return.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "pattern": {
+            "description": "Table name filter, LIKE syntax, case ignored: order%",
+            "maxLength": 255,
+            "type": "string"
+          },
+          "schema": {
+            "description": "Only this schema.",
+            "maxLength": 257,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "snowflake_list_schemas",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "database": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schemas": {
+            "items": {
+              "properties": {
+                "comment": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "database": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "database",
+                "name"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "tables": {
+            "items": {
+              "properties": {
+                "bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "comment": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "database": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "rows": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "database",
+                "schema",
+                "name",
+                "kind"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "schemas",
+          "tables",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List Snowflake schemas and tables"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Columns, types, nullability, defaults and comments of one table or view, with its row count and size.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "table": {
+            "description": "ORDERS, PUBLIC.ORDERS or ANALYTICS.PUBLIC.ORDERS. Without a database or schema: the connection's. A name in double quotes keeps its case.",
+            "maxLength": 800,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "table"
+        ],
+        "type": "object"
+      },
+      "name": "snowflake_describe_table",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "bytes": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "clusteringKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "columns": {
+            "items": {
+              "properties": {
+                "comment": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "default": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": "string"
+                },
+                "nullable": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "type",
+                "nullable"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "comment": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "database": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "rows": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "schema": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "database",
+          "schema",
+          "name",
+          "kind",
+          "columns"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Describe a Snowflake table"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Snowflake's plan of one SELECT (EXPLAIN USING JSON): operations, tables, partitions total and assigned and bytes assigned, as a summary with the plan itself. Compiled, not run: no warehouse time. The same checks as snowflake_query.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "sql": {
+            "description": "One SELECT or WITH … SELECT, as snowflake_query takes it. Snowflake compiles it and returns its plan; it doesn't run.",
+            "maxLength": 100000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "sql"
+        ],
+        "type": "object"
+      },
+      "name": "snowflake_explain",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "bytesAssigned": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "changesData": {
+            "description": "Operations of the plan that would change data: snowflake_query doesn't run such a statement.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "moreOperations": {
+            "type": "integer"
+          },
+          "moreTables": {
+            "type": "integer"
+          },
+          "operationCounts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "operations": {
+            "items": {
+              "properties": {
+                "alias": {
+                  "type": "string"
+                },
+                "bytesAssigned": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "expressions": {
+                  "description": "Its first expressions, each cut to 300 characters.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "id": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "objects": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "operation": {
+                  "type": "string"
+                },
+                "parents": {
+                  "items": {
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                "partitionsAssigned": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "partitionsTotal": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "step": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "step",
+                "id",
+                "operation",
+                "parents"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "partitionsAssigned": {
+            "description": "Those left after compile-time pruning: at most what the query scans.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "partitionsTotal": {
+            "description": "Micro-partitions of the tables the plan reads.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "plan": {
+            "description": "Snowflake's EXPLAIN USING JSON as it came; null when it is larger than the size limit.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "statement": {
+            "type": "string"
+          },
+          "steps": {
+            "type": "integer"
+          },
+          "tables": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "statement",
+          "partitionsTotal",
+          "partitionsAssigned",
+          "bytesAssigned",
+          "steps",
+          "operations",
+          "operationCounts",
+          "tables",
+          "changesData",
+          "plan",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Explain a Snowflake query"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "One SELECT, WITH … SELECT, SHOW or DESCRIBE. Snowflake plans a SELECT first, and one whose plan changes data is refused. Rows are capped by the endpoint.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "maxLength": 8192,
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "description": "Max rows; the endpoint caps it.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "sql": {
+            "description": "One SELECT, WITH … SELECT, SHOW or DESCRIBE. Names without a database or schema resolve in the connection's. SYSTEM$ functions other than SYSTEM$TYPEOF and the clustering ones are refused.",
+            "maxLength": 100000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "sql"
+        ],
+        "type": "object"
+      },
+      "name": "snowflake_query",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "elapsedMs": {
+            "type": "integer"
+          },
+          "masked": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rowCount": {
+            "type": "integer"
+          },
+          "rows": {
+            "items": {
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "statement": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "truncatedReason": {
+            "enum": [
+              "row_limit",
+              "size_limit",
+              "timeout",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "types": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "columns",
+          "rows",
+          "rowCount",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "TABLE",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Run a read-only Snowflake query"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "One INSERT, UPDATE, DELETE, MERGE, TRUNCATE or DDL statement. You approve the exact statement.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "sql": {
+            "description": "One INSERT, UPDATE, DELETE, MERGE, TRUNCATE or DDL statement (CREATE, ALTER, DROP, UNDROP, COMMENT). Snowflake commits it when it ends, DDL at once. A person approves the exact text.",
+            "maxLength": 100000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "sql"
+        ],
+        "type": "object"
+      },
+      "name": "snowflake_execute",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Change Snowflake data (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "The latest jobs this client started on this connection revision in this GateRook process, up to 24 hours ago. Use the handle for status or cancellation.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "limit": {
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "snowflake_job_history",
+      "nature": "READ",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "jobs": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "bytesBilled": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "bytesScanned": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "checkedAt": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "errorCategory": {
+                  "maximum": 3,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "errorCode": {
+                  "pattern": "^[A-Za-z0-9_]{1,64}$",
+                  "type": "string"
+                },
+                "handle": {
+                  "description": "Opaque handle from this client's recent job history.",
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "jobId": {
+                  "type": "string"
+                },
+                "operation": {
+                  "type": "string"
+                },
+                "state": {
+                  "enum": [
+                    "QUEUED",
+                    "RUNNING",
+                    "SUCCEEDED",
+                    "FAILED",
+                    "CANCELLED",
+                    "UNKNOWN"
+                  ]
+                },
+                "submittedAt": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "handle",
+                "jobId",
+                "submittedAt",
+                "operation"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "jobs"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List my recent jobs"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Check the provider's status for one job from this client's history.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "handle": {
+            "description": "Opaque handle from this client's recent job history.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "handle"
+        ],
+        "type": "object"
+      },
+      "name": "snowflake_job_status",
+      "nature": "READ",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "bytesBilled": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bytesScanned": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "errorCategory": {
+            "maximum": 3,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "errorCode": {
+            "pattern": "^[A-Za-z0-9_]{1,64}$",
+            "type": "string"
+          },
+          "handle": {
+            "description": "Opaque handle from this client's recent job history.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "QUEUED",
+              "RUNNING",
+              "SUCCEEDED",
+              "FAILED",
+              "CANCELLED",
+              "UNKNOWN"
+            ]
+          }
+        },
+        "required": [
+          "handle",
+          "state"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Get my job's status"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Ask a person to approve cancellation of one running job from this client's history.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "handle": {
+            "description": "Opaque handle from this client's recent job history.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this cancellation. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "handle"
+        ],
+        "type": "object",
+        "x-requires-human-approval": true
+      },
+      "name": "snowflake_job_cancel",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Cancel my job"
+    }
+  ]
+}

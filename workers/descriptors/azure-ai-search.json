@@ -1,0 +1,962 @@
+{
+  "capabilities": [
+    "prepare",
+    "describe",
+    "suggest"
+  ],
+  "configSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "allOf": [
+      {
+        "else": {
+          "properties": {
+            "apiKey": {
+              "description": "Stored encrypted by GateRook. A query key searches and reads documents only; listing and describing indexes and writes need an admin key.",
+              "format": "password",
+              "maxLength": 4096,
+              "minLength": 1,
+              "title": "API key",
+              "type": "string",
+              "writeOnly": true,
+              "x-gateway-secret": "value"
+            }
+          },
+          "required": [
+            "apiKey"
+          ]
+        },
+        "if": {
+          "properties": {
+            "auth": {
+              "const": "entraId"
+            }
+          },
+          "required": [
+            "auth"
+          ]
+        },
+        "then": {
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "credentials": {
+                    "properties": {
+                      "source": {
+                        "enum": [
+                          "deviceCode",
+                          "clientSecret",
+                          "clientCertificate"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "source"
+                    ]
+                  }
+                },
+                "required": [
+                  "credentials"
+                ]
+              },
+              "then": {
+                "required": [
+                  "tenantId"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "credentials": {
+              "additionalProperties": false,
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "source": {
+                        "const": "clientSecret"
+                      }
+                    },
+                    "required": [
+                      "source"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "clientSecret": {
+                        "format": "password",
+                        "minLength": 1,
+                        "title": "Client secret",
+                        "type": "string",
+                        "writeOnly": true,
+                        "x-gateway-secret": "value"
+                      }
+                    },
+                    "required": [
+                      "clientId",
+                      "clientSecret"
+                    ]
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "source": {
+                        "const": "clientCertificate"
+                      }
+                    },
+                    "required": [
+                      "source"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "certificate": {
+                        "description": "An RSA private key (unencrypted PKCS#8 or PKCS#1) and its certificate, as az ad sp create-for-rbac --create-cert writes them.",
+                        "maxLength": 20000,
+                        "minLength": 1,
+                        "title": "Certificate and private key (PEM)",
+                        "type": "string",
+                        "writeOnly": true,
+                        "x-gateway-secret": "value",
+                        "x-widget": "textarea"
+                      }
+                    },
+                    "required": [
+                      "clientId",
+                      "certificate"
+                    ]
+                  }
+                }
+              ],
+              "patternProperties": {
+                "^(clientSecret|certificate)$": {}
+              },
+              "properties": {
+                "clientId": {
+                  "description": "Required for a service principal. A device sign-in uses Azure CLI's public client unless you name your organization's app.",
+                  "pattern": "^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$",
+                  "title": "Application (client) ID",
+                  "type": "string"
+                },
+                "source": {
+                  "default": "cli",
+                  "enum": [
+                    "cli",
+                    "deviceCode",
+                    "clientSecret",
+                    "clientCertificate"
+                  ],
+                  "title": "Sign in with",
+                  "x-enumTitles": [
+                    "Azure CLI sign-in on this computer (az login)",
+                    "Sign in with a code in the browser",
+                    "Service principal with a client secret",
+                    "Service principal with a certificate"
+                  ]
+                }
+              },
+              "required": [
+                "source"
+              ],
+              "title": "Credentials",
+              "type": "object"
+            },
+            "tenantId": {
+              "description": "The directory ID or domain of the service's tenant. Required for a device sign-in or a service principal; with the Azure CLI, empty uses its default tenant.",
+              "examples": [
+                "contoso.onmicrosoft.com"
+              ],
+              "maxLength": 253,
+              "pattern": "^([0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}|[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+)$",
+              "title": "Tenant (directory) ID",
+              "type": "string"
+            },
+            "trustedCli": {
+              "description": "Set by Test connection when you allow GateRook to run az account get-access-token with your user rights; a changed command needs your approval again.",
+              "pattern": "^[0-9a-f]{64}$",
+              "readOnly": true,
+              "title": "Allowed Azure CLI command",
+              "type": "string",
+              "x-person-only": true
+            }
+          },
+          "required": [
+            "credentials"
+          ]
+        }
+      }
+    ],
+    "patternProperties": {
+      "^(apiKey|tenantId|credentials|trustedCli)$": {}
+    },
+    "properties": {
+      "auth": {
+        "default": "apiKey",
+        "description": "Entra ID needs role-based access on the service (Keys: Role-based access control, or Both) and roles for the identity: Search Index Data Reader to search, Search Index Data Contributor to write too.",
+        "enum": [
+          "apiKey",
+          "entraId"
+        ],
+        "title": "Sign in with",
+        "x-enumTitles": [
+          "API key",
+          "Microsoft Entra ID"
+        ]
+      },
+      "endpoint": {
+        "description": "The service's URL: https://\u003cservice\u003e.search.windows.net (or .search.azure.us for Azure Government, .search.azure.cn for Azure China).",
+        "examples": [
+          "https://contoso-search.search.windows.net"
+        ],
+        "format": "uri",
+        "maxLength": 300,
+        "minLength": 8,
+        "pattern": "^https://[a-z0-9][a-z0-9-]{0,58}[a-z0-9]?\\.search\\.(windows\\.net|azure\\.us|azure\\.cn)/?$",
+        "title": "Service endpoint",
+        "type": "string"
+      },
+      "indexes": {
+        "description": "The indexes agents may use; * matches any characters, such as products_*. Empty: every index the credentials see.",
+        "examples": [
+          [
+            "hotels",
+            "kb-*"
+          ]
+        ],
+        "items": {
+          "maxLength": 255,
+          "minLength": 1,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
+          "type": "string"
+        },
+        "maxItems": 100,
+        "title": "Indexes",
+        "type": "array",
+        "uniqueItems": true
+      }
+    },
+    "required": [
+      "endpoint"
+    ],
+    "title": "Azure AI Search",
+    "type": "object",
+    "x-card": {
+      "description": "Indexes and documents of an Azure AI Search service: full-text, filtered and vector search, documents by key. Writes and deletes of documents and indexes, and new fields, wait for approval."
+    }
+  },
+  "description": "Indexes and documents of an Azure AI Search service: full-text, filtered and vector search, documents by key. Writes and deletes of documents and indexes, and new fields, wait for approval.",
+  "group": "Databases",
+  "icon": "search",
+  "id": "azure-ai-search",
+  "maxConcurrency": 4,
+  "name": "Azure AI Search",
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Indexes agents may use (collections on Typesense), with their size where the engine says it.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "like": {
+            "description": "Only names that match, with * for any characters: products_*.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "search_list_indexes",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List search indexes"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "One index: its fields and which may be searched, filtered, sorted and faceted, its ranking settings and how many documents it holds.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "index": {
+            "description": "The index (a collection on Typesense). search_list_indexes lists them.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "index"
+        ],
+        "type": "object"
+      },
+      "name": "search_describe_index",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Describe a search index"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Full-text search with a metadata filter, facets, sorting and paging; a vector too where the engine has vector search.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "facets": {
+            "description": "Fields to count the values of among all matches.",
+            "items": {
+              "maxLength": 255,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "fields": {
+            "description": "Only these fields of each document.",
+            "items": {
+              "maxLength": 255,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "filter": {
+            "description": "Documents whose fields match, in MongoDB's form: {\"genre\": \"drama\", \"year\": {\"$gte\": 2020}}. Operators $eq $ne $gt $gte $lt $lte $in $nin $exists, and $and / $or with a list. The engine evaluates it, on fields it can filter.",
+            "maxProperties": 64,
+            "type": "object"
+          },
+          "index": {
+            "description": "The index (a collection on Typesense). search_list_indexes lists them.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "default": 10,
+            "description": "Documents per page.",
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "description": "Documents to skip: nextOffset of the previous page.",
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "query": {
+            "description": "The words to search for. Empty or left out: every document the filter matches.",
+            "maxLength": 1000,
+            "type": "string"
+          },
+          "searchFields": {
+            "description": "Search the words in these fields only. Typesense needs them unless GateRook may read the collection's schema.",
+            "items": {
+              "maxLength": 255,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 50,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "sort": {
+            "description": "field:asc or field:desc, in order. Algolia sorts by its replica indices instead: query the replica.",
+            "items": {
+              "maxLength": 260,
+              "minLength": 1,
+              "pattern": "^[^:]+(:(asc|desc))?$",
+              "type": "string"
+            },
+            "maxItems": 5,
+            "type": "array"
+          },
+          "vector": {
+            "description": "Search near this vector (Meilisearch, Typesense, Azure AI Search), alone or with query for a hybrid search.",
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 20000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "vectorField": {
+            "description": "The vector field (Typesense, Azure AI Search) or the embedder (Meilisearch) of vector.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "index"
+        ],
+        "type": "object"
+      },
+      "name": "search_query",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Search an index"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Documents by id, up to 100.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "fields": {
+            "description": "Only these fields of each document.",
+            "items": {
+              "maxLength": 255,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "ids": {
+            "description": "The documents to fetch.",
+            "items": {
+              "description": "A document id: Algolia's objectID, Meilisearch's primary key, Typesense's id, Azure AI Search's key.",
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array"
+          },
+          "index": {
+            "description": "The index (a collection on Typesense). search_list_indexes lists them.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "index",
+          "ids"
+        ],
+        "type": "object"
+      },
+      "name": "search_get_documents",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Get documents"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Adds or replaces up to 100 documents of one index, or merges their fields into existing ones. You approve the exact documents. Never retried.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "documents": {
+            "description": "The documents to write, each with its id field (objectID, the primary key, id, the key). A person approves the exact documents.",
+            "items": {
+              "maxProperties": 500,
+              "minProperties": 1,
+              "type": "object"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array"
+          },
+          "index": {
+            "description": "The index (a collection on Typesense). search_list_indexes lists them.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "mode": {
+            "default": "replace",
+            "description": "replace: a document with an existing id replaces it whole. merge: its fields are merged into the existing document, which is created when missing.",
+            "enum": [
+              "replace",
+              "merge"
+            ]
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "index",
+          "documents"
+        ],
+        "type": "object"
+      },
+      "name": "search_index_documents",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Index documents (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Deletes documents by id, up to 1,000 of one index. You approve the exact ids; nothing else is deleted. Never retried.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "ids": {
+            "description": "The documents to delete. A person approves the exact ids; nothing else is deleted.",
+            "items": {
+              "description": "A document id: Algolia's objectID, Meilisearch's primary key, Typesense's id, Azure AI Search's key.",
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "maxItems": 1000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "index": {
+            "description": "The index (a collection on Typesense). search_list_indexes lists them.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "index",
+          "ids"
+        ],
+        "type": "object"
+      },
+      "name": "search_delete_documents",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Delete documents (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Creates an empty index (a collection on Typesense) with its id field and, on an engine with a schema, its fields: their type and whether each is searched, filtered, faceted or sorted. Algolia creates an index by writing its settings. You approve the exact request. Never retried.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "fields": {
+            "description": "The index's fields. Typesense needs them; Azure AI Search takes them besides its key field; Algolia makes its searchable attributes and attributes for faceting of them. Meilisearch takes none: it indexes every field, and search_update_settings makes them filterable or sortable.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "facet": {
+                  "description": "search_query may count its values.",
+                  "type": "boolean"
+                },
+                "filter": {
+                  "description": "search_query may filter on it.",
+                  "type": "boolean"
+                },
+                "name": {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "optional": {
+                  "description": "Documents may leave it out. Typesense refuses a document without a field that isn't optional.",
+                  "type": "boolean"
+                },
+                "search": {
+                  "description": "Its words are searched: text fields (string, string[]) only, and their default.",
+                  "type": "boolean"
+                },
+                "sort": {
+                  "description": "search_query may sort by it: not a string[], and not on Algolia, which sorts by replica indices.",
+                  "type": "boolean"
+                },
+                "type": {
+                  "description": "date: Azure AI Search only (Typesense and Algolia compare dates as numbers).",
+                  "enum": [
+                    "string",
+                    "string[]",
+                    "integer",
+                    "number",
+                    "boolean",
+                    "date"
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "type"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array"
+          },
+          "index": {
+            "description": "The new index's name (a collection on Typesense), which doesn't exist yet and matches the connection's list of indexes.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "primaryKey": {
+            "description": "The field that holds each document's id: Meilisearch's primary key, Azure AI Search's key field (a string); id when left out. Typesense's is always id, Algolia's objectID.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "index"
+        ],
+        "type": "object"
+      },
+      "name": "search_create_index",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Create a search index (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Deletes one index with every document it holds. You approve the exact request after seeing how many documents go with it; this can't be undone. Never retried.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "index": {
+            "description": "The index to delete with every document it holds (a collection on Typesense). search_list_indexes lists them.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "index"
+        ],
+        "type": "object"
+      },
+      "name": "search_delete_index",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Delete a search index (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Changes how an index searches, filters, facets and sorts: Meilisearch's and Algolia's own settings (never keys or credentials), fields added to or dropped from a Typesense collection, fields added to an Azure AI Search index. You approve the exact request and see each setting before and after. Never retried.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "index": {
+            "description": "The index whose settings change (a collection on Typesense). search_list_indexes lists them.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "settings": {
+            "description": "Meilisearch and Algolia: the engine's own settings document with only the keys that change (null resets one to its default), such as filterableAttributes, sortableAttributes, searchableAttributes, rankingRules, synonyms or typoTolerance (Meilisearch), or attributesForFaceting, customRanking, searchableAttributes or ranking (Algolia). Keys that set API keys or credentials, Algolia's replicas and other unknown keys are refused. Typesense: {\"fields\": [...]} with fields to add, as search_create_index takes them, and {\"name\": \"…\", \"drop\": true} to drop one. Azure AI Search: {\"fields\": [...]} with new fields only, as search_create_index takes them.",
+            "maxProperties": 64,
+            "minProperties": 1,
+            "type": "object"
+          }
+        },
+        "required": [
+          "connection",
+          "index",
+          "settings"
+        ],
+        "type": "object"
+      },
+      "name": "search_update_settings",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Change index settings (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Read a named synonym map or set, or a Typesense curation set, and all indexes using it.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "family": {
+            "description": "Azure AI Search supports synonyms. Typesense supports synonyms and curation.",
+            "enum": [
+              "synonyms",
+              "curation"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "description": "The service-wide name of the map or set.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "family",
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "search_get_shared_relevance",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Get a shared relevance resource"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Set or delete one service-wide synonym map or set, or a Typesense curation set. A person reviews the complete change and affected indexes. Requires verified access to all indexes.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "set",
+              "delete"
+            ],
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "family": {
+            "description": "Azure AI Search supports synonyms. Typesense supports synonyms and curation.",
+            "enum": [
+              "synonyms",
+              "curation"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "description": "The service-wide name of the map or set.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "value": {
+            "description": "Complete replacement definition. Azure uses format and synonyms. Typesense uses items.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "connection",
+          "family",
+          "name",
+          "action"
+        ],
+        "type": "object",
+        "x-requires-human-approval": true
+      },
+      "name": "search_change_shared_relevance",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Change a shared relevance resource (needs approval)"
+    }
+  ]
+}

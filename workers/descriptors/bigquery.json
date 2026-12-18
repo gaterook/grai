@@ -1,0 +1,1223 @@
+{
+  "capabilities": [
+    "prepare",
+    "describe",
+    "health",
+    "suggest"
+  ],
+  "configSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "advanced": {
+        "additionalProperties": false,
+        "description": "The cost limit of one statement. Policies set row limits and timeouts per environment.",
+        "properties": {
+          "maxMbBilled": {
+            "default": 10240,
+            "description": "The most bytes one statement may process (maximumBytesBilled). A dry run refuses a larger one before it runs.",
+            "maximum": 104857600,
+            "minimum": 10,
+            "title": "Data per statement",
+            "type": "integer",
+            "x-stricter": "min",
+            "x-unit": "MB"
+          }
+        },
+        "title": "Advanced",
+        "type": "object",
+        "x-collapsed": true
+      },
+      "credentials": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "source": {
+                  "const": "serviceAccountKey"
+                }
+              },
+              "required": [
+                "source"
+              ]
+            },
+            "then": {
+              "properties": {
+                "serviceAccountKey": {
+                  "maxLength": 10000,
+                  "title": "Service account key",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value",
+                  "x-widget": "textarea"
+                }
+              },
+              "required": [
+                "serviceAccountKey"
+              ]
+            }
+          }
+        ],
+        "patternProperties": {
+          "^(serviceAccountKey)$": {}
+        },
+        "properties": {
+          "delegates": {
+            "description": "Service accounts that pass the impersonation along, in order, as the IAM API names them. Usually empty.",
+            "items": {
+              "title": "Service account",
+              "type": "string"
+            },
+            "maxItems": 5,
+            "title": "Delegation chain",
+            "type": "array"
+          },
+          "impersonate": {
+            "description": "Recommended for stage and prod: calls borrow this service account's token for a few minutes. Grant it roles/bigquery.dataViewer on the datasets and roles/bigquery.jobUser on the project. Empty: calls use the sign-in or key itself.",
+            "examples": [
+              "gw-bigquery@acme-analytics.iam.gserviceaccount.com"
+            ],
+            "pattern": "^[a-z0-9-]+@[a-z0-9-]+\\.iam\\.gserviceaccount\\.com$",
+            "title": "Service account to impersonate",
+            "type": "string"
+          },
+          "lifetimeSeconds": {
+            "default": 900,
+            "description": "How long a borrowed token of the service account to impersonate lasts.",
+            "maximum": 3600,
+            "minimum": 300,
+            "title": "Token lifetime",
+            "type": "integer",
+            "x-unit": "s"
+          },
+          "quotaProject": {
+            "description": "The project whose API quota the calls use (x-goog-user-project); needs serviceusage.services.use. Empty: the credentials' own. Query costs go to Project.",
+            "title": "Billed project",
+            "type": "string"
+          },
+          "source": {
+            "default": "adc",
+            "description": "Existing Google sign-in uses Application Default Credentials (ADC) on this computer, from gcloud auth application-default login. A service account key signs in as that service account.",
+            "enum": [
+              "adc",
+              "serviceAccountKey"
+            ],
+            "title": "Authentication",
+            "x-enumTitles": [
+              "Existing Google sign-in (ADC)",
+              "Service account key (JSON)"
+            ]
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "title": "Credentials",
+        "type": "object"
+      },
+      "datasets": {
+        "description": "The datasets agents may use: dataset or project.dataset, * matching any characters. Empty: every dataset the credentials may read.",
+        "items": {
+          "pattern": "^([a-z0-9.:-]{1,100}\\.)?[A-Za-z0-9_*]{1,1024}$",
+          "type": "string"
+        },
+        "maxItems": 50,
+        "title": "Datasets",
+        "type": "array",
+        "uniqueItems": true
+      },
+      "location": {
+        "description": "Where the queries run, such as US, EU or europe-west1. Empty: BigQuery chooses from the tables.",
+        "examples": [
+          "EU"
+        ],
+        "pattern": "^[A-Za-z0-9-]{2,40}$",
+        "title": "Location",
+        "type": "string"
+      },
+      "project": {
+        "description": "The Google Cloud project that runs, and pays for, the queries.",
+        "examples": [
+          "acme-analytics"
+        ],
+        "pattern": "^([a-z][a-z0-9-]{4,28}[a-z0-9]|[a-z0-9.-]{1,63}:[a-z][a-z0-9-]{4,28}[a-z0-9])$",
+        "title": "Project",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project",
+      "credentials"
+    ],
+    "title": "Google BigQuery",
+    "type": "object",
+    "x-card": {
+      "description": "Datasets, tables, free row previews and dry runs, and GoogleSQL queries with a cost limit. Changes wait for approval."
+    }
+  },
+  "description": "Datasets, tables, free row previews and dry runs, and GoogleSQL queries with a cost limit. Changes wait for approval.",
+  "group": "Databases",
+  "icon": "database",
+  "id": "bigquery",
+  "maxConcurrency": 4,
+  "name": "Google BigQuery",
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Datasets agents may use in the connection's project.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "nextCursor of the previous answer; leave it out for the first page.",
+            "maxLength": 8192,
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Most datasets to return.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "bigquery_list_datasets",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List BigQuery datasets"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Tables, views and their kinds in one dataset.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "nextCursor of the previous answer; leave it out for the first page.",
+            "maxLength": 8192,
+            "type": "string"
+          },
+          "dataset": {
+            "description": "A dataset of the connection's project, or project.dataset.",
+            "maxLength": 1100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Most tables to return.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connection",
+          "dataset"
+        ],
+        "type": "object"
+      },
+      "name": "bigquery_list_tables",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List tables of a dataset"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Columns with nested fields, partitioning, clustering, row count, size and a view's query.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "table": {
+            "description": "dataset.table, or project.dataset.table.",
+            "maxLength": 2200,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "table"
+        ],
+        "type": "object"
+      },
+      "name": "bigquery_describe_table",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Describe a BigQuery table"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Stored rows of one table or table snapshot through tabledata.list: free, no query and no bytes billed, typed as bigquery_query types them. Views and external tables store no rows: query them instead. Pages with nextCursor.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "nextCursor of the previous answer; leave it out for the first page.",
+            "maxLength": 8192,
+            "type": "string"
+          },
+          "fields": {
+            "description": "Top-level columns to return; they come back in the table's order. Leave it out for every column.",
+            "items": {
+              "maxLength": 300,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "limit": {
+            "default": 100,
+            "description": "Most rows to return; the endpoint caps it.",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "table": {
+            "description": "dataset.table or project.dataset.table: a table or a table snapshot.",
+            "maxLength": 2200,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "table"
+        ],
+        "type": "object"
+      },
+      "name": "bigquery_preview_rows",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "elapsedMs": {
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "table",
+              "snapshot"
+            ],
+            "type": "string"
+          },
+          "masked": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "nextCursor": {
+            "type": "string"
+          },
+          "rowCount": {
+            "type": "integer"
+          },
+          "rows": {
+            "items": {
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "table": {
+            "description": "project.dataset.table",
+            "type": "string"
+          },
+          "totalRows": {
+            "description": "Rows of the whole table, as BigQuery counts them.",
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "truncatedReason": {
+            "enum": [
+              "row_limit",
+              "size_limit",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "types": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "table",
+          "kind",
+          "totalRows",
+          "columns",
+          "rows",
+          "rowCount",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "TABLE",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Preview rows of a BigQuery table"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "BigQuery's dry run of one statement: its type, the bytes it would process against the connection's limit, the tables it reads and a SELECT's columns. Free: nothing runs and nothing is billed, so DML and DDL may be dry-run too.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "parameters": {
+            "description": "Values of the statement's @name parameters.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$",
+                  "type": "string"
+                },
+                "type": {
+                  "enum": [
+                    "STRING",
+                    "INT64",
+                    "FLOAT64",
+                    "NUMERIC",
+                    "BIGNUMERIC",
+                    "BOOL",
+                    "DATE",
+                    "DATETIME",
+                    "TIME",
+                    "TIMESTAMP"
+                  ]
+                },
+                "value": {
+                  "type": [
+                    "string",
+                    "number",
+                    "boolean",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "type",
+                "value"
+              ],
+              "type": "object"
+            },
+            "maxItems": 50,
+            "type": "array"
+          },
+          "sql": {
+            "description": "One GoogleSQL statement: a SELECT, or a DML or DDL statement to see what it would touch. BigQuery checks it and estimates its bytes; nothing runs and nothing is billed.",
+            "maxLength": 100000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "sql"
+        ],
+        "type": "object"
+      },
+      "name": "bigquery_dry_run",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "bytesAccuracy": {
+            "description": "How exact the estimate is, as BigQuery says: PRECISE, UPPER_BOUND, LOWER_BOUND or UNKNOWN.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "bytesProcessed": {
+            "description": "The bytes BigQuery estimates the statement would process.",
+            "type": "integer"
+          },
+          "columns": {
+            "description": "The columns a SELECT would return.",
+            "items": {
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "type"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "maxBytesBilled": {
+            "description": "The connection's limit of one statement.",
+            "type": "integer"
+          },
+          "moreColumns": {
+            "type": "integer"
+          },
+          "moreTables": {
+            "description": "How many more tables and views BigQuery named than are listed.",
+            "type": "integer"
+          },
+          "note": {
+            "type": "string"
+          },
+          "runsWith": {
+            "description": "The tool that would run it; null when GateRook doesn't run it.",
+            "enum": [
+              "bigquery_query",
+              "bigquery_execute",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "statementType": {
+            "description": "What BigQuery reads the statement as: SELECT, INSERT, MERGE, CREATE_TABLE_AS_SELECT, …",
+            "type": "string"
+          },
+          "tables": {
+            "description": "The tables it reads as project.dataset.table, those behind views included.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "target": {
+            "description": "The table, dataset or routine a DDL statement names.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "views": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "withinLimit": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "statementType",
+          "bytesProcessed",
+          "maxBytesBilled",
+          "withinLimit",
+          "tables",
+          "views",
+          "runsWith",
+          "note"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Dry-run a GoogleSQL statement"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "One SELECT, checked by a free dry run before it runs: BigQuery must call it a SELECT of allowed tables within the connection's byte limit. Pages with nextCursor.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "nextCursor of the previous answer; leave it out for the first page.",
+            "maxLength": 8192,
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Most rows to return; the endpoint caps it.",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "parameters": {
+            "description": "Values of the statement's @name parameters.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$",
+                  "type": "string"
+                },
+                "type": {
+                  "enum": [
+                    "STRING",
+                    "INT64",
+                    "FLOAT64",
+                    "NUMERIC",
+                    "BIGNUMERIC",
+                    "BOOL",
+                    "DATE",
+                    "DATETIME",
+                    "TIME",
+                    "TIMESTAMP"
+                  ]
+                },
+                "value": {
+                  "type": [
+                    "string",
+                    "number",
+                    "boolean",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "type",
+                "value"
+              ],
+              "type": "object"
+            },
+            "maxItems": 50,
+            "type": "array"
+          },
+          "sql": {
+            "description": "One GoogleSQL SELECT or WITH … SELECT. A dry run checks it and its bytes before it runs; the endpoint caps rows.",
+            "maxLength": 100000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "sql"
+        ],
+        "type": "object"
+      },
+      "name": "bigquery_query",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "TABLE",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Run a GoogleSQL query"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "One DML or DDL statement. You approve the exact text with the bytes it processes.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "parameters": {
+            "description": "Values of the statement's @name parameters.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$",
+                  "type": "string"
+                },
+                "type": {
+                  "enum": [
+                    "STRING",
+                    "INT64",
+                    "FLOAT64",
+                    "NUMERIC",
+                    "BIGNUMERIC",
+                    "BOOL",
+                    "DATE",
+                    "DATETIME",
+                    "TIME",
+                    "TIMESTAMP"
+                  ]
+                },
+                "value": {
+                  "type": [
+                    "string",
+                    "number",
+                    "boolean",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "type",
+                "value"
+              ],
+              "type": "object"
+            },
+            "maxItems": 50,
+            "type": "array"
+          },
+          "sql": {
+            "description": "One INSERT, UPDATE, DELETE, MERGE, TRUNCATE, CREATE, ALTER or DROP statement. A person approves the exact text and sees the bytes it processes.",
+            "maxLength": 100000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "sql"
+        ],
+        "type": "object"
+      },
+      "name": "bigquery_execute",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Change data or schema (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Names, types and languages of routines in one allowed dataset. No routine bodies are returned.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "nextCursor of the previous answer; leave it out for the first page.",
+            "maxLength": 8192,
+            "type": "string"
+          },
+          "dataset": {
+            "description": "A dataset of the connection's project, or project.dataset.",
+            "maxLength": 1100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Most routines to return.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connection",
+          "dataset"
+        ],
+        "type": "object"
+      },
+      "name": "bigquery_list_routines",
+      "nature": "READ",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "dataset": {
+            "type": "string"
+          },
+          "nextCursor": {
+            "type": "string"
+          },
+          "routines": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "language": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "type"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "dataset",
+          "routines"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List BigQuery routines"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Names and types of models in one allowed dataset.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "nextCursor of the previous answer; leave it out for the first page.",
+            "maxLength": 8192,
+            "type": "string"
+          },
+          "dataset": {
+            "description": "A dataset of the connection's project, or project.dataset.",
+            "maxLength": 1100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Most models to return.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connection",
+          "dataset"
+        ],
+        "type": "object"
+      },
+      "name": "bigquery_list_models",
+      "nature": "READ",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "dataset": {
+            "type": "string"
+          },
+          "models": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "type"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "nextCursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "dataset",
+          "models"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List BigQuery models"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "The latest jobs this client started on this connection revision in this GateRook process, up to 24 hours ago. Use the handle for status or cancellation.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "limit": {
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "bigquery_job_history",
+      "nature": "READ",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "jobs": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "bytesBilled": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "bytesScanned": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "checkedAt": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "errorCategory": {
+                  "maximum": 3,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "errorCode": {
+                  "pattern": "^[A-Za-z0-9_]{1,64}$",
+                  "type": "string"
+                },
+                "handle": {
+                  "description": "Opaque handle from this client's recent job history.",
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "jobId": {
+                  "type": "string"
+                },
+                "operation": {
+                  "type": "string"
+                },
+                "state": {
+                  "enum": [
+                    "QUEUED",
+                    "RUNNING",
+                    "SUCCEEDED",
+                    "FAILED",
+                    "CANCELLED",
+                    "UNKNOWN"
+                  ]
+                },
+                "submittedAt": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "handle",
+                "jobId",
+                "submittedAt",
+                "operation"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "jobs"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List my recent jobs"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Check the provider's status for one job from this client's history.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "handle": {
+            "description": "Opaque handle from this client's recent job history.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "handle"
+        ],
+        "type": "object"
+      },
+      "name": "bigquery_job_status",
+      "nature": "READ",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "bytesBilled": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bytesScanned": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "errorCategory": {
+            "maximum": 3,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "errorCode": {
+            "pattern": "^[A-Za-z0-9_]{1,64}$",
+            "type": "string"
+          },
+          "handle": {
+            "description": "Opaque handle from this client's recent job history.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "QUEUED",
+              "RUNNING",
+              "SUCCEEDED",
+              "FAILED",
+              "CANCELLED",
+              "UNKNOWN"
+            ]
+          }
+        },
+        "required": [
+          "handle",
+          "state"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Get my job's status"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Ask a person to approve cancellation of one running job from this client's history.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "handle": {
+            "description": "Opaque handle from this client's recent job history.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this cancellation. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "handle"
+        ],
+        "type": "object",
+        "x-requires-human-approval": true
+      },
+      "name": "bigquery_job_cancel",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Cancel my job"
+    }
+  ]
+}

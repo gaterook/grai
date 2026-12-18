@@ -1,0 +1,2039 @@
+{
+  "capabilities": [
+    "prepare",
+    "describe",
+    "tools.endpoint",
+    "discoverDatabases",
+    "health",
+    "suggest"
+  ],
+  "configSchema": {
+    "$defs": {
+      "sshTunnelCredentials": {
+        "$comment": "As the SSH connector's credentialFields: each method declares its own fields in its then branch (the form shows them only for that method); the properties above name them with true, so additionalProperties still refuses other keys.",
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "vaultSshCa"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "vault": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "mount": {
+                      "default": "ssh-client-signer",
+                      "title": "SSH secrets engine mount",
+                      "type": "string"
+                    },
+                    "principal": {
+                      "description": "Empty: the SSH user",
+                      "title": "Principal",
+                      "type": "string"
+                    },
+                    "role": {
+                      "default": "gw-runbooks",
+                      "description": "The role must allow the permit-port-forwarding extension.",
+                      "title": "Vault role",
+                      "type": "string"
+                    },
+                    "store": {
+                      "description": "A Vault from Secrets › External stores",
+                      "title": "Vault store",
+                      "type": "string"
+                    },
+                    "ttl": {
+                      "default": "5m",
+                      "enum": [
+                        "1m",
+                        "2m",
+                        "5m",
+                        "10m"
+                      ],
+                      "title": "Certificate lifetime"
+                    }
+                  },
+                  "required": [
+                    "store"
+                  ],
+                  "title": "Vault SSH CA",
+                  "type": "object"
+                }
+              },
+              "required": [
+                "vault"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "privateKey"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "privateKey": {
+                  "description": "OpenSSH or PEM (PKCS#1, PKCS#8): ed25519, ECDSA or RSA ≥ 2048.",
+                  "maxLength": 20000,
+                  "title": "Private key",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "pem",
+                  "x-widget": "textarea"
+                }
+              },
+              "required": [
+                "privateKey"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "privateKeyFile"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "privateKeyPath": {
+                  "description": "An absolute path on this computer or ~/…; OpenSSH or PEM. The file is read locally and is never uploaded.",
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "title": "Private key file",
+                  "type": "string",
+                  "x-file-picker": "ssh-private-key"
+                }
+              },
+              "required": [
+                "privateKeyPath"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "enum": [
+                    "privateKey",
+                    "privateKeyFile"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "certificate": {
+                  "description": "Optional user certificate for this key (…-cert.pub).",
+                  "maxLength": 20000,
+                  "title": "User certificate",
+                  "type": "string"
+                },
+                "passphrase": {
+                  "format": "password",
+                  "title": "Key passphrase",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "method": {
+                  "const": "password"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "password": {
+                  "format": "password",
+                  "title": "Password",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value"
+                }
+              },
+              "required": [
+                "password"
+              ]
+            }
+          }
+        ],
+        "properties": {
+          "certificate": true,
+          "method": true,
+          "passphrase": true,
+          "password": true,
+          "privateKey": true,
+          "privateKeyPath": true,
+          "vault": true
+        },
+        "required": [
+          "method"
+        ],
+        "type": "object"
+      },
+      "sshTunnelDocker": {
+        "$comment": "Docker mode (docs/ssh-tunnels.md, \"A server in Docker on the SSH server\"). One choice, mode, decides both branches; as in sshTunnelCredentials, each branch declares its fields and the properties above name them with true, so additionalProperties still refuses other keys.",
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "mode": {
+                  "enum": [
+                    "cli",
+                    "sudo",
+                    "api"
+                  ]
+                }
+              },
+              "required": [
+                "mode"
+              ]
+            },
+            "then": {
+              "properties": {
+                "network": {
+                  "description": "The container's network as docker network ls names it on the SSH server. Compose names it \u003cproject\u003e_\u003cnetwork\u003e, such as shop_db. Once GateRook can sign in to the SSH server, it fills in the network where Host answers and lists the others; Test connection names it too.",
+                  "maxLength": 255,
+                  "pattern": "^([A-Za-z0-9][A-Za-z0-9_.-]{0,254})?$",
+                  "title": "Docker network",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "mode": {
+                  "const": "api"
+                }
+              },
+              "required": [
+                "mode"
+              ]
+            },
+            "then": {
+              "properties": {
+                "apiAddress": {
+                  "description": "A read-only Docker API proxy on the SSH server's own loopback, such as 127.0.0.1:2375. GateRook asks it over plain HTTP, and only to read containers and networks.",
+                  "maxLength": 64,
+                  "pattern": "^(localhost|127\\.0\\.0\\.1|\\[::1\\]):[0-9]{1,5}$",
+                  "title": "Docker API address",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "apiAddress"
+              ]
+            }
+          }
+        ],
+        "properties": {
+          "apiAddress": true,
+          "mode": true,
+          "network": true
+        },
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "advanced": {
+        "additionalProperties": false,
+        "properties": {
+          "maxTimeMs": {
+            "description": "Empty: the environment policy.",
+            "maximum": 600000,
+            "minimum": 100,
+            "title": "Query time limit",
+            "type": "integer",
+            "x-stricter": "min",
+            "x-unit": "ms"
+          },
+          "namespaceAllowlist": {
+            "description": "orders.* or orders.orders. Empty: every database the user can read, except admin, local, config and system.* collections.",
+            "items": {
+              "pattern": "^[^$\\s/\\\\.\"]{1,64}\\.(\\*|[^$\\s]{1,255})$",
+              "type": "string"
+            },
+            "maxItems": 200,
+            "title": "Collections the agent may read",
+            "type": "array",
+            "uniqueItems": true,
+            "x-stricter": "intersect"
+          },
+          "poolSize": {
+            "default": 2,
+            "maximum": 10,
+            "minimum": 1,
+            "title": "Pool size",
+            "type": "integer",
+            "x-unit": "connections"
+          },
+          "serverSelectionTimeoutMs": {
+            "default": 5000,
+            "maximum": 30000,
+            "minimum": 1000,
+            "title": "Server selection timeout",
+            "type": "integer",
+            "x-unit": "ms"
+          }
+        },
+        "title": "Advanced",
+        "type": "object",
+        "x-collapsed": true
+      },
+      "connection": {
+        "additionalProperties": false,
+        "else": {
+          "properties": {
+            "host": {
+              "examples": [
+                "mongo.example.test"
+              ],
+              "maxLength": 253,
+              "minLength": 1,
+              "title": "Host",
+              "type": "string"
+            },
+            "port": {
+              "default": 27017,
+              "maximum": 65535,
+              "minimum": 1,
+              "title": "Port",
+              "type": "integer"
+            },
+            "uri": false
+          },
+          "required": [
+            "host"
+          ]
+        },
+        "if": {
+          "anyOf": [
+            {
+              "required": [
+                "mode"
+              ]
+            },
+            {
+              "required": [
+                "uri"
+              ]
+            }
+          ],
+          "properties": {
+            "mode": {
+              "const": "uri"
+            }
+          }
+        },
+        "properties": {
+          "allowInvalidHostnames": {
+            "default": false,
+            "title": "Skip the host name check",
+            "type": "boolean",
+            "x-forbidden-env": [
+              "prod"
+            ],
+            "x-section": "/advanced"
+          },
+          "caCertificate": {
+            "description": "Only for a private CA. Empty: the system trust store.",
+            "maxLength": 20000,
+            "title": "CA certificate (PEM)",
+            "type": "string",
+            "x-section": "/advanced",
+            "x-widget": "textarea"
+          },
+          "databases": {
+            "description": "Only these databases are available to agents. Existing collection restrictions still apply.",
+            "items": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Databases",
+            "type": "array",
+            "uniqueItems": true
+          },
+          "host": true,
+          "mode": {
+            "default": "host",
+            "enum": [
+              "host",
+              "uri"
+            ],
+            "title": "Connect using",
+            "type": "string",
+            "x-enumTitles": [
+              "Host and port",
+              "Connection string"
+            ]
+          },
+          "port": true,
+          "readPreference": {
+            "default": "primary",
+            "description": "secondaryPreferred keeps agent reads off the primary.",
+            "enum": [
+              "primary",
+              "primaryPreferred",
+              "secondary",
+              "secondaryPreferred",
+              "nearest"
+            ],
+            "title": "Read preference",
+            "type": "string",
+            "x-env-default": {
+              "prod": "secondaryPreferred"
+            },
+            "x-section": "/advanced"
+          },
+          "tls": {
+            "default": "auto",
+            "description": "Auto uses TLS when the server speaks it and an unencrypted connection only when it doesn't, checked before signing in. TLS verifies the certificate and host name. Explicit connection-string TLS settings still apply.",
+            "enum": [
+              "auto",
+              false,
+              true
+            ],
+            "title": "Connection type",
+            "type": [
+              "boolean",
+              "string"
+            ],
+            "x-enumTitles": [
+              "Auto",
+              "Without TLS",
+              "TLS"
+            ],
+            "x-env-default": {
+              "prod": true
+            },
+            "x-previous-default": false
+          },
+          "uri": true
+        },
+        "then": {
+          "properties": {
+            "host": false,
+            "port": false,
+            "uri": {
+              "description": "Without a user name or password: enter them in Credentials. Supports mongodb:// and mongodb+srv://; SRV enables TLS unless the string explicitly sets tls=false.",
+              "examples": [
+                "mongodb://mongo.dev.internal:27017/orders"
+              ],
+              "maxLength": 4000,
+              "minLength": 1,
+              "pattern": "^mongodb(\\+srv)?://",
+              "title": "Connection string",
+              "type": "string"
+            }
+          },
+          "required": [
+            "uri"
+          ]
+        },
+        "title": "Connection",
+        "type": "object"
+      },
+      "credentials": {
+        "additionalProperties": false,
+        "properties": {
+          "authSource": {
+            "default": "admin",
+            "maxLength": 64,
+            "title": "Auth database",
+            "type": "string",
+            "x-section": "/advanced"
+          },
+          "mechanism": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "SCRAM-SHA-256",
+              "SCRAM-SHA-1",
+              "none"
+            ],
+            "title": "Mechanism",
+            "type": "string",
+            "x-section": "/advanced"
+          },
+          "password": {
+            "format": "password",
+            "title": "Password",
+            "type": "string",
+            "writeOnly": true
+          },
+          "user": {
+            "description": "A user with the read role only. The test below shows what it may do.",
+            "maxLength": 256,
+            "title": "User",
+            "type": "string"
+          }
+        },
+        "title": "Credentials",
+        "type": "object",
+        "x-gateway-secret": "login"
+      },
+      "sshTunnel": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "host": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "host"
+              ]
+            },
+            "then": {
+              "properties": {
+                "credentials": {
+                  "$ref": "#/$defs/sshTunnelCredentials",
+                  "properties": {
+                    "method": {
+                      "default": "privateKeyFile",
+                      "enum": [
+                        "privateKeyFile",
+                        "privateKey",
+                        "password",
+                        "vaultSshCa"
+                      ],
+                      "title": "Authentication",
+                      "x-enumTitles": [
+                        "Private key file",
+                        "Private key",
+                        "Password",
+                        "Vault SSH CA: a fresh certificate per session"
+                      ]
+                    }
+                  },
+                  "title": "SSH sign-in"
+                },
+                "docker": {
+                  "$ref": "#/$defs/sshTunnelDocker",
+                  "properties": {
+                    "mode": {
+                      "default": "off",
+                      "description": "For a container in Docker on the SSH server: Host above is then its name or Compose service in the network below, and Port its port inside that network. GateRook asks Docker for the container's address each time it connects, so no port needs to be published. The Docker CLI, with or without sudo, needs an SSH user that may use Docker, which is close to root; a read-only Docker API proxy on the SSH server's loopback needs no Docker access.",
+                      "enum": [
+                        "off",
+                        "cli",
+                        "sudo",
+                        "api"
+                      ],
+                      "title": "Server runs in Docker there",
+                      "type": "string",
+                      "x-enumTitles": [
+                        "No",
+                        "Yes: ask Docker with docker system dial-stdio",
+                        "Yes: ask Docker with sudo -n docker system dial-stdio",
+                        "Yes: ask a Docker API address on the SSH server"
+                      ]
+                    }
+                  },
+                  "title": "Docker on the SSH server"
+                },
+                "hostKeys": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "knownHosts": {
+                      "description": "Optional known_hosts lines for the SSH server, hashed lines too.",
+                      "maxLength": 64000,
+                      "title": "Known hosts",
+                      "type": "string",
+                      "x-person-only": true,
+                      "x-widget": "textarea"
+                    },
+                    "pinned": {
+                      "description": "Filled by Test connection after you confirm the SSH server's fingerprint.",
+                      "items": {
+                        "maxLength": 16000,
+                        "type": "string"
+                      },
+                      "maxItems": 8,
+                      "title": "Trusted SSH host keys",
+                      "type": "array",
+                      "x-person-only": true
+                    }
+                  },
+                  "title": "SSH host key",
+                  "type": "object",
+                  "x-gateway-hostkey": true
+                },
+                "legacyAlgorithms": {
+                  "default": false,
+                  "description": "Allow ssh-rsa (SHA-1), CBC ciphers and hmac-sha1 for an old SSH server.",
+                  "title": "Allow legacy SSH algorithms",
+                  "type": "boolean"
+                },
+                "port": {
+                  "default": 22,
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "title": "SSH port",
+                  "type": "integer"
+                },
+                "username": {
+                  "description": "A user that may forward ports. It needs no shell.",
+                  "maxLength": 64,
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,63}$",
+                  "title": "SSH user",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "username",
+                "credentials"
+              ]
+            }
+          }
+        ],
+        "description": "For a server that only an SSH server can reach: GateRook signs in to it and connects from there, so the server's address above is as the SSH server sees it. The SSH server needs AllowTcpForwarding; a Vault certificate gets permit-port-forwarding.",
+        "patternProperties": {
+          "^(port|username|credentials|hostKeys|docker|legacyAlgorithms)$": {}
+        },
+        "properties": {
+          "host": {
+            "description": "The SSH server's host name or IP address, not a ~/.ssh/config alias. Empty: connect directly.",
+            "maxLength": 253,
+            "title": "SSH host",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host"
+        ],
+        "title": "SSH tunnel",
+        "type": "object",
+        "x-collapsed": true
+      }
+    },
+    "required": [
+      "connection"
+    ],
+    "type": "object",
+    "x-database-selection": {
+      "path": "/connection/databases"
+    }
+  },
+  "description": "Find, count, aggregate and explain queries; insert, update and delete documents; manage indexes. Changes require approval by default.",
+  "group": "Databases",
+  "icon": "leaf",
+  "id": "mongodb",
+  "maxConcurrency": 4,
+  "name": "MongoDB",
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Find documents with a filter and a projection.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "Required when several databases are selected. Defaults to the sole selected database, or the database in a legacy connection string.",
+            "maxLength": 64,
+            "type": "string"
+          },
+          "filter": {
+            "default": {},
+            "description": "Extended JSON: {\"_id\":{\"$oid\":\"…\"}}, {\"created_at\":{\"$gte\":{\"$date\":\"2026-10-22T00:00:00Z\"}}}. A string may use mongosh literals: ObjectId('…'), ISODate('…').",
+            "type": [
+              "object",
+              "string"
+            ]
+          },
+          "limit": {
+            "default": 50,
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "projection": {
+            "type": [
+              "object",
+              "string"
+            ]
+          },
+          "skip": {
+            "default": 0,
+            "maximum": 100000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sort": {
+            "type": [
+              "object",
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "connection",
+          "collection"
+        ],
+        "type": "object"
+      },
+      "name": "mongo_find",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "bytes": {
+            "type": "integer"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "documents": {
+            "description": "Relaxed Extended JSON; Int64 outside ±2^53 as {\"$numberLong\": \"…\"}.",
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "elapsedMs": {
+            "type": "integer"
+          },
+          "readPreference": {
+            "type": "string"
+          },
+          "returned": {
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "truncatedReason": {
+            "enum": [
+              "doc_limit",
+              "size_limit",
+              "timeout",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "database",
+          "collection",
+          "documents",
+          "returned",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Find documents"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Run an aggregation pipeline. $out and $merge are refused.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "Required when several databases are selected. Defaults to the sole selected database, or the database in a legacy connection string.",
+            "maxLength": 64,
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "pipeline": {
+            "description": "Stages in Extended JSON, each an object with one key: [{\"$match\":{…}},{\"$group\":{…}}]. $out, $merge and server-side JavaScript are refused.",
+            "items": {
+              "maxProperties": 1,
+              "minProperties": 1,
+              "type": "object"
+            },
+            "maxItems": 50,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "connection",
+          "collection",
+          "pipeline"
+        ],
+        "type": "object"
+      },
+      "name": "mongo_aggregate",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "bytes": {
+            "type": "integer"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "documents": {
+            "description": "Relaxed Extended JSON; Int64 outside ±2^53 as {\"$numberLong\": \"…\"}.",
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "elapsedMs": {
+            "type": "integer"
+          },
+          "readPreference": {
+            "type": "string"
+          },
+          "returned": {
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "truncatedReason": {
+            "enum": [
+              "doc_limit",
+              "size_limit",
+              "timeout",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "database",
+          "collection",
+          "documents",
+          "returned",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Run an aggregation pipeline"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Count the documents matching a filter, or estimate the whole collection's count from its metadata with estimate.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "Required when several databases are selected. Defaults to the sole selected database, or the database in a legacy connection string.",
+            "maxLength": 64,
+            "type": "string"
+          },
+          "estimate": {
+            "default": false,
+            "description": "Estimate the whole collection's count from its metadata instead of counting documents: fast, without a filter.",
+            "type": "boolean"
+          },
+          "filter": {
+            "default": {},
+            "description": "Extended JSON, as in mongo_find: {\"status\":\"paid\"}. A string may use mongosh literals: ObjectId('…'), ISODate('…'). Server-side JavaScript is refused.",
+            "type": [
+              "object",
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "connection",
+          "collection"
+        ],
+        "type": "object"
+      },
+      "name": "mongo_count",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "collection": {
+            "type": "string"
+          },
+          "count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "database": {
+            "type": "string"
+          },
+          "elapsedMs": {
+            "type": "integer"
+          },
+          "estimated": {
+            "description": "true: the collection's metadata count (estimate), not a count of matching documents.",
+            "type": "boolean"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "database",
+          "collection",
+          "count",
+          "estimated",
+          "elapsedMs"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Count documents"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Show MongoDB's query plan for a find (filter, projection, sort, skip, limit) or an aggregation (pipeline), as mongo_find and mongo_aggregate would run it, with the same checks. verbosity queryPlanner, the default, only plans and runs nothing; executionStats runs the query within the time limit and reports the documents and keys it examined.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "Required when several databases are selected. Defaults to the sole selected database, or the database in a legacy connection string.",
+            "maxLength": 64,
+            "type": "string"
+          },
+          "filter": {
+            "description": "Explains a find: its filter in Extended JSON, as in mongo_find. Leave out pipeline.",
+            "type": [
+              "object",
+              "string"
+            ]
+          },
+          "limit": {
+            "default": 50,
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "pipeline": {
+            "description": "Explains an aggregation instead of a find: stages in Extended JSON, as in mongo_aggregate. Can't be combined with filter, projection, sort or skip. $out, $merge and server-side JavaScript are refused.",
+            "items": {
+              "maxProperties": 1,
+              "minProperties": 1,
+              "type": "object"
+            },
+            "maxItems": 50,
+            "minItems": 1,
+            "type": "array"
+          },
+          "projection": {
+            "type": [
+              "object",
+              "string"
+            ]
+          },
+          "skip": {
+            "maximum": 100000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sort": {
+            "type": [
+              "object",
+              "string"
+            ]
+          },
+          "verbosity": {
+            "default": "queryPlanner",
+            "description": "queryPlanner plans the query and runs nothing. executionStats runs it within the time limit and reports what it examined.",
+            "enum": [
+              "queryPlanner",
+              "executionStats"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "collection"
+        ],
+        "type": "object"
+      },
+      "name": "mongo_explain",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "collection": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "elapsedMs": {
+            "type": "integer"
+          },
+          "explain": {
+            "description": "The server's explain document in relaxed Extended JSON, without serverInfo; null when it is larger than the size limit.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "operation": {
+            "enum": [
+              "find",
+              "aggregate"
+            ],
+            "type": "string"
+          },
+          "readPreference": {
+            "type": "string"
+          },
+          "summary": {
+            "properties": {
+              "collectionScan": {
+                "description": "Whether the winning plan scans the whole collection (COLLSCAN).",
+                "type": "boolean"
+              },
+              "executionTimeMillis": {
+                "type": "integer"
+              },
+              "indexes": {
+                "description": "Names of the indexes the winning plan uses.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "nReturned": {
+                "type": "integer"
+              },
+              "stages": {
+                "description": "The aggregation's stages as the server runs them, when it reports them.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "totalDocsExamined": {
+                "type": "integer"
+              },
+              "totalKeysExamined": {
+                "type": "integer"
+              },
+              "winningPlan": {
+                "description": "The winning plan's stage tree: stage, indexName and keyPattern where an index is used, inputStages.",
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "winningPlan",
+              "indexes",
+              "collectionScan"
+            ],
+            "type": "object"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "truncatedReason": {
+            "enum": [
+              "size_limit",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verbosity": {
+            "enum": [
+              "queryPlanner",
+              "executionStats"
+            ],
+            "type": "string"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "database",
+          "collection",
+          "operation",
+          "verbosity",
+          "summary",
+          "explain",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Explain a query"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Insert 1 to 1,000 documents in one ordered request. Requires approval by default. Documents without _id get a new ObjectId; a duplicate key or a validation error stops the insert at that document.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "Required when several databases are selected. Defaults to the sole selected database, or the database in a legacy connection string.",
+            "maxLength": 64,
+            "type": "string"
+          },
+          "documents": {
+            "description": "Documents in Extended JSON, inserted in this order: [{\"_id\":1,\"status\":\"new\"},{\"at\":{\"$date\":\"2026-10-22T00:00:00Z\"}}]. A string may use mongosh literals: ObjectId('…'), ISODate('…'). A document without _id gets a new ObjectId.",
+            "items": {
+              "type": [
+                "object",
+                "string"
+              ]
+            },
+            "maxItems": 1000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "collection",
+          "documents"
+        ],
+        "type": "object"
+      },
+      "name": "mongo_insert",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Insert documents"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Update the first document matching a filter. Supports update operators or an update pipeline; upsert is optional.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "arrayFilters": {
+            "description": "Filters for positional array updates using $[identifier]. Available only with an update operator document.",
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "collection": {
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "Required when several databases are selected. Defaults to the sole selected database, or the database in a legacy connection string.",
+            "maxLength": 64,
+            "type": "string"
+          },
+          "filter": {
+            "description": "Required query filter in Extended JSON. An explicit empty object matches every document. Strings may use mongosh literals such as ObjectId and ISODate.",
+            "type": [
+              "object",
+              "string"
+            ]
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "update": {
+            "description": "An update operator document, such as {\"$set\":{\"status\":\"shipped\"}}, or its Extended JSON string. Alternatively, an update pipeline using $set, $addFields, $project, $unset, $replaceRoot or $replaceWith. Replacement documents and server-side JavaScript are refused.",
+            "oneOf": [
+              {
+                "minProperties": 1,
+                "type": "object"
+              },
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "items": {
+                  "maxProperties": 1,
+                  "minProperties": 1,
+                  "type": "object"
+                },
+                "maxItems": 50,
+                "minItems": 1,
+                "type": "array"
+              }
+            ]
+          },
+          "upsert": {
+            "default": false,
+            "description": "Insert a document if no document matches the filter.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "connection",
+          "collection",
+          "filter",
+          "update"
+        ],
+        "type": "object"
+      },
+      "name": "mongo_update",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Update one document"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Update all documents matching a filter. The read document limit does not cap updates. Supports update operators or an update pipeline; upsert is optional.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "arrayFilters": {
+            "description": "Filters for positional array updates using $[identifier]. Available only with an update operator document.",
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "collection": {
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "Required when several databases are selected. Defaults to the sole selected database, or the database in a legacy connection string.",
+            "maxLength": 64,
+            "type": "string"
+          },
+          "filter": {
+            "description": "Required query filter in Extended JSON. An explicit empty object matches every document. Strings may use mongosh literals such as ObjectId and ISODate.",
+            "type": [
+              "object",
+              "string"
+            ]
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "update": {
+            "description": "An update operator document, such as {\"$set\":{\"status\":\"shipped\"}}, or its Extended JSON string. Alternatively, an update pipeline using $set, $addFields, $project, $unset, $replaceRoot or $replaceWith. Replacement documents and server-side JavaScript are refused.",
+            "oneOf": [
+              {
+                "minProperties": 1,
+                "type": "object"
+              },
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "items": {
+                  "maxProperties": 1,
+                  "minProperties": 1,
+                  "type": "object"
+                },
+                "maxItems": 50,
+                "minItems": 1,
+                "type": "array"
+              }
+            ]
+          },
+          "upsert": {
+            "default": false,
+            "description": "Insert a document if no document matches the filter.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "connection",
+          "collection",
+          "filter",
+          "update"
+        ],
+        "type": "object"
+      },
+      "name": "mongo_update_many",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Update matching documents"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Delete the first document matching a filter. Requires approval by default.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "Required when several databases are selected. Defaults to the sole selected database, or the database in a legacy connection string.",
+            "maxLength": 64,
+            "type": "string"
+          },
+          "filter": {
+            "description": "Required query filter in Extended JSON. An explicit empty object matches every document. Strings may use mongosh literals such as ObjectId and ISODate. Server-side JavaScript is refused.",
+            "type": [
+              "object",
+              "string"
+            ]
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "collection",
+          "filter"
+        ],
+        "type": "object"
+      },
+      "name": "mongo_delete",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Delete one document"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Delete every document matching a filter; the filter {} deletes all documents of the collection. Requires approval by default. The read document limit does not cap deletes.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "Required when several databases are selected. Defaults to the sole selected database, or the database in a legacy connection string.",
+            "maxLength": 64,
+            "type": "string"
+          },
+          "filter": {
+            "description": "Required query filter in Extended JSON. An explicit empty object matches every document. Strings may use mongosh literals such as ObjectId and ISODate. Server-side JavaScript is refused.",
+            "type": [
+              "object",
+              "string"
+            ]
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "collection",
+          "filter"
+        ],
+        "type": "object"
+      },
+      "name": "mongo_delete_many",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Delete matching documents"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Create an index from keys (1, -1, \"text\", \"hashed\" or \"2dsphere\" per field) with an optional name, unique, sparse, expireAfterSeconds and partialFilterExpression. Requires approval by default. Building an index on a large collection takes time and server resources.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "Required when several databases are selected. Defaults to the sole selected database, or the database in a legacy connection string.",
+            "maxLength": 64,
+            "type": "string"
+          },
+          "expireAfterSeconds": {
+            "description": "A TTL index: MongoDB deletes each document this many seconds after the date in its indexed field.",
+            "maximum": 2147483647,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "keys": {
+            "additionalProperties": {
+              "enum": [
+                1,
+                -1,
+                "text",
+                "hashed",
+                "2dsphere"
+              ]
+            },
+            "description": "The index's fields in order, each 1 (ascending), -1 (descending), \"text\", \"hashed\" or \"2dsphere\": {\"status\":1,\"created_at\":-1}.",
+            "maxProperties": 32,
+            "minProperties": 1,
+            "type": "object"
+          },
+          "name": {
+            "description": "Defaults to MongoDB's name for the keys, such as status_1_created_at_-1.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "partialFilterExpression": {
+            "description": "Index only the documents matching this filter, in Extended JSON. Can't be combined with sparse.",
+            "type": [
+              "object",
+              "string"
+            ]
+          },
+          "sparse": {
+            "default": false,
+            "description": "Index only documents that have the indexed fields.",
+            "type": "boolean"
+          },
+          "unique": {
+            "default": false,
+            "description": "Refuse documents that repeat the indexed values.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "connection",
+          "collection",
+          "keys"
+        ],
+        "type": "object"
+      },
+      "name": "mongo_create_index",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Create an index"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Drop one index of a collection by its name; the _id index can't be dropped. Requires approval by default.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "Required when several databases are selected. Defaults to the sole selected database, or the database in a legacy connection string.",
+            "maxLength": 64,
+            "type": "string"
+          },
+          "name": {
+            "description": "The index's name, as describe_connection lists it for the collection. _id_ and * are refused.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "collection",
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "mongo_drop_index",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Drop an index"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Document count, storage bytes and index bytes for one permitted collection.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "description": "The collection whose document and storage counts to read.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "Required when several databases are selected. Defaults to the sole selected database, or the database in a legacy connection string.",
+            "maxLength": 64,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "collection"
+        ],
+        "type": "object"
+      },
+      "name": "mongo_collection_stats",
+      "nature": "READ",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "type": "string"
+          },
+          "collections": {
+            "type": "integer"
+          },
+          "database": {
+            "type": "string"
+          },
+          "documents": {
+            "type": "integer"
+          },
+          "indexBytes": {
+            "type": "integer"
+          },
+          "storageBytes": {
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "database",
+          "collections",
+          "documents",
+          "storageBytes",
+          "indexBytes",
+          "truncated",
+          "collection"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Inspect collection storage"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Sum document counts and storage and index bytes over visible permitted collections in this database, within the call's deadline and limits.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "Required when several databases are selected. Defaults to the sole selected database, or the database in a legacy connection string.",
+            "maxLength": 64,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "mongo_database_stats",
+      "nature": "READ",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "collections": {
+            "type": "integer"
+          },
+          "database": {
+            "type": "string"
+          },
+          "documents": {
+            "type": "integer"
+          },
+          "indexBytes": {
+            "type": "integer"
+          },
+          "storageBytes": {
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "database",
+          "collections",
+          "documents",
+          "storageBytes",
+          "indexBytes",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Inspect database storage"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Create a normal collection with an optional JSON Schema validator, or a time-series collection. Requires approval by default.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "description": "The new collection.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "Required when several databases are selected. Defaults to the sole selected database, or the database in a legacy connection string.",
+            "maxLength": 64,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "timeSeries": {
+            "additionalProperties": false,
+            "properties": {
+              "granularity": {
+                "enum": [
+                  "seconds",
+                  "minutes",
+                  "hours"
+                ]
+              },
+              "metaField": {
+                "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$",
+                "type": "string"
+              },
+              "timeField": {
+                "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "timeField"
+            ],
+            "type": "object"
+          },
+          "validator": {
+            "description": "A declarative $jsonSchema validator using bsonType, required, properties, items and additionalProperties.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "connection",
+          "collection"
+        ],
+        "type": "object",
+        "x-requires-human-approval": true
+      },
+      "name": "mongo_create_collection",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Create a collection"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Rename the exact reviewed collection within its database. The destination must be allowed and unused. Requires approval by default.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "description": "The existing ordinary collection to rename.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "Required when several databases are selected. Defaults to the sole selected database, or the database in a legacy connection string.",
+            "maxLength": 64,
+            "type": "string"
+          },
+          "destination": {
+            "description": "New collection name in the same database.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "collection",
+          "destination"
+        ],
+        "type": "object",
+        "x-requires-human-approval": true
+      },
+      "name": "mongo_rename_collection",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Rename a collection"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Drop a collection with all its documents and indexes; system collections are refused. Requires approval by default.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "description": "The collection to drop with all its documents and indexes. system.* collections are refused.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "description": "Required when several databases are selected. Defaults to the sole selected database, or the database in a legacy connection string.",
+            "maxLength": 64,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "collection"
+        ],
+        "type": "object"
+      },
+      "name": "mongo_drop_collection",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Drop a collection"
+    }
+  ]
+}

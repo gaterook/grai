@@ -1,0 +1,965 @@
+{
+  "capabilities": [
+    "prepare",
+    "describe",
+    "health",
+    "suggest",
+    "masked"
+  ],
+  "configSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "advanced": {
+        "additionalProperties": false,
+        "description": "The Firestore emulator for development.",
+        "properties": {
+          "emulator": {
+            "description": "Dev connections only: the Firestore emulator of the Firebase Local Emulator Suite on this computer, such as http://localhost:8080. Requests go there instead of Google, without Google credentials, with the emulators' admin token, so its security rules don't apply. Only you set it: an AI import can't.",
+            "examples": [
+              "http://localhost:8080"
+            ],
+            "maxLength": 32,
+            "pattern": "^https?://(?:localhost|127\\.0\\.0\\.1|\\[::1\\]):(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])/?$",
+            "title": "Firestore emulator",
+            "type": "string",
+            "x-forbidden-env": [
+              "stage",
+              "prod"
+            ],
+            "x-person-only": true
+          }
+        },
+        "title": "Advanced",
+        "type": "object",
+        "x-collapsed": true
+      },
+      "collections": {
+        "description": "The collections agents may use. An ID such as orders or audit-* allows every collection with that ID, collection-group queries included; a path such as /orders or users/*/orders allows the collections at that path (* is one ID, ** any number). Empty: every collection the credentials may read.",
+        "examples": [
+          [
+            "orders",
+            "users/*/orders"
+          ]
+        ],
+        "items": {
+          "maxLength": 1500,
+          "pattern": "^/?[^/\\u0000-\\u001f\\u007f#%\\\\]+(/[^/\\u0000-\\u001f\\u007f#%\\\\]+)*$",
+          "type": "string"
+        },
+        "maxItems": 50,
+        "title": "Collections",
+        "type": "array",
+        "uniqueItems": true
+      },
+      "credentials": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "source": {
+                  "const": "serviceAccountKey"
+                }
+              },
+              "required": [
+                "source"
+              ]
+            },
+            "then": {
+              "properties": {
+                "serviceAccountKey": {
+                  "maxLength": 10000,
+                  "title": "Service account key",
+                  "type": "string",
+                  "writeOnly": true,
+                  "x-gateway-secret": "value",
+                  "x-widget": "textarea"
+                }
+              },
+              "required": [
+                "serviceAccountKey"
+              ]
+            }
+          }
+        ],
+        "patternProperties": {
+          "^(serviceAccountKey)$": {}
+        },
+        "properties": {
+          "impersonate": {
+            "description": "Recommended: each token is borrowed for a few minutes and limited to Datastore and Firestore. Grant roles/datastore.viewer, or roles/datastore.user for approved changes. Empty: calls use the sign-in or key itself.",
+            "examples": [
+              "gw-firestore@acme-stage.iam.gserviceaccount.com"
+            ],
+            "pattern": "^[a-z0-9-]+@[a-z0-9-]+\\.iam\\.gserviceaccount\\.com$",
+            "title": "Service account to impersonate",
+            "type": "string"
+          },
+          "lifetimeSeconds": {
+            "default": 900,
+            "description": "How long a borrowed token of the service account to impersonate lasts.",
+            "maximum": 3600,
+            "minimum": 300,
+            "title": "Token lifetime",
+            "type": "integer",
+            "x-unit": "s"
+          },
+          "quotaProject": {
+            "description": "The project whose API quota the calls use (x-goog-user-project); needs serviceusage.services.use. Empty: the credentials' own.",
+            "title": "Billed project",
+            "type": "string"
+          },
+          "source": {
+            "default": "adc",
+            "description": "Uses Application Default Credentials (ADC) on this computer. If sign-in is missing or expired, test the connection and choose Sign in with Google, or run gcloud auth application-default login in a terminal.",
+            "enum": [
+              "adc",
+              "serviceAccountKey"
+            ],
+            "title": "Authentication",
+            "x-enumTitles": [
+              "Existing Google sign-in (ADC)",
+              "Service account key (JSON)"
+            ]
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "title": "Credentials",
+        "type": "object"
+      },
+      "database": {
+        "default": "(default)",
+        "description": "The Firestore database ID: (default) for the project's default database.",
+        "examples": [
+          "(default)"
+        ],
+        "pattern": "^(\\(default\\)|[a-z][a-z0-9-]{2,61}[a-z0-9])$",
+        "title": "Database",
+        "type": "string"
+      },
+      "project": {
+        "description": "The ID of the Google Cloud project that holds the database.",
+        "examples": [
+          "acme-stage"
+        ],
+        "pattern": "^[a-z][a-z0-9-]{4,28}[a-z0-9]$",
+        "title": "Project",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project",
+      "credentials"
+    ],
+    "title": "Cloud Firestore",
+    "type": "object",
+    "x-card": {
+      "description": "Documents, collections, queries and counts. Changes wait for approval."
+    }
+  },
+  "description": "Documents, collections, queries and counts on Cloud Firestore. Changes wait for approval.",
+  "group": "Databases",
+  "icon": "database",
+  "id": "firestore",
+  "maxConcurrency": 4,
+  "name": "Cloud Firestore",
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Collection IDs at the root of the database or under one document, as far as agents may use them. Pages with nextCursor.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "nextCursor of the previous answer; leave it out for the first page.",
+            "maxLength": 8192,
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Most collection IDs to return.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "parent": {
+            "description": "A document whose subcollections to list, such as users/alice. Leave it out for the collections at the root.",
+            "maxLength": 6144,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "firestore_list_collections",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List Firestore collections"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "One document by its path, such as users/alice: its fields as plain JSON and its create and update times.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "document": {
+            "description": "The document's path: collection and document IDs in turn, such as users/alice or users/alice/orders/o-1.",
+            "maxLength": 6144,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "document"
+        ],
+        "type": "object"
+      },
+      "name": "firestore_get_document",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Read a Firestore document"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Documents of one collection, or of every collection with one ID, with where filters, orderBy and a limit. Pages with nextCursor.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "description": "The collection's path, such as users or users/alice/orders.",
+            "maxLength": 6144,
+            "minLength": 1,
+            "type": "string"
+          },
+          "collectionGroup": {
+            "description": "Instead of collection: a collection ID such as orders, to query every collection with that ID.",
+            "maxLength": 1500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "description": "nextCursor of the previous answer; leave it out for the first page.",
+            "maxLength": 8192,
+            "type": "string"
+          },
+          "limit": {
+            "default": 25,
+            "description": "Most documents to return; the endpoint caps it.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "orderBy": {
+            "description": "The order of the documents, such as [{\"field\": \"created\", \"direction\": \"desc\"}]. Ordering by a field leaves out documents without it.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "direction": {
+                  "default": "asc",
+                  "enum": [
+                    "asc",
+                    "desc"
+                  ]
+                },
+                "field": {
+                  "maxLength": 1500,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "field"
+              ],
+              "type": "object"
+            },
+            "maxItems": 5,
+            "type": "array"
+          },
+          "where": {
+            "description": "Filters that must all hold.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "field": {
+                  "description": "A field path such as status or address.city; a name with dots in backticks, `a.b`; __name__ for the document's path.",
+                  "maxLength": 1500,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "==",
+                    "!=",
+                    "\u003c",
+                    "\u003c=",
+                    "\u003e",
+                    "\u003e=",
+                    "array-contains",
+                    "array-contains-any",
+                    "in",
+                    "not-in"
+                  ]
+                },
+                "value": {
+                  "description": "Plain JSON, or one Firestore typed value such as {\"timestampValue\": \"2026-01-02T03:04:05Z\"}. A list for in, not-in and array-contains-any. null and NaN compare with == and != only."
+                }
+              },
+              "required": [
+                "field",
+                "op"
+              ],
+              "type": "object"
+            },
+            "maxItems": 10,
+            "type": "array"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "firestore_query",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Query a Firestore collection"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Counts the documents of one collection, or of every collection with one ID, that match where filters, without reading them; or sums or averages a numeric field over them. A count stops at upTo, at most 100000; one that reaches it means at least that many.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "aggregations": {
+            "description": "Default: one count. Up to five of count, sum and avg, such as [{\"op\": \"count\"}, {\"op\": \"sum\", \"field\": \"total\", \"alias\": \"revenue\"}].",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "alias": {
+                  "description": "The name of the result. Default: count, sum or avg, numbered when one comes twice.",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$",
+                  "type": "string"
+                },
+                "field": {
+                  "description": "sum and avg: the field path, such as total or price.amount.",
+                  "maxLength": 1500,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "op": {
+                  "description": "count: the documents that match. sum and avg: of the numbers in field; other values are skipped.",
+                  "enum": [
+                    "count",
+                    "sum",
+                    "avg"
+                  ]
+                },
+                "upTo": {
+                  "default": 100000,
+                  "description": "count: stop counting at this many documents; a count that reaches it means at least that many.",
+                  "maximum": 100000,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "op"
+              ],
+              "type": "object"
+            },
+            "maxItems": 5,
+            "minItems": 1,
+            "type": "array"
+          },
+          "collection": {
+            "description": "The collection's path, such as users or users/alice/orders.",
+            "maxLength": 6144,
+            "minLength": 1,
+            "type": "string"
+          },
+          "collectionGroup": {
+            "description": "Instead of collection: a collection ID such as orders, to count every collection with that ID.",
+            "maxLength": 1500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "where": {
+            "description": "Filters that must all hold, as in firestore_query.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "field": {
+                  "description": "A field path such as status or address.city; a name with dots in backticks, `a.b`; __name__ for the document's path.",
+                  "maxLength": 1500,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "==",
+                    "!=",
+                    "\u003c",
+                    "\u003c=",
+                    "\u003e",
+                    "\u003e=",
+                    "array-contains",
+                    "array-contains-any",
+                    "in",
+                    "not-in"
+                  ]
+                },
+                "value": {
+                  "description": "Plain JSON, or one Firestore typed value such as {\"timestampValue\": \"2026-01-02T03:04:05Z\"}. A list for in, not-in and array-contains-any. null and NaN compare with == and != only."
+                }
+              },
+              "required": [
+                "field",
+                "op"
+              ],
+              "type": "object"
+            },
+            "maxItems": 10,
+            "type": "array"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "firestore_count",
+      "nature": "READ",
+      "outputSchema": {
+        "properties": {
+          "aggregations": {
+            "items": {
+              "properties": {
+                "alias": {
+                  "type": "string"
+                },
+                "atLeast": {
+                  "description": "count: true when it reached upTo, so there are at least that many documents.",
+                  "type": "boolean"
+                },
+                "field": {
+                  "description": "sum and avg: the field, as a field path.",
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "count",
+                    "sum",
+                    "avg"
+                  ]
+                },
+                "upTo": {
+                  "description": "count: where it stops.",
+                  "type": "integer"
+                },
+                "value": {
+                  "description": "count: the documents. sum: an integer, or a number when one of the values isn't. avg: a number, or null when no document has a number there. An integer beyond 2^53, NaN and Infinity come as text.",
+                  "type": [
+                    "number",
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "alias",
+                "op",
+                "value"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "collection": {
+            "description": "The collection aggregated, by its path.",
+            "type": "string"
+          },
+          "collectionGroup": {
+            "description": "Instead of collection: the ID of every collection aggregated.",
+            "type": "string"
+          },
+          "readTime": {
+            "description": "When Firestore aggregated, RFC 3339.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "aggregations"
+        ],
+        "type": "object"
+      },
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Count Firestore documents"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Creates, sets, updates or deletes one document. You approve the exact write.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "document": {
+            "description": "The document's path, such as users/alice or users/alice/orders/o-1.",
+            "maxLength": 6144,
+            "minLength": 1,
+            "type": "string"
+          },
+          "fields": {
+            "description": "create, set and update: field names and values. Values are plain JSON (strings, numbers, true or false, null, lists, objects) or Firestore typed values such as {\"timestampValue\": \"2026-01-02T03:04:05Z\"} or {\"referenceValue\": \"users/alice\"}. A person approves the exact write.",
+            "maxProperties": 1000,
+            "type": "object"
+          },
+          "merge": {
+            "default": false,
+            "description": "set only: true writes only the given fields and keeps the others (a map field is written whole), and still creates the document when it's missing.",
+            "type": "boolean"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "operation": {
+            "description": "create: a new document, refused if it exists. set: write the document whole whether or not it exists: it creates the document or replaces every field. update: set the given fields of an existing document; the others stay. delete: remove an existing document (not its subcollections).",
+            "enum": [
+              "create",
+              "set",
+              "update",
+              "delete"
+            ]
+          }
+        },
+        "required": [
+          "connection",
+          "operation",
+          "document"
+        ],
+        "type": "object"
+      },
+      "name": "firestore_write",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Change a Firestore document (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Creates, sets, updates or deletes up to 100 documents in one atomic commit: all of the writes apply, or none. You approve the exact batch.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need these changes. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "writes": {
+            "description": "The writes, applied in one commit: all of them, or none when one is refused. A person approves the exact batch.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "document": {
+                  "description": "The document's path, such as users/alice. A document may appear only once in a batch.",
+                  "maxLength": 6144,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "fields": {
+                  "description": "create, set and update: field names and values, plain JSON or Firestore typed values such as {\"timestampValue\": \"2026-01-02T03:04:05Z\"}.",
+                  "maxProperties": 1000,
+                  "type": "object"
+                },
+                "merge": {
+                  "default": false,
+                  "description": "set only: true writes only the given fields and keeps the others (a map field is written whole), and still creates the document when it's missing.",
+                  "type": "boolean"
+                },
+                "operation": {
+                  "description": "As in firestore_write. create: a new document, refused if it exists. set: the document whole whether or not it exists. update: the given fields of an existing document; the others stay. delete: an existing document (not its subcollections).",
+                  "enum": [
+                    "create",
+                    "set",
+                    "update",
+                    "delete"
+                  ]
+                }
+              },
+              "required": [
+                "operation",
+                "document"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "connection",
+          "writes"
+        ],
+        "type": "object"
+      },
+      "name": "firestore_batch_write",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Change Firestore documents in one batch (needs approval)"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Read composite indexes of one permitted collection group.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "collectionGroup": {
+            "maxLength": 1500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "cursor": {
+            "maxLength": 10000,
+            "type": "string"
+          },
+          "limit": {
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connection",
+          "collectionGroup"
+        ],
+        "type": "object"
+      },
+      "name": "firestore_list_indexes",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "List composite indexes"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Start building a composite index with approved fields and query scope.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "collectionGroup": {
+            "maxLength": 1500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "fields": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "fieldPath": {
+                  "maxLength": 1500,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "mode": {
+                  "enum": [
+                    "ASCENDING",
+                    "DESCENDING",
+                    "CONTAINS"
+                  ]
+                }
+              },
+              "required": [
+                "fieldPath",
+                "mode"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100,
+            "minItems": 2,
+            "type": "array"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "queryScope": {
+            "default": "COLLECTION",
+            "enum": [
+              "COLLECTION",
+              "COLLECTION_GROUP"
+            ]
+          }
+        },
+        "required": [
+          "connection",
+          "collectionGroup",
+          "fields"
+        ],
+        "type": "object",
+        "x-requires-human-approval": true
+      },
+      "name": "firestore_create_index",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Create a composite index"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "defaultMode": "APPROVAL",
+      "description": "Delete the approved index ID of one permitted collection group.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "collectionGroup": {
+            "maxLength": 1500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "connection": {
+            "type": "string"
+          },
+          "indexId": {
+            "pattern": "^[A-Za-z0-9_-]{1,256}$",
+            "type": "string"
+          },
+          "note": {
+            "description": "Why you need this change. Shown to the approver as unverified.",
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "collectionGroup",
+          "indexId"
+        ],
+        "type": "object",
+        "x-requires-human-approval": true
+      },
+      "name": "firestore_delete_index",
+      "nature": "MUTATION",
+      "prodDefaultMode": "APPROVAL",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Delete a composite index"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Get the rule source deployed for this database.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection"
+        ],
+        "type": "object"
+      },
+      "name": "firestore_read_rules",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Read deployed Firestore rules"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "defaultMode": "READ_ONLY",
+      "description": "Compile proposed rules source. No test cases run or documents are read.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "source": {
+            "description": "Proposed Firestore Rules source to compile without executing simulations.",
+            "maxLength": 131072,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "source"
+        ],
+        "type": "object"
+      },
+      "name": "firestore_check_rules",
+      "nature": "READ",
+      "prodDefaultMode": "READ_ONLY",
+      "resultShape": "JSON",
+      "risk": {
+        "egress": "NONE",
+        "privateData": true,
+        "untrustedContent": true
+      },
+      "title": "Check Firestore rules syntax"
+    }
+  ]
+}

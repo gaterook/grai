@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"slices"
 	"strings"
 
 	"github.com/gaterook/grai/internal/catalog"
@@ -40,9 +39,6 @@ func packagedRuntime(home string, index packages.Index) (*RuntimeDiscovery, erro
 			return nil, fmt.Errorf("mismatched packaged module %q", asset.ID)
 		}
 		for _, info := range moduleDescriptors(manifest, packages.ActivePath(home, asset), asset.RawSHA256) {
-			if slices.Contains(asset.ExcludedTypes, info.ConnectorType) {
-				continue
-			}
 			if _, dup := d.ByType[info.ConnectorType]; dup {
 				return nil, fmt.Errorf("duplicate packaged type %s", info.ConnectorType)
 			}
@@ -137,16 +133,7 @@ func (e *Engine) configurePackagedHost(spec *gpp.HostSpec, mod ModuleInfo) error
 	spec.Native = asset.Platform != ""
 	spec.Prepare = func(ctx context.Context, startup *gpp.HostSpec) error {
 		startup.TypeToolHashes = make(map[string]map[string]string)
-		expected := e.runtime.ByType
-		if len(asset.ExcludedTypes) > 0 {
-			// Verify every definition served by this JAR, including the types
-			// routed elsewhere. No unverified declarations can disappear at load.
-			expected = map[string]ModuleInfo{}
-			for _, info := range moduleDescriptors(*mod.Manifest, mod.JARPath, mod.SHA256) {
-				expected[info.ConnectorType] = info
-			}
-		}
-		for id, info := range expected {
+		for id, info := range e.runtime.ByType {
 			if info.ModuleID != mod.ModuleID {
 				continue
 			}

@@ -27,18 +27,27 @@ func main() {
 	root := flag.String("runtime", "dist/runtime", "source plugin host and modules")
 	out := flag.String("out", "dist/packages", "output directory")
 	version := flag.String("version", "", "release version")
-	worker := flag.String("worker", "", "optional Go SQL executable")
-	native := flag.String("candidate-types", "", "build a test index with the specified comma-separated native connector types or all")
+	export := flag.Bool("export-descriptors", false, "refresh Go descriptors from a verified full reference build")
+	native := flag.String("candidate-types", "all", "compatibility option, only all is supported")
 	target := flag.String("target", runtime.GOOS+"-"+runtime.GOARCH, "worker platform")
 	write := flag.Bool("write-contract", false, "regenerate the checked-in connector contract for review")
 	flag.Parse()
-	if err := pack(*root, *out, *version, *worker, *target, *write, *native); err != nil {
+	var err error
+	switch {
+	case *export:
+		err = exportDescriptors(*root)
+	case *native != "all":
+		err = fmt.Errorf("partial connector builds are not supported")
+	default:
+		err = pack(*root, *out, *version, *target, *write)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func pack(root, out, version, worker, target string, write bool, candidates string) error {
+func pack(root, out, version, target string, write bool) error {
 	if version == "" {
 		return fmt.Errorf("version is required")
 	}
@@ -46,17 +55,12 @@ func pack(root, out, version, worker, target string, write bool, candidates stri
 		return err
 	}
 	idx := packages.Index{Version: version}
-	// Keep replaced Java archives out of the distribution glob. Compute
-	// every source contract before deciding which runtime will serve it.
-	stage := out
-	if candidates != "" {
-		var err error
-		stage, err = os.MkdirTemp(out, ".candidate-")
-		if err != nil {
-			return err
-		}
-		defer os.RemoveAll(stage)
+	// Stage the complete platform release before changing the output.
+	stage, err := os.MkdirTemp(out, ".stage-")
+	if err != nil {
+		return err
 	}
+	defer os.RemoveAll(stage)
 	add := func(dir, id, path string, manifest json.RawMessage, platform string) error {
 		src, err := os.Open(path)
 		if err != nil {
@@ -101,7 +105,14 @@ func pack(root, out, version, worker, target string, write bool, candidates stri
 		return err
 	}
 	sort.Strings(files)
+	descriptors, err := nativeDescriptors(descriptorDir)
+	if err != nil {
+		return err
+	}
 	seen := map[string]bool{}
+	for kind := range descriptors {
+		seen[kind] = true
+	}
 	for _, path := range files {
 		if strings.HasPrefix(filepath.Base(path), "original-") {
 			continue
@@ -111,34 +122,16 @@ func pack(root, out, version, worker, target string, write bool, candidates stri
 			return err
 		}
 		var m struct {
-			ID, Version, Type string
-			Types             []struct{ ID string }
+			ID, Version string
+			Types       []struct{ ID string }
 		}
 		if err = json.Unmarshal(manifest, &m); err != nil {
 			return err
 		}
-		if m.ID == "" || strings.Trim(m.ID, "abcdefghijklmnopqrstuvwxyz0123456789-") != "" || m.Version == "" {
-			return fmt.Errorf("invalid module in %q", path)
+		if !jdbc(m.ID) || m.Version == "" || len(m.Types) != 1 || m.Types[0].ID != m.ID || seen[m.ID] {
+			return fmt.Errorf("expected only H2 and Access JARs, invalid or duplicate module %q", path)
 		}
-		if _, ok := idx.Find(m.ID); ok || m.ID == "go-sql" {
-			return fmt.Errorf("duplicate or reserved ID %q", m.ID)
-		}
-		var ids []string
-		if m.Type != "" {
-			ids = append(ids, m.Type)
-		}
-		for _, t := range m.Types {
-			ids = append(ids, t.ID)
-		}
-		if len(ids) == 0 {
-			return fmt.Errorf("missing types for %s", m.ID)
-		}
-		for _, id := range ids {
-			if _, ok := catalog.FindConnectorType(id); !ok || seen[id] || id == "mcp-server" {
-				return fmt.Errorf("unrecognized or duplicate connector %q", id)
-			}
-			seen[id] = true
-		}
+		seen[m.ID] = true
 		if err = add(stage, m.ID, path, manifest, ""); err != nil {
 			return err
 		}
@@ -148,51 +141,35 @@ func pack(root, out, version, worker, target string, write bool, candidates stri
 			return fmt.Errorf("no driver packaged for %s", c.Type)
 		}
 	}
+	selection, err := allNativeTypes(seen)
+	if err != nil {
+		return err
+	}
+	if err := buildNative(&idx, stage, target, selection, descriptors, add); err != nil {
+		return err
+	}
+	if err := checkRouting(idx, target); err != nil {
+		return err
+	}
 	if err := checkContract(idx, write); err != nil {
 		return err
 	}
-	if candidates != "" {
-		if candidates == "all" {
-			candidates, err = allCandidates(seen)
-			if err != nil {
+	retain := map[string]bool{}
+	for _, a := range idx.Assets {
+		if err := os.Rename(filepath.Join(stage, a.File), filepath.Join(out, a.File)); err != nil {
+			return err
+		}
+		retain[a.File] = true
+	}
+	stale, err := filepath.Glob(filepath.Join(out, "grai-runtime-*.gz"))
+	if err != nil {
+		return err
+	}
+	for _, path := range stale {
+		if !retain[filepath.Base(path)] {
+			if err := os.Remove(path); err != nil {
 				return err
 			}
-		}
-		if err := buildCandidates(&idx, stage, target, candidates, add); err != nil {
-			return err
-		}
-		if err := checkContract(idx, false); err != nil {
-			return err
-		}
-	}
-	if candidates != "" {
-		for _, a := range idx.Assets {
-			if err := os.Rename(filepath.Join(stage, a.File), filepath.Join(out, a.File)); err != nil {
-				return err
-			}
-		}
-	}
-	if worker != "" {
-		tools, err := os.ReadFile("workers/sql/tools.json")
-		if err != nil {
-			return err
-		}
-		// Keep the prototype out of the release index and distribution glob.
-		dir := filepath.Join(out, "pilot")
-		if err = os.MkdirAll(dir, 0755); err != nil {
-			return err
-		}
-		if err = add(dir, "go-sql", worker, tools, target); err != nil {
-			return err
-		}
-		last := len(idx.Assets) - 1
-		data, err := json.Marshal(idx.Assets[last])
-		if err != nil {
-			return err
-		}
-		idx.Assets = idx.Assets[:last]
-		if err = os.WriteFile(filepath.Join(dir, "worker.json"), data, 0644); err != nil {
-			return err
 		}
 	}
 	var buf bytes.Buffer
