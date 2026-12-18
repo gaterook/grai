@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -19,17 +20,20 @@ var (
 )
 
 type options struct {
+	SSHTunnel  tunnelOptions
 	Connection struct {
-		File, Host, Database, SSLMode string
-		Port                          int
-		Databases                     []string
+		File, Host, Database, SSLMode, CACertificate string
+		Port                                         int
+		Databases                                    []string
 	}
 	Credentials struct{ User string }
 	Advanced    struct {
 		StatementTimeoutMs, ConnectTimeoutMs, PoolSize int
 		BusyTimeoutMs                                  *int
 		ForeignKeys                                    *bool
-		DefaultSchema                                  string
+		DefaultSchema, DiscoveryDatabase               string
+		SchemaAllowlist, AllowedFunctions              []string
+		AllowPublicKeyRetrieval                        bool
 	}
 }
 
@@ -54,10 +58,14 @@ type query struct {
 	mutation, human                              bool
 	origin                                       []gpp.Column
 	owner                                        owner
+	serverInfo                                   struct{ BuiltinFunctions []string }
 }
 
 func newQuery(c gpp.ConnectionConfig, database string) (query, error) {
 	q := query{kind: c.Type}
+	if len(c.Metadata) > 0 {
+		_ = json.Unmarshal(c.Metadata, &q.serverInfo)
+	}
 	dec := json.NewDecoder(bytes.NewReader(c.Config))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&q.cfg) != nil {
@@ -80,12 +88,15 @@ func newQuery(c gpp.ConnectionConfig, database string) (query, error) {
 		}
 		q.database = target.Database
 		if target.Databases != nil {
-			if len(target.Databases) != 1 {
+			if len(target.Databases) == 0 || len(target.Databases) > 1 && database == "" {
 				return q, errConfig
 			}
 			q.database = target.Databases[0]
+			if database != "" && slices.Contains(target.Databases, database) {
+				q.database = database
+			}
 		}
-		if !identifier.MatchString(q.database) || database != "" && database != q.database {
+		if q.database == "" || len(q.database) > 128 || strings.IndexByte(q.database, 0) >= 0 || database != "" && database != q.database {
 			return q, errConfig
 		}
 		if c.Type == "postgres" {
@@ -96,11 +107,11 @@ func newQuery(c gpp.ConnectionConfig, database string) (query, error) {
 		} else {
 			q.schema = q.database
 		}
-		if !identifier.MatchString(q.schema) || reservedSchema(q.schema) {
+		if q.schema == "" || len(q.schema) > 128 || strings.IndexByte(q.schema, 0) >= 0 || reservedSchema(q.schema) {
 			return q, errConfig
 		}
 		switch target.SSLMode {
-		case "", "auto", "verify-full", "disable":
+		case "", "auto", "verify-full", "verify-ca", "require", "disable":
 		default:
 			return q, errConfig
 		}
@@ -123,7 +134,7 @@ func plan(c gpp.ConnectionConfig, tool string, raw, section json.RawMessage) (qu
 	if err != nil {
 		return q, err
 	}
-	if c.Type == "sqlite" {
+	if c.Type == "sqlite" || c.Type == "postgres" {
 		return q.preparePlan(tool, a, section)
 	}
 	if len(section) > 0 {
@@ -201,7 +212,7 @@ func (q query) quote(s string) string {
 	if q.kind == "mysql" {
 		delim = "\x60"
 	}
-	return delim + s + delim
+	return delim + strings.ReplaceAll(s, delim, delim+delim) + delim
 }
 
 func (q query) bind(i int) string {

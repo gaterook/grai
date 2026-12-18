@@ -55,6 +55,9 @@ func (q query) allowed(schema, table string) bool {
 	if q.kind == "sqlite" {
 		schema, table = strings.ToLower(schema), strings.ToLower(table)
 	}
+	if len(q.cfg.Advanced.SchemaAllowlist) > 0 && !slices.ContainsFunc(q.cfg.Advanced.SchemaAllowlist, func(entry string) bool { return match(entry, schema) && (!reservedSchema(schema) || entry == schema) }) {
+		return false
+	}
 	if len(q.policy.Allowlist) == 0 {
 		return true
 	}
@@ -88,7 +91,13 @@ var deniedSQLite = strings.Fields("load_extension fts3_tokenizer sqlite_dbpage s
 
 func (q query) denied(name string) bool {
 	name = strings.ToLower(name)
-	for _, list := range [][]string{deniedSQLite, q.policy.DeniedFunctions} {
+	denied := deniedSQLite
+	if q.kind == "postgres" {
+		denied = postgresDenied
+	} else if q.kind == "mysql" {
+		denied = mysqlDenied
+	}
+	for _, list := range [][]string{denied, q.policy.DeniedFunctions} {
 		for _, p := range list {
 			if match(strings.ToLower(p), name) {
 				return true
@@ -140,6 +149,13 @@ func (q query) preparePlan(tool string, a arguments, section json.RawMessage) (q
 		if err != nil || len(tokens) != 1 && len(tokens) != 3 || !tokens[0].ident {
 			return q, errObject
 		}
+		if q.kind == "postgres" {
+			for i := range tokens {
+				if !tokens[i].quoted {
+					tokens[i].text = strings.ToLower(tokens[i].text)
+				}
+			}
+		}
 		if len(tokens) == 3 {
 			if tokens[1].text != "." || !tokens[2].ident {
 				return q, errObject
@@ -161,7 +177,13 @@ func (q query) preparePlan(tool string, a arguments, section json.RawMessage) (q
 			return q, errRehearse
 		}
 		q.statement = a.SQL
-		if err := q.analyzeSQLite(); err != nil {
+		var err error
+		if q.kind == "postgres" {
+			err = q.analyzePostgres()
+		} else {
+			err = q.analyzeSQLite()
+		}
+		if err != nil {
 			return q, err
 		}
 	default:

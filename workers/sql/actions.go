@@ -139,7 +139,7 @@ func (w *worker) execute(ctx context.Context, p gpp.ExecuteParams) (gpp.ToolResu
 	if err != nil && p.Approved && p.ApprovalID != "" && json.Unmarshal(p.PreparedState, &d) == nil && d.Digest == digest(p.Connection, p.Tool, p.Arguments) {
 		err = nil
 	}
-	if err != nil && p.Connection.Type == "sqlite" {
+	if err != nil && p.Connection.Type != "mysql" {
 		return empty, err
 	}
 	q, err := plan(p.Connection, p.Tool, p.Arguments, d.Policy)

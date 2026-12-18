@@ -3,7 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
+
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -187,9 +187,8 @@ func (q query) target(ctx context.Context, grant gpp.EgressGrant) (string, int, 
 			port = 3306
 		}
 	}
-	address := net.JoinHostPort(c.Host, strconv.Itoa(port))
-	if !slices.Contains(grant.Hosts, c.Host) || slices.Contains(grant.CorePorts, port) ||
-		(c.Port != 0 || len(grant.TCP) > 0) && !slices.Contains(grant.TCP, address) {
+
+	if !q.granted(grant) {
 		return "", 0, errDestination
 	}
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", c.Host)
@@ -208,9 +207,16 @@ func (w *worker) open(ctx context.Context, p gpp.ExecuteParams, q query) (*sql.D
 	if q.kind == "sqlite" {
 		return q.sqlite(w.home)
 	}
-	ip, port, err := q.target(ctx, p.Egress)
-	if err != nil {
-		return nil, err
+	if !q.granted(p.Egress) {
+		return nil, errDestination
+	}
+	ip, port := "127.0.0.1", q.port()
+	var err error
+	if q.cfg.SSHTunnel.Host == "" {
+		ip, port, err = q.target(ctx, p.Egress)
+		if err != nil {
+			return nil, err
+		}
 	}
 	user, pw, err := w.login(ctx, p, q.cfg.Credentials.User)
 	if err != nil {
@@ -220,14 +226,17 @@ func (w *worker) open(ctx context.Context, p gpp.ExecuteParams, q query) (*sql.D
 	if timeout == 0 {
 		timeout = 5 * time.Second
 	}
-	var encryption *tls.Config
-	if q.cfg.Connection.SSLMode != "disable" {
-		encryption = &tls.Config{ServerName: q.cfg.Connection.Host, MinVersion: tls.VersionTLS12}
+	encryption, err := q.tlsConfig()
+	if err != nil {
+		return nil, err
 	}
 	addr := net.JoinHostPort(ip, strconv.Itoa(port))
 	dial := func(ctx context.Context, network, target string) (net.Conn, error) {
 		if network != "tcp" || target != addr {
 			return nil, errDestination
+		}
+		if q.cfg.SSHTunnel.Host != "" {
+			return w.tunnel(ctx, p, q, timeout)
 		}
 		return (&net.Dialer{Timeout: timeout}).DialContext(ctx, network, addr)
 	}
@@ -243,13 +252,13 @@ func (w *worker) open(ctx context.Context, p gpp.ExecuteParams, q query) (*sql.D
 	}
 	// pgx requires ParseConfig to initialize its internal defaults. Do not
 	// interpolate any user, password or database data into connection strings.
-	cfg, err := pgx.ParseConfig("host=127.0.0.1 user=pilot dbname=postgres sslmode=disable")
+	cfg, err := pgx.ParseConfig("host=127.0.0.1 user=grai dbname=postgres sslmode=disable")
 	if err != nil {
 		return nil, err
 	}
 	cfg.Host, cfg.Port, cfg.User, cfg.Password, cfg.Database = ip, uint16(port), user, pw, q.database
 	cfg.TLSConfig, cfg.Fallbacks, cfg.ConnectTimeout, cfg.DialFunc = encryption, nil, timeout, dial
-	cfg.RuntimeParams = map[string]string{"search_path": "pg_catalog"}
+	cfg.RuntimeParams = map[string]string{"search_path": q.quote(q.schema), "standard_conforming_strings": "on", "application_name": "grai"}
 	return stdlib.OpenDB(*cfg), nil
 }
 
@@ -305,6 +314,16 @@ func (w *worker) perform(parent context.Context, p gpp.ExecuteParams, q query) (
 		return empty, errConfig
 	}
 	q.limit = min(q.limit, p.Limits.MaxRows)
+	if q.kind == "postgres" {
+		switch q.tool {
+		case "sql_list_schemas", "sql_describe_table", "sql_list_objects", "sql_describe_object":
+			return q.postgresCatalog(ctx, tx, p.Limits)
+		case "sql_query":
+			if err := q.pgOrigins(ctx, conn); err != nil {
+				return empty, err
+			}
+		}
+	}
 	if q.kind == "sqlite" {
 		switch q.tool {
 		case "sql_list_objects", "sql_describe_object":
@@ -324,6 +343,9 @@ func (w *worker) perform(parent context.Context, p gpp.ExecuteParams, q query) (
 	}
 	switch q.tool {
 	case "sql_explain":
+		if q.kind == "postgres" {
+			return q.pgExplain(ctx, tx)
+		}
 		return q.sqliteExplain(ctx, tx)
 	case "sql_execute":
 		return q.change(ctx, tx, p.Limits)

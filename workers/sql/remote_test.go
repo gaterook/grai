@@ -23,7 +23,10 @@ type testSecrets string
 func (secret testSecrets) HandleNotification(string, json.RawMessage) {}
 func (secret testSecrets) HandleRequest(_ context.Context, method string, raw json.RawMessage) (any, error) {
 	var p gpp.SecretFieldParams
-	if json.Unmarshal(raw, &p) == nil && p.CallToken == "test-token" && p.Field == "/credentials/password" {
+	if method == gpp.MethodCallerScope && json.Unmarshal(raw, &p) == nil {
+		return object{"scope": p.CallToken}, nil
+	}
+	if json.Unmarshal(raw, &p) == nil && p.CallToken == "test-token" && (p.Field == "/credentials/password" || method == gpp.MethodCallerScope) {
 		switch method {
 		case gpp.MethodSecretsMeta:
 			return gpp.SecretMetaResult{Set: true, Source: "local"}, nil
@@ -94,12 +97,33 @@ func TestRemoteDatabases(t *testing.T) {
 				time.Sleep(time.Second)
 			}
 			peer := rpc(t, t.TempDir(), testSecrets(secret))
-			conn := gpp.ConnectionConfig{Name: "sample", Type: kind, SecretFields: []string{"/credentials/password"}, Config: json.RawMessage(fmt.Sprintf(`{"connection":{"host":"127.0.0.1","port":%d,"database":"app","sslMode":"disable"},"credentials":{"user":"reader"}}`, n))}
+			conn := gpp.ConnectionConfig{ID: "test-remote", Name: "sample", Type: kind, SecretFields: []string{"/credentials/password"}, Config: json.RawMessage(fmt.Sprintf(`{"connection":{"host":"127.0.0.1","port":%d,"database":"app","sslMode":"disable"},"credentials":{"user":"reader"}}`, n))}
 			grant := gpp.EgressGrant{Hosts: []string{host}, TCP: []string{endpoint}, AllowPrivate: []string{"127.0.0.0/8"}}
 			res, err := peer.Call(ctx, gpp.MethodConnectorTest, gpp.TestParams{Connection: conn, CallToken: "test-token", Generation: generation, Egress: grant})
 			var test gpp.TestResult
 			if err != nil || json.Unmarshal(res, &test) != nil || !test.OK {
 				t.Fatalf("test failed: %v %s", err, res)
+			}
+			res, err = peer.Call(ctx, gpp.MethodConnectorDiscoverDatabases, gpp.TestParams{Connection: conn, CallToken: "test-token", Generation: generation, Egress: grant})
+			if err != nil || !strings.Contains(string(res), "app") {
+				t.Fatalf("discovery: %s, %v", res, err)
+			}
+			if kind == "postgres" {
+				c := client{peer: peer, token: "test-token", grant: grant, conn: conn}
+				c.check(t, "sql_list_schemas", object{"pattern": "not%"}, "notes")
+				c.check(t, "sql_describe_table", object{"table": "notes", "indexHealth": true}, "notes_pkey", "indexHealth")
+				c.check(t, "sql_query", object{"sql": "SELECT body AS alias FROM notes WHERE id=1"}, "hello", "sourceColumn", "notes")
+				c.check(t, "sql_explain", object{"sql": "SELECT * FROM notes", "analyze": true}, "Seq Scan", "actualTimeMs")
+				c.check(t, "sql_execute", object{"sql": "UPDATE notes SET body='new' WHERE id=1 RETURNING id,body"}, "new", "committed")
+				c.check(t, "sql_execute", object{"sql": "CREATE VIEW notes_view AS SELECT * FROM notes"}, "committed")
+				c.check(t, "sql_list_objects", object{}, "notes_view")
+				c.check(t, "sql_describe_object", object{"object": "notes_view"}, "notes_view", "SELECT")
+				c.check(t, "sql_query", object{"sql": "SELECT n.body FROM notes n JOIN notes_view v USING(id)"}, "new")
+				if _, err := c.call(ctx, "never", "sql_execute", object{"sql": "DELETE FROM notes"}, false); err == nil {
+					t.Fatal("unapproved mutation")
+				}
+				c.checkCancellation(t, "SELECT pg_sleep(15)")
+				return
 			}
 			for tool, arg := range map[string]string{"sql_list_schemas": `{"pattern":"not%"}`, "sql_describe_table": `{"table":"notes"}`, "sql_query": `{"sql":"SELECT id,body FROM notes WHERE body = 'hello'"}`} {
 				data, err := peer.Call(ctx, gpp.MethodConnectorExecute, gpp.ExecuteParams{Generation: generation, CallToken: "test-token", Tool: tool, Connection: conn, Egress: grant, Arguments: json.RawMessage(arg), Limits: gpp.Limits{MaxRows: 10, MaxResponseBytes: 1 << 20}})

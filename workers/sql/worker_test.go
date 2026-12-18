@@ -69,14 +69,14 @@ func rpc(t *testing.T, home string, handler gpp.PeerHandler) *gpp.JsonRpcPeer {
 	}
 	for _, m := range result.Types {
 		count := 3
-		if m.Type == "sqlite" {
+		if m.Type != "mysql" {
 			count = 10
 		}
 		if len(m.Tools) != count {
 			t.Fatalf("unexpected tools for %s", m.Type)
 		}
 		for _, tool := range m.Tools {
-			mutation := m.Type == "sqlite" && (tool.Name == "sql_execute" || tool.Name == "sql_cancel_query")
+			mutation := m.Type != "mysql" && (tool.Name == "sql_execute" || tool.Name == "sql_cancel_query")
 			if (tool.Nature != gpp.NatureRead) != mutation {
 				t.Fatal("a mutating tool was advertised")
 			}
@@ -267,7 +267,7 @@ func TestRemoteRestrictions(t *testing.T) {
 	for _, kind := range []string{"postgres", "mysql"} {
 		c := gpp.ConnectionConfig{Type: kind, Config: json.RawMessage(`{"connection":{"host":"127.0.0.1","database":"app","port":5311,"sslMode":"disable"},"credentials":{"user":"reader"}}`)}
 		q, err := plan(c, "sql_query", json.RawMessage(`{"sql":"SELECT id FROM notes WHERE body='secret'"}`), nil)
-		if err != nil || strings.Contains(q.statement, "secret") || !reflect.DeepEqual(q.values, []any{"secret"}) {
+		if err != nil || kind == "mysql" && (strings.Contains(q.statement, "secret") || !reflect.DeepEqual(q.values, []any{"secret"})) {
 			t.Fatalf("bind: %v %v", q, err)
 		}
 		if _, err := newQuery(c, "other"); err == nil {

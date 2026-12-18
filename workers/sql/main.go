@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/gaterook/grai/internal/gpp"
 )
@@ -151,7 +150,7 @@ func (w *worker) HandleRequest(ctx context.Context, method string, raw json.RawM
 		if p.Connection.Type == "sqlite" {
 			return w.sqliteSuggest(ctx, p), nil
 		}
-		return gpp.Suggestions{}, nil
+		return w.remoteSuggest(ctx, p), nil
 	case gpp.MethodConnectorDiscoverDatabases, gpp.MethodConnectorTest, gpp.MethodConnectorHealth:
 		var p gpp.TestParams
 		if json.Unmarshal(raw, &p) != nil || p.CallToken == "" || w.tools(p.Connection.Type) == nil {
@@ -159,6 +158,9 @@ func (w *worker) HandleRequest(ctx context.Context, method string, raw json.RawM
 		}
 		if method == gpp.MethodConnectorDiscoverDatabases && p.Connection.Type == "sqlite" {
 			return gpp.TestResult{Error: &gpp.TestError{Code: "sql.database", Message: "A SQLite connection is one database file: choose it."}}, nil
+		}
+		if method == gpp.MethodConnectorDiscoverDatabases {
+			return w.remoteProbe(ctx, p, true), nil
 		}
 		res := w.test(ctx, p)
 		if method == gpp.MethodConnectorHealth {
@@ -210,21 +212,12 @@ func publicError(err error) string {
 }
 
 func (w *worker) test(ctx context.Context, p gpp.TestParams) gpp.TestResult {
-	start := time.Now()
+	if p.Connection.Type != "sqlite" {
+		return w.remoteProbe(ctx, p, false)
+	}
 	q, err := newQuery(p.Connection, "")
-	q.tool = "test"
-	if err == nil && q.kind == "sqlite" {
-		return w.sqliteProbe(ctx, q)
-	}
-	if err == nil {
-		_, err = w.perform(ctx, gpp.ExecuteParams{Connection: p.Connection, CallToken: p.CallToken, Limits: p.Limits, TimeoutMs: p.TimeoutMs, Egress: p.Egress}, q)
-	}
-	res := gpp.TestResult{OK: err == nil, LatencyMs: time.Since(start).Milliseconds()}
 	if err != nil {
-		res.Error = &gpp.TestError{Code: "SQL_TEST_FAILED", Message: publicError(err)}
-	} else {
-		res.Permissions = &gpp.TestPermissions{Level: "READ_ONLY", Read: "SQL read access"}
-		res.Checks = []gpp.TestCheck{{Name: "Read-only transaction", OK: true, Ms: res.LatencyMs}}
+		return gpp.TestResult{Error: &gpp.TestError{Code: "SQL_TEST_FAILED", Message: publicError(err)}}
 	}
-	return res
+	return w.sqliteProbe(ctx, q)
 }
