@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,10 +32,11 @@ type SSHHostKeys struct {
 	KnownHosts string
 }
 type SSHHost struct {
-	Host, Username string
-	Port           int
-	Credentials    SSHCredentials
-	HostKeys       SSHHostKeys
+	Host, Username   string
+	Port             int
+	Credentials      SSHCredentials
+	HostKeys         SSHHostKeys
+	LegacyAlgorithms bool `json:"-"`
 }
 
 func (h SSHHost) Address() string {
@@ -191,6 +193,16 @@ func (h SSHHost) credential(ctx context.Context, s Session, ptr string, forward 
 					return nil, sshLogin
 				}
 			}
+			if signer.PublicKey().Type() == ssh.KeyAlgoRSA && !h.LegacyAlgorithms {
+				rsaSigner, ok := signer.(ssh.AlgorithmSigner)
+				if !ok {
+					return nil, sshLogin
+				}
+				signer, e = ssh.NewSignerWithAlgorithms(rsaSigner, []string{ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256})
+				if e != nil {
+					return nil, sshLogin
+				}
+			}
 			if cert != "" {
 				pub, _, _, rest, e := ssh.ParseAuthorizedKey([]byte(cert))
 				c, ok := pub.(*ssh.Certificate)
@@ -243,6 +255,7 @@ func (h SSHHost) SSHClient(ctx context.Context, s Session, conn net.Conn, pointe
 			}
 		}
 	}
+	ConfigureTunnelAlgorithms(cfg, h.LegacyAlgorithms)
 	c, chans, reqs, e := ssh.NewClientConn(conn, h.Address(), cfg)
 	if e != nil {
 		conn.Close()
@@ -253,4 +266,27 @@ func (h SSHHost) SSHClient(ctx context.Context, s Session, conn net.Conn, pointe
 	}
 	conn.SetDeadline(time.Time{})
 	return ssh.NewClient(c, chans, reqs), nil
+}
+
+// ConfigureTunnelAlgorithms applies the connection's explicit compatibility
+// preference without changing the trusted keys or the verification callback.
+// Prefer modern algorithms even when the peer needs legacy compatibility.
+func ConfigureTunnelAlgorithms(cfg *ssh.ClientConfig, legacy bool) {
+	algorithms := ssh.SupportedAlgorithms()
+	cfg.Ciphers = algorithms.Ciphers
+	cfg.KeyExchanges = algorithms.KeyExchanges
+	cfg.MACs = slices.DeleteFunc(algorithms.MACs, func(x string) bool { return x == ssh.HMACSHA1 })
+	if len(cfg.HostKeyAlgorithms) == 0 {
+		cfg.HostKeyAlgorithms = algorithms.HostKeys
+	}
+	if legacy {
+		cfg.Ciphers = append(cfg.Ciphers, ssh.InsecureCipherAES128CBC)
+		cfg.KeyExchanges = append(cfg.KeyExchanges, ssh.InsecureKeyExchangeDH14SHA1)
+		cfg.MACs = append(cfg.MACs, ssh.HMACSHA1)
+		if slices.Contains(cfg.HostKeyAlgorithms, ssh.KeyAlgoRSASHA256) && !slices.Contains(cfg.HostKeyAlgorithms, ssh.KeyAlgoRSA) {
+			cfg.HostKeyAlgorithms = append(cfg.HostKeyAlgorithms, ssh.KeyAlgoRSA)
+		}
+	} else {
+		cfg.HostKeyAlgorithms = slices.DeleteFunc(cfg.HostKeyAlgorithms, func(algo string) bool { return !slices.Contains(algorithms.HostKeys, algo) })
+	}
 }

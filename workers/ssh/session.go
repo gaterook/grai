@@ -86,12 +86,14 @@ func settings(c gpp.ConnectionConfig) (config, error) {
 			v.Credentials.Method = "password"
 		}
 	}
+	v.Connection.LegacyAlgorithms = v.Advanced.LegacyAlgorithms
 	v.Connection.Credentials = v.Credentials
 	v.Connection.HostKeys = v.HostKeys
 	if !validHost(v.Connection) {
 		return v, configError
 	}
 	if j := v.Jump; j != nil {
+		j.LegacyAlgorithms = v.Advanced.LegacyAlgorithms
 		if j.Port == 0 {
 			j.Port = 22
 		}
