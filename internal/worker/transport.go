@@ -28,6 +28,20 @@ var bucketLabel = regexp.MustCompile("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 // Permit virtual buckets only below the configured S3 endpoint. Pinecone
 // data hosts are restricted to the service namespace and public addresses.
 func httpGrant(c gpp.ConnectionConfig, grant gpp.EgressGrant, address string) gpp.EgressGrant {
+	if c.Type == "azure" {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil || port != "443" {
+			return gpp.EgressGrant{}
+		}
+		if slices.Contains(grant.TCP, address) {
+			return grant
+		}
+		var cfg struct{ Cloud string }
+		if json.Unmarshal(c.Config, &cfg) != nil || !azureDataHost(cfg.Cloud, host, grant) {
+			return gpp.EgressGrant{}
+		}
+		return gpp.EgressGrant{Hosts: []string{host}, TCP: []string{address}, CorePorts: grant.CorePorts}
+	}
 	if c.Type == "gcp" {
 		host, port, err := net.SplitHostPort(address)
 		if err != nil || port != "443" || !slices.Contains(grant.TCP, "www.googleapis.com:443") {
@@ -212,7 +226,7 @@ func transport(ctx context.Context, c gpp.ConnectionConfig, g gpp.EgressGrant, s
 		if c.Type == "firebase-rtdb" && (config.SSHTunnel.Host != "" || ca != "") {
 			return nil, forbidden
 		}
-		if (c.Type == "algolia" || c.Type == "azure-ai-search" || c.Type == "pinecone") && (r.URL.Scheme != "https" || config.SSHTunnel.Host != "" || ca != "") {
+		if (c.Type == "cloudflare" || c.Type == "azure" || c.Type == "algolia" || c.Type == "azure-ai-search" || c.Type == "pinecone") && (r.URL.Scheme != "https" || config.SSHTunnel.Host != "" || ca != "") {
 			return nil, forbidden
 		}
 		if err := ctx.Err(); err != nil {
@@ -290,6 +304,30 @@ func allowedSeed(seed, address string, records []*net.SRV) bool {
 		if strings.HasSuffix(name, "."+domain) && strings.EqualFold(name, h) && strconv.Itoa(int(srv.Port)) == p {
 			return true
 		}
+	}
+	return false
+}
+
+var azureLabel = regexp.MustCompile("^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$")
+
+func azureDataHost(cloud, host string, g gpp.EgressGrant) bool {
+	login, storage, vault, config := "login.microsoftonline.com", "windows.net", "azure.net", "io"
+	switch cloud {
+	case "AzureCloud", "":
+	case "AzureUSGovernment":
+		login, storage, vault, config = "login.microsoftonline.us", "usgovcloudapi.net", "usgovcloudapi.net", "azure.us"
+	case "AzureChinaCloud":
+		login, storage, vault, config = "login.chinacloudapi.cn", "chinacloudapi.cn", "azure.cn", "azure.cn"
+	default:
+		return false
+	}
+	label, domain, ok := strings.Cut(host, ".")
+	if !ok || !slices.Contains(g.TCP, login+":443") || !azureLabel.MatchString(label) {
+		return false
+	}
+	switch domain {
+	case "blob.core." + storage, "queue.core." + storage, "file.core." + storage, "table.core." + storage, "servicebus." + storage, "vault." + vault, "azconfig." + config:
+		return true
 	}
 	return false
 }

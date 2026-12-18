@@ -129,3 +129,12 @@ func TestGoogleGrant(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestAzureDataGrant(t *testing.T) {
+	grant := gpp.EgressGrant{TCP: []string{"login.microsoftonline.com:443"}}
+	for name, ok := range map[string]bool{"demo.blob.core.windows.net": true, "demo.vault.azure.net": true, "demo.azconfig.io": true, "demo.azconfig.azure.us": false, "demo.evil.vault.azure.net": false, "demo.blob.core.windows.net.invalid": false} {
+		if azureDataHost("AzureCloud", name, grant) != ok {
+			t.Fatal(name)
+		}
+	}
+}

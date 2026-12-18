@@ -2183,7 +2183,9 @@ func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 				grantService("dynamodb." + domain)
 				grantService("streams.dynamodb." + domain)
 			case "redshift":
-				grantService("redshift-data." + domain)
+				for _, service := range []string{"redshift-data", "redshift", "redshift-serverless", "secretsmanager"} {
+					grantService(service + "." + domain)
+				}
 			case "athena":
 				grantService("athena." + domain)
 			}
@@ -2198,7 +2200,21 @@ func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 			grantService("logs." + domain)
 			grantService("sts." + domain)
 		}
-	case "azure-monitor":
+	case "cloudflare":
+		grantService("api.cloudflare.com")
+	case "cosmosdb":
+		endpoint, _ := m["endpoint"].(string)
+		if u, err := url.Parse(endpoint); err == nil {
+			switch host := strings.ToLower(u.Hostname()); {
+			case strings.HasSuffix(host, ".documents.azure.com"):
+				grantService("login.microsoftonline.com")
+			case strings.HasSuffix(host, ".documents.azure.us"):
+				grantService("login.microsoftonline.us")
+			case strings.HasSuffix(host, ".documents.azure.cn"):
+				grantService("login.chinacloudapi.cn")
+			}
+		}
+	case "azure", "azure-monitor":
 		cloud, _ := m["cloud"].(string)
 		switch cloud {
 		case "AzureUSGovernment":
@@ -2312,7 +2328,16 @@ func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 		if em, _ := adv["emulator"].(string); em != "" && connCfg.Env == gpp.EnvDev {
 			allowPrivate = []string{"127.0.0.0/8", "::1/128"}
 		}
-	case "bigquery", "gcp", "aws", "athena", "redshift", "azure-monitor", "cloudwatch", "gcp-logging", "algolia", "azure-ai-search", "pinecone":
+	case "cosmosdb":
+		allowPrivate = nil
+		endpoint, _ := m["endpoint"].(string)
+		if u, err := url.Parse(endpoint); err == nil && connCfg.Env == gpp.EnvDev {
+			switch u.Hostname() {
+			case "127.0.0.1", "localhost", "::1":
+				allowPrivate = []string{"127.0.0.0/8", "::1/128"}
+			}
+		}
+	case "cloudflare", "azure", "bigquery", "gcp", "aws", "athena", "redshift", "azure-monitor", "cloudwatch", "gcp-logging", "algolia", "azure-ai-search", "pinecone":
 		allowPrivate = nil
 	}
 	if connCfg.Type == "firebase-rtdb" {
