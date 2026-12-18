@@ -138,6 +138,13 @@ func TestCloudWatch(t *testing.T) {
 					t.Fatal("missing AWS operation")
 				}
 			}
+			expected := calls
+			calls = 0
+			query = ""
+			checkLegacyRoute(t, x, tc.op, s, tc.key)
+			if calls != expected {
+				t.Fatalf("legacy logs made %d requests, want %d", calls, expected)
+			}
 		})
 	}
 	x := watchFixture("search", "{}", "insights")

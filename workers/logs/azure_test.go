@@ -100,6 +100,12 @@ func TestAzureMonitor(t *testing.T) {
 			if tc.key == "aggregate" && calls != 1 || tc.key != "aggregate" && calls != 2 {
 				t.Fatal(calls)
 			}
+			expected := calls
+			calls = 0
+			checkLegacyRoute(t, x, tc.op, s, tc.key)
+			if calls != expected {
+				t.Fatalf("legacy logs made %d requests, want %d", calls, expected)
+			}
 		})
 	}
 }

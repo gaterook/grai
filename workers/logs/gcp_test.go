@@ -79,6 +79,12 @@ func TestGoogleLogs(t *testing.T) {
 			if calls == 0 {
 				t.Fatal("missing API request")
 			}
+			expected := calls
+			calls = 0
+			checkLegacyRoute(t, x, tc.op, s, tc.key)
+			if calls != expected {
+				t.Fatalf("legacy logs made %d requests, want %d", calls, expected)
+			}
 		})
 	}
 }

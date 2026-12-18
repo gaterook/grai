@@ -18,6 +18,30 @@ func legacyFixture(base, tool, args, access string) gpp.ExecuteParams {
 	x.Connection.Config = raw(obj{"backend": "opensearch", "apiAccess": access, "url": base, "auth": obj{"mode": "none"}, "indices": []string{"logs-*"}, "scopeQuery": "team:web"})
 	return x
 }
+
+// Exercise the saved "logs" connection route with the same backend transport
+// assertions used by the corresponding standalone connector fixture.
+func checkLegacyRoute(t *testing.T, x gpp.ExecuteParams, operation string, session worker.Session, key string) {
+	t.Helper()
+	switch operation {
+	case "labels":
+		operation = "fields"
+	case "label_values":
+		operation = "field_values"
+	}
+	cfg := object(decode(x.Connection.Config))
+	cfg["backend"] = x.Connection.Type
+	x.Connection.Type = "logs"
+	x.Connection.Config = raw(cfg)
+	x.Tool = "logs_" + operation
+	d := Drivers()["logs"]
+	supported := d.Supports(gpp.SupportsToolParams{Connection: x.Connection, Tools: d.Tools}).Supported
+	if !slices.Contains(supported, x.Tool) {
+		t.Fatalf("%s missing on %s", x.Tool, cfg["backend"])
+	}
+	check(t, d, x, nil, session, key)
+}
+
 func TestLegacyLogs(t *testing.T) {
 	d := Drivers()["logs"]
 	if len(d.Tools) != 9 || d.EndpointTools == nil {

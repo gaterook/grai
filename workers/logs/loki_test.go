@@ -168,6 +168,7 @@ func TestLokiTools(t *testing.T) {
 				x.Limits.MaxRangeMs = 3650 * 86400000
 			}
 			check(t, d, x, j, (&handles{}).session(srv.Client()), tc.key)
+			checkLegacyRoute(t, x, tc.tool, (&handles{}).session(srv.Client()), tc.key)
 		})
 	}
 }
