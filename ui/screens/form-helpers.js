@@ -47,7 +47,7 @@ const FH_HTTP_COMPAT_TYPES = new Set([
   'elasticsearch', 'opensearch', 'qdrant', 'weaviate', 'chroma',
   'meilisearch', 'typesense', 'influxdb', 'milvus', 'clickhouse',
   'trino', 'databricks', 'kubernetes', 'pinecone', 'algolia',
-  'azure-ai-search', 's3',
+  'azure-ai-search', 's3', 'cosmosdb', 'firebase-rtdb',
 ]);
 
 const FH_CONNECTOR_LABELS = Object.freeze({
@@ -57,6 +57,10 @@ const FH_CONNECTOR_LABELS = Object.freeze({
   redis: 'Redis',
   clickhouse: 'ClickHouse',
   sqlserver: 'SQL Server',
+  oracle: 'Oracle Database',
+  neo4j: 'Neo4j',
+  ssh: 'SSH',
+  'ssh-logs': 'SSH Logs',
   http: 'HTTP / REST API',
   'mcp-server': 'External MCP Server',
   prometheus: 'Prometheus',
@@ -74,6 +78,10 @@ const FH_CONNECTOR_LABELS = Object.freeze({
   milvus: 'Milvus',
   trino: 'Trino',
   databricks: 'Databricks',
+  'azure-ai-search': 'Azure AI Search',
+  cosmosdb: 'Azure Cosmos DB',
+  'firebase-rtdb': 'Firebase Realtime Database',
+  s3: 'S3 Object Storage',
 });
 
 export const CONNECTION_NAME_SLUG_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
@@ -622,6 +630,9 @@ export function parseConnectionString(rawText, preferredType = '') {
   if (lower.startsWith('jdbc:sqlserver://')) {
     return fhParseJdbcSqlServer(text.slice('jdbc:sqlserver://'.length));
   }
+  if (lower.startsWith('jdbc:oracle:thin:')) {
+    return fhParseJdbcOracle(text.slice('jdbc:oracle:thin:'.length));
+  }
 
   // 2. Standard database & service URL schemes
   if (lower.startsWith('postgres://') || lower.startsWith('postgresql://')) {
@@ -641,6 +652,22 @@ export function parseConnectionString(rawText, preferredType = '') {
   }
   if (lower.startsWith('sqlserver://') || lower.startsWith('mssql://')) {
     return fhParseSqlServerUrl(text);
+  }
+  if (lower.startsWith('oracle://')) {
+    return fhParseOracleUrl(text);
+  }
+  if (
+    lower.startsWith('neo4j://')
+    || lower.startsWith('neo4j+s://')
+    || lower.startsWith('neo4j+ssc://')
+    || lower.startsWith('bolt://')
+    || lower.startsWith('bolt+s://')
+    || lower.startsWith('bolt+ssc://')
+  ) {
+    return fhParseNeo4jUrl(text);
+  }
+  if (lower.startsWith('ssh://')) {
+    return fhParseSshUrl(text, pref);
   }
   if (lower.startsWith('http://') || lower.startsWith('https://')) {
     return fhParseHttpUrl(text, pref);
@@ -1058,9 +1085,14 @@ function fhParseHttpUrl(urlStr, preferredType) {
   };
   if (type === 'kubernetes') {
     configPatch['/server'] = cleanUrl;
+  } else if (type === 'databricks') {
+    configPatch['/host'] = cleanUrl;
+  } else if (type === 'firebase-rtdb') {
+    configPatch['/databaseUrl'] = cleanUrl;
   }
   if (user) {
     configPatch['/auth/username'] = user;
+    configPatch['/auth/user'] = user;
     configPatch['/credentials/user'] = user;
   }
 
@@ -1086,6 +1118,166 @@ function fhParseHttpUrl(urlStr, preferredType) {
   };
 }
 
+function fhParseOracleUrl(urlStr) {
+  const u = fhParseUrlSafe(urlStr);
+  if (!u || !u.hostname) return { matched: false };
+  const host = u.hostname;
+  const port = fhParsePort(u.port, 1521);
+  const db = fhSafeDecode(u.pathname.replace(/^\/+/, '').split('/')[0] || '');
+  const user = fhSafeDecode(u.username || u.searchParams.get('user') || u.searchParams.get('username') || '');
+  const password = fhSafeDecode(u.password || u.searchParams.get('password') || '');
+
+  const configPatch = {
+    '/connection/host': host,
+    '/connection/port': port,
+  };
+  if (db) configPatch['/connection/database'] = db;
+  if (user) configPatch['/credentials/user'] = user;
+
+  const secretPatch = {};
+  if (password) secretPatch['/credentials/password'] = password;
+
+  const parts = [`${host}:${port}`];
+  if (db) parts.push(`service ${db}`);
+  if (user) parts.push(`user ${user}`);
+  if (password) parts.push('password routed to Credentials');
+
+  return {
+    matched: true,
+    type: 'oracle',
+    variant: null,
+    label: 'Oracle Database',
+    configPatch,
+    secretPatch,
+    hadPassword: Boolean(password),
+    summary: parts.join(' · '),
+  };
+}
+
+function fhParseJdbcOracle(tail) {
+  const atIdx = tail.indexOf('@');
+  if (atIdx < 0) return { matched: false };
+  const authPart = tail.slice(0, atIdx);
+  let target = tail.slice(atIdx + 1).trim();
+  if (target.startsWith('//')) target = target.slice(2);
+  const m = /^(\[[^\]]+\]|[^:/?]+)(?::(\d+))?(?:[/:]([^?]+))?/.exec(target);
+  if (!m) return { matched: false };
+  const host = m[1];
+  const port = fhParsePort(m[2] || '', 1521);
+  const db = fhSafeDecode(m[3] || '');
+  let user = '';
+  let password = '';
+  if (authPart) {
+    const slashIdx = authPart.indexOf('/');
+    if (slashIdx >= 0) {
+      user = fhSafeDecode(authPart.slice(0, slashIdx));
+      password = fhSafeDecode(authPart.slice(slashIdx + 1));
+    } else {
+      user = fhSafeDecode(authPart);
+    }
+  }
+
+  const configPatch = {
+    '/connection/host': host,
+    '/connection/port': port,
+  };
+  if (db) configPatch['/connection/database'] = db;
+  if (user) configPatch['/credentials/user'] = user;
+
+  const secretPatch = {};
+  if (password) secretPatch['/credentials/password'] = password;
+
+  const parts = [`${host}:${port}`];
+  if (db) parts.push(`service ${db}`);
+  if (user) parts.push(`user ${user}`);
+  if (password) parts.push('password routed to Credentials');
+
+  return {
+    matched: true,
+    type: 'oracle',
+    variant: null,
+    label: 'Oracle Database (JDBC)',
+    configPatch,
+    secretPatch,
+    hadPassword: Boolean(password),
+    summary: parts.join(' · '),
+  };
+}
+
+function fhParseNeo4jUrl(urlStr) {
+  const u = fhParseUrlSafe(urlStr);
+  if (!u || !u.hostname) return { matched: false };
+  const cleanUri = `${u.protocol}//${u.host}`;
+  const db = fhSafeDecode(u.pathname.replace(/^\/+/, '').split('/')[0] || '');
+  const user = fhSafeDecode(u.username || '');
+  const password = fhSafeDecode(u.password || '');
+
+  const configPatch = {
+    '/uri': cleanUri,
+  };
+  if (db) configPatch['/database'] = db;
+  if (user || password) configPatch['/authentication/method'] = 'password';
+  if (user) configPatch['/authentication/user'] = user;
+
+  const secretPatch = {};
+  if (password) secretPatch['/authentication/password'] = password;
+
+  const parts = [cleanUri];
+  if (db) parts.push(`database ${db}`);
+  if (user) parts.push(`user ${user}`);
+  if (password) parts.push('password routed to Credentials');
+
+  return {
+    matched: true,
+    type: 'neo4j',
+    variant: null,
+    label: 'Neo4j',
+    configPatch,
+    secretPatch,
+    hadPassword: Boolean(password),
+    summary: parts.join(' · '),
+  };
+}
+
+function fhParseSshUrl(urlStr, preferredType) {
+  const u = fhParseUrlSafe(urlStr);
+  if (!u || !u.hostname) return { matched: false };
+  const host = u.hostname;
+  const port = fhParsePort(u.port, 22);
+  const user = fhSafeDecode(u.username || '');
+  const password = fhSafeDecode(u.password || '');
+  const rawPath = fhSafeDecode(u.pathname || '');
+  const rootPath = rawPath && rawPath !== '/' ? rawPath : '';
+  const type = preferredType === 'ssh-logs' ? 'ssh-logs' : 'ssh';
+
+  const configPatch = {
+    '/connection/host': host,
+    '/connection/port': port,
+  };
+  if (user) configPatch['/connection/username'] = user;
+  if (rootPath) configPatch['/logs/root'] = rootPath;
+  if (password) configPatch['/credentials/method'] = 'password';
+
+  const secretPatch = {};
+  if (password) secretPatch['/credentials/password'] = password;
+
+  const parts = [`${host}:${port}`];
+  if (user) parts.push(`user ${user}`);
+  if (rootPath) parts.push(`root ${rootPath}`);
+  if (password) parts.push('password routed to Credentials');
+
+  return {
+    matched: true,
+    type,
+    variant: null,
+    label: type === 'ssh-logs' ? 'SSH Logs' : 'SSH',
+    configPatch,
+    secretPatch,
+    hadPassword: Boolean(password),
+    summary: parts.join(' · '),
+  };
+}
+
 function fhFindSchemaPasteUrl(schema) {
   if (!fhIsRecord(schema)) return '';
   if (typeof schema['x-paste-url'] === 'string' && schema['x-paste-url'].trim()) {
@@ -1098,15 +1290,45 @@ function fhFindSchemaPasteUrl(schema) {
   return '';
 }
 
-function fhFirstStringExample(schema, pointers) {
-  if (!fhIsRecord(schema) || !Array.isArray(pointers)) return '';
-  for (const ptr of pointers) {
-    const val = getByPointer(schema, ptr);
-    if (typeof val === 'string' && val.trim()) return val.trim();
-    if (Array.isArray(val)) {
-      for (const item of val) {
-        if (typeof item === 'string' && item.trim()) return item.trim();
-      }
+function fhResolveSchemaProp(root, pathSegments) {
+  if (!fhIsRecord(root) || !Array.isArray(pathSegments) || pathSegments.length === 0) return null;
+  let cur = root;
+  for (const seg of pathSegments) {
+    if (typeof cur.$ref === 'string') {
+      const resolved = fhResolveLocalRef(root, cur.$ref);
+      if (!resolved) return null;
+      cur = resolved;
+    }
+    const props = cur.properties;
+    if (!fhIsRecord(props) || !fhIsRecord(props[seg])) return null;
+    cur = props[seg];
+  }
+  if (typeof cur.$ref === 'string') {
+    const resolved = fhResolveLocalRef(root, cur.$ref);
+    if (resolved) cur = resolved;
+  }
+  return fhIsRecord(cur) ? cur : null;
+}
+
+function fhNormalizeExampleUrl(raw) {
+  if (typeof raw !== 'string') return '';
+  const s = raw.trim().replace(/<([^<>]+)>/g, '$1');
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s) || /\s/.test(s)) return '';
+  return s;
+}
+
+function fhFindSchemaUrlExample(schema, fieldPaths) {
+  if (!fhIsRecord(schema) || !Array.isArray(fieldPaths)) return '';
+  for (const segs of fieldPaths) {
+    const prop = fhResolveSchemaProp(schema, segs);
+    if (!prop) continue;
+    const candidates = [];
+    if (typeof prop.placeholder === 'string') candidates.push(prop.placeholder);
+    if (Array.isArray(prop.examples)) candidates.push(...prop.examples);
+    if (fhIsRecord(prop.items) && Array.isArray(prop.items.examples)) candidates.push(...prop.items.examples);
+    for (const cand of candidates) {
+      const norm = fhNormalizeExampleUrl(cand);
+      if (norm) return norm;
     }
   }
   return '';
@@ -1131,70 +1353,133 @@ function fhMaterializePasteUrlPattern(pattern) {
   return s.replace(/\s+/g, '');
 }
 
-const FH_URL_PLACEHOLDER_BY_TYPE = Object.freeze({
-  postgres: 'postgres://user:pass@host:5432/db?sslmode=require',
-  mysql: 'mysql://user:pass@host:3306/db',
-  mongodb: 'mongodb+srv://user:pass@cluster.example.net/db',
-  redis: 'redis://:pass@host:6379/0',
-  clickhouse: 'clickhouses://user:pass@host:8443/db',
-  sqlserver: 'sqlserver://user:pass@host:1433/db',
-  http: 'https://user:pass@api.example.com',
-  'mcp-server': 'https://mcp.example.com/mcp',
-  prometheus: 'https://user:pass@prometheus.example.com',
-  alertmanager: 'https://user:pass@alertmanager.example.com',
-  loki: 'http://user:pass@loki.example.com:3100',
-  elasticsearch: 'https://user:pass@search.example.com:9200',
-  opensearch: 'https://user:pass@search.example.com:9200',
-  kubernetes: 'https://kubernetes.example.com:6443',
-  sqlite: '/absolute/path/to/database.db',
-  duckdb: '/absolute/path/to/data.duckdb',
-  h2: 'jdbc:h2:file:/absolute/path/to/db',
-  msaccess: '/absolute/path/to/database.accdb',
-  logs: '/var/log/app/app.log',
-  'ssh-logs': 'ssh://user@bastion.example.com',
+const FH_NON_URL_CONNECTOR_TYPES = new Set([
+  'sqlite', 'duckdb', 'msaccess', 'h2', 'logs',
+  'aws', 'gcp', 'azure', 'bigquery', 'spanner', 'firestore',
+  'dynamodb', 'athena', 'cloudwatch', 'gcp-logging', 'azure-monitor',
+  'cloudflare', 'pinecone', 'algolia', 'redshift', 'snowflake', 'cassandra',
+]);
+
+const FH_DEDICATED_DSN_TYPES = new Set([
+  'postgres', 'mysql', 'sqlserver', 'oracle', 'mongodb', 'redis',
+  'clickhouse', 'ssh', 'ssh-logs',
+]);
+
+const FH_URL_PLACEHOLDER_BY_VARIANT = Object.freeze({
+  'postgres:cockroachdb': 'postgres://user:pass@host:26257/defaultdb?sslmode=verify-full',
+  'postgres:yugabytedb': 'postgres://user:pass@host:5433/yugabyte?sslmode=require',
+  'postgres:supabase': 'postgres://user:pass@host:5432/postgres?sslmode=verify-full',
+  'postgres:neon': 'postgres://user:pass@host:5432/neondb?sslmode=verify-full',
+  'postgres:azure': 'postgres://user:pass@host:5432/db?sslmode=verify-full',
+  'mysql:mariadb': 'mariadb://user:pass@host:3306/db?ssl-mode=REQUIRED',
+  'mysql:tidb': 'mysql://user:pass@host:4000/db?ssl-mode=REQUIRED',
+  'mysql:oceanbase': 'mysql://user:pass@host:2881/db',
+  'mysql:starrocks': 'mysql://user:pass@host:9030/db',
+  'mysql:doris': 'mysql://user:pass@host:9030/db',
+  'mysql:azure': 'mysql://user:pass@host:3306/db?ssl-mode=VERIFY_IDENTITY',
+  'mysql:planetscale': 'mysql://user:pass@host:3306/db?ssl-mode=VERIFY_IDENTITY',
+  'oracle:autonomous': 'oracle://user:pass@host:1522/service',
+  'mongodb:atlas': 'mongodb+srv://user:pass@cluster.mongodb.net/db?authSource=admin',
+  'mongodb:firestore': 'mongodb+srv://user:pass@host/db',
+  'mongodb:documentdb': 'mongodb://user:pass@host:27017/db?tls=true',
+  'mongodb:cosmosdb': 'mongodb://user:pass@host:10255/db?tls=true',
+  'redis:azure': 'rediss://:pass@host:6380/0',
+  'redis:upstash': 'rediss://default:pass@host:6379/0',
+  'redis:elasticache': 'rediss://:pass@host:6379/0',
+  'redis:memorystore': 'rediss://:pass@host:6379/0',
+  'neo4j:aura': 'neo4j+s://user:pass@a1b2c3d4.databases.neo4j.io/neo4j',
 });
 
+const FH_URL_PLACEHOLDER_BY_TYPE = Object.freeze({
+  postgres: 'postgres://user:pass@host:5432/db?sslmode=require',
+  mysql: 'mysql://user:pass@host:3306/db?ssl-mode=REQUIRED',
+  sqlserver: 'sqlserver://user:pass@host:1433/db',
+  oracle: 'oracle://user:pass@host:1521/service',
+  mongodb: 'mongodb://user:pass@host:27017/db?authSource=admin',
+  redis: 'redis://:pass@host:6379/0',
+  clickhouse: 'clickhouses://user:pass@host:8443/default',
+  neo4j: 'neo4j://user:pass@host:7687/neo4j',
+  ssh: 'ssh://user@host:22',
+  'ssh-logs': 'ssh://user@host:22/var/log',
+  http: 'https://api.example.com',
+  'mcp-server': 'https://mcp.example.com/mcp',
+  prometheus: 'https://prometheus.example.com',
+  alertmanager: 'https://alertmanager.example.com',
+  loki: 'http://loki.dev.internal:3100',
+  elasticsearch: 'https://search.example.test:9200',
+  opensearch: 'https://search.example.test:9200',
+  qdrant: 'https://xyz.us-east4-0.gcp.cloud.qdrant.io:6333',
+  weaviate: 'https://abc123.c0.europe-west3.gcp.weaviate.cloud',
+  chroma: 'https://api.trychroma.com',
+  meilisearch: 'https://ms-0123456789ab-1234.lon.meilisearch.io',
+  typesense: 'https://xyz.a1.typesense.net',
+  influxdb: 'https://influxdb.example.com:8181',
+  milvus: 'https://in03-0123456789abcdef.serverless.gcp-us-west1.cloud.zilliz.com',
+  trino: 'https://trino.example.com:8443',
+  databricks: 'https://dbc-a1b2c3d4-e5f6.cloud.databricks.com',
+  kubernetes: 'https://kubernetes.example.com:6443',
+  'azure-ai-search': 'https://contoso-search.search.windows.net',
+  cosmosdb: 'https://acme.documents.azure.com',
+  'firebase-rtdb': 'https://acme-default-rtdb.firebaseio.com',
+  s3: 'https://account-id.r2.cloudflarestorage.com',
+});
+
+const FH_SCHEMA_URL_EXAMPLE_PATHS = Object.freeze([
+  ['url'],
+  ['connection', 'url'],
+  ['connection', 'baseUrl'],
+  ['baseUrls'],
+  ['endpoint'],
+  ['databaseUrl'],
+  ['server'],
+  ['host'],
+]);
+
 const FH_GENERIC_PASTE_HINT = 'Paste URL to fill host, port, database, or credentials…';
+
+/**
+ * Reports whether the given connector type accepts a connection URL / DSN in the quick-paste bar.
+ */
+export function supportsConnectionUrlPaste(type = '', schema = null, variant = null) {
+  const t = String(type || '').trim().toLowerCase();
+  const v = String(variant || '').trim().toLowerCase();
+  if (v && Object.hasOwn(FH_URL_PLACEHOLDER_BY_VARIANT, `${t}:${v}`)) return true;
+  if (fhFindSchemaPasteUrl(schema)) return true;
+  if (FH_NON_URL_CONNECTOR_TYPES.has(t)) return false;
+  return true;
+}
 
 /**
  * Example connection URL / DSN for the quick-paste field, aligned with parseConnectionString().
  */
 export function connectionUrlPlaceholder(type = '', schema = null, variant = null) {
   const t = String(type || '').trim().toLowerCase();
+  const v = String(variant || '').trim().toLowerCase();
+
+  if (v && Object.hasOwn(FH_URL_PLACEHOLDER_BY_VARIANT, `${t}:${v}`)) {
+    return FH_URL_PLACEHOLDER_BY_VARIANT[`${t}:${v}`];
+  }
+
   const schemaPaste = fhMaterializePasteUrlPattern(fhFindSchemaPasteUrl(schema));
   if (schemaPaste) return schemaPaste;
 
+  if (FH_NON_URL_CONNECTOR_TYPES.has(t)) return '';
+
   if (t === 'neo4j') {
-    const ex = fhFirstStringExample(schema, ['/uri', '/properties/uri']);
+    const ex = fhFindSchemaUrlExample(schema, [['uri']]);
     if (ex) return ex;
-    return 'neo4j+s://user:pass@a1b2c3d4.databases.neo4j.io';
+    return FH_URL_PLACEHOLDER_BY_TYPE.neo4j;
   }
 
-  if (FH_HTTP_COMPAT_TYPES.has(t)) {
-    const ex = fhFirstStringExample(schema, [
-      '/url',
-      '/connection/url',
-      '/connection/baseUrl',
-      '/baseUrls',
-      '/endpoint',
-      '/server',
-      '/host',
-      '/connection/host',
-      '/databaseUrl',
-    ]);
-    if (ex) return ex;
-    if (FH_URL_PLACEHOLDER_BY_TYPE[t]) return FH_URL_PLACEHOLDER_BY_TYPE[t];
-    return 'https://user:pass@host.example.com';
+  if (FH_DEDICATED_DSN_TYPES.has(t)) {
+    return FH_URL_PLACEHOLDER_BY_TYPE[t];
   }
 
-  if (String(variant || '').toLowerCase() === 'mariadb') {
-    return 'mariadb://user:pass@host:3306/db';
-  }
+  const ex = fhFindSchemaUrlExample(schema, FH_SCHEMA_URL_EXAMPLE_PATHS);
+  if (ex) return ex;
 
-  if (FH_URL_PLACEHOLDER_BY_TYPE[t]) return FH_URL_PLACEHOLDER_BY_TYPE[t];
-
-  if (t === 'oracle') {
-    return 'Host, port, and service name — paste a full JDBC URL if your client provides one';
+  if (Object.hasOwn(FH_URL_PLACEHOLDER_BY_TYPE, t)) {
+    return FH_URL_PLACEHOLDER_BY_TYPE[t];
   }
 
   return FH_GENERIC_PASTE_HINT;
@@ -3343,6 +3628,7 @@ export const GraiFormHelpers = Object.freeze({
   compileFormSchemaFields,
   parseConnectionString,
   connectionUrlPlaceholder,
+  supportsConnectionUrlPaste,
   slugifyName,
   validateConnectionName,
   proposeConnectionName,

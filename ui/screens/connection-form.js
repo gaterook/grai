@@ -18,6 +18,7 @@ import {
   isSchemaSecretField,
   parseConnectionString,
   connectionUrlPlaceholder,
+  supportsConnectionUrlPaste,
   pointerOfPath,
   proposeConnectionNameDetail,
   slugifyName,
@@ -709,13 +710,14 @@ export function mountConnectionForm(win, options = {}) {
   };
 
   const syncQuickPastePlaceholder = () => {
+    const qpBar = byId('quick-paste-bar');
     const qpIn = byId('quick-paste-input');
-    if (!qpIn) return;
-    qpIn.placeholder = connectionUrlPlaceholder(
-      selectedCard?.type || '',
-      currentSpec?.schema,
-      selectedCard?.variant,
-    );
+    const type = selectedCard?.type || '';
+    const schema = currentSpec?.schema || null;
+    const variant = selectedCard?.variant || null;
+    const canPaste = supportsConnectionUrlPaste(type, schema, variant);
+    if (qpBar) qpBar.hidden = !canPaste;
+    if (qpIn) qpIn.placeholder = connectionUrlPlaceholder(type, schema, variant);
   };
 
   const showError = (msg, title = '') => {
@@ -1926,6 +1928,7 @@ export function mountConnectionForm(win, options = {}) {
     const qpSt = byId('quick-paste-status');
     if (qpIn) qpIn.value = '';
     if (qpSt) { qpSt.textContent = ''; qpSt.hidden = true; }
+    syncQuickPastePlaceholder();
 
     byId('picker-step').hidden = true;
     byId('config-step').hidden = false;
@@ -2104,7 +2107,7 @@ export function mountConnectionForm(win, options = {}) {
     showSuccess('');
     const name = byId('conn-name').value.trim();
     const env = byId('conn-env').value || 'dev';
-    const endpoint = byId('conn-endpoint').value.trim() || 'default';
+    const endpoint = 'default';
 
     const nameErr = validateConnectionName(name);
     const valRes = validateSchemaFields({
@@ -2181,7 +2184,7 @@ export function mountConnectionForm(win, options = {}) {
         const crHandle = isRecord(saved) && typeof saved.changeRequestHandle === 'string' ? saved.changeRequestHandle : null;
         showSuccess(crHandle
           ? `Connection "${name}" queued for change approval (${crHandle}). Credentials were stored encrypted.`
-          : `Connection "${name}" (${selectedCard.name}) saved and connected to endpoint "${endpoint}".`);
+          : `Connection "${name}" (${selectedCard.name}) saved and connected.`);
       }
     } catch (failure) {
       showError(failure?.message || 'Could not complete connection request.');
@@ -2298,7 +2301,10 @@ export function mountConnectionForm(win, options = {}) {
         qpSt.hidden = false;
       }
     } else if (qpSt) {
-      qpSt.textContent = 'Not a recognized connection URL (supports postgres://, mysql://, mongodb+srv://, redis://, clickhouse://, sqlserver://, jdbc:, and https://).';
+      const example = connectionUrlPlaceholder(selectedCard?.type || '', currentSpec?.schema, selectedCard?.variant);
+      qpSt.textContent = example && example.includes('://')
+        ? `Not a recognized connection URL (for example: ${example}).`
+        : 'Not a recognized connection URL (supports postgres://, mysql://, mongodb+srv://, redis://, clickhouse://, sqlserver://, oracle://, neo4j+s://, ssh://, jdbc:, and https://).';
       qpSt.className = 'gw-field__error';
       qpSt.hidden = false;
     }

@@ -36,6 +36,7 @@ import {
   mergeSuggestions,
   parseConnectionString,
   connectionUrlPlaceholder,
+  supportsConnectionUrlPaste,
   proposeConnectionName,
   slugifyName,
   validateConnectionName,
@@ -2302,36 +2303,227 @@ test('connection-edit renders GateRook sections, in-place secret replace, Test +
 
 // ── 13. Shared Form Helpers, Discovery Pickers, Schema Validators & Form Integration (Step B) ──
 
-test('connectionUrlPlaceholder matches connector type and schema x-paste-url hints', () => {
+test('connectionUrlPlaceholder matches all 124 catalog cards, honors variants & schema examples, and round-trips through parseConnectionString', () => {
   assert.equal(typeof GraiFormHelpers.connectionUrlPlaceholder, 'function');
+  assert.equal(typeof GraiFormHelpers.supportsConnectionUrlPaste, 'function');
+
+  // Exact base & variant expectations
   assert.match(connectionUrlPlaceholder('postgres'), /^postgres:\/\//);
+  assert.match(connectionUrlPlaceholder('postgres', null, 'cockroachdb'), /^postgres:\/\/.*:26257\//);
+  assert.match(connectionUrlPlaceholder('postgres', null, 'yugabytedb'), /^postgres:\/\/.*:5433\//);
   assert.match(connectionUrlPlaceholder('mysql'), /^mysql:\/\//);
   assert.match(connectionUrlPlaceholder('mysql', null, 'mariadb'), /^mariadb:\/\//);
-  assert.match(connectionUrlPlaceholder('mongodb'), /^mongodb\+srv:\/\//);
+  assert.match(connectionUrlPlaceholder('mysql', null, 'tidb'), /^mysql:\/\/.*:4000\//);
+  assert.match(connectionUrlPlaceholder('mongodb'), /^mongodb:\/\//);
+  assert.match(connectionUrlPlaceholder('mongodb', null, 'atlas'), /^mongodb\+srv:\/\//);
+  assert.match(connectionUrlPlaceholder('oracle'), /^oracle:\/\/.*:1521\//);
+  assert.match(connectionUrlPlaceholder('oracle', null, 'autonomous'), /^oracle:\/\/.*:1522\//);
+  assert.match(connectionUrlPlaceholder('neo4j'), /^neo4j:\/\//);
+  assert.match(connectionUrlPlaceholder('neo4j', null, 'aura'), /^neo4j\+s:\/\//);
+  assert.match(connectionUrlPlaceholder('ssh'), /^ssh:\/\//);
+  assert.match(connectionUrlPlaceholder('ssh-logs'), /^ssh:\/\/.*\/var\/log$/);
+
+  // Schema x-paste-url & variant precedence (e.g. Redis vs Upstash/Azure)
   const redisSchema = { properties: { connection: { 'x-paste-url': 'redis(s)://[user@]host:port/db' } } };
   assert.match(connectionUrlPlaceholder('redis', redisSchema), /^redis:\/\//);
-  assert.match(connectionUrlPlaceholder('prometheus'), /^https:\/\//);
-  assert.match(connectionUrlPlaceholder('sqlite'), /^\//);
+  assert.match(connectionUrlPlaceholder('redis', redisSchema, 'upstash'), /^rediss:\/\/default:/);
+  assert.match(connectionUrlPlaceholder('redis', redisSchema, 'azure'), /^rediss:\/\/:pass@host:6380\//);
+
+  // Schema property examples extraction & <placeholder> sanitization
+  const qdrantSchema = { properties: { url: { type: 'string', examples: ['https://xyz.us-east4-0.gcp.cloud.qdrant.io:6333'] } } };
+  assert.equal(connectionUrlPlaceholder('qdrant', qdrantSchema), 'https://xyz.us-east4-0.gcp.cloud.qdrant.io:6333');
+  const s3Schema = { properties: { endpoint: { type: 'string', examples: ['https://<account-id>.r2.cloudflarestorage.com'] } } };
+  assert.equal(connectionUrlPlaceholder('s3', s3Schema), 'https://account-id.r2.cloudflarestorage.com');
+
+  // Non-URL connectors disable quick-paste cleanly; unknown future types fall back to generic hint
+  assert.equal(supportsConnectionUrlPaste('sqlite'), false);
+  assert.equal(connectionUrlPlaceholder('sqlite'), '');
+  assert.equal(supportsConnectionUrlPaste('aws'), false);
+  assert.equal(supportsConnectionUrlPaste('totally-unknown'), true);
   assert.equal(
     connectionUrlPlaceholder('totally-unknown'),
-  'Paste URL to fill host, port, database, or credentials…',
+    'Paste URL to fill host, port, database, or credentials…',
   );
+
+  // Invariant across ALL 124 catalog cards: every URL-capable card has a matching, parseable placeholder
+  const allCards = buildConnectorCatalog().flatMap(g => g.cards);
+  assert.equal(allCards.length, 124);
+  for (const card of allCards) {
+    const canPaste = supportsConnectionUrlPaste(card.type, null, card.variant);
+    const ph = connectionUrlPlaceholder(card.type, null, card.variant);
+    if (!canPaste) {
+      assert.equal(ph, '', `non-URL card ${card.type}:${card.variant || ''} should have empty placeholder`);
+      continue;
+    }
+    assert.ok(ph.includes('://'), `URL card ${card.type}:${card.variant || ''} must have concrete URL placeholder, got ${ph}`);
+    if (card.type !== 'postgres') {
+      assert.ok(!ph.startsWith('postgres://'), `non-postgres card ${card.type}:${card.variant || ''} must not show postgres:// placeholder`);
+    }
+    const parsed = parseConnectionString(ph, card.type);
+    assert.equal(parsed.matched, true, `placeholder for ${card.type}:${card.variant || ''} (${ph}) must be accepted by parseConnectionString`);
+    assert.equal(parsed.type, card.type, `placeholder for ${card.type}:${card.variant || ''} must resolve to type ${card.type}, got ${parsed.type}`);
+  }
 });
 
-test('connection-form updates quick-paste placeholder when connector type changes', async t => {
-  const h = createWindow(connHtml, { mode: 'loopback', bootstrap: { mode: 'loopback' } });
+test('parseConnectionString also parses Oracle, Neo4j, SSH, Databricks, and Firebase RTDB URLs without leaking secrets', () => {
+  const ora = parseConnectionString('oracle://scott:Or%40clePW@ora.internal:1521/orclpdb1');
+  assert.equal(ora.matched, true);
+  assert.equal(ora.type, 'oracle');
+  assert.equal(ora.configPatch['/connection/host'], 'ora.internal');
+  assert.equal(ora.configPatch['/connection/port'], 1521);
+  assert.equal(ora.configPatch['/connection/database'], 'orclpdb1');
+  assert.equal(ora.configPatch['/credentials/user'], 'scott');
+  assert.equal(ora.secretPatch['/credentials/password'], 'Or@clePW');
+  assert.ok(!JSON.stringify(ora.configPatch).includes('Or@clePW'));
+
+  const oraJdbc = parseConnectionString('jdbc:oracle:thin:app_ro/JdbcOra1!@//ora.prod.internal:1522/sales');
+  assert.equal(oraJdbc.matched, true);
+  assert.equal(oraJdbc.type, 'oracle');
+  assert.equal(oraJdbc.configPatch['/connection/host'], 'ora.prod.internal');
+  assert.equal(oraJdbc.configPatch['/connection/port'], 1522);
+  assert.equal(oraJdbc.configPatch['/connection/database'], 'sales');
+  assert.equal(oraJdbc.secretPatch['/credentials/password'], 'JdbcOra1!');
+  assert.ok(!JSON.stringify(oraJdbc.configPatch).includes('JdbcOra1!'));
+
+  const neo = parseConnectionString('neo4j+s://neo4j:GraphSecret9@a1b2c3d4.databases.neo4j.io/analytics');
+  assert.equal(neo.matched, true);
+  assert.equal(neo.type, 'neo4j');
+  assert.equal(neo.configPatch['/uri'], 'neo4j+s://a1b2c3d4.databases.neo4j.io');
+  assert.equal(neo.configPatch['/database'], 'analytics');
+  assert.equal(neo.configPatch['/authentication/user'], 'neo4j');
+  assert.equal(neo.secretPatch['/authentication/password'], 'GraphSecret9');
+  assert.ok(!JSON.stringify(neo.configPatch).includes('GraphSecret9'));
+
+  const ssh = parseConnectionString('ssh://deploy:SshSecret2@bastion.internal:2222/var/log', 'ssh-logs');
+  assert.equal(ssh.matched, true);
+  assert.equal(ssh.type, 'ssh-logs');
+  assert.equal(ssh.configPatch['/connection/host'], 'bastion.internal');
+  assert.equal(ssh.configPatch['/connection/port'], 2222);
+  assert.equal(ssh.configPatch['/connection/username'], 'deploy');
+  assert.equal(ssh.configPatch['/logs/root'], '/var/log');
+  assert.equal(ssh.secretPatch['/credentials/password'], 'SshSecret2');
+  assert.ok(!JSON.stringify(ssh.configPatch).includes('SshSecret2'));
+
+  const dbx = parseConnectionString('https://dbc-a1b2c3d4-e5f6.cloud.databricks.com', 'databricks');
+  assert.equal(dbx.matched, true);
+  assert.equal(dbx.type, 'databricks');
+  assert.equal(dbx.configPatch['/host'], 'https://dbc-a1b2c3d4-e5f6.cloud.databricks.com');
+
+  const rtdb = parseConnectionString('https://acme-default-rtdb.firebaseio.com', 'firebase-rtdb');
+  assert.equal(rtdb.matched, true);
+  assert.equal(rtdb.type, 'firebase-rtdb');
+  assert.equal(rtdb.configPatch['/databaseUrl'], 'https://acme-default-rtdb.firebaseio.com');
+});
+
+test('connection-form updates quick-paste placeholder per connector/variant, hides it for non-URL types, and omits Endpoint input while submitting default', async t => {
+  const savedPayloads = [];
+  const h = createWindow(connHtml, {
+    mode: 'loopback',
+    bootstrap: { mode: 'loopback', csrfToken: 'csrf_ep', ticket: 'tk_ep' },
+    fetchImpl: async (url, init) => {
+      if (url === '/api/connections') {
+        savedPayloads.push(JSON.parse(init.body));
+        return { ok: true, status: 200, text: async () => JSON.stringify({ id: 'cn_my1', name: 'mysql-dev' }) };
+      }
+      if (url.startsWith('/api/connector-types/')) {
+        return { ok: false, status: 404, text: async () => '{}' };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ fields: {}, notes: [] }) };
+    },
+  });
   const form = mountConnectionForm(h.win);
   t.after(() => form.destroy());
-  const catalog = buildConnectorCatalog();
-  const mysql = catalog.flatMap(g => g.cards).find(c => c.type === 'mysql' && !c.variant);
-  const postgres = catalog.flatMap(g => g.cards).find(c => c.type === 'postgres' && !c.variant);
-  assert.ok(mysql && postgres);
+
+  // Endpoint input must not exist — GRAI always uses the single unified 'default' endpoint
+  assert.equal(h.el('conn-endpoint'), null, 'Endpoint input must not be rendered in connection-form');
+
+  const allCards = buildConnectorCatalog().flatMap(g => g.cards);
+  const mysql = allCards.find(c => c.type === 'mysql' && !c.variant);
+  const mariadb = allCards.find(c => c.type === 'mysql' && c.variant === 'mariadb');
+  const postgres = allCards.find(c => c.type === 'postgres' && !c.variant);
+  const sqlite = allCards.find(c => c.type === 'sqlite' && !c.variant);
+  assert.ok(mysql && mariadb && postgres && sqlite);
+
   await form.selectConnector(mysql);
   await settle();
+  assert.equal(h.el('quick-paste-bar').hidden, false);
   assert.match(h.el('quick-paste-input').placeholder, /^mysql:\/\//);
+
+  // Fill required database field and save -> payload must still include endpoint: 'default'
+  const dbInput = h.document.querySelector('[data-field-pointer="/connection/database"]');
+  dbInput.value = 'shop';
+  dbInput.dispatchEvent(new FakeEvent('input'));
+  h.el('save-connection-button').click();
+  await settle();
+  assert.equal(savedPayloads.length, 1);
+  assert.equal(savedPayloads[0].endpoint, 'default');
+
+  await form.selectConnector(mariadb);
+  await settle();
+  assert.equal(h.el('quick-paste-bar').hidden, false);
+  assert.match(h.el('quick-paste-input').placeholder, /^mariadb:\/\//);
+
   await form.selectConnector(postgres);
   await settle();
+  assert.equal(h.el('quick-paste-bar').hidden, false);
   assert.match(h.el('quick-paste-input').placeholder, /^postgres:\/\//);
+
+  await form.selectConnector(sqlite);
+  await settle();
+  assert.equal(h.el('quick-paste-bar').hidden, true);
+});
+
+test('connection-edit sets quick-paste placeholder to match connection type and hides bar for non-URL connectors', async t => {
+  const hMysql = createWindow(connEditHtml, {
+    mode: 'loopback',
+    bootstrap: {
+      mode: 'loopback',
+      csrfToken: 'csrf_ed_my',
+      initialData: {
+        id: 'cn_my_edit',
+        name: 'shop-mysql',
+        type: 'mysql',
+        typeName: 'MySQL',
+        env: 'dev',
+        enabled: true,
+        config: { connection: { host: '127.0.0.1', port: 3306, database: 'shop' } },
+        secrets: [],
+        secretFields: ['/credentials/password'],
+        health: { state: 'unknown' },
+        tools: [],
+      },
+    },
+  });
+  const editMysql = mountConnectionEdit(hMysql.win);
+  t.after(() => editMysql.destroy());
+  await settle();
+  assert.equal(hMysql.el('edit-quick-paste-bar').hidden, false);
+  assert.match(hMysql.el('edit-quick-paste-input').placeholder, /^mysql:\/\//);
+
+  const hSqlite = createWindow(connEditHtml, {
+    mode: 'loopback',
+    bootstrap: {
+      mode: 'loopback',
+      csrfToken: 'csrf_ed_sq',
+      initialData: {
+        id: 'cn_sq_edit',
+        name: 'local-sqlite',
+        type: 'sqlite',
+        typeName: 'SQLite',
+        env: 'dev',
+        enabled: true,
+        config: { connection: { file: '/tmp/app.db' } },
+        secrets: [],
+        secretFields: [],
+        health: { state: 'unknown' },
+        tools: [],
+      },
+    },
+  });
+  const editSqlite = mountConnectionEdit(hSqlite.win);
+  t.after(() => editSqlite.destroy());
+  await settle();
+  assert.equal(hSqlite.el('edit-quick-paste-bar').hidden, true);
 });
 
 test('parseConnectionString parses PostgreSQL, MySQL, MongoDB+SRV, Redis/Rediss, ClickHouse, SQL Server, JDBC, and HTTP without leaking passwords into configPatch', () => {

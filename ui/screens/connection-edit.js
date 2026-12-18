@@ -16,6 +16,7 @@ import {
   getDiscoveryOwnedPointers,
   parseConnectionString,
   connectionUrlPlaceholder,
+  supportsConnectionUrlPaste,
   pointerOfPath,
   validateConnectionName,
   validateSchemaFields,
@@ -577,9 +578,15 @@ export function mountConnectionEdit(win, options = {}) {
   };
 
   const syncEditQuickPastePlaceholder = () => {
+    const qpBar = byId('edit-quick-paste-bar');
     const qpIn = byId('edit-quick-paste-input');
-    if (!qpIn || !detail) return;
-    qpIn.placeholder = connectionUrlPlaceholder(detail.type || '', effectiveSchema(), detail.variant);
+    if (!detail) return;
+    const type = detail.type || '';
+    const schema = effectiveSchema();
+    const variant = detail.variant || null;
+    const canPaste = supportsConnectionUrlPaste(type, schema, variant);
+    if (qpBar) qpBar.hidden = !canPaste;
+    if (qpIn) qpIn.placeholder = connectionUrlPlaceholder(type, schema, variant);
   };
 
   const buildEditConfigPayload = () => {
@@ -940,7 +947,10 @@ export function mountConnectionEdit(win, options = {}) {
     const parsed = parseConnectionString(text, detail.type || '');
     if (!parsed.matched) {
       if (qpSt) {
-        qpSt.textContent = 'Not a recognized connection URL (supports postgres://, mysql://, mongodb+srv://, redis://, clickhouse://, sqlserver://, jdbc:, and https://).';
+        const example = connectionUrlPlaceholder(detail.type || '', effectiveSchema(), detail.variant);
+        qpSt.textContent = example && example.includes('://')
+          ? `Not a recognized connection URL (for example: ${example}).`
+          : 'Not a recognized connection URL (supports postgres://, mysql://, mongodb+srv://, redis://, clickhouse://, sqlserver://, oracle://, neo4j+s://, ssh://, jdbc:, and https://).';
         qpSt.className = 'gw-field__error';
         qpSt.hidden = false;
       }
