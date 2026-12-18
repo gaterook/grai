@@ -160,7 +160,10 @@ func (b *frame) rows(row map[string]string) {
 	}
 }
 
-type fixture struct{ writes atomic.Int32 }
+type fixture struct {
+	writes atomic.Int32
+	user   string
+}
 
 func (f *fixture) dial(_ context.Context, addr string) (net.Conn, error) {
 	if addr != "demo.example:9042" {
@@ -198,7 +201,7 @@ func (f *fixture) serve(conn net.Conn) {
 			header[4] = 3
 			reply.text("org.apache.cassandra.auth.PasswordAuthenticator")
 		case 15:
-			if !bytes.Contains(data, []byte("demo-password")) {
+			if !bytes.Contains(data, []byte("demo-password")) || f.user != "" && !bytes.Contains(data, []byte("\x00"+f.user+"\x00")) {
 				return
 			}
 			header[4] = 16
@@ -324,5 +327,28 @@ func TestNativeDriver(t *testing.T) {
 	}
 	if s := d.Suggest(ctx, w, gpp.SuggestParams{Connection: cfg, Scope: gpp.SuggestScopeService}); len(s.Fields["/keyspace"].Options) == 0 {
 		t.Fatal(s)
+	}
+}
+
+func TestLeasedCassandraCredentials(t *testing.T) {
+	server := &fixture{user: "leased"}
+	cfg := demo()
+	cfg.SecretFields = []string{"/credentials/password", "/credentials/user"}
+	cfg.Config = bytes.Replace(cfg.Config, []byte(`"user":"demo"`), []byte(`"user":""`), 1)
+	calls := 0
+	w := worker.Session{Dial: server.dial, Login: func(context.Context, string) (string, string, error) {
+		calls++
+		return server.user, "demo-password", nil
+	}}
+	if result := testConnection(t.Context(), w, gpp.TestParams{Connection: cfg}); !result.OK || result.Identity != server.user || calls != 1 {
+		t.Fatalf("unexpected leased login: %v %s %d", result.Error, result.Identity, calls)
+	}
+	w.Login = func(context.Context, string) (string, string, error) { return "", "", io.ErrUnexpectedEOF }
+	w.Dial = func(context.Context, string) (net.Conn, error) {
+		t.Fatal("connected after failed login")
+		return nil, io.EOF
+	}
+	if result := testConnection(t.Context(), w, gpp.TestParams{Connection: cfg}); result.OK {
+		t.Fatal("accepted missing credentials")
 	}
 }

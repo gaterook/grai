@@ -142,7 +142,7 @@ func testConnection(ctx context.Context, w worker.Session, p gpp.TestParams) gpp
 		verify = "none"
 	}
 	details := object{"cluster": cluster, "dataCenters": centers, "tls": object{"enabled": c.secure, "verify": verify, "auto": s.TLS == "auto"}, "readConsistency": s.Consistency}
-	r := gpp.TestResult{OK: true, Identity: s.Credentials.User, ServerVersion: version, LatencyMs: latency, Permissions: c.permissions(), Details: raw(details), MetadataUpdate: raw(object{"serverVersion": version, "cluster": cluster, "dataCenters": slices.Sorted(maps.Keys(centers))}), Checks: []gpp.TestCheck{{Name: "connect", OK: true, Detail: cluster, Ms: latency}, {Name: "datacenter", OK: true, Detail: s.LocalDataCenter}}}
+	r := gpp.TestResult{OK: true, Identity: c.Credentials.User, ServerVersion: version, LatencyMs: latency, Permissions: c.permissions(), Details: raw(details), MetadataUpdate: raw(object{"serverVersion": version, "cluster": cluster, "dataCenters": slices.Sorted(maps.Keys(centers))}), Checks: []gpp.TestCheck{{Name: "connect", OK: true, Detail: cluster, Ms: latency}, {Name: "datacenter", OK: true, Detail: s.LocalDataCenter}}}
 	hint := func(code, field, msg string) {
 		r.Hints = append(r.Hints, gpp.TestHint{Code: "cassandra." + code, Severity: "WARNING", Field: field, Text: msg})
 	}

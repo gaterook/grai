@@ -13,6 +13,7 @@ import (
 	"net"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -263,14 +264,18 @@ type client struct {
 
 func open(ctx context.Context, w worker.Session, cfg gpp.ConnectionConfig, s settings, limits gpp.Limits, draft bool) (*client, error) {
 	var secret string
-	if s.Credentials.User != "" {
-		if w.Secret == nil {
+	if s.Credentials.User != "" || slices.Contains(cfg.SecretFields, "/credentials/password") || slices.Contains(cfg.SecretFields, "/credentials/user") {
+		var err error
+		switch {
+		case w.Login != nil:
+			s.Credentials.User, secret, err = w.Login(ctx, s.Credentials.User)
+		case w.Secret != nil && !slices.Contains(cfg.SecretFields, "/credentials/user"):
+			secret, err = w.Secret(ctx, "/credentials/password")
+		default:
 			return nil, unavailable
 		}
-		var err error
-		secret, err = w.Secret(ctx, "/credentials/password")
-		if err != nil || secret == "" {
-			return nil, worker.PublicError("The Cassandra password is unavailable.")
+		if err != nil || secret == "" || strings.TrimSpace(s.Credentials.User) == "" {
+			return nil, worker.PublicError("The Cassandra login is unavailable.")
 		}
 	}
 	for _, address := range s.ContactPoints {
