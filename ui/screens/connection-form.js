@@ -1844,8 +1844,13 @@ export function mountConnectionForm(win, options = {}) {
   let selection = 0;
   let packageTimer = null;
   let packagePending = false;
-  const clearPackage = () => {
+  const clearSelection = () => {
     selection++;
+    suggestionCtrl?.destroy();
+    suggestionCtrl = null;
+    destroyPickers();
+    if (nameTimer !== null) win.clearTimeout(nameTimer);
+    nameTimer = null;
     if (packageTimer !== null) win.clearTimeout(packageTimer);
     packageTimer = null;
     packagePending = false;
@@ -1894,7 +1899,7 @@ export function mountConnectionForm(win, options = {}) {
   const retryPackage = () => void watchPackage(selection, true);
 
   const selectConnector = async (card, parsedPasteToApply = null, explicit = true) => {
-    clearPackage();
+    clearSelection();
     const id = selection;
     selectedCard = card;
     currentSpec = null;
@@ -2312,15 +2317,8 @@ export function mountConnectionForm(win, options = {}) {
   };
 
   const onBack = () => {
-    clearPackage();
+    clearSelection();
     selectedCard = null;
-    suggestionCtrl?.destroy();
-    suggestionCtrl = null;
-    destroyPickers();
-    if (nameTimer !== null) {
-      win.clearTimeout(nameTimer);
-      nameTimer = null;
-    }
     byId('picker-step').hidden = false;
     byId('config-step').hidden = true;
     byId('form-footer').hidden = true;
@@ -2380,14 +2378,7 @@ export function mountConnectionForm(win, options = {}) {
   function destroy() {
     if (destroyed) return;
     destroyed = true;
-    clearPackage();
-    if (nameTimer !== null) {
-      win.clearTimeout(nameTimer);
-      nameTimer = null;
-    }
-    suggestionCtrl?.destroy();
-    suggestionCtrl = null;
-    destroyPickers();
+    clearSelection();
     transport.destroy();
     byId('connector-search').removeEventListener('input', onSearch);
     byId('connector-search').removeEventListener('paste', onSearchPaste);

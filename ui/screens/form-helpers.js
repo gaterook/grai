@@ -1463,7 +1463,8 @@ export function createSuggestionController(opts = {}) {
 
   const doRequest = body => {
     if (typeof opts.requestSuggest === 'function') return opts.requestSuggest(body);
-    return opts.transport.requestHttp('POST', '/api/connections/suggest', body, {}, body.scope === 'service' ? 16_000 : 6_000);
+    const timeout = body.startConnector ? 120_000 : body.scope === 'service' ? 16_000 : 6_000;
+    return opts.transport.requestHttp('POST', '/api/connections/suggest', body, {}, timeout);
   };
 
   const buildLocalFingerprint = () => {
@@ -1527,12 +1528,12 @@ export function createSuggestionController(opts = {}) {
     });
   };
 
-  const runLocal = async () => {
+  const runLocal = async (startConnector = false) => {
     if (!canSuggest()) return;
     const type = opts.getType?.() || '';
     if (!type) return;
     const fp = buildLocalFingerprint();
-    if (fp === lastLocalFp || fp === inFlightLocalFp) return;
+    if ((!startConnector && fp === lastLocalFp) || fp === inFlightLocalFp) return;
     inFlightLocalFp = fp;
     const seq = ++localSeq;
 
@@ -1542,6 +1543,7 @@ export function createSuggestionController(opts = {}) {
       config: opts.getConfig?.() || {},
       scope: 'local',
     };
+    if (startConnector) body.startConnector = true;
     const existing = opts.getExisting?.() || '';
     if (existing) body.existing = existing;
 
@@ -1554,13 +1556,25 @@ export function createSuggestionController(opts = {}) {
       recomputeAndApply();
     } catch {
       if (inFlightLocalFp === fp) inFlightLocalFp = '';
-      // Silently ignore offline/unreachable suggestion errors.
+      if (startConnector && !destroyed && seq === localSeq && buildLocalFingerprint() === fp) {
+        localResult = { ...localResult, skipped: true, notes: ['Unable to load connector suggestions. Try again.'] };
+        recomputeAndApply();
+      }
+    } finally {
+      if (!destroyed && seq === localSeq && !localResult.skipped && serviceResult.skipped) schedule('service');
     }
   };
 
   const runService = async () => {
     if (!canSuggest()) return;
     if (mode === 'edit' && !opts.isDirty?.()) return;
+    // Never send form secrets to an idle connector. Retry after local
+    // suggestions establish that a worker is available for this form.
+    if (localResult.skipped || inFlightLocalFp) {
+      serviceResult = { skipped: true };
+      lastServiceFp = '';
+      return;
+    }
     const type = opts.getType?.() || '';
     if (!type) return;
     const fp = buildServiceFingerprint();
@@ -1591,8 +1605,9 @@ export function createSuggestionController(opts = {}) {
       const res = await doRequest(body);
       if (inFlightServiceFp === fp) inFlightServiceFp = '';
       if (destroyed || seq !== serviceSeq || buildServiceFingerprint() !== fp) return;
-      lastServiceFp = fp;
+      lastServiceFp = res?.skipped ? '' : fp;
       serviceResult = fhIsRecord(res) ? res : { fields: {}, notes: [] };
+      if (serviceResult.skipped) localResult = { ...localResult, skipped: true };
       loadingService = false;
       recomputeAndApply();
     } catch {
@@ -1733,6 +1748,25 @@ export function createSuggestionController(opts = {}) {
     reset();
   };
 
+  const helperNotes = (notes = merged.notes, loading = loadingService) => {
+    const alert = renderHelperNotes(doc, notes, loading);
+    if (!localResult.skipped) return alert;
+    alert.hidden = false;
+    const start = doc.createElement('button');
+    start.type = 'button';
+    start.className = 'gw-btn gw-btn--secondary gw-btn--sm';
+    start.textContent = 'Load connector suggestions';
+    start.addEventListener('click', async () => {
+      start.disabled = true;
+      start.textContent = 'Starting connector…';
+      await runLocal(true);
+      start.disabled = false;
+      start.textContent = 'Load connector suggestions';
+    });
+    alert.appendChild(start);
+    return alert;
+  };
+
   return {
     schedule,
     runLocal,
@@ -1747,7 +1781,7 @@ export function createSuggestionController(opts = {}) {
     }),
     getAutoFilled: pointer => autoFilledMeta[pointer] || null,
     renderFieldSuggestions,
-    renderHelperNotes: (notes = merged.notes, loading = loadingService) => renderHelperNotes(doc, notes, loading),
+    renderHelperNotes: helperNotes,
     reset,
     destroy,
   };

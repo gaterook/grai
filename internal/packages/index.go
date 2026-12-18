@@ -12,8 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-
-	"github.com/gaterook/grai/internal/platform"
 )
 
 type Asset struct {
@@ -70,9 +68,11 @@ func sourceFile(home, version string) string {
 
 func (s Sources) Save(home, version string) error {
 	path := sourceFile(home, version)
-	if err := platform.EnsureOwnerDir(filepath.Dir(path)); err != nil {
+	session, err := openJob(home, false)
+	if err != nil {
 		return err
 	}
+	defer session.Close()
 	f, err := os.CreateTemp(filepath.Dir(path), ".sources-*")
 	if err != nil {
 		return err

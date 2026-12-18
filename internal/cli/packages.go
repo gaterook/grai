@@ -2,11 +2,11 @@ package cli
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 
 	"github.com/gaterook/grai/internal/catalog"
@@ -44,61 +44,7 @@ func (a *App) cmdPackages(ctx context.Context, args []string) error {
 		}
 		kind = card.Type
 	}
-	if err := platform.EnsureOwnerDir(a.HomeDir); err != nil {
-		return err
-	}
-	dir := filepath.Join(a.HomeDir, "packages")
-	if err := platform.EnsureOwnerDir(dir); err != nil {
-		return err
-	}
 	switch args[0] {
-	case "configure", "prefetch":
-		if *base != "" || args[0] == "configure" {
-			s := packages.LoadSources(a.HomeDir, idx.Version)
-			if *base != "" {
-				s.BaseURL = *base
-			}
-			if err := s.Save(a.HomeDir, idx.Version); err != nil {
-				return err
-			}
-		}
-		if args[0] == "configure" {
-			return nil
-		}
-		if !*bg {
-			return idx.Prime(ctx, a.HomeDir, kind, a.Stdout)
-		}
-		if kind != "" && kind != "mcp-server" {
-			if _, ok := idx.Driver(kind); !ok {
-				return fmt.Errorf("unknown packaged connector %q", kind)
-			}
-		}
-		log, err := os.CreateTemp(dir, "prefetch-*.log")
-		if err != nil {
-			return err
-		}
-		defer log.Close()
-		argv := []string{"packages", "prefetch"}
-		if kind != "" {
-			argv = append(argv, kind)
-		}
-		cmd := exec.Command(a.ExePath, argv...)
-		cmd.Env = append(os.Environ(), "GRAI_HOME="+a.HomeDir)
-		cmd.Stdout, cmd.Stderr = log, log
-		platform.ConfigureDetached(cmd)
-		if err = cmd.Start(); err != nil {
-			return err
-		}
-		if err = cmd.Process.Release(); err != nil {
-			return err
-		}
-		fmt.Fprintf(a.Stdout, "Downloading connector archives in the background. Log: %s\n", log.Name())
-		return nil
-	case "prepare":
-		if kind == "" {
-			return errors.New("prepare requires a connector type")
-		}
-		return idx.Prepare(ctx, a.HomeDir, kind)
 	case "status":
 		for _, asset := range idx.Assets {
 			state := "missing"
@@ -110,7 +56,77 @@ func (a *App) cmdPackages(ctx context.Context, args []string) error {
 			fmt.Fprintf(a.Stdout, "%-20s %-10s %10d bytes\n", asset.ID, state, asset.Size)
 		}
 		return nil
+	case "prepare":
+		if kind == "" {
+			return errors.New("prepare requires a connector type")
+		}
+	case "prefetch", "configure":
 	default:
 		return fmt.Errorf("unknown packages command %q", args[0])
 	}
+	job := os.Getenv("GRAI_PREFETCH_JOB")
+	if job == "" {
+		if err := platform.EnsureOwnerDir(a.HomeDir); err != nil {
+			return err
+		}
+	} else if args[0] != "prefetch" || *bg || *base != "" || packages.PrefetchLogPath(a.HomeDir, job) == "" {
+		return errors.New("invalid background prefetch job")
+	}
+	ctx, end, err := packages.BeginJob(ctx, a.HomeDir, job != "")
+	if err != nil {
+		return err
+	}
+	defer end()
+	if job != "" {
+		// Keep log handles inside the job lifetime, including on Windows.
+		log, err := os.OpenFile(packages.PrefetchLogPath(a.HomeDir, job), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			return err
+		}
+		defer log.Close()
+		return idx.Prime(ctx, a.HomeDir, kind, log)
+	}
+	if args[0] == "prepare" {
+		return idx.Prepare(ctx, a.HomeDir, kind)
+	}
+	if *base != "" || args[0] == "configure" {
+		s := packages.LoadSources(a.HomeDir, idx.Version)
+		if *base != "" {
+			s.BaseURL = *base
+		}
+		if err := s.Save(a.HomeDir, idx.Version); err != nil {
+			return err
+		}
+	}
+	if args[0] == "configure" {
+		return nil
+	}
+	if !*bg {
+		return idx.Prime(ctx, a.HomeDir, kind, a.Stdout)
+	}
+	if kind != "" && kind != "mcp-server" {
+		if _, ok := idx.Driver(kind); !ok {
+			return fmt.Errorf("unknown packaged connector %q", kind)
+		}
+	}
+	return a.startPrefetch(kind)
+}
+
+func (a *App) startPrefetch(kind string) error {
+	job := rand.Text()
+	argv := []string{"packages", "prefetch"}
+	if kind != "" {
+		argv = append(argv, kind)
+	}
+	cmd := exec.Command(a.ExePath, argv...)
+	cmd.Env = append(os.Environ(), "GRAI_HOME="+a.HomeDir, "GRAI_PREFETCH_JOB="+job)
+	platform.ConfigureDetached(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if err := cmd.Process.Release(); err != nil {
+		return err
+	}
+	fmt.Fprintf(a.Stdout, "Downloading connector archives in the background. Log: %s\n", packages.PrefetchLogPath(a.HomeDir, job))
+	return nil
 }

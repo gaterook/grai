@@ -1,6 +1,6 @@
 # GRAI — GateRook AI Development Kit
 
-GRAI is a Go + JVM local MCP gateway connecting **53 connector types** (52 JVM connector modules + native Go `mcp-server`) and **71 compatible service cards** (124 total) to **Codex**, **Claude Desktop**, **Claude Code**, and **Cursor** across **macOS**, **Linux**, and **Windows** (`amd64` and `arm64`).
+GRAI is a Go + JVM local MCP gateway connecting **53 connector types** (52 types in 22 JVM modules + native Go `mcp-server`) and **71 compatible service cards** (124 total) to **Codex**, **Claude Desktop**, **Claude Code**, and **Cursor** across **macOS**, **Linux**, and **Windows** (`amd64` and `arm64`).
 
 ## Key Capabilities
 
@@ -12,11 +12,20 @@ GRAI is a Go + JVM local MCP gateway connecting **53 connector types** (52 JVM c
 
 ## Quick Install
 
-The installers below download the latest release of `grai`, `plugin-host.jar` and the connector modules. They verify the release archives against `checksums.txt`.
+The installers verify the CLI archive against `checksums.txt`. With a package-enabled release, the CLI is ready immediately after installation. A background process downloads the 22 connector modules and their shared host into `~/.grai/packages/archives`. The CLI pins the SHA-256 hashes. The first explicit use unpacks just the required files under `~/.grai/packages/active`. The connection form can request a selected package while you fill in the fields. Compatible cards share downloads.
 
-**You don't need to install Java yourself.** The installer checks for a working Java 25+ runtime. If none is available, it downloads [Azul Zulu JRE 25](https://www.azul.com/downloads/) for your OS and CPU, verifies the SHA-256 pinned in the script and tests the runtime before installing it in `~/.grai/runtime/jre`. GRAI reuses this copy on subsequent installs. No administrator privileges or changes to system Java or `JAVA_HOME` are needed.
+**Java setup is automatic.** If no working Java 25+ is available, GRAI also downloads a verified [Azul Zulu JRE 25](https://www.azul.com/downloads/). It installs the private copy under `~/.grai/runtime/jre` on first use. System Java and `JAVA_HOME` are unchanged. Older releases without package support still use the synchronous runtime installer.
 
-To install just the native tools, pass `--no-runtime` on macOS/Linux or `-NoRuntime` on Windows, or set `GRAI_SKIP_RUNTIME=1`. This skips both Java and the connector JARs. Set `GRAI_HOME` to use a custom home for installation and subsequent runs.
+For on-demand downloads, pass `--no-runtime` on macOS/Linux or `-NoRuntime` on Windows, or set `GRAI_SKIP_RUNTIME=1`. These skip installation-time downloads. Older releases require a separate runtime installation in this mode. Set `GRAI_HOME` for a custom location and use the same value on subsequent runs.
+
+```sh
+grai packages status                       # Check archives and activated files
+grai packages prefetch                     # Finish all downloads before going offline
+grai packages prefetch postgres --background
+grai packages prepare sqlite               # Activate SQL and its dependencies
+```
+
+The installer prints the path to a background log under `$GRAI_HOME/packages`. A failed transfer can be retried at first use or with `grai packages prefetch`. The built-in MCP client requires no driver download.
 
 ### macOS & Linux
 
@@ -90,7 +99,7 @@ Run **one** of the following commands with the same `GRAI_HOME` as the installat
 
 | Command | What happens |
 | --- | --- |
-| `grai uninstall` | Stops the daemon and removes the invoked executable, the private Java runtime, connector JARs and staged client packages. Keeps connections, encrypted secrets, the vault key, audit history and plugin data for a reinstall. |
+| `grai uninstall` | Stops the daemon and removes the invoked executable, the private Java runtime, connector JARs, managed archives and staged client packages. Keeps connections, encrypted secrets, the vault key, audit history and plugin data for a reinstall. |
 | `grai uninstall --purge` | Also permanently deletes the local database, audit history, plugin data and vault, including its master key. **There is no additional confirmation.** |
 
 After a normal uninstall, reinstall with the same home and reconnect each client, for example with `grai clients connect codex`.
@@ -140,4 +149,13 @@ Requirements: Go 1.27+ (`CGO_ENABLED=1` on macOS for `Security.framework` Keycha
 ```bash
 # Build local binary, JVM plugin-host + 22 connector modules, and client bundles
 ./scripts/build.sh
+```
+
+The [connector package specification](docs/connector-packages.md) describes distribution, the Go migration and tool parity. Package-enabled releases require the CLI built with `dist/packages/overlay.json` and all matching `dist/packages/grai-runtime-*.gz` files alongside the CLI archives. The test-only SQL worker in `dist/packages/pilot` is excluded. A plain `go build` uses local runtime discovery.
+
+For local testing, point `GRAI_BASE_URL` at an HTTPS mirror or a loopback HTTP server serving `dist/packages`. Set `GRAI_JAVA_BASE_URL` for a private mirror of the pinned JRE. An explicit `GRAI_RUNTIME_DIR` selects local JAR discovery. Run the offline comparison with the following command from the repository root after building.
+
+```sh
+GRAI_TEST_PACKAGE_DIR="$PWD/dist/packages" go test -count=1 -overlay dist/packages/overlay.json \
+  -run '^Test(PackageParity|PackagedConnectors.*|PackageAccess)$' ./internal/ops
 ```

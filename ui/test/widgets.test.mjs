@@ -1350,7 +1350,7 @@ test('loopback approval queue shows pending pills, advances to next pending afte
 test('console renders vendor logos, colored health pills, inline error details, per-row Check, and auto-checks unknown connections', async t => {
   const fetchCalls = [];
   const fetchImpl = async (url, init) => {
-    fetchCalls.push({ url, method: init.method });
+    fetchCalls.push({ url, method: init.method, body: JSON.parse(init.body || '{}') });
     if (url === '/api/connections/health' && init.method === 'POST') {
       return {
         ok: true,
@@ -1404,7 +1404,11 @@ test('console renders vendor logos, colored health pills, inline error details, 
 
   // Auto health check fired automatically on unknown enabled connections
   assert.ok(fetchCalls.some(c => c.url === '/api/connections/health' && c.method === 'POST'), 'must auto-check unknown connections on load');
-  assert.ok(h.el('check-health-button'), 'must render Check health header button');
+  const healthRequests = () => fetchCalls.filter(c => c.url === '/api/connections/health').map(c => c.body);
+  assert.deepEqual(healthRequests(), [{ automatic: true }]);
+  h.el('check-health-button').click();
+  await settle();
+  assert.deepEqual(healthRequests(), [{ automatic: true }, {}], 'manual health checks include idle connectors');
 
   const rows = h.el('connections-tbody').children;
   assert.equal(rows.length, 2);
@@ -2694,6 +2698,46 @@ test('createSuggestionController merges local + service, drops stale responses, 
   assert.match(notesEl.className, /gw-alert--compact/);
   assert.match(notesEl.textContent, /Detected settings from \.env/);
   assert.match(notesEl.textContent, /Checking service/);
+});
+
+test('idle connector suggestions wait for a click and preserve local scheme detection', async t => {
+  const h = createWindow(connHtml, { mode: 'loopback', bootstrap: { mode: 'loopback' } });
+  const calls = [];
+  let url = 'api.example.com';
+  let secretReads = 0;
+  const ctrl = createSuggestionController({
+    win: h.win,
+    doc: h.document,
+    getType: () => 'http',
+    getConfig: () => ({ url }),
+    getSecrets: () => { secretReads++; return {}; },
+    getFieldValue: () => url,
+    setFieldValue: (_, v) => { url = v; },
+    requestSuggest: async body => {
+      calls.push(body);
+      if (body.scope === 'local' && !body.startConnector) {
+        return { skipped: true, fields: { '/url': { value: 'https://api.example.com', source: 'scheme-probe' } } };
+      }
+      return { fields: {}, notes: ['Loaded'] };
+    },
+  });
+  t.after(() => ctrl.destroy());
+  ctrl.schedule('both');
+  await h.advance(350);
+  await h.advance(600);
+  assert.equal(secretReads, 0);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].startConnector, undefined);
+  assert.equal(ctrl.applySchemeCompletionOnBlur('/url'), true);
+  assert.equal(url, 'https://api.example.com');
+  ctrl.renderHelperNotes().querySelector('button').click();
+  await settle();
+  assert.equal(calls[1].scope, 'local');
+  assert.equal(calls[1].startConnector, true);
+  assert.equal(calls[1].secrets, undefined);
+  assert.equal(ctrl.renderHelperNotes().querySelector('button'), null);
+  await h.advance(900);
+  assert.equal(calls[2].scope, 'service');
 });
 
 test('package preparation runs only after explicit selection, preserves input and polls without testing', async t => {

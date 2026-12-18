@@ -8,6 +8,23 @@ A person can install the CLI, close the terminal and immediately browse every co
 
 The inventory at this revision has 52 types in 22 Java modules, plus the built-in MCP client. Keep the 53 IDs, aliases, 71 compatible service cards, existing connection IDs, tool names, arguments, templates, resources, approval policies, vault references and history. Never expose a partly ported connector as feature complete.
 
+## Compatibility is a release requirement
+
+The protected baseline is 52 driver types and 469 type/tool pairs (358 distinct names). It includes 302 reads, 164 mutations and three mixed operations. The built-in external MCP connector adds the 53rd type. Its upstream tools are dynamic and keep their existing discovery, pinning and approval rules. Preserve every existing tool of each type, including tools exposed only for particular configurations. A reduced subset, a missing mode, a read-only replacement or a tool returning an unsupported error fails acceptance.
+
+* Compare each connector's schemas, secret declarations, policy, capabilities and every complete tool definition with [the checked-in baseline](../cmd/grai-pack/testdata/contract.json). Packaging must fail on drift. Only an intentional, reviewed contract change may regenerate the baseline with `go run ./cmd/grai-pack -version <version> -write-contract`. A driver port must pass against the existing baseline.
+* Compare the embedded index, the actual GPP load and endpoint-specific `connector/tools` with an independent installation of the original runtime. Preserve dynamic inputs such as SSH runbook choices, templates, saved connections and all 124 catalog cards. Reject missing, duplicated or unexpected declarations and changes to inputs, outputs, metadata, default modes and risk at load time.
+* Before switching a type to Go, exercise every operation with matching fixtures, including failures. Compare result shape, ordering, pagination, errors, permissions, masking, quotas, approvals, audit and cancellation. Exercise the connector-specific helpers, resources, templates, proxying and authentication paths. Run writes only on disposable fixtures and verify the resulting state. Matching definitions alone cannot establish behavioral compatibility.
+* Keep the complete existing implementation in production while any of these checks remain open. Never switch a request between runtimes after dispatch.
+
+## Current implementation
+
+The first stage packages the original 22 JVM modules and their shared host as 23 independent verified archives. It supports install-time background prefetch, on-demand downloads, progress and explicit retry, lazy activation, private Java setup and uninstall. The native SQL prototype is injected only by isolated tests. It implements three read tools for SQLite, PostgreSQL and MySQL including MariaDB. Production uses the full SQL module for all ten operations per type. No pilot is selectable via a setting or included in the release index.
+
+The migration targets and acceptance criteria below apply to subsequent ports as well. Actual background traffic still includes the complete Java inventory until each package is replaced.
+
+A local macOS arm64 build with CGO disabled measured 6.66 MiB for the CLI tarball, 385.71 MiB for the 23 archives and an additional 53.97 MiB for the private JRE when needed. With all downloads paused at a loopback mirror, the installer returned before any connector archive was received. After prefetch, the mirror was stopped. The first SQL preparation took 0.26 seconds with an existing JVM and 2.36 seconds with JRE extraction. These are single-run local observations, excluding worker startup and database access. The pilot SQL archive is 5.38 MiB and is excluded from these totals.
+
 ## Install, prefetch and activation
 
 1. Ship the native executable, UI, platform-independent descriptors and a release-pinned package index. Include the type and policy schemas, secret fields, tool definitions, capabilities and compatible service mappings locally. Generate descriptors from reviewed manifests. Fail the build on duplicates, missing types or schema drift. No connector driver imports in the CLI. An indicative compressed core budget is 8 MiB on darwin/arm64. Report the actual size in CI.

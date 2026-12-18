@@ -135,6 +135,9 @@ func installJava(ctx context.Context, home string, a Asset) error {
 		return err
 	}
 
+	if err := os.WriteFile(filepath.Join(stage, jreMarker), nil, 0600); err != nil {
+		return err
+	}
 	dst := filepath.Join(dir, "jre")
 	backup := stage + ".backup"
 	_, err = os.Lstat(dst)

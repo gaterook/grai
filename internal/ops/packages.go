@@ -10,6 +10,7 @@ import (
 	"github.com/gaterook/grai/internal/catalog"
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/packages"
+	"github.com/gaterook/grai/internal/store"
 )
 
 func (d *RuntimeDiscovery) managed() bool { return d != nil && len(d.index.Assets) > 0 }
@@ -127,25 +128,51 @@ func (e *Engine) configurePackagedHost(spec *gpp.HostSpec, mod ModuleInfo) error
 		return fmt.Errorf("unrecognized package %q", mod.ModuleID)
 	}
 	spec.Native = asset.Platform != ""
-	if spec.Native {
-		spec.TypeToolHashes = make(map[string]map[string]string)
+	spec.Prepare = func(ctx context.Context, startup *gpp.HostSpec) error {
+		startup.TypeToolHashes = make(map[string]map[string]string)
 		for id, info := range e.runtime.ByType {
 			if info.ModuleID != mod.ModuleID {
 				continue
 			}
 			tools := make(map[string]string)
 			for _, td := range info.ToolDefs {
-				h, err := gpp.DefinitionHash(td)
+				h, err := gpp.PublishedDefinitionHash(td)
 				if err != nil {
 					return err
 				}
+				if _, dup := tools[td.Name]; dup || td.Name == "" {
+					return fmt.Errorf("invalid or duplicate tool %q in %s", td.Name, id)
+				}
 				tools[td.Name] = h
 			}
-			spec.TypeToolHashes[id] = tools
+			startup.TypeToolHashes[id] = tools
 		}
-	}
-	spec.Prepare = func(ctx context.Context) error {
 		return idx.PrepareAsset(ctx, e.homeDir, asset, e.javaPath != "")
 	}
 	return nil
+}
+
+// A first use can wait for a download. Compare authenticated rows again before
+// allowing the worker to see a call or obtain a short-lived secret permit.
+func (e *Engine) recheckPackageAccess(ctx context.Context, grant store.ClientGrant, ep store.Endpoint, conn store.Connection, pair store.ToolPair) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	g, err := e.store.GetClientGrant(ctx, grant.ID)
+	if err != nil || g.EndpointID != ep.ID || g.ClientName != grant.ClientName || g.Status != "active" || g.RevokedAt != nil {
+		return fmt.Errorf("%w: client access changed during connector startup", ErrAccessDenied)
+	}
+	current, err := e.store.GetEndpoint(ctx, ep.ID)
+	if err != nil || current.RowMAC != ep.RowMAC || !store.VerifyEndpoint(e.vault, current) {
+		return fmt.Errorf("%w: endpoint changed during connector startup", ErrAccessDenied)
+	}
+	c, err := e.store.GetConnection(ctx, conn.ID)
+	if err != nil || c.RowMAC != conn.RowMAC || !store.VerifyConnection(e.vault, c) {
+		return fmt.Errorf("%w: connection changed during connector startup", ErrAccessDenied)
+	}
+	p, err := e.store.GetToolPair(ctx, ep.ID, conn.ID, pair.ToolName)
+	if err != nil || p.RowMAC != pair.RowMAC || !store.VerifyToolPair(e.vault, p) {
+		return fmt.Errorf("%w: tool access changed during connector startup", ErrAccessDenied)
+	}
+	return ctx.Err()
 }

@@ -35,14 +35,14 @@ const (
 type SandboxProfileMode string
 
 const (
-	SandboxStandard           SandboxProfileMode = "standard"
-	SandboxTrustedFirstParty  SandboxProfileMode = "trusted-first-party"
+	SandboxStandard          SandboxProfileMode = "standard"
+	SandboxTrustedFirstParty SandboxProfileMode = "trusted-first-party"
 )
 
 // HostSpec identifies one verified Go worker or a module loaded by the JVM host.
 type HostSpec struct {
 	Native         bool
-	Prepare        func(context.Context) error `json:"-"`
+	Prepare        func(context.Context, *HostSpec) error `json:"-"`
 	ID             string
 	Version        string
 	JarPath        string
@@ -55,7 +55,7 @@ type HostSpec struct {
 	ReadOnlyPaths  []string
 	ReadWritePaths []string
 	ExpectedHashes map[string]string            // optional tool -> definitionHash check
-	TypeToolHashes map[string]map[string]string // optional module type -> tool -> definitionHash
+	TypeToolHashes map[string]map[string]string // optional type -> tool -> published definition hash
 }
 
 func (s HostSpec) Generation() string {
@@ -67,31 +67,31 @@ func (s HostSpec) Generation() string {
 
 // HostManagerConfig configures JVM runtime discovery and host process spawning.
 type HostManagerConfig struct {
-	GraiHome        string        // e.g. ~/.grai
-	JavaPath        string        // optional explicit path to java executable
-	PluginHostJar   string        // path to plugin-host.jar
-	CoreVersion     string        // reported in host/hello (e.g. "0.1.0")
-	LogLevel        string        // default "info"
-	IdleTimeout     time.Duration // default 5m; <= 0 disables automatic idle shutdown
-	CorePorts       func() []int  // dynamic list of GRAI core TCP listener ports to deny
-	DisableSandbox  bool          // for tests or platforms without sandbox-exec
-	OnHostLog       func(specID string, lp LogParams)
-	OnStderrLine    func(specID, line string)
-	OnToolsChanged  func(specID string)
+	GraiHome       string        // e.g. ~/.grai
+	JavaPath       string        // optional explicit path to java executable
+	PluginHostJar  string        // path to plugin-host.jar
+	CoreVersion    string        // reported in host/hello (e.g. "0.1.0")
+	LogLevel       string        // default "info"
+	IdleTimeout    time.Duration // default 5m; <= 0 disables automatic idle shutdown
+	CorePorts      func() []int  // dynamic list of GRAI core TCP listener ports to deny
+	DisableSandbox bool          // for tests or platforms without sandbox-exec
+	OnHostLog      func(specID string, lp LogParams)
+	OnStderrLine   func(specID, line string)
+	OnToolsChanged func(specID string)
 }
 
 var nextHostInstance atomic.Int64
 
 // HostProcess wraps one live JVM plugin-host subprocess speaking GPP/1.
 type HostProcess struct {
-	Instance   int64
-	Spec       HostSpec
-	Hello      HelloResult
-	Loaded     LoadedResult
-	StartedAt  time.Time
-	Sandbox    string
-	cmd        *exec.Cmd
-	peer       *JsonRpcPeer
+	Instance  int64
+	Spec      HostSpec
+	Hello     HelloResult
+	Loaded    LoadedResult
+	StartedAt time.Time
+	Sandbox   string
+	cmd       *exec.Cmd
+	peer      *JsonRpcPeer
 
 	mu         sync.Mutex
 	active     int
@@ -699,7 +699,9 @@ func (m *HostManager) GetOrStart(ctx context.Context, spec HostSpec) (*HostProce
 			return nil, errors.New("gpp: host manager stopped")
 		}
 		if existing, ok := m.hosts[spec.ID]; ok && existing.Alive() && existing.Spec.Generation() == spec.Generation() && coversPaths(existing.Spec.ReadWritePaths, spec.ReadWritePaths) {
+			existing.mu.Lock()
 			existing.lastUsedAt = time.Now()
+			existing.mu.Unlock()
 			m.mu.Unlock()
 			return existing, nil
 		}
@@ -816,7 +818,7 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec) (*HostProces
 		return nil, errors.New("gpp: HostSpec requires ID and JarPath")
 	}
 	if spec.Prepare != nil {
-		if err := spec.Prepare(ctx); err != nil {
+		if err := spec.Prepare(ctx, &spec); err != nil {
 			return nil, fmt.Errorf("prepare %s: %w", spec.ID, err)
 		}
 		spec.Prepare = nil
@@ -1052,7 +1054,7 @@ func verifyLoadedTools(loaded LoadedResult, spec HostSpec) error {
 				return fmt.Errorf("gpp: duplicate connector type %q", tt.Type)
 			}
 			seen[tt.Type] = struct{}{}
-			if err := verifyToolList(tt.Tools, declared); err != nil {
+			if err := verifyToolList(tt.Tools, declared, PublishedDefinitionHash); err != nil {
 				return err
 			}
 		}
@@ -1062,18 +1064,26 @@ func verifyLoadedTools(loaded LoadedResult, spec HostSpec) error {
 		return nil
 	}
 	if len(spec.ExpectedHashes) > 0 {
-		return verifyToolList(loaded.Tools, spec.ExpectedHashes)
+		return verifyToolList(loaded.Tools, spec.ExpectedHashes, DefinitionHash)
 	}
 	return nil
 }
 
-func verifyToolList(reported []ToolDefinition, declared map[string]string) error {
+func verifyToolList(reported []ToolDefinition, declared map[string]string, hash func(ToolDefinition) (string, error)) error {
+	if len(reported) != len(declared) {
+		return fmt.Errorf("gpp: module reported %d tools, manifest declares %d", len(reported), len(declared))
+	}
+	seen := make(map[string]bool, len(reported))
 	for _, t := range reported {
+		if seen[t.Name] {
+			return fmt.Errorf("gpp: duplicate tool %q", t.Name)
+		}
+		seen[t.Name] = true
 		want, ok := declared[t.Name]
 		if !ok {
 			return fmt.Errorf("gpp: tool %q not declared in manifest", t.Name)
 		}
-		got, err := DefinitionHash(t)
+		got, err := hash(t)
 		if err != nil || got != want {
 			return fmt.Errorf("gpp: tool %q definition hash mismatch", t.Name)
 		}

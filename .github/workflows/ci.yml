@@ -19,9 +19,24 @@ jobs:
           distribution: corretto
           java-version: "25"
           cache: maven
-      - name: Package JVM plugin-host and connector modules
-        working-directory: jvm
-        run: mvn -B -DskipTests package
+      - name: Build package index and verify connector contracts
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          bash scripts/build.sh
+          echo "Compressed CLI size in bytes"
+          gzip -6c dist/grai | wc -c
+      - name: Check cached connectors against the legacy runtime
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          GRAI_TEST_PACKAGE_DIR="$PWD/dist/packages" go test -count=1 -overlay dist/packages/overlay.json \
+            -run '^Test(PackageParity|PackagedConnectors.*|PackageAccess)$' ./internal/ops
+      - name: Verify isolated native SQL worker
+        working-directory: workers/sql
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
       - name: Vet (CGO_ENABLED=0)
         env:
           CGO_ENABLED: "0"
@@ -40,7 +55,8 @@ jobs:
             EXT=""
             [[ "$GOOS" == "windows" ]] && EXT=".exe"
             echo "Building $GOOS/$GOARCH..."
-            GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags "-s -w" -o "/tmp/grai_${GOOS}_${GOARCH}${EXT}" ./cmd/grai
+            GOOS="$GOOS" GOARCH="$GOARCH" go build -overlay dist/packages/overlay.json -trimpath -ldflags "-s -w" -o "/tmp/grai_${GOOS}_${GOARCH}${EXT}" ./cmd/grai
+            (cd workers/sql && GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags "-s -w" -o "/tmp/grai-sql_${GOOS}_${GOARCH}${EXT}" .)
           done
 
   macos-cgo-vault-tests:

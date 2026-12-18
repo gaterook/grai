@@ -15,6 +15,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/packages"
+	"github.com/gaterook/grai/internal/store"
 )
 
 // Run with the packaged executable's overlay and its own distribution. This
@@ -143,8 +144,79 @@ func TestPackagedConnectors(t *testing.T) {
 				if err == nil && write.Status == "ok" {
 					t.Fatal("read-only pilot accepted a mutation")
 				}
+				return
+			}
+			write, err := eng.CallTool(ctx, ToolCallRequest{ClientName: "codex", Connection: "local-sqlite", ToolName: "sql_execute", Arguments: json.RawMessage(`{"connection":"local-sqlite","sql":"UPDATE notes SET body='approved' WHERE id=42"}`)})
+			if err != nil || write.Approval == nil || write.Status != "pending" {
+				t.Fatalf("expected a pending write: %+v %v", write, err)
+			}
+			ap, err := eng.DecideApproval(ctx, DecideApprovalRequest{IDOrHandle: write.Approval.ID, Decision: "approve", DigestPrefix: write.Approval.Digest[:10], Via: "app"})
+			if err != nil || ap.Status != store.ApprovalStatusCompleted {
+				t.Fatalf("approved write: %s %s %v", ap.Status, ap.ErrorText, err)
+			}
+			db, err = sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var body string
+			if err := db.QueryRow("SELECT body FROM notes WHERE id=42").Scan(&body); err != nil || body != "approved" {
+				t.Fatalf("write did not persist: %q %v", body, err)
+			}
+			if chain, err := eng.VerifyAuditChain(ctx); err != nil || !chain.Valid {
+				t.Fatalf("audit chain: %v %v", chain, err)
 			}
 		})
+	}
+}
+
+func TestPackageAccess(t *testing.T) {
+	root := os.Getenv("GRAI_TEST_PACKAGE_DIR")
+	if root == "" {
+		t.Skip("set GRAI_TEST_PACKAGE_DIR and use -overlay from scripts/build.sh")
+	}
+	t.Setenv("GRAI_RUNTIME_DIR", "")
+	t.Setenv("GRAI_NO_AUTO_UPDATE", "1")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	eng, err := Open(Config{HomeDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close(context.Background())
+	var requests atomic.Int32
+	fs := http.FileServer(http.Dir(root))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			if err := eng.RevokeClientGrant(ctx, "codex", "test", "during download"); err != nil {
+				t.Errorf("revoke: %v", err)
+			}
+		}
+		fs.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	t.Setenv("GRAI_BASE_URL", srv.URL)
+	path := filepath.Join(t.TempDir(), "access.db")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d, err := eng.CreateDraft(ctx, CreateDraftRequest{Name: "access-db", Type: "sqlite", Env: "dev", Config: map[string]any{"connection": map[string]any{"file": path}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CommitDraft(ctx, CommitDraftRequest{DraftID: d.ID, DirectHuman: true, Actor: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.TightenToolMode(ctx, "default", "access-db", "sql_execute", "OFF", "test", "disabled"); err != nil {
+		t.Fatal(err)
+	}
+	call := ToolCallRequest{ClientName: "codex", Connection: "access-db", ToolName: "sql_execute", Arguments: json.RawMessage(`{"connection":"access-db","sql":"SELECT 1"}`)}
+	if out, err := eng.CallTool(ctx, call); err != nil || out.Status != "denied" || requests.Load() != 0 {
+		t.Fatalf("disabled call: %+v, requests %d, %v", out, requests.Load(), err)
+	}
+	call.ToolName = "sql_query"
+	if out, err := eng.CallTool(ctx, call); err != nil || out.Status != "denied" || !strings.Contains(out.Reason, "client access changed") || requests.Load() != 2 {
+		t.Fatalf("revoked call: %+v, requests %d, %v", out, requests.Load(), err)
 	}
 }
 

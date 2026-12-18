@@ -315,7 +315,7 @@ func TestNativeHost(t *testing.T) {
 	for _, typ := range defs {
 		hashes := map[string]string{}
 		for _, tool := range typ.Tools {
-			h, err := gpp.DefinitionHash(tool)
+			h, err := gpp.PublishedDefinitionHash(tool)
 			if err != nil {
 				t.Fatal(err)
 			}

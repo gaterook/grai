@@ -29,14 +29,15 @@ func main() {
 	version := flag.String("version", "", "release version")
 	worker := flag.String("worker", "", "optional Go SQL executable")
 	target := flag.String("target", runtime.GOOS+"-"+runtime.GOARCH, "SQL executable platform")
+	write := flag.Bool("write-contract", false, "regenerate the checked-in connector contract for review")
 	flag.Parse()
-	if err := pack(*root, *out, *version, *worker, *target); err != nil {
+	if err := pack(*root, *out, *version, *worker, *target, *write); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func pack(root, out, version, worker, target string) error {
+func pack(root, out, version, worker, target string, write bool) error {
 	if version == "" {
 		return fmt.Errorf("version is required")
 	}
@@ -135,6 +136,9 @@ func pack(root, out, version, worker, target string) error {
 			return fmt.Errorf("no driver packaged for %s", c.Type)
 		}
 	}
+	if err := checkContract(idx, write); err != nil {
+		return err
+	}
 	if worker != "" {
 		tools, err := os.ReadFile("workers/sql/tools.json")
 		if err != nil {
@@ -170,7 +174,7 @@ func pack(root, out, version, worker, target string) error {
 	if err != nil {
 		return err
 	}
-	gen := filepath.Join(abs, "release.go")
+	gen := filepath.Join(abs, "_release.go")
 	if err = os.WriteFile(gen, []byte("package packages\nconst releaseData = "+strconv.QuoteToASCII(buf.String())+"\n"), 0644); err != nil {
 		return err
 	}

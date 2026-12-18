@@ -1,4 +1,4 @@
-// Command sql runs the opt-in, read-only SQL worker. Protocol messages go
+// Command sql runs the test-only, read-only SQL worker. Protocol messages go
 // exclusively through GPP. Never expose driver errors or credentials.
 package main
 

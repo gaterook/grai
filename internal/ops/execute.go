@@ -424,6 +424,16 @@ func (e *Engine) CheckConnectionHealth(ctx context.Context, idOrName string) (Co
 // CheckAllConnectionsHealth checks all configured connections concurrently with bounded
 // concurrency so one slow or unreachable host never blocks the others.
 func (e *Engine) CheckAllConnectionsHealth(ctx context.Context) map[string]ConnectionHealth {
+	return e.checkConnectionsHealth(ctx, false)
+}
+
+// CheckActiveConnectionsHealth refreshes the console without starting idle
+// managed connectors. A manual check must still reach every enabled connection.
+func (e *Engine) CheckActiveConnectionsHealth(ctx context.Context) map[string]ConnectionHealth {
+	return e.checkConnectionsHealth(ctx, true)
+}
+
+func (e *Engine) checkConnectionsHealth(ctx context.Context, automatic bool) map[string]ConnectionHealth {
 	conns, err := e.store.ListConnections(ctx)
 	if err != nil || len(conns) == 0 {
 		return map[string]ConnectionHealth{}
@@ -446,9 +456,12 @@ func (e *Engine) CheckAllConnectionsHealth(ctx context.Context) map[string]Conne
 			case <-ctx.Done():
 				return
 			}
-			if conn.Enabled && e.inactivePackage(conn.Type) {
-				h := ConnectionHealth{State: "idle", Message: "Connector starts on first use", CheckedAt: e.store.Now().UTC()}
-				e.setConnectionHealth(conn.ID, h)
+			if automatic && conn.Enabled && e.inactivePackage(conn.Type) {
+				h, ok := e.getConnectionHealth(conn.ID)
+				if !ok {
+					h = ConnectionHealth{State: "idle", Message: "Connector starts on first use", CheckedAt: e.store.Now().UTC()}
+					e.setConnectionHealth(conn.ID, h)
+				}
 				mu.Lock()
 				results[conn.ID] = h
 				mu.Unlock()
@@ -800,7 +813,31 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 	}
 
 	callID, _ := randomPrefixedID("call_")
-	cls, preview, preparedState, err := e.classifyAndDescribe(ctx, conn, connCfg, pv, mod, callID, toolName, argsRaw, false)
+	var preview gpp.ActionPreview
+	var preparedState json.RawMessage
+	cls := &gpp.Classification{}
+	var dec policy.Decision
+	var recheck func() error
+	if e.runtime.managed() && mod != nil {
+		// Only use the local verdict to deny, never to allow execution. The
+		// worker must classify every potentially admissible request.
+		dec = e.policy.Decide(pv, connCfg, cls)
+		recheck = func() error {
+			if err := e.recheckPackageAccess(ctx, grant, ep, conn, tp); err != nil {
+				return err
+			}
+			if current := e.policy.Decide(pv, connCfg, cls); current.Outcome != dec.Outcome {
+				return fmt.Errorf("%w: policy changed during connector startup", ErrAccessDenied)
+			}
+			return nil
+		}
+	}
+	if dec.Outcome != policy.OutcomeDeny && dec.Outcome != policy.OutcomeUnknownTool {
+		cls, preview, preparedState, err = e.classifyAndDescribe(ctx, conn, connCfg, pv, mod, callID, toolName, argsRaw, false, recheck)
+		if err == nil {
+			dec = e.policy.Decide(pv, connCfg, cls)
+		}
+	}
 	if err != nil {
 		maskedErr := e.masker.Text(err.Error(), nil, mask.SecretsOnly).Text
 		maskedArgs, _, _ := e.masker.TreeJSON(argsRaw, nil, mask.SecretsOnly)
@@ -835,8 +872,6 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 		})
 		return ToolCallResponse{Status: "denied", RuleID: "core.classify-error", Reason: maskedErr}, nil
 	}
-
-	dec := e.policy.Decide(pv, connCfg, cls)
 
 	// If caller specifically invoked call_read_tool, refuse mutations cleanly.
 	if req.ReadOnlyCall && (cls.Kind == gpp.ClassificationMutation || dec.Outcome == policy.OutcomeApproval) {
@@ -923,7 +958,7 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 
 	case policy.OutcomeAllow:
 		start := time.Now()
-		res, maskedCnt, err := e.executeConnectorTool(ctx, conn, *connCfg, mod, grant.ClientName, callID, toolName, argsRaw, false, "", nil, dec)
+		res, maskedCnt, err := e.executeConnectorTool(ctx, conn, *connCfg, mod, grant.ClientName, callID, toolName, argsRaw, false, "", nil, dec, recheck)
 		elapsedMs := time.Since(start).Milliseconds()
 		maskedArgs, _, _ := e.masker.TreeJSON(argsRaw, nil, dec.Mask)
 		if err != nil {
@@ -1024,7 +1059,10 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 	case policy.OutcomeApproval:
 		// If prepare wasn't run yet and connector supports prepare, get prepared preview now.
 		if preview.Text == "" {
-			_, p2, ps2, perr := e.classifyAndDescribe(ctx, conn, connCfg, pv, mod, callID, toolName, argsRaw, true)
+			_, p2, ps2, perr := e.classifyAndDescribe(ctx, conn, connCfg, pv, mod, callID, toolName, argsRaw, true, recheck)
+			if perr != nil && recheck != nil {
+				return ToolCallResponse{Status: "denied", RuleID: "core.prepare-error", Reason: e.masker.Text(perr.Error(), nil, dec.Mask).Text}, nil
+			}
 			if perr == nil {
 				preview = p2
 				preparedState = ps2
@@ -1206,10 +1244,8 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 		toolDef = gpp.ToolDefinition{Name: ap.ToolName, Nature: gpp.NatureMutation}
 	}
 
-	verified, err := e.approvals.VerifyBeforeExecute(ctx, ap.ID, approval.VerifyOptions{
-		Tool:         toolDef,
-		ConfigSchema: configSchema,
-	})
+	options := approval.VerifyOptions{Tool: toolDef, ConfigSchema: configSchema}
+	verified, err := e.approvals.VerifyBeforeExecute(ctx, ap.ID, options)
 	if err == nil && conn.Type == "mcp-server" {
 		// A reviewed declaration may have changed while the approval was pending.
 		if refusal, blocked := e.checkExtMCPRugPull(ctx, verified.Endpoint, conn, verified.ToolPair, ap.ClientLabel); blocked {
@@ -1257,7 +1293,20 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 	var preview gpp.ActionPreview
 	_ = json.Unmarshal(ap.ActionPreviewJSON, &preview)
 
-	res, _, execErr := e.executeConnectorTool(ctx, conn, connCfg, mod, ap.ClientLabel, ap.ID, ap.ToolName, callDoc.Arguments, true, ap.ID, ap.PreparedStateJSON, *verified.Decision)
+	var recheck func() error
+	if e.runtime.managed() && mod != nil {
+		recheck = func() error {
+			current, err := e.approvals.VerifyBeforeExecute(ctx, ap.ID, options)
+			if err != nil {
+				return err
+			}
+			if current.Endpoint.RowMAC != verified.Endpoint.RowMAC || current.Connection.RowMAC != conn.RowMAC || current.ToolPair.RowMAC != verified.ToolPair.RowMAC {
+				return fmt.Errorf("%w: access changed during connector startup", approval.ErrVerifyRefused)
+			}
+			return nil
+		}
+	}
+	res, _, execErr := e.executeConnectorTool(ctx, conn, connCfg, mod, ap.ClientLabel, ap.ID, ap.ToolName, callDoc.Arguments, true, ap.ID, ap.PreparedStateJSON, *verified.Decision, recheck)
 	if execErr != nil {
 		e.recordToolCallDetail(ctx, toolCallDetailInput{
 			CallID:         ap.ID,
@@ -1652,6 +1701,7 @@ func (e *Engine) classifyAndDescribe(
 	callID, toolName string,
 	argsRaw json.RawMessage,
 	prepare bool,
+	recheck func() error,
 ) (*gpp.Classification, gpp.ActionPreview, json.RawMessage, error) {
 	if conn.Type == "mcp-server" {
 		kind := gpp.ClassificationMutation
@@ -1674,6 +1724,11 @@ func (e *Engine) classifyAndDescribe(
 		return nil, gpp.ActionPreview{}, nil, err
 	}
 
+	if recheck != nil {
+		if err := recheck(); err != nil {
+			return nil, gpp.ActionPreview{}, nil, err
+		}
+	}
 	hashed, _ := connCfg.WithComputedHash()
 	tc := gpp.ToolCall{
 		CallID:     callID,
@@ -1736,6 +1791,7 @@ func (e *Engine) executeConnectorTool(
 	approvalID string,
 	preparedState json.RawMessage,
 	dec policy.Decision,
+	recheck func() error,
 ) (gpp.ToolResult, int, error) {
 	callTaint := newConnectionCallTaint(conn.Name, conn.Type, conn.ConfigJSON)
 	defer callTaint.Clear()
@@ -1764,6 +1820,11 @@ func (e *Engine) executeConnectorTool(
 		}
 		if mod == nil {
 			mod = &m
+		}
+		if recheck != nil {
+			if err := recheck(); err != nil {
+				return gpp.ToolResult{}, 0, err
+			}
 		}
 		permit, err := e.hosts.Registry().Open(
 			hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(connCfg.SecretFields, mod.SecretPointers),

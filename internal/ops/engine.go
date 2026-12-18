@@ -476,6 +476,15 @@ func (e *Engine) Status(ctx context.Context) (StatusReport, error) {
 	if runningHosts == nil {
 		runningHosts = []string{}
 	}
+	modules := e.runtime.JarCount
+	if e.runtime.managed() {
+		modules = 0
+		for _, asset := range e.runtime.index.Assets {
+			if asset.ID != "plugin-host" && packages.Active(e.homeDir, asset) {
+				modules++
+			}
+		}
+	}
 	jvmStatus := "Idle (starts on first connector call)"
 	if len(runningHosts) > 0 {
 		jvmStatus = fmt.Sprintf("%d module host(s) running (%s)", len(runningHosts), strings.Join(runningHosts, ", "))
@@ -505,7 +514,7 @@ func (e *Engine) Status(ctx context.Context) (StatusReport, error) {
 		JavaPath:          e.javaPath,
 		JavaMajor:         e.javaMajor,
 		PluginHostJar:     e.runtime.PluginHostJar,
-		ModulesDiscovered: e.runtime.JarCount,
+		ModulesDiscovered: modules,
 		ModuleTypesLoaded: len(e.runtime.ByType),
 		RunningJVMHosts:   runningHosts,
 		JVMHostStatus:     jvmStatus,

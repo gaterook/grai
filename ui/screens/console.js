@@ -45,6 +45,7 @@ function normalizeUiHealthState(rawState, enabled) {
   if (s === 'degraded' || s === 'slow') return 'degraded';
   if (s === 'unhealthy' || s === 'unreachable' || s === 'error' || s === 'failed') return 'unhealthy';
   if (s === 'disabled') return 'disabled';
+  if (s === 'idle') return 'idle';
   return 'unknown';
 }
 
@@ -1173,7 +1174,7 @@ export function mountConsole(win, options = {}) {
 
   const canFetchLoopback = () => transport.mode !== 'loopback' || typeof (win.fetch ?? globalThis.fetch) === 'function';
 
-  const checkAllHealth = async () => {
+  const checkAllHealth = async (automatic = false) => {
     if (destroyed || checkingAll || !transport.hasServerTools() || !canFetchLoopback()) return;
     if (connections.length === 0) return;
     checkingAll = true;
@@ -1181,7 +1182,7 @@ export function mountConsole(win, options = {}) {
     renderConnections();
     try {
       const res = transport.mode === 'loopback'
-        ? await transport.requestHttp('POST', '/api/connections/health', {}, {}, HEALTH_CHECK_ALL_TIMEOUT_MS)
+        ? await transport.requestHttp('POST', '/api/connections/health', automatic ? { automatic: true } : {}, {}, HEALTH_CHECK_ALL_TIMEOUT_MS)
         : unwrap(await transport.callTool('check_connections_health', {}));
       if (destroyed) return;
       if (Array.isArray(res?.connections)) {
@@ -1223,12 +1224,14 @@ export function mountConsole(win, options = {}) {
   };
 
   const maybeAutoCheckHealth = () => {
+    // The widget tool is an explicit request that can download a connector.
+    if (transport.mode !== 'loopback') return;
     if (autoHealthTriggered || checkingAll || destroyed || !transport.hasServerTools() || !canFetchLoopback()) return;
     const hasUnknownEnabled = connections.some(c =>
       c.enabled !== false && normalizeUiHealthState(c.health?.state, c.enabled) === 'unknown');
     if (hasUnknownEnabled) {
       autoHealthTriggered = true;
-      void checkAllHealth();
+      void checkAllHealth(true);
     }
   };
 

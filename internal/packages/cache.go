@@ -112,12 +112,14 @@ func WithAssetLock(ctx context.Context, home string, a Asset, fn func() error) e
 	if home == "" || !validDigest(a.SHA256) {
 		return errors.New("packages: invalid home or package digest")
 	}
-	root := filepath.Join(home, "packages")
-	dir := filepath.Join(root, "locks")
-	for _, p := range []string{root, dir} {
-		if err := platform.EnsureOwnerDir(p); err != nil {
-			return err
-		}
+	session, err := openJob(home, false)
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+	dir := filepath.Join(home, "packages", "locks")
+	if err := platform.EnsureOwnerDir(dir); err != nil {
+		return err
 	}
 	path := filepath.Join(dir, strings.ToLower(a.SHA256)+".lock")
 	if err := platform.CheckOwnerOnly(path, false); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -128,16 +130,20 @@ func WithAssetLock(ctx context.Context, home string, a Asset, fn func() error) e
 		return err
 	}
 	defer f.Close()
+	if err := lockExclusive(ctx, f); err != nil {
+		return err
+	}
+	return fn()
+}
+
+func lockExclusive(ctx context.Context, f *os.File) error {
 	for {
-		acquired, err := tryAssetLock(f)
+		acquired, err := tryLock(f, false)
 		if err != nil {
 			return err
 		}
 		if acquired {
-			if err = ctx.Err(); err != nil {
-				return err
-			}
-			return fn()
+			return ctx.Err()
 		}
 		select {
 		case <-ctx.Done():

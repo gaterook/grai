@@ -587,7 +587,18 @@ func (s *Server) handleIntegrationAsset(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) apiCheckAllConnectionsHealth(w http.ResponseWriter, r *http.Request) {
-	healthMap := s.engine.CheckAllConnectionsHealth(r.Context())
+	var req struct {
+		Automatic bool `json:"automatic"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	check := s.engine.CheckAllConnectionsHealth
+	if req.Automatic {
+		check = s.engine.CheckActiveConnectionsHealth
+	}
+	healthMap := check(r.Context())
 	conns, err := s.engine.ListConnections(r.Context())
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())

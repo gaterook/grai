@@ -207,7 +207,8 @@ func DiscoverRuntime(graiHome, explicitRuntimeDir string) *RuntimeDiscovery {
 		}
 	}
 
-	sort.Strings(jarPaths)
+	// ReadDir and Glob are sorted within each source. A global sort would
+	// let an unrelated checkout take priority over an explicit runtime.
 	for _, jar := range jarPaths {
 		infos, err := inspectModuleJar(jar)
 		if err != nil {

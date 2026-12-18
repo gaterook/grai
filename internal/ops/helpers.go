@@ -39,21 +39,23 @@ const (
 // When Existing is set (connection ID or name), untouched stored secrets are resolved from
 // vault server-side without ever sending secret values to the browser.
 type HelperRequest struct {
-	Automatic    bool           `json:"automatic,omitempty"`
-	Type         string         `json:"type"`
-	Env          string         `json:"env,omitempty"`
-	Config       map[string]any `json:"config,omitempty"`
-	Secrets      map[string]any `json:"secrets,omitempty"`
-	Existing     string         `json:"existing,omitempty"`
-	Scope        string         `json:"scope,omitempty"`
-	Path         string         `json:"path,omitempty"`
-	TrustHostKey bool           `json:"trustHostKey,omitempty"`
+	Automatic      bool           `json:"automatic,omitempty"`
+	StartConnector bool           `json:"startConnector,omitempty"` // Explicit request to load local settings suggestions.
+	Type           string         `json:"type"`
+	Env            string         `json:"env,omitempty"`
+	Config         map[string]any `json:"config,omitempty"`
+	Secrets        map[string]any `json:"secrets,omitempty"`
+	Existing       string         `json:"existing,omitempty"`
+	Scope          string         `json:"scope,omitempty"`
+	Path           string         `json:"path,omitempty"`
+	TrustHostKey   bool           `json:"trustHostKey,omitempty"`
 }
 
 // SuggestResult is the bounded, secret-masked JSON payload returned by SuggestConnection.
 type SuggestResult struct {
-	Fields map[string]gpp.SuggestedField `json:"fields"`
-	Notes  []string                      `json:"notes"`
+	Skipped bool                          `json:"skipped,omitempty"`
+	Fields  map[string]gpp.SuggestedField `json:"fields"`
+	Notes   []string                      `json:"notes"`
 }
 
 func (r SuggestResult) MarshalJSON() ([]byte, error) {
@@ -116,6 +118,7 @@ type BrowseFilesResult struct {
 }
 
 type preparedHelper struct {
+	skipped         bool
 	connType        string
 	connName        string
 	env             gpp.Env
@@ -127,7 +130,7 @@ type preparedHelper struct {
 	cleanup         func()
 }
 
-func (e *Engine) prepareHelperCall(ctx context.Context, req HelperRequest, allowBaseSecretReads bool) (*preparedHelper, error) {
+func (e *Engine) prepareHelperCall(ctx context.Context, req HelperRequest, mayStartConnector bool) (*preparedHelper, error) {
 	var (
 		existingConn *store.Connection
 		storedFields []string
@@ -175,6 +178,14 @@ func (e *Engine) prepareHelperCall(ctx context.Context, req HelperRequest, allow
 		cfgMap = map[string]any{}
 	}
 
+	// Keep local scheme detection available, but don't resolve file, environment
+	// or vault references for a helper that cannot use its connector yet.
+	if !mayStartConnector && e.inactivePackage(rawType) {
+		return &preparedHelper{
+			skipped: true, connType: rawType, cfgMap: cfgMap,
+			allSecretFields: storedFields, cleanup: func() {},
+		}, nil
+	}
 	overrides, overrideSources, cleanup, err := e.resolveHelperSecrets(ctx, req.Secrets)
 	if err != nil {
 		return nil, err
@@ -261,14 +272,12 @@ func (e *Engine) SuggestConnection(ctx context.Context, req HelperRequest) (*Sug
 		return nil, fmt.Errorf("%w: invalid suggest scope %q (want local or service)", ErrInvalidInput, req.Scope)
 	}
 
-	prep, err := e.prepareHelperCall(ctx, req, isService)
+	start := req.StartConnector && !req.Automatic && !isService
+	prep, err := e.prepareHelperCall(ctx, req, start)
 	if err != nil {
 		return nil, err
 	}
 	defer prep.cleanup()
-	if e.inactivePackage(prep.connType) {
-		return &SuggestResult{Fields: map[string]gpp.SuggestedField{}, Notes: []string{}}, nil
-	}
 
 	callTaint := newDraftCallTaint()
 	defer callTaint.Clear()
@@ -288,7 +297,7 @@ func (e *Engine) SuggestConnection(ctx context.Context, req HelperRequest) (*Sug
 		schemaSecretFields = schemaResp.SecretFields
 	}
 
-	if prep.connType != "mcp-server" {
+	if !prep.skipped && prep.connType != "mcp-server" {
 		cfgBytes, merr := json.Marshal(prep.cfgMap)
 		if merr != nil {
 			return nil, fmt.Errorf("%w: invalid config JSON: %v", ErrInvalidInput, merr)
@@ -305,7 +314,10 @@ func (e *Engine) SuggestConnection(ctx context.Context, req HelperRequest) (*Sug
 		}.WithComputedHash()
 
 		mod, hp, herr := e.getConnectorHost(ctx, prep.connType, localDBWriteDirs(connCfg, e.homeDir)...)
-		if herr == nil {
+		if herr != nil && start {
+			prep.skipped = true
+			rawSuggestions.Notes = append(rawSuggestions.Notes, "Could not start the connector. Check the download and retry.")
+		} else if herr == nil {
 			provider := &overlaySecretProvider{
 				base:            prep.baseProvider,
 				denyBaseReads:   !isService,
@@ -365,7 +377,9 @@ func (e *Engine) SuggestConnection(ctx context.Context, req HelperRequest) (*Sug
 	for _, p := range mergeFieldLists(schemaSecretFields, prep.allSecretFields) {
 		secretSet[normalizePointer(p)] = struct{}{}
 	}
-	return e.sanitizeSuggestions(rawSuggestions, callTaint.taint, secretSet), nil
+	result := e.sanitizeSuggestions(rawSuggestions, callTaint.taint, secretSet)
+	result.Skipped = prep.skipped
+	return result, nil
 }
 
 func suggestErrorNote(err error) string {
@@ -778,7 +792,7 @@ func probeHTTPHead(ctx context.Context, rawURL string) bool {
 		return false
 	}
 	tr := &http.Transport{
-		DialContext: (&net.Dialer{Timeout: schemeProbeTimeout}).DialContext,
+		DialContext:       (&net.Dialer{Timeout: schemeProbeTimeout}).DialContext,
 		DisableKeepAlives: true,
 	}
 	defer tr.CloseIdleConnections()
@@ -804,13 +818,13 @@ func probeHTTPHead(ctx context.Context, rawURL string) bool {
 // and preserves returned database names cleanly (exempting details.databases from false masking
 // while still masking all errors and confirmation text!).
 func (e *Engine) DiscoverDatabases(ctx context.Context, req HelperRequest) (*DiscoverDatabasesResult, error) {
-	prep, err := e.prepareHelperCall(ctx, req, true)
+	prep, err := e.prepareHelperCall(ctx, req, !req.Automatic)
 	if err != nil {
 		return nil, err
 	}
 	defer prep.cleanup()
 
-	if req.Automatic && e.inactivePackage(prep.connType) {
+	if prep.skipped {
 		return &DiscoverDatabasesResult{Skipped: true, Databases: []string{}}, nil
 	}
 	out := &DiscoverDatabasesResult{

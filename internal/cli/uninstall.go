@@ -7,12 +7,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/gaterook/grai/internal/clients"
 	"github.com/gaterook/grai/internal/daemon"
+	"github.com/gaterook/grai/internal/packages"
 	"github.com/gaterook/grai/internal/platform"
 	"github.com/gaterook/grai/internal/vault"
 )
@@ -22,7 +24,7 @@ func (a *App) cmdUninstall(ctx context.Context, args []string) error {
 	purge := fs.Bool("purge", false, "Permanently delete connections, secrets, audit history and plugin data")
 	fs.Usage = func() {
 		fmt.Fprintln(a.Stdout, "Usage: grai uninstall [--purge]")
-		fmt.Fprintln(a.Stdout, "Stops GRAI and its MCP bridges, then removes this executable, managed client registrations and the private runtime.")
+		fmt.Fprintln(a.Stdout, "Stops GRAI, its MCP bridges and package downloads, then removes this executable, managed client registrations, connector packages and the private runtime.")
 		fmt.Fprintln(a.Stdout, "Local data is kept by default. --purge permanently deletes it without prompting.")
 	}
 	if err := fs.Parse(args); err != nil {
@@ -84,6 +86,12 @@ func (a *App) cmdUninstall(ctx context.Context, args []string) error {
 func (a *App) uninstall(ctx context.Context, root *os.Root, purge bool, info os.FileInfo) (result error) {
 	home := a.HomeDir
 	if root != nil {
+		// A fresh installation can have a detached prefetch but no daemon yet.
+		if _, err := root.Lstat("run"); errors.Is(err, os.ErrNotExist) && packages.Installed(root) {
+			if err := platform.EnsureOwnerDir(platform.RunDir(home)); err != nil {
+				return err
+			}
+		}
 		if _, err := root.Lstat("run"); err == nil {
 			if err := platform.CheckOwnerOnly(platform.RunDir(home), true); err != nil {
 				return err
@@ -128,6 +136,9 @@ func (a *App) uninstall(ctx context.Context, root *os.Root, purge bool, info os.
 		return err
 	}
 	if root != nil {
+		if err := packages.Cleanup(ctx, root); err != nil {
+			return err
+		}
 		if err := removeInstallation(root, purge); err != nil {
 			return err
 		}
@@ -167,7 +178,8 @@ func uninstallHome(home string) (*os.Root, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, rel := range []string{"runtime", "runtime/modules", "run", "vault", "plugins", "clients", "plugin-data", "plugins/codex", "plugins/claude-code", "clients/claude-desktop"} {
+	for _, rel := range []string{"runtime", "runtime/modules", "run", "vault", "plugins", "clients", "plugin-data", "plugins/codex", "plugins/claude-code", "clients/claude-desktop",
+		"packages", "packages/archives", "packages/active", "packages/locks"} {
 		fi, err := root.Lstat(rel)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -179,6 +191,9 @@ func uninstallHome(home string) (*os.Root, error) {
 	}
 	// A custom home can be a project, an application directory, or a typo.
 	// Require evidence of an installation before touching any of its contents.
+	if packages.Installed(root) {
+		return root, nil
+	}
 	for _, marker := range []string{"grai.db", "vault/keyring.json", "runtime/plugin-host.jar",
 		"plugins/codex/plugins/grai/.mcp.json", "plugins/claude-code/plugins/grai/.mcp.json",
 		"clients/claude-desktop/grai.mcpb", "run/update-state.json"} {
@@ -197,6 +212,13 @@ func uninstallHome(home string) (*os.Root, error) {
 // The shutdown acknowledgement precedes the final database flush. daemon.json
 // disappears only after the service has closed its engine and local web server.
 func stopForUninstall(parent context.Context, home string) error {
+	// A package-only install has no daemon. In particular the custom home
+	// can be longer than the platform's Unix socket path limit.
+	_, metaErr := os.Lstat(platform.DaemonMetaPath(home))
+	_, socketErr := os.Lstat(platform.SocketPath(home))
+	if runtime.GOOS != "windows" && errors.Is(metaErr, os.ErrNotExist) && errors.Is(socketErr, os.ErrNotExist) {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
 	defer cancel()
 	// Older daemons understand shutdown and ignore the optional parameter.

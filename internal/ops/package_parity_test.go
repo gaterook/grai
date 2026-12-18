@@ -45,7 +45,13 @@ func TestPackageParity(t *testing.T) {
 		t.Fatalf("package parity requires a local Java 25+ runtime: %v", err)
 	}
 
-	local, err := Open(Config{HomeDir: t.TempDir(), RuntimeDir: filepath.Join(filepath.Dir(root), "runtime"), JavaPath: java})
+	// Stage an independent legacy installation. In particular the macOS
+	// sandbox can intentionally deny a worker access to the source checkout.
+	legacy := t.TempDir()
+	if err := os.CopyFS(legacy, os.DirFS(filepath.Join(filepath.Dir(root), "runtime"))); err != nil {
+		t.Fatal(err)
+	}
+	local, err := Open(Config{HomeDir: t.TempDir(), RuntimeDir: legacy, JavaPath: java})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,6 +150,11 @@ func TestPackageParity(t *testing.T) {
 			if hp.Spec.Native || hp.Spec.JarPath != mod.JARPath || hp.Loaded.Generation != mod.Generation {
 				t.Fatalf("loaded unexpected worker %s for %s", hp.Loaded.Generation, mod.Generation)
 			}
+			_, reference, err := local.getConnectorHost(ctx, kinds[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reference.Stop(context.Background())
 			loaded := hp.Loaded.Types
 			// GPP/1 omits types for single-connector modules.
 			if len(loaded) == 0 {
@@ -156,6 +167,20 @@ func TestPackageParity(t *testing.T) {
 				}
 				seen[typ.Type] = true
 				comparePackageTools(t, "plugin/load/"+typ.Type, local.Runtime().ByType[typ.Type].ToolDefs, typ.Tools)
+				live, err := e.FetchLiveConnectorTools(ctx, "", typ.Type)
+				if err != nil {
+					t.Fatalf("connector/tools for %s: %v", typ.Type, err)
+				}
+				// An endpoint may specialize an input schema, e.g. ssh_run
+				// publishes the available runbooks. Compare like endpoints.
+				baseline, err := local.FetchLiveConnectorTools(ctx, "", typ.Type)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(baseline) != len(typ.Tools) {
+					t.Fatalf("unexpected tool count for %s on an empty endpoint: %d", typ.Type, len(baseline))
+				}
+				comparePackageTools(t, "connector/tools/"+typ.Type, baseline, live)
 				loadedTools += len(typ.Tools)
 			}
 			if len(seen) != len(kinds) {

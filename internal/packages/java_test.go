@@ -179,6 +179,23 @@ func TestInstallJavaFromCache(t *testing.T) {
 	if p, major, err := gpp.LocateJava("", home); err != nil || p != filepath.Join(dir, "bin", "java") || major != 25 {
 		t.Fatalf("expected private Java 25, got %q %d %v", p, major, err)
 	}
+	root, err := os.OpenRoot(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := Cleanup(t.Context(), root); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{dir, filepath.Join(home, "packages")} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("uninstall left managed files in %s: %v", path, err)
+		}
+	}
+	backups, err := filepath.Glob(filepath.Join(home, "runtime", ".jre-*.backup", "marker"))
+	if err != nil || len(backups) != 1 {
+		t.Fatalf("uninstall lost the previous JRE: %v, %v", backups, err)
+	}
 }
 
 // Use the same opt-in as the standalone installer test for vendor integration.
