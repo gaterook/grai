@@ -21,7 +21,7 @@ var dnsLabel = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 var logDriver = logs.AzureMonitorDriver()
 
 func Drivers() map[string]worker.Driver {
-	return map[string]worker.Driver{"azure": {
+	return map[string]worker.Driver{"cosmosdb": cosmosDriver(), "azure": {
 		Tools: toolNames, Supports: supports, EndpointTools: definitions, Classify: classify, Preview: preview, Prepare: prepare, Execute: execute, Test: test, Health: health, Suggest: suggest, Describe: describe, Masked: true, Quota: true,
 	}}
 }
