@@ -2144,6 +2144,24 @@ func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 	}
 	grantService := func(host string) { addHost(host); addTCP(host, 443) }
 	switch kind {
+	case "kubernetes":
+		pin, _ := m["pinnedCluster"].(map[string]any)
+		for _, value := range []any{m["server"], pin["serverUrl"], m["proxy"]} {
+			raw, _ := value.(string)
+			u, err := url.Parse(raw)
+			if err != nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+				continue
+			}
+			port := 443
+			if u.Scheme == "http" {
+				port = 80
+			}
+			if u.Port() != "" {
+				port, _ = strconv.Atoi(u.Port())
+			}
+			addHost(u.Hostname())
+			addTCP(u.Hostname(), port)
+		}
 	case "http":
 		bases, _ := m["baseUrls"].([]any)
 		auth, _ := m["auth"].(map[string]any)
