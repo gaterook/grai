@@ -141,14 +141,14 @@ func (c *call) buildPreview(live bool) (gpp.ActionPreview, string, error) {
 	var request strings.Builder
 	fmt.Fprintf(&request, "%s %s\n", r.method, r.url)
 	if r.body != nil {
-		request.WriteString("Content-Type: application/json\n")
+		request.WriteString("Content-Type: " + r.media() + "\n")
 	}
 	for _, k := range slices.Sorted(maps.Keys(h)) {
 		fmt.Fprintf(&request, "%s: %s\n", k, h.Get(k))
 	}
 	if r.body != nil {
 		request.WriteString("\n")
-		request.Write(raw(r.body))
+		request.Write(r.data())
 	}
 	a.Text = request.String()
 	a.Payload = raw(c.payload())

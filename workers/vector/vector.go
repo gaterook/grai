@@ -65,8 +65,9 @@ type store struct {
 
 func Drivers() map[string]worker.Driver {
 	return map[string]worker.Driver{
-		"chroma": chroma.driver(),
-		"qdrant": qdrant.driver(),
+		"chroma":   chroma.driver(),
+		"qdrant":   qdrant.driver(),
+		"pinecone": pinecone.driver(),
 	}
 }
 func (s store) driver() worker.Driver {
@@ -239,7 +240,7 @@ func (c *call) send(r request, write bool) (any, error) {
 	}
 	var body io.Reader
 	if r.body != nil {
-		body = bytes.NewReader(raw(r.body))
+		body = bytes.NewReader(r.data())
 	}
 	req, err := http.NewRequestWithContext(c.ctx, r.method, r.url, body)
 	if err != nil {
@@ -250,7 +251,7 @@ func (c *call) send(r request, write bool) (any, error) {
 	}
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", r.media())
 	}
 	failure := errors.New("No valid response from " + c.name + ".")
 	maxBytes := 16 << 20
@@ -436,4 +437,19 @@ func (c *call) sameID(got, want any) bool {
 		return strings.EqualFold(strings.ReplaceAll(str(got), "-", ""), strings.ReplaceAll(str(want), "-", ""))
 	}
 	return false
+}
+
+type ndjson []byte
+
+func (r request) media() string {
+	if _, ok := r.body.(ndjson); ok {
+		return "application/x-ndjson"
+	}
+	return "application/json"
+}
+func (r request) data() []byte {
+	if b, ok := r.body.(ndjson); ok {
+		return b
+	}
+	return raw(r.body)
 }
