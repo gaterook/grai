@@ -26,9 +26,10 @@ type entry struct {
 	row           obj
 }
 type batch struct {
-	entries   []entry
-	aggregate obj
-	more      bool
+	continuation, partial string
+	entries               []entry
+	aggregate             obj
+	more                  bool
 }
 
 var words = regexp.MustCompile(`\pL+`)
@@ -89,10 +90,47 @@ func parseEntry(v []any, labels obj, stream string, maxChars int) (entry, error)
 	sev := severity(detected, line)
 	hash := sha256.Sum256([]byte(strconv.FormatInt(ns, 10) + "\x00" + stream + "\x00" + line + "\x00"))
 	id := base64.RawURLEncoding.EncodeToString(hash[:16])
+	return makeEntry(ns, id, line, sev, l, nil, maxChars), nil
+}
+
+func hashID(parts ...string) string {
+	hash := sha256.Sum256([]byte(strings.Join(parts, "\x00") + "\x00"))
+	return base64.RawURLEncoding.EncodeToString(hash[:16])
+}
+func sanitize(v any) any {
+	switch x := v.(type) {
+	case string:
+		return clean(x)
+	case map[string]any:
+		m := obj{}
+		for k, value := range x {
+			m[clean(k)] = sanitize(value)
+		}
+		return m
+	case []any:
+		a := make([]any, len(x))
+		for i, raw := range x {
+			a[i] = sanitize(raw)
+		}
+		return a
+	}
+	return v
+}
+func makeEntry(ns int64, id, line, sev string, labels, fields obj, maxChars int) entry {
+	id = clean(id)
+	l := object(sanitize(labels))
 	key := sha256.Sum256([]byte(id))
 	message := clean(line)
 	short := cut(message, maxChars)
 	row := obj{"timestamp": stamp(ns), "severity": sev, "message": short, "id": id}
+	if len(fields) > 0 {
+		v := sanitize(fields)
+		if len(raw(v)) > 4096 {
+			row["truncated"] = true
+		} else {
+			row["fields"] = v
+		}
+	}
 	if message != short {
 		row["truncated"] = true
 	}
@@ -106,7 +144,7 @@ func parseEntry(v []any, labels obj, stream string, maxChars int) (entry, error)
 		text += " [" + strings.ReplaceAll(cut(strings.Join(names, " "), 300), "\n", " ") + "]"
 	}
 	text += " " + strings.ReplaceAll(short, "\n", "\n  ")
-	return entry{ns, id, string(key[:6]), text, row}, nil
+	return entry{ns, id, string(key[:6]), text, row}
 }
 
 func aggregate(values []any, kind string, maxBytes int) (obj, error) {
@@ -150,6 +188,9 @@ func aggregate(values []any, kind string, maxBytes int) (obj, error) {
 	return obj{"columns": cols, "rows": rows}, nil
 }
 func (p plan) fetch(ctx context.Context, c client, l gpp.Limits, from, to int64, want int, forward bool, stats obj) (batch, error) {
+	if p.cloud != nil {
+		return p.cloud.fetch(ctx, p, c.s, l, pageWindow{from, to, want, forward, p.continuation}, stats)
+	}
 	if strings.TrimSpace(p.query) == "" {
 		return batch{}, worker.PublicError("Loki requires a stream selector.")
 	}
@@ -216,12 +257,13 @@ func (p plan) fetch(ctx context.Context, c client, l gpp.Limits, from, to int64,
 func oldest(a, b entry) int { return cmp.Or(cmp.Compare(a.ns, b.ns), cmp.Compare(a.id, b.id)) }
 
 type position struct {
-	V          int    `json:"v"`
-	Connection string `json:"c"`
-	Query      string `json:"q"`
-	From       *int64 `json:"f,omitempty"`
-	At         int64  `json:"t"`
-	Keys       string `json:"s"`
+	Continuation string `json:"p,omitempty"`
+	V            int    `json:"v"`
+	Connection   string `json:"c"`
+	Query        string `json:"q"`
+	From         *int64 `json:"f,omitempty"`
+	At           int64  `json:"t"`
+	Keys         string `json:"s"`
 }
 
 func (p plan) openCursor(ctx context.Context, s worker.Session, l gpp.Limits) (position, []string, bool, error) {
@@ -236,6 +278,9 @@ func (p plan) openCursor(ctx context.Context, s worker.Session, l gpp.Limits) (p
 		return state, nil, false, nil
 	}
 	invalid := worker.PublicError("Invalid or expired cursor. Repeat the original query and connection, or start without a cursor.")
+	if p.op == "logs_search" && p.noSearchCursor {
+		return state, nil, false, invalid
+	}
 	token, ok := strings.CutPrefix(p.cursor, "lc1.")
 	if !ok || s.Open == nil {
 		return state, nil, false, invalid
@@ -274,7 +319,15 @@ func (p plan) entries(ctx context.Context, c client, l gpp.Limits) (gpp.ToolResu
 		return gpp.ToolResult{}, e
 	}
 	stats := obj{"requests": 0}
-	out := obj{"backend": "loki", "nextCursor": nil, "stats": stats}
+	p.continuation = state.Continuation
+	state.Continuation = ""
+	if p.delay == 0 {
+		p.delay = 2 * time.Second
+	}
+	if p.interval == 0 {
+		p.interval = time.Second
+	}
+	out := obj{"backend": p.service, "nextCursor": nil, "stats": stats}
 	if len(p.notes) > 0 {
 		out["notes"] = p.notes
 	}
@@ -304,12 +357,15 @@ func (p plan) entries(ctx context.Context, c client, l gpp.Limits) (gpp.ToolResu
 				}
 			}
 			more = more || page.more
+			if page.partial != "" {
+				p.partial = page.partial
+			}
 		}
 		dist := func(ns int64) int64 { return max(ns-anchor, anchor-ns) }
 		slices.SortFunc(entries, func(a, b entry) int { return cmp.Or(cmp.Compare(dist(a.ns), dist(b.ns)), oldest(a, b)) })
 	} else {
 		for {
-			from, to := state.At, time.Now().Add(-2*time.Second).UnixNano()
+			from, to := state.At, time.Now().Add(-p.delay).UnixNano()
 			if !tail {
 				from, to = *state.From, state.At
 			}
@@ -327,8 +383,12 @@ func (p plan) entries(ctx context.Context, c client, l gpp.Limits) (gpp.ToolResu
 					}
 				}
 				more = page.more
+				p.partial = page.partial
+				if !tail && len(entries) == 0 {
+					state.Continuation = page.continuation
+				}
 			}
-			if !tail || len(entries) > 0 {
+			if !tail || len(entries) > 0 || p.partial != "" {
 				break
 			}
 			left := time.Until(start.Add(time.Duration(p.wait) * time.Second))
@@ -342,7 +402,7 @@ func (p plan) entries(ctx context.Context, c client, l gpp.Limits) (gpp.ToolResu
 			select {
 			case <-ctx.Done():
 				return gpp.ToolResult{}, worker.PublicError("Tail was cancelled.")
-			case <-time.After(min(left, time.Second)):
+			case <-time.After(min(left, p.interval)):
 			}
 		}
 	}
@@ -364,12 +424,15 @@ func (p plan) entries(ctx context.Context, c client, l gpp.Limits) (gpp.ToolResu
 		}
 		kept = append(kept, v)
 	}
+	if reason == "" {
+		reason = p.partial
+	}
 	if more && reason == "" {
 		reason = "limit"
 	}
 	if near {
 		slices.SortFunc(kept, oldest)
-	} else if tail || reason != "" {
+	} else if tail || (!p.noSearchCursor && (more || len(kept) < len(entries))) {
 		step := int64(-1)
 		if tail {
 			step = 1
@@ -390,7 +453,7 @@ func (p plan) entries(ctx context.Context, c client, l gpp.Limits) (gpp.ToolResu
 				state.At += step
 				gap = true
 			}
-		} else if !tail {
+		} else if !tail && state.Continuation == "" {
 			state.At--
 			gap = len(seen) > 0
 			seen = nil
@@ -417,9 +480,9 @@ func (p plan) entries(ctx context.Context, c client, l gpp.Limits) (gpp.ToolResu
 	} else if near {
 		fmt.Fprintf(&b, "Nearby log entries in chronological order: %d", len(kept))
 	} else if a := object(out["aggregate"]); a != nil {
-		b.WriteString("Loki aggregate\n" + string(raw(a)))
+		b.WriteString(p.service + " aggregate\n" + string(raw(a)))
 	} else {
-		fmt.Fprintf(&b, "%d entries from %s (Loki), newest first · %s → %s", len(kept), p.cfg.Name, out["from"], out["to"])
+		fmt.Fprintf(&b, "%d entries from %s (%s), newest first · %s → %s", len(kept), p.cfg.Name, p.service, out["from"], out["to"])
 	}
 	for _, v := range kept {
 		rows = append(rows, v.row)

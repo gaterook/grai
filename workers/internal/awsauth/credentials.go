@@ -191,13 +191,9 @@ func (v Spec) Resolve(ctx context.Context, s worker.Session, label, policy strin
 	if policy == "" {
 		return aws.Credentials{}, worker.PublicError("Missing role session policy.")
 	}
-	host := "sts." + v.region + ".amazonaws.com"
-	if strings.HasPrefix(v.region, "cn-") {
-		host += ".cn"
-	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	api := sts.New(sts.Options{Region: v.region, Credentials: credentials.NewStaticCredentialsProvider(keys.AccessKeyID, keys.SecretAccessKey, keys.SessionToken), BaseEndpoint: aws.String("https://" + host), HTTPClient: stsHTTP{host, s.DoAWS}, RetryMaxAttempts: 1})
+	api := v.stsClient(s, keys)
 	name := badSessionChar.ReplaceAllString("gaterook-"+label, "-")
 	in := &sts.AssumeRoleInput{RoleArn: aws.String(v.RoleARN), RoleSessionName: aws.String(name[:min(64, len(name))]), DurationSeconds: aws.Int32(int32(v.SessionSeconds)), Policy: aws.String(policy)}
 	if v.ExternalID != "" {
@@ -222,15 +218,41 @@ func (v Spec) Sign(ctx context.Context, s worker.Session, req *http.Request, bod
 	if e != nil {
 		return e
 	}
+	return v.SignWith(ctx, s, keys, req, body, service)
+}
+
+// SignWith reuses credentials only within the same call and role session.
+func (v Spec) SignWith(ctx context.Context, s worker.Session, keys aws.Credentials, req *http.Request, body []byte, service string) error {
 	digest := sha256.Sum256(body)
 	hash := hex.EncodeToString(digest[:])
 	req.Header.Set("X-Amz-Content-Sha256", hash)
 	// The SDK canonicalizes query parameter order for the signature. Transmit
 	// the approved byte-for-byte request target, preserving repeated values.
 	signed := req.Clone(ctx)
-	if e = v4.NewSigner().SignHTTP(ctx, keys, signed, hash, service, v.region, time.Now().UTC()); e != nil {
+	if e := v4.NewSigner().SignHTTP(ctx, keys, signed, hash, service, v.region, time.Now().UTC()); e != nil {
 		return worker.PublicError("AWS request signing failed.")
 	}
 	req.Header = signed.Header
 	return remember(s, req.Header.Get("Authorization"))
+}
+
+func (v Spec) Endpoint(service string) string {
+	host := service + "." + v.region + ".amazonaws.com"
+	if strings.HasPrefix(v.region, "cn-") {
+		host += ".cn"
+	}
+	return host
+}
+func (v Spec) stsClient(s worker.Session, keys aws.Credentials) *sts.Client {
+	host := v.Endpoint("sts")
+	return sts.New(sts.Options{Region: v.region, Credentials: credentials.NewStaticCredentialsProvider(keys.AccessKeyID, keys.SecretAccessKey, keys.SessionToken), BaseEndpoint: aws.String("https://" + host), HTTPClient: stsHTTP{host, s.DoAWS}, RetryMaxAttempts: 1})
+}
+func (v Spec) CallerIdentity(ctx context.Context, s worker.Session, keys aws.Credentials) (arn, account string, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	out, e := v.stsClient(s, keys).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+	if e != nil || out.Arn == nil || out.Account == nil {
+		return "", "", worker.PublicError("AWS STS could not identify the caller. Check credentials and region.")
+	}
+	return *out.Arn, *out.Account, nil
 }

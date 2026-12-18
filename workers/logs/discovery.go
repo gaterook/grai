@@ -80,6 +80,15 @@ func (p plan) discoveryResult(ctx context.Context, c client, l gpp.Limits, items
 	if window {
 		m["from"], m["to"] = iso(p.from), iso(p.to)
 	}
+	if p.table != "" {
+		m["table"] = p.table
+	}
+	if p.sampled > 0 {
+		m["sampledEntries"] = p.sampled
+	}
+	for k, v := range p.extraStats {
+		object(m["stats"])[k] = v
+	}
 	if p.source != "" {
 		m["source"] = p.source
 	}
@@ -164,10 +173,7 @@ func (p plan) patterns(ctx context.Context, c client, l gpp.Limits) (gpp.ToolRes
 	if array(m["data"]) == nil {
 		return gpp.ToolResult{}, invalid
 	}
-	type pattern struct {
-		value string
-		n     int64
-	}
+
 	var list []pattern
 	for _, v := range array(m["data"]) {
 		row := object(v)
@@ -190,9 +196,17 @@ func (p plan) patterns(ctx context.Context, c client, l gpp.Limits) (gpp.ToolRes
 		}
 		list = append(list, pattern{word, total})
 	}
+	return p.patternResult(l, list, "loki-patterns", 0, ""), nil
+}
+
+type pattern struct {
+	value string
+	n     int64
+}
+
+func (p plan) patternResult(l gpp.Limits, list []pattern, method string, sample int, reason string) gpp.ToolResult {
 	slices.SortFunc(list, func(a, b pattern) int { return cmp.Or(cmp.Compare(b.n, a.n), cmp.Compare(a.value, b.value)) })
 	rows := []obj{}
-	reason := ""
 	left := int(l.MaxResponseBytes) - 256
 	for _, v := range list {
 		if len(rows) >= min(100, p.limit, l.MaxRows) {
@@ -214,6 +228,9 @@ func (p plan) patterns(ctx context.Context, c client, l gpp.Limits) (gpp.ToolRes
 		}
 		rows = append(rows, r)
 	}
-	out := obj{"backend": "loki", "from": iso(p.from), "to": iso(p.to), "method": "loki-patterns", "patterns": rows, "truncatedReason": nil}
-	return finish(out, fmt.Sprintf("%d patterns (loki-patterns)", len(rows)), reason), nil
+	out := obj{"backend": p.service, "from": iso(p.from), "to": iso(p.to), "method": method, "patterns": rows, "truncatedReason": nil}
+	if method == "sample" {
+		out["sampleSize"] = sample
+	}
+	return finish(out, fmt.Sprintf("%d patterns (%s)", len(rows), method), reason)
 }

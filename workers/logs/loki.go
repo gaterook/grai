@@ -190,6 +190,9 @@ func internal(tool string) string {
 }
 
 type plan struct {
+	table, continuation, cloudAction string
+	extraStats                       obj
+	sampled                          int
 	config
 	op, query, source, cursor, field, match, partial string
 	from, to                                         time.Time
@@ -200,7 +203,7 @@ type plan struct {
 func lokiPlan(cfg gpp.ConnectionConfig, call gpp.ToolCall, policy gpp.PolicyView, d decision) (plan, gpp.Classification) {
 	s, e := settings("loki", cfg)
 	a := object(decode(call.Arguments))
-	now := time.Now().UTC()
+
 	p := plan{config: s, op: internal(call.Tool), query: str(a["query"]), cursor: field(a, "cursor")}
 	bad := func(rule, msg string) (plan, gpp.Classification) { return p, deny(policy, rule, msg) }
 	if e != nil {
@@ -246,6 +249,11 @@ func lokiPlan(cfg gpp.ConnectionConfig, call gpp.ToolCall, policy gpp.PolicyView
 	if length(p.query) > 20000 {
 		return bad("query_too_long", "The query exceeds 20000 characters.")
 	}
+	return p.bounds(a, policy, d)
+}
+func (p plan) bounds(a obj, policy gpp.PolicyView, d decision) (plan, gpp.Classification) {
+	now := time.Now().UTC()
+	bad := func(rule, msg string) (plan, gpp.Classification) { return p, deny(policy, rule, msg) }
 	var ok, ok2 bool
 	switch p.op {
 	case "logs_context":
@@ -275,10 +283,14 @@ func lokiPlan(cfg gpp.ConnectionConfig, call gpp.ToolCall, policy gpp.PolicyView
 		p.wait = max(0, intArg(a["wait"], 5))
 		if p.wait > maxWait {
 			p.wait = maxWait
-			p.notes = append(p.notes, fmt.Sprintf("wait lowered to %d s by the %s policy", maxWait, cfg.Env))
+			p.notes = append(p.notes, fmt.Sprintf("wait lowered to %d s by the %s policy", maxWait, p.cfg.Env))
 		}
 	default:
-		p.from, ok = timestamp(field(a, "from"), now, now.Add(-time.Hour))
+		back := time.Hour
+		if p.service == "cloudwatch" && p.values() {
+			back = 15 * time.Minute
+		}
+		p.from, ok = timestamp(field(a, "from"), now, now.Add(-back))
 		p.to, ok2 = timestamp(field(a, "to"), now, now)
 		ok2 = ok2 && p.from.Before(p.to)
 	}
@@ -288,7 +300,7 @@ func lokiPlan(cfg gpp.ConnectionConfig, call gpp.ToolCall, policy gpp.PolicyView
 	if !p.applyLimits(a, d.limit, policy.Limits) {
 		return bad("range", "The time window exceeds the current limit.")
 	}
-	if !discovery && policy.Limits != nil && policy.Limits.MaxRangeMs > 0 {
+	if p.service == "loki" && !p.discovery() && policy.Limits != nil && policy.Limits.MaxRangeMs > 0 {
 		cap := policy.Limits.MaxRange()
 		if excessiveRange(p.query, cap, false) || excessiveRange(p.query, cap, true) {
 			return bad("range", "Shorten the LogQL range selector.")
@@ -316,7 +328,7 @@ func (p *plan) applyLimits(a obj, dflt int, l *gpp.Limits) bool {
 	}
 	p.limit = max(1, intArg(a["limit"], dflt))
 	if p.discovery() && p.limit > maxItems {
-		tool := p.service + strings.TrimPrefix(p.op, "logs")
+		tool := logPrefix(p.service) + strings.TrimPrefix(p.op, "logs")
 		if p.service == "loki" {
 			tool = strings.Replace(tool, "field", "label", 1)
 		}
@@ -363,7 +375,10 @@ func (p plan) preview(tool string) gpp.ActionPreview {
 	if p.source != "" {
 		args["source"] = p.source
 	}
-	title := map[string]string{"loki": "Loki", "elasticsearch": "Elasticsearch", "opensearch": "OpenSearch"}[p.service]
+	if p.table != "" {
+		args["table"] = p.table
+	}
+	title := map[string]string{"cloudwatch": "AWS CloudWatch", "gcp-logging": "GCP Cloud Logging", "azure-monitor": "Azure Monitor Logs", "loki": "Loki", "elasticsearch": "Elasticsearch", "opensearch": "OpenSearch"}[p.service]
 	out := gpp.ActionPreview{Kind: "TEXT", Language: "text", Target: p.cfg.Name + " · " + p.host, Summary: tool + " on " + p.cfg.Name}
 	span := p.to.Sub(p.from)
 	switch p.op {
@@ -385,6 +400,12 @@ func (p plan) preview(tool string) gpp.ActionPreview {
 		return out
 	}
 	lines := []string{fmt.Sprintf("%s · %s (%s · %s · %s)", tool, p.cfg.Name, title, p.host, p.cfg.Env)}
+	if p.cloud != nil {
+		lines = append(lines, "sources: "+strings.Join(p.selected(), ", "))
+		if p.table != "" {
+			lines = append(lines, "table: "+p.table)
+		}
+	}
 	what, unit := p.query, "entries"
 	if p.discovery() {
 		what, unit = "names", "names"
@@ -392,7 +413,9 @@ func (p plan) preview(tool string) gpp.ActionPreview {
 			what, unit = "values of "+p.field, "values"
 		}
 		line := "GET " + p.discoveryPath()
-		if p.service == "loki" {
+		if p.cloud != nil {
+			line = p.cloudAction
+		} else if p.service == "loki" {
 			if p.query != "" {
 				line += " with query " + p.query
 			}
@@ -407,6 +430,9 @@ func (p plan) preview(tool string) gpp.ActionPreview {
 			lines = append(lines, "names containing: "+p.match)
 		}
 	} else {
+		if p.cloudAction != "" {
+			lines = append(lines, p.cloudAction)
+		}
 		lines = append(lines, "query: "+p.query)
 		if what == "" {
 			what = "every entry"

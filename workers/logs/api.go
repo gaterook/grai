@@ -23,7 +23,7 @@ import (
 )
 
 func Drivers() map[string]worker.Driver {
-	return map[string]worker.Driver{"loki": loki(), "elasticsearch": search("elasticsearch"), "opensearch": search("opensearch")}
+	return map[string]worker.Driver{"loki": loki(), "elasticsearch": search("elasticsearch"), "opensearch": search("opensearch"), "cloudwatch": watchDriver()}
 }
 
 type obj = map[string]any
@@ -104,6 +104,10 @@ func clean(s string) string {
 }
 
 type config struct {
+	cloud                                       dataSource
+	sources                                     []string
+	delay, interval                             time.Duration
+	noSearchCursor                              bool
 	search                                      searchSettings
 	service, base, host, tenant, auth, username string
 	cfg                                         gpp.ConnectionConfig
