@@ -62,7 +62,7 @@ type config struct {
 	Auth, Server, CACert, Namespace, KubeconfigPath, Context, TrustedExec, Proxy string
 	InsecureSkipTLSVerify, AllowExecPlugin                                       bool
 	RequestTimeoutMs                                                             int
-	PinnedCluster                                                                struct{ ServerURL, CASHA256 string }
+	PinnedCluster                                                                struct{ ServerURL, CASHA256, Proxy string }
 }
 type cluster struct {
 	config
@@ -148,6 +148,10 @@ func (c *cluster) field(m obj, key string) (string, error) {
 }
 func (c *cluster) resolve(ctx context.Context, s worker.Session, env gpp.Env) error {
 	if c.Auth == "token" {
+		// A proxy sees the token unless TLS is verified.
+		if c.InsecureSkipTLSVerify && c.Proxy != "" {
+			return invalid
+		}
 		tok, e := s.Secret(ctx, "/token")
 		if e != nil || tok == "" {
 			return invalid
@@ -167,7 +171,10 @@ func (c *cluster) resolve(ctx context.Context, s worker.Session, env gpp.Env) er
 	if cx == nil || user == nil || !validServer(c.Server) {
 		return invalid
 	}
-	c.InsecureSkipTLSVerify = c.InsecureSkipTLSVerify || cl["insecure-skip-tls-verify"] == true
+	// The kubeconfig alone decides whom the cluster's certificate must come from. The
+	// connection's own CA and skip-verification settings apply to token sign-in only, so
+	// a changed configuration cannot send the kubeconfig's credentials elsewhere.
+	c.InsecureSkipTLSVerify = cl["insecure-skip-tls-verify"] == true
 	if c.InsecureSkipTLSVerify && env == gpp.EnvProd {
 		return denied
 	}
@@ -175,13 +182,24 @@ func (c *cluster) resolve(ctx context.Context, s worker.Session, env gpp.Env) er
 	if e != nil {
 		return invalid
 	}
-	c.CACert = or(c.CACert, ca)
+	c.CACert = ca
+	// A proxy sees the traffic unless TLS is verified.
+	if c.InsecureSkipTLSVerify && c.Proxy != "" {
+		return invalid
+	}
 	fingerprint := ""
 	if ca != "" {
 		fingerprint = hash([]byte(strings.TrimSpace(ca)))
 	}
-	if c.Auth == "kubeconfig-file" && (c.PinnedCluster.ServerURL != c.Server || c.PinnedCluster.CASHA256 != fingerprint) {
-		c.confirmation = &gpp.TestConfirmation{Kind: "kubeconfig-cluster", Text: "Confirm the API server and CA of this kubeconfig context.", Data: raw(obj{"file": c.KubeconfigPath, "context": c.Context, "server": c.Server, "caSha256": fingerprint}), ConfigPatch: raw(obj{"pinnedCluster": obj{"serverUrl": c.Server, "caSha256": fingerprint}})}
+	if c.Auth == "kubeconfig-file" && (c.PinnedCluster.ServerURL != c.Server || c.PinnedCluster.CASHA256 != fingerprint || c.PinnedCluster.Proxy != c.Proxy) {
+		data := obj{"file": c.KubeconfigPath, "context": c.Context, "server": c.Server, "caSha256": fingerprint}
+		pin := obj{"serverUrl": c.Server, "caSha256": fingerprint}
+		text := "Confirm the API server and CA of this kubeconfig context."
+		if c.Proxy != "" {
+			data["proxy"], pin["proxy"] = c.Proxy, c.Proxy
+			text = "Confirm the API server and CA of this kubeconfig context, and the proxy GRAI reaches it through."
+		}
+		c.confirmation = &gpp.TestConfirmation{Kind: "kubeconfig-cluster", Text: text, Data: raw(data), ConfigPatch: raw(obj{"pinnedCluster": pin})}
 		return denied
 	}
 	if cmd := asObj(user["exec"]); cmd != nil {

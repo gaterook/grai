@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -20,6 +22,11 @@ import (
 )
 
 const maxSSHAutoTrustHops = 2
+
+var (
+	vaultMountRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*(/[A-Za-z0-9][A-Za-z0-9_.-]*)*$`)
+	vaultRoleRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:@+-]*$`)
+)
 
 // autoTrustHostKeyEnabled reports whether TOFU (Trust On First Use) SSH host-key auto-pinning
 // is enabled. Enabled by default; disabled only when GRAI_SSH_STRICT_HOST_KEY=1/true/yes/on
@@ -278,20 +285,26 @@ func signVaultSSHCertificate(ctx context.Context, configJSON json.RawMessage, pa
 		role = "gw-runbooks"
 	}
 	storeName := strings.TrimSpace(stringFromMap(vaultCfg, "store"))
+	// A connection names its Vault; it never chooses where GRAI sends this computer's
+	// VAULT_TOKEN, nor which Vault API it calls: that is always VAULT_ADDR and the SSH
+	// signing endpoint of a mount and a role.
+	if strings.Contains(storeName, "://") {
+		return gpp.SecretSSHCertResult{}, fmt.Errorf("vault ssh ca: the Vault store %q must be a name, not an address: GRAI reaches Vault at VAULT_ADDR", storeName)
+	}
+	if !vaultMountRe.MatchString(mount) || len(mount) > 256 || !vaultRoleRe.MatchString(role) || len(role) > 128 {
+		return gpp.SecretSSHCertResult{}, fmt.Errorf("vault ssh ca: invalid mount %q or role %q: use letters, digits, '.', '_' and '-' (a mount may have '/' between parts, a role ':', '@' and '+')", mount, role)
+	}
 
-	addr := ""
-	if strings.HasPrefix(storeName, "http://") || strings.HasPrefix(storeName, "https://") {
-		addr = strings.TrimRight(storeName, "/")
-	}
-	if addr == "" {
-		addr = strings.TrimRight(strings.TrimSpace(os.Getenv("VAULT_ADDR")), "/")
-	}
+	addr := strings.TrimRight(strings.TrimSpace(os.Getenv("VAULT_ADDR")), "/")
 	token := strings.TrimSpace(os.Getenv("VAULT_TOKEN"))
 	if addr == "" || token == "" {
 		return gpp.SecretSSHCertResult{}, fmt.Errorf(
 			"Vault SSH CA signing is not configured: set VAULT_ADDR and VAULT_TOKEN environment variables (mount=%s, role=%s, store=%q)",
 			mount, role, storeName,
 		)
+	}
+	if u, err := url.Parse(addr); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return gpp.SecretSSHCertResult{}, fmt.Errorf("vault ssh ca: VAULT_ADDR must be an http(s) address without credentials, query or fragment")
 	}
 
 	openSSHPub, err := formatPublicKeyAsOpenSSH(params.PublicKey)
@@ -323,7 +336,10 @@ func signVaultSSHCertificate(ctx context.Context, configJSON json.RawMessage, pa
 		return gpp.SecretSSHCertResult{}, err
 	}
 
-	endpoint := fmt.Sprintf("%s/v1/%s/sign/%s", addr, mount, role)
+	endpoint, err := url.JoinPath(addr, append(append([]string{"v1"}, strings.Split(mount, "/")...), "sign", role)...)
+	if err != nil {
+		return gpp.SecretSSHCertResult{}, fmt.Errorf("vault ssh ca: build address: %w", err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payloadBytes))
 	if err != nil {
 		return gpp.SecretSSHCertResult{}, fmt.Errorf("vault ssh ca: build request: %w", err)
@@ -334,7 +350,9 @@ func signVaultSSHCertificate(ctx context.Context, configJSON json.RawMessage, pa
 		req.Header.Set("X-Vault-Namespace", ns)
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	// Go forwards a custom header such as X-Vault-Token on a redirect to another host,
+	// so GRAI follows none.
+	client := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
 		return gpp.SecretSSHCertResult{}, fmt.Errorf("vault ssh ca: request to %s failed: %w", endpoint, err)

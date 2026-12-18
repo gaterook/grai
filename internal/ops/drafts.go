@@ -47,6 +47,14 @@ func (e *Engine) CreateDraft(ctx context.Context, req CreateDraftRequest) (Draft
 	if err := e.rejectPlaintextSecretsInConfig(connType, cfgMap); err != nil {
 		return DraftSummary{}, err
 	}
+	if !req.ByPerson {
+		if err := e.refuseNonCanonicalKeys(connType, cfgMap); err != nil {
+			return DraftSummary{}, err
+		}
+		if err := refusePersonOnlyChanges(nil, cfgMap); err != nil {
+			return DraftSummary{}, err
+		}
+	}
 
 	cfgBytes, err := json.Marshal(cfgMap)
 	if err != nil {
@@ -85,10 +93,11 @@ func (e *Engine) GetDraft(ctx context.Context, draftID string) (DraftSummary, er
 	return e.summarizeDraft(ctx, d), nil
 }
 
-// PatchDraft deep-merges a non-secret config patch (e.g. adding sshTunnel or trusting a rebuilt host key)
-// into an existing connection draft without disturbing already-imported draft secrets.
-// Refuses any plaintext secret values in configPatch.
-func (e *Engine) PatchDraft(ctx context.Context, draftID string, configPatch map[string]any) (DraftSummary, error) {
+// PatchDraft deep-merges a non-secret config patch (e.g. adding sshTunnel) into an existing
+// connection draft without disturbing already-imported draft secrets. It refuses any plaintext
+// secret values in configPatch. byPerson is true for the grai CLI; a patch over MCP may not set,
+// change or remove person-only settings such as pinned host keys (see draft_guard.go).
+func (e *Engine) PatchDraft(ctx context.Context, draftID string, configPatch map[string]any, byPerson bool) (DraftSummary, error) {
 	d, err := e.store.GetConnectionDraft(ctx, strings.TrimSpace(draftID))
 	if err != nil {
 		return DraftSummary{}, err
@@ -102,6 +111,14 @@ func (e *Engine) PatchDraft(ctx context.Context, draftID string, configPatch map
 	var cfgMap map[string]any
 	_ = json.Unmarshal(d.ConfigJSON, &cfgMap)
 	merged := deepMergeMap(cfgMap, configPatch)
+	if !byPerson {
+		if err := e.refuseNonCanonicalKeys(d.Type, configPatch); err != nil {
+			return DraftSummary{}, err
+		}
+		if err := refusePersonOnlyChanges(cfgMap, merged); err != nil {
+			return DraftSummary{}, err
+		}
+	}
 	cfgBytes, err := json.Marshal(merged)
 	if err != nil {
 		return DraftSummary{}, fmt.Errorf("%w: invalid patched config JSON: %v", ErrInvalidInput, err)
@@ -242,18 +259,27 @@ func (e *Engine) SetDraftSecretDirect(ctx context.Context, draftID, field string
 	return e.summarizeDraft(ctx, d), nil
 }
 
-// TestDraft tests connectivity & permissions of a staged draft using its encrypted draft secrets.
-// By default, first-time SSH host keys are automatically pinned via TOFU (unless GRAI_SSH_STRICT_HOST_KEY=1
-// or strictHostKey: true or a conflicting key was already pinned).
+// TestDraft tests connectivity & permissions of a staged draft for the person, using its encrypted
+// draft secrets. By default, first-time SSH host keys are automatically pinned via TOFU (unless
+// GRAI_SSH_STRICT_HOST_KEY=1 or strictHostKey: true or a conflicting key was already pinned).
 func (e *Engine) TestDraft(ctx context.Context, draftID string) (gpp.TestResult, error) {
-	return e.TestDraftWithOptions(ctx, draftID, false)
+	return e.TestDraftWithOptions(ctx, draftID, DraftTestOptions{ByPerson: true})
 }
 
-// TestDraftWithOptions tests a staged draft, optionally forcing explicit trust of a host-key confirmation patch.
-func (e *Engine) TestDraftWithOptions(ctx context.Context, draftID string, forceTrust bool) (gpp.TestResult, error) {
+// TestDraftWithOptions tests a staged draft. For a caller over MCP (opts.ByPerson false) it refuses
+// a draft that uses this computer with a *LocalAccessError and never forces trust in a host key.
+func (e *Engine) TestDraftWithOptions(ctx context.Context, draftID string, opts DraftTestOptions) (gpp.TestResult, error) {
 	d, err := e.store.GetConnectionDraft(ctx, strings.TrimSpace(draftID))
 	if err != nil {
 		return gpp.TestResult{}, err
+	}
+	forceTrust := opts.ForceTrust && opts.ByPerson
+	if !opts.ByPerson {
+		var cfgMap map[string]any
+		_ = json.Unmarshal(d.ConfigJSON, &cfgMap)
+		if access := e.localAccessOf(d.Type, cfgMap); len(access) > 0 {
+			return gpp.TestResult{}, &LocalAccessError{DraftID: d.ID, Access: access}
+		}
 	}
 	metas, _ := e.store.ListDraftSecretMetas(ctx, d.ID)
 	storedFields := make([]string, 0, len(metas))
@@ -497,6 +523,16 @@ func (e *Engine) CommitDraft(ctx context.Context, req CommitDraftRequest) (Commi
 			"to":    fmt.Sprintf("encrypted (%s, v%d)", m.Source, m.Version),
 		})
 	}
+	var cfgObj map[string]any
+	_ = json.Unmarshal(d.ConfigJSON, &cfgObj)
+	// Show the person everything the connection would use on this computer: GRAI did not
+	// test such a draft for the model, so the approval is the first time it runs.
+	access := e.localAccessOf(d.Type, cfgObj)
+	accessText := make([]string, 0, len(access))
+	for _, a := range access {
+		changes = append(changes, map[string]any{"field": "uses this computer", "to": a.What})
+		accessText = append(accessText, a.What)
+	}
 
 	crDoc := map[string]any{
 		"changeType":   "new_connection",
@@ -511,8 +547,6 @@ func (e *Engine) CommitDraft(ctx context.Context, req CommitDraftRequest) (Commi
 	crBytes, _ := canonical.Marshal(crDoc)
 
 	// Build clean non-secret preview JSON for exact inspection.
-	var cfgObj map[string]any
-	_ = json.Unmarshal(d.ConfigJSON, &cfgObj)
 	previewDoc := map[string]any{
 		"action":       "create_connection",
 		"name":         d.Name,
@@ -522,7 +556,14 @@ func (e *Engine) CommitDraft(ctx context.Context, req CommitDraftRequest) (Commi
 		"config":       e.masker.Tree(cfgObj, nil, mask.SecretsOnly).Tree,
 		"secretFields": summarizeSecretMetas(metas),
 	}
+	if len(access) > 0 {
+		previewDoc["usesThisComputer"] = access
+	}
 	previewTextBytes, _ := json.MarshalIndent(previewDoc, "", "  ")
+	summary := fmt.Sprintf("Add %s connection %q (%s) targeting %s with %d encrypted secret field(s).", d.Type, d.Name, strings.ToUpper(d.Env), target, len(metas))
+	if len(accessText) > 0 {
+		summary += " It " + strings.Join(accessText, "; it ") + "."
+	}
 
 	ticket, err := e.approvals.RequestOrReuse(ctx, approval.NewRequest{
 		Kind:          store.ApprovalKindChangeRequest,
@@ -541,7 +582,7 @@ func (e *Engine) CommitDraft(ctx context.Context, req CommitDraftRequest) (Commi
 			Language: "json",
 			Text:     string(previewTextBytes),
 			Target:   target,
-			Summary:  fmt.Sprintf("Add %s connection %q (%s) targeting %s with %d encrypted secret field(s).", d.Type, d.Name, strings.ToUpper(d.Env), target, len(metas)),
+			Summary:  summary,
 		},
 		RuleID: "core.change-request.new-connection",
 	})
@@ -673,13 +714,23 @@ func (e *Engine) commitDraftDirect(ctx context.Context, d store.ConnectionDraft,
 // secret store. A submission that arrives over MCP may come from the model, so it may
 // carry only secrets encrypted in the form: GRAI never reads local secrets for it.
 func (e *Engine) TestDirectSubmission(ctx context.Context, sub DirectConnectionSubmission, personChannel bool) (gpp.TestResult, FormTicketInfo, error) {
+	if !personChannel {
+		// Refuse before the form's ticket is used, so the person can still finish in GRAI.
+		connType := strings.ToLower(strings.TrimSpace(sub.Type))
+		if card, ok := catalog.FindCard(connType); ok {
+			connType = card.Type
+		}
+		if access := e.localAccessOf(connType, sub.Config); len(access) > 0 {
+			return gpp.TestResult{}, FormTicketInfo{}, &LocalAccessError{Access: access}
+		}
+	}
 	d, err := e.stageDirectSubmission(ctx, sub, personChannel)
 	if err != nil {
 		return gpp.TestResult{}, FormTicketInfo{}, err
 	}
 	defer func() { _ = e.store.DeleteConnectionDraft(context.Background(), d.ID) }()
 
-	res, err := e.TestDraft(ctx, d.ID)
+	res, err := e.TestDraftWithOptions(ctx, d.ID, DraftTestOptions{ByPerson: personChannel})
 	nextTicket, _ := e.CreateFormTicket(ctx, sub.ClientName, "connection-form", sub.Type, "", 10*time.Minute)
 	return res, nextTicket, err
 }
@@ -736,6 +787,14 @@ func (e *Engine) stageDirectSubmission(ctx context.Context, sub DirectConnection
 	}
 	if _, ok := catalog.FindConnectorType(connType); !ok {
 		return store.ConnectionDraft{}, fmt.Errorf("%w: unknown connector type %q", ErrInvalidInput, sub.Type)
+	}
+	if !personChannel {
+		if err := e.refuseNonCanonicalKeys(connType, sub.Config); err != nil {
+			return store.ConnectionDraft{}, err
+		}
+		if err := refusePersonOnlyChanges(nil, sub.Config); err != nil {
+			return store.ConnectionDraft{}, err
+		}
 	}
 
 	// Collect any WebCrypto encrypted envelopes so they share one atomic ticket consumption.

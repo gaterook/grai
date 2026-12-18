@@ -233,7 +233,7 @@
   "influxdb/influxdb_list_measurements": "4387bd7f938e81878f2de57841307b9c78766d84cdd69601336a9c1f29803948",
   "influxdb/influxdb_query": "216ef282f53fd28d097b9c3851b1ff2f56c4852068c36738da790b18e2c7baa1",
   "influxdb/influxdb_write": "de15511bae70ec07cc320064d1cb64654bb4d7447b733bcf71b9e7b8e3d22c85",
-  "kubernetes": "69cb279bf6a69854757caab5036b80fb84f38fd6b00d2d9293aa8450a7577483",
+  "kubernetes": "6c2c73560cd9eba345b6c1401b4ca06c24e42fb0a3ab31e7eaea4ab02265b4a5",
   "kubernetes/k8s_api_resources": "09c4aed89b7ce4c82ca06cca8ae87bcd70fa9315029198aa3e9def50cd3fd337",
   "kubernetes/k8s_apply": "0256e1155c230a39803d54f7ad2044b6837c873127ecd19726ff90fd9b180e96",
   "kubernetes/k8s_delete": "b0db998af7745e7e4c77b0dea103acd59b32d1a0211181895485adbaa88f181c",

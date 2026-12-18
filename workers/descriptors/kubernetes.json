@@ -34,6 +34,21 @@
               "type": "string",
               "writeOnly": true,
               "x-gateway-secret": "value"
+            },
+            "caCert": {
+              "description": "Empty: the OS trust store",
+              "maxLength": 20000,
+              "title": "CA certificate (PEM)",
+              "type": "string",
+              "x-widget": "textarea"
+            },
+            "insecureSkipTlsVerify": {
+              "default": false,
+              "title": "Skip TLS verification",
+              "type": "boolean",
+              "x-forbidden-env": [
+                "prod"
+              ]
             }
           },
           "required": [
@@ -84,7 +99,7 @@
             },
             "pinnedCluster": {
               "additionalProperties": false,
-              "description": "Set by Test connection when you trust the cluster a kubeconfig file points to. Calls stop if the file points elsewhere.",
+              "description": "Set by Test connection when you trust the cluster a kubeconfig file points to and the proxy GRAI reaches it through. Calls stop if either changes.",
               "properties": {
                 "caSha256": {
                   "pattern": "^([0-9a-f]{64})?$",
@@ -94,6 +109,11 @@
                 "serverUrl": {
                   "maxLength": 2048,
                   "title": "Server URL",
+                  "type": "string"
+                },
+                "proxy": {
+                  "maxLength": 2048,
+                  "title": "HTTPS proxy",
                   "type": "string"
                 }
               },
@@ -166,22 +186,9 @@
           "kubeconfig file on this computer"
         ]
       },
-      "caCert": {
-        "description": "Empty: the OS trust store",
-        "maxLength": 20000,
-        "title": "CA certificate (PEM)",
-        "type": "string",
-        "x-widget": "textarea"
-      },
+      "caCert": true,
       "context": true,
-      "insecureSkipTlsVerify": {
-        "default": false,
-        "title": "Skip TLS verification",
-        "type": "boolean",
-        "x-forbidden-env": [
-          "prod"
-        ]
-      },
+      "insecureSkipTlsVerify": true,
       "kubeconfig": true,
       "kubeconfigPath": true,
       "namespace": {
@@ -193,9 +200,10 @@
       },
       "pinnedCluster": true,
       "proxy": {
-        "description": "Empty: direct connection",
+        "description": "Empty: direct connection. GRAI uses a proxy only when it verifies the cluster's certificate. Only the person sets it, in GRAI's page.",
         "title": "HTTPS proxy",
-        "type": "string"
+        "type": "string",
+        "x-person-only": true
       },
       "requestTimeoutMs": {
         "default": 10000,

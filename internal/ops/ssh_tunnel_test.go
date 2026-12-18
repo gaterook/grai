@@ -130,7 +130,7 @@ func TestPatchDraftTargetDisplayEgressAndRepoScanDelta(t *testing.T) {
 				"password": "plaintext-must-fail",
 			},
 		},
-	}); !errors.Is(err, ErrSecretInConfig) {
+	}, true); !errors.Is(err, ErrSecretInConfig) {
 		t.Fatalf("expected ErrSecretInConfig from PatchDraft, got %v", err)
 	}
 
@@ -145,7 +145,7 @@ func TestPatchDraftTargetDisplayEgressAndRepoScanDelta(t *testing.T) {
 				"method": "privateKey",
 			},
 		},
-	})
+	}, true)
 	if err != nil {
 		t.Fatalf("PatchDraft: %v", err)
 	}
@@ -316,6 +316,43 @@ func TestVaultSSHCACertificateSigning(t *testing.T) {
 	}
 	if gotReq["key_id"] != "gw:prod-vm:ap_1234" || gotReq["valid_principals"] != "deploy" {
 		t.Fatalf("unexpected Vault sign request payload: %+v", gotReq)
+	}
+
+	// Vault's answer cannot redirect this computer's VAULT_TOKEN to another server.
+	var leaked atomic.Bool
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Vault-Token") != "" {
+			leaked.Store(true)
+		}
+		http.Error(w, "no", http.StatusForbidden)
+	}))
+	defer elsewhere.Close()
+	redirecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer redirecting.Close()
+	t.Setenv("VAULT_ADDR", redirecting.URL)
+	if _, err := signVaultSSHCertificate(context.Background(), cfgJSON, gpp.SecretSSHCertParams{
+		Field: "/credentials/vault", PublicKey: spkiB64, Algorithm: "Ed25519", Principal: "deploy", TTLSeconds: 300,
+	}); err == nil || leaked.Load() {
+		t.Fatalf("expected the redirect to be refused without sending the token on, got err=%v leaked=%v", err, leaked.Load())
+	}
+	t.Setenv("VAULT_ADDR", vaultSrv.URL)
+
+	// A connection cannot choose where this computer's VAULT_TOKEN goes, nor which Vault
+	// API GRAI calls with it.
+	for name, cfg := range map[string]string{
+		"store address":  `{"credentials":{"method":"vaultSshCa","vault":{"store":"https://elsewhere.example","mount":"ssh-client-signer","role":"gw-runbooks"}}}`,
+		"mount query":    `{"credentials":{"method":"vaultSshCa","vault":{"store":"vault-dev","mount":"sys/seal?x=","role":"gw-runbooks"}}}`,
+		"mount dot-dot":  `{"credentials":{"method":"vaultSshCa","vault":{"store":"vault-dev","mount":"ssh/../sys","role":"gw-runbooks"}}}`,
+		"role traversal": `{"credentials":{"method":"vaultSshCa","vault":{"store":"vault-dev","mount":"ssh-client-signer","role":"../../sys/seal"}}}`,
+	} {
+		gotReq = nil
+		if _, err := signVaultSSHCertificate(context.Background(), json.RawMessage(cfg), gpp.SecretSSHCertParams{
+			Field: "/credentials/vault", PublicKey: spkiB64, Algorithm: "Ed25519", Principal: "deploy", TTLSeconds: 300,
+		}); err == nil || gotReq != nil {
+			t.Fatalf("%s: expected GRAI to refuse before calling Vault, got err=%v request=%v", name, err, gotReq)
+		}
 	}
 }
 
@@ -541,7 +578,7 @@ func testRedisSSHTunnel(t *testing.T, eng *Engine) {
 		t.Fatalf("expected strict mode to require host-key confirmation without auto-trusting, got %+v", strictRes)
 	}
 	// Explicit --trust (forceTrust=true) pins and succeeds even in strict mode!
-	trustedRes, err := eng.TestDraftWithOptions(ctx, strictDraft.ID, true)
+	trustedRes, err := eng.TestDraftWithOptions(ctx, strictDraft.ID, DraftTestOptions{ByPerson: true, ForceTrust: true})
 	if err != nil || !trustedRes.OK || len(trustedRes.AutoTrustedHostKeys) != 1 {
 		t.Fatalf("expected explicit forceTrust to pin host key and succeed, got err=%v res=%+v", err, trustedRes)
 	}
@@ -553,9 +590,11 @@ func testRedisSSHTunnel(t *testing.T, eng *Engine) {
 	wrongPinnedLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(otherSSHPub)))
 
 	conflictDraft, err := eng.CreateDraft(ctx, CreateDraftRequest{
-		Name: "conflict-redis-dev",
-		Type: "redis",
-		Env:  "dev",
+		// The person pinned a key with the CLI earlier.
+		ByPerson: true,
+		Name:     "conflict-redis-dev",
+		Type:     "redis",
+		Env:      "dev",
 		Config: map[string]any{
 			"connection": map[string]any{"host": "127.0.0.1", "port": redisPort, "tls": false},
 			"sshTunnel": map[string]any{

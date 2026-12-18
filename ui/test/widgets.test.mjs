@@ -1274,6 +1274,102 @@ test('connection-form refuses plaintext direct secrets without ephemeral key in 
   assert.ok(!JSON.stringify(h.calls().map(c => c.params)).includes('NEVER_SEND_PLAINTEXT'));
 });
 
+test('connection-form inside an AI app sends what only the person may allow or confirm to GRAI', async t => {
+  const daemonPair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const pubJwk = await crypto.subtle.exportKey('jwk', daemonPair.publicKey);
+  const h = createWindow(connHtml);
+  const form = mountConnectionForm(h.win);
+  t.after(() => form.destroy());
+  await h.initialize();
+  h.notify('ui/notifications/tool-result', {
+    structuredContent: { ticket: 'tk_local_001', ephemeralPublicKey: { kty: 'EC', crv: 'P-256', x: pubJwk.x, y: pubJwk.y } },
+  });
+
+  const card = buildConnectorCatalog().flatMap(g => g.cards).find(c => c.type === 'mcp-server' && !c.variant);
+  assert.ok(card);
+  const selected = form.selectConnector(card);
+  await settle();
+  const schemaCall = h.calls().find(c => c.params.name === 'connection_form_schema');
+  await h.reply(schemaCall, {
+    structuredContent: {
+      schema: {
+        type: 'object',
+        properties: {
+          connection: {
+            type: 'object',
+            properties: {
+              transport: { type: 'string', title: 'Transport', enum: ['stdio', 'streamable-http'], default: 'stdio' },
+              command: { type: 'string', title: 'Command' },
+            },
+          },
+        },
+      },
+      secretFields: [],
+    },
+  });
+  await selected;
+  const command = h.document.querySelector('[data-field-pointer="/connection/command"]');
+  command.value = 'npx';
+  command.dispatchEvent(new FakeEvent('input'));
+
+  const runTest = async result => {
+    const before = h.calls().filter(c => c.params.name === 'connection_form_test').length;
+    h.el('test-connection-button').click();
+    for (let i = 0; i < 40 && h.calls().filter(c => c.params.name === 'connection_form_test').length === before; i++) {
+      const ticketCall = h.calls().filter(c => c.params.name === 'connection_form_ticket').find(c => !c.replied);
+      if (ticketCall) {
+        ticketCall.replied = true;
+        await h.reply(ticketCall, { structuredContent: { ticket: 'tk_local_002', ephemeralPublicKey: { kty: 'EC', crv: 'P-256', x: pubJwk.x, y: pubJwk.y } } });
+      }
+      await new Promise(r => setTimeout(r, 5));
+    }
+    const testCall = h.calls().filter(c => c.params.name === 'connection_form_test')[before];
+    assert.ok(testCall, 'the form must ask GRAI to test');
+    await h.reply(testCall, { structuredContent: result });
+    await settle();
+  };
+  const openInGrai = async () => {
+    const before = h.calls().filter(c => c.params.name === 'open_in_grai').length;
+    h.el('trust-host-key-button').click();
+    await settle();
+    const openCall = h.calls().filter(c => c.params.name === 'open_in_grai')[before];
+    assert.ok(openCall, 'the button must open the form in GRAI');
+    assert.deepEqual(openCall.params.arguments, { screen: 'connect', type: 'mcp-server' });
+    await h.reply(openCall, { structuredContent: { opened: true, screen: 'connect' } });
+    await settle();
+    assert.match(h.el('form-success-message').textContent, /Test and save the connection there/);
+  };
+
+  // A connection that uses this computer is not tested for the AI app.
+  await runTest({
+    ok: false,
+    needsPerson: true,
+    localAccess: [{ field: '/connection/command', what: 'starts `npx` on this computer with your permissions' }],
+    hints: [],
+    checks: [],
+    error: { code: 'needs_person', message: 'GRAI did not test this connection, because it uses this computer. Open this form in GRAI to test and save it there.' },
+  });
+  assert.equal(h.el('host-key-confirm-box').hidden, false);
+  assert.equal(h.el('host-key-confirm-title').textContent, 'Finish in GRAI');
+  assert.equal(h.el('trust-host-key-button').textContent, 'Open in GRAI');
+  assert.match(h.el('host-key-confirm-kv').textContent, /starts `npx` on this computer/);
+  assert.match(h.el('test-result-summary').textContent, /because it uses this computer/);
+  await openInGrai();
+
+  // A confirmation without its patch is the person's to give in GRAI.
+  await runTest({
+    ok: false,
+    hints: [],
+    checks: [],
+    needsConfirmation: { kind: 'host-key', text: 'Confirm the SSH host key of bastion.example.com.', onlyThePerson: true },
+  });
+  assert.equal(h.el('host-key-confirm-box').hidden, false);
+  assert.equal(h.el('host-key-confirm-title').textContent, 'Finish in GRAI');
+  assert.equal(h.el('host-key-confirm-kv').textContent, '');
+  await openInGrai();
+  assert.equal(h.calls().filter(c => c.params.name === 'connection_form_test').length, 2, 'opening GRAI must not test again');
+});
+
 // ── 8. Codex Regression Tests (ah_ handle mismatch fix, Action Required Banner, Loopback Queue) ──
 
 test('Codex regression: approval-card accepts ah_... approvalHandle in tool-input when tool-result returns canonical ap_... handle', async t => {

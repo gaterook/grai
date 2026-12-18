@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -122,7 +123,7 @@ func coreTools() []mcpToolDef {
 		},
 		{
 			Name:        "update_connection_draft",
-			Description: "Deep-merge a non-secret config patch into an existing connection draft (e.g. adding sshTunnel to reach a private host, updating port/options, or applying a host-key configPatch) without losing already-imported vault secrets. Refuses plaintext secrets.",
+			Description: "Deep-merge a non-secret config patch into an existing connection draft (e.g. adding sshTunnel to reach a private host, updating port/options) without losing already-imported vault secrets. Refuses plaintext secrets, setting names spelled differently from the connector's schema, and the settings only the person sets: pinned host keys, known_hosts, a pinned Kubernetes cluster and its proxy, TLS CA certificates and pins, trusted credential commands and restartable services.",
 			InputSchema: objSchema(map[string]any{
 				"draft_id":     strProp("Draft ID returned by create_connection_draft (e.g. dr_...)"),
 				"config_patch": anyObjProp("Non-secret JSON Merge Patch object to merge into draft config"),
@@ -131,12 +132,11 @@ func coreTools() []mcpToolDef {
 		},
 		{
 			Name:        "test_connection_draft",
-			Description: "Test reachability, TLS, and permissions of a staged connection draft using its vault-encrypted secrets (never discloses secrets). Automatically trusts and pins first-time SSH host keys (TOFU) by default unless GRAI_SSH_STRICT_HOST_KEY=1 or a conflicting key is already pinned.",
+			Description: "Test reachability, TLS, and permissions of a staged connection draft using its vault-encrypted secrets (never discloses secrets). GRAI pins first-time SSH host keys (TOFU) itself unless GRAI_SSH_STRICT_HOST_KEY=1 or a different key is already pinned; any other confirmation is the person's. GRAI does not run this test for a draft that uses this computer (starts a program, uses an SSH key file or Vault certificate, a kubeconfig file, an AWS profile, or the Google or Azure CLI sign-in): commit such a draft with commit_connection_draft, and the person's approval lists what it uses.",
 			InputSchema: objSchema(map[string]any{
 				"draft_id": strProp("Draft ID returned by create_connection_draft (e.g. dr_...)"),
-				"trust":    boolProp("Optional: explicitly trust and pin an SSH host key if confirmation is requested (e.g. in strict mode or after a server rebuild)"),
 			}, "draft_id"),
-			Annotations: roAnn(),
+			Annotations: writeAnn(false),
 		},
 		{
 			Name:        "commit_connection_draft",
@@ -501,7 +501,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		if len(patch) == 0 {
 			patch = a.Config
 		}
-		draft, err := s.engine.PatchDraft(ctx, firstNonEmpty(a.DraftID, a.ID), patch)
+		draft, err := s.engine.PatchDraft(ctx, firstNonEmpty(a.DraftID, a.ID), patch, false)
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
@@ -511,14 +511,19 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		var a struct {
 			DraftID string `json:"draft_id"`
 			ID      string `json:"draftId"`
-			Trust   bool   `json:"trust"`
 		}
 		_ = json.Unmarshal(args, &a)
-		res, err := s.engine.TestDraftWithOptions(ctx, firstNonEmpty(a.DraftID, a.ID), a.Trust)
+		draftID := firstNonEmpty(a.DraftID, a.ID)
+		// Over MCP GRAI never forces trust in a host key: only the person compares fingerprints.
+		res, err := s.engine.TestDraftWithOptions(ctx, draftID, ops.DraftTestOptions{})
 		if err != nil {
+			var local *ops.LocalAccessError
+			if errors.As(err, &local) {
+				return jsonToolResult(draftLocalAccessResult(local, draftID)), nil
+			}
 			return toolErrorResult(err.Error()), nil
 		}
-		return jsonToolResult(res), nil
+		return jsonToolResult(testResultForMCP(res, draftID)), nil
 
 	case "commit_connection_draft":
 		var a struct {
@@ -921,17 +926,17 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			return toolErrorResult("invalid test payload: " + err.Error()), nil
 		}
 		sub.ClientName = s.clientName
-		// Widget mode STRICTLY disallows plaintext loopback_value (WebCrypto envelope or local file/env/store only!).
+		// Over MCP only secrets encrypted in the form are accepted, and GRAI does not test a
+		// connection that uses this computer: the person finishes those in GRAI's page.
 		res, nextTicket, err := s.engine.TestDirectSubmission(ctx, sub, false)
 		if err != nil {
+			var local *ops.LocalAccessError
+			if errors.As(err, &local) {
+				return structuredToolResult("Finish this connection in GRAI", formLocalAccessResult(local)), nil
+			}
 			return toolErrorResult(err.Error()), nil
 		}
-		raw, _ := json.Marshal(res)
-		var out map[string]any
-		_ = json.Unmarshal(raw, &out)
-		if out == nil {
-			out = map[string]any{}
-		}
+		out := testResultForMCP(res, "")
 		if nextTicket.Ticket != "" {
 			out["nextTicket"] = nextTicket.Ticket
 			out["ephemeralPublicKey"] = nextTicket.EphemeralPublicKey
@@ -1349,4 +1354,70 @@ func (s *Session) openInGRAI(ctx context.Context, screen, id, connType string) a
 		text = "GRAI opened this page in the person's browser a moment ago; no new tab was opened."
 	}
 	return structuredToolResult(text, map[string]any{"opened": true, "alreadyOpen": opened.AlreadyOpen, "screen": opened.Screen, "nextStep": next})
+}
+
+// testResultForMCP returns a connection test result for a caller over MCP. It leaves out
+// what only the person may act on: the settings a confirmation would write and the data
+// shown to compare them, and the host keys GRAI pinned on first use as a configuration
+// patch (GRAI keeps those in the draft itself).
+func testResultForMCP(res gpp.TestResult, draftID string) map[string]any {
+	raw, _ := json.Marshal(res)
+	var all map[string]any
+	_ = json.Unmarshal(raw, &all)
+	// Only the fields known to carry no trust decision reach the model: a field added
+	// to test results later stays out until it is listed here.
+	out := map[string]any{}
+	for _, k := range []string{"ok", "latencyMs", "serverVersion", "identity", "permissions", "hints", "checks", "error",
+		"metadataUpdate", "suggestedPolicyChange", "details", "autoTrustedHostKeys"} {
+		if v, ok := all[k]; ok {
+			out[k] = v
+		}
+	}
+	full, ok := all["needsConfirmation"].(map[string]any)
+	if !ok {
+		return out
+	}
+	conf := map[string]any{"kind": full["kind"], "onlyThePerson": true}
+	if text, ok := full["text"].(string); ok {
+		conf["text"] = text
+	}
+	out["needsConfirmation"] = conf
+	switch {
+	case draftID == "":
+		out["nextStep"] = "Only the person can confirm this, in GRAI: call open_in_grai with screen \"connect\" and they finish the connection there."
+	case conf["kind"] == "host-key":
+		out["nextStep"] = fmt.Sprintf("Only the person can trust this SSH host key, after comparing its fingerprint with the server: ask them to run `grai connections test %s --trust` in a terminal. Do not change the draft to get around it.", draftID)
+	default:
+		out["nextStep"] = "Only the person can confirm this, in GRAI. Commit the draft with commit_connection_draft; after approving it, the person confirms it on the connection's page in GRAI."
+	}
+	return out
+}
+
+// draftLocalAccessResult tells the model why GRAI did not test a draft and what to do.
+func draftLocalAccessResult(local *ops.LocalAccessError, draftID string) map[string]any {
+	return map[string]any{
+		"ok":          false,
+		"tested":      false,
+		"needsPerson": true,
+		"localAccess": local.Access,
+		"message":     local.Error() + ".",
+		"nextStep": fmt.Sprintf("Call commit_connection_draft(draft_id: %q): the person's approval in GRAI lists these settings. "+
+			"The person can also test the draft first with `grai connections test %s` in a terminal.", draftID, draftID),
+	}
+}
+
+// formLocalAccessResult is the same answer for GRAI's form inside an AI app, shaped like a
+// test result so the form shows it and offers to finish in GRAI.
+func formLocalAccessResult(local *ops.LocalAccessError) map[string]any {
+	return map[string]any{
+		"ok":          false,
+		"needsPerson": true,
+		"localAccess": local.Access,
+		"hints":       []any{},
+		"checks":      []any{},
+		"error": map[string]any{
+			"code":    "needs_person",
+			"message": local.Error() + ". Open this form in GRAI to test and save it there.",
+		},
+	}
 }

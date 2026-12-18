@@ -1142,7 +1142,7 @@ func (e *Engine) ScanRepo(repoPath string) (*RepoScanResult, error) {
 		NextSteps: []string{
 			"1. Call create_connection_draft with nonSecretConfig for each unconfigured service to add (add sshTunnel if the host is private/remote — SSH host keys auto-trust on first use).",
 			"2. Run the printed `grai secret import --draft <draft_id> ...` command (including `--parse-dsn` for DSN URLs) — secrets go straight into ~/.grai/vault without entering chat.",
-			"3. Call test_connection_draft(draft_id) to verify reachability and permissions.",
+			"3. Call test_connection_draft(draft_id) to verify reachability and permissions. A draft that uses this computer (a key file, a kubeconfig file, a cloud CLI sign-in) is not tested for you: commit it, and the person's approval lists what it uses.",
 			"4. Call commit_connection_draft(draft_id) and IMMEDIATELY call approval_card(handle) inline in chat so the user can approve in 1 click.",
 		},
 	}

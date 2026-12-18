@@ -454,6 +454,8 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, err
 		}
+		// The CLI acts for the person.
+		p.ByPerson = true
 		return d.engine.CreateDraft(ctx, p)
 
 	case "drafts/show":
@@ -471,7 +473,7 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, err
 		}
-		return d.engine.PatchDraft(ctx, p.DraftID, p.ConfigPatch)
+		return d.engine.PatchDraft(ctx, p.DraftID, p.ConfigPatch, true)
 
 	case "drafts/test":
 		var p struct {
@@ -479,7 +481,7 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 			Trust   bool   `json:"trust"`
 		}
 		_ = json.Unmarshal(params, &p)
-		return d.engine.TestDraftWithOptions(ctx, p.DraftID, p.Trust)
+		return d.engine.TestDraftWithOptions(ctx, p.DraftID, ops.DraftTestOptions{ByPerson: true, ForceTrust: p.Trust})
 
 	case "drafts/commit":
 		var p ops.CommitDraftRequest
@@ -495,7 +497,7 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 		}
 		_ = json.Unmarshal(params, &p)
 		if strings.HasPrefix(p.Name, "dr_") {
-			return d.engine.TestDraftWithOptions(ctx, p.Name, p.Trust)
+			return d.engine.TestDraftWithOptions(ctx, p.Name, ops.DraftTestOptions{ByPerson: true, ForceTrust: p.Trust})
 		}
 		return d.engine.TestConnectionWithOptions(ctx, p.Name, p.Trust)
 

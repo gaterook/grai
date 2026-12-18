@@ -1035,7 +1035,20 @@ export function mountConnectionForm(win, options = {}) {
     }
   };
 
+  // The confirmation box either trusts what a test found (GRAI's page) or, inside an AI
+  // app, sends the person to GRAI's page: only the person confirms trust or allows a
+  // connection to use this computer.
+  const setConfirmationBoxMode = finishInGrai => {
+    const title = byId('host-key-confirm-title');
+    const badge = byId('host-key-confirm-badge');
+    const button = byId('trust-host-key-button');
+    if (title) title.textContent = finishInGrai ? 'Finish in GRAI' : 'SSH host key verification required';
+    if (badge) badge.textContent = finishInGrai ? 'In GRAI' : 'Host key';
+    if (button) button.textContent = finishInGrai ? 'Open in GRAI' : 'Trust host key & re-test';
+  };
+
   const showHostKeyConfirmationBox = (conf, onRetry) => {
+    setConfirmationBoxMode(false);
     const box = byId('test-result-box');
     const alert = byId('test-result-alert');
     const summary = byId('test-result-summary');
@@ -2041,10 +2054,15 @@ export function mountConnectionForm(win, options = {}) {
 
     const ok = outcome?.ok === true;
     const needsConfirm = !ok && isRecord(outcome?.needsConfirmation);
-    pendingConfirmation = needsConfirm ? outcome.needsConfirmation : null;
-    pendingTrustRetry = needsConfirm ? (() => void submit('test')) : null;
+    // Inside an AI app GRAI leaves out what only the person may confirm, and does not test
+    // a connection that uses this computer: the person finishes those in GRAI's page.
+    const needsPerson = !ok && outcome?.needsPerson === true;
+    const finishInGrai = transport.mode !== 'loopback'
+      && (needsPerson || (needsConfirm && !isRecord(outcome.needsConfirmation.configPatch)));
+    pendingConfirmation = needsConfirm ? outcome.needsConfirmation : (finishInGrai ? { kind: 'needs-person' } : null);
+    pendingTrustRetry = needsConfirm && !finishInGrai ? (() => void submit('test')) : null;
 
-    alert.className = `gw-alert ${ok ? 'gw-alert--success' : (needsConfirm ? 'gw-alert--warning' : 'gw-alert--danger')}`;
+    alert.className = `gw-alert ${ok ? 'gw-alert--success' : (needsConfirm || finishInGrai ? 'gw-alert--warning' : 'gw-alert--danger')}`;
     summary.textContent = ok
       ? `Connection succeeded${outcome.latencyMs !== undefined ? ` in ${outcome.latencyMs} ms` : ''}${outcome.serverVersion ? ` (${outcome.serverVersion})` : ''}.`
       : needsConfirm
@@ -2052,8 +2070,33 @@ export function mountConnectionForm(win, options = {}) {
         : (outcome?.error?.message || outcome?.message || 'Connection test failed.');
 
     if (confirmBox) {
-      confirmBox.hidden = !needsConfirm;
-      if (needsConfirm) {
+      confirmBox.hidden = !(needsConfirm || finishInGrai);
+      setConfirmationBoxMode(finishInGrai);
+      if (finishInGrai) {
+        if (confirmText) {
+          confirmText.textContent = needsPerson
+            ? 'Only you can allow a connection to use this computer. Open in GRAI shows this form in your browser: test and save it there.'
+            : 'Only you can confirm this, in GRAI\'s page. Save the connection, approve it in GRAI, then confirm it on the connection\'s page, or open this form in GRAI.';
+        }
+        const access = Array.isArray(outcome?.localAccess) ? outcome.localAccess.filter(a => isRecord(a) && typeof a.what === 'string') : [];
+        const accessNodes = access.slice(0, 12).map(a => {
+          const row = doc.createElement('div');
+          row.className = 'gw-kv__row';
+          const dt = doc.createElement('dt');
+          dt.className = 'gw-kv__key';
+          dt.textContent = 'Uses this computer';
+          const dd = doc.createElement('dd');
+          dd.className = 'gw-kv__value';
+          dd.textContent = a.what;
+          row.appendChild(dt);
+          row.appendChild(dd);
+          return row;
+        });
+        if (confirmKv) {
+          if (typeof confirmKv.replaceChildren === 'function') confirmKv.replaceChildren(...accessNodes);
+          else { confirmKv.textContent = ''; for (const n of accessNodes) confirmKv.appendChild(n); }
+        }
+      } else if (needsConfirm) {
         const conf = outcome.needsConfirmation;
         const data = isRecord(conf.data) ? conf.data : {};
         if (confirmText) confirmText.textContent = conf.text || 'Compare this host key fingerprint with your SSH server, then click Trust host key & re-test.';
@@ -2230,11 +2273,11 @@ export function mountConnectionForm(win, options = {}) {
     }
   };
 
-  const openFormInGrai = async () => {
+  const openFormInGrai = async (doneText = 'GRAI opened this form in your browser. Choose the local file, variable or secret store there.') => {
     try {
       const res = await transport.callTool('open_in_grai', { screen: 'connect', type: selectedCard?.type || '' });
       if (res?.isError === true) throw new Error('GRAI could not open the form. Run `grai open connect` in a terminal.');
-      showSuccess('GRAI opened this form in your browser. Choose the local file, variable or secret store there.');
+      showSuccess(doneText);
     } catch (failure) {
       showError(failure?.message || 'GRAI could not open the form.');
     }
@@ -2410,7 +2453,11 @@ export function mountConnectionForm(win, options = {}) {
   const onTest = () => void submit('test');
   const onSave = () => void submit('save');
   const onTrustHostKey = () => {
-    if (!pendingConfirmation || !isRecord(pendingConfirmation.configPatch)) return;
+    if (!pendingConfirmation) return;
+    if (!isRecord(pendingConfirmation.configPatch)) {
+      if (transport.mode !== 'loopback') void openFormInGrai('GRAI opened this form in your browser. Test and save the connection there.');
+      return;
+    }
     const patch = pendingConfirmation.configPatch;
     const retryFn = pendingTrustRetry;
     configPatchOverlay = deepMergeConfig(configPatchOverlay, patch);

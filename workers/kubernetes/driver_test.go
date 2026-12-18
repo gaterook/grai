@@ -2,9 +2,16 @@ package kubernetes
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +21,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
@@ -200,6 +208,98 @@ func TestFileClusterMustBeConfirmed(t *testing.T) {
 	r := test(t.Context(), worker.Session{}, gpp.TestParams{Connection: cfg})
 	if r.NeedsConfirmation == nil || r.NeedsConfirmation.Kind != "kubeconfig-cluster" {
 		t.Fatal(r)
+	}
+}
+
+// The kubeconfig alone decides whom a cluster certificate must come from: a CA or a
+// skip-verification flag in the connection settings must not redirect the kubeconfig's
+// credentials, and the trusted cluster of a kubeconfig file also covers the proxy.
+func TestKubeconfigDecidesClusterTrust(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer sample" {
+			t.Error("missing kubeconfig credentials")
+		}
+		if r.URL.Path == "/version" {
+			_, _ = w.Write([]byte(`{"gitVersion":"v1.31.0"}`))
+			return
+		}
+		w.WriteHeader(404)
+	}))
+	defer server.Close()
+	realCA := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	// Every httptest server shares one certificate, so make a CA of our own.
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(7), Subject: pkix.Name{CommonName: "another CA"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherCA := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	kubeconfig := func(cluster string) string {
+		return "current-context: local\ncontexts:\n- name: local\n  context: {cluster: dev, user: local}\nclusters:\n- name: dev\n  cluster: " + cluster +
+			"\nusers:\n- name: local\n  user: {token: sample}\n"
+	}
+	withCA := kubeconfig(`{server: '` + server.URL + `', certificate-authority-data: '` + base64.StdEncoding.EncodeToString(realCA) + `'}`)
+	grant := gpp.EgressGrant{AllowPrivate: []string{"127.0.0.1/32"}}
+
+	// A pasted kubeconfig: the connection's CA and skip-verification settings are ignored,
+	// so the test reaches the real cluster with the kubeconfig's CA.
+	inline := gpp.ConnectionConfig{Type: "kubernetes", Env: gpp.EnvDev, Config: raw(obj{"auth": "kubeconfig", "caCert": string(otherCA), "insecureSkipTlsVerify": true})}
+	s := worker.Session{Secret: func(context.Context, string) (string, error) { return withCA, nil }}
+	if r := test(t.Context(), s, gpp.TestParams{Connection: inline, Egress: grant}); !r.OK {
+		t.Fatalf("expected the kubeconfig's CA to be used, got %+v", r.Error)
+	}
+
+	// A kubeconfig file: the trusted cluster records the kubeconfig's CA, not the
+	// connection's, and the proxy.
+	path := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(path, []byte(withCA), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if hash([]byte(strings.TrimSpace(string(otherCA)))) == hash([]byte(strings.TrimSpace(string(realCA)))) {
+		t.Fatal("the two CAs must differ")
+	}
+	fileCfg := obj{"auth": "kubeconfig-file", "kubeconfigPath": path, "context": "local", "caCert": string(otherCA), "proxy": "http://proxy.example.test:3128"}
+	r := test(t.Context(), worker.Session{}, gpp.TestParams{Connection: gpp.ConnectionConfig{Type: "kubernetes", Config: raw(fileCfg)}})
+	if r.NeedsConfirmation == nil || r.NeedsConfirmation.Kind != "kubeconfig-cluster" {
+		t.Fatalf("expected a cluster confirmation, got %+v", r)
+	}
+	var patch struct {
+		PinnedCluster struct{ ServerURL, CASHA256, Proxy string }
+	}
+	if err := json.Unmarshal(r.NeedsConfirmation.ConfigPatch, &patch); err != nil {
+		t.Fatal(err)
+	}
+	if patch.PinnedCluster.CASHA256 != hash([]byte(strings.TrimSpace(string(realCA)))) || patch.PinnedCluster.Proxy != "http://proxy.example.test:3128" || patch.PinnedCluster.ServerURL != server.URL {
+		t.Fatalf("expected the pin to cover the kubeconfig's CA and the proxy, got %+v", patch.PinnedCluster)
+	}
+	if !strings.Contains(string(r.NeedsConfirmation.Data), "proxy.example.test") {
+		t.Fatalf("expected the confirmation to show the proxy, got %s", r.NeedsConfirmation.Data)
+	}
+	// A pin made without the proxy no longer matches once a proxy is set.
+	fileCfg["pinnedCluster"] = obj{"serverUrl": server.URL, "caSha256": patch.PinnedCluster.CASHA256}
+	r = test(t.Context(), worker.Session{}, gpp.TestParams{Connection: gpp.ConnectionConfig{Type: "kubernetes", Config: raw(fileCfg)}})
+	if r.NeedsConfirmation == nil {
+		t.Fatalf("expected a changed proxy to need confirmation again, got %+v", r)
+	}
+
+	// A token is never sent through a proxy without TLS verification.
+	tokenThroughProxy := gpp.ConnectionConfig{Type: "kubernetes", Env: gpp.EnvDev, Config: raw(obj{"auth": "token", "server": server.URL, "insecureSkipTlsVerify": true, "proxy": "http://proxy.example.test:3128"})}
+	asked := false
+	tokenSession := worker.Session{Secret: func(context.Context, string) (string, error) { asked = true; return "sample", nil }}
+	if r := test(t.Context(), tokenSession, gpp.TestParams{Connection: tokenThroughProxy, Egress: grant}); r.OK || asked {
+		t.Fatalf("expected a token with a proxy and no TLS verification to be refused before reading it, got %+v", r)
+	}
+
+	// A kubeconfig that skips verification cannot be used through a proxy.
+	insecure := kubeconfig(`{server: '` + server.URL + `', insecure-skip-tls-verify: true}`)
+	s = worker.Session{Secret: func(context.Context, string) (string, error) { return insecure, nil }}
+	proxied := gpp.ConnectionConfig{Type: "kubernetes", Env: gpp.EnvDev, Config: raw(obj{"auth": "kubeconfig", "proxy": "http://proxy.example.test:3128"})}
+	if r := test(t.Context(), s, gpp.TestParams{Connection: proxied, Egress: grant}); r.OK || r.NeedsConfirmation != nil {
+		t.Fatalf("expected a proxy without TLS verification to be refused, got %+v", r)
 	}
 }
 

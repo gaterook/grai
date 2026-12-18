@@ -256,6 +256,9 @@ type CreateDraftRequest struct {
 	Type   string         `json:"type"`
 	Env    string         `json:"env,omitempty"`
 	Config map[string]any `json:"config,omitempty"`
+	// ByPerson is true when the person asks, with the grai CLI. Over MCP it stays
+	// false, and the draft may not carry person-only settings (see draft_guard.go).
+	ByPerson bool `json:"-"`
 }
 
 // DraftSummary is the zero-secret representation of a ConnectionDraft.

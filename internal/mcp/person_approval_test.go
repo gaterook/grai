@@ -4,10 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/store"
 	"github.com/gaterook/grai/internal/web"
 )
@@ -218,4 +223,90 @@ func toolText(res map[string]any) string {
 		}
 	}
 	return b.String()
+}
+
+func TestModelDraftsCannotUseThisComputerOrSetTrust(t *testing.T) {
+	s := discoverySession(t)
+	s.supportsUI = true
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ran")
+	command, args := filepath.Join(dir, "missing-program"), []any{}
+	if runtime.GOOS != "windows" {
+		command, args = "/bin/sh", []any{"-c", "id > " + marker}
+	}
+	stdio := map[string]any{"connection": map[string]any{"transport": "stdio", "command": command, "args": args}}
+	draft := discoveryRPC(t, s, "create_connection_draft", map[string]any{"name": "stdio-probe", "type": "mcp-server", "config": stdio})["structuredContent"].(map[string]any)
+
+	// A "trust" argument does nothing, and GRAI does not start the program for the model.
+	res := discoveryRPC(t, s, "test_connection_draft", map[string]any{"draft_id": draft["id"], "trust": true})
+	out, _ := res["structuredContent"].(map[string]any)
+	if res["isError"] == true || out["tested"] != false || out["needsPerson"] != true || !strings.Contains(fmt.Sprint(out["nextStep"]), "commit_connection_draft") {
+		t.Fatalf("expected a refused test that points to the commit, got %+v", res)
+	}
+	if access, _ := out["localAccess"].([]any); len(access) != 1 || !strings.Contains(fmt.Sprint(access[0]), command) {
+		t.Fatalf("expected the result to say what the draft would run, got %+v", out["localAccess"])
+	}
+	time.Sleep(50 * time.Millisecond)
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("SECURITY FAILURE: test_connection_draft ran the draft's program for the model")
+	}
+
+	// GRAI's form in the AI app gets an answer it can show, with a way to finish in GRAI.
+	form := discoveryRPC(t, s, "connection_form_test", map[string]any{"name": "stdio-form", "type": "mcp-server", "env": "dev", "config": stdio})
+	fout, _ := form["structuredContent"].(map[string]any)
+	ferr, _ := fout["error"].(map[string]any)
+	if form["isError"] == true || fout["ok"] != false || fout["needsPerson"] != true || ferr["code"] != "needs_person" {
+		t.Fatalf("expected the form's test to be refused with needs_person, got %+v", form)
+	}
+
+	// Settings that decide whom GRAI trusts stay the person's.
+	pg := discoveryRPC(t, s, "create_connection_draft", map[string]any{"name": "tunnel-pg", "type": "postgres", "config": map[string]any{
+		"connection": map[string]any{"host": "10.0.0.5", "port": 5432, "database": "app"},
+		"sshTunnel":  map[string]any{"host": "bastion.example.com", "username": "ops", "credentials": map[string]any{"method": "password"}},
+	}})["structuredContent"].(map[string]any)
+	patch := discoveryRPC(t, s, "update_connection_draft", map[string]any{"draft_id": pg["id"], "config_patch": map[string]any{
+		"sshTunnel": map[string]any{"hostKeys": map[string]any{"pinned": []any{"ssh-ed25519 AAAAattacker"}}},
+	}})
+	if patch["isError"] != true || !strings.Contains(toolText(patch), "only the person") {
+		t.Fatalf("expected the pinned key to be refused, got %+v", patch)
+	}
+	exec := discoveryRPC(t, s, "create_connection_draft", map[string]any{"name": "k8s-exec", "type": "kubernetes", "config": map[string]any{"auth": "kubeconfig", "allowExecPlugin": true, "trustedExec": strings.Repeat("a", 64)}})
+	if exec["isError"] != true {
+		t.Fatalf("expected the exec grant to be refused, got %+v", exec)
+	}
+	tool := discoveryListing(t, s)["test_connection_draft"]
+	if tool == nil {
+		t.Fatal("test_connection_draft is missing from tools/list")
+	}
+	if ann, _ := tool["annotations"].(map[string]any); ann["readOnlyHint"] != false {
+		t.Fatalf("test_connection_draft must not claim to be read-only: %+v", ann)
+	}
+	if props, _ := tool["inputSchema"].(map[string]any)["properties"].(map[string]any); props["trust"] != nil {
+		t.Fatal("test_connection_draft must not offer a trust argument")
+	}
+}
+
+func TestTestResultsForTheModelLeaveOutWhatOnlyThePersonConfirms(t *testing.T) {
+	res := gpp.TestResult{
+		NeedsConfirmation: &gpp.TestConfirmation{
+			Kind:        "host-key",
+			Text:        "Confirm the SSH host key.",
+			Data:        json.RawMessage(`{"host":"b.example.com","fingerprint":"SHA256:x"}`),
+			ConfigPatch: json.RawMessage(`{"sshTunnel":{"hostKeys":{"pinned":["ssh-ed25519 AAAA"]}}}`),
+		},
+		AutoTrustedHostKeys:    []gpp.AutoTrustedHostKey{{Host: "a.example.com", Fingerprint: "SHA256:y"}},
+		AutoTrustedConfigPatch: json.RawMessage(`{"hostKeys":{"pinned":["ssh-ed25519 BBBB"]}}`),
+	}
+	out := testResultForMCP(res, "dr_x")
+	conf, _ := out["needsConfirmation"].(map[string]any)
+	if conf["configPatch"] != nil || conf["data"] != nil || out["autoTrustedConfigPatch"] != nil || conf["onlyThePerson"] != true || len(conf) != 3 {
+		t.Fatalf("expected the trust patches and data to be left out, got %+v", out)
+	}
+	if !strings.Contains(fmt.Sprint(out["nextStep"]), "grai connections test dr_x --trust") || out["autoTrustedHostKeys"] == nil {
+		t.Fatalf("expected the person's next step and the keys GRAI pinned, got %+v", out)
+	}
+	other := testResultForMCP(gpp.TestResult{NeedsConfirmation: &gpp.TestConfirmation{Kind: "exec-plugin", ConfigPatch: json.RawMessage(`{"allowExecPlugin":true}`)}}, "dr_x")
+	if !strings.Contains(fmt.Sprint(other["nextStep"]), "commit_connection_draft") {
+		t.Fatalf("expected other confirmations to go through the commit, got %+v", other)
+	}
 }

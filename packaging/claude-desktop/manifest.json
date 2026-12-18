@@ -56,7 +56,7 @@
     },
     {
       "name": "test_connection_draft",
-      "description": "Test reachability, TLS, and permissions of a staged connection draft."
+      "description": "Test reachability, TLS, and permissions of a staged connection draft that does not use this computer."
     },
     {
       "name": "commit_connection_draft",
