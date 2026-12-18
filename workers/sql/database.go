@@ -242,6 +242,7 @@ func (w *worker) open(ctx context.Context, p gpp.ExecuteParams, q query) (*sql.D
 	}
 	if q.kind == "mysql" {
 		cfg := mysql.NewConfig()
+		cfg.ColumnsWithAlias = true
 		cfg.User, cfg.Passwd, cfg.DBName = user, pw, q.database
 		cfg.Net, cfg.Addr, cfg.TLS, cfg.Timeout, cfg.DialFunc = "tcp", addr, encryption, timeout, dial
 		connector, err := mysql.NewConnector(cfg)
@@ -301,19 +302,31 @@ func (w *worker) perform(parent context.Context, p gpp.ExecuteParams, q query) (
 		return empty, err
 	}
 	defer tx.Rollback()
-	if q.tool == "test" {
-		var n int
-		query := "SELECT 1"
-		if q.kind == "sqlite" {
-			query = "SELECT count(*) FROM sqlite_schema"
-		}
-		err = tx.QueryRowContext(ctx, query).Scan(&n)
-		return empty, err
-	}
 	if p.Limits.MaxRows <= 0 || p.Limits.MaxResponseBytes <= 0 {
 		return empty, errConfig
 	}
 	q.limit = min(q.limit, p.Limits.MaxRows)
+	maria := false
+	if q.kind == "mysql" {
+		var version, mode string
+		if err := tx.QueryRowContext(ctx, "SELECT VERSION(),@@SESSION.sql_mode").Scan(&version, &mode); err != nil {
+			return empty, err
+		}
+		if strings.Contains(mode, "NO_BACKSLASH_ESCAPES") || strings.Contains(mode, "ANSI_QUOTES") {
+			return empty, errConfig
+		}
+		maria = strings.Contains(strings.ToLower(version), "mariadb")
+		switch q.tool {
+		case "sql_list_schemas", "sql_describe_table", "sql_list_objects", "sql_describe_object":
+			return q.mysqlCatalog(ctx, tx, p.Limits, maria)
+		case "sql_execute":
+			if q.human {
+				if err := q.mysqlBatch(ctx, tx, maria); err != nil {
+					return empty, err
+				}
+			}
+		}
+	}
 	if q.kind == "postgres" {
 		switch q.tool {
 		case "sql_list_schemas", "sql_describe_table", "sql_list_objects", "sql_describe_object":
@@ -346,13 +359,12 @@ func (w *worker) perform(parent context.Context, p gpp.ExecuteParams, q query) (
 		if q.kind == "postgres" {
 			return q.pgExplain(ctx, tx)
 		}
+		if q.kind == "mysql" {
+			return q.mysqlExplain(ctx, tx, maria)
+		}
 		return q.sqliteExplain(ctx, tx)
 	case "sql_execute":
 		return q.change(ctx, tx, p.Limits)
-	case "sql_list_schemas":
-		return q.list(ctx, tx)
-	case "sql_describe_table":
-		return q.describe(ctx, tx)
 	case "sql_query":
 		return q.run(ctx, tx, p.Limits)
 	}

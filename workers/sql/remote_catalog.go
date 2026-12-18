@@ -28,6 +28,11 @@ func objects(ctx context.Context, tx *sql.Tx, stmt string, args ...any) ([]objec
 		if err := json.Unmarshal(raw, &item); err != nil {
 			return err
 		}
+		for _, field := range []string{"nullable", "primary", "unique"} {
+			if value, ok := item[field].(float64); ok {
+				item[field] = value != 0
+			}
+		}
 		out = append(out, item)
 		return nil
 	}, args...)
@@ -79,6 +84,11 @@ func (q query) remoteObjects(ctx context.Context, tx *sql.Tx, limits gpp.Limits,
 			}
 			obj["kind"] = kind
 			if describe {
+				if q.kind == "mysql" {
+					if definition, err := q.mysqlDefinition(ctx, tx, kind, sch, name); err == nil && definition != "" {
+						obj["definition"] = definition
+					}
+				}
 				if def, ok := obj["definition"].(string); ok {
 					chars := []rune(def)
 					truncated := len(chars) > budget

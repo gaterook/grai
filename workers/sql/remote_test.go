@@ -125,12 +125,20 @@ func TestRemoteDatabases(t *testing.T) {
 				c.checkCancellation(t, "SELECT pg_sleep(15)")
 				return
 			}
-			for tool, arg := range map[string]string{"sql_list_schemas": `{"pattern":"not%"}`, "sql_describe_table": `{"table":"notes"}`, "sql_query": `{"sql":"SELECT id,body FROM notes WHERE body = 'hello'"}`} {
-				data, err := peer.Call(ctx, gpp.MethodConnectorExecute, gpp.ExecuteParams{Generation: generation, CallToken: "test-token", Tool: tool, Connection: conn, Egress: grant, Arguments: json.RawMessage(arg), Limits: gpp.Limits{MaxRows: 10, MaxResponseBytes: 1 << 20}})
-				if err != nil || !strings.Contains(string(data), "notes") || tool == "sql_query" && !strings.Contains(string(data), "hello") {
-					t.Fatalf("%s failed: %v %s", tool, err, data)
-				}
-			}
+			c := client{peer: peer, token: "test-token", grant: grant, conn: conn}
+			c.check(t, "sql_list_schemas", object{"pattern": "not%"}, "notes")
+			c.check(t, "sql_describe_table", object{"table": "notes", "indexHealth": true}, "PRIMARY", "indexHealth")
+			c.check(t, "sql_query", object{"sql": "SELECT body AS alias FROM notes WHERE id=1"}, "hello", "sourceColumn", "notes")
+			c.check(t, "sql_explain", object{"sql": "SELECT * FROM notes"}, "notes", "fullScans")
+			c.check(t, "sql_explain", object{"sql": "SELECT * FROM notes", "analyze": true}, "notes", "analyzed")
+			c.check(t, "sql_execute", object{"sql": "UPDATE notes SET body='new' WHERE id=1"}, "committed")
+			c.check(t, "sql_execute", object{"sql": "CREATE VIEW notes_view AS SELECT * FROM notes"}, "committed")
+			c.check(t, "sql_list_objects", object{}, "notes_view")
+			c.check(t, "sql_describe_object", object{"object": "notes_view"}, "notes_view", "notes")
+			c.check(t, "sql_query", object{"sql": "SELECT n.body FROM notes n JOIN notes_view v USING(id)"}, "new")
+			c.check(t, "sql_execute", object{"sql": "INSERT INTO notes VALUES(2,'both'); UPDATE notes SET body='yes' WHERE id=1"}, "committed")
+			c.check(t, "sql_query", object{"sql": "SELECT * FROM notes"}, "both", "yes")
+			c.checkCancellation(t, "SELECT sleep(15)")
 		})
 	}
 }

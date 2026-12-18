@@ -131,7 +131,7 @@ func (w *worker) HandleRequest(ctx context.Context, method string, raw json.RawM
 		}
 		return out, nil
 	case gpp.MethodConnectorClassify, gpp.MethodConnectorDescribeAction, gpp.MethodConnectorPrepare:
-		return w.classify(method, raw)
+		return w.classify(ctx, method, raw)
 	case gpp.MethodConnectorDescribe:
 		var p gpp.DescribeConnectionParams
 		if json.Unmarshal(raw, &p) != nil || w.tools(p.Connection.Type) == nil {

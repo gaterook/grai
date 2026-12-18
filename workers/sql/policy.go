@@ -52,6 +52,9 @@ func match(pattern, value string) bool {
 }
 
 func (q query) allowed(schema, table string) bool {
+	if q.kind == "mysql" && schema != q.database && !slices.Contains(q.cfg.Connection.Databases, schema) {
+		return false
+	}
 	if q.kind == "sqlite" {
 		schema, table = strings.ToLower(schema), strings.ToLower(table)
 	}
@@ -180,6 +183,8 @@ func (q query) preparePlan(tool string, a arguments, section json.RawMessage) (q
 		var err error
 		if q.kind == "postgres" {
 			err = q.analyzePostgres()
+		} else if q.kind == "mysql" {
+			err = q.analyzeMySQL()
 		} else {
 			err = q.analyzeSQLite()
 		}

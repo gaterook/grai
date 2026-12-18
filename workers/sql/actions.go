@@ -93,7 +93,7 @@ func (q query) preview(c gpp.ConnectionConfig) gpp.ActionPreview {
 	return preview
 }
 
-func (w *worker) classify(method string, raw json.RawMessage) (any, error) {
+func (w *worker) classify(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	var p gpp.ClassifyParams
 	if json.Unmarshal(raw, &p) != nil || w.tools(p.Connection.Type) == nil {
 		return nil, badParams
@@ -119,6 +119,20 @@ func (w *worker) classify(method string, raw json.RawMessage) (any, error) {
 		return q.preview(p.Connection), nil
 	}
 	if method == gpp.MethodConnectorPrepare {
+		if q.tool == "sql_cancel_query" {
+			var prep gpp.PrepareParams
+			if json.Unmarshal(raw, &prep) != nil {
+				return nil, badParams
+			}
+			owner := w.scope(ctx, gpp.ExecuteParams{Connection: p.Connection, CallToken: prep.CallToken}, q)
+			w.mu.Lock()
+			active := w.reads[q.args.QueryHandle]
+			ok := active != nil && active.owner == owner && !active.requested
+			w.mu.Unlock()
+			if !ok {
+				return gpp.PreparedAction{Outcome: gpp.PreparedReject, Message: errScope.Error()}, nil
+			}
+		}
 		preview := q.preview(p.Connection)
 		d := decision{Digest: digest(p.Connection, p.Call.Tool, p.Call.Arguments), Policy: p.Policy.Section}
 		return gpp.PreparedAction{Outcome: gpp.PreparedApproval, Preview: &preview, PreparedState: encode(d)}, nil
@@ -139,7 +153,7 @@ func (w *worker) execute(ctx context.Context, p gpp.ExecuteParams) (gpp.ToolResu
 	if err != nil && p.Approved && p.ApprovalID != "" && json.Unmarshal(p.PreparedState, &d) == nil && d.Digest == digest(p.Connection, p.Tool, p.Arguments) {
 		err = nil
 	}
-	if err != nil && p.Connection.Type != "mysql" {
+	if err != nil {
 		return empty, err
 	}
 	q, err := plan(p.Connection, p.Tool, p.Arguments, d.Policy)
