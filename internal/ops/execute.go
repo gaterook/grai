@@ -1423,6 +1423,16 @@ func (e *Engine) executeApprovedChangeRequest(ctx context.Context, ap store.Appr
 			applyErr = fmt.Errorf("connection draft %s expired or not found: %w", draftID, err)
 			break
 		}
+		approved, _ := cr["draftDigest"].(string)
+		current, err := e.draftDigest(ctx, d)
+		if err != nil {
+			applyErr = err
+			break
+		}
+		if approved == "" || current != approved {
+			applyErr = fmt.Errorf("connection draft %s changed after this approval was requested, so nothing was committed; commit the draft again to ask for a new approval", draftID)
+			break
+		}
 		ep, err := e.store.GetEndpointBySlug(ctx, epSlug)
 		if err != nil {
 			applyErr = err

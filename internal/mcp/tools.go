@@ -112,7 +112,7 @@ func coreTools() []mcpToolDef {
 		},
 		{
 			Name:        "create_connection_draft",
-			Description: "Stage a non-secret connection draft before importing secrets via `grai secret import --draft <id> ...` (or open_connection_import) and testing/committing. Supports sshTunnel on database/cache/search connectors. Refuses plaintext secrets in config.",
+			Description: "Stage a non-secret connection draft before importing secrets via `grai secret import --draft <id> ...` (or open_connection_import) and testing/committing. Supports sshTunnel on database/cache/search connectors. Refuses plaintext secrets in config, and the name of an existing connection: the person changes existing connections in GRAI.",
 			InputSchema: objSchema(map[string]any{
 				"name":   strProp("Lowercase connection name (e.g. 'shop-pg-dev')"),
 				"type":   strProp("Connector type (e.g. 'postgres', 'redis', 'mysql', 'mongodb', 'sqlite', 'mcp-server')"),
@@ -123,7 +123,7 @@ func coreTools() []mcpToolDef {
 		},
 		{
 			Name:        "update_connection_draft",
-			Description: "Deep-merge a non-secret config patch into an existing connection draft (e.g. adding sshTunnel to reach a private host, updating port/options) without losing already-imported vault secrets. Refuses plaintext secrets, setting names spelled differently from the connector's schema, and the settings only the person sets: pinned host keys, known_hosts, a pinned Kubernetes cluster and its proxy, TLS CA certificates and pins, trusted credential commands and restartable services.",
+			Description: "Deep-merge a non-secret config patch into an existing connection draft (e.g. adding sshTunnel to reach a private host, updating port/options). Secrets the person imported stay while you change only what the connection reads (database, schema, limits, timeouts); a change that can decide where it goes or as whom it signs in (host, port, URL, TLS, tunnel, command, user, role and the like) removes them, and the result's notice says so: make such changes before the person imports secrets. Refused while the draft's approval waits for the person. Refuses plaintext secrets, setting names spelled differently from the connector's schema, and the settings only the person sets: pinned host keys, known_hosts, a pinned Kubernetes cluster and its proxy, TLS CA certificates and pins, trusted credential commands and restartable services.",
 			InputSchema: objSchema(map[string]any{
 				"draft_id":     strProp("Draft ID returned by create_connection_draft (e.g. dr_...)"),
 				"config_patch": anyObjProp("Non-secret JSON Merge Patch object to merge into draft config"),
@@ -132,7 +132,7 @@ func coreTools() []mcpToolDef {
 		},
 		{
 			Name:        "test_connection_draft",
-			Description: "Test reachability, TLS, and permissions of a staged connection draft using its vault-encrypted secrets (never discloses secrets). GRAI pins first-time SSH host keys (TOFU) itself unless GRAI_SSH_STRICT_HOST_KEY=1 or a different key is already pinned; any other confirmation is the person's. GRAI does not run this test for a draft that uses this computer (starts a program, uses an SSH key file or Vault certificate, a kubeconfig file, an AWS profile, or the Google or Azure CLI sign-in): commit such a draft with commit_connection_draft, and the person's approval lists what it uses.",
+			Description: "Test reachability, TLS, and permissions of a staged connection draft using its vault-encrypted secrets (never discloses secrets). GRAI pins first-time SSH host keys (TOFU) itself unless GRAI_SSH_STRICT_HOST_KEY=1 or a different key is already pinned; any other confirmation is the person's. GRAI does not run this test for a draft that uses this computer (starts a program, uses an SSH key file or Vault certificate, a kubeconfig file, an AWS profile, or the Google or Azure CLI sign-in): commit such a draft with commit_connection_draft, and the person's approval lists what it uses. Refused while the draft's approval waits for the person.",
 			InputSchema: objSchema(map[string]any{
 				"draft_id": strProp("Draft ID returned by create_connection_draft (e.g. dr_...)"),
 			}, "draft_id"),
@@ -140,7 +140,7 @@ func coreTools() []mcpToolDef {
 		},
 		{
 			Name:        "commit_connection_draft",
-			Description: "Request a person's approval to save a tested connection draft into GRAI on the unified default endpoint (serves DEV, STAGE, and PROD) and register its tools. Returns a pending approval handle; call approval_card(handle) ONCE so the person sees the request (they approve it in GRAI), then poll approval_status(handle).",
+			Description: "Request a person's approval to save a tested connection draft into GRAI on the unified default endpoint (serves DEV, STAGE, and PROD) and register its tools. Returns a pending approval handle; call approval_card(handle) ONCE so the person sees the request (they approve it in GRAI), then poll approval_status(handle). The approval covers the draft exactly as it is now: GRAI refuses changes and tests from you while the person decides, and commits nothing if the draft changed.",
 			InputSchema: objSchema(map[string]any{
 				"draft_id": strProp("Draft ID (dr_...)"),
 				"endpoint": strProp("Optional endpoint slug (default: 'default'; GRAI uses one unified endpoint for all DEV/STAGE/PROD connections)"),

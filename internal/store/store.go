@@ -865,6 +865,21 @@ func (s *Store) ListPendingApprovalsForConnection(ctx context.Context, connID, c
 	return scanApprovals(rows)
 }
 
+// ListOpenApprovalsForDraft lists the change requests for a connection draft that wait
+// for the person, and have not expired, or are being carried out.
+func (s *Store) ListOpenApprovalsForDraft(ctx context.Context, draftID string) ([]Approval, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+approvalSelectCols+` FROM approvals
+		 WHERE connection_id=? AND kind=? AND (status='RUNNING' OR (status='PENDING' AND expires_at > ?))
+		 ORDER BY created_at ASC`,
+		draftID, string(ApprovalKindChangeRequest), s.now().UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanApprovals(rows)
+}
+
 func (s *Store) CountRecentCallsForConnection(ctx context.Context, connName string, sinceMs int64) (int, error) {
 	var n int
 	var err error
@@ -1709,6 +1724,44 @@ func (s *Store) DeleteConnectionDraft(ctx context.Context, id string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// UpdateTestedConnectionDraft sets a draft's settings and status only while its settings
+// are still the expected ones, those a test ran with, and says whether it did. A change
+// made while the test ran wins over what the test would write.
+func (s *Store) UpdateTestedConnectionDraft(ctx context.Context, id string, expected, config json.RawMessage, status string) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE connection_drafts SET config_json=?, status=?, updated_at=? WHERE id=? AND config_json=?`,
+		string(config), status, s.now().UnixMilli(), id, string(expected))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// UpdateImportedConnectionDraft records a secret import (the settings a DSN filled in,
+// the type and the list of secret fields) only while the draft still has the expected
+// settings, those the import started from, and says whether it did.
+func (s *Store) UpdateImportedConnectionDraft(ctx context.Context, id string, expected, config json.RawMessage, connType string, secretFields json.RawMessage) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE connection_drafts SET config_json=?, type=?, secret_fields_json=?, updated_at=? WHERE id=? AND config_json=?`,
+		string(config), connType, string(secretFields), s.now().UnixMilli(), id, string(expected))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// DeleteDraftSecrets removes every secret imported into a connection draft and says how
+// many there were.
+func (s *Store) DeleteDraftSecrets(ctx context.Context, draftID string) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM draft_secrets WHERE draft_id=?`, draftID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 func (s *Store) ListConnectionDrafts(ctx context.Context) ([]ConnectionDraft, error) {

@@ -272,6 +272,7 @@ type DraftSummary struct {
 	SecretFieldsSet []string       `json:"secretFieldsSet"`
 	MissingSecrets  []string       `json:"missingSecrets,omitempty"`
 	CLISecretHint   string         `json:"cliSecretHint,omitempty"`
+	Notice          string         `json:"notice,omitempty"`
 	CreatedAt       int64          `json:"createdAt"`
 	UpdatedAt       int64          `json:"updatedAt"`
 	ExpiresAt       int64          `json:"expiresAt"`

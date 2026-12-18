@@ -24,7 +24,7 @@ Call a listed tool directly with its connection or use `call_read_tool(connectio
 
 1. Discover or inspect requirements with `scan_repo_connectors(path)`, `list_connector_types(query)`, and `get_connector_schema(type)`.
 2. Stage non-secret config with `create_connection_draft(name, type, env, config)`.
-   - To reach a private/VPC database, Redis, MongoDB, or OpenSearch host (`10.*`, `172.16-31.*`, `192.168.*`, `.internal`, `.local`), include `sshTunnel: { host, port, username, credentials: { method: "privateKey" | "privateKeyFile" | "password" | "vaultSshCa" } }` in `config` (or add it to an existing draft via `update_connection_draft(draft_id, config_patch)` without losing already-imported secrets!).
+   - To reach a private/VPC database, Redis, MongoDB, or OpenSearch host (`10.*`, `172.16-31.*`, `192.168.*`, `.internal`, `.local`), include `sshTunnel: { host, port, username, credentials: { method: "privateKey" | "privateKeyFile" | "password" | "vaultSshCa" } }` in `config` (or add it to an existing draft via `update_connection_draft(draft_id, config_patch)` before the person imports secrets: a tunnel changes where the connection goes, so adding it afterwards removes them).
    - For direct (non-tunneled) connections, omit `sshTunnel` completely.
 3. Supply credentials via a zero-disclosure path:
    - **CLI import (recommended for repos & SSH keys; `~/` paths are expanded safely inside the daemon):**

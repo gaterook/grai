@@ -31,6 +31,9 @@ func (e *Engine) CreateDraft(ctx context.Context, req CreateDraftRequest) (Draft
 	if !connNameRe.MatchString(name) {
 		return DraftSummary{}, fmt.Errorf("%w: connection name %q must match ^[a-z0-9][a-z0-9_-]{0,63}$", ErrInvalidInput, req.Name)
 	}
+	if err := e.refuseExistingConnection(ctx, name); err != nil {
+		return DraftSummary{}, err
+	}
 	connType := strings.ToLower(strings.TrimSpace(req.Type))
 	if card, ok := catalog.FindCard(connType); ok {
 		connType = card.Type
@@ -94,9 +97,11 @@ func (e *Engine) GetDraft(ctx context.Context, draftID string) (DraftSummary, er
 }
 
 // PatchDraft deep-merges a non-secret config patch (e.g. adding sshTunnel) into an existing
-// connection draft without disturbing already-imported draft secrets. It refuses any plaintext
-// secret values in configPatch. byPerson is true for the grai CLI; a patch over MCP may not set,
-// change or remove person-only settings such as pinned host keys (see draft_guard.go).
+// connection draft. It refuses any plaintext secret values in configPatch. byPerson is true for
+// the grai CLI; a patch over MCP may not set, change or remove person-only settings such as
+// pinned host keys (see draft_guard.go), may not change a draft whose change request is open,
+// and removes the secrets the person imported when it changes where the connection goes (see
+// draft_binding.go). A change by the person keeps the secrets and declines an open request.
 func (e *Engine) PatchDraft(ctx context.Context, draftID string, configPatch map[string]any, byPerson bool) (DraftSummary, error) {
 	d, err := e.store.GetConnectionDraft(ctx, strings.TrimSpace(draftID))
 	if err != nil {
@@ -123,6 +128,15 @@ func (e *Engine) PatchDraft(ctx context.Context, draftID string, configPatch map
 	if err != nil {
 		return DraftSummary{}, fmt.Errorf("%w: invalid patched config JSON: %v", ErrInvalidInput, err)
 	}
+	if err := e.holdDraft(ctx, d, byPerson, "change the draft"); err != nil {
+		return DraftSummary{}, err
+	}
+	notice := ""
+	if !byPerson {
+		if notice, err = e.dropSecretsOnRetarget(ctx, &d, cfgMap, merged); err != nil {
+			return DraftSummary{}, err
+		}
+	}
 	d.ConfigJSON = json.RawMessage(cfgBytes)
 	if d.Status == "tested" {
 		d.Status = "draft"
@@ -130,7 +144,19 @@ func (e *Engine) PatchDraft(ctx context.Context, draftID string, configPatch map
 	if err := e.store.UpdateConnectionDraft(ctx, &d); err != nil {
 		return DraftSummary{}, err
 	}
-	return e.summarizeDraft(ctx, d), nil
+	if !byPerson {
+		// A secret imported while the settings were saved was imported for the earlier ones.
+		again, err := e.dropSecretsOnRetarget(ctx, &d, cfgMap, merged)
+		if err != nil {
+			return DraftSummary{}, err
+		}
+		if notice == "" {
+			notice = again
+		}
+	}
+	sum := e.summarizeDraft(ctx, d)
+	sum.Notice = notice
+	return sum, nil
 }
 
 // ImportDraftSecret reads a secret directly in the daemon from a local file, env var,
@@ -141,7 +167,6 @@ func (e *Engine) ImportDraftSecret(ctx context.Context, req ImportDraftSecretReq
 	if err != nil {
 		return ImportDraftSecretResult{}, err
 	}
-
 	res, err := secretimport.Import(ctx, secretimport.ImportRequest{
 		FromFile:     req.FromFile,
 		SelectorType: req.SelectorType,
@@ -155,6 +180,10 @@ func (e *Engine) ImportDraftSecret(ctx context.Context, req ImportDraftSecretReq
 		return ImportDraftSecretResult{}, err
 	}
 	defer res.Zero()
+	if err := e.holdDraft(ctx, d, true, "import a secret into the draft"); err != nil {
+		return ImportDraftSecretResult{}, err
+	}
+	startConfig := d.ConfigJSON
 
 	var cfgMap map[string]any
 	_ = json.Unmarshal(d.ConfigJSON, &cfgMap)
@@ -211,11 +240,11 @@ func (e *Engine) ImportDraftSecret(ctx context.Context, req ImportDraftSecretReq
 
 	cfgBytes, _ := json.Marshal(cfgMap)
 	sfBytes, _ := json.Marshal(fieldsSet)
-	d.ConfigJSON = json.RawMessage(cfgBytes)
-	d.SecretFieldsJSON = json.RawMessage(sfBytes)
-	if err := e.store.UpdateConnectionDraft(ctx, &d); err != nil {
+	if err := e.recordDraftSecrets(ctx, d, startConfig, cfgBytes, sfBytes); err != nil {
 		return ImportDraftSecretResult{}, err
 	}
+	d.ConfigJSON = json.RawMessage(cfgBytes)
+	d.SecretFieldsJSON = json.RawMessage(sfBytes)
 
 	return ImportDraftSecretResult{
 		DraftID:         d.ID,
@@ -236,6 +265,9 @@ func (e *Engine) SetDraftSecretDirect(ctx context.Context, draftID, field string
 	if err != nil {
 		return DraftSummary{}, err
 	}
+	if err := e.holdDraft(ctx, d, true, "set a secret of the draft"); err != nil {
+		return DraftSummary{}, err
+	}
 	fieldPtr := normalizePointer(field)
 	if fieldPtr == "" {
 		fieldPtr = defaultSecretPointer(d.Type)
@@ -252,10 +284,10 @@ func (e *Engine) SetDraftSecretDirect(ctx context.Context, draftID, field string
 		fieldsSet = append(fieldsSet, m.Field)
 	}
 	sfBytes, _ := json.Marshal(fieldsSet)
-	d.SecretFieldsJSON = json.RawMessage(sfBytes)
-	if err := e.store.UpdateConnectionDraft(ctx, &d); err != nil {
+	if err := e.recordDraftSecrets(ctx, d, d.ConfigJSON, d.ConfigJSON, sfBytes); err != nil {
 		return DraftSummary{}, err
 	}
+	d.SecretFieldsJSON = json.RawMessage(sfBytes)
 	return e.summarizeDraft(ctx, d), nil
 }
 
@@ -275,6 +307,9 @@ func (e *Engine) TestDraftWithOptions(ctx context.Context, draftID string, opts 
 	}
 	forceTrust := opts.ForceTrust && opts.ByPerson
 	if !opts.ByPerson {
+		if err := e.holdDraft(ctx, d, false, "test the draft"); err != nil {
+			return gpp.TestResult{}, err
+		}
 		var cfgMap map[string]any
 		_ = json.Unmarshal(d.ConfigJSON, &cfgMap)
 		if access := e.localAccessOf(d.Type, cfgMap); len(access) > 0 {
@@ -328,10 +363,18 @@ func (e *Engine) TestDraftWithOptions(ctx context.Context, draftID string, opts 
 		if merr != nil {
 			break
 		}
-		d.ConfigJSON = json.RawMessage(cfgBytes)
-		if uerr := e.store.UpdateConnectionDraft(ctx, &d); uerr != nil {
+		if herr := e.holdDraft(ctx, d, opts.ByPerson, "pin a host key in the draft"); herr != nil {
+			return res, herr
+		}
+		pinned, uerr := e.store.UpdateTestedConnectionDraft(ctx, d.ID, d.ConfigJSON, cfgBytes, d.Status)
+		if uerr != nil {
 			return res, uerr
 		}
+		if !pinned {
+			// The draft changed while it was tested: the change wins, and no key is pinned.
+			break
+		}
+		d.ConfigJSON = json.RawMessage(cfgBytes)
 		mergedPatch = deepMergeMap(mergedPatch, patchMap)
 
 		tk := parseAutoTrustedHostKey(res.NeedsConfirmation)
@@ -356,8 +399,8 @@ func (e *Engine) TestDraftWithOptions(ctx context.Context, draftID string, opts 
 
 	e.setDraftHealth(d.ID, e.healthFromTestResult(res, nil))
 	if res.OK {
-		d.Status = "tested"
-		_ = e.store.UpdateConnectionDraft(ctx, &d)
+		// Only the settings that were tested count as tested.
+		_, _ = e.store.UpdateTestedConnectionDraft(ctx, d.ID, d.ConfigJSON, d.ConfigJSON, "tested")
 	}
 	return res, nil
 }
@@ -467,6 +510,9 @@ func (e *Engine) CommitDraft(ctx context.Context, req CommitDraftRequest) (Commi
 	if err != nil {
 		return CommitDraftResult{}, err
 	}
+	if err := e.refuseExistingConnection(ctx, d.Name); err != nil {
+		return CommitDraftResult{}, err
+	}
 	epSlug := strings.TrimSpace(req.EndpointSlug)
 	if epSlug == "" {
 		epSlug = store.DefaultEndpointSlug
@@ -502,6 +548,11 @@ func (e *Engine) CommitDraft(ctx context.Context, req CommitDraftRequest) (Commi
 	}
 
 	metas, _ := e.store.ListDraftSecretMetas(ctx, d.ID)
+	// The request covers the draft exactly as the approval shows it.
+	digest, err := e.draftDigest(ctx, d)
+	if err != nil {
+		return CommitDraftResult{}, err
+	}
 	host, target := extractHostTarget(d.ConfigJSON)
 	if target == "" {
 		target = host
@@ -537,6 +588,7 @@ func (e *Engine) CommitDraft(ctx context.Context, req CommitDraftRequest) (Commi
 	crDoc := map[string]any{
 		"changeType":   "new_connection",
 		"draftId":      d.ID,
+		"draftDigest":  digest,
 		"name":         d.Name,
 		"type":         d.Type,
 		"env":          d.Env,
@@ -614,33 +666,22 @@ func (e *Engine) commitDraftDirect(ctx context.Context, d store.ConnectionDraft,
 	if err != nil {
 		return ConnectionSummary{}, 0, err
 	}
-	// If a connection with the same name already exists, update it cleanly.
-	var conn store.Connection
-	isUpdate := false
-	if existing, err := e.store.GetConnectionByName(ctx, d.Name); err == nil {
-		isUpdate = true
-		conn = existing
-		conn.Type = d.Type
-		conn.Env = d.Env
-		conn.ConfigJSON = d.ConfigJSON
-		conn.MetadataJSON = json.RawMessage(`{}`)
-		conn.Enabled = true
-		if err := e.store.UpdateConnection(ctx, &conn); err != nil {
-			return ConnectionSummary{}, 0, err
-		}
-	} else {
-		conn = store.Connection{
-			ID:           connID,
-			Name:         d.Name,
-			Type:         d.Type,
-			Env:          d.Env,
-			ConfigJSON:   d.ConfigJSON,
-			Enabled:      true,
-			MetadataJSON: json.RawMessage(`{}`),
-		}
-		if err := e.store.CreateConnection(ctx, &conn); err != nil {
-			return ConnectionSummary{}, 0, err
-		}
+	// A draft only adds a connection: replacing one would keep its stored secrets and
+	// reset its tool modes without the person seeing either.
+	if err := e.refuseExistingConnection(ctx, d.Name); err != nil {
+		return ConnectionSummary{}, 0, err
+	}
+	conn := store.Connection{
+		ID:           connID,
+		Name:         d.Name,
+		Type:         d.Type,
+		Env:          d.Env,
+		ConfigJSON:   d.ConfigJSON,
+		Enabled:      true,
+		MetadataJSON: json.RawMessage(`{}`),
+	}
+	if err := e.store.CreateConnection(ctx, &conn); err != nil {
+		return ConnectionSummary{}, 0, err
 	}
 
 	// Copy encrypted draft secrets into the real connection's vault-backed secrets table.
@@ -678,9 +719,6 @@ func (e *Engine) commitDraftDirect(ctx context.Context, d store.ConnectionDraft,
 	_ = e.store.DeleteConnectionDraft(ctx, d.ID)
 
 	what := "create-connection"
-	if isUpdate {
-		what = "update-connection"
-	}
 	scRow := &audit.SetupChangeRow{
 		What:           what,
 		Subject:        conn.Name,

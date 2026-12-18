@@ -45,6 +45,10 @@ var (
 	ErrSecretInConfig = errors.New("ops: secret values must not be passed in non-secret config; use grai secret import or the encrypted form widget")
 	ErrCannotWeaken   = errors.New("ops: tighten_tool_mode only allows strictly tighter transitions (BYPASS -> READ_ONLY -> APPROVAL -> OFF); use request_policy_change to widen access")
 
+	// ErrDraftAwaitingApproval refuses a change to a connection draft whose change
+	// request waits for the person or is being carried out.
+	ErrDraftAwaitingApproval = errors.New("ops: connection draft awaits a decision")
+
 	connNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 )
 
