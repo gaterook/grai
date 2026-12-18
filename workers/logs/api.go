@@ -23,7 +23,7 @@ import (
 )
 
 func Drivers() map[string]worker.Driver {
-	return map[string]worker.Driver{"loki": loki(), "elasticsearch": search("elasticsearch"), "opensearch": search("opensearch"), "cloudwatch": watchDriver()}
+	return map[string]worker.Driver{"loki": loki(), "elasticsearch": search("elasticsearch"), "opensearch": search("opensearch"), "cloudwatch": watchDriver(), "gcp-logging": googleDriver()}
 }
 
 type obj = map[string]any
