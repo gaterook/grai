@@ -28,7 +28,7 @@ func main() {
 	out := flag.String("out", "dist/packages", "output directory")
 	version := flag.String("version", "", "release version")
 	worker := flag.String("worker", "", "optional Go SQL executable")
-	native := flag.String("candidate-types", "", "build a test index with the specified comma-separated native connector types")
+	native := flag.String("candidate-types", "", "build a test index with the specified comma-separated native connector types or all")
 	target := flag.String("target", runtime.GOOS+"-"+runtime.GOARCH, "worker platform")
 	write := flag.Bool("write-contract", false, "regenerate the checked-in connector contract for review")
 	flag.Parse()
@@ -46,6 +46,17 @@ func pack(root, out, version, worker, target string, write bool, candidates stri
 		return err
 	}
 	idx := packages.Index{Version: version}
+	// Keep replaced Java archives out of the distribution glob. Compute
+	// every source contract before deciding which runtime will serve it.
+	stage := out
+	if candidates != "" {
+		var err error
+		stage, err = os.MkdirTemp(out, ".candidate-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(stage)
+	}
 	add := func(dir, id, path string, manifest json.RawMessage, platform string) error {
 		src, err := os.Open(path)
 		if err != nil {
@@ -82,7 +93,7 @@ func pack(root, out, version, worker, target string, write bool, candidates stri
 		idx.Assets = append(idx.Assets, packages.Asset{ID: id, Name: filepath.Base(path), File: filename, SHA256: digest, RawSHA256: hex.EncodeToString(raw.Sum(nil)), Size: info.Size(), RawSize: n, Manifest: manifest, Platform: platform})
 		return nil
 	}
-	if err := add(out, "plugin-host", filepath.Join(root, "plugin-host.jar"), nil, ""); err != nil {
+	if err := add(stage, "plugin-host", filepath.Join(root, "plugin-host.jar"), nil, ""); err != nil {
 		return err
 	}
 	files, err := filepath.Glob(filepath.Join(root, "modules", "*.jar"))
@@ -128,7 +139,7 @@ func pack(root, out, version, worker, target string, write bool, candidates stri
 			}
 			seen[id] = true
 		}
-		if err = add(out, m.ID, path, manifest, ""); err != nil {
+		if err = add(stage, m.ID, path, manifest, ""); err != nil {
 			return err
 		}
 	}
@@ -141,11 +152,24 @@ func pack(root, out, version, worker, target string, write bool, candidates stri
 		return err
 	}
 	if candidates != "" {
-		if err := buildCandidates(&idx, out, target, candidates, add); err != nil {
+		if candidates == "all" {
+			candidates, err = allCandidates(seen)
+			if err != nil {
+				return err
+			}
+		}
+		if err := buildCandidates(&idx, stage, target, candidates, add); err != nil {
 			return err
 		}
 		if err := checkContract(idx, false); err != nil {
 			return err
+		}
+	}
+	if candidates != "" {
+		for _, a := range idx.Assets {
+			if err := os.Rename(filepath.Join(stage, a.File), filepath.Join(out, a.File)); err != nil {
+				return err
+			}
 		}
 	}
 	if worker != "" {

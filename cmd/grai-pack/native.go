@@ -28,33 +28,52 @@ func groupFor(kind string) (nativeGroup, error) {
 	case "prometheus", "alertmanager":
 		return nativeGroup{"monitoring", "monitoring"}, nil
 	case "logs", "cloudwatch", "gcp-logging", "azure-monitor", "loki", "elasticsearch", "opensearch":
-		return nativeGroup{kind, "logs"}, nil
+		// These families already link a common driver registry. Emit the
+		// executable once and route each selected type to that archive.
+		return nativeGroup{"logs", "logs"}, nil
 	case "algolia", "typesense", "meilisearch", "azure-ai-search":
-		return nativeGroup{kind, "search"}, nil
+		return nativeGroup{"search", "search"}, nil
 	case "ssh", "ssh-logs":
 		return nativeGroup{"ssh", "ssh"}, nil
 	case "gcp", "bigquery", "firestore", "spanner":
-		return nativeGroup{kind, "google"}, nil
+		return nativeGroup{"gcp", "google"}, nil
 	case "azure", "cosmosdb":
-		return nativeGroup{kind, "azure"}, nil
+		return nativeGroup{"azure", "azure"}, nil
 	case "aws":
 		return nativeGroup{kind, "amazon"}, nil
 	case "s3", "dynamodb":
-		return nativeGroup{kind, "aws"}, nil
+		return nativeGroup{"aws-data", "aws"}, nil
 	case "athena", "redshift", "snowflake", "trino", "databricks":
-		return nativeGroup{kind, "warehouses"}, nil
+		return nativeGroup{"warehouses", "warehouses"}, nil
 	case "http", "cloudflare", "kubernetes", "influxdb", "redis", "neo4j", "cassandra", "mongodb", "duckdb", "clickhouse":
 		return nativeGroup{kind, kind}, nil
 	case "firebase-rtdb":
 		return nativeGroup{kind, "firebase"}, nil
 	case "chroma", "qdrant", "milvus", "pinecone", "weaviate":
-		return nativeGroup{kind, "vector"}, nil
+		return nativeGroup{"vector", "vector"}, nil
 	default:
 		return nativeGroup{}, fmt.Errorf("no native build target for %q", kind)
 	}
 }
 
 type addArchive func(string, string, string, json.RawMessage, string) error
+
+func allCandidates(kinds map[string]bool) (string, error) {
+	var targets []string
+	for _, kind := range slices.Sorted(maps.Keys(kinds)) {
+		if kind == "h2" || kind == "msaccess" {
+			continue
+		}
+		if _, err := groupFor(kind); err != nil {
+			return "", err
+		}
+		targets = append(targets, kind)
+	}
+	if len(targets) != 50 || !kinds["h2"] || !kinds["msaccess"] {
+		return "", fmt.Errorf("expected 50 native candidates plus H2 and Access, found %d candidates in %d types", len(targets), len(kinds))
+	}
+	return strings.Join(targets, ","), nil
+}
 
 func buildCandidates(idx *packages.Index, out, target, selection string, add addArchive) error {
 	selected := map[string]bool{}

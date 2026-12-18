@@ -94,3 +94,45 @@ func TestContractDrift(t *testing.T) {
 		t.Fatalf("checking drift modified the baseline: %v", err)
 	}
 }
+
+func TestNativeRoutingContract(t *testing.T) {
+	b, e := os.ReadFile("testdata/contract.json")
+	var hashes map[string]string
+	if e != nil || json.Unmarshal(b, &hashes) != nil {
+		t.Fatal("missing contract")
+	}
+	kinds := map[string]bool{}
+	pairs := 0
+	for k := range hashes {
+		kind, _, tool := strings.Cut(k, "/")
+		if !tool {
+			kinds[kind] = true
+		} else if kind != "h2" && kind != "msaccess" {
+			pairs++
+		}
+	}
+	selection, e := allCandidates(kinds)
+	if e != nil || pairs != 461 {
+		t.Fatal(e, pairs)
+	}
+	libraries := map[string]string{}
+	for _, kind := range strings.Split(selection, ",") {
+		g, err := groupFor(kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if old, ok := libraries[g.module]; ok && old != g.library {
+			t.Fatalf("conflicting worker %s", g.module)
+		}
+		libraries[g.module] = g.library
+	}
+	for _, kind := range []string{"h2", "msaccess", "mcp-server"} {
+		if _, e := groupFor(kind); e == nil {
+			t.Fatal(kind)
+		}
+	}
+	delete(kinds, "sqlite")
+	if _, err := allCandidates(kinds); err == nil {
+		t.Fatal("accepted incomplete routing")
+	}
+}
