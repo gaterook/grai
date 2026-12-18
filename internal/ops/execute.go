@@ -2087,6 +2087,7 @@ func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 		}
 	}
 
+	grantDBTargets(connCfg.Type, m, func(host string, port int) { addHost(host); addTCP(host, port) })
 	if connCfg.Type == "firebase-rtdb" {
 		var cfg struct {
 			DatabaseURL string
@@ -2110,7 +2111,42 @@ func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 			}
 		}
 	}
-	switch connCfg.Type {
+	kind := connCfg.Type
+	if kind == "logs" {
+		kind, _ = m["backend"].(string)
+	}
+	grantService := func(host string) { addHost(host); addTCP(host, 443) }
+	switch kind {
+	case "cloudwatch":
+		region, _ := m["region"].(string)
+		if len(region) > 0 && len(region) <= 32 && strings.Trim(region, "abcdefghijklmnopqrstuvwxyz0123456789-") == "" {
+			domain := region + ".amazonaws.com"
+			if strings.HasPrefix(region, "cn-") {
+				domain += ".cn"
+			}
+			grantService("logs." + domain)
+			grantService("sts." + domain)
+		}
+	case "azure-monitor":
+		cloud, _ := m["cloud"].(string)
+		switch cloud {
+		case "AzureUSGovernment":
+			grantService("login.microsoftonline.us")
+			grantService("management.usgovcloudapi.net")
+			grantService("api.loganalytics.us")
+		case "AzureChinaCloud":
+			grantService("login.chinacloudapi.cn")
+			grantService("management.chinacloudapi.cn")
+			grantService("api.loganalytics.azure.cn")
+		case "AzureCloud", "":
+			grantService("login.microsoftonline.com")
+			grantService("management.azure.com")
+			grantService("api.loganalytics.io")
+		}
+	case "gcp-logging":
+		for _, h := range []string{"logging.googleapis.com", "cloudresourcemanager.googleapis.com", "oauth2.googleapis.com", "accounts.google.com", "www.googleapis.com", "iamcredentials.googleapis.com"} {
+			grantService(h)
+		}
 	case "opensearch":
 		auth, _ := m["auth"].(map[string]any)
 		region, _ := auth["awsRegion"].(string)
@@ -2159,8 +2195,8 @@ func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 		// On prod, only allow explicit loopback/RFC1918 if targeted; still deny link-local/IMDS in host.
 		allowPrivate = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}
 	}
-	switch connCfg.Type {
-	case "algolia", "azure-ai-search", "pinecone":
+	switch kind {
+	case "azure-monitor", "cloudwatch", "gcp-logging", "algolia", "azure-ai-search", "pinecone":
 		allowPrivate = nil
 	}
 	if connCfg.Type == "firebase-rtdb" {

@@ -21,15 +21,17 @@ type nativeGroup struct{ module, library string }
 
 func groupFor(kind string) (nativeGroup, error) {
 	switch kind {
+	case "sqlserver", "oracle":
+		return nativeGroup{kind, "sql"}, nil
 	case "postgres", "mysql", "sqlite":
 		return nativeGroup{"sql", "sql"}, nil
 	case "prometheus", "alertmanager":
 		return nativeGroup{"monitoring", "monitoring"}, nil
-	case "loki", "elasticsearch", "opensearch":
+	case "logs", "cloudwatch", "gcp-logging", "azure-monitor", "loki", "elasticsearch", "opensearch":
 		return nativeGroup{kind, "logs"}, nil
 	case "algolia", "typesense", "meilisearch", "azure-ai-search":
 		return nativeGroup{kind, "search"}, nil
-	case "duckdb", "clickhouse":
+	case "neo4j", "cassandra", "mongodb", "duckdb", "clickhouse":
 		return nativeGroup{kind, kind}, nil
 	case "firebase-rtdb":
 		return nativeGroup{kind, "firebase"}, nil
@@ -141,7 +143,11 @@ func compileArchive(g nativeGroup, kinds []string, types []json.RawMessage, targ
 	var cmd *exec.Cmd
 	if g.library == "sql" {
 		flags := "-s -w -X main.enabledTypes=" + strings.Join(kinds, ",")
-		cmd = exec.Command("go", "build", "-trimpath", "-ldflags", flags, "-o", binary, ".")
+		args := []string{"build", "-trimpath", "-ldflags", flags, "-o", binary}
+		if g.module != "sql" {
+			args = append(args, "-tags", g.module)
+		}
+		cmd = exec.Command("go", append(args, ".")...)
 		cmd.Dir = "workers/sql"
 	} else {
 		raw, err := json.Marshal(types)

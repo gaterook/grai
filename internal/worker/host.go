@@ -69,7 +69,7 @@ func newHost(raw []byte, drivers map[string]Driver) (*host, error) {
 		if len(names) != 0 {
 			return nil, fmt.Errorf("incomplete tool set for %s", id)
 		}
-		implements := map[string]bool{"discoverDatabases": d.DiscoverDatabases != nil, "supportsTool": d.Supports != nil, "masked": d.Masked, "discoverProjects": d.DiscoverProjects != nil, "prepare": d.Prepare != nil, "health": d.Health != nil, "describe": d.Describe != nil, "suggest": d.Suggest != nil}
+		implements := map[string]bool{"quota": d.Quota, "tools.endpoint": d.EndpointTools != nil, "discoverDatabases": d.DiscoverDatabases != nil, "supportsTool": d.Supports != nil, "masked": d.Masked, "discoverProjects": d.DiscoverProjects != nil, "prepare": d.Prepare != nil, "health": d.Health != nil, "describe": d.Describe != nil, "suggest": d.Suggest != nil}
 		for _, c := range def.Capabilities {
 			if !implements[c] {
 				return nil, fmt.Errorf("%s missing capability %s", id, c)
@@ -140,6 +140,14 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 	if method == gpp.MethodConnectorTools {
 		for _, t := range h.types {
 			if t.Type == p.Type || p.Type == "" && len(h.types) == 1 {
+				if local := h.drivers[t.Type].EndpointTools; local != nil {
+					var v gpp.ToolsParams
+					if json.Unmarshal(raw, &v) != nil {
+						return nil, badParams
+					}
+					definitions, err := local(v, slices.Clone(t.Tools))
+					return safe(gpp.ToolsResult{Tools: definitions}, err)
+				}
 				return gpp.ToolsResult{Tools: t.Tools}, nil
 			}
 		}
@@ -194,6 +202,14 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 		}
 		return v.Value, nil
 	}}
+	s.Acquire = func(ctx context.Context, key string, n int) (bool, error) {
+		raw, err := h.peer.Call(ctx, gpp.MethodQuotaAcquire, gpp.QuotaAcquireParams{CallToken: p.CallToken, Key: key, PermitsPerMinute: n})
+		var v gpp.QuotaAcquireResult
+		if err != nil || json.Unmarshal(raw, &v) != nil {
+			return false, PublicError("Could not acquire service quota.")
+		}
+		return v.Granted, nil
+	}
 	s.CallerScope = func(ctx context.Context) (string, error) {
 		raw, err := h.peer.Call(ctx, gpp.MethodCallerScope, map[string]string{"callToken": p.CallToken})
 		var v struct{ Scope string }
@@ -233,8 +249,10 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 		return h.peer.Notify(gpp.MethodTaintAdd, gpp.TaintAddParams{CallToken: p.CallToken, Value: value})
 	}
 	s.Do = transport(ctx, p.Connection, p.Egress, s)
-	if p.Connection.Type == "opensearch" {
-		s.UserHome = os.Getenv("GRAI_AWS_USER_HOME")
+	s.Dial = databaseDial(p.Connection, p.Egress, s)
+	s.UserHome = os.Getenv("GRAI_WORKER_USER_HOME")
+	switch p.Connection.Type {
+	case "opensearch", "logs", "cloudwatch":
 		s.DoAWS = awsTransport(ctx, p.Egress, s)
 	}
 	switch method {

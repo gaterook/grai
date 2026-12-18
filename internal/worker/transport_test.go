@@ -95,3 +95,12 @@ func TestPineconeGrant(t *testing.T) {
 		}
 	}
 }
+
+func TestSeedGrants(t *testing.T) {
+	records := []*net.SRV{{Target: "node.db.example.org.", Port: 27017}, {Target: "server.unrelated.org.", Port: 27017}}
+	for _, s := range []string{"node.db.example.org:27017", "node.db.example.org:27016", "server.unrelated.org:27017", "another.db.example.org:27017"} {
+		if allowedSeed("cluster.db.example.org", s, records) != (s == "node.db.example.org:27017") {
+			t.Error(s)
+		}
+	}
+}

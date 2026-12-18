@@ -4,6 +4,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 
 	"github.com/gaterook/grai/internal/gpp"
@@ -17,6 +18,8 @@ func (e PublicError) Error() string { return string(e) }
 
 // Session is scoped to a single call token and egress grant.
 type Session struct {
+	Dial        func(context.Context, string) (net.Conn, error)
+	Acquire     func(context.Context, string, int) (bool, error)
 	UserHome    string
 	DoAWS       func(*http.Request) (*http.Response, error)
 	CallerScope func(context.Context) (string, error)
@@ -30,6 +33,8 @@ type Session struct {
 }
 
 type Driver struct {
+	Quota             bool
+	EndpointTools     func(gpp.ToolsParams, []gpp.ToolDefinition) ([]gpp.ToolDefinition, error)
 	DiscoverDatabases func(context.Context, Session, gpp.TestParams) gpp.TestResult
 	Masked            bool
 	Supports          func(gpp.SupportsToolParams) gpp.SupportsToolResult

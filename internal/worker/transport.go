@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -168,4 +169,56 @@ func awsTransport(ctx context.Context, g gpp.EgressGrant, s Session) func(*http.
 		}
 		return do(r)
 	}
+}
+
+func databaseDial(c gpp.ConnectionConfig, g gpp.EgressGrant, s Session) func(context.Context, string) (net.Conn, error) {
+	var config struct {
+		SSHTunnel  Tunnel
+		Connection struct{ URI string }
+	}
+	err := json.Unmarshal(c.Config, &config)
+	return func(ctx context.Context, address string) (net.Conn, error) {
+		if err != nil {
+			return nil, forbidden
+		}
+		grant := g
+		if c.Type == "mongodb" && strings.HasPrefix(config.Connection.URI, "mongodb+srv://") {
+			u, e := url.Parse(config.Connection.URI)
+			if e != nil || !slices.Contains(g.Hosts, u.Hostname()) {
+				return nil, forbidden
+			}
+			_, records, e := net.DefaultResolver.LookupSRV(ctx, "mongodb", "tcp", u.Hostname())
+			if e != nil || !allowedSeed(u.Hostname(), address, records) {
+				return nil, forbidden
+			}
+			host, _, _ := net.SplitHostPort(address)
+			grant.Hosts = []string{host}
+			grant.TCP = []string{address}
+		}
+		if config.SSHTunnel.Host != "" {
+			if c.Type == "mongodb" && strings.HasPrefix(config.Connection.URI, "mongodb+srv://") {
+				return nil, forbidden
+			}
+			return config.SSHTunnel.Dial(ctx, s, address, grant)
+		}
+		return Dial(ctx, address, grant)
+	}
+}
+
+func allowedSeed(seed, address string, records []*net.SRV) bool {
+	h, p, err := net.SplitHostPort(address)
+	if err != nil {
+		return false
+	}
+	domain := strings.ToLower(strings.TrimSuffix(seed, "."))
+	if strings.Count(domain, ".") >= 2 {
+		_, domain, _ = strings.Cut(domain, ".")
+	}
+	for _, srv := range records {
+		name := strings.ToLower(strings.TrimSuffix(srv.Target, "."))
+		if strings.HasSuffix(name, "."+domain) && strings.EqualFold(name, h) && strconv.Itoa(int(srv.Port)) == p {
+			return true
+		}
+	}
+	return false
 }
