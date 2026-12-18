@@ -198,6 +198,10 @@ func (c *call) apply(p gpp.ExecuteParams) (object, string, error) {
 	if c.resolved == nil || !eq(payload, c.payload()) {
 		return nil, "", denied
 	}
+	if p.Tool == updateShared {
+		sharedChanges.Lock()
+		defer sharedChanges.Unlock()
+	}
 	if p.Tool == update || p.Tool == updateShared {
 		c.resolved = object{}
 		if unchanged, err := c.resolve(c, &gpp.ActionPreview{}); err != nil || unchanged || !eq(payload, c.payload()) {

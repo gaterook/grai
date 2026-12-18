@@ -70,6 +70,7 @@ func Drivers() map[string]worker.Driver {
 	return map[string]worker.Driver{
 		"algolia":     algolia.driver(),
 		"meilisearch": meili.driver(),
+		"typesense":   typesense.driver(),
 	}
 }
 func (e engine) driver() worker.Driver {
