@@ -212,13 +212,19 @@ func (r *request) parse(dialect string) error {
 			return denied
 		}
 	case "INSERT", "MERGE", "DELETE", "UPDATE", "TRUNCATE", "ANALYZE", "OPTIMIZE", "VACUUM":
-		if kind == "ANALYZE" && dialect != "trino" || (kind == "OPTIMIZE" || kind == "VACUUM") && dialect != "databricks" {
+		if kind == "ANALYZE" && dialect == "snowflake" || (kind == "OPTIMIZE" || kind == "VACUUM") && dialect != "databricks" {
 			return denied
 		}
 		st.write = true
 		j = t.skip(j, "INTO", "FROM", "TABLE", "OVERWRITE", "ONLY")
+	case "RESTORE", "MSCK", "FSCK", "REPAIR", "REORG", "CONVERT":
+		if dialect != "databricks" {
+			return denied
+		}
+		st.write = true
+		j = t.skip(j, "REPAIR", "TO", "DELTA", "TABLE")
 	case "CREATE", "ALTER", "DROP", "COMMENT", "REFRESH", "UNDROP":
-		if kind == "REFRESH" && dialect != "trino" || kind == "UNDROP" && dialect != "snowflake" {
+		if kind == "REFRESH" && dialect == "snowflake" || kind == "UNDROP" && dialect == "trino" {
 			return denied
 		}
 		st.write = true

@@ -161,7 +161,8 @@ type adapter struct {
 
 func Drivers() map[string]worker.Driver {
 	return map[string]worker.Driver{
-		"trino": driver("trino", openTrino, "list_catalogs", "list_schemas", "list_tables", "describe_table", "query", "execute"),
+		"databricks": driver("databricks", openDatabricks, "list_catalogs", "list_schemas", "list_tables", "describe_table", "query", "execute", "warehouse_action"),
+		"trino":      driver("trino", openTrino, "list_catalogs", "list_schemas", "list_tables", "describe_table", "query", "execute"),
 	}
 }
 func driver(kind string, open func(gpp.ConnectionConfig) (backend, error), ops ...string) worker.Driver {
@@ -190,6 +191,9 @@ func driver(kind string, open func(gpp.ConnectionConfig) (backend, error), ops .
 			return gpp.DescribeConnectionResult{Value: raw(b.describe(p.Object))}, nil
 		},
 		Suggest: func(ctx context.Context, s worker.Session, p gpp.SuggestParams) gpp.Suggestions {
+			if kind == "databricks" && p.Scope != gpp.SuggestScopeService {
+				return localProfiles(s, p.Connection)
+			}
 			b, e := open(p.Connection)
 			if e != nil {
 				return gpp.Suggestions{Notes: []string{message(e)}}
