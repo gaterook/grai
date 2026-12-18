@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -91,6 +92,7 @@ func live(t *testing.T, ver string) {
 	addr := docker("port", id, port+"/tcp")
 	base := "http://" + addr
 	c := fixture(ver, base)
+	d := Drivers()[c.Type]
 	cursors := map[string]json.RawMessage{}
 	tr := &http.Transport{DisableKeepAlives: true}
 	s := worker.Session{Do: tr.RoundTrip, Secret: func(_ context.Context, k string) (string, error) {
@@ -110,7 +112,7 @@ func live(t *testing.T, ver string) {
 			return cursors[k], nil
 		}}
 	for i := 0; i < 180; i++ {
-		v := test(ctx, s, gpp.TestParams{Connection: c})
+		v := d.Test(ctx, s, gpp.TestParams{Connection: c})
 		if v.OK {
 			break
 		}
@@ -124,7 +126,7 @@ func live(t *testing.T, ver string) {
 		t.Helper()
 		p := gpp.ExecuteParams{Tool: tool, Connection: c, Arguments: raw(a)}
 		call := gpp.ToolCall{Tool: p.Tool, Arguments: p.Arguments}
-		cl := classify(gpp.ClassifyParams{Call: call, Connection: c})
+		cl := d.Classify(gpp.ClassifyParams{Call: call, Connection: c})
 		if cl.Kind == gpp.ClassificationDeny {
 			t.Fatalf("%s denied: %v", tool, cl)
 		}
@@ -132,10 +134,10 @@ func live(t *testing.T, ver string) {
 			if cl.Kind != gpp.ClassificationMutation {
 				t.Fatal("mutation classified as read")
 			}
-			if _, e := execute(ctx, s, p); e == nil {
+			if _, e := d.Execute(ctx, s, p); e == nil {
 				t.Fatal("missing approval")
 			}
-			prep, e := prepare(ctx, s, gpp.PrepareParams{Connection: c, Call: call})
+			prep, e := d.Prepare(ctx, s, gpp.PrepareParams{Connection: c, Call: call})
 			if e != nil || prep.Outcome != gpp.PreparedApproval {
 				t.Fatalf("prepare %s: %v %s", tool, e, prep.Message)
 			}
@@ -143,15 +145,30 @@ func live(t *testing.T, ver string) {
 			p.ApprovalID = "fixture"
 			p.ApprovedPayload = prep.Preview.Payload
 		}
-		v, e := execute(ctx, s, p)
+		v, e := d.Execute(ctx, s, p)
 		// 1.8.10 rejects a retention policy in DELETE FROM. Removing the
 		// qualifier would permit a broader deletion than the approved command.
 		if ver == "1" && tool == remove {
 			if e != failure {
 				t.Fatalf("expected a scoped delete refusal on OSS 1.8.10, got %v", e)
 			}
-		} else if e != nil {
-			t.Fatal(tool, e)
+			return v
+		}
+		if e != nil || v.IsError {
+			t.Fatalf("%s: %v %+v", tool, e, v.Content)
+		}
+		if cl.Kind == gpp.ClassificationMutation {
+			var result obj
+			if decode(v.StructuredContent, &result) != nil || result["database"] != a["database"] {
+				t.Fatalf("%s target: %s", tool, v.StructuredContent)
+			}
+			if tool == write {
+				if result["written"] != true || fmt.Sprint(result["points"]) != "3" {
+					t.Fatalf("write: %s", v.StructuredContent)
+				}
+			} else if result["accepted"] != true {
+				t.Fatalf("%s not accepted: %s", tool, v.StructuredContent)
+			}
 		}
 		ran[tool] = true
 		return v
@@ -208,8 +225,13 @@ func live(t *testing.T, ver string) {
 		a["language"] = "influxql"
 		run(query, a)
 	}
-	if len(ran) != 7 && ver != "3" || len(ran) != 6 && ver == "3" {
-		t.Fatal(ran)
+	for _, tool := range d.Tools {
+		if tool == remove && ver != "2" {
+			continue // Scoped deletion succeeds on 2.x. The version 1 route is tested separately.
+		}
+		if !ran[tool] {
+			t.Errorf("missing successful execution for %s", tool)
+		}
 	}
 }
 
@@ -224,26 +246,53 @@ func TestDeleteScope(t *testing.T) {
 	}))
 	defer h.Close()
 	c := fixture("1", h.URL)
+	d := Drivers()[c.Type]
 	a := raw(obj{"database": "test", "retentionPolicy": "autogen", "measurement": "ambient", "start": "2024-01-01T00:00:00Z", "stop": "2024-01-01T01:00:00Z", "tags": obj{"room": "north"}})
 	ctx := t.Context()
 	s := worker.Session{Do: h.Client().Do}
-	prep, e := prepare(ctx, s, gpp.PrepareParams{Connection: c, Call: gpp.ToolCall{Tool: remove, Arguments: a}})
+	prep, e := d.Prepare(ctx, s, gpp.PrepareParams{Connection: c, Call: gpp.ToolCall{Tool: remove, Arguments: a}})
 	if e != nil || prep.Preview == nil {
 		t.Fatal(e)
 	}
 	p := gpp.ExecuteParams{Tool: remove, Connection: c, Arguments: a, Approved: true, ApprovedPayload: prep.Preview.Payload}
-	if _, e := execute(ctx, s, p); e != approval {
+	if _, e := d.Execute(ctx, s, p); e != approval {
 		t.Fatal("human approval required")
 	}
 	p.ApprovalID = "test"
-	if _, e := execute(ctx, s, p); e != nil {
-		t.Fatal(e)
+	if v, e := d.Execute(ctx, s, p); e != nil || v.IsError || !strings.Contains(string(v.StructuredContent), `"accepted":true`) {
+		t.Fatalf("delete: %v %s", e, v.StructuredContent)
 	}
 	p.Connection.Version++
-	if _, e := execute(ctx, s, p); e != approval {
+	if _, e := d.Execute(ctx, s, p); e != approval {
 		t.Fatal("stale approval")
 	}
 	if sent != 1 {
 		t.Fatal(sent)
+	}
+}
+
+func TestWriteResult(t *testing.T) {
+	const lines = "cpu value=1i\ncpu value=2i\nmem value=4i"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.Method != "POST" || r.URL.Path != "/write" || r.URL.Query().Get("db") != "test" || strings.TrimSpace(string(body)) != lines {
+			t.Errorf("unexpected write: %s %s %q %v", r.Method, r.URL, body, err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	c := fixture("1", server.URL)
+	driver := Drivers()[c.Type]
+	session := worker.Session{Do: server.Client().Do}
+	call := gpp.ToolCall{Tool: write, Arguments: raw(obj{"database": "test", "lines": lines})}
+	prep, err := driver.Prepare(t.Context(), session, gpp.PrepareParams{Connection: c, Call: call})
+	if err != nil || prep.Preview == nil {
+		t.Fatal(err, prep.Message)
+	}
+	p := gpp.ExecuteParams{Tool: write, Arguments: call.Arguments, Connection: c, Approved: true, ApprovalID: "fixture", ApprovedPayload: prep.Preview.Payload}
+	v, err := driver.Execute(t.Context(), session, p)
+	var out obj
+	if err != nil || v.IsError || decode(v.StructuredContent, &out) != nil || out["database"] != "test" || out["written"] != true || fmt.Sprint(out["points"]) != "3" || string(raw(out["measurements"])) != `["cpu","mem"]` {
+		t.Fatalf("unexpected write result: %v %s", err, v.StructuredContent)
 	}
 }

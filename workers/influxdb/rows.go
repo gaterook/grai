@@ -270,7 +270,7 @@ func (c client) databases() ([]string, error) {
 	}
 	return slices.DeleteFunc(x.names("iox::database", "name"), func(db string) bool { return !c.allows(db) }), nil
 }
-func (c client) measurements() (gpp.ToolResult, error) {
+func (c client) listMeasurementPage() (gpp.ToolResult, error) {
 	var empty gpp.ToolResult
 	offset := 0
 	if c.args["cursor"] != nil {
@@ -317,7 +317,7 @@ func (c client) readTool() (gpp.ToolResult, error) {
 		}
 		return result(obj{"databases": dbs}), nil
 	case listMeasurements:
-		return c.measurements()
+		return c.listMeasurementPage()
 	case describeMeasurement:
 		c.budget = 4 << 20
 		fields, e := c.run("influxql", c.db, "SHOW FIELD KEYS FROM "+quote(c.measurement), nil, 10000)
