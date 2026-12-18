@@ -125,6 +125,9 @@ func transport(ctx context.Context, c gpp.ConnectionConfig, g gpp.EgressGrant, s
 		if configErr != nil || r == nil || r.URL == nil || r.URL.User != nil || r.Host != "" && r.Host != r.URL.Host || r.URL.Scheme != "http" && r.URL.Scheme != "https" {
 			return nil, forbidden
 		}
+		if c.Type == "firebase-rtdb" && (config.SSHTunnel.Host != "" || ca != "") {
+			return nil, forbidden
+		}
 		if c.Type == "pinecone" && (r.URL.Scheme != "https" || config.SSHTunnel.Host != "" || ca != "") {
 			return nil, forbidden
 		}

@@ -918,6 +918,21 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec) (*HostProces
 	cmd.Dir = dataDir
 	// Minimal cleared environment (preserving required Windows system vars so JVM/Winsock work).
 	cmd.Env = minimalHostEnv(tmpDir, sandboxKind)
+	if spec.Native && spec.ID == "go-firebase-rtdb" {
+		// Pass only the ADC filename to the verified Firebase worker. Do not
+		// forward the parent environment or any credential contents.
+		name := os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")
+		if name == "" {
+			if runtime.GOOS == "windows" && os.Getenv("APPDATA") != "" {
+				name = filepath.Join(os.Getenv("APPDATA"), "gcloud", "application_default_credentials.json")
+			} else if home, err := os.UserHomeDir(); err == nil {
+				name = filepath.Join(home, ".config", "gcloud", "application_default_credentials.json")
+			}
+		}
+		if filepath.IsAbs(name) {
+			cmd.Env = append(cmd.Env, "GOOGLE_APPLICATION_CREDENTIALS="+name)
+		}
+	}
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -2085,6 +2087,29 @@ func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 		}
 	}
 
+	if connCfg.Type == "firebase-rtdb" {
+		var cfg struct {
+			DatabaseURL string
+			Advanced    struct{ Emulator string }
+		}
+		if json.Unmarshal(connCfg.Config, &cfg) == nil {
+			if em := cfg.Advanced.Emulator; em != "" {
+				if u, err := url.Parse(em); err == nil && connCfg.Env == gpp.EnvDev {
+					switch u.Hostname() {
+					case "localhost", "127.0.0.1", "::1":
+						port, _ := strconv.Atoi(u.Port())
+						addHost(u.Hostname())
+						addTCP(u.Hostname(), port)
+					}
+				}
+			} else if db, err := url.Parse(cfg.DatabaseURL); err == nil && db.Scheme == "https" {
+				for _, h := range []string{db.Hostname(), "oauth2.googleapis.com", "iamcredentials.googleapis.com", "firebasedatabase.googleapis.com"} {
+					addHost(h)
+					addTCP(h, 443)
+				}
+			}
+		}
+	}
 	if connCfg.Type == "pinecone" {
 		addHost("api.pinecone.io")
 		addTCP("api.pinecone.io", 443)
@@ -2100,6 +2125,13 @@ func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 	if connCfg.Env == gpp.EnvProd {
 		// On prod, only allow explicit loopback/RFC1918 if targeted; still deny link-local/IMDS in host.
 		allowPrivate = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}
+	}
+	if connCfg.Type == "firebase-rtdb" {
+		if adv, _ := m["advanced"].(map[string]any); adv == nil || adv["emulator"] == nil || adv["emulator"] == "" {
+			allowPrivate = nil
+		} else {
+			allowPrivate = []string{"127.0.0.0/8", "::1/128"}
+		}
 	}
 	return gpp.EgressGrant{
 		Hosts:        hosts,
