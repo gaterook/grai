@@ -69,6 +69,7 @@ func Drivers() map[string]worker.Driver {
 		"qdrant":   qdrant.driver(),
 		"pinecone": pinecone.driver(),
 		"milvus":   milvus.driver(),
+		"weaviate": weaviate.driver(),
 	}
 }
 func (s store) driver() worker.Driver {
@@ -433,6 +434,9 @@ func fit(limits gpp.Limits, out object, key string, items rows) int {
 func (c *call) sameID(got, want any) bool {
 	if got == want {
 		return true
+	}
+	if c.name == "Weaviate" {
+		return strings.EqualFold(str(got), str(want))
 	}
 	if c.name == "Milvus" {
 		return fmt.Sprint(got) == fmt.Sprint(want)

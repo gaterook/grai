@@ -186,11 +186,15 @@ func (c *call) buildPreview(live bool) (gpp.ActionPreview, string, error) {
 		a.Impact = append(a.Impact, field("Deletes", "The "+c.noun+" "+c.target+" with every record it holds"))
 		a.Warnings = append(a.Warnings, "Every record of "+c.target+" is deleted with it. This cannot be undone.")
 	case "deleteWhere":
+		if c.name == "Weaviate" {
+			a.Warnings = append(a.Warnings, "Weaviate deletes at most 10,000 matching objects per request. More may remain.")
+		}
 		matched := "Not counted"
 		if live {
 			matched, err = c.matching(c)
 			if err != nil {
-				if errors.Is(err, httpFailure{400}) || errors.Is(err, httpFailure{422}) {
+				var invalid refused
+				if errors.As(err, &invalid) || errors.Is(err, httpFailure{400}) || errors.Is(err, httpFailure{422}) {
 					return a, "", err
 				}
 				matched = "Not counted. " + err.Error()
