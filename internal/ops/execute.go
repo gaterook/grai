@@ -2009,7 +2009,7 @@ func localDBWriteDirs(connCfg gpp.ConnectionConfig, graiHome string) []string {
 
 func (e *Engine) callServices(callTaint *taintWithFingerprints, callerScope string, configJSON json.RawMessage) *gpp.CallServices {
 	return &gpp.CallServices{
-		AcquireQuota: func(_ string, _ int) bool { return true },
+		AcquireQuota: e.quotas.acquire,
 		MaskPreview: func(tree json.RawMessage) (json.RawMessage, error) {
 			masked, _, err := e.masker.TreeJSON(tree, callTaint.taint, mask.SecretsOnly)
 			return masked, err

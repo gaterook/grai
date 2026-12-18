@@ -61,6 +61,7 @@ type Config struct {
 
 // Engine is the single typed control-plane & execution engine behind MCP, CLI, and Web UI.
 type Engine struct {
+	quotas    serviceQuotas
 	homeDir   string
 	vault     *vault.Vault
 	store     *store.Store
