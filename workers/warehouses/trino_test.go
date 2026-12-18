@@ -90,6 +90,18 @@ func TestTrinoProtocol(t *testing.T) {
 			page["data"] = [][]string{{"tpch"}, {"blocked"}}
 		case strings.HasPrefix(sql, "SHOW SCHEMAS"):
 			page["data"] = [][]string{{"tiny"}}
+		case strings.HasPrefix(sql, "SELECT table_name, table_type"):
+			if !strings.Contains(sql, `FROM "tpch".information_schema.tables WHERE table_schema = 'tiny' AND table_name LIKE 'nat%'`) {
+				t.Error("incorrect table location or filter", sql)
+			}
+			page["data"] = [][]string{{"nation", "BASE TABLE"}, {"nation_summary", "VIEW"}}
+		case sql == `DESCRIBE "tpch"."tiny"."nation"`:
+			page["data"] = [][]string{{"nationkey", "bigint", "", "Primary key"}, {"name", "varchar(25)", "", ""}}
+		case strings.HasPrefix(sql, "SELECT comment FROM system.metadata.table_comments"):
+			if !strings.Contains(sql, "catalog_name = 'tpch' AND schema_name = 'tiny' AND table_name = 'nation'") {
+				t.Error(sql)
+			}
+			page["data"] = [][]string{{"Nation list"}}
 		case strings.HasPrefix(sql, "SELECT state"):
 			page["data"] = [][]string{{"RUNNING"}}
 		case strings.HasPrefix(sql, "CALL system.runtime.kill_query"):
@@ -115,6 +127,16 @@ func TestTrinoProtocol(t *testing.T) {
 	}
 	if n := len(array(f.json("list_catalogs", nil)["catalogs"])); n != 1 {
 		t.Fatal(n)
+	}
+	if schemas := f.json("list_schemas", nil); schemas["catalog"] != "tpch" || len(array(schemas["schemas"])) != 1 || array(schemas["schemas"])[0] != "tiny" {
+		t.Fatal(schemas)
+	}
+	if tables := array(f.json("list_tables", obj{"like": "nat%"})["tables"]); len(tables) != 2 || object(tables[0])["kind"] != "table" || object(tables[1])["kind"] != "view" {
+		t.Fatal(tables)
+	}
+	table := f.json("describe_table", obj{"table": "nation"})
+	if cols := array(table["columns"]); table["table"] != "tpch.tiny.nation" || table["comment"] != "Nation list" || len(cols) != 2 || object(cols[0])["comment"] != "Primary key" || object(cols[1])["type"] != "varchar(25)" {
+		t.Fatal(table)
 	}
 	res := f.run("query", obj{"sql": "SELECT 1", "limit": 1})
 	if !res.Truncated || len(res.Table.Rows) != 1 || !stopped.Load() {
