@@ -3,6 +3,7 @@ package google
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"os"
@@ -140,4 +141,134 @@ func TestSpannerStreamAndRollback(t *testing.T) {
 	}
 	f.c.Env = gpp.EnvProd
 	f.reject("query", obj{"sql": "SELECT 1"})
+}
+
+// No emulator is required. The session's HTTP transport checks the production
+// REST routes and the transaction boundaries on every successful operation.
+func TestSpannerREST(t *testing.T) {
+	const db = "projects/sample-project/instances/grai-instance/databases/grai"
+	const session = db + "/sessions/local"
+	const ts = "2026-02-01T12:00:00Z"
+	const ddl = "CREATE TABLE notes (id INT64 NOT NULL, body STRING(100)) PRIMARY KEY (id)"
+	const insert = "INSERT INTO notes (id,body) VALUES (@id,'one')"
+	const read = "SELECT id FROM notes"
+	settings := obj{"project": "sample-project", "instance": "grai-instance", "database": "grai", "advanced": obj{"databaseRole": "app"}}
+	metadata := obj{"rowType": obj{"fields": []obj{{"name": "id", "type": obj{"code": "INT64"}}}}, "transaction": obj{"readTimestamp": ts}}
+	stats := obj{"queryStats": obj{"rows_scanned": "2"}, "queryPlan": obj{"planNodes": []obj{{"displayName": "Table Scan", "metadata": obj{"scan_type": "TableScan", "scan_target": "notes", "full_scan": "true"}}}}}
+	sessions, deleted, begun, commits, ddlOps := 0, 0, 0, 0, 0
+	f := setup(t, "spanner", settings, func(r *http.Request) *http.Response {
+		if r.URL.Host != "spanner.googleapis.com" || !strings.HasPrefix(r.URL.Path, "/v1/"+db+"/") {
+			t.Fatal(r.URL)
+		}
+		var body obj
+		if r.Method == "POST" || r.Method == "PATCH" {
+			if e := json.NewDecoder(r.Body).Decode(&body); e != nil {
+				t.Fatal(e)
+			}
+		}
+		switch r.Method + " " + strings.TrimPrefix(r.URL.Path, "/v1/") {
+		case "POST " + db + "/sessions":
+			if text(body, "session", "creatorRole") != "app" || sessions != deleted {
+				t.Fatal("incorrect role or previous session not closed", body)
+			}
+			sessions++
+			return response(200, obj{"name": session})
+		case "DELETE " + session:
+			deleted++
+			return response(200, obj{})
+		case "PATCH " + db + "/ddl":
+			ddlOps++
+			if statements := array(body["statements"]); len(statements) != 1 || statements[0] != ddl || !strings.HasPrefix(str(body["operationId"]), "grai_") {
+				t.Fatal(body)
+			}
+			return response(200, obj{"done": true, "name": db + "/operations/" + str(body["operationId"])})
+		case "GET " + db + "/ddl":
+			return response(200, obj{"statements": []string{ddl, "CREATE TABLE hidden (k INT64) PRIMARY KEY (k)"}})
+		case "POST " + session + ":beginTransaction":
+			if at(body, "options", "readWrite") == nil || begun != commits {
+				t.Fatal(body)
+			}
+			begun++
+			return response(200, obj{"id": "tx"})
+		case "POST " + session + ":executeBatchDml":
+			statements := array(body["statements"])
+			if text(body, "transaction", "id") != "tx" || body["seqno"] != "1" || len(statements) != 2 || text(statements[1], "params", "id") != "7" {
+				t.Fatal(body)
+			}
+			return response(200, obj{"status": obj{}, "resultSets": []obj{{"stats": obj{"rowCountExact": "1"}}, {"stats": obj{"rowCountExact": "2"}}}})
+		case "POST " + session + ":commit":
+			if body["transactionId"] != "tx" || body["returnCommitStats"] != true || begun != commits+1 {
+				t.Fatal(body)
+			}
+			commits++
+			return response(200, obj{"commitTimestamp": ts, "commitStats": obj{"mutationCount": "3"}})
+		case "POST " + session + ":executeStreamingSql":
+			if body["sql"] != read || body["queryMode"] != "PROFILE" || at(body, "transaction", "singleUse", "readOnly", "strong") != true {
+				t.Fatal(body)
+			}
+			return response(200, []obj{{"metadata": metadata, "values": []string{"1", "2"}}, {"stats": stats}})
+		case "POST " + session + ":executeSql":
+			sql := str(body["sql"])
+			rows := func(data ...[]any) *http.Response { return response(200, obj{"rows": data}) }
+			if sql == insert {
+				if text(body, "transaction", "id") != "tx" || text(body, "params", "id") != "7" || text(body, "paramTypes", "id", "code") != "INT64" || body["seqno"] != "1" {
+					t.Fatal(body)
+				}
+				return response(200, obj{"stats": obj{"rowCountExact": "1"}})
+			}
+			if at(body, "transaction", "singleUse", "readOnly", "strong") != true {
+				t.Fatal(body)
+			}
+			switch {
+			case sql == spDialect:
+				return rows([]any{"GOOGLE_STANDARD_SQL"})
+			case strings.HasPrefix(sql, "SELECT TABLE_SCHEMA, TABLE_NAME"):
+				return rows([]any{"", "notes", "BASE TABLE", nil}, []any{"", "recent", "VIEW", nil})
+			case sql == read && body["queryMode"] == "PLAN":
+				return response(200, obj{"metadata": metadata, "stats": stats})
+			case text(body, "params", "name") != "notes" || at(body, "params", "schema") != "":
+				t.Fatal("table name or schema not bound", body)
+			case strings.HasPrefix(sql, "SELECT TABLE_TYPE, PARENT_TABLE_NAME"):
+				return rows([]any{"BASE TABLE", nil, nil})
+			case strings.HasPrefix(sql, "SELECT COLUMN_NAME, SPANNER_TYPE"):
+				return rows([]any{"id", "INT64", "NO", nil, nil}, []any{"body", "STRING(100)", "YES", nil, nil})
+			case strings.HasPrefix(sql, "SELECT i.INDEX_NAME"):
+				return rows([]any{"PRIMARY_KEY", "PRIMARY_KEY", true, false, "id", "1", "ASC"}, []any{"by_body", "INDEX", false, false, "body", "1", "DESC"})
+			}
+		}
+		t.Fatal("unexpected Spanner request", r.URL, body)
+		return nil
+	})
+	if v := f.json("list_tables", nil); len(array(v["tables"])) != 2 || text(array(v["tables"])[1], "kind") != "view" || v["dialect"] != "GoogleSQL" {
+		t.Fatal(v)
+	}
+	table := f.json("describe_table", obj{"table": "notes"})
+	if cols := array(table["columns"]); len(cols) != 2 || at(cols[1], "nullable") != true || string(raw(table["primaryKey"])) != `["id"]` || len(array(table["ddl"])) != 1 || len(array(table["indexes"])) != 1 {
+		t.Fatal(table)
+	}
+	for _, mode := range []string{"plan", "profile"} {
+		plan := f.json("explain", obj{"sql": read, "mode": mode})
+		if scans := array(plan["scans"]); len(scans) != 1 || text(scans[0], "target") != "notes" || at(scans[0], "fullScan") != true || plan["mode"] != mode {
+			t.Fatal(plan)
+		}
+		if mode == "profile" && (plan["rowsReturned"] != float64(2) || plan["readTimestamp"] != ts || at(plan, "stats", "rows_scanned") != "2") {
+			t.Fatal(plan)
+		}
+	}
+	f.reject("execute", obj{"sql": ddl})
+	if v := f.json("execute", obj{"sql": ddl}); v["applied"] != true || ddlOps != 1 {
+		t.Fatal(v)
+	}
+	params := []obj{{"name": "id", "type": "INT64", "value": 7}}
+	if v := f.json("execute", obj{"sql": insert, "parameters": params}); v["committed"] != true || v["rowsAffected"] != float64(1) || v["mutations"] != float64(3) {
+		t.Fatal(v)
+	}
+	batch := obj{"statements": []obj{{"sql": "INSERT INTO notes (id,body) VALUES (2,'two')"}, {"sql": "UPDATE notes SET body='updated' WHERE id=@id", "parameters": params}}}
+	f.reject("batch_dml", batch)
+	if v := f.json("batch_dml", batch); v["committed"] != true || v["commitTimestamp"] != ts || string(raw(v["rowsAffected"])) != "[1,2]" {
+		t.Fatal(v)
+	}
+	if sessions != 6 || deleted != sessions || begun != 2 || commits != begun {
+		t.Fatal(sessions, deleted, begun, commits)
+	}
 }
