@@ -114,7 +114,7 @@ func (r *request) send(ctx context.Context, method, endpoint, body string, heade
 	}
 	defer resp.Body.Close()
 	status := resp.StatusCode
-	if status < 200 || status >= 300 {
+	if (status < 200 || status >= 300) && status != http.StatusUnprocessableEntity {
 		return nil, status, worker.PublicError(fmt.Sprintf("Warehouse request failed (HTTP %d).", status))
 	}
 	const cap = 32 << 20
@@ -128,6 +128,9 @@ func (r *request) send(ctx context.Context, method, endpoint, body string, heade
 	var data obj
 	if decode(b, &data) != nil || data == nil {
 		return nil, status, malformed
+	}
+	if status == http.StatusUnprocessableEntity {
+		return data, status, worker.PublicError("The service rejected the statement (HTTP 422).")
 	}
 	return data, status, nil
 }
@@ -204,6 +207,9 @@ func driver(kind string, open func(gpp.ConnectionConfig) (backend, error), ops .
 			return gpp.DescribeConnectionResult{Value: raw(b.describe(p.Object))}, nil
 		},
 		Suggest: func(ctx context.Context, s worker.Session, p gpp.SuggestParams) gpp.Suggestions {
+			if kind == "snowflake" && p.Scope != gpp.SuggestScopeService {
+				return localSnow(s, p.Connection)
+			}
 			if kind == "databricks" && p.Scope != gpp.SuggestScopeService {
 				return localProfiles(s, p.Connection)
 			}
