@@ -150,14 +150,36 @@ func TestServer(t *testing.T) {
 		if err != nil || out.IsError || !json.Valid(out.StructuredContent) {
 			t.Fatalf("%s: %v %+v", tool, err, out)
 		}
+		switch tool {
+		case execute, cancel:
+			if !strings.Contains(string(out.StructuredContent), `"accepted":true`) {
+				t.Fatalf("%s: %s", tool, out.StructuredContent)
+			}
+		case listDB, listTables:
+			want := "default"
+			if tool == listTables {
+				want = "events"
+			}
+			if out.Table == nil || len(out.Table.Rows) != 1 || out.Table.Rows[0].([]any)[0] != want {
+				t.Fatalf("%s: %+v", tool, out.Table)
+			}
+		case describe:
+			if !strings.Contains(string(out.StructuredContent), `"primaryKey":"id"`) || !strings.Contains(string(out.StructuredContent), `"name":"msg"`) {
+				t.Fatal(string(out.StructuredContent))
+			}
+		case explain:
+			if out.Table == nil || !strings.Contains(fmt.Sprint(out.Table.Rows), "MergeTree") {
+				t.Fatalf("unexpected query plan: %+v", out.Table)
+			}
+		}
 		seen[tool] = true
 		return out
 	}
 	check(listDB, obj{})
 	check(listTables, obj{"like": "ev%"})
 	check(describe, obj{"table": "events"})
-	check(explain, obj{"sql": "SELECT * FROM events"})
 	check(execute, obj{"operation": "insert", "table": "events", "rows": []any{obj{"id": 1, "msg": "first"}, obj{"id": 2, "msg": "second"}}})
+	check(explain, obj{"sql": "SELECT * FROM events"})
 	if got := check(query, obj{"sql": "SELECT * FROM events ORDER BY id", "limit": 1}); !got.Truncated || !strings.Contains(string(got.StructuredContent), "first") {
 		t.Fatal(string(got.StructuredContent))
 	}
