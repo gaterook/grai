@@ -4,7 +4,9 @@
 package workertest
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"testing"
@@ -23,7 +25,7 @@ func Track(drivers map[string]worker.Driver) map[string]worker.Driver {
 		execute := driver.Execute
 		driver.Execute = func(ctx context.Context, s worker.Session, p gpp.ExecuteParams) (gpp.ToolResult, error) {
 			r, err := execute(ctx, s, p)
-			if err == nil && !r.IsError && slices.Contains(driver.Tools, p.Tool) && (len(r.Content) > 0 || r.Table != nil || len(r.StructuredContent) > 0) {
+			if err == nil && successful(r) && slices.Contains(driver.Tools, p.Tool) {
 				fmt.Printf("GRAI_EXEC_OK %s %s\n", kind, p.Tool)
 			}
 			return r, err
@@ -31,4 +33,14 @@ func Track(drivers map[string]worker.Driver) map[string]worker.Driver {
 		drivers[kind] = driver
 	}
 	return drivers
+}
+
+func successful(r gpp.ToolResult) bool {
+	if r.IsError {
+		return false
+	}
+	if len(r.StructuredContent) > 0 {
+		return json.Valid(r.StructuredContent) && !bytes.Equal(bytes.TrimSpace(r.StructuredContent), []byte("null"))
+	}
+	return len(r.Content) > 0 || r.Table != nil
 }
