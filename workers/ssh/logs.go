@@ -69,7 +69,7 @@ type logDriver struct {
 func Drivers() map[string]worker.Driver {
 	d := new(logDriver)
 	rand.Read(d.key[:])
-	return map[string]worker.Driver{"ssh-logs": {Masked: true, Tools: []string{logList, logRead, logSearch}, Classify: d.classify, Preview: logPreview, Test: logTest, Health: logHealth, Suggest: logSuggest, BrowseFiles: browse, Execute: d.execute}}
+	return map[string]worker.Driver{"ssh": newShell(), "ssh-logs": {Masked: true, Tools: []string{logList, logRead, logSearch}, Classify: d.classify, Preview: logPreview, Test: logTest, Health: logHealth, Suggest: logSuggest, BrowseFiles: browse, Execute: d.execute}}
 }
 
 type logQuery struct {
@@ -314,6 +314,9 @@ func browse(ctx context.Context, s worker.Session, p gpp.BrowseFilesParams) gpp.
 	return inspect(ctx, s, p.Connection, folder, false)
 }
 func logSuggest(ctx context.Context, s worker.Session, p gpp.SuggestParams) gpp.Suggestions {
+	if p.Scope == gpp.SuggestScopeLocal {
+		return localSuggest(ctx, s, p)
+	}
 	if p.Scope != gpp.SuggestScopeService {
 		return gpp.Suggestions{}
 	}

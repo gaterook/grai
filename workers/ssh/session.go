@@ -235,7 +235,7 @@ type policy struct {
 	AllowedCredentialMethods                        []string
 	MaxConcurrentCalls                              int
 	AllowExec                                       *bool
-	RunbookApproval                                 string
+	RunbookApproval                                 bool
 	CommandTimeoutSeconds, MaxOutputKB, MaxStderrKB int
 }
 type limits struct {
@@ -260,7 +260,7 @@ func (l *limits) check(p gpp.ClassifyParams, c config) (policy, error) {
 		if v.AllowedCredentialMethods != nil {
 			return slices.Contains(v.AllowedCredentialMethods, method)
 		}
-		return !prod || method != "password"
+		return p.Connection.Type != "ssh-logs" || !prod || method != "password"
 	}
 	if !allowed(c.Credentials.Method) || c.Jump != nil && c.Jump.Credentials.Method != "" && c.Jump.Credentials.Method != "inherit" && !allowed(c.Jump.Credentials.Method) {
 		return v, denied
