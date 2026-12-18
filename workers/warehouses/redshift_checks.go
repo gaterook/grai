@@ -234,10 +234,7 @@ func awsSuggestions(r *request, scope gpp.SuggestScope) gpp.Suggestions {
 	var m obj
 	_ = decode(r.cfg.Config, &m)
 	if scope != gpp.SuggestScopeService {
-		w := awsWarehouse{}
-		w.Spec.Profile = get(object(m["credentials"]), "profile")
-		out, _ := w.setup(r, scope)
-		return out
+		return awsauth.Local(r.session.UserHome, object(m["credentials"]), "/region", false)
 	}
 	if r.cfg.Type == "redshift" {
 		b, e := openRedshift(r.cfg)

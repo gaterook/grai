@@ -86,34 +86,24 @@ func searchPolicy(write bool) string {
 	}
 	return string(raw(obj{"Version": "2012-10-17", "Statement": []obj{{"Effect": "Allow", "Action": actions, "Resource": "*"}}}))
 }
-func suggestProfiles(ctx context.Context, s worker.Session, out *gpp.Suggestions, key, selected string) string {
-	names, region, process := awsauth.Profiles(ctx, s.UserHome, selected)
-	if len(names) > 0 {
-		f := gpp.SuggestedField{Source: "~/.aws", Complete: true}
-		for _, n := range names {
-			f.Options = append(f.Options, gpp.SuggestedOption{Value: n})
-		}
-		out.Fields[key] = f
-	}
-	if process {
-		out.Notes = append(out.Notes, "The selected AWS profile runs its local credential_process when connecting.")
-	}
-	return region
-}
 func suggestDomain(ctx context.Context, s worker.Session, out *gpp.Suggestions, auth obj, host string) {
 	m := awsDomain.FindStringSubmatch(strings.ToLower(host))
 	if m == nil && field(auth, "mode") != "awsSigV4" {
 		return
 	}
-	region := suggestProfiles(ctx, s, out, "/auth/awsCredentials/profile", field(object(auth["awsCredentials"]), "profile"))
-	source := "~/.aws/config"
+	local := awsauth.Local(s.UserHome, object(auth["awsCredentials"]), "/auth/awsRegion", true)
+	for k, v := range local.Fields {
+		out.Fields[k] = v
+	}
+	out.Notes = append(out.Notes, local.Notes...)
 	if m != nil {
-		region, source = m[1], "the URL"
+		source := "the URL"
+		f := out.Fields["/auth/awsRegion"]
+		f.Value = m[1]
+		f.Source = source
+		out.Fields["/auth/awsRegion"] = f
 		out.Fields["/auth/mode"] = offer("awsSigV4", source)
 		out.Fields["/auth/awsService"] = offer(m[2], source)
 		out.Notes = append(out.Notes, "Sign requests to this Amazon OpenSearch endpoint with AWS credentials.")
-	}
-	if region != "" {
-		out.Fields["/auth/awsRegion"] = offer(region, source)
 	}
 }

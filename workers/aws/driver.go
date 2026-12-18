@@ -304,19 +304,10 @@ func (p provider) driver() worker.Driver {
 		Suggest: func(ctx context.Context, s worker.Session, x gpp.SuggestParams) gpp.Suggestions {
 			r, b, e := p.request(ctx, s, x.Connection, x.Limits)
 			creds := object(r.config["credentials"])
-			profiles, region, process := awsauth.Profiles(ctx, s.UserHome, get(creds, "profile"))
 			if x.Scope != gpp.SuggestScopeService {
-				fields := map[string]gpp.SuggestedField{}
-				if len(profiles) > 0 {
-					fields["/credentials/profile"] = options(profiles, "~/.aws")
-				}
-				if region != "" {
-					f := options([]string{region}, "~/.aws/config")
-					f.Value = region
-					fields["/region"] = f
-				}
-				return gpp.Suggestions{Fields: fields}
+				return awsauth.Local(s.UserHome, creds, "/region", false)
 			}
+			_, _, process := awsauth.Profiles(ctx, s.UserHome, get(creds, "profile"))
 			if e != nil {
 				return gpp.Suggestions{Notes: []string{message(e)}}
 			}

@@ -4,18 +4,15 @@
 package awsauth
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 
@@ -79,43 +76,6 @@ func load(ctx context.Context, home, name string) (config.SharedConfig, error) {
 		return config.SharedConfig{}, worker.PublicError("Use a profile with local keys. Set the role on the connection to apply its session policy.")
 	}
 	return v, nil
-}
-
-// Profiles reads only the section names for local suggestions. It never
-// retrieves credentials or invokes a credential process.
-func Profiles(ctx context.Context, home, selected string) ([]string, string, bool) {
-	if !filepath.IsAbs(home) {
-		return nil, "", false
-	}
-	var names []string
-	for _, name := range []string{"config", "credentials"} {
-		f, e := os.Open(filepath.Join(home, ".aws", name))
-		if e != nil {
-			continue
-		}
-		scanner := bufio.NewScanner(io.LimitReader(f, 2<<20))
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if len(line) < 3 || line[0] != '[' || !strings.HasSuffix(line, "]") {
-				continue
-			}
-			profile := strings.TrimSpace(line[1 : len(line)-1])
-			if name == "config" && profile != "default" {
-				var ok bool
-				profile, ok = strings.CutPrefix(profile, "profile ")
-				if !ok {
-					continue
-				}
-			}
-			if len(profile) > 0 && len(profile) <= 256 && !strings.ContainsAny(profile, "\t\r\n") {
-				names = append(names, profile)
-			}
-		}
-		f.Close()
-	}
-	slices.Sort(names)
-	p, _ := load(ctx, home, selected)
-	return slices.Compact(names), p.Region, p.CredentialProcess != ""
 }
 
 func (v Spec) base(ctx context.Context, s worker.Session) (aws.Credentials, error) {

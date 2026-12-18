@@ -178,25 +178,12 @@ func suggest(ctx context.Context, s worker.Session, x gpp.SuggestParams) gpp.Sug
 		return gpp.Suggestions{}
 	}
 	creds := object(cfg["credentials"])
-	names, region, process := awsauth.Profiles(ctx, s.UserHome, get(creds, "profile"))
+	if x.Scope != gpp.SuggestScopeService {
+		return awsauth.Local(s.UserHome, creds, "/regions", false)
+	}
+	_, _, process := awsauth.Profiles(ctx, s.UserHome, get(creds, "profile"))
 	fields := map[string]gpp.SuggestedField{}
 	out := gpp.Suggestions{Fields: fields}
-	options := func(key, source, value string, values []string) {
-		f := gpp.SuggestedField{Source: source, Value: value, Complete: true}
-		for _, v := range values {
-			f.Options = append(f.Options, gpp.SuggestedOption{Value: v})
-		}
-		fields[key] = f
-	}
-	if x.Scope != gpp.SuggestScopeService {
-		if get(creds, "source") == "profile" {
-			options("/credentials/profile", "~/.aws", "", names)
-		}
-		if regionRE.MatchString(region) {
-			options("/regions", "~/.aws", region, []string{region})
-		}
-		return out
-	}
 	if process && get(creds, "source") == "profile" {
 		out.Notes = []string{"Use Test connection to sign in with a credential process."}
 		return out
@@ -211,12 +198,13 @@ func suggest(ctx context.Context, s worker.Session, x gpp.SuggestParams) gpp.Sug
 		out.Notes = []string{message(e)}
 		return out
 	}
-	_, account, e := r.Identity(ctx, s, r.readPolicy())
+	arn, account, e := r.Identity(ctx, s, r.readPolicy())
 	if e != nil {
 		out.Notes = []string{message(e)}
 		return out
 	}
-	options("/accountId", "the account", account, []string{account})
+	fields["/accountId"] = gpp.SuggestedField{Source: "the credentials", Value: account, Options: []gpp.SuggestedOption{{Value: account, Detail: arn}}, Complete: true}
+	out.Notes = []string{"Signed in as " + arn + "."}
 	r.account = account
 	for _, svc := range []string{"iam", "ec2"} {
 		op := map[string]string{"iam": "ListAccountAliases", "ec2": "DescribeRegions"}[svc]
@@ -231,7 +219,7 @@ func suggest(ctx context.Context, s worker.Session, x gpp.SuggestParams) gpp.Sug
 		if svc == "iam" {
 			for _, alias := range texts(data["AccountAliases"]) {
 				if alias != "" && len(alias) <= 63 {
-					options("/accountAlias", "the account", alias, []string{alias})
+					fields["/accountAlias"] = gpp.SuggestedField{Source: "the account", Value: alias, Options: []gpp.SuggestedOption{{Value: alias}}, Complete: true}
 					break
 				}
 			}
@@ -242,9 +230,8 @@ func suggest(ctx context.Context, s worker.Session, x gpp.SuggestParams) gpp.Sug
 					regions = append(regions, name)
 				}
 			}
-			slices.Sort(regions)
 			if len(regions) > 0 {
-				options("/regions", "the account", "", slices.Compact(regions))
+				fields["/regions"] = gpp.SuggestedField{Source: "the account", Options: awsauth.RegionOptions(regions, r.region), Complete: true}
 			}
 		}
 	}

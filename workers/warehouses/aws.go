@@ -39,23 +39,18 @@ func (c *awsWarehouse) rpc(r *request, op, policy string, body obj, write bool) 
 }
 func (c *awsWarehouse) setup(r *request, scope gpp.SuggestScope) (gpp.Suggestions, bool) {
 	out := gpp.Suggestions{Fields: map[string]gpp.SuggestedField{}}
-	profiles, region, process := awsauth.Profiles(r.ctx, r.session.UserHome, c.Spec.Profile)
-	if scope == gpp.SuggestScopeService {
-		if c.Spec.Source == "profile" && process {
+	if scope != gpp.SuggestScopeService {
+		var config obj
+		_ = decode(r.cfg.Config, &config)
+		return awsauth.Local(r.session.UserHome, object(config["credentials"]), "/region", false), false
+	}
+	if c.Spec.Source == "profile" {
+		if _, _, process := awsauth.Profiles(r.ctx, r.session.UserHome, c.Spec.Profile); process {
 			out.Notes = []string{"This AWS profile runs a credential process. Run Test connection to check it."}
 			return out, false
 		}
-		return out, true
 	}
-	if len(profiles) > 0 {
-		out.Fields["/credentials/profile"] = options(profiles, "~/.aws")
-	}
-	if region != "" {
-		f := options([]string{region}, "~/.aws/config")
-		f.Value = region
-		out.Fields["/region"] = f
-	}
-	return out, false
+	return out, true
 }
 func (c *awsWarehouse) arn(service, path string) string {
 	return "arn:" + c.partition + ":" + service + ":" + c.region + ":*:" + path

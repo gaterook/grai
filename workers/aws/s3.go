@@ -35,7 +35,7 @@ func init() {
 			if x.Scope != gpp.SuggestScopeService && get(m, "endpoint") != "" {
 				return s3Provider(get(m, "endpoint"))
 			}
-			if x.Scope == gpp.SuggestScopeService && get(m, "region") == "" && get(m, "endpoint") == "" {
+			if m != nil && x.Scope == gpp.SuggestScopeService && get(m, "region") == "" && get(m, "endpoint") == "" {
 				m["region"] = "us-east-1"
 				x.Connection.Config = raw(m)
 			}

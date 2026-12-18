@@ -248,11 +248,7 @@ func suggestWatch(ctx context.Context, s worker.Session, x gpp.SuggestParams) gp
 	m := object(decode(cfg.Config))
 	profile := field(object(m["credentials"]), "profile")
 	if x.Scope != gpp.SuggestScopeService {
-		region := suggestProfiles(ctx, s, &out, "/credentials/profile", profile)
-		if region != "" {
-			out.Fields["/region"] = offer(region, "~/.aws/config")
-		}
-		return out
+		return awsauth.Local(s.UserHome, object(m["credentials"]), "/region", true)
 	}
 	if m == nil {
 		return out
