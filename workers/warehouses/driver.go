@@ -65,15 +65,15 @@ func options(values []string, source string) gpp.SuggestedField {
 }
 
 type request struct {
-	ctx     context.Context
-	session worker.Session
-	cfg     gpp.ConnectionConfig
-	limits  gpp.Limits
-	op      string
-	args    obj
-	sql     statement
-	jobs    *history
-	owner   string
+	ctx               context.Context
+	session           worker.Session
+	cfg               gpp.ConnectionConfig
+	limits            gpp.Limits
+	op                string
+	args              obj
+	sql               statement
+	jobs              *history
+	owner, approvalID string
 }
 
 func (r *request) limit(def, cap int) int {
@@ -159,11 +159,24 @@ type adapter struct {
 	jobs  history
 }
 
+// Each provider registers a factory so independent hosts never share job history.
+var factories = map[string]func() worker.Driver{}
+
+func addDriver(kind string, open func(gpp.ConnectionConfig) (backend, error), ops ...string) {
+	if factories[kind] != nil {
+		panic("duplicate warehouse driver")
+	}
+	factories[kind] = func() worker.Driver { return driver(kind, open, ops...) }
+}
 func Drivers() map[string]worker.Driver {
-	return map[string]worker.Driver{
+	drivers := map[string]worker.Driver{
 		"databricks": driver("databricks", openDatabricks, "list_catalogs", "list_schemas", "list_tables", "describe_table", "query", "execute", "warehouse_action"),
 		"trino":      driver("trino", openTrino, "list_catalogs", "list_schemas", "list_tables", "describe_table", "query", "execute"),
 	}
+	for name, newDriver := range factories {
+		drivers[name] = newDriver()
+	}
+	return drivers
 }
 func driver(kind string, open func(gpp.ConnectionConfig) (backend, error), ops ...string) worker.Driver {
 	a := &adapter{kind: kind, open: open}
@@ -290,6 +303,7 @@ func (a *adapter) execute(ctx context.Context, s worker.Session, p gpp.ExecutePa
 	if err != nil {
 		return gpp.ToolResult{}, err
 	}
+	r.approvalID = p.ApprovalID
 	if r.mutation() {
 		var expected, approved obj
 		if !p.Approved || p.ApprovalID == "" || decode(r.preview().Payload, &expected) != nil || decode(p.ApprovedPayload, &approved) != nil || !reflect.DeepEqual(expected, approved) {
