@@ -207,6 +207,9 @@ func driver(kind string, open func(gpp.ConnectionConfig) (backend, error), ops .
 			return gpp.DescribeConnectionResult{Value: raw(b.describe(p.Object))}, nil
 		},
 		Suggest: func(ctx context.Context, s worker.Session, p gpp.SuggestParams) gpp.Suggestions {
+			if kind == "athena" || kind == "redshift" {
+				return awsSuggestions(&request{ctx: ctx, session: s, cfg: p.Connection, limits: p.Limits}, p.Scope)
+			}
 			if kind == "snowflake" && p.Scope != gpp.SuggestScopeService {
 				return localSnow(s, p.Connection)
 			}
