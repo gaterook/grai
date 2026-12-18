@@ -17,6 +17,7 @@ import {
   getDiscoveryOwnedPointers,
   isSchemaSecretField,
   parseConnectionString,
+  connectionUrlPlaceholder,
   pointerOfPath,
   proposeConnectionNameDetail,
   slugifyName,
@@ -705,6 +706,16 @@ export function mountConnectionForm(win, options = {}) {
     if (!node) return;
     if (typeof node.replaceChildren === 'function') node.replaceChildren();
     else node.textContent = '';
+  };
+
+  const syncQuickPastePlaceholder = () => {
+    const qpIn = byId('quick-paste-input');
+    if (!qpIn) return;
+    qpIn.placeholder = connectionUrlPlaceholder(
+      selectedCard?.type || '',
+      currentSpec?.schema,
+      selectedCard?.variant,
+    );
   };
 
   const showError = (msg, title = '') => {
@@ -1817,6 +1828,7 @@ export function mountConnectionForm(win, options = {}) {
     renderCompiledFieldSections();
     mountDiscoveryPickers();
     suggestionCtrl?.schedule('local');
+    syncQuickPastePlaceholder();
   };
 
   const ensureTicket = async () => {
@@ -1967,6 +1979,7 @@ export function mountConnectionForm(win, options = {}) {
     currentSpec = { schema, secretFields };
     setBusy(busy);
     renderSchemaForm(schema, secretFields, card.presetConfig);
+    syncQuickPastePlaceholder();
     if (parsedPasteToApply?.matched) {
       applyParsedConnection(parsedPasteToApply);
       if (qpSt) {

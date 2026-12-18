@@ -35,6 +35,7 @@ import {
   isEnvForbidden,
   mergeSuggestions,
   parseConnectionString,
+  connectionUrlPlaceholder,
   proposeConnectionName,
   slugifyName,
   validateConnectionName,
@@ -2300,6 +2301,38 @@ test('connection-edit renders GateRook sections, in-place secret replace, Test +
 });
 
 // ── 13. Shared Form Helpers, Discovery Pickers, Schema Validators & Form Integration (Step B) ──
+
+test('connectionUrlPlaceholder matches connector type and schema x-paste-url hints', () => {
+  assert.equal(typeof GraiFormHelpers.connectionUrlPlaceholder, 'function');
+  assert.match(connectionUrlPlaceholder('postgres'), /^postgres:\/\//);
+  assert.match(connectionUrlPlaceholder('mysql'), /^mysql:\/\//);
+  assert.match(connectionUrlPlaceholder('mysql', null, 'mariadb'), /^mariadb:\/\//);
+  assert.match(connectionUrlPlaceholder('mongodb'), /^mongodb\+srv:\/\//);
+  const redisSchema = { properties: { connection: { 'x-paste-url': 'redis(s)://[user@]host:port/db' } } };
+  assert.match(connectionUrlPlaceholder('redis', redisSchema), /^redis:\/\//);
+  assert.match(connectionUrlPlaceholder('prometheus'), /^https:\/\//);
+  assert.match(connectionUrlPlaceholder('sqlite'), /^\//);
+  assert.equal(
+    connectionUrlPlaceholder('totally-unknown'),
+  'Paste URL to fill host, port, database, or credentials…',
+  );
+});
+
+test('connection-form updates quick-paste placeholder when connector type changes', async t => {
+  const h = createWindow(connHtml, { mode: 'loopback', bootstrap: { mode: 'loopback' } });
+  const form = mountConnectionForm(h.win);
+  t.after(() => form.destroy());
+  const catalog = buildConnectorCatalog();
+  const mysql = catalog.flatMap(g => g.cards).find(c => c.type === 'mysql' && !c.variant);
+  const postgres = catalog.flatMap(g => g.cards).find(c => c.type === 'postgres' && !c.variant);
+  assert.ok(mysql && postgres);
+  await form.selectConnector(mysql);
+  await settle();
+  assert.match(h.el('quick-paste-input').placeholder, /^mysql:\/\//);
+  await form.selectConnector(postgres);
+  await settle();
+  assert.match(h.el('quick-paste-input').placeholder, /^postgres:\/\//);
+});
 
 test('parseConnectionString parses PostgreSQL, MySQL, MongoDB+SRV, Redis/Rediss, ClickHouse, SQL Server, JDBC, and HTTP without leaking passwords into configPatch', () => {
   assert.equal(typeof GraiFormHelpers.parseConnectionString, 'function');

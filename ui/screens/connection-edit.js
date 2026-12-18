@@ -15,6 +15,7 @@ import {
   createSuggestionController,
   getDiscoveryOwnedPointers,
   parseConnectionString,
+  connectionUrlPlaceholder,
   pointerOfPath,
   validateConnectionName,
   validateSchemaFields,
@@ -573,6 +574,12 @@ export function mountConnectionEdit(win, options = {}) {
       return detail.schema;
     }
     return editFallbackSchema(detail?.type);
+  };
+
+  const syncEditQuickPastePlaceholder = () => {
+    const qpIn = byId('edit-quick-paste-input');
+    if (!qpIn || !detail) return;
+    qpIn.placeholder = connectionUrlPlaceholder(detail.type || '', effectiveSchema(), detail.variant);
   };
 
   const buildEditConfigPayload = () => {
@@ -1793,6 +1800,7 @@ export function mountConnectionEdit(win, options = {}) {
     mountEditDiscoveryPickers();
     renderToolsTab();
     markDirty(false);
+    syncEditQuickPastePlaceholder();
     // In edit mode, only schedule LOCAL suggestions on open; SERVICE never fires until dirty === true!
     suggestionCtrl?.schedule('local');
   };

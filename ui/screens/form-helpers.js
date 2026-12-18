@@ -1086,6 +1086,120 @@ function fhParseHttpUrl(urlStr, preferredType) {
   };
 }
 
+function fhFindSchemaPasteUrl(schema) {
+  if (!fhIsRecord(schema)) return '';
+  if (typeof schema['x-paste-url'] === 'string' && schema['x-paste-url'].trim()) {
+    return schema['x-paste-url'].trim();
+  }
+  const conn = schema.properties?.connection;
+  if (fhIsRecord(conn) && typeof conn['x-paste-url'] === 'string' && conn['x-paste-url'].trim()) {
+    return conn['x-paste-url'].trim();
+  }
+  return '';
+}
+
+function fhFirstStringExample(schema, pointers) {
+  if (!fhIsRecord(schema) || !Array.isArray(pointers)) return '';
+  for (const ptr of pointers) {
+    const val = getByPointer(schema, ptr);
+    if (typeof val === 'string' && val.trim()) return val.trim();
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (typeof item === 'string' && item.trim()) return item.trim();
+      }
+    }
+  }
+  return '';
+}
+
+/** Turn schema x-paste-url patterns into a concrete example the parser accepts. */
+function fhMaterializePasteUrlPattern(pattern) {
+  if (typeof pattern !== 'string') return '';
+  const raw = pattern.trim();
+  if (!raw) return '';
+  const lower = raw.toLowerCase();
+  if (lower.includes('redis') && lower.includes('host')) {
+    return 'redis://:pass@host:6379/0';
+  }
+  let s = raw.replace(/\(s\)/gi, '');
+  s = s.replace(/\[[^\]]*]/g, '');
+  s = s.replace(/host:port/gi, 'host:6379');
+  if (s.includes('://') && !s.includes('@')) {
+    if (/^redis/i.test(s)) s = s.replace('://', '://:pass@');
+    else s = s.replace('://', '://user:pass@');
+  }
+  return s.replace(/\s+/g, '');
+}
+
+const FH_URL_PLACEHOLDER_BY_TYPE = Object.freeze({
+  postgres: 'postgres://user:pass@host:5432/db?sslmode=require',
+  mysql: 'mysql://user:pass@host:3306/db',
+  mongodb: 'mongodb+srv://user:pass@cluster.example.net/db',
+  redis: 'redis://:pass@host:6379/0',
+  clickhouse: 'clickhouses://user:pass@host:8443/db',
+  sqlserver: 'sqlserver://user:pass@host:1433/db',
+  http: 'https://user:pass@api.example.com',
+  'mcp-server': 'https://mcp.example.com/mcp',
+  prometheus: 'https://user:pass@prometheus.example.com',
+  alertmanager: 'https://user:pass@alertmanager.example.com',
+  loki: 'http://user:pass@loki.example.com:3100',
+  elasticsearch: 'https://user:pass@search.example.com:9200',
+  opensearch: 'https://user:pass@search.example.com:9200',
+  kubernetes: 'https://kubernetes.example.com:6443',
+  sqlite: '/absolute/path/to/database.db',
+  duckdb: '/absolute/path/to/data.duckdb',
+  h2: 'jdbc:h2:file:/absolute/path/to/db',
+  msaccess: '/absolute/path/to/database.accdb',
+  logs: '/var/log/app/app.log',
+  'ssh-logs': 'ssh://user@bastion.example.com',
+});
+
+const FH_GENERIC_PASTE_HINT = 'Paste URL to fill host, port, database, or credentials…';
+
+/**
+ * Example connection URL / DSN for the quick-paste field, aligned with parseConnectionString().
+ */
+export function connectionUrlPlaceholder(type = '', schema = null, variant = null) {
+  const t = String(type || '').trim().toLowerCase();
+  const schemaPaste = fhMaterializePasteUrlPattern(fhFindSchemaPasteUrl(schema));
+  if (schemaPaste) return schemaPaste;
+
+  if (t === 'neo4j') {
+    const ex = fhFirstStringExample(schema, ['/uri', '/properties/uri']);
+    if (ex) return ex;
+    return 'neo4j+s://user:pass@a1b2c3d4.databases.neo4j.io';
+  }
+
+  if (FH_HTTP_COMPAT_TYPES.has(t)) {
+    const ex = fhFirstStringExample(schema, [
+      '/url',
+      '/connection/url',
+      '/connection/baseUrl',
+      '/baseUrls',
+      '/endpoint',
+      '/server',
+      '/host',
+      '/connection/host',
+      '/databaseUrl',
+    ]);
+    if (ex) return ex;
+    if (FH_URL_PLACEHOLDER_BY_TYPE[t]) return FH_URL_PLACEHOLDER_BY_TYPE[t];
+    return 'https://user:pass@host.example.com';
+  }
+
+  if (String(variant || '').toLowerCase() === 'mariadb') {
+    return 'mariadb://user:pass@host:3306/db';
+  }
+
+  if (FH_URL_PLACEHOLDER_BY_TYPE[t]) return FH_URL_PLACEHOLDER_BY_TYPE[t];
+
+  if (t === 'oracle') {
+    return 'Host, port, and service name — paste a full JDBC URL if your client provides one';
+  }
+
+  return FH_GENERIC_PASTE_HINT;
+}
+
 // ── B. Auto-Proposed Connection Name Slug ───────────────────────────────────────────────────────
 
 export function slugifyName(raw) {
@@ -3228,6 +3342,7 @@ export const GraiFormHelpers = Object.freeze({
   getDiscoveryOwnedPointers,
   compileFormSchemaFields,
   parseConnectionString,
+  connectionUrlPlaceholder,
   slugifyName,
   validateConnectionName,
   proposeConnectionName,
