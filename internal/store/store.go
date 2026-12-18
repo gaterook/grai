@@ -832,6 +832,34 @@ func (s *Store) ListApprovals(ctx context.Context, status ApprovalStatus, limit 
 	return scanApprovals(rows)
 }
 
+// ListApprovalsForClient lists the approvals the client with this label asked for; labels
+// match without regard to letter case, as client grants do.
+func (s *Store) ListApprovalsForClient(ctx context.Context, clientLabel string, status ApprovalStatus, limit int) ([]Approval, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if status != "" {
+		order := "created_at DESC"
+		if status == ApprovalStatusPending {
+			order = "expires_at ASC"
+		}
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT `+approvalSelectCols+` FROM approvals WHERE client_label=? COLLATE NOCASE AND status=? ORDER BY `+order+` LIMIT ?`, clientLabel, string(status), limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT `+approvalSelectCols+` FROM approvals WHERE client_label=? COLLATE NOCASE ORDER BY created_at DESC LIMIT ?`, clientLabel, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanApprovals(rows)
+}
+
 func (s *Store) ListExpiredPendingApprovals(ctx context.Context, nowMs int64) ([]Approval, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+approvalSelectCols+` FROM approvals WHERE status='PENDING' AND expires_at <= ? ORDER BY expires_at ASC`, nowMs)

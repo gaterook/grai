@@ -287,16 +287,17 @@ func coreTools() []mcpToolDef {
 		},
 		{
 			Name:        "request_policy_change",
-			Description: "Queue a change request, which a person approves in GRAI, for widening a tool mode, enabling temporary bypass, or modifying per-connection policy limits.",
+			Description: "Ask the person to approve, in GRAI, a change to one tool on one connection: a different mode, a temporary bypass, or narrower limits. GRAI checks the change and describes it on the card itself; your reason is shown as a quote.",
 			InputSchema: objSchema(map[string]any{
-				"change_type":         strProp("mode_weakening | bypass | policy_change"),
+				"change_type":         strProp("Optional: GRAI works out the type from the other fields"),
 				"connection":          strProp("Connection name or ID"),
 				"tool":                strProp("Tool name"),
-				"target_mode":         strProp("Requested mode (READ_ONLY, APPROVAL, BYPASS)"),
-				"temp_bypass_minutes": intProp("Duration in minutes for temporary bypass"),
+				"target_mode":         strProp("Requested mode: OFF, READ_ONLY, APPROVAL or BYPASS"),
+				"temp_bypass_minutes": intProp("Minutes the tool runs without approval, 1 to 1440"),
+				"limits_override":     anyObjProp("Limits to narrow for this tool, such as {\"rowLimit\": 100}: a limit can only become stricter"),
 				"endpoint":            strProp("Optional endpoint slug (default 'default')"),
-				"reason":              strProp("Clear explanation for the human reviewer"),
-			}, "change_type"),
+				"reason":              strProp("Why you ask, for the person: shown as your words"),
+			}, "connection", "tool"),
 			Annotations: writeAnn(false),
 		},
 
@@ -425,7 +426,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		return jsonToolResult(map[string]any{
 			"connections":  items,
 			"count":        len(items),
-			"quickActions": ops.BuildConnectionQuickActions(items, s.engine.PendingApprovalCount(ctx), s.approvalsURL()),
+			"quickActions": ops.BuildConnectionQuickActions(items, s.engine.PendingApprovalCountForClient(ctx, s.clientName), s.approvalsURL()),
 		}), nil
 
 	case "describe_connection":
@@ -600,7 +601,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			ID     string `json:"id"`
 		}
 		_ = json.Unmarshal(args, &a)
-		ap, err := s.engine.GetApproval(ctx, firstNonEmpty(a.Handle, a.ID))
+		ap, err := s.engine.GetApprovalForClient(ctx, firstNonEmpty(a.Handle, a.ID), s.clientName)
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
@@ -636,6 +637,9 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		wait := a.WaitSeconds
 		if wait == 0 {
 			wait = a.WaitSecCam
+		}
+		if _, err := s.engine.GetApprovalForClient(ctx, firstNonEmpty(a.Handle, a.ID), s.clientName); err != nil {
+			return toolErrorResult(err.Error()), nil
 		}
 		ap, err := s.engine.WaitApproval(ctx, firstNonEmpty(a.Handle, a.ID), wait)
 		if err != nil {
@@ -681,7 +685,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			Limit  int    `json:"limit"`
 		}
 		_ = json.Unmarshal(args, &a)
-		rows, err := s.engine.ListApprovals(ctx, store.ApprovalStatus(strings.ToUpper(strings.TrimSpace(a.Status))), a.Limit)
+		rows, err := s.engine.ListApprovalsForClient(ctx, s.clientName, store.ApprovalStatus(strings.ToUpper(strings.TrimSpace(a.Status))), a.Limit)
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
@@ -698,7 +702,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			}
 			cards = append(cards, c)
 		}
-		pendingCount := s.engine.PendingApprovalCount(ctx)
+		pendingCount := s.engine.PendingApprovalCountForClient(ctx, s.clientName)
 		out := map[string]any{
 			"approvals":      cards,
 			"count":          len(cards),
@@ -733,7 +737,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			VerifyChain bool `json:"verify_chain"`
 		}
 		_ = json.Unmarshal(args, &a)
-		rep, err := s.engine.ListActivity(ctx, a.Limit, a.VerifyChain)
+		rep, err := s.engine.ListActivityForClient(ctx, s.clientName, a.Limit, a.VerifyChain)
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
@@ -851,7 +855,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		_ = json.Unmarshal(args, &a)
 		switch strings.ToLower(strings.TrimSpace(a.Action)) {
 		case "status", "":
-			ap, err := s.engine.GetApproval(ctx, a.Handle)
+			ap, err := s.engine.GetApprovalForClient(ctx, a.Handle, s.clientName)
 			if err != nil {
 				return toolErrorResult(err.Error()), nil
 			}
@@ -867,6 +871,9 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		case "open":
 			return s.openInGRAI(ctx, web.ScreenApproval, a.Handle, ""), nil
 		case "decline", "deny":
+			if _, err := s.engine.GetApprovalForClient(ctx, a.Handle, s.clientName); err != nil {
+				return toolErrorResult(err.Error()), nil
+			}
 			ap, err := s.engine.DecideApproval(ctx, ops.DecideApprovalRequest{
 				IDOrHandle: a.Handle,
 				Decision:   "decline",
@@ -963,7 +970,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		return structuredToolResult("Connection saved", res), nil
 
 	case "console_state", "grai_console_snapshot":
-		snap, err := s.engine.ConsoleSnapshot(ctx)
+		snap, err := s.engine.ConsoleSnapshotForClient(ctx, s.clientName)
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
@@ -985,7 +992,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			if det, derr := s.engine.DescribeConnection(ctx, target); derr == nil {
 				det.ConnectionSummary.IconDataURI = ui.IconDataURI(det.Type, det.Mark)
 				out["connection"] = det.ConnectionSummary
-				out["quickActions"] = ops.BuildConnectionQuickActions([]ops.ConnectionSummary{det.ConnectionSummary}, s.engine.PendingApprovalCount(ctx), s.approvalsURL())
+				out["quickActions"] = ops.BuildConnectionQuickActions([]ops.ConnectionSummary{det.ConnectionSummary}, s.engine.PendingApprovalCountForClient(ctx, s.clientName), s.approvalsURL())
 			}
 			return structuredToolResult("Connection health checked", out), nil
 		}
@@ -1031,7 +1038,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			Kind string `json:"kind"`
 		}
 		_ = json.Unmarshal(args, &a)
-		det, err := s.engine.GetActivityDetail(ctx, a.Kind, a.ID)
+		det, err := s.engine.GetActivityDetailForClient(ctx, s.clientName, a.Kind, a.ID)
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
@@ -1337,6 +1344,12 @@ func (s *Session) decoratePendingCommit(ctx context.Context, res *ops.CommitDraf
 // The result says only whether it opened: the page address carries the person's
 // session and never goes back over MCP.
 func (s *Session) openInGRAI(ctx context.Context, screen, id, connType string) any {
+	// A session opens only its own client's requests for the person.
+	if strings.EqualFold(strings.TrimSpace(screen), web.ScreenApproval) && strings.TrimSpace(id) != "" {
+		if _, err := s.engine.GetApprovalForClient(ctx, id, s.clientName); err != nil {
+			return toolErrorResult(err.Error())
+		}
+	}
 	if s.web == nil {
 		return toolErrorResult("GRAI cannot open a browser from this session. Ask the person to run `grai open approvals` in a terminal.")
 	}

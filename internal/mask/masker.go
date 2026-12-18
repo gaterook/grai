@@ -52,6 +52,27 @@ func (m *Masker) Text(text string, taint *Taint, policy MaskPolicy) MaskedText {
 	return MaskedText{Text: out, Outcome: p.outcome()}
 }
 
+// KnownSecrets masks only values GRAI knows to be secret: stored secrets (by their
+// fingerprints) and the call's taint. Nothing is masked for its shape, so text that
+// merely looks like a secret, such as a long path or an encoded payload, stays as it is:
+// a person reviewing an action sees all of it except the secrets GRAI holds.
+func (m *Masker) KnownSecrets(text string, taint *Taint) MaskedText {
+	p := newPass(m.fingerprints, taint, MaskPolicy{})
+	out := text
+	if text != "" {
+		if taint != nil && !taint.IsEmpty() {
+			out = p.maskTaint(out)
+		}
+		if p.fingerprints != nil {
+			out = p.fingerprints.Mask(out, Mask, p.counter)
+		}
+		if out != text {
+			p.fields++
+		}
+	}
+	return MaskedText{Text: out, Outcome: p.outcome()}
+}
+
 // Tree returns a masked deep copy of a JSON value (map[string]any, []any, json.Number,
 // string, bool, nil, []byte, etc.) without mutating the input.
 func (m *Masker) Tree(tree any, taint *Taint, policy MaskPolicy) MaskedTree {

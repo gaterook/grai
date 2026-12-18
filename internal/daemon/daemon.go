@@ -665,7 +665,7 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 		if err != nil {
 			return nil, err
 		}
-		return d.engine.BuildApprovalCard(ctx, ap), nil
+		return d.engine.BuildApprovalCardInFull(ctx, ap), nil
 
 	case "approvals/approve", "approvals/reject":
 		var p struct {
@@ -689,7 +689,7 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 		if err != nil {
 			return nil, err
 		}
-		return d.engine.BuildApprovalCard(ctx, ap), nil
+		return d.engine.BuildApprovalCardInFull(ctx, ap), nil
 
 	case "activity/list":
 		var p struct {

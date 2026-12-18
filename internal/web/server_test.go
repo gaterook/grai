@@ -156,12 +156,12 @@ func TestLoopbackServerAuthCSRFTicketsAndWebCryptoSave(t *testing.T) {
 
 	// 6. Test approval decide via loopback API.
 	card, ap, err := eng.RequestPolicyChange(ctx, ops.RequestPolicyChangeRequest{
-		ClientName: "codex",
-		Connection: "pg-web",
-		ToolName:   "sql_execute",
-		ChangeType: "bypass",
+		ClientName:        "codex",
+		Connection:        "pg-web",
+		ToolName:          "sql_execute",
+		ChangeType:        "bypass",
 		TempBypassMinutes: 15,
-		Reason:     "temporary migration window",
+		Reason:            "temporary migration window",
 	})
 	if err != nil {
 		t.Fatalf("RequestPolicyChange: %v", err)
@@ -191,11 +191,12 @@ func TestLoopbackServerAuthCSRFTicketsAndWebCryptoSave(t *testing.T) {
 	// (queueMode=true), /approvals?id= shows that request first, and /t/<ticket> for an
 	// approval also includes pendingQueue.
 	_, apPending, err := eng.RequestPolicyChange(ctx, ops.RequestPolicyChangeRequest{
-		ClientName: "codex",
-		Connection: "pg-web",
-		ToolName:   "sql_execute",
-		ChangeType: "policy_change",
-		Reason:     "test queue rendering",
+		ClientName:     "codex",
+		Connection:     "pg-web",
+		ToolName:       "sql_execute",
+		ChangeType:     "policy_change",
+		LimitsOverride: map[string]any{"rowLimit": 10},
+		Reason:         "test queue rendering",
 	})
 	if err != nil {
 		t.Fatalf("RequestPolicyChange #2: %v", err)
@@ -900,4 +901,97 @@ func getNoSession(t *testing.T, link string) (int, int) {
 	}
 	resp.Body.Close()
 	return resp.StatusCode, len(resp.Cookies())
+}
+
+// X-01: GRAI's page shows the person the whole action and lets them approve only that;
+// lists carry the shortened card, which cannot be approved.
+func TestApprovalPageShowsTheWholeAction(t *testing.T) {
+	ctx := context.Background()
+	eng, err := ops.Open(ops.Config{HomeDir: t.TempDir(), DisableSandbox: true})
+	if err != nil {
+		t.Fatalf("ops.Open: %v", err)
+	}
+	defer eng.Close(ctx)
+	srv, err := New(eng)
+	if err != nil {
+		t.Fatalf("web.New: %v", err)
+	}
+	defer srv.Close(ctx)
+	baseURL, err := srv.EnsureStarted()
+	if err != nil {
+		t.Fatal(err)
+	}
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	csrf := signIn(t, srv, client, "/approvals")
+
+	draft, err := eng.CreateDraft(ctx, ops.CreateDraftRequest{Name: "pg-x01", Type: "postgres", Env: "dev",
+		Config: map[string]any{"connection": map[string]any{"host": "127.0.0.1", "port": 5432, "database": "app"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := eng.CommitDraft(ctx, ops.CommitDraftRequest{DraftID: draft.ID, DirectHuman: true, Actor: "test"}); err != nil || res.Status != "committed" {
+		t.Fatalf("commit: %+v %v", res, err)
+	}
+	_, ap, err := eng.RequestPolicyChange(ctx, ops.RequestPolicyChangeRequest{
+		ClientName:     "codex",
+		Connection:     "pg-x01",
+		ToolName:       "sql_execute",
+		LimitsOverride: map[string]any{"rowLimit": 10},
+		Reason:         "keep " + strings.Repeat("a", 30000) + " TAIL-OF-THE-ACTION",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	type cardView struct {
+		Handle     string `json:"handle"`
+		CanApprove bool   `json:"canApprove"`
+		Request    struct {
+			Text       string `json:"text"`
+			Truncated  bool   `json:"truncated"`
+			Reviewable bool   `json:"reviewable"`
+		} `json:"request"`
+	}
+
+	var list struct {
+		Items []cardView `json:"items"`
+	}
+	if err := json.NewDecoder(getAPI(t, client, baseURL+"/api/approvals?status=PENDING", csrf).Body).Decode(&list); err != nil || len(list.Items) != 1 {
+		t.Fatalf("list: %v %d", err, len(list.Items))
+	}
+	if short := list.Items[0]; !short.Request.Truncated || !short.Request.Reviewable || short.CanApprove || strings.Contains(short.Request.Text, "TAIL-OF-THE-ACTION") {
+		t.Fatalf("the list must carry the shortened card: %+v", short.Request.Truncated)
+	}
+
+	var full cardView
+	if err := json.NewDecoder(getAPI(t, client, baseURL+"/api/approvals/"+ap.ID, csrf).Body).Decode(&full); err != nil {
+		t.Fatal(err)
+	}
+	if full.Request.Truncated || !full.CanApprove || !strings.Contains(full.Request.Text, "TAIL-OF-THE-ACTION") {
+		t.Fatalf("the request page must show the whole action: truncated=%v canApprove=%v", full.Request.Truncated, full.CanApprove)
+	}
+
+	for _, page := range []string{"/approvals", "/approvals?id=" + ap.ID} {
+		resp, err := client.Get(baseURL + page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		const open = `<script id="grai-bootstrap" type="application/json">`
+		i := strings.Index(string(body), open)
+		j := strings.Index(string(body[max(i, 0):]), "</script>")
+		if resp.StatusCode != http.StatusOK || i < 0 || j < 0 {
+			t.Fatalf("%s: status %d, no bootstrap data", page, resp.StatusCode)
+		}
+		var boot struct {
+			InitialData cardView `json:"initialData"`
+		}
+		if err := json.Unmarshal(body[i+len(open):i+j], &boot); err != nil {
+			t.Fatalf("%s bootstrap: %v", page, err)
+		}
+		if first := boot.InitialData; first.Request.Truncated || !first.CanApprove || !strings.Contains(first.Request.Text, "TAIL-OF-THE-ACTION") {
+			t.Fatalf("%s must open on the whole action: truncated=%v canApprove=%v", page, first.Request.Truncated, first.CanApprove)
+		}
+	}
 }

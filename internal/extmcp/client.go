@@ -1,6 +1,7 @@
 package extmcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -278,11 +279,14 @@ func (c *Client) CallTool(ctx context.Context, name string, args json.RawMessage
 	}
 
 	upstreamName := c.resolveUpstreamToolName(name)
-	var argObj any = map[string]any{}
-	if len(args) > 0 && string(args) != "null" {
-		if err := json.Unmarshal(args, &argObj); err != nil {
-			return gpp.ToolResult{}, fmt.Errorf("extmcp: invalid tool arguments JSON: %w", err)
+	// Send the arguments as they were checked and shown: decoding them would sort their
+	// keys and round large numbers.
+	argObj := json.RawMessage(`{}`)
+	if trimmed := bytes.TrimSpace(args); len(trimmed) > 0 && string(trimmed) != "null" {
+		if !json.Valid(trimmed) || trimmed[0] != '{' {
+			return gpp.ToolResult{}, errors.New("extmcp: tool arguments must be a JSON object")
 		}
+		argObj = json.RawMessage(trimmed)
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, c.cfg.callTimeout())

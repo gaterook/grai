@@ -759,9 +759,41 @@ export function inspectPlainText(text) {
   return out;
 }
 
+// Blank space long enough to push part of an action out of view: three or more blank
+// lines, or 64 spaces or tabs in a row. GRAI counts the same runs (blankRunPattern).
+const BLANK_RUN_RE = /(?:[ \t\r]*\n){4,}|[ \t]{64,}/g;
+
+function blankRunLabel(run) {
+  const lines = (run.match(/\n/g) || []).length;
+  if (lines > 0) return `\u2039${lines - 1} blank lines\u203a`;
+  return `\u2039${run.length} ${run.includes('\t') ? 'blank characters' : 'spaces'}\u203a`;
+}
+
+// Text with each long blank run replaced by a marker, so nothing hides below or beside it.
+function pushTextWithBlankRuns(doc, nodes, text) {
+  let runs = 0;
+  let last = 0;
+  for (const match of text.matchAll(BLANK_RUN_RE)) {
+    if (match.index > last) nodes.push(doc.createTextNode(text.slice(last, match.index)));
+    const vertical = match[0].includes('\n');
+    if (vertical) nodes.push(doc.createTextNode('\n'));
+    const span = doc.createElement('span');
+    span.className = 'gw-tok-invisible';
+    span.setAttribute('title', 'Blank space that could push the rest of the action out of view');
+    span.textContent = blankRunLabel(match[0]);
+    nodes.push(span);
+    if (vertical) nodes.push(doc.createTextNode('\n'));
+    runs++;
+    last = match.index + match[0].length;
+  }
+  if (last < text.length) nodes.push(doc.createTextNode(text.slice(last)));
+  return runs;
+}
+
 /**
  * Safely render `ActionInspector` segments (or plain text inspected client-side)
- * into `container` using DOM nodes only (zero innerHTML).
+ * into `container` using DOM nodes only (zero innerHTML). Long runs of blank space are
+ * shown as markers such as ‹80 blank lines›.
  */
 export function renderInspectedText(doc, container, text, segments = null) {
   const list = Array.isArray(segments) && segments.length > 0
@@ -770,6 +802,7 @@ export function renderInspectedText(doc, container, text, segments = null) {
   const nodes = [];
   let hiddenChars = 0;
   let confusables = 0;
+  let blankRuns = 0;
   for (const seg of list) {
     if (!isRecord(seg) || typeof seg.v !== 'string') continue;
     if (seg.t === 'invisible') {
@@ -787,7 +820,7 @@ export function renderInspectedText(doc, container, text, segments = null) {
       span.textContent = seg.v;
       nodes.push(span);
     } else {
-      nodes.push(doc.createTextNode(seg.v));
+      blankRuns += pushTextWithBlankRuns(doc, nodes, seg.v);
     }
   }
   if (typeof container.replaceChildren === 'function') {
@@ -796,17 +829,40 @@ export function renderInspectedText(doc, container, text, segments = null) {
     container.textContent = '';
     for (const n of nodes) container.appendChild(n);
   }
-  return { hiddenChars, confusables };
+  return { hiddenChars, confusables, blankRuns };
 }
 
-export function inspectionWarning(hiddenChars, confusables) {
+export function inspectionWarning(hiddenChars, confusables, blankRuns = 0) {
   const parts = [];
   if (hiddenChars > 0) parts.push(`${hiddenChars} hidden character${hiddenChars === 1 ? '' : 's'}`);
   if (confusables > 0) {
     parts.push(`${confusables} letter${confusables === 1 ? ' that looks like another' : 's that look like others'}`);
   }
+  if (blankRuns > 0) parts.push(`${blankRuns} long run${blankRuns === 1 ? '' : 's'} of blank space`);
   if (!parts.length) return '';
-  return `Contains ${parts.join(' and ')}. They are shown as codes and highlighted: check the exact action before approving.`;
+  const list = parts.length > 2 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts.join(' and ');
+  return `Contains ${list}. They are shown as codes and highlighted: check the exact action before approving.`;
+}
+
+// What the person needs to know about an approval's text before deciding, or ''.
+// `loopback` is GRAI's own page, where the person approves.
+export function requestTextNotice(request, loopback) {
+  if (!request) return '';
+  if (request.reviewable === false) {
+    return 'This request is too long to review in full, so it cannot be approved. Decline it and ask for a smaller one.';
+  }
+  if (!request.truncated && request.shownInFull !== false) return '';
+  const what = request.truncated
+    ? 'Only the beginning is shown here.'
+    : 'Parts that look like secrets are masked here.';
+  return loopback
+    ? `${what} Open the request to see all of it before approving.`
+    : `${what} Approve in GRAI shows all of it.`;
+}
+
+export function maskedNotice(masked) {
+  if (!Number.isInteger(masked) || masked <= 0) return '';
+  return `${masked} part${masked === 1 ? ' is a secret' : 's are secrets'} GRAI holds, shown as \u2039masked\u203a.`;
 }
 
 export function formatCountdown(milliseconds) {

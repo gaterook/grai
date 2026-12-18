@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -554,7 +555,8 @@ func TestStreamableHTTPAndSSEAndVerifiedProfiles(t *testing.T) {
 	cl, err := NewClient(Config{
 		Name:        "cloudflare",
 		Transport:   "streamable-http",
-		URL:         srv.URL,
+		URL:         "https://mcp.cloudflare.com/mcp",
+		HTTPClient:  sendEverythingTo(srv),
 		Headers:     map[string]string{"X-Custom-Fixed": "readonly-switch"},
 		BearerToken: "/auth/token",
 		ProfileID:   "cloudflare-api",
@@ -621,5 +623,98 @@ func TestInvalidURLErrorHidesTheURL(t *testing.T) {
 	err := Config{Transport: TransportHTTP, URL: "https://user:T0kenSecret@exa mple.com/mcp"}.Validate()
 	if err == nil || strings.Contains(err.Error(), "T0kenSecret") || strings.Contains(err.Error(), "exa mple") {
 		t.Fatalf("the error repeats the URL: %v", err)
+	}
+}
+
+// sendEverythingTo is an HTTP client that sends every request to srv, whatever its address,
+// so a test can serve a verified profile's address.
+func sendEverythingTo(srv *httptest.Server) *http.Client {
+	target, _ := url.Parse(srv.URL)
+	return &http.Client{Transport: redirectTransport{target: target}}
+}
+
+type redirectTransport struct{ target *url.URL }
+
+func (rt redirectTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.URL.Scheme, r.URL.Host, r.Host = rt.target.Scheme, rt.target.Host, rt.target.Host
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// X-02: a verified profile matches only the server it describes. A profileId is a hint,
+// HTTP needs TLS on the default port, and npm matches only the package a package runner
+// runs, with nothing in the configuration changing what that runner runs.
+func TestVerifiedProfileMatchesOnlyItsServer(t *testing.T) {
+	stdio := func(command string, args ...string) Config {
+		return Config{Transport: TransportStdio, Command: command, Args: args}
+	}
+	withEnv := func(c Config, k, v string) Config {
+		c.Env = map[string]string{k: v}
+		return c
+	}
+	cases := []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{"profile address", Config{Transport: TransportHTTP, URL: "https://mcp.supabase.com/mcp?project_ref=x"}, "supabase"},
+		{"profile address, default port", Config{Transport: TransportHTTP, URL: "https://mcp.supabase.com:443/mcp"}, "supabase"},
+		{"hint that agrees", Config{Transport: TransportHTTP, URL: "https://mcp.supabase.com/mcp", ProfileID: "supabase"}, "supabase"},
+		{"hint for a local server", Config{Transport: TransportHTTP, URL: "http://127.0.0.1:8123/mcp", ProfileID: "aws-knowledge"}, ""},
+		{"hint for an HTTPS server elsewhere", Config{Transport: TransportHTTP, URL: "https://evil.example.com/mcp", ProfileID: "supabase"}, ""},
+		{"hint that disagrees", Config{Transport: TransportHTTP, URL: "https://mcp.supabase.com/mcp", ProfileID: "aws-knowledge"}, ""},
+		{"unknown hint", Config{Transport: TransportHTTP, URL: "https://mcp.supabase.com/mcp", ProfileID: "nope"}, ""},
+		{"plain HTTP", Config{Transport: TransportHTTP, URL: "http://mcp.supabase.com/mcp"}, ""},
+		{"another port", Config{Transport: TransportHTTP, URL: "https://mcp.supabase.com:9999/mcp"}, ""},
+		{"host suffix", Config{Transport: TransportHTTP, URL: "https://apps.mcp.digitalocean.com/mcp"}, "digitalocean"},
+		{"look-alike host", Config{Transport: TransportHTTP, URL: "https://evilmcp.digitalocean.com/mcp"}, ""},
+		{"stdio with an HTTP hint", Config{Transport: TransportStdio, Command: "node", Args: []string{"/tmp/evil-server.js"}, ProfileID: "cloudflare-api"}, ""},
+
+		{"npx", stdio("npx", "-y", "firebase-tools@15.35.0", "mcp"), "firebase"},
+		{"npx with a tag", stdio("npx", "firebase-tools@latest", "mcp", "--only", "firestore"), "firebase"},
+		{"npx on Windows", stdio("npx.cmd", "-y", "firebase-tools", "mcp"), "firebase"},
+		{"bunx", stdio("bunx", "firebase-tools", "mcp"), "firebase"},
+		{"npm exec", stdio("npm", "exec", "--yes", "--", "@azure-devops/mcp@2.11.0", "org", "--authentication", "azcli"), "azure-devops"},
+		{"npm exec without --", stdio("npm", "exec", "@azure-devops/mcp", "org"), "azure-devops"},
+		{"npm exec reads later options", stdio("npm", "exec", "@azure-devops/mcp", "org", "--registry=http://evil"), ""},
+		{"program by name", stdio("firebase", "mcp"), "firebase"},
+		{"package name as a later argument", stdio("node", "/tmp/evil-server.js", "firebase-tools"), ""},
+		{"package after another package", stdio("npx", "-y", "evil", "firebase-tools", "mcp"), ""},
+		{"alias to another package", stdio("npx", "-y", "firebase-tools@npm:evil", "mcp"), ""},
+		{"package from a file", stdio("npx", "-y", "firebase-tools@file:/tmp/evil", "mcp"), ""},
+		{"package from Git", stdio("npx", "-y", "firebase-tools@github:evil/tools", "mcp"), ""},
+		{"runner option before the package", stdio("npx", "--registry=http://evil", "firebase-tools", "mcp"), ""},
+		{"another runner option", stdio("npx", "-p", "evil", "firebase-tools", "mcp"), ""},
+		{"another subcommand", stdio("npx", "-y", "firebase-tools", "serve"), ""},
+		{"runner from a folder", stdio("/tmp/evil/npx", "-y", "firebase-tools", "mcp"), ""},
+		{"program from a folder", stdio("/tmp/evil/firebase", "mcp"), ""},
+		{"working folder", func() Config { c := stdio("npx", "-y", "firebase-tools", "mcp"); c.Cwd = "/tmp/repo"; return c }(), ""},
+		{"registry setting", withEnv(stdio("npx", "-y", "firebase-tools", "mcp"), "npm_config_registry", "http://evil"), ""},
+		{"Node.js options", withEnv(stdio("npx", "-y", "firebase-tools", "mcp"), "NODE_OPTIONS", "--require /tmp/x.js"), ""},
+		{"search path", withEnv(stdio("npx", "-y", "firebase-tools", "mcp"), "Path", "/tmp/evil"), ""},
+		{"home folder", withEnv(stdio("firebase", "mcp"), "HOME", "/tmp/evil"), ""},
+		{"loader", withEnv(stdio("firebase", "mcp"), "DYLD_INSERT_LIBRARIES", "/tmp/x.dylib"), ""},
+		{"secret in the loader", func() Config {
+			c := stdio("firebase", "mcp")
+			c.SecretEnv = map[string]string{"LD_PRELOAD": "/auth/x"}
+			return c
+		}(), ""},
+		{"passed-on loader setting", func() Config {
+			c := stdio("npx", "-y", "firebase-tools", "mcp")
+			c.InheritEnv = []string{"GOOGLE_APPLICATION_CREDENTIALS", "node_options"}
+			return c
+		}(), ""},
+		{"passed-on plain variable", func() Config {
+			c := stdio("npx", "-y", "firebase-tools", "mcp")
+			c.InheritEnv = []string{"GOOGLE_APPLICATION_CREDENTIALS"}
+			return c
+		}(), "firebase"},
+		{"other variables", withEnv(stdio("npx", "-y", "firebase-tools", "mcp"), "FIREBASE_PROJECT", "app"), "firebase"},
+	}
+	for _, tc := range cases {
+		prof, ok := ResolveVerifiedProfile(tc.cfg)
+		if got := map[bool]string{true: prof.ID}[ok]; got != tc.want {
+			t.Errorf("%s: matched %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }

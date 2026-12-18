@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -585,6 +586,23 @@ func (e *Engine) CommitDraft(ctx context.Context, req CommitDraftRequest) (Commi
 		accessText = append(accessText, a.What)
 	}
 
+	// A verified profile makes GRAI trust the server's read-only marks, so the person sees
+	// which profile matched and what that lets run without them.
+	var profile *verifiedProfileNote
+	profileNotMatched := ""
+	if strings.EqualFold(d.Type, "mcp-server") {
+		if cfg, err := parseExtMCPConfig(d.Name, d.ConfigJSON, nil); err == nil {
+			if prof, ok := extmcp.ResolveVerifiedProfile(cfg); ok {
+				profile = newVerifiedProfileNote(prof)
+				changes = append(changes, map[string]any{"field": "verified profile", "to": profile.Trust})
+			} else if id := strings.TrimSpace(cfg.ProfileID); id != "" {
+				profileNotMatched = fmt.Sprintf("The configuration names the verified profile %s, but its address or command does not match that profile: GRAI does not take the server's read-only marks on trust, and every tool waits for approval",
+					strconv.QuoteToASCII(id))
+				changes = append(changes, map[string]any{"field": "verified profile", "to": "not matched: every tool waits for approval"})
+			}
+		}
+	}
+
 	crDoc := map[string]any{
 		"changeType":   "new_connection",
 		"draftId":      d.ID,
@@ -611,10 +629,22 @@ func (e *Engine) CommitDraft(ctx context.Context, req CommitDraftRequest) (Commi
 	if len(access) > 0 {
 		previewDoc["usesThisComputer"] = access
 	}
+	if profile != nil {
+		previewDoc["verifiedProfile"] = profile
+	}
+	if profileNotMatched != "" {
+		previewDoc["profileNotMatched"] = profileNotMatched
+	}
 	previewTextBytes, _ := json.MarshalIndent(previewDoc, "", "  ")
 	summary := fmt.Sprintf("Add %s connection %q (%s) targeting %s with %d encrypted secret field(s).", d.Type, d.Name, strings.ToUpper(d.Env), target, len(metas))
 	if len(accessText) > 0 {
 		summary += " It " + strings.Join(accessText, "; it ") + "."
+	}
+	if profile != nil {
+		summary += " " + profile.Trust + "."
+	}
+	if profileNotMatched != "" {
+		summary += " " + profileNotMatched + "."
 	}
 
 	ticket, err := e.approvals.RequestOrReuse(ctx, approval.NewRequest{
@@ -1091,6 +1121,32 @@ func (e *Engine) rejectPlaintextSecretsInConfig(connType string, cfg map[string]
 		return nil
 	}
 	return walk(cfg, "")
+}
+
+// verifiedProfileNote tells the person, on a connection's commit card, which verified
+// profile the server matched and what GRAI then runs without asking them.
+type verifiedProfileNote struct {
+	ID        string   `json:"id"`
+	Name      string   `json:"name"`
+	Publisher string   `json:"publisher"`
+	Trust     string   `json:"trust"`
+	AlwaysAsk []string `json:"alwaysAsk,omitempty"`
+}
+
+func newVerifiedProfileNote(prof catalog.VerifiedProfile) *verifiedProfileNote {
+	note := &verifiedProfileNote{
+		ID:        prof.ID,
+		Name:      prof.Name,
+		Publisher: prof.Publisher,
+		Trust: fmt.Sprintf("GRAI trusts it as the verified %s server by %s: tools it marks read-only start READ_ONLY and run without approval",
+			prof.Name, prof.Publisher),
+	}
+	for _, rule := range prof.Tools {
+		if strings.EqualFold(rule.Start, "approval") {
+			note.AlwaysAsk = append(note.AlwaysAsk, rule.Tool)
+		}
+	}
+	return note
 }
 
 func parseExtMCPConfig(name string, raw json.RawMessage, secretFields []string) (extmcp.Config, error) {

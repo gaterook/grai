@@ -485,7 +485,7 @@ func (s *Server) handleTicketEntry(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Approval request not found.", http.StatusNotFound)
 			return
 		}
-		card := s.engine.BuildApprovalCard(r.Context(), ap)
+		card := s.engine.BuildApprovalCardInFull(r.Context(), ap)
 		pendingCards := s.pendingApprovalCards(r.Context())
 		s.renderScreen(w, "approval-card", map[string]any{
 			"mode":         "loopback",
@@ -555,12 +555,14 @@ func (s *Server) handleApprovalsPage(w http.ResponseWriter, r *http.Request) {
 		"consoleUrl":   "/console",
 	}
 	if len(pendingCards) > 0 {
-		bootstrap["initialData"] = pendingCards[0]
+		if ap, err := s.engine.GetApproval(r.Context(), pendingCards[0].Handle); err == nil {
+			bootstrap["initialData"] = s.engine.BuildApprovalCardInFull(r.Context(), ap)
+		}
 	}
 	// /approvals?id=ap_... shows that request first.
 	if id := strings.TrimSpace(r.URL.Query().Get("id")); id != "" {
 		if ap, err := s.engine.GetApproval(r.Context(), id); err == nil {
-			bootstrap["initialData"] = s.engine.BuildApprovalCard(r.Context(), ap)
+			bootstrap["initialData"] = s.engine.BuildApprovalCardInFull(r.Context(), ap)
 		}
 	}
 	s.renderScreen(w, "approval-card", bootstrap)
@@ -1239,7 +1241,7 @@ func (s *Server) apiGetApproval(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, s.engine.BuildApprovalCard(r.Context(), ap))
+	writeJSON(w, http.StatusOK, s.engine.BuildApprovalCardInFull(r.Context(), ap))
 }
 
 func (s *Server) apiDecideApproval(w http.ResponseWriter, r *http.Request) {
@@ -1269,7 +1271,7 @@ func (s *Server) apiDecideApproval(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, s.engine.BuildApprovalCard(r.Context(), ap))
+	writeJSON(w, http.StatusOK, s.engine.BuildApprovalCardInFull(r.Context(), ap))
 }
 
 func (s *Server) apiActivity(w http.ResponseWriter, r *http.Request) {

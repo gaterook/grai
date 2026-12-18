@@ -386,9 +386,18 @@ type FormTicketInfo struct {
 
 // ApprovalCardRequestView matches ui/screens/approval-card.js `request` block.
 type ApprovalCardRequestView struct {
-	Language    string            `json:"language"`
-	Text        string            `json:"text"`
-	Truncated   bool              `json:"truncated"`
+	Language  string `json:"language"`
+	Text      string `json:"text"`
+	Truncated bool   `json:"truncated"`
+	// Reviewable says whether GRAI's page can show the person all of the action, which
+	// approving needs. ShownInFull says whether Text is all of it as the person reviews it:
+	// neither cut nor masked beyond the secrets GRAI holds. Masked counts the parts shown as
+	// ‹masked›; BlankRuns counts the runs of blank space long enough to push part of the
+	// action out of view (blankRunPattern).
+	Reviewable  bool              `json:"reviewable"`
+	ShownInFull bool              `json:"shownInFull"`
+	Masked      int               `json:"masked,omitempty"`
+	BlankRuns   int               `json:"blankRuns,omitempty"`
 	Segments    []inspect.Segment `json:"segments"`
 	HiddenChars int               `json:"hiddenChars"`
 	Confusables int               `json:"confusables"`

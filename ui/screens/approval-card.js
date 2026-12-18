@@ -5,10 +5,12 @@ import {
   fallbackIconUrlForType,
   formatCountdown,
   inspectionWarning,
+  maskedNotice,
   isNonEmptyString,
   isRecord,
   pickIconSrc,
   renderInspectedText,
+  requestTextNotice,
   safeIconSrc,
 } from './transport.js';
 
@@ -42,7 +44,8 @@ const HANDLE_RE = /^(?:ap|cr)_[a-zA-Z0-9_-]{6,64}$/;
 const APPROVAL_HANDLE_RE = /^ah_[a-zA-Z0-9_-]{6,128}$/;
 const DIGEST_RE = /^(?:sha256:)?[a-f0-9]{64}$/i;
 const LOOPBACK_URL_RE = /^http:\/\/(?:127\.0\.0\.1|localhost):\d{1,5}\/[^\s<>"']*$/;
-const MAX_PREVIEW_CHARS = 24_000;
+// GRAI's page shows the whole action, up to 1 MiB (approvalReviewBytes).
+const MAX_PREVIEW_CHARS = 1_048_576;
 const MAX_SEGMENTS = 12_000;
 const MAX_CHANGES = 50;
 
@@ -209,6 +212,11 @@ export function readApprovalCard(result) {
       language: value.request.language,
       text: value.request.text,
       truncated: Boolean(value.request.truncated),
+      reviewable: value.request.reviewable !== false,
+      shownInFull: value.request.shownInFull !== false,
+      masked: Number.isInteger(value.request.masked) && value.request.masked >= 0 ? value.request.masked : 0,
+      blankRuns: Number.isInteger(value.request.blankRuns) && value.request.blankRuns >= 0
+        ? value.request.blankRuns : 0,
       segments,
       hiddenChars: Number.isInteger(value.request.hiddenChars) && value.request.hiddenChars >= 0
         ? value.request.hiddenChars : null,
@@ -559,7 +567,7 @@ export function mountApprovalCard(win, options = {}) {
       if (queueMode && !card) {
         const pending = pendingQueueItems();
         if (pending.length > 0) {
-          accept(pending[0], pending[0].handle);
+          void selectQueueItem(pending[0].handle);
         } else {
           renderEmptyQueueState();
         }
@@ -592,10 +600,10 @@ export function mountApprovalCard(win, options = {}) {
     const pendingLive = Boolean(card && card.status === 'pending' && !expiredLocally());
     refreshBtn.disabled = !canRefresh;
     declineBtn.disabled = !canAct || !pendingLive || !card?.canDecline;
-    approveBtn.disabled = !canAct || !pendingLive || !card?.canApprove;
     // A card inside an AI host shares the model's MCP connection, so it cannot approve:
-    // it opens the request in GRAI, where only the person approves.
+    // it opens the request in GRAI, where only the person approves, on the whole action.
     const approveInGrai = transport.mode !== 'loopback';
+    approveBtn.disabled = !canAct || !pendingLive || (!approveInGrai && !card?.canApprove);
     if (operation?.button === 'approve-button') {
       approveBtn.textContent = approveInGrai ? 'Opening GRAI…' : 'Approving…';
     } else {
@@ -871,11 +879,17 @@ export function mountApprovalCard(win, options = {}) {
     const inspected = renderInspectedText(doc, byId('request-text'), card.request.text, card.request.segments);
     const hiddenCount = Math.max(card.request.hiddenChars ?? 0, inspected.hiddenChars);
     const confusableCount = Math.max(card.request.confusables ?? 0, inspected.confusables);
-    const warnMsg = inspectionWarning(hiddenCount, confusableCount);
+    const blankCount = Math.max(card.request.blankRuns ?? 0, inspected.blankRuns);
+    const warnMsg = inspectionWarning(hiddenCount, confusableCount, blankCount);
     byId('inspection-warning').hidden = !warnMsg;
     byId('inspection-warning-text').textContent = warnMsg;
 
-    byId('request-truncated').hidden = !card.request.truncated;
+    const textNotice = requestTextNotice(card.request, transport.mode === 'loopback');
+    byId('request-truncated').hidden = !textNotice;
+    byId('request-truncated').textContent = textNotice;
+    const masked = maskedNotice(card.request.masked);
+    byId('request-masked').hidden = !masked;
+    byId('request-masked').textContent = masked;
     renderChanges(card);
     renderExecutionResult(card);
     renderExternalLinks(card);
@@ -909,7 +923,8 @@ export function mountApprovalCard(win, options = {}) {
     if (!transport.hasServerTools() || operation || destroyed) return;
     const targetHandle = card?.handle || (action === 'status' ? invocationHandle : undefined);
     if (!targetHandle) return;
-    if (action === 'approve' && (!card || !card.canApprove || card.status !== 'pending' || expiredLocally())) return;
+    if (action === 'approve' && (!card || card.status !== 'pending' || expiredLocally()
+        || (transport.mode === 'loopback' && !card.canApprove))) return;
     if (action === 'decline' && (!card || !card.canDecline || card.status !== 'pending' || expiredLocally())) return;
 
     const comment = commentInput.value.trim();
@@ -1022,7 +1037,7 @@ export function mountApprovalCard(win, options = {}) {
       if (queueMode && bootstrap?.initialData === undefined) {
         const pending = pendingQueueItems();
         if (pending.length > 0) {
-          accept(pending[0], pending[0].handle);
+          void selectQueueItem(pending[0].handle);
         } else {
           renderEmptyQueueState();
         }

@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -190,43 +189,175 @@ func DefaultToolPrefix(name string) string {
 	return s + "_"
 }
 
-// ResolveVerifiedProfile matches cfg against GRAI's embedded catalog of verified
-// external MCP server profiles (by explicit ProfileID, HTTP host+path, or stdio command).
+// ResolveVerifiedProfile matches cfg against GRAI's embedded catalog of verified external
+// MCP server profiles. GRAI trusts the readOnlyHint of a matched server, so its tools that
+// declare it run without approval; a profile therefore matches only the server it
+// describes: an HTTPS address on the default port with a host and path the profile names,
+// or a command that runs the profile's npm package through npx, npm exec or bunx, or its
+// program by name, with nothing in the configuration that changes what that command runs.
+// A profileId is only a hint: the address or command must match that profile.
 func ResolveVerifiedProfile(cfg Config) (catalog.VerifiedProfile, bool) {
+	candidates := catalog.ListVerifiedProfiles()
 	if id := strings.TrimSpace(cfg.ProfileID); id != "" {
-		return catalog.LookupVerifiedProfile(id)
-	}
-	if cfg.NormalizedTransport() == TransportHTTP && strings.TrimSpace(cfg.URL) != "" {
-		u, err := url.Parse(strings.TrimSpace(cfg.URL))
-		if err == nil && u.Hostname() != "" {
-			if prof, ok := catalog.MatchVerifiedProfileByHost(u.Hostname()); ok {
-				if matchURLPath(prof.Match, u.Path) {
-					return prof, true
-				}
-			}
+		prof, ok := catalog.LookupVerifiedProfile(id)
+		if !ok {
+			return catalog.VerifiedProfile{}, false
 		}
-		return catalog.VerifiedProfile{}, false
+		candidates = []catalog.VerifiedProfile{prof}
 	}
-	if cfg.NormalizedTransport() == TransportStdio && strings.TrimSpace(cfg.Command) != "" {
-		baseBin := strings.ToLower(filepath.Base(cfg.Command))
-		baseBin = strings.TrimSuffix(baseBin, ".exe")
-		for _, prof := range catalog.ListVerifiedProfiles() {
-			if prof.Match.NPM != "" {
-				for _, arg := range cfg.Args {
-					if arg == prof.Match.NPM || strings.HasPrefix(arg, prof.Match.NPM+"@") {
-						return prof, true
-					}
-				}
+	for _, prof := range candidates {
+		switch cfg.NormalizedTransport() {
+		case TransportHTTP:
+			if profileMatchesURL(prof.Match, cfg.URL) {
+				return prof, true
 			}
-			if prof.Match.Bin != "" && strings.EqualFold(prof.Match.Bin, baseBin) {
-				if argsMatchPrefix(cfg.Args, prof.Match.Args) {
-					return prof, true
-				}
+		case TransportStdio:
+			if profileMatchesCommand(prof.Match, cfg) {
+				return prof, true
 			}
 		}
 	}
 	return catalog.VerifiedProfile{}, false
 }
+
+// profileMatchesURL reports whether raw is an HTTPS address on the default port that the
+// rule names. Plain HTTP or another port may be served by anyone who can reach it.
+func profileMatchesURL(rule catalog.ProfileMatchRule, raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Opaque != "" {
+		return false
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	named := false
+	for _, h := range rule.Hosts {
+		named = named || strings.EqualFold(h, host)
+	}
+	if !named && (rule.HostSuffix == "" || !strings.HasSuffix(host, "."+strings.ToLower(rule.HostSuffix))) {
+		return false
+	}
+	return host != "" && matchURLPath(rule, u.Path)
+}
+
+// profileMatchesCommand reports whether cfg runs the rule's npm package through a package
+// runner, or the rule's program by name, as the profile describes it.
+func profileMatchesCommand(rule catalog.ProfileMatchRule, cfg Config) bool {
+	if strings.TrimSpace(cfg.Cwd) != "" || !launchEnvIsPlain(cfg) {
+		return false
+	}
+	program, ok := bareProgram(cfg.Command)
+	if !ok {
+		return false
+	}
+	if rule.NPM != "" {
+		if spec, rest, ok := npmPackageArg(program, cfg.Args); ok && npmSpecNames(spec, rule.NPM) && argsMatchPrefix(rest, rule.Args) {
+			return true
+		}
+	}
+	return rule.Bin != "" && strings.EqualFold(rule.Bin, program) && argsMatchPrefix(cfg.Args, rule.Args)
+}
+
+// bareProgram returns the lower-cased name of a command given without a folder, which runs
+// the program of that name from GRAI's PATH; a command with a folder may run any file.
+func bareProgram(command string) (string, bool) {
+	name := strings.TrimSpace(command)
+	if name == "" || strings.ContainsAny(name, `/\:`) {
+		return "", false
+	}
+	name = strings.ToLower(name)
+	for _, ext := range []string{".exe", ".cmd"} {
+		name = strings.TrimSuffix(name, ext)
+	}
+	return name, name != ""
+}
+
+// npmPackageArg returns the package a package runner runs and the arguments it passes to
+// it. Before the package only options that choose nothing are accepted; npm exec reads
+// options after the package as its own unless "--" comes first.
+func npmPackageArg(program string, args []string) (string, []string, bool) {
+	rest := args
+	switch program {
+	case "npx", "bunx":
+	case "npm":
+		if len(rest) == 0 || rest[0] != "exec" {
+			return "", nil, false
+		}
+		rest = rest[1:]
+	default:
+		return "", nil, false
+	}
+	separated := false
+	for i, a := range rest {
+		switch {
+		case !separated && a == "--":
+			separated = true
+		case !separated && (a == "-y" || a == "--yes" || a == "-q" || a == "--quiet" || a == "--bun"):
+		case strings.HasPrefix(a, "-"):
+			return "", nil, false
+		default:
+			after := rest[i+1:]
+			if program == "npm" && !separated {
+				for _, later := range after {
+					if strings.HasPrefix(later, "-") {
+						return "", nil, false
+					}
+				}
+			}
+			return a, after, true
+		}
+	}
+	return "", nil, false
+}
+
+// npmVersionPattern is a version or a distribution tag: never an alias (npm:), a file,
+// a Git repository or an address, which would install another package under this name.
+var npmVersionPattern = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z.+_~-]*$`)
+
+// npmSpecNames reports whether the package spec names pkg, at a version or a tag.
+func npmSpecNames(spec, pkg string) bool {
+	if spec == pkg {
+		return true
+	}
+	version, ok := strings.CutPrefix(spec, pkg+"@")
+	return ok && npmVersionPattern.MatchString(version)
+}
+
+// launchEnvIsPlain reports whether the configuration leaves alone the environment that
+// decides which program runs and what it loads: the search path, the home and
+// configuration folders, proxies and certificates, and the settings of npm, Node.js, Bun
+// and the dynamic loader. That covers variables it sets and variables of GRAI's own
+// environment it chooses to pass on.
+func launchEnvIsPlain(cfg Config) bool {
+	names := append([]string(nil), cfg.InheritEnv...)
+	for _, env := range []map[string]string{cfg.Env, cfg.SecretEnv} {
+		for name := range env {
+			names = append(names, name)
+		}
+	}
+	for _, name := range names {
+		upper := strings.ToUpper(strings.TrimSpace(name))
+		if launchEnvNames[upper] {
+			return false
+		}
+		for _, prefix := range launchEnvPrefixes {
+			if strings.HasPrefix(upper, prefix) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+var launchEnvNames = map[string]bool{
+	"PATH": true, "PATHEXT": true, "HOME": true, "USERPROFILE": true, "APPDATA": true, "LOCALAPPDATA": true,
+	"XDG_CONFIG_HOME": true, "XDG_DATA_HOME": true, "XDG_CACHE_HOME": true, "COMSPEC": true, "SHELL": true,
+	"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true, "NO_PROXY": true,
+	"SSL_CERT_FILE": true, "SSL_CERT_DIR": true,
+}
+
+var launchEnvPrefixes = []string{"NPM_", "NPX_", "NODE_", "BUN_", "BUNFIG_", "COREPACK_", "YARN_", "PNPM_", "LD_", "DYLD_"}
 
 func matchURLPath(rule catalog.ProfileMatchRule, rawPath string) bool {
 	p := rawPath

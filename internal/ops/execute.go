@@ -1,17 +1,22 @@
 package ops
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gaterook/grai/internal/approval"
 	"github.com/gaterook/grai/internal/audit"
@@ -711,6 +716,11 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 	if clientName == "" {
 		clientName = "mcp-client"
 	}
+	// Classification, the preview the person approves and the run all read these bytes.
+	argsRaw, argErr := checkToolArguments(req.Arguments)
+	if argErr != nil {
+		return ToolCallResponse{Status: "error", RuleID: "core.arguments", Reason: argErr.Error()}, nil
+	}
 
 	grant, ep, err := e.EnsureClientGrant(ctx, clientName, epSlug)
 	if err != nil {
@@ -727,10 +737,6 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 	if !conn.Enabled {
 		reason := fmt.Sprintf("Connection %q is disabled.", conn.Name)
 		callID, _ := randomPrefixedID("call_")
-		argsRaw := req.Arguments
-		if len(argsRaw) == 0 || string(argsRaw) == "null" {
-			argsRaw = json.RawMessage(`{}`)
-		}
 		maskedArgs, _, _ := e.masker.TreeJSON(argsRaw, nil, mask.SecretsOnly)
 		_ = e.store.AppendToolCall(ctx, &audit.ToolCallRow{
 			CallID:         callID,
@@ -771,11 +777,6 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 	}
 	if !store.VerifyToolPair(e.vault, tp) {
 		return ToolCallResponse{Status: "denied", RuleID: "core.integrity", Reason: "Tool configuration failed integrity verification."}, nil
-	}
-
-	argsRaw := req.Arguments
-	if len(argsRaw) == 0 || string(argsRaw) == "null" {
-		argsRaw = json.RawMessage(`{}`)
 	}
 
 	// OFF is denied and audited locally by the policy engine. Never refresh a
@@ -1197,6 +1198,14 @@ func (e *Engine) DecideApproval(ctx context.Context, req DecideApprovalRequest) 
 		return store.Approval{}, fmt.Errorf("%w: invalid decision %q (want approve or decline)", ErrInvalidInput, req.Decision)
 	}
 
+	if action == approval.DecisionApprove {
+		var preview gpp.ActionPreview
+		_ = json.Unmarshal(ap.ActionPreviewJSON, &preview)
+		if review, _ := e.approvalReviewText(ap, preview); len(review.Text) > approvalReviewBytes {
+			return store.Approval{}, fmt.Errorf("%w: this request is too long to review in full (more than %d bytes): decline it and ask for a smaller one", ErrInvalidInput, approvalReviewBytes)
+		}
+	}
+
 	digestPrefix := strings.TrimPrefix(strings.TrimSpace(req.DigestPrefix), "sha256:")
 	via := strings.TrimSpace(req.Via)
 	if via == "" {
@@ -1311,13 +1320,23 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 		return failed, nil
 	}
 
-	// Extract stored arguments from canonical CallJSON.
-	var callDoc struct {
-		Arguments json.RawMessage `json:"arguments"`
-	}
-	_ = json.Unmarshal(ap.CallJSON, &callDoc)
-	if len(callDoc.Arguments) == 0 {
-		callDoc.Arguments = json.RawMessage(`{}`)
+	args, argErr := approvedArguments(ap.CallJSON)
+	if argErr != nil {
+		e.recordToolCallDetail(ctx, toolCallDetailInput{
+			CallID:         ap.ID,
+			ConnectionType: conn.Type,
+			ConnectionEnv:  conn.Env,
+			ClientName:     ap.ClientLabel,
+			ToolName:       ap.ToolName,
+			PolicyReason:   argErr.Error(),
+			ErrorDetail:    argErr.Error(),
+			ApprovalID:     ap.ID,
+			MaskMode:       mask.SecretsOnly,
+		})
+		failed, _ := e.approvals.Fail(ctx, ap.ID, ap.Version, argErr.Error(), false)
+		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+		e.notifyApproval(ap.ID, ap.Handle)
+		return failed, nil
 	}
 
 	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
@@ -1348,7 +1367,7 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 			return nil
 		}
 	}
-	res, _, execErr := e.executeConnectorTool(ctx, conn, connCfg, mod, ap.ClientID, ap.ID, ap.ToolName, callDoc.Arguments, true, ap.ID, ap.PreparedStateJSON, *verified.Decision, recheck)
+	res, _, execErr := e.executeConnectorTool(ctx, conn, connCfg, mod, ap.ClientID, ap.ID, ap.ToolName, args, true, ap.ID, ap.PreparedStateJSON, *verified.Decision, recheck)
 	if execErr != nil {
 		e.recordToolCallDetail(ctx, toolCallDetailInput{
 			CallID:         ap.ID,
@@ -1356,7 +1375,7 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 			ConnectionEnv:  conn.Env,
 			ClientName:     ap.ClientLabel,
 			ToolName:       ap.ToolName,
-			ArgsRaw:        callDoc.Arguments,
+			ArgsRaw:        args,
 			Preview:        preview,
 			ErrorDetail:    execErr.Error(),
 			ApprovalID:     ap.ID,
@@ -1374,7 +1393,7 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 		ConnectionEnv:  conn.Env,
 		ClientName:     ap.ClientLabel,
 		ToolName:       ap.ToolName,
-		ArgsRaw:        callDoc.Arguments,
+		ArgsRaw:        args,
 		Preview:        preview,
 		Result:         &res,
 		ErrorDetail:    extractToolErrorText(res),
@@ -1400,12 +1419,17 @@ func (e *Engine) executeApprovedChangeRequest(ctx context.Context, ap store.Appr
 		return failed, nil
 	}
 
-	var cr map[string]any
-	if err := json.Unmarshal(ap.ChangeRequestJSON, &cr); err != nil {
-		failed, _ := e.approvals.Fail(ctx, ap.ID, ap.Version, "invalid change request payload: "+err.Error(), false)
+	// Apply the change request the digest covers: the copy inside CallJSON, not the
+	// change_request_json column, which the row's MAC does not cover.
+	var call struct {
+		ChangeRequest map[string]any `json:"changeRequest"`
+	}
+	if err := json.Unmarshal(ap.CallJSON, &call); err != nil || call.ChangeRequest == nil {
+		failed, _ := e.approvals.Fail(ctx, ap.ID, ap.Version, "invalid change request payload", false)
 		e.notifyApproval(ap.ID, ap.Handle)
 		return failed, nil
 	}
+	cr := call.ChangeRequest
 
 	changeType, _ := cr["changeType"].(string)
 	var resultObj any
@@ -1446,59 +1470,7 @@ func (e *Engine) executeApprovedChangeRequest(ctx context.Context, ap store.Appr
 		resultObj = map[string]any{"connection": sum, "toolCount": toolCount}
 
 	case "mode_weakening", "policy_change", "bypass":
-		epSlug, _ := cr["endpointSlug"].(string)
-		if epSlug == "" {
-			epSlug = ap.EndpointSlug
-		}
-		connName, _ := cr["connection"].(string)
-		toolName, _ := cr["toolName"].(string)
-		targetMode, _ := cr["targetMode"].(string)
-		bypassMin, _ := cr["tempBypassMinutes"].(float64)
-
-		ep, err := e.store.GetEndpointBySlug(ctx, epSlug)
-		if err != nil {
-			applyErr = err
-			break
-		}
-		conn, err := e.resolveConnection(ctx, connName)
-		if err != nil {
-			applyErr = err
-			break
-		}
-		tp, err := e.store.GetToolPair(ctx, ep.ID, conn.ID, toolName)
-		if err != nil {
-			applyErr = err
-			break
-		}
-		prevMode := tp.Mode
-		if targetMode != "" {
-			tp.Mode = strings.ToUpper(targetMode)
-		}
-		if bypassMin > 0 {
-			until := e.store.Now().Add(time.Duration(bypassMin) * time.Minute).UnixMilli()
-			tp.TempBypassUntil = &until
-		}
-		if limMap, ok := cr["limitsOverride"].(map[string]any); ok && len(limMap) > 0 {
-			b, _ := json.Marshal(limMap)
-			tp.LimitsJSON = json.RawMessage(b)
-		}
-		if err := e.store.UpsertToolPair(ctx, &tp); err != nil {
-			applyErr = err
-			break
-		}
-		_ = e.store.AppendSetupChange(ctx, &audit.SetupChangeRow{
-			What:           changeType,
-			Subject:        conn.Name + "/" + tp.ToolName,
-			ChangeFrom:     prevMode,
-			ChangeTo:       tp.Mode,
-			Reason:         "approved " + ap.ID,
-			ByActor:        actor,
-			Env:            conn.Env,
-			EndpointSlug:   ep.Slug,
-			ConnectionName: conn.Name,
-		})
-		e.emitToolsChanged()
-		resultObj = map[string]any{"toolPair": tp}
+		resultObj, applyErr = e.applyPolicyChange(ctx, ap, cr, actor)
 
 	default:
 		applyErr = fmt.Errorf("unsupported changeType %q", changeType)
@@ -1521,8 +1493,136 @@ func (e *Engine) executeApprovedChangeRequest(ctx context.Context, ap store.Appr
 	return completed, nil
 }
 
-// RequestPolicyChange creates a 1-click change_request approval for widening a tool mode,
-// enabling temporary bypass, or adjusting per-connection policy limits.
+// maxTempBypassMinutes caps the temporary bypass a change request can ask for.
+const maxTempBypassMinutes = 24 * 60
+
+// limitKey is a policy key that a tool pair's overrides may narrow.
+type limitKey struct {
+	section string
+	spec    policy.KeySpec
+}
+
+// limitKeysFor returns the keys a pair on a connection of connType may narrow: those of
+// the general sections and of the connector's own section that have a stricter rule.
+func limitKeysFor(connType string) map[string][]limitKey {
+	schemas := policy.DefaultSchemas()
+	sections := []string{"masking", "limits", "approvals"}
+	if own := schemas.SectionOf(connType); own != "" {
+		sections = append(sections, own)
+	}
+	out := map[string][]limitKey{}
+	for _, sec := range sections {
+		for key, spec := range schemas.Sections[sec].Keys {
+			if spec.Stricter != "" {
+				out[key] = append(out[key], limitKey{section: sec, spec: spec})
+			}
+		}
+	}
+	return out
+}
+
+// validLimitValue reports whether v has the type the stricter rule op compares.
+func validLimitValue(op string, v any) bool {
+	switch op {
+	case "min", "min-positive":
+		// A whole number of at least 1: GRAI and the workers read 0 as "not set" and cut
+		// fractions to whole numbers, so 0 or 0.5 would loosen the limit the card shows
+		// as tightened.
+		var f float64
+		switch n := v.(type) {
+		case float64:
+			f = n
+		case int:
+			f = float64(n)
+		case int64:
+			f = float64(n)
+		case json.Number:
+			parsed, err := n.Float64()
+			if err != nil {
+				return false
+			}
+			f = parsed
+		default:
+			return false
+		}
+		return f >= 1 && f <= 1<<53 && f == math.Trunc(f)
+	case "or", "and":
+		_, ok := v.(bool)
+		return ok
+	case "union", "intersect":
+		list, ok := v.([]any)
+		if !ok {
+			return false
+		}
+		for _, item := range list {
+			if _, ok := item.(string); !ok {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// checkLimitOverrides refuses keys a pair cannot narrow and values of the wrong type.
+func checkLimitOverrides(connType string, limits map[string]any) (map[string][]limitKey, error) {
+	keys := limitKeysFor(connType)
+	for k, v := range limits {
+		specs, ok := keys[k]
+		if !ok {
+			return nil, fmt.Errorf("%w: limits_override: %q is not a limit GRAI can narrow on this connection", ErrInvalidInput, k)
+		}
+		if !validLimitValue(specs[0].spec.Stricter, v) {
+			return nil, fmt.Errorf("%w: limits_override: %q has a value of the wrong type", ErrInvalidInput, k)
+		}
+	}
+	return keys, nil
+}
+
+// mergeLimitOverrides narrows a pair's overrides key by key with each key's stricter
+// rule, so an approved change never loosens a limit approved before it.
+func mergeLimitOverrides(current, limits map[string]any, keys map[string][]limitKey) map[string]any {
+	out := map[string]any{}
+	if b, err := json.Marshal(current); err == nil {
+		_ = json.Unmarshal(b, &out)
+	}
+	names := make([]string, 0, len(limits))
+	for k := range limits {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, k := range names {
+		spec := keys[k][0].spec
+		out[k] = policy.Merge(spec.Stricter, spec.Empty, out[k], limits[k])
+	}
+	return out
+}
+
+func sectionValue(sections map[string]any, sec, key string) any {
+	if m, ok := sections[sec].(map[string]any); ok {
+		return m[key]
+	}
+	return nil
+}
+
+func durationText(minutes int) string {
+	if minutes%60 == 0 {
+		if minutes == 60 {
+			return "1 hour"
+		}
+		return fmt.Sprintf("%d hours", minutes/60)
+	}
+	if minutes == 1 {
+		return "1 minute"
+	}
+	return fmt.Sprintf("%d minutes", minutes)
+}
+
+// RequestPolicyChange asks the person to approve a change to one tool on one connection:
+// a different mode, a temporary bypass, or narrower limits. GRAI checks the change, writes
+// the card's headline from what the change does, and shows the reason the model gave as
+// a quote. The approval binds the connection's id, environment, configuration version
+// and the tool's current mode, so it applies only to what the person saw.
 func (e *Engine) RequestPolicyChange(ctx context.Context, req RequestPolicyChangeRequest) (ApprovalCardView, store.Approval, error) {
 	epSlug := strings.TrimSpace(req.EndpointSlug)
 	if epSlug == "" {
@@ -1536,91 +1636,171 @@ func (e *Engine) RequestPolicyChange(ctx context.Context, req RequestPolicyChang
 	if clientName == "" {
 		clientName = "mcp-client"
 	}
+	if strings.TrimSpace(req.Connection) == "" || strings.TrimSpace(req.ToolName) == "" {
+		return ApprovalCardView{}, store.Approval{}, fmt.Errorf("%w: a policy change names a connection and a tool", ErrInvalidInput)
+	}
+	conn, err := e.resolveConnection(ctx, req.Connection)
+	if err != nil {
+		return ApprovalCardView{}, store.Approval{}, err
+	}
+	tp, err := e.store.GetToolPair(ctx, ep.ID, conn.ID, strings.TrimSpace(req.ToolName))
+	if errors.Is(err, store.ErrNotFound) {
+		return ApprovalCardView{}, store.Approval{}, fmt.Errorf("%w: tool %q on connection %q", ErrNotFound, req.ToolName, conn.Name)
+	}
+	if err != nil {
+		return ApprovalCardView{}, store.Approval{}, err
+	}
+	td := e.resolveToolDefForPair(conn, tp)
+	current := gpp.Mode(tp.Mode)
+	envUpper := strings.ToUpper(conn.Env)
 
-	changeType := strings.ToLower(strings.TrimSpace(req.ChangeType))
-	if changeType == "" {
-		if req.TempBypassMinutes > 0 {
-			changeType = "bypass"
-		} else if req.TargetMode != "" {
-			changeType = "mode_weakening"
-		} else {
-			changeType = "policy_change"
+	var changes []any
+	var lines, headline []string
+	var targetMode gpp.Mode
+	if raw := strings.TrimSpace(req.TargetMode); raw != "" {
+		want, ok := parseToolMode(raw)
+		if !ok {
+			return ApprovalCardView{}, store.Approval{}, fmt.Errorf("%w: invalid target_mode %q (want OFF, READ_ONLY, APPROVAL or BYPASS)", ErrInvalidInput, req.TargetMode)
 		}
+		if refusal := modeRefusalForDirectOperator(td, conn.Type, want, ep.ReadOnly, ep.Slug); refusal != "" {
+			return ApprovalCardView{}, store.Approval{}, fmt.Errorf("%w: %s", ErrInvalidInput, refusal)
+		}
+		if want != current {
+			targetMode = want
+			changes = append(changes, map[string]any{"field": "mode (" + tp.ToolName + ")", "from": string(current), "to": string(want)})
+			lines = append(lines, fmt.Sprintf("Mode: %s → %s", current, want))
+			headline = append(headline, fmt.Sprintf("set %s to %s (now %s)", tp.ToolName, want, current))
+		}
+	}
+
+	bypass := req.TempBypassMinutes
+	if bypass != 0 {
+		if bypass < 0 || bypass > maxTempBypassMinutes {
+			return ApprovalCardView{}, store.Approval{}, fmt.Errorf("%w: temp_bypass_minutes must be between 1 and %d", ErrInvalidInput, maxTempBypassMinutes)
+		}
+		if refusal := modeRefusalForDirectOperator(td, conn.Type, gpp.ModeBypass, ep.ReadOnly, ep.Slug); refusal != "" {
+			return ApprovalCardView{}, store.Approval{}, fmt.Errorf("%w: %s", ErrInvalidInput, refusal)
+		}
+		if after := current; (targetMode == "" && after == gpp.ModeOff) || targetMode == gpp.ModeOff {
+			return ApprovalCardView{}, store.Approval{}, fmt.Errorf("%w: %s is Off, so a temporary bypass would not apply: ask for a different mode instead", ErrInvalidInput, tp.ToolName)
+		}
+		changes = append(changes, map[string]any{"field": "temporary bypass (" + tp.ToolName + ")", "from": "", "to": durationText(bypass) + " without approval"})
+		lines = append(lines, fmt.Sprintf("Temporary bypass: every call runs without approval for %s after you approve", durationText(bypass)))
+		headline = append(headline, fmt.Sprintf("let %s run without approval for %s", tp.ToolName, durationText(bypass)))
+	}
+
+	var limits map[string]any
+	if len(req.LimitsOverride) > 0 {
+		keys, err := checkLimitOverrides(conn.Type, req.LimitsOverride)
+		if err != nil {
+			return ApprovalCardView{}, store.Approval{}, err
+		}
+		pv, connCfg, _, err := e.buildPairView(ctx, ep, conn, tp)
+		if err != nil {
+			return ApprovalCardView{}, store.Approval{}, err
+		}
+		before := e.policy.Merged(pv, connCfg)
+		pv.Overrides = mergeLimitOverrides(pv.Overrides, req.LimitsOverride, keys)
+		after := e.policy.Merged(pv, connCfg)
+		names := make([]string, 0, len(req.LimitsOverride))
+		for k := range req.LimitsOverride {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		var narrowed []string
+		for _, k := range names {
+			changed := false
+			for _, lk := range keys[k] {
+				from, to := sectionValue(before, lk.section, k), sectionValue(after, lk.section, k)
+				fb, _ := json.Marshal(from)
+				tb, _ := json.Marshal(to)
+				if bytes.Equal(fb, tb) {
+					continue
+				}
+				changed = true
+				field := lk.section + "." + k
+				changes = append(changes, map[string]any{"field": field, "from": fmtAny(from), "to": fmtAny(to)})
+				lines = append(lines, fmt.Sprintf("%s: %s → %s", field, fmtAny(from), fmtAny(to)))
+				narrowed = append(narrowed, fmt.Sprintf("%s to %s", field, fmtAny(to)))
+			}
+			if !changed {
+				return ApprovalCardView{}, store.Approval{}, fmt.Errorf("%w: limits_override: %s=%s is not stricter than the limit %s has now: limits can only be narrowed", ErrInvalidInput, k, fmtAny(req.LimitsOverride[k]), tp.ToolName)
+			}
+		}
+		limits = req.LimitsOverride
+		headline = append(headline, "narrow "+strings.Join(narrowed, ", ")+" for "+tp.ToolName)
+	}
+
+	if len(changes) == 0 {
+		return ApprovalCardView{}, store.Approval{}, fmt.Errorf("%w: nothing to change: give target_mode, temp_bypass_minutes or limits_override", ErrInvalidInput)
+	}
+
+	// The change type follows from what changes, not from what the model called it.
+	changeType := "policy_change"
+	if rankTo, ok := modeStrictnessRank(targetMode); ok && targetMode != "" {
+		if rankFrom, ok := modeStrictnessRank(current); !ok || rankTo < rankFrom {
+			changeType = "mode_weakening"
+		}
+	}
+	if changeType == "policy_change" && bypass > 0 {
+		changeType = "bypass"
+	}
+
+	summary := strings.Join(headline, "; ")
+	summary = strings.ToUpper(summary[:1]) + summary[1:] + fmt.Sprintf(" on %s (%s)", conn.Name, envUpper)
+	reason := strings.TrimSpace(req.Reason)
+	preview := fmt.Sprintf("Connection: %s (%s) · tool %s · endpoint %s\n%s\n", conn.Name, envUpper, tp.ToolName, ep.Slug, strings.Join(lines, "\n"))
+	if reason != "" {
+		// Quoted, so the model's words cannot pass for GRAI's or push the change out of view.
+		preview += "\nReason given by the AI (GRAI did not check it):\n" + strconv.Quote(reason) + "\n"
+	}
+	if limits == nil {
+		limits = map[string]any{}
+	}
+
+	crDoc := map[string]any{
+		"changeType":        changeType,
+		"endpointId":        ep.ID,
+		"endpointSlug":      ep.Slug,
+		"clientName":        clientName,
+		"connectionId":      conn.ID,
+		"connection":        conn.Name,
+		"env":               conn.Env,
+		"configVersion":     conn.ConfigVersion,
+		"toolName":          tp.ToolName,
+		"fromMode":          string(current),
+		"targetMode":        string(targetMode),
+		"tempBypassMinutes": bypass,
+		"limitsOverride":    limits,
+		"reason":            reason,
+		"changes":           changes,
+	}
+	crBytes, err := canonical.Marshal(crDoc)
+	if err != nil {
+		return ApprovalCardView{}, store.Approval{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 
 	g, _, gerr := e.EnsureClientGrant(ctx, clientName, ep.Slug)
 	if gerr != nil {
 		return ApprovalCardView{}, store.Approval{}, gerr
 	}
-	clientID := g.ID
-
-	var changes []map[string]any
-	env := gpp.EnvDev
-	if epEnv := gpp.ParseEndpointEnv(ep.Env); epEnv != "" {
-		env = epEnv
-	}
-	connID := ""
-	connName := req.Connection
-	if req.Connection != "" {
-		if conn, cerr := e.resolveConnection(ctx, req.Connection); cerr == nil {
-			connID = conn.ID
-			connName = conn.Name
-			env = gpp.ParseEnv(conn.Env)
-			if req.ToolName != "" {
-				if tp, terr := e.store.GetToolPair(ctx, ep.ID, conn.ID, req.ToolName); terr == nil && req.TargetMode != "" {
-					changes = append(changes, map[string]any{
-						"field": "mode (" + req.ToolName + ")",
-						"from":  tp.Mode,
-						"to":    strings.ToUpper(req.TargetMode),
-					})
-				}
-			}
-		}
-	}
-	if req.TempBypassMinutes > 0 {
-		changes = append(changes, map[string]any{
-			"field": "tempBypass",
-			"to":    fmt.Sprintf("%d minutes", req.TempBypassMinutes),
-		})
-	}
-
-	crDoc := map[string]any{
-		"changeType":        changeType,
-		"endpointSlug":      ep.Slug,
-		"clientName":        clientName,
-		"connection":        connName,
-		"toolName":          req.ToolName,
-		"targetMode":        strings.ToUpper(req.TargetMode),
-		"tempBypassMinutes": req.TempBypassMinutes,
-		"limitsOverride":    req.LimitsOverride,
-		"reason":            req.Reason,
-		"changes":           changes,
-	}
-	crBytes, _ := canonical.Marshal(crDoc)
-	previewText, _ := json.MarshalIndent(crDoc, "", "  ")
-
-	summary := req.Reason
-	if summary == "" {
-		summary = fmt.Sprintf("Policy change (%s) on %s/%s", changeType, connName, req.ToolName)
-	}
-
 	ticket, err := e.approvals.RequestOrReuse(ctx, approval.NewRequest{
 		Kind:          store.ApprovalKindChangeRequest,
 		EndpointID:    ep.ID,
 		EndpointSlug:  ep.Slug,
-		ClientID:      clientID,
+		ClientID:      g.ID,
 		ClientLabel:   clientName,
-		ConnectionID:  connID,
-		Connection:    connName,
-		Env:           env,
-		ToolName:      req.ToolName,
+		ConnectionID:  conn.ID,
+		Connection:    conn.Name,
+		Env:           gpp.ParseEnv(conn.Env),
+		ToolName:      tp.ToolName,
 		ToolKey:       changeType,
 		ChangeRequest: json.RawMessage(crBytes),
 		Preview: gpp.ActionPreview{
 			Kind:     "change_request",
-			Language: "json",
-			Text:     string(previewText),
-			Target:   connName,
+			Language: "text",
+			Text:     preview,
+			Target:   conn.Name,
 			Summary:  summary,
 		},
 		RuleID: "core.change-request." + changeType,
@@ -1630,6 +1810,98 @@ func (e *Engine) RequestPolicyChange(ctx context.Context, req RequestPolicyChang
 	}
 	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	return e.BuildApprovalCard(ctx, ticket.Approval), ticket.Approval, nil
+}
+
+// applyPolicyChange applies an approved policy change to the tool pair it was asked for,
+// if the connection and the tool are still as the person saw them.
+func (e *Engine) applyPolicyChange(ctx context.Context, ap store.Approval, cr map[string]any, actor string) (any, error) {
+	text := func(k string) string { v, _ := cr[k].(string); return v }
+	number := func(k string) (int64, bool) {
+		switch v := cr[k].(type) {
+		case float64:
+			if v == math.Trunc(v) && math.Abs(v) < 1<<53 {
+				return int64(v), true
+			}
+		case json.Number:
+			n, err := v.Int64()
+			return n, err == nil
+		}
+		return 0, false
+	}
+	connID := text("connectionId")
+	if connID == "" || connID != ap.ConnectionID || text("endpointId") != ap.EndpointID {
+		return nil, errors.New("this change request does not name the connection it was asked for, so nothing was applied: ask again")
+	}
+	ep, err := e.store.GetEndpoint(ctx, ap.EndpointID)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := e.store.GetConnection(ctx, connID)
+	if err != nil {
+		return nil, fmt.Errorf("the connection of this change request is gone, so nothing was applied: %w", err)
+	}
+	if version, ok := number("configVersion"); !ok || version != conn.ConfigVersion || text("env") != conn.Env {
+		return nil, fmt.Errorf("%s changed after this approval was requested, so nothing was applied: ask again", conn.Name)
+	}
+	tp, err := e.store.GetToolPair(ctx, ep.ID, conn.ID, text("toolName"))
+	if err != nil {
+		return nil, err
+	}
+	if tp.Mode != text("fromMode") {
+		return nil, fmt.Errorf("%s on %s is %s now, not %s as when this approval was requested, so nothing was applied: ask again", tp.ToolName, conn.Name, tp.Mode, text("fromMode"))
+	}
+	td := e.resolveToolDefForPair(conn, tp)
+	prevMode := tp.Mode
+	if raw := text("targetMode"); raw != "" {
+		want, ok := parseToolMode(raw)
+		if !ok {
+			return nil, fmt.Errorf("invalid target mode %q", raw)
+		}
+		if refusal := modeRefusalForDirectOperator(td, conn.Type, want, ep.ReadOnly, ep.Slug); refusal != "" {
+			return nil, errors.New(refusal)
+		}
+		tp.Mode = string(want)
+	}
+	if minutes, ok := number("tempBypassMinutes"); !ok || minutes < 0 || minutes > maxTempBypassMinutes {
+		return nil, errors.New("this change request asks for a temporary bypass GRAI does not allow, so nothing was applied")
+	} else if minutes > 0 {
+		if refusal := modeRefusalForDirectOperator(td, conn.Type, gpp.ModeBypass, ep.ReadOnly, ep.Slug); refusal != "" {
+			return nil, errors.New(refusal)
+		}
+		until := e.store.Now().Add(time.Duration(minutes) * time.Minute).UnixMilli()
+		tp.TempBypassUntil = &until
+	}
+	if limits, ok := cr["limitsOverride"].(map[string]any); ok && len(limits) > 0 {
+		keys, err := checkLimitOverrides(conn.Type, limits)
+		if err != nil {
+			return nil, err
+		}
+		var currentLimits map[string]any
+		_ = json.Unmarshal(tp.LimitsJSON, &currentLimits)
+		merged, err := json.Marshal(mergeLimitOverrides(currentLimits, limits, keys))
+		if err != nil {
+			return nil, err
+		}
+		tp.LimitsJSON = merged
+	}
+	if err := e.store.UpsertToolPair(ctx, &tp); err != nil {
+		return nil, err
+	}
+	details, _ := json.Marshal(map[string]any{"changes": cr["changes"], "approval": ap.ID})
+	_ = e.store.AppendSetupChange(ctx, &audit.SetupChangeRow{
+		What:           text("changeType"),
+		Subject:        conn.Name + "/" + tp.ToolName,
+		ChangeFrom:     prevMode,
+		ChangeTo:       tp.Mode,
+		Reason:         "approved " + ap.ID,
+		ByActor:        actor,
+		Env:            conn.Env,
+		EndpointSlug:   ep.Slug,
+		ConnectionName: conn.Name,
+		DetailsJSON:    details,
+	})
+	e.emitToolsChanged()
+	return map[string]any{"toolPair": tp}, nil
 }
 
 // ── Internal Execution & Classification Helpers ─────────────────────────────────────────────────
@@ -2462,6 +2734,110 @@ func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 		CorePorts:    e.corePorts(),
 		TCP:          tcp,
 	}
+}
+
+// maxArgumentDepth bounds how deeply a call's arguments may nest.
+const maxArgumentDepth = 256
+
+// checkToolArguments returns a call's arguments as the bytes every later step reads, or
+// refuses arguments that JSON parsers could read in different ways: anything but one
+// UTF-8 JSON object, a key repeated in one object (parsers keep either the first or the
+// last), and two top-level keys that differ only in letter case (Go fills a structure's
+// field from either, so GRAI and a worker could pick different ones).
+func checkToolArguments(raw json.RawMessage) (json.RawMessage, error) {
+	text := bytes.TrimSpace(raw)
+	if len(text) == 0 || string(text) == "null" {
+		return json.RawMessage(`{}`), nil
+	}
+	if !utf8.Valid(text) {
+		return nil, errors.New("arguments must be UTF-8 JSON")
+	}
+	if text[0] != '{' {
+		return nil, errors.New("arguments must be a JSON object")
+	}
+	type frame struct {
+		object    bool
+		expectKey bool
+		keys      map[string]struct{}
+	}
+	dec := json.NewDecoder(bytes.NewReader(text))
+	dec.UseNumber()
+	var stack []*frame
+	topKeys := map[string]string{}
+	done := false
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, errors.New("arguments are not valid JSON")
+		}
+		if done {
+			return nil, errors.New("arguments must be a single JSON object")
+		}
+		if n := len(stack); n > 0 && stack[n-1].object && stack[n-1].expectKey {
+			if key, ok := tok.(string); ok {
+				top := stack[n-1]
+				if _, seen := top.keys[key]; seen {
+					return nil, fmt.Errorf("arguments repeat the key %q: send each key once", key)
+				}
+				top.keys[key] = struct{}{}
+				if n == 1 {
+					folded := foldKey(key)
+					if other, seen := topKeys[folded]; seen {
+						return nil, fmt.Errorf("arguments have the keys %q and %q, which differ only in letter case: send one of them", other, key)
+					}
+					topKeys[folded] = key
+				}
+				top.expectKey = false
+				continue
+			}
+		}
+		switch d, _ := tok.(json.Delim); d {
+		case '{', '[':
+			if len(stack) >= maxArgumentDepth {
+				return nil, errors.New("arguments nest too deeply")
+			}
+			stack = append(stack, &frame{object: d == '{', expectKey: d == '{', keys: map[string]struct{}{}})
+			continue
+		case '}', ']':
+			stack = stack[:len(stack)-1]
+		}
+		// A value ended: a scalar, or the container that just closed.
+		if len(stack) == 0 {
+			done = true
+		} else if parent := stack[len(stack)-1]; parent.object {
+			parent.expectKey = true
+		}
+	}
+	if !done {
+		return nil, errors.New("arguments are not valid JSON")
+	}
+	return json.RawMessage(text), nil
+}
+
+// approvedArguments returns the argument bytes of an approved call exactly as they were
+// classified and shown, after checking that they are the arguments the approval's
+// digest covers.
+func approvedArguments(callJSON json.RawMessage) (json.RawMessage, error) {
+	var doc struct {
+		Arguments     json.RawMessage `json:"arguments"`
+		ArgumentsText *string         `json:"argumentsText"`
+	}
+	if err := json.Unmarshal(callJSON, &doc); err != nil {
+		return nil, errors.New("GRAI could not read the approved call")
+	}
+	if doc.ArgumentsText == nil {
+		return nil, errors.New("this approval does not keep the arguments as they were shown: ask again")
+	}
+	text := json.RawMessage(*doc.ArgumentsText)
+	want, werr := canonical.MarshalJSONRaw(doc.Arguments)
+	got, gerr := canonical.MarshalJSONRaw(text)
+	if werr != nil || gerr != nil || !bytes.Equal(want, got) {
+		return nil, errors.New("the approved call's arguments do not match what was approved")
+	}
+	return text, nil
 }
 
 func mergeFieldLists(a, b []string) []string {

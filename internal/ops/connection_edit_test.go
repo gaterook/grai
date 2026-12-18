@@ -207,11 +207,12 @@ func TestConnectionEditLifecycleAndAuditIntegrity(t *testing.T) {
 	// 8. Queue a pending approval on this connection, then DeleteConnection -> pending approval auto-denied,
 	//    connection & secrets erased, audit history preserved, and audit hash chain stays valid!
 	_, pendingAp, err := eng.RequestPolicyChange(ctx, RequestPolicyChangeRequest{
-		ClientName: "codex",
-		Connection: "orders-pg-prod",
-		ToolName:   "sql_execute",
-		ChangeType: "policy_change",
-		Reason:     "pending change before delete",
+		ClientName:     "codex",
+		Connection:     "orders-pg-prod",
+		ToolName:       "sql_execute",
+		ChangeType:     "policy_change",
+		LimitsOverride: map[string]any{"rowLimit": 10},
+		Reason:         "pending change before delete",
 	})
 	if err != nil {
 		t.Fatalf("RequestPolicyChange: %v", err)

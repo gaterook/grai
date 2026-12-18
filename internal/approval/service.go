@@ -201,6 +201,13 @@ func CanonicalCall(req NewRequest) (json.RawMessage, error) {
 			"binding": binding,
 		}
 	}
+	// The exact bytes that were classified and shown run after approval: connectors may
+	// read key order (MongoDB sort and index specifications) or bind the bytes they
+	// classified (SQL), and the canonical form sorts keys. The digest covers both.
+	argsText := "{}"
+	if len(req.Arguments) > 0 {
+		argsText = string(req.Arguments)
+	}
 	doc := map[string]any{
 		"tool":    req.ToolName,
 		"toolKey": req.ToolKey,
@@ -209,8 +216,9 @@ func CanonicalCall(req NewRequest) (json.RawMessage, error) {
 			"name":    req.Connection,
 			"version": req.ConfigVersion,
 		},
-		"arguments": args,
-		"template":  tpl,
+		"arguments":     args,
+		"argumentsText": argsText,
+		"template":      tpl,
 	}
 	b, err := canonical.Marshal(doc)
 	return json.RawMessage(b), err

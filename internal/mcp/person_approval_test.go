@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/ops"
 	"github.com/gaterook/grai/internal/store"
 	"github.com/gaterook/grai/internal/web"
 )
@@ -308,5 +309,98 @@ func TestTestResultsForTheModelLeaveOutWhatOnlyThePersonConfirms(t *testing.T) {
 	other := testResultForMCP(gpp.TestResult{NeedsConfirmation: &gpp.TestConfirmation{Kind: "exec-plugin", ConfigPatch: json.RawMessage(`{"allowExecPlugin":true}`)}}, "dr_x")
 	if !strings.Contains(fmt.Sprint(other["nextStep"]), "commit_connection_draft") {
 		t.Fatalf("expected other confirmations to go through the commit, got %+v", other)
+	}
+}
+
+// X-04: a model's session reads and declines only its own client's approvals, and lists
+// only its own client's tool calls: another client's results are not its to read.
+func TestSessionsReadOnlyTheirOwnApprovalsAndActivity(t *testing.T) {
+	a := discoverySession(t)
+	a.clientName, a.supportsUI = "client-a", true
+	sameClient := &Session{engine: a.engine, clientName: "CLIENT-A", endpointSlug: "default", supportsUI: true}
+	b := &Session{engine: a.engine, clientName: "client-b", endpointSlug: "default", supportsUI: true}
+	ctx := context.Background()
+
+	done := pendingConnectionApproval(t, a, "scope-pg")
+	ap, err := a.engine.GetApproval(ctx, done)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.engine.DecideApproval(ctx, ops.DecideApprovalRequest{IDOrHandle: done, Decision: "approve", DigestPrefix: ap.Digest[:10], Via: "app"}); err != nil {
+		t.Fatal(err)
+	}
+	pending := pendingConnectionApproval(t, a, "scope-pg-2")
+
+	for _, s := range []*Session{a, sameClient} {
+		if res := discoveryRPC(t, s, "approval_status", map[string]any{"handle": done}); res["isError"] == true || res["structuredContent"].(map[string]any)["result"] == nil {
+			t.Fatalf("%s cannot read its own approval: %v", s.clientName, res)
+		}
+	}
+	for name, args := range map[string]map[string]any{
+		"approval_status":      {"handle": done},
+		"approval_card":        {"handle": done},
+		"approval_card_action": {"handle": done, "action": "status"},
+	} {
+		if res := discoveryRPC(t, b, name, args); res["isError"] != true || strings.Contains(toolText(res), "scope-pg") {
+			t.Errorf("%s gave client-b another client's approval: %v", name, res)
+		}
+	}
+	if res := discoveryRPC(t, b, "approval_card_action", map[string]any{"handle": pending, "action": "decline"}); res["isError"] != true {
+		t.Fatalf("client-b declined client-a's request: %v", res)
+	}
+	for _, s := range []*Session{a, b} {
+		res := discoveryRPC(t, s, "open_in_grai", map[string]any{"screen": "Approval", "id": pending})
+		// This session has no page server: its own request gets that far, another's does not.
+		if mine := s == a; strings.Contains(toolText(res), "cannot open a browser") != mine {
+			t.Fatalf("open_in_grai by %s: %v", s.clientName, res)
+		}
+	}
+	if ap, _ := a.engine.GetApproval(ctx, pending); ap.Status != store.ApprovalStatusPending {
+		t.Fatalf("client-a's request is %s", ap.Status)
+	}
+
+	count := func(s *Session) (float64, float64) {
+		res := discoveryRPC(t, s, "list_approvals", map[string]any{})["structuredContent"].(map[string]any)
+		return res["count"].(float64), res["pendingCount"].(float64)
+	}
+	if all, waiting := count(a); all != 2 || waiting != 1 {
+		t.Fatalf("list_approvals for client-a: %v, %v pending", all, waiting)
+	}
+	if all, waiting := count(b); all != 0 || waiting != 0 {
+		t.Fatalf("list_approvals for client-b: %v, %v pending", all, waiting)
+	}
+	for _, s := range []*Session{a, b} {
+		text := toolText(discoveryRPC(t, s, "list_connections", map[string]any{})) + fmt.Sprint(discoveryRPC(t, s, "list_connections", map[string]any{})["structuredContent"])
+		if mine := s == a; strings.Contains(text, "Review 1 pending approval") != mine {
+			t.Fatalf("list_connections for %s counts another client's approvals: %s", s.clientName, text)
+		}
+	}
+	snap := discoveryRPC(t, b, "grai_console_snapshot", map[string]any{})["structuredContent"].(map[string]any)
+	if approvals, _ := snap["approvals"].([]any); len(approvals) != 0 {
+		t.Fatalf("client-b's console shows %d approvals of client-a", len(approvals))
+	}
+
+	// A tool call of client-a: it fails, but GRAI records it.
+	discoveryConnection(t, a, "scope-logs", fixtureDefinitions(1))
+	discoveryRPC(t, a, "call_read_tool", map[string]any{"connection": "scope-logs", "tool": "read_00", "arguments": map[string]any{"connection": "scope-logs", "traceId": "secret-trace-7"}})
+	callID := func(s *Session) float64 {
+		res := discoveryRPC(t, s, "list_activity", map[string]any{})
+		items, _ := res["structuredContent"].(map[string]any)["items"].([]any)
+		for _, it := range items {
+			if m := it.(map[string]any); m["kind"] == "tool_call" {
+				return m["id"].(float64)
+			}
+		}
+		return 0
+	}
+	id := callID(a)
+	if id == 0 || callID(b) != 0 {
+		t.Fatalf("list_activity: client-a sees call %v, client-b sees call %v", id, callID(b))
+	}
+	if res := discoveryRPC(t, a, "activity_detail", map[string]any{"id": id, "kind": "tool_call"}); res["isError"] == true {
+		t.Fatalf("client-a cannot read its own call: %v", res)
+	}
+	if res := discoveryRPC(t, b, "activity_detail", map[string]any{"id": id, "kind": "tool_call"}); res["isError"] != true {
+		t.Fatalf("client-b read client-a's call: %v", res)
 	}
 }

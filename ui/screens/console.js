@@ -3,9 +3,11 @@ import {
   createTransport,
   fallbackIconUrlForType,
   inspectionWarning,
+  maskedNotice,
   isRecord,
   pickIconSrc,
   renderInspectedText,
+  requestTextNotice,
 } from './transport.js';
 
 const TABS = ['connections', 'approvals', 'activity', 'clients', 'setup'];
@@ -475,7 +477,11 @@ export function mountConsole(win, options = {}) {
       codeBody.appendChild(pre);
       preWrap.appendChild(codeBody);
 
-      const warnText = inspectionWarning(inspected.hiddenChars, inspected.confusables);
+      const warnText = inspectionWarning(
+        Math.max(item.request?.hiddenChars ?? 0, inspected.hiddenChars),
+        Math.max(item.request?.confusables ?? 0, inspected.confusables),
+        Math.max(item.request?.blankRuns ?? 0, inspected.blankRuns),
+      );
       if (warnText) {
         const warn = doc.createElement('div');
         warn.className = 'gw-alert gw-alert--warning gw-alert--compact';
@@ -489,6 +495,17 @@ export function mountConsole(win, options = {}) {
         body.appendChild(warn);
       }
       body.appendChild(preWrap);
+      for (const note of [requestTextNotice(item.request, transport.mode === 'loopback'), maskedNotice(item.request?.masked)]) {
+        if (!note) continue;
+        const p = doc.createElement('p');
+        p.className = 'gw-text-small grai-muted';
+        p.textContent = note;
+        body.appendChild(p);
+      }
+      // GRAI approves only what the person saw in full: an item shortened or masked for
+      // the list opens the request instead.
+      const reviewInFull = transport.mode === 'loopback'
+        && (item.request?.truncated === true || item.request?.shownInFull === false || item.canApprove === false);
 
       if (item.status === 'pending') {
         const commentInput = doc.createElement('input');
@@ -511,7 +528,15 @@ export function mountConsole(win, options = {}) {
         // Inside an AI host the console shares the model's MCP connection, so it opens
         // the request in GRAI, where only the person approves.
         approveBtn.textContent = transport.mode === 'loopback' ? 'Approve' : 'Approve in GRAI';
-        approveBtn.addEventListener('click', () => void decideApproval(item, 'approve', commentInput.value.trim()));
+        if (reviewInFull) {
+          approveBtn.textContent = 'Review all of it';
+          approveBtn.disabled = item.request?.reviewable === false;
+          approveBtn.addEventListener('click', () => {
+            win.location?.assign(`/approvals?id=${encodeURIComponent(item.handle || '')}`);
+          });
+        } else {
+          approveBtn.addEventListener('click', () => void decideApproval(item, 'approve', commentInput.value.trim()));
+        }
 
         footer.appendChild(declineBtn);
         footer.appendChild(approveBtn);

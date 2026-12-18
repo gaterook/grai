@@ -54,4 +54,4 @@ Call a listed tool directly with its connection or use `call_read_tool(connectio
 ## Tightening vs. privilege expansion
 
 - **Tightening applies immediately (audited):** `tighten_tool_mode` (`BYPASS -> READ_ONLY -> APPROVAL -> OFF`), `disable_connection`, and `revoke_client`.
-- **Widening access requires the person's approval in GRAI:** call `request_policy_change` (for `mode_weakening`, `bypass`, or `policy_change`), **IMMEDIATELY** call `approval_card(handle)` **once** INLINE IN CHAT, and poll `approval_status(handle, wait_seconds=15)`.
+- **Widening access requires the person's approval in GRAI:** call `request_policy_change` with the `connection`, the `tool` and what should change (`target_mode`, `temp_bypass_minutes` up to 1440, or `limits_override`, which can only narrow a limit); GRAI describes the change on the card and shows your `reason` as a quote. **IMMEDIATELY** call `approval_card(handle)` **once** INLINE IN CHAT, and poll `approval_status(handle, wait_seconds=15)`.

@@ -787,6 +787,58 @@ func (e *Engine) ListApprovals(ctx context.Context, status store.ApprovalStatus,
 	return e.store.ListApprovals(ctx, status, limit)
 }
 
+// ListApprovalsForClient lists the approvals one client asked for. A model's session
+// reads only these: another client's approvals and their results are not its to read.
+func (e *Engine) ListApprovalsForClient(ctx context.Context, clientName string, status store.ApprovalStatus, limit int) ([]store.Approval, error) {
+	rows, err := e.store.ListApprovalsForClient(ctx, clientLabel(clientName), status, limit)
+	if err != nil {
+		return nil, err
+	}
+	own := rows[:0]
+	for _, a := range rows {
+		if sameClient(a.ClientLabel, clientName) {
+			own = append(own, a)
+		}
+	}
+	return own, nil
+}
+
+// clientLabel is the name a client's grant and approvals carry for clientName.
+func clientLabel(clientName string) string {
+	if name := strings.TrimSpace(clientName); name != "" {
+		return name
+	}
+	return "mcp-client"
+}
+
+// sameClient reports whether label names the client clientName, matched as client grants
+// match names.
+func sameClient(label, clientName string) bool {
+	return strings.EqualFold(strings.TrimSpace(label), clientLabel(clientName))
+}
+
+// GetApprovalForClient returns an approval the client asked for, and ErrNotFound for any
+// other, so a session cannot tell another client's approvals from missing ones.
+func (e *Engine) GetApprovalForClient(ctx context.Context, idOrHandle, clientName string) (store.Approval, error) {
+	ap, err := e.GetApproval(ctx, idOrHandle)
+	if err != nil {
+		return store.Approval{}, err
+	}
+	if !sameClient(ap.ClientLabel, clientName) {
+		return store.Approval{}, ErrNotFound
+	}
+	return ap, nil
+}
+
+// PendingApprovalCountForClient counts the pending approvals one client asked for.
+func (e *Engine) PendingApprovalCountForClient(ctx context.Context, clientName string) int {
+	rows, err := e.ListApprovalsForClient(ctx, clientName, store.ApprovalStatusPending, 500)
+	if err != nil {
+		return 0
+	}
+	return len(rows)
+}
+
 func (e *Engine) GetApproval(ctx context.Context, idOrHandle string) (store.Approval, error) {
 	key := strings.TrimSpace(idOrHandle)
 	if key == "" {
@@ -801,31 +853,105 @@ func (e *Engine) GetApproval(ctx context.Context, idOrHandle string) (store.Appr
 	return store.Approval{}, ErrNotFound
 }
 
-// BuildApprovalCard projects a store.Approval into the exact schema validated by ui/screens/approval-card.js.
+// Approval texts. The card the model, AI hosts and lists receive carries the first
+// approvalCardTextBytes of the action; GRAI's page and the CLI show the person all of it,
+// up to approvalReviewBytes, and only what they show in full can be approved.
+const (
+	approvalCardTextBytes = 20000
+	approvalReviewBytes   = 1 << 20
+	// approvalCardSegments matches MAX_SEGMENTS in ui/screens/approval-card.js; past it
+	// the page inspects the text itself.
+	approvalCardSegments = 12000
+)
+
+// blankRunPattern finds blank space long enough to push part of an action out of view:
+// three or more blank lines, or 64 spaces or tabs in a row. ui/screens/transport.js
+// marks the same runs.
+var blankRunPattern = regexp.MustCompile(`(?:[ \t\r]*\n){4,}|[ \t]{64,}`)
+
+// BuildApprovalCard projects a store.Approval into the schema ui/screens/approval-card.js
+// validates. It returns the card for the model, AI hosts and lists: the action masked
+// for the model channel and cut to approvalCardTextBytes. A cut card cannot be approved:
+// the person approves on the card BuildApprovalCardInFull returns.
 func (e *Engine) BuildApprovalCard(ctx context.Context, a store.Approval) ApprovalCardView {
+	return e.buildApprovalCard(ctx, a, false)
+}
+
+// BuildApprovalCardInFull returns the card the person reviews in GRAI or the CLI: all of
+// the action up to approvalReviewBytes, with only the secrets GRAI holds masked, so
+// nothing the model wrote can hide behind ‹masked›.
+func (e *Engine) BuildApprovalCardInFull(ctx context.Context, a store.Approval) ApprovalCardView {
+	return e.buildApprovalCard(ctx, a, true)
+}
+
+// approvalActionText returns the text an approval asks the person to confirm.
+func approvalActionText(a store.Approval, preview gpp.ActionPreview) (string, string) {
+	if preview.Text != "" {
+		return preview.Text, normalizeCardLanguage(preview.Language)
+	}
+	if len(a.CallJSON) > 0 && string(a.CallJSON) != "{}" {
+		return string(a.CallJSON), "json"
+	}
+	return preview.Summary, "text"
+}
+
+// approvalReviewText returns the action as the person reviews it: only the secrets GRAI
+// holds are masked.
+func (e *Engine) approvalReviewText(a store.Approval, preview gpp.ActionPreview) (mask.MaskedText, string) {
+	text, lang := approvalActionText(a, preview)
+	return e.masker.KnownSecrets(text, nil), lang
+}
+
+// cutUTF8 returns the longest prefix of s within limit bytes that ends on a character
+// boundary, and whether it is shorter than s.
+func cutUTF8(s string, limit int) (string, bool) {
+	if len(s) <= limit {
+		return s, false
+	}
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit], true
+}
+
+func maskedParts(o mask.Outcome) int {
+	n := 0
+	for _, c := range o.ByRule {
+		n += c
+	}
+	if n == 0 && o.Masked() {
+		n = 1
+	}
+	return n
+}
+
+func (e *Engine) buildApprovalCard(ctx context.Context, a store.Approval, inFull bool) ApprovalCardView {
 	var preview gpp.ActionPreview
 	_ = json.Unmarshal(a.ActionPreviewJSON, &preview)
 
-	lang := normalizeCardLanguage(preview.Language)
-	text := preview.Text
-	if text == "" {
-		if len(a.CallJSON) > 0 && string(a.CallJSON) != "{}" {
-			text = string(a.CallJSON)
-			lang = "json"
-		} else {
-			text = preview.Summary
-			lang = "text"
-		}
+	review, lang := e.approvalReviewText(a, preview)
+	reviewable := len(review.Text) <= approvalReviewBytes
+	masked, limit := review, approvalReviewBytes
+	if !inFull {
+		// The model's card masks what looks like a secret, but not by entropy, which hid
+		// paths, payloads and URLs as if they were secrets.
+		text, _ := approvalActionText(a, preview)
+		masked = e.masker.Text(text, nil, mask.MaskPolicy{})
+		limit = approvalCardTextBytes
 	}
-	text = e.masker.Text(text, nil, mask.SecretsOnly).Text
-	preview.Summary = e.masker.Text(preview.Summary, nil, mask.SecretsOnly).Text
-	truncated := false
-	if len(text) > 20000 {
-		text = text[:20000]
-		truncated = true
+	preview.Summary = e.masker.Text(preview.Summary, nil, mask.MaskPolicy{}).Text
+	shown, truncated := cutUTF8(masked.Text, limit)
+	shownInFull := !truncated && shown == review.Text
+	// Warnings count what the whole action holds, up to what a person can review.
+	inspected, _ := cutUTF8(review.Text, approvalReviewBytes)
+	whole := inspect.Inspect(inspected, lang)
+	insp := whole
+	if truncated {
+		insp = inspect.Inspect(shown, lang)
 	}
-
-	insp := inspect.Inspect(text, lang)
+	if len(insp.Segments) > approvalCardSegments {
+		insp.Segments = nil
+	}
 
 	reqKind := "tool_approval"
 	changeType := ""
@@ -948,15 +1074,20 @@ func (e *Engine) BuildApprovalCard(ctx context.Context, a store.Approval) Approv
 		ServerTime:     now.Format(time.RFC3339),
 		Request: ApprovalCardRequestView{
 			Language:    lang,
-			Text:        text,
+			Text:        shown,
 			Truncated:   truncated,
+			Reviewable:  reviewable,
+			ShownInFull: shownInFull,
+			Masked:      maskedParts(masked.Outcome),
+			BlankRuns:   len(blankRunPattern.FindAllStringIndex(inspected, -1)),
 			Segments:    insp.Segments,
-			HiddenChars: insp.HiddenChars,
-			Confusables: insp.Confusables,
+			HiddenChars: whole.HiddenChars,
+			Confusables: whole.Confusables,
 		},
-		Changes:           changes,
-		CommentRequired:   a.CommentPolicy == "required",
-		CanApprove:        a.Status == store.ApprovalStatusPending,
+		Changes:         changes,
+		CommentRequired: a.CommentPolicy == "required",
+		// Only a card that shows the person all of the action can approve it.
+		CanApprove:        a.Status == store.ApprovalStatusPending && reviewable && shownInFull,
 		CanDecline:        a.Status == store.ApprovalStatusPending,
 		ReviewURL:         reviewURL,
 		FallbackReviewURL: reviewURL,
@@ -1248,6 +1379,17 @@ func isLocalHostAlias(a, b string) bool {
 }
 
 func (e *Engine) ConsoleSnapshot(ctx context.Context) (ConsoleSnapshot, error) {
+	return e.consoleSnapshot(ctx, "")
+}
+
+// ConsoleSnapshotForClient is the console a model's session may read: the approvals and
+// tool calls of its own client.
+func (e *Engine) ConsoleSnapshotForClient(ctx context.Context, clientName string) (ConsoleSnapshot, error) {
+	return e.consoleSnapshot(ctx, clientName)
+}
+
+// consoleSnapshot reads the console for the person (clientName "") or for one client.
+func (e *Engine) consoleSnapshot(ctx context.Context, clientName string) (ConsoleSnapshot, error) {
 	st, err := e.Status(ctx)
 	if err != nil {
 		return ConsoleSnapshot{}, err
@@ -1261,7 +1403,19 @@ func (e *Engine) ConsoleSnapshot(ctx context.Context) (ConsoleSnapshot, error) {
 			conns[i].IconDataURI = ui.IconDataURI(conns[i].Type, conns[i].Mark)
 		}
 	}
-	appRows, err := e.ListApprovals(ctx, "", 50)
+	var appRows []store.Approval
+	var act ActivityReport
+	if clientName == "" {
+		appRows, err = e.ListApprovals(ctx, "", 50)
+		if err == nil {
+			act, err = e.ListActivity(ctx, 100, true)
+		}
+	} else {
+		appRows, err = e.ListApprovalsForClient(ctx, clientName, "", 50)
+		if err == nil {
+			act, err = e.ListActivityForClient(ctx, clientName, 100, true)
+		}
+	}
 	if err != nil {
 		return ConsoleSnapshot{}, err
 	}
@@ -1269,7 +1423,6 @@ func (e *Engine) ConsoleSnapshot(ctx context.Context) (ConsoleSnapshot, error) {
 	for _, a := range appRows {
 		appCards = append(appCards, e.BuildApprovalCard(ctx, a))
 	}
-	act, err := e.ListActivity(ctx, 100, true)
 	if err != nil {
 		return ConsoleSnapshot{}, err
 	}

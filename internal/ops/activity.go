@@ -356,6 +356,31 @@ func deriveToolCallOutcome(r audit.ToolCallRow) string {
 }
 
 func (e *Engine) ListActivity(ctx context.Context, limitN int, includeVerify bool) (ActivityReport, error) {
+	return e.listActivity(ctx, limitN, includeVerify, nil)
+}
+
+// ListActivityForClient lists the activity a model's session may read: the tool calls of
+// its own client, whose results it already had, and the setup changes, which carry none.
+func (e *Engine) ListActivityForClient(ctx context.Context, clientName string, limitN int, includeVerify bool) (ActivityReport, error) {
+	return e.listActivity(ctx, limitN, includeVerify, func(it ActivityEntry) bool {
+		return it.Kind != "tool_call" || sameClient(it.Client, clientName)
+	})
+}
+
+// GetActivityDetailForClient returns the detail of a tool call of the client or of a
+// setup change, and ErrNotFound for another client's tool call.
+func (e *Engine) GetActivityDetailForClient(ctx context.Context, clientName, kind string, id int64) (ActivityDetail, error) {
+	det, err := e.GetActivityDetail(ctx, kind, id)
+	if err != nil {
+		return ActivityDetail{}, err
+	}
+	if det.Kind == "tool_call" && !sameClient(det.Client, clientName) {
+		return ActivityDetail{}, ErrNotFound
+	}
+	return det, nil
+}
+
+func (e *Engine) listActivity(ctx context.Context, limitN int, includeVerify bool, keep func(ActivityEntry) bool) (ActivityReport, error) {
 	if limitN <= 0 || limitN > 500 {
 		limitN = 100
 	}
@@ -494,6 +519,16 @@ func (e *Engine) ListActivity(ctx context.Context, limitN int, includeVerify boo
 			SummaryReason:  summaryReason,
 			HasDetails:     true,
 		})
+	}
+
+	if keep != nil {
+		kept := items[:0]
+		for _, it := range items {
+			if keep(it) {
+				kept = append(kept, it)
+			}
+		}
+		items = kept
 	}
 
 	// Newest first.
