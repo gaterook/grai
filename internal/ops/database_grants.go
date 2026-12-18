@@ -23,6 +23,11 @@ func grantDBTargets(kind string, m map[string]any, add func(string, int)) {
 		}
 	}
 	switch kind {
+	case "ssh", "ssh-logs":
+		c, _ := m["connection"].(map[string]any)
+		if host, ok := c["host"].(string); ok && c["port"] == nil {
+			endpoint(host, 22)
+		}
 	case "databricks":
 		host, _ := m["host"].(string)
 		if u, err := url.Parse(host); err == nil && u.Scheme == "https" && u.User == nil && u.Hostname() != "" {

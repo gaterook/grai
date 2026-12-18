@@ -928,7 +928,7 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec) (*HostProces
 		}
 	}
 	google := spec.ID == "go-gcp" || spec.ID == "go-firestore" || spec.ID == "go-spanner" || spec.ID == "go-bigquery" || spec.ID == "go-gcp-logging" || spec.ID == "go-logs"
-	if spec.Native && (google || spec.ID == "go-opensearch" || spec.ID == "go-cloudwatch" || spec.ID == "go-azure-monitor" || spec.ID == "go-azure-ai-search") {
+	if spec.Native && (google || spec.ID == "go-databricks" || spec.ID == "go-ssh" || spec.ID == "go-opensearch" || spec.ID == "go-cloudwatch" || spec.ID == "go-azure-monitor" || spec.ID == "go-azure-ai-search") {
 		if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
 			cmd.Env = append(cmd.Env, "GRAI_WORKER_USER_HOME="+home)
 		}

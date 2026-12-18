@@ -18,6 +18,7 @@ func (e PublicError) Error() string { return string(e) }
 
 // Session is scoped to a single call token and egress grant.
 type Session struct {
+	SignSSH     func(context.Context, gpp.SecretSSHCertParams) (gpp.SecretSSHCertResult, error)
 	Dial        func(context.Context, string) (net.Conn, error)
 	Acquire     func(context.Context, string, int) (bool, error)
 	UserHome    string
@@ -33,6 +34,9 @@ type Session struct {
 }
 
 type Driver struct {
+	BrowseFiles       func(context.Context, Session, gpp.BrowseFilesParams) gpp.TestResult
+	Resources         func(context.Context, Session, gpp.TestParams) (json.RawMessage, error)
+	ReadResource      func(context.Context, Session, gpp.ReadResourceParams) (json.RawMessage, error)
 	Quota             bool
 	EndpointTools     func(gpp.ToolsParams, []gpp.ToolDefinition) ([]gpp.ToolDefinition, error)
 	DiscoverDatabases func(context.Context, Session, gpp.TestParams) gpp.TestResult

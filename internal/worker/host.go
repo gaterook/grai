@@ -69,7 +69,7 @@ func newHost(raw []byte, drivers map[string]Driver) (*host, error) {
 		if len(names) != 0 {
 			return nil, fmt.Errorf("incomplete tool set for %s", id)
 		}
-		implements := map[string]bool{"quota": d.Quota, "tools.endpoint": d.EndpointTools != nil, "discoverDatabases": d.DiscoverDatabases != nil, "supportsTool": d.Supports != nil, "masked": d.Masked, "discoverProjects": d.DiscoverProjects != nil, "prepare": d.Prepare != nil, "health": d.Health != nil, "describe": d.Describe != nil, "suggest": d.Suggest != nil}
+		implements := map[string]bool{"browseFiles": d.BrowseFiles != nil, "resources": d.Resources != nil && d.ReadResource != nil, "quota": d.Quota, "tools.endpoint": d.EndpointTools != nil, "discoverDatabases": d.DiscoverDatabases != nil, "supportsTool": d.Supports != nil, "masked": d.Masked, "discoverProjects": d.DiscoverProjects != nil, "prepare": d.Prepare != nil, "health": d.Health != nil, "describe": d.Describe != nil, "suggest": d.Suggest != nil}
 		for _, c := range def.Capabilities {
 			if !implements[c] {
 				return nil, fmt.Errorf("%s missing capability %s", id, c)
@@ -202,6 +202,15 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 		}
 		return v.Value, nil
 	}}
+	s.SignSSH = func(ctx context.Context, req gpp.SecretSSHCertParams) (gpp.SecretSSHCertResult, error) {
+		req.CallToken = p.CallToken
+		raw, err := h.peer.Call(ctx, gpp.MethodSecretsSSHCertificate, req)
+		var cert gpp.SecretSSHCertResult
+		if err != nil || json.Unmarshal(raw, &cert) != nil || cert.Certificate == "" {
+			return cert, PublicError("SSH certificate unavailable.")
+		}
+		return cert, nil
+	}
 	s.Acquire = func(ctx context.Context, key string, n int) (bool, error) {
 		raw, err := h.peer.Call(ctx, gpp.MethodQuotaAcquire, gpp.QuotaAcquireParams{CallToken: p.CallToken, Key: key, PermitsPerMinute: n})
 		var v gpp.QuotaAcquireResult
@@ -248,14 +257,38 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 		}
 		return h.peer.Notify(gpp.MethodTaintAdd, gpp.TaintAddParams{CallToken: p.CallToken, Value: value})
 	}
+	s.UserHome = os.Getenv("GRAI_WORKER_USER_HOME")
 	s.Do = transport(ctx, p.Connection, p.Egress, s)
 	s.Dial = databaseDial(p.Connection, p.Egress, s)
-	s.UserHome = os.Getenv("GRAI_WORKER_USER_HOME")
 	switch p.Connection.Type {
 	case "opensearch", "logs", "cloudwatch":
 		s.DoAWS = awsTransport(ctx, p.Egress, s)
 	}
 	switch method {
+	case gpp.MethodConnectorBrowseFiles:
+		var v gpp.BrowseFilesParams
+		if json.Unmarshal(raw, &v) != nil {
+			return nil, badParams
+		}
+		if d.BrowseFiles != nil {
+			return d.BrowseFiles(ctx, s, v), nil
+		}
+	case gpp.MethodConnectorResources:
+		var v gpp.TestParams
+		if json.Unmarshal(raw, &v) != nil {
+			return nil, badParams
+		}
+		if d.Resources != nil {
+			return safe(d.Resources(ctx, s, v))
+		}
+	case gpp.MethodConnectorReadResource:
+		var v gpp.ReadResourceParams
+		if json.Unmarshal(raw, &v) != nil {
+			return nil, badParams
+		}
+		if d.ReadResource != nil {
+			return safe(d.ReadResource(ctx, s, v))
+		}
 	case gpp.MethodConnectorExecute:
 		var v gpp.ExecuteParams
 		if json.Unmarshal(raw, &v) != nil || !slices.Contains(d.Tools, v.Tool) {
