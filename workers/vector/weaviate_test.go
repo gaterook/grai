@@ -61,12 +61,12 @@ func TestWeaviate(t *testing.T) {
 	f.requestHas("nearObject:")
 	f.run(create, `{"collection":"New","metric":"euclidean"}`, `"created":true`)
 	f.requestHas(`"distance":"l2-squared"`)
-	f.run(upsert, `{"collection":"Docs","records":[{"id":"`+id+`","vector":{"emb":[1,2]}},{"id":"12345678-1111-1111-1111-123456789aaa"}]}`, `"upserted":1`, `"failed":[`)
+	f.run(upsert, `{"collection":"Docs","records":[{"id":"`+id+`","vector":{"emb":[1,2]}},{"id":"12345678-1111-1111-1111-123456789aaa"}]}`, `"upserted":1`, `"error":"bad item"`)
 	f.requestHas(`"vectors":{"emb":[1,2]}`)
 	f.run(remove, `{"collection":"Docs","ids":["`+id+`"]}`, `"deleted":1`)
 	f.requestHas(`"valueTextArray"`, `"output":"verbose"`)
 	const byFilter = `{"collection":"Docs","namespace":"team","filter":{"body":{"$nin":["x"]},"rating":{"$exists":true}}}`
-	f.run(remove, byFilter, `"matched":1`, `"note"`)
+	f.run(remove, byFilter, `"matched":1`, `run the same delete again`)
 	f.requestHas("?tenant=team", `"valueTextArray":["x"]`, `"operator":"Not"`, `"operator":"IsNull"`, `"output":"minimal"`)
 	f.run(drop, target, `"deleted":true`)
 	f.verify(8)
@@ -79,5 +79,19 @@ func TestWeaviate(t *testing.T) {
 	bad = true
 	if f.prepare(remove, byFilter).Outcome != gpp.PreparedReject {
 		t.Fatal("GraphQL errors ignored")
+	}
+}
+
+func TestWeaviatePartialFailure(t *testing.T) {
+	c := &call{op: "deleteWhere", writeCredential: "secret"}
+	body, _ := decode([]byte(`{"results":{"successful":1,"failed":1,"matches":2,"objects":[{"id":"id","status":"FAILED","errors":{"error":[{"message":"invalid secret"}]}}]}}`))
+	out, err := weavChanged(c, body)
+	if err != nil || !strings.Contains(string(raw(out)), "invalid [redacted]") {
+		t.Fatalf("%v %v", out, err)
+	}
+	c.op = "upsert"
+	c.records = []any{object{}, object{}}
+	if _, err := weavChanged(c, []any{object{}}); err == nil {
+		t.Fatal("accepted incomplete response")
 	}
 }

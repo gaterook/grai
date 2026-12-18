@@ -91,7 +91,8 @@ type call struct {
 	filter                     *condition
 	ids, records               []any
 	// Per-call only. A new approval/execution must see current service state.
-	schema object
+	schema          object
+	writeCredential string
 }
 
 func obj(v any) object { m, _ := v.(object); return m }
@@ -269,6 +270,7 @@ func (c *call) send(r request, write bool) (any, error) {
 	failure := errors.New("No valid response from " + c.name + ".")
 	maxBytes := 16 << 20
 	if write {
+		c.writeCredential = strings.TrimPrefix(h.Get("Authorization"), "Bearer ")
 		// In particular do not retry PUT/DELETE on a stale pooled connection.
 		req.GetBody = nil
 		if req.Body == nil {

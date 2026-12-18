@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gaterook/grai/internal/gpp"
+	checks "github.com/gaterook/grai/workers/internal/store"
 )
 
 var (
@@ -525,6 +526,10 @@ func weavRequest(c *call) (request, error) {
 func weavChanged(c *call, v any) (object, error) {
 	out := object{}
 	var failures rows
+	fail := func(id any, result object, fallback string) {
+		message := text(obj(at(obj(result["errors"])["error"], 0))["message"], str(result["status"]))
+		failures = append(failures, object{"id": id, "error": checks.BatchError(message, c.writeCredential, fallback)})
+	}
 	switch c.op {
 	case "create":
 		out["created"] = true
@@ -538,7 +543,7 @@ func weavChanged(c *call, v any) (object, error) {
 		for _, item := range arr(results["objects"]) {
 			o := obj(item)
 			if o["status"] != "SUCCESS" {
-				failures = append(failures, object{"id": o["id"], "error": "Object deletion failed."})
+				fail(o["id"], o, "Object deletion failed.")
 			}
 		}
 		value := func(key string) int { i, _ := strconv.Atoi(fmt.Sprint(results[key])); return i }
@@ -556,20 +561,20 @@ func weavChanged(c *call, v any) (object, error) {
 				out["failedCount"] = failed
 			}
 			if limit > 0 && matched >= limit {
-				out["note"] = fmt.Sprintf("Weaviate deletes at most %d objects per request, so more may match.", limit)
+				out["note"] = fmt.Sprintf("Weaviate deletes at most %d objects per request, so more may match: run the same delete again for the rest.", limit)
 			}
 		} else if matched < c.size() {
 			out["note"] = fmt.Sprintf("%d ids matched no object.", c.size()-matched)
 		}
 	default:
-		if arr(v) == nil {
-			return nil, errors.New("Missing upsert result. Check the store before retrying.")
+		if arr(v) == nil || len(arr(v)) != len(c.records) {
+			return nil, errors.New("Incomplete upsert result. Check the store before retrying.")
 		}
 		ok := 0
 		for _, item := range arr(v) {
 			result := obj(obj(item)["result"])
 			if len(arr(obj(result["errors"])["error"])) > 0 || result["status"] == "FAILED" {
-				failures = append(failures, object{"id": obj(item)["id"], "error": "Object upsert failed."})
+				fail(obj(item)["id"], result, "Object upsert failed.")
 			} else {
 				ok++
 			}
