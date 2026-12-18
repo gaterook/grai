@@ -23,7 +23,7 @@ import (
 )
 
 func Drivers() map[string]worker.Driver {
-	return map[string]worker.Driver{"loki": loki(), "elasticsearch": search("elasticsearch")}
+	return map[string]worker.Driver{"loki": loki(), "elasticsearch": search("elasticsearch"), "opensearch": search("opensearch")}
 }
 
 type obj = map[string]any
@@ -104,6 +104,7 @@ func clean(s string) string {
 }
 
 type config struct {
+	search                                      searchSettings
 	service, base, host, tenant, auth, username string
 	cfg                                         gpp.ConnectionConfig
 	settings                                    obj
@@ -179,6 +180,12 @@ func settings(service string, cfg gpp.ConnectionConfig) (config, error) {
 		}
 		modes = append(modes, "apiKey")
 	}
+	if service == "opensearch" {
+		modes = append(modes, "awsSigV4")
+		if err := s.openSearch(); err != nil {
+			return s, err
+		}
+	}
 	if !slices.Contains(modes, s.auth) || s.auth == "basic" && (s.username == "" || strings.Contains(s.username, ":") || strings.IndexFunc(s.username, unicode.IsControl) >= 0) {
 		return s, worker.PublicError("Invalid authentication mode or username.")
 	}
@@ -217,7 +224,11 @@ func (c client) bounded(ctx context.Context, method, path, contentType string, b
 			req.Header.Set("X-Scope-OrgID", c.tenant)
 		}
 	}
-	if c.auth != "none" {
+	if c.auth == "awsSigV4" {
+		if err := c.search.credentials.Sign(ctx, c.s, req, body, c.search.signingService, c.cfg.Name, searchPolicy(method == "PUT" || method == "PATCH" || method == "DELETE")); err != nil {
+			return response{}, err
+		}
+	} else if c.auth != "none" {
 		secret, err := c.s.Secret(ctx, "/auth/secret")
 		if err != nil || secret == "" || strings.IndexFunc(secret, unicode.IsControl) >= 0 {
 			return response{}, worker.PublicError("Set valid credentials.")

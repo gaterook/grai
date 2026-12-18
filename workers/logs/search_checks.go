@@ -41,6 +41,9 @@ func testSearch(ctx context.Context, session worker.Session, x gpp.TestParams, s
 	out.Identity = cfg.username
 	if out.Identity == "" {
 		out.Identity = cfg.auth
+		if cfg.auth == "awsSigV4" {
+			out.Identity = "aws_sigv4"
+		}
 	}
 	out.Permissions = &gpp.TestPermissions{Level: "UNKNOWN", Read: "Server permissions apply to each API request", Write: "Unknown; writes are not tested"}
 	out.MetadataUpdate = raw(obj{"serverVersion": server, "apiAccess": "full"})
@@ -79,6 +82,13 @@ func suggestSearch(ctx context.Context, session worker.Session, x gpp.SuggestPar
 	cfg := x.Connection
 	m := object(decode(cfg.Config))
 	u, e := url.Parse(field(m, "url"))
+	if service == "opensearch" && x.Scope != gpp.SuggestScopeService {
+		host := ""
+		if u != nil {
+			host = u.Hostname()
+		}
+		suggestDomain(ctx, session, &out, object(m["auth"]), host)
+	}
 	if e != nil || u.Host == "" {
 		return out
 	}

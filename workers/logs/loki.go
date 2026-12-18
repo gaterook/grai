@@ -398,6 +398,9 @@ func (p plan) preview(tool string) gpp.ActionPreview {
 			}
 		} else if p.values() {
 			line = "terms aggregation of " + p.field + " over " + p.target()
+			if p.search.scope != "" {
+				line += " with scope " + p.search.scope
+			}
 		}
 		lines = append(lines, line)
 		if p.match != "" {

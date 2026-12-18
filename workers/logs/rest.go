@@ -58,6 +58,7 @@ var readPaths = []*regexp.Regexp{
 }
 var nodes = regexp.MustCompile(`^/_nodes(/[^/]+)?(/(stats|info|hot_threads|usage))?(/[^/]+)?$`)
 var esFrom = regexp.MustCompile(`^(?i:FROM) +[a-z0-9][a-z0-9_-]{0,254}$`)
+var pplFrom = regexp.MustCompile("^(?i:source) *= *(?:[a-z0-9][a-z0-9_-]{0,254}|`[a-z0-9][a-z0-9_-]{0,254}`)$")
 var keepFields = regexp.MustCompile(`^[a-zA-Z_@][a-zA-Z0-9_@.]{0,127}(?: *, *[a-zA-Z_@][a-zA-Z0-9_@.]{0,127})*$`)
 var pipeLimit = regexp.MustCompile(`^(?:[1-9][0-9]{0,2}|1000)$`)
 
@@ -67,7 +68,11 @@ func (r rest) pipeline() bool {
 	if r.method != "POST" || r.contentType != "application/json" || length(string(r.body)) > 8192 {
 		return false
 	}
-	if r.service != "elasticsearch" || r.path != "/_query" {
+	first, fields, last, path := esFrom, "KEEP", "LIMIT", "/_query"
+	if r.service == "opensearch" {
+		first, fields, last, path = pplFrom, "fields", "head", "/_plugins/_ppl"
+	}
+	if r.path != path {
 		return false
 	}
 	d := json.NewDecoder(bytes.NewReader(r.body))
@@ -84,14 +89,14 @@ func (r rest) pipeline() bool {
 		return false
 	}
 	parts := strings.Split(query, "|")
-	if len(parts) < 2 || len(parts) > 3 || !esFrom.MatchString(strings.TrimSpace(parts[0])) {
+	if len(parts) < 2 || len(parts) > 3 || !first.MatchString(strings.TrimSpace(parts[0])) {
 		return false
 	}
 	arg := func(stage, name string, re *regexp.Regexp) bool {
 		k, v, ok := strings.Cut(strings.TrimSpace(stage), " ")
 		return ok && strings.EqualFold(k, name) && re.MatchString(strings.TrimSpace(v))
 	}
-	return (len(parts) == 2 || (strings.Count(parts[1], ",") < 16 && arg(parts[1], "KEEP", keepFields))) && arg(parts[len(parts)-1], "LIMIT", pipeLimit)
+	return (len(parts) == 2 || (strings.Count(parts[1], ",") < 16 && arg(parts[1], fields, keepFields))) && arg(parts[len(parts)-1], last, pipeLimit)
 }
 
 func (r rest) knownRead() bool {

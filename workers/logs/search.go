@@ -29,9 +29,17 @@ func (p plan) target() string {
 	if p.source != "" {
 		return p.source
 	}
+	if len(p.search.indices) > 0 {
+		return strings.Join(p.search.indices, ",")
+	}
 	return "*"
 }
-func (p plan) timestampField() string { return "@timestamp" }
+func (p plan) timestampField() string {
+	if p.search.timestamp != "" {
+		return p.search.timestamp
+	}
+	return "@timestamp"
+}
 func searchConfig(service string, cfg gpp.ConnectionConfig) (config, error) {
 	s, e := settings(service, cfg)
 	if e != nil {
@@ -288,6 +296,9 @@ func (p plan) discoverSearch(ctx context.Context, c client, l gpp.Limits) (gpp.T
 		filters = append(filters, obj{"range": obj{ts: obj{"gte": iso(p.from), "lte": iso(p.to), "format": "strict_date_optional_time_nanos"}}})
 	} else {
 		p.notes = append(p.notes, p.target()+" has no date field "+ts+": the values are of all its documents, not of the range.")
+	}
+	if p.search.scope != "" {
+		filters = append(filters, p.defaultQuery(p.search.scope))
 	}
 	timeout := 10
 	if d, ok := ctx.Deadline(); ok {
