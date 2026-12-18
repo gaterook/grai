@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 	"net"
 	"os"
 	"os/exec"
@@ -36,12 +37,12 @@ func TestRefusals(t *testing.T) {
 		}
 	}
 	p := gpp.ExecuteParams{Connection: c, Tool: "redis_set", Arguments: raw(obj{"key": "ok:a", "value": "x"})}
-	if _, e := Drivers()[c.Type].Execute(t.Context(), worker.Session{}, p); e == nil {
+	if _, e := workertest.Track(Drivers())[c.Type].Execute(t.Context(), worker.Session{}, p); e == nil {
 		t.Fatal("unapproved write")
 	}
 	p.Approved = true
 	p.ApprovedPayload = raw(obj{"key": "ok:b", "value": "x", "database": 0, "tool": "redis_set"})
-	if _, e := Drivers()[c.Type].Execute(t.Context(), worker.Session{}, p); e == nil {
+	if _, e := workertest.Track(Drivers())[c.Type].Execute(t.Context(), worker.Session{}, p); e == nil {
 		t.Fatal("tampered approval")
 	}
 }
@@ -66,7 +67,7 @@ func TestRedisTools(t *testing.T) {
 	}
 	n, _ := strconv.Atoi(port)
 	c := fixture(n)
-	d := Drivers()[c.Type]
+	d := workertest.Track(Drivers())[c.Type]
 	ctx := t.Context()
 	handles := map[string]json.RawMessage{}
 	s := worker.Session{Dial: func(ctx context.Context, a string) (net.Conn, error) {

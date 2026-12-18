@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/workertest"
 	crypto "golang.org/x/crypto/ssh"
 	"net/http"
 	"os"
@@ -69,7 +70,7 @@ func TestShellOperations(t *testing.T) {
 	decode(f.conn.Config, &cfg)
 	cfg["restartableUnits"] = []string{"app.service"}
 	f.conn.Config = raw(cfg)
-	d := Drivers()["ssh"]
+	d := workertest.Track(Drivers())["ssh"]
 	defs := []gpp.ToolDefinition{{Name: runTool, InputSchema: raw(obj{"properties": obj{"runbook": obj{}}})}}
 	tpl := gpp.EndpointContribution{ConnectionID: f.conn.ID, TemplateID: "book", Version: 1, Value: raw(obj{"name": "echo", "command": "echo {name}", "readOnly": true, "params": []obj{{"name": "name", "type": "string", "required": true, "maxLength": 50, "pattern": "[A-Za-z ]+"}}})}
 	endpoint, e := d.EndpointTools(gpp.ToolsParams{Endpoint: gpp.EndpointView{Connections: []gpp.ConnectionConfig{f.conn}, Contributions: []gpp.EndpointContribution{tpl}}}, defs)

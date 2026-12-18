@@ -14,6 +14,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -148,7 +149,7 @@ func (s *server) reply(cmd bson.D) bson.D {
 }
 
 func TestAllTools(t *testing.T) {
-	driver := Drivers()["mongodb"]
+	driver := workertest.Track(Drivers())["mongodb"]
 	tests := []struct{ tool, extra, expect, write string }{
 		{"mongo_find", `,"filter":"{_id:ObjectId('65ca5a3cef0123456789abcd')}"`, `"$numberLong":"9007199254740993"`, ""},
 		{"mongo_aggregate", `,"pipeline":[{"$match":{"x":1}}]`, `"returned":1`, ""},
@@ -215,7 +216,7 @@ func TestAllTools(t *testing.T) {
 }
 
 func TestConnectionOperations(t *testing.T) {
-	driver := Drivers()["mongodb"]
+	driver := workertest.Track(Drivers())["mongodb"]
 	w := (&server{t: t}).session()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

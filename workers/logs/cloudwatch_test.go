@@ -10,6 +10,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 func cloudFixture(service, tool, args string, m obj) gpp.ExecuteParams {
@@ -70,7 +71,7 @@ func watchSession(t *testing.T, send func(string, obj) (obj, error)) worker.Sess
 	return s
 }
 func TestCloudWatch(t *testing.T) {
-	d := Drivers()["cloudwatch"]
+	d := workertest.Track(Drivers())["cloudwatch"]
 	j := reference(t)
 	if len(d.Tools) != 6 || !d.Quota {
 		t.Fatal(d.Tools)
@@ -176,7 +177,7 @@ func TestCloudWatch(t *testing.T) {
 	}
 }
 func TestWatchScopeQuotaAndCancellation(t *testing.T) {
-	d := Drivers()["cloudwatch"]
+	d := workertest.Track(Drivers())["cloudwatch"]
 	for _, q := range []string{"SOURCE 'other'", "filter id in ( # comment\n SOURCE all)", "fields x | \u200bLOOKUP all", "fields x | unm\u200bask", "fields x | unmask"} {
 		x := watchFixture("search", string(raw(obj{"query": q})), "insights")
 		if c := d.Classify(gpp.ClassifyParams{Connection: x.Connection, Call: gpp.ToolCall{Tool: x.Tool, Arguments: x.Arguments}}); c.Kind != gpp.ClassificationDeny {

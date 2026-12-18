@@ -17,6 +17,7 @@ import (
 	gocql "github.com/apache/cassandra-gocql-driver/v2"
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 func demo() gpp.ConnectionConfig {
@@ -275,7 +276,7 @@ func TestNativeDriver(t *testing.T) {
 		}
 		return "demo-password", nil
 	}}
-	d := Drivers()["cassandra"]
+	d := workertest.Track(Drivers())["cassandra"]
 	cfg := demo()
 	limits := gpp.Limits{MaxRows: 100, MaxCellChars: 4096, MaxResponseBytes: 65536}
 	for _, tool := range d.Tools {

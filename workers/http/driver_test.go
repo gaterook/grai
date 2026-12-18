@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -49,7 +50,7 @@ func TestHTTPTools(t *testing.T) {
 	defer server.Close()
 	u, _ := url.Parse(server.URL)
 	cfg, policy := config(server.URL)
-	d := Drivers()["http"]
+	d := workertest.Track(Drivers())["http"]
 	sess := worker.Session{Do: http.DefaultTransport.RoundTrip, Mask: passthrough}
 	classpath := ""
 	if dir := os.Getenv("GRAI_HTTP_JVM"); dir != "" {

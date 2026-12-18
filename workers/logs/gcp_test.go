@@ -11,6 +11,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 func googleFixture(tool, args string) gpp.ExecuteParams {
@@ -45,7 +46,7 @@ func googleSession(t *testing.T, reply func(*http.Request) obj) worker.Session {
 	return s
 }
 func TestGoogleLogs(t *testing.T) {
-	d := Drivers()["gcp-logging"]
+	d := workertest.Track(Drivers())["gcp-logging"]
 	if len(d.Tools) != 5 || !d.Quota {
 		t.Fatal(d.Tools)
 	}
@@ -89,7 +90,7 @@ func TestGoogleLogs(t *testing.T) {
 	}
 }
 func TestGoogleDiscoveryAndChecks(t *testing.T) {
-	d := Drivers()["gcp-logging"]
+	d := workertest.Track(Drivers())["gcp-logging"]
 	x := googleFixture("search", "{}")
 	const bucket = "projects/test-project/locations/global/buckets/_Default"
 	s := googleSession(t, func(r *http.Request) obj {
@@ -136,7 +137,7 @@ func TestGoogleDiscoveryAndChecks(t *testing.T) {
 	}
 }
 func TestGoogleFiltersAndCursors(t *testing.T) {
-	d := Drivers()["gcp-logging"]
+	d := workertest.Track(Drivers())["gcp-logging"]
 	for _, x := range []gpp.ExecuteParams{
 		googleFixture("search", `{"query":") OR (resource.type=\"any\""}`),
 		googleFixture("search", `{"query":"\"unfinished"}`),

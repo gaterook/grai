@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -92,7 +93,7 @@ func live(t *testing.T, ver string) {
 	addr := docker("port", id, port+"/tcp")
 	base := "http://" + addr
 	c := fixture(ver, base)
-	d := Drivers()[c.Type]
+	d := workertest.Track(Drivers())[c.Type]
 	cursors := map[string]json.RawMessage{}
 	tr := &http.Transport{DisableKeepAlives: true}
 	s := worker.Session{Do: tr.RoundTrip, Secret: func(_ context.Context, k string) (string, error) {
@@ -246,7 +247,7 @@ func TestDeleteScope(t *testing.T) {
 	}))
 	defer h.Close()
 	c := fixture("1", h.URL)
-	d := Drivers()[c.Type]
+	d := workertest.Track(Drivers())[c.Type]
 	a := raw(obj{"database": "test", "retentionPolicy": "autogen", "measurement": "ambient", "start": "2024-01-01T00:00:00Z", "stop": "2024-01-01T01:00:00Z", "tags": obj{"room": "north"}})
 	ctx := t.Context()
 	s := worker.Session{Do: h.Client().Do}
@@ -282,7 +283,7 @@ func TestWriteResult(t *testing.T) {
 	}))
 	defer server.Close()
 	c := fixture("1", server.URL)
-	driver := Drivers()[c.Type]
+	driver := workertest.Track(Drivers())[c.Type]
 	session := worker.Session{Do: server.Client().Do}
 	call := gpp.ToolCall{Tool: write, Arguments: raw(obj{"database": "test", "lines": lines})}
 	prep, err := driver.Prepare(t.Context(), session, gpp.PrepareParams{Connection: c, Call: call})

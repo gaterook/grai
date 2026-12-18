@@ -10,6 +10,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 const testTenant = "11111111-1111-1111-1111-111111111111"
@@ -56,7 +57,7 @@ func azureSession(t *testing.T, tenant string, handle func(*http.Request, obj) o
 }
 
 func TestAzureMonitor(t *testing.T) {
-	d := Drivers()["azure-monitor"]
+	d := workertest.Track(Drivers())["azure-monitor"]
 	if len(d.Tools) != 5 || !d.Quota {
 		t.Fatal(d.Tools)
 	}
@@ -110,7 +111,7 @@ func TestAzureMonitor(t *testing.T) {
 	}
 }
 func TestAzureMonitorChecksAndScope(t *testing.T) {
-	d := Drivers()["azure-monitor"]
+	d := workertest.Track(Drivers())["azure-monitor"]
 	for _, q := range []string{"workspace('x').table", "app// hidden \n ('x')", "externaldata(x:string)", "T | evaluate http_request('x')", ".show tables", "foo; .set a", "['resource']('x')", "clu\u200bster('x')", "macro-expand G as R"} {
 		if outsideKQL(q) == "" {
 			t.Fatal(q)

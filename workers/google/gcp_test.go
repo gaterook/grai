@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 const runPath = "projects/sample-project/locations/us-east1/services/app"
@@ -290,7 +291,7 @@ func TestCloudLogging(t *testing.T) {
 }
 
 func TestCloudEndpointDefinitions(t *testing.T) {
-	driver := Drivers()["gcp"]
+	driver := workertest.Track(Drivers())["gcp"]
 	schema := raw(obj{"properties": obj{"scope": obj{"type": "string"}, "project": obj{"type": "string"}}})
 	var defs []gpp.ToolDefinition
 	for _, name := range driver.Tools {

@@ -13,6 +13,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 	"github.com/gaterook/grai/workers/internal/awsauth"
 )
 
@@ -29,7 +30,7 @@ func reply(body string) *http.Response {
 	return &http.Response{Header: http.Header{}, StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}
 }
 func fixtureFor(t *testing.T) *fixture {
-	f := &fixture{t: t, c: connection(), d: Drivers()["aws"], jvm: reference(t), seen: map[string]bool{}}
+	f := &fixture{t: t, c: connection(), d: workertest.Track(Drivers())["aws"], jvm: reference(t), seen: map[string]bool{}}
 	cursors := map[string]json.RawMessage{}
 	f.s = worker.Session{
 		Taint: func(string) error { return nil },

@@ -11,6 +11,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 const (
@@ -53,7 +54,7 @@ func body(t *testing.T, r *http.Request) obj {
 	return o
 }
 func setup(t *testing.T, do func(string, *http.Request) *http.Response) *fixture {
-	f := &fixture{t: t, d: Drivers()["cloudflare"], cfg: gpp.ConnectionConfig{Type: "cloudflare", ID: "id", Name: "test", Version: 1, Config: raw(obj{"accountId": account, "zones": []string{"example.com"}})}, limits: gpp.Limits{MaxRows: 100, MaxLines: 100, MaxRequestBytes: 1 << 20, MaxResponseBytes: 1 << 20, MaxCellChars: 2000}}
+	f := &fixture{t: t, d: workertest.Track(Drivers())["cloudflare"], cfg: gpp.ConnectionConfig{Type: "cloudflare", ID: "id", Name: "test", Version: 1, Config: raw(obj{"accountId": account, "zones": []string{"example.com"}})}, limits: gpp.Limits{MaxRows: 100, MaxLines: 100, MaxRequestBytes: 1 << 20, MaxResponseBytes: 1 << 20, MaxCellChars: 2000}}
 	f.s.Secret = func(_ context.Context, key string) (string, error) {
 		if key != "/credentials/token" {
 			t.Fatal(key)

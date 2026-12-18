@@ -9,6 +9,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 type fixture struct {
@@ -23,7 +24,7 @@ type fixture struct {
 func setup(t *testing.T, kind string, settings obj) *fixture {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	t.Cleanup(cancel)
-	f := &fixture{t: t, ctx: ctx, owner: "alice", d: Drivers()[kind], c: gpp.ConnectionConfig{Type: kind, ID: "warehouse", Version: 1, Config: raw(settings)}}
+	f := &fixture{t: t, ctx: ctx, owner: "alice", d: workertest.Track(Drivers())[kind], c: gpp.ConnectionConfig{Type: kind, ID: "warehouse", Version: 1, Config: raw(settings)}}
 	f.s = worker.Session{Do: http.DefaultClient.Do, CallerScope: func(context.Context) (string, error) { return f.owner, nil }, Secret: func(context.Context, string) (string, error) { return "test-secret", nil }}
 	return f
 }

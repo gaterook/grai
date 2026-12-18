@@ -15,6 +15,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 const silenceID = "5f3c7a1e-2b4d-4c6e-8f10-9a2b3c4d5e6f"
@@ -25,7 +26,7 @@ const createArgs = `{"matchers":[{"name":"job","value":"web"},{"name":"team","va
 const expireArgs = `{"id":"` + silenceID + `","note":"private"}`
 
 func TestAlertmanagerTools(t *testing.T) {
-	d := Drivers()["alertmanager"]
+	d := workertest.Track(Drivers())["alertmanager"]
 	h := jvmReference(t)
 	if len(d.Tools) != 6 {
 		t.Fatal(d.Tools)
@@ -86,7 +87,7 @@ func TestAlertmanagerTools(t *testing.T) {
 
 func TestAlertmanagerChanges(t *testing.T) {
 	h := jvmReference(t)
-	d := Drivers()["alertmanager"]
+	d := workertest.Track(Drivers())["alertmanager"]
 	for _, tc := range []struct{ name, args, method, path string }{
 		{"create_silence", createArgs, "POST", silencesPath}, {"expire_silence", expireArgs, "DELETE", silencePath + silenceID},
 	} {
@@ -240,7 +241,7 @@ func TestSilenceCannotRunAfterEnd(t *testing.T) {
 	x.Approved = true
 	x.PreparedState = encode(obj{"at": iso(at)})
 	x.ApprovedPayload = p.payload()
-	if _, err := Drivers()["alertmanager"].Execute(context.Background(), worker.Session{}, x); err == nil {
+	if _, err := workertest.Track(Drivers())["alertmanager"].Execute(context.Background(), worker.Session{}, x); err == nil {
 		t.Fatal("expired approval executed")
 	}
 }

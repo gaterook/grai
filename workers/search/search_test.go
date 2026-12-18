@@ -11,6 +11,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 	"github.com/gaterook/grai/workers/internal/store/storetest"
 )
 
@@ -27,7 +28,7 @@ type responder func(method, path string, body object) (int, string)
 
 func setup(t *testing.T, kind, config, header, value string, reply responder) *fixture {
 	t.Helper()
-	f := &fixture{T: t, Driver: Drivers()[kind], conn: gpp.ConnectionConfig{ID: "db1", Name: "Demo", Version: 5, Type: kind, Config: json.RawMessage(config)}, calls: map[string]bool{}}
+	f := &fixture{T: t, Driver: workertest.Track(Drivers())[kind], conn: gpp.ConnectionConfig{ID: "db1", Name: "Demo", Version: 5, Type: kind, Config: json.RawMessage(config)}, calls: map[string]bool{}}
 	f.session = worker.Session{
 		Secret: func(ctx context.Context, ptr string) (string, error) { return "token-secret", nil },
 		Do: func(req *http.Request) (*http.Response, error) {

@@ -17,6 +17,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 	"github.com/gorilla/websocket"
 )
 
@@ -120,7 +121,7 @@ func TestKubernetesWorker(t *testing.T) {
 	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
 	cfg := gpp.ConnectionConfig{ID: "test", Name: "cluster", Type: "kubernetes", Version: 1, Env: gpp.EnvDev, Config: raw(obj{"namespace": "team", "server": server.URL, "caCert": string(ca)})}
 	s := worker.Session{Secret: func(context.Context, string) (string, error) { return "local-test", nil }, Dial: func(ctx context.Context, address string) (net.Conn, error) { return worker.Dial(ctx, address, g) }}
-	d := Drivers()[cfg.Type]
+	d := workertest.Track(Drivers())[cfg.Type]
 	pol := gpp.PolicyView{Section: raw(obj{"namespaces": []string{"team"}, "denyPrivileged": true})}
 	if r := d.Test(t.Context(), s, gpp.TestParams{Connection: cfg, Egress: g}); !r.OK || r.MetadataUpdate == nil {
 		t.Fatal(r.Error)

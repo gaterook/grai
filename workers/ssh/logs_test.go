@@ -18,6 +18,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 	"github.com/pkg/sftp"
 	crypto "golang.org/x/crypto/ssh"
 )
@@ -145,7 +146,7 @@ func TestSSHLogs(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	d := Drivers()["ssh-logs"]
+	d := workertest.Track(Drivers())["ssh-logs"]
 	test := gpp.TestParams{Connection: f.conn}
 	delete(f.cfg, "hostKeys")
 	test.Connection.Config = raw(f.cfg)

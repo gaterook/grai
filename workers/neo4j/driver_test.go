@@ -17,6 +17,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 	bolt "github.com/neo4j/neo4j-go-driver/v6/neo4j"
 )
 
@@ -232,7 +233,7 @@ func TestNativeBolt(t *testing.T) {
 		}
 		return "fake-pass", nil
 	}, Dial: f.connect}
-	d := Drivers()["neo4j"]
+	d := workertest.Track(Drivers())["neo4j"]
 	cfg := demo()
 	limits := gpp.Limits{MaxRows: 20, MaxCellChars: 256, MaxResponseBytes: 65536}
 	for _, tool := range d.Tools {

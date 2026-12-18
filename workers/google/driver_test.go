@@ -15,6 +15,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 type fixture struct {
@@ -33,7 +34,7 @@ func response(status int, v any) *http.Response {
 func setup(t *testing.T, kind string, cfg obj, do func(*http.Request) *http.Response) *fixture {
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	t.Cleanup(cancel)
-	f := &fixture{t: t, d: Drivers()[kind], ctx: ctx, c: gpp.ConnectionConfig{Type: kind, ID: "test", Name: "test", Version: 1, Env: gpp.EnvDev, Config: raw(cfg)}, owner: "alice"}
+	f := &fixture{t: t, d: workertest.Track(Drivers())[kind], ctx: ctx, c: gpp.ConnectionConfig{Type: kind, ID: "test", Name: "test", Version: 1, Env: gpp.EnvDev, Config: raw(cfg)}, owner: "alice"}
 	adc := filepath.Join(t.TempDir(), "adc.json")
 	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adc)
 	if e := os.WriteFile(adc, raw(obj{"type": "authorized_user", "client_id": "test", "client_secret": "secret", "quota_project_id": "sample-project", "refresh_token": "refresh"}), 0600); e != nil {

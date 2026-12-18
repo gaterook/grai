@@ -16,6 +16,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 func TestPolicy(t *testing.T) {
@@ -110,7 +111,7 @@ func TestServer(t *testing.T) {
 	}
 	admin("CREATE TABLE events (id UInt64, msg String) ENGINE=MergeTree ORDER BY id")
 	conn := gpp.ConnectionConfig{Type: "clickhouse", Name: "ch", ID: "db", Version: 3, SecretFields: []string{"/password"}, Config: raw(obj{"host": "127.0.0.1", "port": port, "databases": []string{"default"}, "options": obj{"tls": false}})}
-	d := Drivers()["clickhouse"]
+	d := workertest.Track(Drivers())["clickhouse"]
 	session := worker.Session{Secret: func(context.Context, string) (string, error) { return "test-pass", nil }, Do: http.DefaultClient.Do, CallerScope: func(context.Context) (string, error) { return "alice", nil }}
 	ctx, cancelAll := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancelAll()

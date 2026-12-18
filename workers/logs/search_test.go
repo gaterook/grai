@@ -11,6 +11,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 func TestElasticsearch(t *testing.T) {
@@ -18,7 +19,7 @@ func TestElasticsearch(t *testing.T) {
 }
 
 func verifySearch(t *testing.T, service, pipeline, statement string) {
-	d := Drivers()[service]
+	d := workertest.Track(Drivers())[service]
 	j := reference(t)
 	if len(d.Tools) != 5 {
 		t.Fatal(d.Tools)

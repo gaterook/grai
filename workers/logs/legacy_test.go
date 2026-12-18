@@ -10,6 +10,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 func legacyFixture(base, tool, args, access string) gpp.ExecuteParams {
@@ -34,7 +35,7 @@ func checkLegacyRoute(t *testing.T, x gpp.ExecuteParams, operation string, sessi
 	x.Connection.Type = "logs"
 	x.Connection.Config = raw(cfg)
 	x.Tool = "logs_" + operation
-	d := Drivers()["logs"]
+	d := workertest.Track(Drivers())["logs"]
 	supported := d.Supports(gpp.SupportsToolParams{Connection: x.Connection, Tools: d.Tools}).Supported
 	if !slices.Contains(supported, x.Tool) {
 		t.Fatalf("%s missing on %s", x.Tool, cfg["backend"])
@@ -43,7 +44,7 @@ func checkLegacyRoute(t *testing.T, x gpp.ExecuteParams, operation string, sessi
 }
 
 func TestLegacyLogs(t *testing.T) {
-	d := Drivers()["logs"]
+	d := workertest.Track(Drivers())["logs"]
 	if len(d.Tools) != 9 || d.EndpointTools == nil {
 		t.Fatal(d.Tools)
 	}
@@ -116,7 +117,7 @@ func TestLegacyLogs(t *testing.T) {
 	check(t, d, x, j, s, "names")
 }
 func TestLegacyIsolation(t *testing.T) {
-	d := Drivers()["logs"]
+	d := workertest.Track(Drivers())["logs"]
 	for _, tc := range []struct{ tool, args string }{
 		{"logs_search", `{"source":"private"}`}, {"logs_search", `{"query":"{}"}`}, {"logs_fields", `{"source":"*"}`},
 		{"opensearch_indices", `{"index":"other"}`}, {"opensearch_query", `{"path":"/"}`}, {"opensearch_request", `{"path":"/","method":"DELETE"}`},

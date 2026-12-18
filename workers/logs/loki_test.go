@@ -18,6 +18,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 var limits = gpp.Limits{MaxRows: 100, MaxLines: 1000, MaxCellChars: 1024, MaxResponseBytes: 1 << 20, MaxRequestBytes: 1 << 20, MaxOutputBytes: 1 << 20, MaxStderrBytes: 1 << 20, ToolTimeoutMs: 10000, MaxRangeMs: 86400000, StatementTimeoutMs: 5000, CommandTimeoutMs: 5000}
@@ -141,7 +142,7 @@ const selector = `"query":"{job=\"web\"}"`
 const streams = `{"data":{"resultType":"streams","result":[{"stream":{"job":"web"},"values":[["1704067202000000000","INFO line",{"structuredMetadata":{"detected_level":"error"},"parsed":{"name":"foo"}}],["1704067201000000000","WARN start"]]}],"stats":{"summary":{"totalBytesProcessed":200,"totalLinesProcessed":2}}}}`
 
 func TestLokiTools(t *testing.T) {
-	d := Drivers()["loki"]
+	d := workertest.Track(Drivers())["loki"]
 	j := reference(t)
 	cases := []struct{ tool, args, path, data, key string }{
 		{"search", "{" + window + "," + selector + "}", "query_range", streams, "entries"},
@@ -174,7 +175,7 @@ func TestLokiTools(t *testing.T) {
 }
 
 func TestLokiCursorRangeAndMask(t *testing.T) {
-	d := Drivers()["loki"]
+	d := workertest.Track(Drivers())["loki"]
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/values") {
 			io.WriteString(w, `{"data":["never-show"]}`)
@@ -237,7 +238,7 @@ func TestLokiProbes(t *testing.T) {
 		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(b))}, nil
 	}}
 	x := fixture("loki", "http://localhost", "labels", "{}")
-	d := Drivers()["loki"]
+	d := workertest.Track(Drivers())["loki"]
 	p := gpp.TestParams{Connection: x.Connection}
 	result := d.Test(t.Context(), s, p)
 	if !result.OK || result.Permissions.Level != "READ" || !slices.Equal(requests, []string{"/ready", lokiBase + "status/buildinfo", lokiBase + "labels", lokiBase + "push"}) {
@@ -255,7 +256,7 @@ func TestLokiProbes(t *testing.T) {
 }
 
 func TestLokiProjectDiscovery(t *testing.T) {
-	r := Drivers()["loki"].DiscoverProjects(t.Context(), worker.Session{}, gpp.TestParams{})
+	r := workertest.Track(Drivers())["loki"].DiscoverProjects(t.Context(), worker.Session{}, gpp.TestParams{})
 	if r.OK || r.Error == nil || r.Error.Code != "discovery-unavailable" {
 		t.Fatal(r)
 	}

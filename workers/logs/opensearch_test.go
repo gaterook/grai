@@ -9,6 +9,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 func TestOpenSearch(t *testing.T) {
@@ -16,7 +17,7 @@ func TestOpenSearch(t *testing.T) {
 }
 
 func TestOpenSearchSigV4(t *testing.T) {
-	d := Drivers()["opensearch"]
+	d := workertest.Track(Drivers())["opensearch"]
 	x := fixture("opensearch", "https://example.eu-west-1.aoss.amazonaws.com", "field_values", "{"+window+`,"field":"product"}`)
 	m := object(decode(x.Connection.Config))
 	m["indices"] = []string{"logs-*", "archive"}

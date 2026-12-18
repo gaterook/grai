@@ -17,6 +17,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 const (
@@ -163,7 +164,7 @@ func (f *cosmosFixture) session() worker.Session {
 func TestCosmosTools(t *testing.T) {
 	ctx := context.Background()
 	c := cosmosCfg(nil)
-	d := Drivers()["cosmosdb"]
+	d := workertest.Track(Drivers())["cosmosdb"]
 	item := obj{"id": "one", "tenant": "T"}
 	cases := []struct {
 		tool              string
@@ -249,7 +250,7 @@ func TestCosmosTools(t *testing.T) {
 
 func TestCosmosDenials(t *testing.T) {
 	c := cosmosCfg(nil)
-	d := Drivers()["cosmosdb"]
+	d := workertest.Track(Drivers())["cosmosdb"]
 	for _, endpoint := range []string{"http://localhost:8081", "https://localhost", "https://invalid.example", "https://acme.documents.azure.com@host", "https://acme.documents.azure.com/a", "https://acme.documents.azure.com:445"} {
 		if cosmosSettings(cosmosCfg(obj{"endpoint": endpoint})) != nil {
 			t.Fatal(endpoint)
@@ -313,7 +314,7 @@ func TestCosmosDenials(t *testing.T) {
 }
 
 func TestCosmosPaging(t *testing.T) {
-	d := Drivers()["cosmosdb"]
+	d := workertest.Track(Drivers())["cosmosdb"]
 	ctx := context.Background()
 	f := &cosmosFixture{t: t}
 	w := f.session()
@@ -384,7 +385,7 @@ func TestCosmosPaging(t *testing.T) {
 	}
 }
 func TestCosmosEntraAndRBAC(t *testing.T) {
-	d := Drivers()["cosmosdb"]
+	d := workertest.Track(Drivers())["cosmosdb"]
 	ctx := context.Background()
 	n := 0
 	p := gpp.ExecuteParams{Connection: cosmosCfg(obj{"auth": obj{"method": "entra", "clientId": sub, "tenantId": tenant}, "databases": []string{"App"}}), Tool: cDBs, Arguments: raw(obj{}), Limits: limits}
@@ -425,7 +426,7 @@ func TestCosmosEntraAndRBAC(t *testing.T) {
 	}
 }
 func TestCosmosBatchRollbackAndLostResponse(t *testing.T) {
-	d := Drivers()["cosmosdb"]
+	d := workertest.Track(Drivers())["cosmosdb"]
 	args := cosmosArgs(obj{"partitionKey": "T", "operations": []obj{{"operation": "delete", "id": "one"}, {"operation": "delete", "id": "two"}}})
 	p := gpp.ExecuteParams{Connection: cosmosCfg(nil), Tool: cBatch, Approved: true, ApprovalID: "a", Limits: limits}
 	p.ApprovedPayload = d.Preview(gpp.DescribeActionParams{Connection: p.Connection, Call: gpp.ToolCall{Tool: p.Tool, Arguments: raw(args)}}).Payload

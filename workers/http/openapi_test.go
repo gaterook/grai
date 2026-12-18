@@ -16,6 +16,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 const billingURL = "https://billing.stage.acme.dev/v1"
@@ -50,7 +51,7 @@ func billingTemplate(t *testing.T) (gpp.TemplateParams, []object) {
 
 func TestOpenAPIBillingGolden(t *testing.T) {
 	p, golden := billingTemplate(t)
-	d := Drivers()["http"]
+	d := workertest.Track(Drivers())["http"]
 	compiled := d.TemplateCompile(p)
 	if len(compiled.Errors) > 0 || len(compiled.Tools) != len(golden) {
 		t.Fatal(compiled.Errors, len(compiled.Tools))

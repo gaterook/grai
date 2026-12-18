@@ -9,6 +9,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 func TestEngine(t *testing.T) {
@@ -63,7 +64,7 @@ func TestTools(t *testing.T) {
 		t.Fatal(problem)
 	}
 	d.Close()
-	driver := Drivers()[conn.Type]
+	driver := workertest.Track(Drivers())[conn.Type]
 	if test := driver.Test(ctx, session, gpp.TestParams{Connection: conn}); !test.OK {
 		t.Fatal(test.Error)
 	}

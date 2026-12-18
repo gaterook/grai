@@ -18,6 +18,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 func reference(t *testing.T) *gpp.HostProcess {
@@ -40,7 +41,7 @@ func emulator(endpoint string, paths ...string) gpp.ConnectionConfig {
 }
 func TestRealtime(t *testing.T) {
 	h := reference(t)
-	driver := Drivers()["firebase-rtdb"]
+	driver := workertest.Track(Drivers())["firebase-rtdb"]
 	seen := map[string]bool{}
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -226,7 +227,7 @@ func TestCredentials(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(data)), Header: http.Header{"Content-Type": []string{"application/json"}}}, nil
 	}}
-	driver := Drivers()["firebase-rtdb"]
+	driver := workertest.Track(Drivers())["firebase-rtdb"]
 	conn := gpp.ConnectionConfig{Type: "firebase-rtdb", Config: json.RawMessage(`{"databaseUrl":"https://demo.firebaseio.com","credentials":{"source":"adc","impersonate":"dev@dev.iam.gserviceaccount.com"}}`)}
 	if _, err := driver.Execute(t.Context(), session, gpp.ExecuteParams{Tool: read, Connection: conn, Arguments: json.RawMessage("{}")}); err != nil {
 		t.Fatal(err)

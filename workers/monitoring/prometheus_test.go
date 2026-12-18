@@ -16,6 +16,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 var testLimits = gpp.Limits{MaxRows: 100, MaxCellChars: 1024, MaxResponseBytes: 1 << 20, MaxRequestBytes: 1 << 20, ToolTimeoutMs: 5000, MaxRangeMs: 86400000, MaxLines: 1000, MaxOutputBytes: 1 << 20, MaxStderrBytes: 1 << 20, StatementTimeoutMs: 5000, CommandTimeoutMs: 5000}
@@ -96,7 +97,7 @@ func compareRead(t *testing.T, d worker.Driver, x gpp.ExecuteParams, h *gpp.Host
 }
 
 func TestPrometheusTools(t *testing.T) {
-	d := Drivers()["prometheus"]
+	d := workertest.Track(Drivers())["prometheus"]
 	h := jvmReference(t)
 	const at = `"time":"2024-01-01T00:00:00Z"`
 	const window = `"start":"2024-01-01T00:00:00Z","end":"2024-01-01T01:00:00Z"`
@@ -144,7 +145,7 @@ func TestPrometheusTools(t *testing.T) {
 }
 
 func TestPrometheusDenialsAndFrozenTime(t *testing.T) {
-	d := Drivers()["prometheus"]
+	d := workertest.Track(Drivers())["prometheus"]
 	for _, c := range []struct{ tool, args, rule string }{
 		{"query", `{}`, "bad-argument"}, {"query_range", `{"query":"up","step":"1ms"}`, "too-many-points"},
 		{"series", `{"match":[]}`, "bad-argument"}, {"labels", `{"start":"now"}`, "range"},
@@ -196,7 +197,7 @@ func TestPrometheusDenialsAndFrozenTime(t *testing.T) {
 }
 
 func TestPrometheusProbesAndLimits(t *testing.T) {
-	d := Drivers()["prometheus"]
+	d := workertest.Track(Drivers())["prometheus"]
 	var q []string
 	x := testCall("prometheus", "http://localhost", "status", "{}")
 	session := worker.Session{Do: func(r *http.Request) (*http.Response, error) {

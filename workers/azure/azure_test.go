@@ -12,6 +12,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 const (
@@ -208,7 +209,7 @@ func (f *fixture) request(r *http.Request) *http.Response {
 }
 
 func TestAzureTools(t *testing.T) {
-	d := Drivers()["azure"]
+	d := workertest.Track(Drivers())["azure"]
 	cases := []struct {
 		tool  string
 		args  obj
@@ -291,7 +292,7 @@ func TestAzureTools(t *testing.T) {
 	}
 }
 func TestAzurePolicyAndPinnedTarget(t *testing.T) {
-	d := Drivers()["azure"]
+	d := workertest.Track(Drivers())["azure"]
 	for _, tc := range []struct {
 		tool string
 		args obj
@@ -332,7 +333,7 @@ func TestAzureMetadata(t *testing.T) {
 	ctx := t.Context()
 	f := &fixture{t: t}
 	session := f.session()
-	d := Drivers()["azure"]
+	d := workertest.Track(Drivers())["azure"]
 	if r := d.Test(ctx, session, gpp.TestParams{Connection: cfg}); !r.OK || r.Permissions.Level != "WRITE" || !strings.Contains(string(r.MetadataUpdate), tenant) {
 		t.Fatal(r)
 	}
@@ -348,7 +349,7 @@ func TestAzureMetadata(t *testing.T) {
 }
 
 func TestARMReadOnlyPostAndPolicyGlobs(t *testing.T) {
-	d := Drivers()["azure"]
+	d := workertest.Track(Drivers())["azure"]
 	for _, tc := range []struct {
 		path    string
 		allowed bool

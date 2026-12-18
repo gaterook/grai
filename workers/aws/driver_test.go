@@ -14,6 +14,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 type fixture struct {
@@ -29,7 +30,7 @@ var testLimits = gpp.Limits{MaxRows: 100, MaxCellChars: 1024, MaxResponseBytes: 
 
 func setup(t *testing.T, kind string, config obj) *fixture {
 	t.Helper()
-	f := &fixture{t: t, d: Drivers()[kind], c: gpp.ConnectionConfig{ID: "fixture", Name: "local", Type: kind, Version: 1, Env: gpp.EnvDev, Config: raw(config), SecretFields: []string{"/credentials/secretAccessKey"}}, seen: map[string]bool{}}
+	f := &fixture{t: t, d: workertest.Track(Drivers())[kind], c: gpp.ConnectionConfig{ID: "fixture", Name: "local", Type: kind, Version: 1, Env: gpp.EnvDev, Config: raw(config), SecretFields: []string{"/credentials/secretAccessKey"}}, seen: map[string]bool{}}
 	handles := map[string]json.RawMessage{}
 	f.s = worker.Session{
 		Taint: func(string) error { return nil },
