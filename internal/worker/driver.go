@@ -28,9 +28,11 @@ type Session struct {
 	Open        func(context.Context, string, string) (json.RawMessage, error)
 	Mask        func(context.Context, json.RawMessage) (json.RawMessage, error)
 	Secret      func(context.Context, string) (string, error)
-	Do          func(*http.Request) (*http.Response, error)
-	Home        string
-	Taint       func(string) error
+	// Login resolves the configured database user and /credentials/password together.
+	Login func(ctx context.Context, username string) (string, string, error)
+	Do    func(*http.Request) (*http.Response, error)
+	Home  string
+	Taint func(string) error
 }
 
 type Driver struct {

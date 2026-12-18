@@ -219,6 +219,9 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 		}
 		return v.Value, nil
 	}}
+	s.Login = func(ctx context.Context, username string) (string, string, error) {
+		return databaseLogin(ctx, h.peer.Call, p.CallToken, p.Connection.SecretFields, username)
+	}
 	s.SignSSH = func(ctx context.Context, req gpp.SecretSSHCertParams) (gpp.SecretSSHCertResult, error) {
 		req.CallToken = p.CallToken
 		raw, err := h.peer.Call(ctx, gpp.MethodSecretsSSHCertificate, req)
