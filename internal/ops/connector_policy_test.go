@@ -19,11 +19,11 @@ import (
 func TestConnectorHTTPPolicy(t *testing.T) {
 	d := &RuntimeDiscovery{}
 	for _, v := range []string{"{}x", "null", `{"dev":["https://user:password@internal.test"]}`, `{"prod":["http://internal.test"]}`, `{"test":["https://internal.test"]}`} {
-		if _, e := connectorPolicies(d, v); e == nil || strings.Contains(e.Error(), "password") {
+		if _, e := connectorPolicies(d, v, ""); e == nil || strings.Contains(e.Error(), "password") {
 			t.Fatal("expected safe rejection")
 		}
 	}
-	src, e := connectorPolicies(d, `{"dev":["https://api.example.test"]}`)
+	src, e := connectorPolicies(d, `{"dev":["https://api.example.test"]}`, "")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -103,5 +103,37 @@ func TestPackagedConnectorsHTTPPolicy(t *testing.T) {
 	approved, err := e.DecideApproval(ctx, DecideApprovalRequest{IDOrHandle: write.Approval.ID, Decision: "approve", DigestPrefix: write.Approval.Digest[:10], Via: "app"})
 	if err != nil || approved.Status != store.ApprovalStatusCompleted || posts.Load() != 1 {
 		t.Fatalf("HTTP POST: %s %s %v", approved.Status, approved.ErrorText, err)
+	}
+}
+
+func TestSSHExecRequiresOperatorGrant(t *testing.T) {
+	d := &RuntimeDiscovery{}
+	if _, err := connectorPolicies(d, "", "all"); err == nil {
+		t.Fatal("accepted invalid scope")
+	}
+	src, err := connectorPolicies(d, `{"dev":["https://example.test"]}`, "dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := policy.NewEngine(src)
+	pair := policy.PairView{ConnectorType: "ssh", ConnectionEnv: gpp.EnvDev}
+	allowed := func() bool {
+		var section struct{ AllowExec bool }
+		if err := json.Unmarshal(p.View(pair, nil).Section, &section); err != nil {
+			t.Fatal(err)
+		}
+		return section.AllowExec
+	}
+	if !allowed() {
+		t.Fatal("missing dev grant")
+	}
+	pair.Overrides = map[string]any{"allowExec": false}
+	if allowed() {
+		t.Fatal("did not respect narrower policy")
+	}
+	pair.ConnectionEnv = gpp.EnvProd
+	pair.Overrides = map[string]any{"allowExec": true}
+	if allowed() {
+		t.Fatal("endpoint escalated prod access")
 	}
 }

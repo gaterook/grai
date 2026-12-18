@@ -12,7 +12,7 @@ import (
 
 // Connector schemas are part of the verified release index. Import missing
 // defaults and narrowing rules, keeping explicit core restrictions intact.
-func connectorPolicies(d *RuntimeDiscovery, httpOrigins string) (*policy.StaticPolicySource, error) {
+func connectorPolicies(d *RuntimeDiscovery, httpOrigins, sshExecEnvs string) (*policy.StaticPolicySource, error) {
 	src := policy.NewStaticPolicySource()
 	for connector, mod := range d.ByType {
 		section, _ := mod.PolicySchema["x-policy-section"].(string)
@@ -45,6 +45,19 @@ func connectorPolicies(d *RuntimeDiscovery, httpOrigins string) (*policy.StaticP
 		}
 		src.Schema.Sections[section] = schema
 	}
+	// SSH mutations outside runbooks are disabled by default. Only an
+	// operator may opt in, and endpoint and tool policy can still narrow it.
+	if sshExecEnvs != "" {
+		for _, name := range strings.Split(sshExecEnvs, ",") {
+			env := gpp.Env(strings.TrimSpace(name))
+			switch env {
+			case gpp.EnvDev, gpp.EnvStage, gpp.EnvProd:
+				src.Overrides[env] = map[string]map[string]any{"ssh": {"allowExec": true}}
+			default:
+				return nil, fmt.Errorf("invalid GRAI_SSH_EXEC_ENVS: expected a comma-separated subset of dev,stage,prod")
+			}
+		}
+	}
 	if httpOrigins == "" {
 		return src, nil
 	}
@@ -68,7 +81,10 @@ func connectorPolicies(d *RuntimeDiscovery, httpOrigins string) (*policy.StaticP
 			}
 			values = append(values, s)
 		}
-		src.Overrides[env] = map[string]map[string]any{"http": {"allowedBaseUrls": values}}
+		if src.Overrides[env] == nil {
+			src.Overrides[env] = map[string]map[string]any{}
+		}
+		src.Overrides[env]["http"] = map[string]any{"allowedBaseUrls": values}
 	}
 	return src, nil
 }

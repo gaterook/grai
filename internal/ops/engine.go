@@ -132,7 +132,7 @@ func Open(cfg Config) (*Engine, error) {
 		javaExe, javaMajor, _ = gpp.LocateJava(cfg.JavaPath, home)
 	}
 
-	source, err := connectorPolicies(disc, os.Getenv("GRAI_HTTP_ALLOWED_BASE_URLS"))
+	source, err := connectorPolicies(disc, os.Getenv("GRAI_HTTP_ALLOWED_BASE_URLS"), os.Getenv("GRAI_SSH_EXEC_ENVS"))
 	if err != nil {
 		st.Close()
 		v.Close()
