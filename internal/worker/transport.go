@@ -20,11 +20,23 @@ import (
 
 var pineconeData = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,127}\.svc\.[a-z0-9][a-z0-9.-]{0,127}\.pinecone\.io$`)
 
+var googleService = regexp.MustCompile(`^([a-z0-9][a-z0-9-]{0,62}\.)+googleapis\.com$`)
+var googleWorkload = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}\.(?:[a-z0-9-]+\.)?(?:run\.app|cloudfunctions\.net)$`)
+
 var bucketLabel = regexp.MustCompile("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 
 // Permit virtual buckets only below the configured S3 endpoint. Pinecone
 // data hosts are restricted to the service namespace and public addresses.
 func httpGrant(c gpp.ConnectionConfig, grant gpp.EgressGrant, address string) gpp.EgressGrant {
+	if c.Type == "gcp" {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil || port != "443" || !slices.Contains(grant.TCP, "www.googleapis.com:443") {
+			return gpp.EgressGrant{}
+		}
+		if googleService.MatchString(host) || googleWorkload.MatchString(host) {
+			return gpp.EgressGrant{Hosts: []string{host}, TCP: []string{address}, CorePorts: grant.CorePorts}
+		}
+	}
 	if c.Type == "s3" {
 		var cfg struct {
 			Endpoint, Region string
@@ -188,6 +200,14 @@ func transport(ctx context.Context, c gpp.ConnectionConfig, g gpp.EgressGrant, s
 	return func(r *http.Request) (*http.Response, error) {
 		if configErr != nil || r == nil || r.URL == nil || r.URL.User != nil || r.Host != "" && r.Host != r.URL.Host || r.URL.Scheme != "http" && r.URL.Scheme != "https" {
 			return nil, forbidden
+		}
+		if c.Type == "gcp" {
+			if r.URL.Scheme != "https" || config.SSHTunnel.Host != "" || ca != "" {
+				return nil, forbidden
+			}
+			if googleWorkload.MatchString(strings.ToLower(r.URL.Hostname())) && (r.Header.Get("Authorization") != "" || r.Header.Get("X-Goog-Api-Key") != "" || r.Header.Get("Cookie") != "") {
+				return nil, forbidden
+			}
 		}
 		if c.Type == "firebase-rtdb" && (config.SSHTunnel.Host != "" || ca != "") {
 			return nil, forbidden

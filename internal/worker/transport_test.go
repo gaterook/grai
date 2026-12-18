@@ -114,3 +114,18 @@ func TestS3BucketGrant(t *testing.T) {
 		}
 	}
 }
+
+func TestGoogleGrant(t *testing.T) {
+	g := gpp.EgressGrant{TCP: []string{"www.googleapis.com:443"}}
+	c := gpp.ConnectionConfig{Type: "gcp", Config: json.RawMessage("{}")}
+	for addr, ok := range map[string]bool{"compute.googleapis.com:443": true, "billing-123.us.run.app:443": true, "compute.googleapis.com.invalid:443": false, "example.com:443": false, "any.run.app:80": false} {
+		if _, _, e := checkEndpoint(addr, httpGrant(c, g, addr)); (e == nil) != ok {
+			t.Fatal(addr, e)
+		}
+	}
+	r, _ := http.NewRequest("GET", "https://billing-123.us.run.app/", nil)
+	r.Header.Set("Authorization", "Bearer test-only")
+	if _, e := transport(t.Context(), c, g, Session{})(r); e != forbidden {
+		t.Fatal(e)
+	}
+}

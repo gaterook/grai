@@ -2187,8 +2187,37 @@ func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 			grantService("management.azure.com")
 			grantService("api.loganalytics.io")
 		}
-	case "gcp-logging":
-		for _, h := range []string{"logging.googleapis.com", "cloudresourcemanager.googleapis.com", "oauth2.googleapis.com", "accounts.google.com", "www.googleapis.com", "iamcredentials.googleapis.com"} {
+	case "spanner", "firestore", "gcp", "bigquery", "gcp-logging":
+		if kind == "spanner" || kind == "firestore" {
+			advanced, _ := m["advanced"].(map[string]any)
+			if em, _ := advanced["emulator"].(string); em != "" {
+				if u, err := url.Parse(em); err == nil && connCfg.Env == gpp.EnvDev && u.User == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Port() != "" {
+					port, _ := strconv.Atoi(u.Port())
+					switch u.Hostname() {
+					case "localhost":
+						addHost("127.0.0.1")
+						addTCP("127.0.0.1", port)
+						fallthrough
+					case "127.0.0.1", "::1":
+						addHost(u.Hostname())
+						addTCP(u.Hostname(), port)
+					}
+				}
+				break
+			}
+		}
+		switch kind {
+		case "bigquery":
+			grantService("bigquery.googleapis.com")
+		case "spanner":
+			grantService("spanner.googleapis.com")
+		case "firestore":
+			grantService("firestore.googleapis.com")
+			grantService("firebaserules.googleapis.com")
+		case "gcp", "gcp-logging":
+			grantService("logging.googleapis.com")
+		}
+		for _, h := range []string{"cloudresourcemanager.googleapis.com", "oauth2.googleapis.com", "accounts.google.com", "www.googleapis.com", "iamcredentials.googleapis.com"} {
 			grantService(h)
 		}
 	case "opensearch":
@@ -2250,7 +2279,13 @@ func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 		if endpoint, _ := adv["endpoint"].(string); endpoint != "" && connCfg.Env != gpp.EnvProd {
 			allowPrivate = []string{"127.0.0.0/8", "::1/128"}
 		}
-	case "aws", "athena", "redshift", "azure-monitor", "cloudwatch", "gcp-logging", "algolia", "azure-ai-search", "pinecone":
+	case "spanner", "firestore":
+		allowPrivate = nil
+		adv, _ := m["advanced"].(map[string]any)
+		if em, _ := adv["emulator"].(string); em != "" && connCfg.Env == gpp.EnvDev {
+			allowPrivate = []string{"127.0.0.0/8", "::1/128"}
+		}
+	case "bigquery", "gcp", "aws", "athena", "redshift", "azure-monitor", "cloudwatch", "gcp-logging", "algolia", "azure-ai-search", "pinecone":
 		allowPrivate = nil
 	}
 	if connCfg.Type == "firebase-rtdb" {
