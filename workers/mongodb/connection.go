@@ -1,0 +1,308 @@
+// Package mongodb implements the MongoDB GPP connector with the official Go driver.
+package mongodb
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/url"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/worker"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
+)
+
+type settings struct {
+	Connection struct {
+		URI, Mode, Host               string
+		Port                          int
+		TLS                           any
+		CACertificate, ReadPreference string
+		AllowInvalidHostnames         bool
+		Databases                     []string
+	}
+	Credentials struct{ User, AuthSource, Mechanism string }
+	Advanced    struct {
+		NamespaceAllowlist                 []string
+		MaxTimeMs                          int64
+		PoolSize, ServerSelectionTimeoutMs int
+	}
+	uri, hosts, db string
+	tlsConfig      *tls.Config
+	auto           bool
+	pref           *readpref.ReadPref
+}
+
+var errConfig = worker.PublicError("Check the MongoDB host or URI, credentials, TLS options and namespace settings.")
+var errDial = worker.PublicError("MongoDB could not connect or authenticate. Check the configured seeds, TLS certificates, and credentials.")
+var dbPattern = regexp.MustCompile(`^[^$\s/\\."\x00]{1,64}$`)
+var hostPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$`)
+
+func parseConfig(cfg gpp.ConnectionConfig) (settings, error) {
+	var s settings
+	c, a, v := &s.Connection, &s.Credentials, &s.Advanced
+	c.Port = 27017
+	v.PoolSize = 2
+	v.ServerSelectionTimeoutMs = 5000
+	if json.Unmarshal(cfg.Config, &s) != nil {
+		return s, errConfig
+	}
+	prod := cfg.Env == gpp.EnvProd
+	if c.ReadPreference == "" {
+		c.ReadPreference = "primary"
+		if prod {
+			c.ReadPreference = "secondaryPreferred"
+		}
+	}
+	mode, err := readpref.ModeFromString(c.ReadPreference)
+	if err != nil {
+		return s, errConfig
+	}
+	s.pref, _ = readpref.New(mode)
+	if a.AuthSource == "" {
+		a.AuthSource = "admin"
+	}
+	switch a.Mechanism {
+	case "auto":
+		a.Mechanism = ""
+	case "", "SCRAM-SHA-1", "SCRAM-SHA-256":
+	case "none":
+		if a.User != "" {
+			return s, errConfig
+		}
+	default:
+		return s, errConfig
+	}
+	secure := prod
+	switch x := c.TLS.(type) {
+	case nil:
+	case bool:
+		secure = x
+	case string:
+		if x != "auto" {
+			return s, errConfig
+		}
+		s.auto = true
+		secure = true
+	default:
+		return s, errConfig
+	}
+	if c.AllowInvalidHostnames && prod {
+		return s, errConfig
+	}
+	if c.URI != "" && (c.Mode == "" || c.Mode == "uri") && c.Host == "" {
+		scheme, path, ok := strings.Cut(c.URI, "://")
+		srv := scheme == "mongodb+srv"
+		if !ok || !srv && scheme != "mongodb" {
+			return s, errConfig
+		}
+		path, query, _ := strings.Cut(path, "?")
+		s.hosts, path, _ = strings.Cut(path, "/")
+		s.db, err = url.PathUnescape(path)
+		if err != nil || s.db != "" && !dbPattern.MatchString(s.db) || strings.ContainsAny(s.hosts, "@%#\\") || s.hosts == "" {
+			return s, errConfig
+		}
+		if srv && !hostPattern.MatchString(s.hosts) {
+			return s, errConfig
+		}
+		q, err := url.ParseQuery(query)
+		if err != nil {
+			return s, errConfig
+		}
+		explicit := ""
+		for k, values := range q {
+			value := values[0]
+			if len(values) != 1 && !strings.EqualFold(k, "readPreferenceTags") {
+				return s, errConfig
+			}
+			switch strings.ToLower(k) {
+			case "authsource":
+				if value != a.AuthSource {
+					return s, errConfig
+				}
+			case "readpreference":
+				if value != c.ReadPreference {
+					return s, errConfig
+				}
+			case "tls", "ssl":
+				if explicit != "" || value != "true" && value != "false" || value == "false" && secure && !s.auto {
+					return s, errConfig
+				}
+				explicit = value
+			// Never pass through options that can read local files, override
+			// verification, inject credentials, or change the network destination.
+			case "replicaset", "directconnection", "loadbalanced", "readpreferencetags", "maxstalenessseconds", "readconcernlevel", "retryreads", "retrywrites", "compressors", "zlibcompressionlevel", "zstdcompressionlevel", "appname", "connecttimeoutms", "sockettimeoutms", "serverselectiontimeoutms", "maxpoolsize", "minpoolsize", "maxidletimems", "heartbeatfrequencyms", "localthresholdms", "srvmaxhosts", "w", "wtimeoutms", "journal":
+			default:
+				return s, errConfig
+			}
+		}
+		if explicit != "" || srv {
+			secure = explicit != "false"
+			s.auto = false
+		}
+		s.uri = c.URI
+	} else if c.URI == "" && (c.Mode == "" || c.Mode == "host") {
+		h := strings.Trim(c.Host, "[]")
+		if !hostPattern.MatchString(h) && net.ParseIP(h) == nil || c.Port < 1 || c.Port > 65535 {
+			return s, errConfig
+		}
+		s.hosts = net.JoinHostPort(h, strconv.Itoa(c.Port))
+		s.uri = "mongodb://" + s.hosts + "/"
+	} else {
+		return s, errConfig
+	}
+	if c.Databases != nil {
+		if len(c.Databases) < 1 || len(c.Databases) > 200 {
+			return s, errConfig
+		}
+		for i, d := range c.Databases {
+			if !dbPattern.MatchString(d) || slices.Contains(c.Databases[:i], d) {
+				return s, errConfig
+			}
+		}
+		s.db = ""
+		if len(c.Databases) == 1 {
+			s.db = c.Databases[0]
+		}
+	}
+	for _, entry := range v.NamespaceAllowlist {
+		d, col, _ := strings.Cut(entry, ".")
+		if !dbPattern.MatchString(d) || !validCollection(col) || strings.ContainsAny(col, " \t\n\r") {
+			return s, errConfig
+		}
+	}
+	if secure {
+		t := &tls.Config{MinVersion: tls.VersionTLS12}
+		if c.CACertificate != "" {
+			t.RootCAs = x509.NewCertPool()
+			if !t.RootCAs.AppendCertsFromPEM([]byte(c.CACertificate)) {
+				return s, errConfig
+			}
+		}
+		if c.AllowInvalidHostnames {
+			// Hostname is optional on non-production profiles. Chain trust is mandatory.
+			t.InsecureSkipVerify = true
+			t.VerifyConnection = func(cs tls.ConnectionState) error {
+				if len(cs.PeerCertificates) == 0 {
+					return errDial
+				}
+				pool := x509.NewCertPool()
+				for _, cert := range cs.PeerCertificates[1:] {
+					pool.AddCert(cert)
+				}
+				_, err := cs.PeerCertificates[0].Verify(x509.VerifyOptions{Roots: t.RootCAs, Intermediates: pool})
+				return err
+			}
+		}
+		s.tlsConfig = t
+	}
+	return s, nil
+}
+
+type dialer struct{ worker.Session }
+
+func (d dialer) DialContext(ctx context.Context, _ string, address string) (net.Conn, error) {
+	return d.Dial(ctx, address)
+}
+
+func (s *settings) open(ctx context.Context, w worker.Session, cfg gpp.ConnectionConfig) (*mongo.Client, error) {
+	if w.Dial == nil {
+		return nil, errDial
+	}
+	wait := time.Duration(max(1000, min(30000, s.Advanced.ServerSelectionTimeoutMs))) * time.Millisecond
+	opts := options.Client().ApplyURI(s.uri).SetAppName("GateRook").SetDialer(dialer{w}).
+		SetMaxPoolSize(uint64(max(1, min(10, s.Advanced.PoolSize)))).SetMinPoolSize(0).SetRetryWrites(false).SetRetryReads(false).
+		SetReadPreference(s.pref).SetServerSelectionTimeout(wait).SetConnectTimeout(wait)
+	if opts.Validate() != nil {
+		return nil, errConfig
+	}
+	if s.auto {
+		t, err := s.detect(ctx, w, opts.Hosts, wait)
+		if err != nil {
+			return nil, errDial
+		}
+		s.tlsConfig = t
+	}
+	opts.SetTLSConfig(s.tlsConfig)
+	if s.Credentials.Mechanism != "none" {
+		user := s.Credentials.User
+		var password string
+		var err error
+		for _, path := range cfg.SecretFields {
+			switch path {
+			case "/credentials/user":
+				user, err = w.Secret(ctx, path)
+			case "/credentials/password":
+				password, err = w.Secret(ctx, path)
+			}
+			if err != nil {
+				return nil, errDial
+			}
+		}
+		if user != "" {
+			opts.SetAuth(options.Credential{Username: user, Password: password, PasswordSet: true, AuthSource: s.Credentials.AuthSource, AuthMechanism: s.Credentials.Mechanism})
+		}
+	}
+	client, err := mongo.Connect(opts)
+	if err != nil {
+		return nil, errDial
+	}
+	return client, nil
+}
+
+// Try TLS without credentials first. Only a closed socket followed by a
+// successful anonymous MongoDB handshake can select plaintext. A certificate
+// verification failure always stops the connection attempt.
+func (s settings) detect(ctx context.Context, w worker.Session, seeds []string, wait time.Duration) (*tls.Config, error) {
+	ctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	for i, seed := range seeds {
+		host, _, err := net.SplitHostPort(seed)
+		if err != nil {
+			host = strings.Trim(seed, "[]")
+			seed = net.JoinHostPort(host, "27017")
+		}
+		deadline, _ := ctx.Deadline()
+		probe, stop := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(seeds)-i))
+		conn, err := w.Dial(probe, seed)
+		if err != nil {
+			stop()
+			continue
+		}
+		t := s.tlsConfig.Clone()
+		t.ServerName = host
+		err = tls.Client(conn, t).HandshakeContext(probe)
+		conn.Close()
+		if err == nil {
+			stop()
+			return s.tlsConfig, nil
+		}
+		if s.Connection.CACertificate != "" || !(errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET)) {
+			stop()
+			return nil, errDial
+		}
+		client, err := mongo.Connect(options.Client().SetHosts([]string{seed}).SetDialer(dialer{w}).SetDirect(true).SetServerSelectionTimeout(wait))
+		if err == nil {
+			err = client.Database("admin").RunCommand(probe, bson.D{{Key: "hello", Value: 1}}).Err()
+			client.Disconnect(probe)
+		}
+		stop()
+		if err == nil {
+			return nil, nil
+		}
+	}
+	return nil, errDial
+}
