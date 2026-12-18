@@ -36,12 +36,12 @@ func TestRefusals(t *testing.T) {
 		}
 	}
 	p := gpp.ExecuteParams{Connection: c, Tool: "redis_set", Arguments: raw(obj{"key": "ok:a", "value": "x"})}
-	if _, e := execute(t.Context(), worker.Session{}, p); e == nil {
+	if _, e := Drivers()[c.Type].Execute(t.Context(), worker.Session{}, p); e == nil {
 		t.Fatal("unapproved write")
 	}
 	p.Approved = true
 	p.ApprovedPayload = raw(obj{"key": "ok:b", "value": "x", "database": 0, "tool": "redis_set"})
-	if _, e := execute(t.Context(), worker.Session{}, p); e == nil {
+	if _, e := Drivers()[c.Type].Execute(t.Context(), worker.Session{}, p); e == nil {
 		t.Fatal("tampered approval")
 	}
 }
@@ -66,6 +66,7 @@ func TestRedisTools(t *testing.T) {
 	}
 	n, _ := strconv.Atoi(port)
 	c := fixture(n)
+	d := Drivers()[c.Type]
 	ctx := t.Context()
 	handles := map[string]json.RawMessage{}
 	s := worker.Session{Dial: func(ctx context.Context, a string) (net.Conn, error) {
@@ -84,15 +85,15 @@ func TestRedisTools(t *testing.T) {
 		},
 		Open: func(_ context.Context, kind, k string) (json.RawMessage, error) { return handles[kind+k], nil }}
 	for i := 0; i < 40; i++ {
-		if test(ctx, s, gpp.TestParams{Connection: c}).OK {
+		if d.Test(ctx, s, gpp.TestParams{Connection: c}).OK {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if v := discover(ctx, s, gpp.TestParams{Connection: c}); !v.OK || !strings.Contains(string(v.Details), "discoveryComplete\":true") {
+	if v := d.DiscoverDatabases(ctx, s, gpp.TestParams{Connection: c}); !v.OK || !strings.Contains(string(v.Details), "discoveryComplete\":true") {
 		t.Fatalf("test: %+v", v)
 	}
-	if h := health(ctx, s, gpp.TestParams{Connection: c}); h.State != "HEALTHY" {
+	if h := d.Health(ctx, s, gpp.TestParams{Connection: c}); h.State != "HEALTHY" {
 		t.Fatalf("health: %+v", h)
 	}
 	cfg, _ := settings(c)
@@ -115,13 +116,13 @@ func TestRedisTools(t *testing.T) {
 		t.Helper()
 		tool = "redis_" + tool
 		call := gpp.ToolCall{Tool: tool, Arguments: raw(a)}
-		cl := classify(gpp.ClassifyParams{Connection: c, Call: call})
+		cl := d.Classify(gpp.ClassifyParams{Connection: c, Call: call})
 		p := gpp.ExecuteParams{Connection: c, Tool: tool, Arguments: call.Arguments}
 		if slices.Contains(changes, tool) {
 			if cl.Kind != gpp.ClassificationMutation {
 				t.Fatalf("%s classification %+v", tool, cl)
 			}
-			prep, e := prepare(ctx, s, gpp.PrepareParams{Connection: c, Call: call})
+			prep, e := d.Prepare(ctx, s, gpp.PrepareParams{Connection: c, Call: call})
 			if e != nil || prep.Outcome != gpp.PreparedApproval {
 				t.Fatalf("prepare %s: %+v", tool, prep)
 			}
@@ -131,13 +132,47 @@ func TestRedisTools(t *testing.T) {
 		} else if cl.Kind != gpp.ClassificationRead {
 			t.Fatalf("read %s: %+v", tool, cl)
 		}
-		res, e := execute(ctx, s, p)
-		if e != nil {
-			t.Fatalf("execute %s: %v", tool, e)
+		res, e := d.Execute(ctx, s, p)
+		if e != nil || res.IsError {
+			t.Fatalf("execute %s: %v %+v", tool, e, res.Content)
 		}
 		var m obj
 		if decode(res.StructuredContent, &m) != nil || m == nil {
 			t.Fatal("result")
+		}
+		switch tool {
+		case "redis_set", "redis_expire":
+			if !flag(m["applied"]) {
+				t.Fatalf("%s did not apply: %v", tool, m)
+			}
+		case "redis_srem", "redis_zrem", "redis_hdel":
+			if number(m["removed"], 0) != 1 {
+				t.Fatalf("%s did not remove an item: %v", tool, m)
+			}
+		case "redis_hset", "redis_zadd", "redis_sadd":
+			want := 1
+			if tool == "redis_sadd" {
+				want = 2
+			}
+			if number(m["added"], 0) != want {
+				t.Fatalf("%s item count: %v", tool, m)
+			}
+		case "redis_lpush", "redis_rpush":
+			want := 2
+			if tool == "redis_rpush" {
+				want = 4
+			}
+			if number(m["length"], 0) != want {
+				t.Fatalf("%s length: %v", tool, m)
+			}
+		case "redis_xadd":
+			if !strings.Contains(text(m["id"]), "-") {
+				t.Fatalf("missing stream ID: %v", m)
+			}
+		case "redis_publish":
+			if m["channel"] != "ok:channel" || number(m["receivers"], -1) != 0 {
+				t.Fatalf("publish: %v", m)
+			}
 		}
 		ran[tool] = true
 		return m
@@ -178,7 +213,7 @@ func TestRedisTools(t *testing.T) {
 	if v := run("get", obj{"key": "ok:list", "limit": 2, "cursor": cur}); number(v["returned"], 0) != 2 || v["nextCursor"] != nil {
 		t.Fatal(v)
 	}
-	if _, e := execute(ctx, s, gpp.ExecuteParams{Tool: "redis_get", Connection: c, Arguments: raw(obj{"key": "ok:set", "cursor": cur})}); e == nil {
+	if _, e := d.Execute(ctx, s, gpp.ExecuteParams{Tool: "redis_get", Connection: c, Arguments: raw(obj{"key": "ok:set", "cursor": cur})}); e == nil {
 		t.Fatal("cursor crossed keys")
 	}
 	run("zadd", obj{"key": "ok:z", "members": []any{obj{"score": 1.5, "value": "a"}}})
@@ -202,7 +237,7 @@ func TestRedisTools(t *testing.T) {
 	if v := run("info", obj{}); v["sections"] == nil {
 		t.Fatal(v)
 	}
-	if v, e := describe(ctx, s, gpp.DescribeConnectionParams{Connection: c}); e != nil || !strings.Contains(string(v.Value), "prefixes") {
+	if v, e := d.Describe(ctx, s, gpp.DescribeConnectionParams{Connection: c}); e != nil || !strings.Contains(string(v.Value), "prefixes") {
 		t.Fatal(v, e)
 	}
 	for _, verb := range []string{"lpop", "rpop"} {
@@ -217,7 +252,9 @@ func TestRedisTools(t *testing.T) {
 	if v := run("del", obj{"keys": []string{"ok:t", "ok:x"}}); number(v["deleted"], 0) != 2 {
 		t.Fatal(v)
 	}
-	if len(ran) != 25 {
-		t.Fatal(ran)
+	for _, tool := range d.Tools {
+		if !ran[tool] {
+			t.Errorf("missing successful execution for %s", tool)
+		}
 	}
 }
