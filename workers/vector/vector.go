@@ -174,6 +174,17 @@ func (s store) start(ctx context.Context, session worker.Session, conn gpp.Conne
 		return nil, errors.New("Invalid connection settings.")
 	}
 	c := &call{store: s, ctx: ctx, session: session, conn: conn, cfg: obj(cfg), resolved: object{}, ids: []any{}, records: []any{}}
+	if v, configured := c.cfg["collections"]; configured {
+		patterns := arr(v)
+		if patterns == nil {
+			return nil, errors.New("Invalid collection scope.")
+		}
+		for _, pattern := range patterns {
+			if strings.TrimSpace(str(pattern)) == "" || control.MatchString(str(pattern)) {
+				return nil, errors.New("Invalid collection pattern.")
+			}
+		}
+	}
 	if s.endpoint != "" {
 		c.base = s.endpoint
 		return c, nil

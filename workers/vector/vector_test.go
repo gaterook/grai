@@ -140,3 +140,25 @@ func (f *fixture) requestHas(parts ...string) {
 		}
 	}
 }
+
+func TestMalformedCollectionScopeCannotGrantAccess(t *testing.T) {
+	for kind, driver := range Drivers() {
+		t.Run(kind, func(t *testing.T) {
+			s := worker.Session{Do: func(*http.Request) (*http.Response, error) {
+				t.Fatal("malformed scope reached transport")
+				return nil, nil
+			}}
+			for _, scope := range []string{`"team*"`, `{}`, `null`, `[""]`, `["*", 1]`} {
+				conn := gpp.ConnectionConfig{Type: kind, Config: json.RawMessage(`{"url":"https://db.example","collections":` + scope + `}`)}
+				args := json.RawMessage("{}")
+				cl := driver.Classify(gpp.ClassifyParams{Connection: conn, Call: gpp.ToolCall{Tool: list, Arguments: args}})
+				if cl.Kind != gpp.ClassificationDeny {
+					t.Fatalf("accepted %s", scope)
+				}
+				if _, err := driver.Execute(t.Context(), s, gpp.ExecuteParams{Connection: conn, Tool: list, Arguments: args}); err == nil || !strings.Contains(err.Error(), "collection") {
+					t.Fatalf("scope %s: %v", scope, err)
+				}
+			}
+		})
+	}
+}
