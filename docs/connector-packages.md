@@ -19,11 +19,11 @@ The protected baseline is 52 driver types and 469 type/tool pairs (358 distinct 
 
 ## Current implementation
 
-The first stage packages the original 22 JVM modules and their shared host as 23 independent verified archives. It supports install-time background prefetch, on-demand downloads, progress and explicit retry, lazy activation, private Java setup and uninstall. The native SQL prototype is injected only by isolated tests. It implements three read tools for SQLite, PostgreSQL and MySQL including MariaDB. Production uses the full SQL module for all ten operations per type. No pilot is selectable via a setting or included in the release index.
+The [Go build profile and verification matrix](go-connector-matrix.md) cover all 50 migration targets. The release builder packages 24 native workers and the two remaining JDBC modules, H2 and Microsoft Access, with a shared JVM host. The CLI embeds the contract and platform-specific archive hashes. It selects a driver before execution. There is no retry against another runtime.
 
-The migration targets and acceptance criteria below apply to subsequent ports as well. Actual background traffic still includes the complete Java inventory until each package is replaced.
+Build on the target platform with `GRAI_CONNECTOR_BUILD=go bash scripts/build.sh`. This requires the same Maven and JDK toolchain used to build the reference contracts, plus the native toolchain for DuckDB. The user installing a packaged build does not need those tools. Run `bash scripts/check-go-connectors.sh` for packaged, worker, race and JVM fixture checks. This profile can be installed using the same package mirror as the standard distribution, with the appropriate matching CLI archive.
 
-A local macOS arm64 build with CGO disabled measured 6.66 MiB for the CLI tarball, 385.71 MiB for the 23 archives and an additional 53.97 MiB for the private JRE when needed. With all downloads paused at a loopback mirror, the installer returned before any connector archive was received. After prefetch, the mirror was stopped. The first SQL preparation took 0.26 seconds with an existing JVM and 2.36 seconds with JRE extraction. These are single-run local observations, excluding worker startup and database access. The pilot SQL archive is 5.38 MiB and is excluded from these totals.
+The default distribution still packages the 22 reference modules and host. Keep it available until all provider-specific checks in this specification pass. The optional SQL pilot directory of that build is excluded from the release index. The full Go profile includes all ten tools per PostgreSQL, MySQL and SQLite connection.
 
 ## Install, prefetch and activation
 
@@ -48,27 +48,11 @@ Separate package assets from CLI updates. Older updaters match filenames by OS a
 
 Only the core can authorize requests and issue scoped call tokens. Preserve existing sandbox restrictions, minimal worker environment, host keys, TLS, SSH tunneling, path grants, network policy, masking, quotas, taint limits, approval previews and audit. Pass secrets only through existing scoped GPP callbacks after verification. Do not log credentials, request bodies or signed URLs. Bind prepared changes to connection, arguments, package generation and policy. If a change may have reached a server, record an unknown outcome and never automatically replay it or retry it using a different runtime.
 
-## Target routing
+## Routing
 
-The following is a migration target. Retain the current Java implementation for each type until it passes the parity gates. A package shared across types has a single download. Do not combine unrelated database engines into a mandatory bundle.
+The [measured connector matrix](go-connector-matrix.md#connector-matrix) is the current routing table. The source of the grouping is [the package builder](../cmd/grai-pack/native.go). Related drivers using the same library share a worker binary. This reduces repeated downloads and leaves independent database engines such as Oracle, SQL Server and DuckDB in separate files. The SQL package includes PostgreSQL, MySQL with MariaDB compatibility, and SQLite. The Logs package includes the routing alias and its backends.
 
-| Package | Type IDs | Intended implementation |
-| --- | --- | --- |
-| Built into core | mcp-server | Existing external MCP transport |
-| SQL | postgres, mysql, sqlite | pgx/v5, go-sql-driver/mysql and modernc.org/sqlite through database/sql |
-| SSH | ssh, ssh-logs | x/crypto/ssh, pinned host keys, jump hosts and scoped remote files |
-| HTTP | http, influxdb, loki, chroma | net/http, OpenAPI and GraphQL parsers, versioned REST routes |
-| AWS | aws, s3, dynamodb, athena, cloudwatch, redshift | AWS SDK v2, SigV4 and reviewed service definitions |
-| Google REST | gcp, gcp-logging, bigquery, spanner, firestore | Google generated HTTP clients, discovery and rules |
-| Azure | azure, azure-monitor, cosmosdb, azure-ai-search | Identity and resource SDKs plus Search REST API |
-| Monitoring | prometheus, alertmanager | Project API clients and scoped operations |
-| Alias | logs | Resolve only the configured Loki, CloudWatch, Google Logging, Azure Monitor or OpenSearch backend |
-| Individual database packages | cassandra, clickhouse, duckdb, mongodb, neo4j, oracle, redis, sqlserver | One per engine. Use platform builds for DuckDB and validate CGO separately |
-| Individual search packages | algolia, elasticsearch, meilisearch, milvus, opensearch, pinecone, qdrant, typesense, weaviate | One per service. Preserve existing REST endpoints when an SDK requires a different port or protocol |
-| Other individual packages | cloudflare, databricks, firebase-rtdb, kubernetes, snowflake, trino | Include analytics, catalog, rules, exec, job cancellation and Presto support where applicable |
-| JVM | h2, msaccess | Keep H2 JDBC and UCanAccess/Jackcess. A pilot must prove safe writes, cancellation, rollback, supported formats and protocol versions before switching |
-
-This gives 50 migrated types, seven shared Go packages, 23 single-type Go packages and one routing alias. Two Java packages remain. The common host and JRE are independent dependencies. Download each only once. The measured macOS ARM64 prototype is 6.55 MiB for core plus descriptors and 5.02 MiB for the SQL package. These are sizing probes with selected calls. Re-measure real binaries and cache footprints per platform before release.
+H2 uses JDBC and Microsoft Access uses UCanAccess and Jackcess. Their four tools each run on the shared Java host. The built-in `mcp-server` transport remains part of the CLI. Preserve its existing upstream tool discovery and approval flow.
 
 ## Implementation order and acceptance
 

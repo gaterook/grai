@@ -1,6 +1,6 @@
 # GRAI — GateRook AI Development Kit
 
-GRAI is a Go + JVM local MCP gateway connecting **53 connector types** (52 types in 22 JVM modules + native Go `mcp-server`) and **71 compatible service cards** (124 total) to **Codex**, **Claude Desktop**, **Claude Code**, and **Cursor** across **macOS**, **Linux**, and **Windows** (`amd64` and `arm64`).
+GRAI is a Go + JVM local MCP gateway connecting **53 connector types** (52 packaged drivers plus the built-in Go `mcp-server`) and **71 compatible service cards** (124 total) to **Codex**, **Claude Desktop**, **Claude Code**, and **Cursor** across **macOS**, **Linux**, and **Windows** (`amd64` and `arm64`).
 
 ## Key Capabilities
 
@@ -12,7 +12,7 @@ GRAI is a Go + JVM local MCP gateway connecting **53 connector types** (52 types
 
 ## Quick Install
 
-The installers verify the CLI archive against `checksums.txt`. With a package-enabled release, the CLI is ready immediately after installation. A background process downloads the 22 connector modules and their shared host into `~/.grai/packages/archives`. The CLI pins the SHA-256 hashes. The first explicit use unpacks just the required files under `~/.grai/packages/active`. The connection form can request a selected package while you fill in the fields. Compatible cards share downloads.
+The installers verify the CLI archive against `checksums.txt`. With a package-enabled release, the CLI is ready immediately after installation. A background process downloads the connector archives and their shared dependencies into `~/.grai/packages/archives`. The CLI pins the SHA-256 hashes. The first explicit use unpacks just the required files under `~/.grai/packages/active`. The connection form can request a selected package while you fill in the fields. Compatible cards share downloads.
 
 **Java setup is automatic.** If no working Java 25+ is available, GRAI also downloads a verified [Azul Zulu JRE 25](https://www.azul.com/downloads/). It installs the private copy under `~/.grai/runtime/jre` on first use. System Java and `JAVA_HOME` are unchanged. Older releases without package support still use the synchronous runtime installer.
 
@@ -151,7 +151,18 @@ Requirements: Go 1.27+ (`CGO_ENABLED=1` on macOS for `Security.framework` Keycha
 ./scripts/build.sh
 ```
 
-The [connector package specification](docs/connector-packages.md) describes distribution, the Go migration and tool parity. Package-enabled releases require the CLI built with `dist/packages/overlay.json` and all matching `dist/packages/grai-runtime-*.gz` files alongside the CLI archives. The test-only SQL worker in `dist/packages/pilot` is excluded. A plain `go build` uses local runtime discovery.
+The default build uses the 22 original JVM modules. The [Go connector profile](docs/go-connector-matrix.md) packages 50 Go drivers with 461 type/tool pairs in 24 archives. H2 and Microsoft Access retain their JVM drivers. The default distribution stays on the original runtime pending the remaining [acceptance checks](docs/connector-packages.md#compatibility-is-a-release-requirement).
+
+Build the Go profile on the target platform with a native toolchain for DuckDB.
+
+```bash
+GRAI_CONNECTOR_BUILD=go bash scripts/build.sh
+bash scripts/check-go-connectors.sh
+```
+
+Package-enabled releases require the CLI built with `dist/packages/overlay.json` and the matching `dist/packages/grai-runtime-*.gz` files alongside the CLI archives. The JVM profile's test-only `dist/packages/pilot` directory is excluded. A plain `go build` uses local runtime discovery.
+
+The daemon reads two optional operator settings at startup. HTTP access requires an environment allowlist in addition to the connection's own base URLs. For example, `GRAI_HTTP_ALLOWED_BASE_URLS='{"dev":["https://api.example.test/v1"]}'` grants that prefix only in dev. Production requires HTTPS. SSH shell commands, file writes, Docker actions and service restarts outside runbooks are disabled by default. An operator can set `GRAI_SSH_EXEC_ENVS=dev,stage` to permit those actions in selected environments, subject to connection restrictions, endpoint limits and approvals.
 
 For local testing, point `GRAI_BASE_URL` at an HTTPS mirror or a loopback HTTP server serving `dist/packages`. Set `GRAI_JAVA_BASE_URL` for a private mirror of the pinned JRE. An explicit `GRAI_RUNTIME_DIR` selects local JAR discovery. Run the offline comparison with the following command from the repository root after building.
 
