@@ -3,8 +3,6 @@
 package main
 
 import (
-	"database/sql"
-	"database/sql/driver"
 	"strings"
 	"testing"
 	"time"
@@ -54,22 +52,9 @@ func TestSQLServerSafety(t *testing.T) {
 func TestSQLServerGPP(t *testing.T) {
 	grant := gpp.EgressGrant{TCP: []string{"127.0.0.1:1433"}, Hosts: []string{"127.0.0.1"}, AllowPrivate: []string{"127.0.0.0/8"}}
 	c := enterpriseClient(t, serverConfig(), grant, "test")
-	before := sqlServerOpen
-	t.Cleanup(func() { sqlServerOpen = before })
-	dbs := make(chan *sql.DB, 10)
-	sqlServerOpen = func(driver.Connector) *sql.DB { return <-dbs }
+	next := databaseFixture(t, &sqlServerOpen)
 	mockDB := func() sqlmock.Sqlmock {
-		db, mock, err := sqlmock.New()
-		if err != nil {
-			t.Fatal(err)
-		}
-		dbs <- db
-		t.Cleanup(func() {
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Error(err)
-			}
-		})
-		mock.ExpectBegin()
+		mock := next()
 		mock.ExpectExec("SET QUOTED_IDENTIFIER ON").WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectQuery("SELECT SCHEMA_NAME").WillReturnRows(sqlmock.NewRows([]string{"schema"}).AddRow("dbo"))
 		return mock
@@ -89,13 +74,16 @@ func TestSQLServerGPP(t *testing.T) {
 	mock = mockDB()
 	for _, key := range []string{"table", "columns", "primaryKey", "foreignKeys", "referencedBy", "indexes", "checks"} {
 		rows := sqlmock.NewRows([]string{"detail"})
+		if key == "columns" || key == "primaryKey" {
+			rows.AddRow(string(js(object{"name": "id"})))
+		}
 		if key == "table" {
 			rows.AddRow(string(js(object{"name": "notes", "schema": "dbo", "kind": "table"})))
 		}
 		mock.ExpectQuery("WITH target").WillReturnRows(rows)
 	}
 	mock.ExpectRollback()
-	c.check(t, "sql_describe_table", object{"table": "dbo.notes"}, "notes", "primaryKey")
+	c.check(t, "sql_describe_table", object{"table": "dbo.notes"}, "notes", "\"primaryKey\":[\"id\"]")
 	for _, tool := range []string{"sql_list_objects", "sql_describe_object"} {
 		mock = mockDB()
 		mock.ExpectQuery("SELECT TOP").WillReturnRows(sqlmock.NewRows([]string{"json"}).AddRow(string(js(object{"name": "all_notes", "schema": "dbo", "definition": "SELECT 1"}))))

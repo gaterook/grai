@@ -22,6 +22,8 @@ import (
 //go:embed tools-oracle.json
 var manifest []byte
 
+var oracleOpen = sql.OpenDB
+
 var oracleService = regexp.MustCompile(`^[[:alnum:]_.#$-]{1,128}$`)
 
 func (q query) connect(ip string, port int, user, pw string, timeout time.Duration, encryption *tls.Config, dial dialFunc) (*sql.DB, error) {
@@ -39,7 +41,7 @@ func (q query) connect(ip string, port int, user, pw string, timeout time.Durati
 	if encryption != nil {
 		connector.WithTLSConfig(encryption)
 	}
-	return sql.OpenDB(connector), nil
+	return oracleOpen(connector), nil
 }
 
 func (q query) probe(ctx context.Context, db *sql.DB, discover bool, result *gpp.TestResult) error {

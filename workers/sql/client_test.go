@@ -2,13 +2,14 @@ package main
 
 import (
 	"context"
-
 	"encoding/json"
 	"errors"
-	"github.com/gaterook/grai/internal/gpp"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gaterook/grai/internal/gpp"
 )
 
 const generation = "go-sql@0.1.0"
@@ -98,7 +99,77 @@ func (c client) check(t *testing.T, tool string, args object, contains ...string
 			t.Fatalf("%s missing %s in %s", tool, v, raw)
 		}
 	}
+	// Check each tool's result shape too. A matching string in an error,
+	// metadata or the echoed query alone is not execution evidence.
+	var result struct {
+		Name                     string
+		Schemas, Tables, Columns []struct{ Name string }
+		Objects                  []struct{ Name, Kind, Definition string }
+		Committed                *bool
+		Statements               []struct {
+			Type         string
+			RowsAffected *int64
+		}
+		Plan     []string
+		Analyzed *bool
+		Summary  struct{ Operators []object }
+	}
+	if tool != "sql_query" {
+		if err := json.Unmarshal(data.StructuredContent, &result); err != nil {
+			t.Fatalf("%s: %v", tool, err)
+		}
+	}
+	switch tool {
+	case "sql_query":
+		if data.Table == nil || len(data.Table.Columns) == 0 || len(data.Table.Rows) == 0 {
+			t.Fatal("no result rows")
+		}
+		for _, row := range data.Table.Rows {
+			cells, ok := row.([]any)
+			if !ok || len(cells) != len(data.Table.Columns) {
+				t.Fatal("malformed result row")
+			}
+		}
+	case "sql_execute":
+		if result.Committed == nil || *result.Committed == (args["rehearse"] == true) || len(result.Statements) == 0 {
+			t.Fatal("missing or incorrect transaction result")
+		}
+		for _, stmt := range result.Statements {
+			if stmt.Type == "" || stmt.RowsAffected == nil {
+				t.Fatal("missing statement result")
+			}
+		}
+	case "sql_list_schemas":
+		if len(result.Schemas) == 0 || len(result.Tables) == 0 || result.Tables[0].Name == "" {
+			t.Fatal("empty catalog")
+		}
+	case "sql_describe_table":
+		if result.Name == "" || len(result.Columns) == 0 || result.Columns[0].Name == "" {
+			t.Fatal("empty table description")
+		}
+	case "sql_list_objects", "sql_describe_object":
+		if len(result.Objects) == 0 || result.Objects[0].Name == "" || result.Objects[0].Kind == "" || tool == "sql_describe_object" && result.Objects[0].Definition == "" {
+			t.Fatal("missing object or definition")
+		}
+	case "sql_explain":
+		if result.Analyzed == nil || *result.Analyzed != (args["analyze"] == true) || len(result.Plan) == 0 || len(result.Summary.Operators) == 0 {
+			t.Fatal("missing plan or incorrect analysis mode")
+		}
+	case "sql_activity", "sql_top_queries", "sql_cancel_query":
+		// These three postconditions depend on the same running query.
+		// Emit them together only after checking cancellation and isolation.
+		return data
+	default:
+		t.Fatalf("missing execution assertions for %s", tool)
+	}
+	c.verified(tool)
 	return data
+}
+
+func (c client) verified(tool string) {
+	if testing.Verbose() {
+		fmt.Printf("GRAI_EXEC_OK %s %s\n", c.conn.Type, tool)
+	}
 }
 
 func (c client) checkCancellation(t *testing.T, sql string) {
@@ -116,13 +187,16 @@ func (c client) checkCancellation(t *testing.T, sql string) {
 		default:
 		}
 		data, err := c.call(ctx, "list", "sql_activity", object{}, false)
-		if err != nil || json.Unmarshal(data.StructuredContent, &result) != nil {
+		if err != nil || data.IsError || json.Unmarshal(data.StructuredContent, &result) != nil {
 			t.Fatalf("activity %v", err)
 		}
 		if len(result.Queries) > 0 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if len(result.Queries) != 1 || result.Queries[0].CallID != "slow" || result.Queries[0].QueryHandle == "" {
+		t.Fatal("missing active query handle")
 	}
 	other := c
 	other.token = "client-two"
@@ -131,10 +205,14 @@ func (c client) checkCancellation(t *testing.T, sql string) {
 	if _, err := other.call(ctx, "other", "sql_cancel_query", args, true); err == nil {
 		t.Fatal("cross-client cancel")
 	}
-	c.check(t, "sql_cancel_query", args, "cancellationRequested")
+	c.check(t, "sql_cancel_query", args, "\"cancellationRequested\":true")
 	if err := <-done; err == nil || ctx.Err() != nil {
 		t.Fatalf("cancel %v", err)
 	}
-	c.check(t, "sql_top_queries", object{}, "slow", "elapsedMs")
+	c.check(t, "sql_activity", object{}, "\"queries\":[]")
+	c.check(t, "sql_top_queries", object{}, "\"callId\":\"slow\"", "elapsedMs")
 	other.check(t, "sql_top_queries", object{}, "\"queries\":[]")
+	c.verified("sql_activity")
+	c.verified("sql_cancel_query")
+	c.verified("sql_top_queries")
 }

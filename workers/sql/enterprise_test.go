@@ -3,10 +3,14 @@
 package main
 
 import (
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
-	"github.com/gaterook/grai/internal/gpp"
 	"net"
 	"testing"
+
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/gaterook/grai/internal/gpp"
 )
 
 func enterpriseClient(t *testing.T, c gpp.ConnectionConfig, grant gpp.EgressGrant, secret string) client {
@@ -25,4 +29,29 @@ func enterpriseClient(t *testing.T, c gpp.ConnectionConfig, grant gpp.EgressGran
 		t.Fatalf("load: %s %v", raw, err)
 	}
 	return client{peer: peer, conn: c, token: "test-token", grant: grant}
+}
+
+// Use the normal GPP path, including classification and approval. Replace
+// only the database/sql connection, and verify issued statements and commits.
+func databaseFixture(t *testing.T, open *func(driver.Connector) *sql.DB) func() sqlmock.Sqlmock {
+	t.Helper()
+	before := *open
+	t.Cleanup(func() { *open = before })
+	dbs := make(chan *sql.DB, 1)
+	*open = func(driver.Connector) *sql.DB { return <-dbs }
+	return func() sqlmock.Sqlmock {
+		t.Helper()
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dbs <- db
+		t.Cleanup(func() {
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Error(err)
+			}
+		})
+		mock.ExpectBegin()
+		return mock
+	}
 }
