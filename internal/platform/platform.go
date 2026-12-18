@@ -84,6 +84,11 @@ func RunDir(home string) string {
 	return filepath.Join(home, "run")
 }
 
+// UninstallMarker exists while the uninstaller holds the daemon startup locks.
+func UninstallMarker(home string) string {
+	return filepath.Join(RunDir(home), "uninstalling")
+}
+
 // RuntimeDir returns the embedded/downloaded runtime directory (<home>/runtime).
 func RuntimeDir(home string) string {
 	return filepath.Join(home, "runtime")

@@ -264,15 +264,9 @@ func OpenWithOptions(homeDir string, opts OpenOptions) (*Vault, error) {
 			}
 		}
 	} else if metaExists {
-		rawMeta, err := readFileNoFollow(metaPath, maxVaultMetaFileBytes)
+		meta, err = readKeyringMeta(metaPath)
 		if err != nil {
-			return nil, fmt.Errorf("vault: read keyring.json: %w", err)
-		}
-		if err := json.Unmarshal(rawMeta, &meta); err != nil {
-			return nil, fmt.Errorf("vault: parse keyring.json: %w", err)
-		}
-		if meta.FormatVersion != FormatVersion || meta.VaultID == "" || meta.Generation < 1 || meta.Mode != ProtectionFile {
-			return nil, errors.New("vault: invalid keyring.json metadata")
+			return nil, err
 		}
 
 		prot := strings.TrimSpace(meta.KeyProtection)
@@ -387,6 +381,21 @@ func isInitialFallbackEligible(err error) bool {
 	return errors.Is(err, ErrKeystoreUnavailable) ||
 		errors.Is(err, ErrKeystoreLocked) ||
 		errors.Is(err, ErrKeystoreAccessDenied)
+}
+
+func readKeyringMeta(metaPath string) (KeyringMeta, error) {
+	var meta KeyringMeta
+	raw, err := readFileNoFollow(metaPath, maxVaultMetaFileBytes)
+	if err != nil {
+		return meta, fmt.Errorf("vault: read keyring.json: %w", err)
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return meta, fmt.Errorf("vault: parse keyring.json: %w", err)
+	}
+	if meta.FormatVersion != FormatVersion || meta.VaultID == "" || meta.Generation < 1 || meta.Mode != ProtectionFile {
+		return meta, errors.New("vault: invalid keyring.json metadata")
+	}
+	return meta, nil
 }
 
 func writeKeyringMeta(metaPath string, meta KeyringMeta) error {

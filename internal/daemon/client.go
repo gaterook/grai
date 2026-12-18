@@ -127,11 +127,19 @@ func waitUntilStopped(homeDir string, timeout time.Duration) {
 	}
 }
 
+func uninstalling(home string) bool {
+	info, err := os.Lstat(platform.UninstallMarker(home))
+	return err == nil && info.IsDir()
+}
+
 // ProxyMCPStdio ensures the shared daemon is running, connects an MCP channel over the
 // local IPC socket/pipe, and proxies JSON-RPC NDJSON bidirectionally between stdin/stdout and the daemon.
 // If the daemon restarts while host stdin is still open, ProxyMCPStdio automatically reconnects,
 // replays the cached initialize handshake transparently, and keeps the MCP session alive.
 func ProxyMCPStdio(ctx context.Context, homeDir, exePath, clientName, endpointSlug string, stdin io.Reader, stdout io.Writer) error {
+	if uninstalling(homeDir) {
+		return nil
+	}
 	if _, err := EnsureDaemon(ctx, homeDir, exePath); err != nil {
 		return err
 	}
@@ -162,6 +170,17 @@ const (
 	maxProxyFrameBytes        = 8 * 1024 * 1024
 	defaultMCPReconnectBudget = 10 * time.Second
 )
+
+// WaitForLegacyBridges allows the reconnect budget of bridges predating the
+// uninstall protocol to elapse while the CLI still holds the startup lock.
+func WaitForLegacyBridges(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(defaultMCPReconnectBudget + 250*time.Millisecond):
+		return nil
+	}
+}
 
 type mcpProxyOptions struct {
 	homeDir         string
@@ -270,9 +289,10 @@ func proxyMCPStdio(ctx context.Context, opts mcpProxyOptions, stdin io.Reader, s
 	}
 
 	hsBytes, err := json.Marshal(handshakeMsg{
-		Channel:  "mcp",
-		Client:   opts.clientName,
-		Endpoint: opts.endpointSlug,
+		ExitOnUninstall: true,
+		Channel:         "mcp",
+		Client:          opts.clientName,
+		Endpoint:        opts.endpointSlug,
 	})
 	if err != nil {
 		return err
@@ -451,6 +471,12 @@ func proxyMCPStdio(ctx context.Context, opts mcpProxyOptions, stdin io.Reader, s
 			if reconnectCtx.Err() != nil {
 				return reconnectCtx.Err()
 			}
+			// Unlike a routine stop or upgrade, uninstall must end the bridge
+			// while the host still has its stdin open. A delayed reader can
+			// miss the temporary marker after all the run files are removed.
+			if _, err := os.Lstat(platform.BindLockPath(opts.homeDir)); errors.Is(err, os.ErrNotExist) || uninstalling(opts.homeDir) {
+				return io.ErrClosedPipe
+			}
 			if opts.autoSpawnDaemon {
 				remaining := time.Until(deadline)
 				if remaining < 500*time.Millisecond {
@@ -500,6 +526,9 @@ func proxyMCPStdio(ctx context.Context, opts mcpProxyOptions, stdin io.Reader, s
 			return nil
 		}
 		if rerr := reconnectAndReplay(); rerr != nil {
+			if errors.Is(rerr, io.ErrClosedPipe) {
+				return rerr
+			}
 			return failAllInflight("GRAI daemon restarted; please retry")
 		}
 		// Replay idempotent in-flight requests once; return a clean JSON-RPC error for interrupted mutations.
@@ -569,6 +598,9 @@ func proxyMCPStdio(ctx context.Context, opts mcpProxyOptions, stdin io.Reader, s
 
 			if activeConn == nil {
 				if rerr := reconnectAndReplay(); rerr != nil {
+					if errors.Is(rerr, io.ErrClosedPipe) {
+						return nil
+					}
 					if idKey != "" && env.Method != "" {
 						if err := writeHostRPCError(env.ID, "GRAI daemon unavailable; please retry"); err != nil {
 							return err

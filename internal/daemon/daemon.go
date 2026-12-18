@@ -50,9 +50,10 @@ type RunConfig struct {
 }
 
 type handshakeMsg struct {
-	Channel  string `json:"channel"`  // "mcp" | "cli"
-	Client   string `json:"client"`   // for "mcp"
-	Endpoint string `json:"endpoint"` // for "mcp"
+	ExitOnUninstall bool   `json:"exitOnUninstall,omitempty"`
+	Channel         string `json:"channel"`  // "mcp" | "cli"
+	Client          string `json:"client"`   // for "mcp"
+	Endpoint        string `json:"endpoint"` // for "mcp"
 }
 
 type cliRequest struct {
@@ -68,6 +69,11 @@ type cliResponse struct {
 	Error  string `json:"error,omitempty"`
 }
 
+type mcpBridge struct {
+	conn            net.Conn
+	exitOnUninstall bool
+}
+
 type Daemon struct {
 	homeDir string
 	engine  *ops.Engine
@@ -80,7 +86,7 @@ type Daemon struct {
 	activeCalls sync.WaitGroup
 
 	sessMu   sync.Mutex
-	sessions map[*mcp.Session]struct{}
+	sessions map[*mcp.Session]mcpBridge
 }
 
 // Run starts the shared GRAI daemon in the foreground and blocks until ctx is cancelled
@@ -166,7 +172,7 @@ func Run(ctx context.Context, cfg RunConfig) error {
 			StartedAt:       time.Now().UTC(),
 		},
 		stopCh:   make(chan struct{}),
-		sessions: make(map[*mcp.Session]struct{}),
+		sessions: make(map[*mcp.Session]mcpBridge),
 	}
 
 	eng.SetWebURLFunc(webSrv.TicketURL)
@@ -322,7 +328,7 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn) {
 			EndpointSlug: hs.Endpoint,
 			OnSessionStart: func(s *mcp.Session) {
 				d.sessMu.Lock()
-				d.sessions[s] = struct{}{}
+				d.sessions[s] = mcpBridge{conn: conn, exitOnUninstall: hs.ExitOnUninstall}
 				d.sessMu.Unlock()
 			},
 			OnSessionEnd: func(s *mcp.Session) {
@@ -337,6 +343,28 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn) {
 	case "cli":
 		d.serveCLIConn(ctx, br, conn)
 	}
+}
+
+// Drop GRAI transports only. Never signal the host application or rely on
+// a PID supplied by the client. Older stdio bridges reconnect on any EOF.
+func (d *Daemon) disconnectForUninstall() bool {
+	// Keep legacy pipe handles pinned by preventing OnSessionEnd from
+	// returning to handleConn's deferred Close during peer identification.
+	d.sessMu.Lock()
+	var cooperative []net.Conn
+	stopped := true
+	for _, b := range d.sessions {
+		if b.exitOnUninstall {
+			cooperative = append(cooperative, b.conn)
+		} else if !stopLegacyBridge(b.conn) {
+			stopped = false
+		}
+	}
+	d.sessMu.Unlock()
+	for _, conn := range cooperative {
+		_ = conn.Close()
+	}
+	return stopped
 }
 
 func (d *Daemon) serveCLIConn(ctx context.Context, br *bufio.Reader, w io.Writer) {
@@ -356,9 +384,15 @@ func (d *Daemon) serveCLIConn(ctx context.Context, br *bufio.Reader, w io.Writer
 			continue
 		}
 
-		// Shutdown & drain_restart answer first, then close listener so client gets confirmation!
 		if req.Method == "shutdown" || req.Method == "drain_restart" {
-			_ = enc.Encode(cliResponse{ID: req.ID, OK: true, Result: map[string]any{"stopping": true, "pid": os.Getpid()}})
+			var options struct{ Uninstall bool }
+			stopped := false
+			if req.Method == "shutdown" && json.Unmarshal(req.Params, &options) == nil && options.Uninstall && uninstalling(d.homeDir) {
+				stopped = d.disconnectForUninstall()
+			}
+			_ = enc.Encode(cliResponse{ID: req.ID, OK: true, Result: map[string]any{
+				"stopping": true, "pid": os.Getpid(), "bridgesStopped": stopped,
+			}})
 			go d.initiateShutdown()
 			return
 		}

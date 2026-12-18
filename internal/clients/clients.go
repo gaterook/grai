@@ -330,19 +330,7 @@ func updateCodexTOML(cfgPath, binaryPath string, dryRun bool) (string, error) {
 		return "", err
 	}
 
-	escapedBin := strings.ReplaceAll(binaryPath, `\`, `\\`)
-	escapedBin = strings.ReplaceAll(escapedBin, `"`, `\"`)
-	block := strings.Join([]string{
-		tomlBeginMarker,
-		"[mcp_servers.grai]",
-		fmt.Sprintf(`command = "%s"`, escapedBin),
-		`args = ["mcp", "--client", "codex"]`,
-		"startup_timeout_sec = 15",
-		"tool_timeout_sec = 600",
-		tomlEndMarker,
-	}, "\n")
-
-	updated := replaceOrAppendMarkedBlock(existing, tomlBeginMarker, tomlEndMarker, block)
+	updated := replaceOrAppendMarkedBlock(existing, tomlBeginMarker, tomlEndMarker, codexTOMLBlock(binaryPath))
 	if !dryRun {
 		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
 			return "", err
@@ -352,6 +340,20 @@ func updateCodexTOML(cfgPath, binaryPath string, dryRun bool) (string, error) {
 		}
 	}
 	return updated, nil
+}
+
+func codexTOMLBlock(binaryPath string) string {
+	escapedBin := strings.ReplaceAll(binaryPath, `\`, `\\`)
+	escapedBin = strings.ReplaceAll(escapedBin, `"`, `\"`)
+	return strings.Join([]string{
+		tomlBeginMarker,
+		"[mcp_servers.grai]",
+		fmt.Sprintf(`command = "%s"`, escapedBin),
+		`args = ["mcp", "--client", "codex"]`,
+		"startup_timeout_sec = 15",
+		"tool_timeout_sec = 600",
+		tomlEndMarker,
+	}, "\n")
 }
 
 func replaceOrAppendMarkedBlock(content, beginMarker, endMarker, block string) string {

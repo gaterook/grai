@@ -101,6 +101,8 @@ func Run(ctx context.Context, app *App, args []string) int {
 		err = app.cmdOpen(ctx, rest)
 	case "update":
 		err = app.cmdUpdate(ctx, rest)
+	case "uninstall":
+		err = app.cmdUninstall(ctx, rest)
 	default:
 		fmt.Fprintf(app.Stderr, "grai: unknown command %q\n\n", cmd)
 		app.printRootHelp()
@@ -138,6 +140,7 @@ Core commands:
   clients       Manage & connect MCP clients (list|connect <codex|claude-desktop|claude-code|cursor>|revoke)
   open          Open the authenticated local Web UI (console|connect|approvals)
   update        Check for or apply verified GRAI binary updates
+  uninstall     Remove GRAI, keeping local data unless --purge is specified
   version       Print version and build metadata
 
 Run 'grai <command> --help' for command-specific flags.

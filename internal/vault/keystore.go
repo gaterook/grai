@@ -4,9 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/gaterook/grai/internal/platform"
 )
 
 const (
@@ -43,6 +46,7 @@ var (
 	ErrKeystoreNotFound = errors.New("vault: master key entry not found in OS keystore")
 
 	keyAccountPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+	vaultIDPattern    = regexp.MustCompile(`^[0-9a-f]{32}$`)
 )
 
 // KeyProtector persists and loads the 32-byte vault master key in a storage backend.
@@ -77,6 +81,56 @@ type OpenOptions struct {
 // GRAI_HOME directories never collide in a shared user keychain.
 func DefaultKeyAccount(vaultID string) string {
 	return "vault-" + vaultID
+}
+
+// DeleteMasterKey removes the external keystore entry during an explicit purge.
+// It never opens or migrates the vault. The caller removes the local files
+// (including file and DPAPI keys) only after this succeeds.
+func DeleteMasterKey(home string) error {
+	return deleteMasterKey(home, NewDefaultOSKeyProtector(filepath.Join(home, "vault")))
+}
+
+func deleteMasterKey(home string, protector KeyProtector) error {
+	if strings.TrimSpace(home) == "" {
+		return errors.New("vault: empty home directory")
+	}
+	dir := filepath.Join(home, "vault")
+	path := filepath.Join(dir, "keyring.json")
+	exists, err := checkNoSymlinkFile(path)
+	if err != nil || !exists {
+		return err
+	}
+	for _, parent := range []string{home, dir} {
+		if err := platform.CheckOwnerOnly(parent, true); err != nil {
+			return err
+		}
+	}
+	meta, err := readKeyringMeta(path)
+	if err != nil {
+		return err
+	}
+	meta.KeyProtection = strings.TrimSpace(meta.KeyProtection)
+	switch meta.KeyProtection {
+	case "", ProtectionFile, ProtectionWindowsDPAPI:
+		return nil
+	case ProtectionMacOSKeychain, ProtectionLinuxSecretService:
+		// Only an account generated for this vault may be deleted.
+		if !vaultIDPattern.MatchString(meta.VaultID) || meta.KeyAccount != DefaultKeyAccount(meta.VaultID) {
+			return errors.New("vault: refusing to delete an invalid keyring.json account")
+		}
+	default:
+		return fmt.Errorf("%w: unknown protection %q", ErrKeystoreUnavailable, meta.KeyProtection)
+	}
+	if protector.Name() != meta.KeyProtection {
+		return fmt.Errorf("%w: purge requires %s", ErrKeystoreUnavailable, meta.KeyProtection)
+	}
+	if ok, reason := protector.Available(); !ok {
+		return fmt.Errorf("%w: cannot delete %s key: %s", ErrKeystoreUnavailable, meta.KeyProtection, reason)
+	}
+	if err := protector.Delete(meta.VaultID, meta.KeyAccount); err != nil && !errors.Is(err, ErrKeystoreNotFound) {
+		return fmt.Errorf("vault: delete %s key: %w", meta.KeyProtection, err)
+	}
+	return nil
 }
 
 func isValidKeyAccount(account string) bool {

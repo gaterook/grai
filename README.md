@@ -84,6 +84,25 @@ GRAI lists eligible connector tools directly until there are more than **40 dist
 
 Discovery uses locally reviewed definitions and never contacts upstream servers. Older external MCP connections gain searchable descriptions and schemas during their next successful connection test or health check if the live definitions still match their reviewed hashes.
 
+## Uninstall
+
+Run **one** of the following commands with the same `GRAI_HOME` as the installation (default `~/.grai`). Both commands automatically stop GRAI and disconnect its MCP bridges. You can leave Codex, Claude and Cursor open. Finish any active tool calls before uninstalling.
+
+| Command | What happens |
+| --- | --- |
+| `grai uninstall` | Stops the daemon and removes the invoked executable, the private Java runtime, connector JARs and staged client packages. Keeps connections, encrypted secrets, the vault key, audit history and plugin data for a reinstall. |
+| `grai uninstall --purge` | Also permanently deletes the local database, audit history, plugin data and vault, including its master key. **There is no additional confirmation.** |
+
+After a normal uninstall, reinstall with the same home and reconnect each client, for example with `grai clients connect codex`.
+
+**Before purging**, check whether backups depend on the same master key. Removing it from macOS Keychain or Linux Secret Service makes those backups unreadable. If GRAI cannot access the keystore, it keeps the vault and database so you can retry from a session with access.
+
+Both commands remove matching GRAI entries from the default Codex, Cursor and Claude Desktop configuration files. GRAI uses the Codex and Claude Code CLIs to unregister its dedicated local plugin marketplaces when available. Review any manual cleanup notices. Remove extensions installed from a `.mcpb` in Claude Desktop itself and check any custom `--config` or `--output` locations separately.
+
+System Java, shared `PATH` entries, external secret sources and unrelated files in `GRAI_HOME` are preserved. On Windows the executable is renamed and a PowerShell helper deletes it after the command exits.
+
+If you previously installed GRAI 0.5 or earlier, review `~/.local/share/grai`, `~/.local/state/grai` and the standalone `grai-install` skill separately. Neither command removes these older installations.
+
 ## CLI Reference
 
 ```bash
@@ -102,6 +121,8 @@ grai approvals list|show|approve|reject
 grai activity [--limit 50] [--verify-chain]
 grai clients list|connect <codex|claude-desktop|claude-code|cursor>|revoke <id>
 grai update [--check|--apply] [--version vX.Y.Z] [--url <manifest-or-release-url>] [--force]
+grai uninstall                  # Remove GRAI and keep local data for reinstall
+grai uninstall --purge          # Also permanently delete local data and the vault key
 grai version
 ```
 

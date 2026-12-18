@@ -10,16 +10,19 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gaterook/grai/internal/platform"
 )
 
 type fakeKeyProtector struct {
-	mu       sync.Mutex
-	name     string
-	avail    bool
-	reason   string
-	storeErr error
-	loadErr  error
-	keys     map[string][]byte
+	mu        sync.Mutex
+	name      string
+	avail     bool
+	reason    string
+	storeErr  error
+	loadErr   error
+	deleteErr error
+	keys      map[string][]byte
 }
 
 func newFakeKeyProtector(name string, avail bool, reason string) *fakeKeyProtector {
@@ -69,8 +72,96 @@ func (f *fakeKeyProtector) Load(_, account string) ([]byte, error) {
 func (f *fakeKeyProtector) Delete(_, account string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
 	delete(f.keys, account)
 	return nil
+}
+
+func TestDeleteMasterKeyScopesExternalCleanupToVault(t *testing.T) {
+	for _, backend := range []string{ProtectionMacOSKeychain, ProtectionLinuxSecretService} {
+		t.Run(backend, func(t *testing.T) {
+			t.Setenv(KeystoreEnvVar, "")
+			home := t.TempDir()
+			if err := platform.EnsureOwnerDir(home); err != nil {
+				t.Fatal(err)
+			}
+			p := newFakeKeyProtector(backend, true, "")
+			v, err := OpenWithOptions(home, OpenOptions{Protector: p})
+			if err != nil {
+				t.Fatal(err)
+			}
+			meta := v.Keyring()
+			v.Close()
+			path := filepath.Join(home, "vault", "keyring.json")
+			other := DefaultKeyAccount(strings.Repeat("a", 32))
+			p.keys[other] = make([]byte, MasterKeyBytes)
+			wrong := meta
+			wrong.KeyAccount = other
+			if err := writeKeyringMeta(path, wrong); err != nil {
+				t.Fatal(err)
+			}
+			if err := deleteMasterKey(home, p); err == nil || len(p.keys) != 2 {
+				t.Fatalf("unrelated account was accepted: %v", err)
+			}
+			if err := writeKeyringMeta(path, meta); err != nil {
+				t.Fatal(err)
+			}
+			p.avail = false
+			if err := deleteMasterKey(home, p); !errors.Is(err, ErrKeystoreUnavailable) || len(p.keys) != 2 {
+				t.Fatalf("expected unavailable store to be preserved: %v", err)
+			}
+			p.avail = true
+			p.deleteErr = ErrKeystoreLocked
+			if err := deleteMasterKey(home, p); !errors.Is(err, ErrKeystoreLocked) || len(p.keys) != 2 {
+				t.Fatalf("expected locked key to be preserved: %v", err)
+			}
+			p.deleteErr = nil
+			for range 2 {
+				if err := deleteMasterKey(home, p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(p.keys) != 1 || p.keys[other] == nil {
+				t.Fatal("expected only the unrelated key to remain")
+			}
+			if _, err := os.Stat(path); err != nil {
+				t.Fatalf("keyring removed before local purge: %v", err)
+			}
+		})
+	}
+}
+
+func TestDeleteMasterKeySkipsMissingAndLocalKeys(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "missing")
+	if err := DeleteMasterKey(home); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(home); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("unexpected vault initialization")
+	}
+	if err := platform.EnsureOwnerDir(home); err != nil {
+		t.Fatal(err)
+	}
+	v, err := OpenWithOptions(home, OpenOptions{DisableOSKeystore: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := v.Keyring()
+	v.Close()
+	for _, mode := range []string{"", ProtectionFile, ProtectionWindowsDPAPI} {
+		meta.KeyProtection = mode
+		if err := writeKeyringMeta(filepath.Join(home, "vault", "keyring.json"), meta); err != nil {
+			t.Fatal(err)
+		}
+		if err := DeleteMasterKey(home); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(home, "vault", "master.key")); err != nil {
+			t.Fatalf("local key removed for %q: %v", mode, err)
+		}
+	}
 }
 
 func TestOSKeystoreCreateAndReopenWithoutPlaintextFile(t *testing.T) {

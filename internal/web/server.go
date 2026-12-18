@@ -88,9 +88,8 @@ func (s *Server) EnsureStarted() (string, error) {
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	go func() {
-		_ = s.srv.Serve(ln)
-	}()
+	// Capture the receiver under the lock before Close can clear s.srv.
+	go s.srv.Serve(ln)
 	return s.baseURL, nil
 }
 
