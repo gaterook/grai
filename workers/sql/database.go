@@ -35,6 +35,13 @@ var (
 
 // Resolve links for every open, including aliases of the core's own database.
 func sqliteFile(file, home string) (string, error) {
+	if strings.HasPrefix(file, "~/") {
+		dir, err := os.UserHomeDir()
+		if err != nil {
+			return "", errFile
+		}
+		file = filepath.Join(dir, file[2:])
+	}
 	if !filepath.IsAbs(file) || len(file) > 4096 || strings.HasPrefix(file, "//") || strings.HasPrefix(file, `\\`) || strings.ContainsAny(file, "?#") || strings.IndexFunc(file, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
 		return "", errFile
 	}
@@ -73,6 +80,11 @@ func sqliteFile(file, home string) (string, error) {
 		return "", errFile
 	}
 	defer f.Close()
+	// SQLite treats an existing empty file as an empty database. Stay in
+	// mode=ro or mode=rw so a missing file is never created.
+	if info.Size() == 0 {
+		return path, nil
+	}
 	head := make([]byte, 16)
 	if _, err = io.ReadFull(f, head); err != nil || !bytes.Equal(head, []byte("SQLite format 3\x00")) {
 		return "", errFile
@@ -103,6 +115,13 @@ func (q query) sqlite(home string) (*sql.DB, error) {
 		"_dqs":        {"0"},
 		"_query_only": {"1"},
 		"_pragma":     {"trusted_schema(0)", "temp_store(memory)", "busy_timeout(" + strconv.Itoa(busy) + ")"},
+	}
+	if q.tool == "sql_execute" {
+		opts.Set("mode", "rw")
+		opts.Del("_query_only")
+		if fk := q.cfg.Advanced.ForeignKeys; fk == nil || *fk {
+			opts.Add("_pragma", "foreign_keys(1)")
+		}
 	}
 	u.RawQuery = opts.Encode()
 	return sql.Open("sqlite", u.String())
@@ -244,6 +263,9 @@ func (w *worker) perform(parent context.Context, p gpp.ExecuteParams, q query) (
 	}
 	ctx, cancel := context.WithTimeout(parent, time.Duration(ms)*time.Millisecond)
 	defer cancel()
+	if q.tool == "sql_execute" && !p.Approved {
+		return empty, errApproval
+	}
 	db, err := w.open(ctx, p, q)
 	if err != nil {
 		return empty, err
@@ -256,13 +278,16 @@ func (w *worker) perform(parent context.Context, p gpp.ExecuteParams, q query) (
 	}
 	defer conn.Close()
 	if q.kind == "sqlite" {
+		if _, err = sqlite.Limit(conn, sqlite3.SQLITE_LIMIT_ATTACHED, 0); err != nil {
+			return empty, err
+		}
 		// Bound each SQLite row before the driver allocates it. Per-call row and
 		// byte limits below apply to the entire result.
 		if _, err = sqlite.Limit(conn, sqlite3.SQLITE_LIMIT_LENGTH, gpp.MaxFrameBytes/2); err != nil {
 			return empty, err
 		}
 	}
-	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: q.tool != "sql_execute"})
 	if err != nil {
 		return empty, err
 	}
@@ -280,7 +305,28 @@ func (w *worker) perform(parent context.Context, p gpp.ExecuteParams, q query) (
 		return empty, errConfig
 	}
 	q.limit = min(q.limit, p.Limits.MaxRows)
+	if q.kind == "sqlite" {
+		switch q.tool {
+		case "sql_list_objects", "sql_describe_object":
+			return q.sqliteObjects(ctx, tx, p.Limits)
+		case "sql_describe_table":
+			return q.sqliteTable(ctx, tx)
+		case "sql_list_schemas":
+			return q.sqliteList(ctx, tx)
+		default:
+			if err = q.guardSQLite(ctx, conn, tx); err != nil {
+				return empty, err
+			}
+		}
+	}
+	if q.tool == "sql_query" || q.tool == "sql_explain" {
+		defer w.track(q.owner, p.CallID, cancel)()
+	}
 	switch q.tool {
+	case "sql_explain":
+		return q.sqliteExplain(ctx, tx)
+	case "sql_execute":
+		return q.change(ctx, tx, p.Limits)
 	case "sql_list_schemas":
 		return q.list(ctx, tx)
 	case "sql_describe_table":

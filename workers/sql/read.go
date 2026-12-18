@@ -241,6 +241,13 @@ func (q query) run(ctx context.Context, tx *sql.Tx, limits gpp.Limits) (gpp.Tool
 		if q.table != "" {
 			col.SourceColumn = col.Name
 		}
+		if len(q.origin) == len(types) {
+			original := q.origin[len(table.Columns)]
+			if original.Type == "" {
+				original.Type = col.Type
+			}
+			col = original
+		}
 		table.Columns = append(table.Columns, col)
 	}
 	n, err := json.Marshal(table.Columns)
@@ -265,10 +272,11 @@ func (q query) run(ctx context.Context, tx *sql.Tx, limits gpp.Limits) (gpp.Tool
 		for i, value := range values {
 			switch v := value.(type) {
 			case []byte:
-				if !utf8.Valid(v) {
-					return empty, errObject
+				if !utf8.Valid(v) || strings.EqualFold(types[i].DatabaseTypeName(), "BLOB") {
+					values[i] = fmt.Sprintf("[binary: %d bytes]", len(v))
+				} else {
+					values[i] = string(v)
 				}
-				values[i] = string(v)
 			case int64:
 				// The core decodes table cells through encoding/json.
 				if v > 1<<53-1 || v < -(1<<53-1) {

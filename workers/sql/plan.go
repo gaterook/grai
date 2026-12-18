@@ -13,9 +13,9 @@ import (
 )
 
 var (
-	errConfig    = errors.New("The read-only SQL pilot requires a supported connection without a tunnel or additional schema rules.")
-	errStatement = errors.New("Only a simple read-only SELECT on one ordinary table is supported by the SQL pilot.")
-	errObject    = errors.New("Choose a visible ordinary table in the configured database.")
+	errConfig    = errors.New("Invalid SQL connection settings or database selection.")
+	errStatement = errors.New("The SQL statement is not permitted for this tool.")
+	errObject    = errors.New("Choose an accessible object in the selected database.")
 )
 
 type options struct {
@@ -35,7 +35,9 @@ type options struct {
 
 type arguments struct {
 	Connection, Database, SQL, Pattern, Schema, Table string
-	IndexHealth                                       bool
+	IndexHealth, Analyze, Rehearse                    bool
+	Object, Kind, QueryHandle, Note                   string
+	Kinds                                             []string
 	Limit                                             *int
 }
 
@@ -46,6 +48,12 @@ type query struct {
 	statement                                    string
 	values                                       []any
 	columns                                      []string
+	args                                         arguments
+	policy                                       policy
+	statements                                   []statement
+	mutation, human                              bool
+	origin                                       []gpp.Column
+	owner                                        owner
 }
 
 func newQuery(c gpp.ConnectionConfig, database string) (query, error) {
@@ -108,12 +116,15 @@ func plan(c gpp.ConnectionConfig, tool string, raw, section json.RawMessage) (qu
 	var a arguments
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if !json.Valid(raw) || !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) || dec.Decode(&a) != nil || a.Connection != "" && a.Connection != c.Name || a.IndexHealth {
+	if !json.Valid(raw) || !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) || dec.Decode(&a) != nil || a.Connection != "" && a.Connection != c.Name {
 		return query{}, errStatement
 	}
 	q, err := newQuery(c, a.Database)
 	if err != nil {
 		return q, err
+	}
+	if c.Type == "sqlite" {
+		return q.preparePlan(tool, a, section)
 	}
 	if len(section) > 0 {
 		var policy struct{ Allowlist, DeniedFunctions []string }

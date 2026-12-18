@@ -68,11 +68,16 @@ func rpc(t *testing.T, home string, handler gpp.PeerHandler) *gpp.JsonRpcPeer {
 		t.Fatalf("load: %s %v", body, err)
 	}
 	for _, m := range result.Types {
-		if len(m.Tools) != 3 {
+		count := 3
+		if m.Type == "sqlite" {
+			count = 10
+		}
+		if len(m.Tools) != count {
 			t.Fatalf("unexpected tools for %s", m.Type)
 		}
 		for _, tool := range m.Tools {
-			if tool.Nature != gpp.NatureRead || tool.Name == "sql_execute" {
+			mutation := m.Type == "sqlite" && (tool.Name == "sql_execute" || tool.Name == "sql_cancel_query")
+			if (tool.Nature != gpp.NatureRead) != mutation {
 				t.Fatal("a mutating tool was advertised")
 			}
 		}
@@ -182,7 +187,7 @@ func TestSQLitePeer(t *testing.T) {
 	if !cut.Truncated || cut.TruncatedReason != "size_limit" || len(cut.Table.Rows) != 0 {
 		t.Fatal("unexpected cell truncation")
 	}
-	for _, s := range []string{"SELECT * FROM all_notes", "DROP TABLE notes", "SELECT secret_value FROM notes", "SELECT * FROM notes; DELETE FROM notes"} {
+	for _, s := range []string{"DROP TABLE notes", "SELECT secret_value FROM notes", "SELECT * FROM notes; DELETE FROM notes"} {
 		_, err := peer.Call(ctx, gpp.MethodConnectorExecute, gpp.ExecuteParams{Generation: generation, Connection: conn, Tool: "sql_query", Arguments: js(map[string]any{"sql": s}), CallToken: "scope", Approved: true, Limits: limits})
 		if err == nil || strings.Contains(err.Error(), "secret_value") {
 			t.Fatalf("expected redacted error %v", err)
@@ -241,7 +246,7 @@ func TestSQLiteIsolation(t *testing.T) {
 
 func TestReadOnlyGrammar(t *testing.T) {
 	c := fileConnection("/tmp/example.db")
-	for _, s := range []string{"DROP TABLE t", "SELECT load_extension('x')", "SELECT * FROM a JOIN b USING (id)", "SELECT * FROM sqlite_master", "SELECT * FROM attached.secret", "PRAGMA table_info('notes')", "SELECT * FROM notes WHERE id=1 OR true", "SELECT * FROM notes -- test", "SELECT * INTO tmp FROM t", "SELECT * FROM t FOR UPDATE", "SELECT 1;SELECT 2", "WITH x AS (DELETE FROM notes) SELECT * FROM x"} {
+	for _, s := range []string{"DROP TABLE t", "SELECT load_extension('x')", "SELECT * FROM attached.secret", "PRAGMA table_info('notes')", "SELECT * INTO tmp FROM t", "SELECT * FROM t FOR UPDATE", "SELECT 1;SELECT 2", "WITH x AS (DELETE FROM notes) SELECT * FROM x"} {
 		if _, err := plan(c, "sql_query", js(map[string]string{"sql": s}), nil); err == nil {
 			t.Errorf("accepted %s", s)
 		}
@@ -331,5 +336,20 @@ func TestNativeHost(t *testing.T) {
 	res, err := host.Test(ctx, input)
 	if err != nil || !res.OK {
 		t.Fatalf("sandboxed test: %v %+v", err, res.Error)
+	}
+}
+
+func TestEmptySQLiteDatabase(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "empty.db")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := worker{home: t.TempDir()}
+	res := w.test(t.Context(), gpp.TestParams{Connection: fileConnection(file)})
+	if !res.OK {
+		t.Fatal(res.Error)
+	}
+	if info, err := os.Stat(file); err != nil || info.Size() != 0 {
+		t.Fatal("read modified a zero-length database")
 	}
 }

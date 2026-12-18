@@ -1,4 +1,4 @@
-// Command sql runs the test-only, read-only SQL worker. Protocol messages go
+// Command sql runs the native SQL worker. Protocol messages go
 // exclusively through GPP. Never expose driver errors or credentials.
 package main
 
@@ -10,19 +10,26 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/gaterook/grai/internal/gpp"
 )
 
-// The read-only subset of the SQL module manifest. Keep definition hashes
+// The published SQL module tool definitions. Keep definition hashes
 // identical so existing endpoint rules continue to refer to these tools.
 //
 //go:embed tools.json
 var manifest []byte
 
+// Release archives may limit registration to the migrated dialects.
+var enabledTypes string
+
 type worker struct {
+	decisions  map[string]decision
+	reads      map[string]*active
+	history    []sample
 	peer       *gpp.JsonRpcPeer
 	mu         sync.Mutex
 	hello      bool
@@ -57,7 +64,7 @@ func (w *worker) handshake(method string, raw json.RawMessage) (any, error) {
 			return nil, badParams
 		}
 		w.hello = true
-		return gpp.HelloResult{Protocol: gpp.ProtocolVersion, Host: gpp.HelloHost{Version: "0.1.0", ConnectorAPI: gpp.ConnectorAPIVersion}, PID: int64(os.Getpid()), Capabilities: []string{"health"}}, nil
+		return gpp.HelloResult{Protocol: gpp.ProtocolVersion, Host: gpp.HelloHost{Version: "0.1.0", ConnectorAPI: gpp.ConnectorAPIVersion}, PID: int64(os.Getpid()), Capabilities: []string{"health", "prepare", "describe", "suggest", "discoverDatabases"}}, nil
 	}
 	var p gpp.LoadParams
 	if json.Unmarshal(raw, &p) != nil || !w.hello || p.Generation == "" || w.generation != "" || !filepath.IsAbs(p.DataDir) {
@@ -66,9 +73,16 @@ func (w *worker) handshake(method string, raw json.RawMessage) (any, error) {
 	if json.Unmarshal(manifest, &w.types) != nil {
 		return nil, badParams
 	}
+	if enabledTypes != "" {
+		enabled := strings.Split(enabledTypes, ",")
+		w.types = slices.DeleteFunc(w.types, func(m gpp.TypeTools) bool { return !slices.Contains(enabled, m.Type) })
+		if len(w.types) == 0 {
+			return nil, badParams
+		}
+	}
 	w.generation = p.Generation
 	w.home = filepath.Dir(filepath.Dir(p.DataDir))
-	return gpp.LoadedResult{ConnectorAPI: gpp.ConnectorAPIVersion, Generation: p.Generation, Types: w.types}, nil
+	return gpp.LoadedResult{Type: w.types[0].Type, Tools: w.types[0].Tools, ConnectorAPI: gpp.ConnectorAPIVersion, Generation: p.Generation, Types: w.types}, nil
 }
 
 func (w *worker) tools(kind string) []gpp.ToolDefinition {
@@ -117,30 +131,34 @@ func (w *worker) HandleRequest(ctx context.Context, method string, raw json.RawM
 			}
 		}
 		return out, nil
-	case gpp.MethodConnectorClassify, gpp.MethodConnectorDescribeAction:
-		var p gpp.ClassifyParams
-		if json.Unmarshal(raw, &p) != nil {
+	case gpp.MethodConnectorClassify, gpp.MethodConnectorDescribeAction, gpp.MethodConnectorPrepare:
+		return w.classify(method, raw)
+	case gpp.MethodConnectorDescribe:
+		var p gpp.DescribeConnectionParams
+		if json.Unmarshal(raw, &p) != nil || w.tools(p.Connection.Type) == nil {
 			return nil, badParams
 		}
-		q, err := plan(p.Connection, p.Call.Tool, p.Call.Arguments, p.Policy.Section)
-		if err != nil || p.Call.Template != nil {
-			if method == gpp.MethodConnectorDescribeAction {
-				return nil, badParams
-			}
-			reason := "SQL templates are not supported in the read-only pilot."
-			if err != nil {
-				reason = err.Error()
-			}
-			return gpp.Classification{Kind: gpp.ClassificationDeny, RuleID: "sql.go.read_only", Reason: reason}, nil
+		q, err := newQuery(p.Connection, "")
+		if err != nil {
+			return nil, badParams
 		}
-		if method == gpp.MethodConnectorDescribeAction {
-			return gpp.ActionPreview{Kind: "sql", Language: "sql", Text: string(p.Call.Arguments), Target: p.Connection.Name, Summary: "Read with " + q.tool}, nil
+		return gpp.DescribeConnectionResult{Value: encode(object{"server": q.kind, "database": q.database, "defaultSchema": q.schema, "reads": "Read-only transaction with rollback", "changes": "Approval required for sql_execute", "objects": "Use sql_list_objects and sql_describe_object to inspect database objects."})}, nil
+	case gpp.MethodConnectorSuggest:
+		var p gpp.SuggestParams
+		if json.Unmarshal(raw, &p) != nil || w.tools(p.Connection.Type) == nil {
+			return nil, badParams
 		}
-		return gpp.Classification{Kind: gpp.ClassificationRead, RuleID: "sql.go.read_only"}, nil
-	case gpp.MethodConnectorTest, gpp.MethodConnectorHealth:
+		if p.Connection.Type == "sqlite" {
+			return w.sqliteSuggest(ctx, p), nil
+		}
+		return gpp.Suggestions{}, nil
+	case gpp.MethodConnectorDiscoverDatabases, gpp.MethodConnectorTest, gpp.MethodConnectorHealth:
 		var p gpp.TestParams
-		if json.Unmarshal(raw, &p) != nil || p.CallToken == "" {
+		if json.Unmarshal(raw, &p) != nil || p.CallToken == "" || w.tools(p.Connection.Type) == nil {
 			return nil, badParams
+		}
+		if method == gpp.MethodConnectorDiscoverDatabases && p.Connection.Type == "sqlite" {
+			return gpp.TestResult{Error: &gpp.TestError{Code: "sql.database", Message: "A SQLite connection is one database file: choose it."}}, nil
 		}
 		res := w.test(ctx, p)
 		if method == gpp.MethodConnectorHealth {
@@ -154,15 +172,10 @@ func (w *worker) HandleRequest(ctx context.Context, method string, raw json.RawM
 		return res, nil
 	case gpp.MethodConnectorExecute:
 		var p gpp.ExecuteParams
-		if json.Unmarshal(raw, &p) != nil || p.CallToken == "" || p.Template != nil {
+		if json.Unmarshal(raw, &p) != nil || p.CallToken == "" || p.Template != nil || w.tools(p.Connection.Type) == nil {
 			return nil, badParams
 		}
-		// Rebuild the exact safe statement at execution, including approved reads.
-		q, err := plan(p.Connection, p.Tool, p.Arguments, nil)
-		if err != nil {
-			return nil, &gpp.RPCError{Code: gpp.ErrCodeConnectorError, Message: err.Error()}
-		}
-		result, err := w.perform(ctx, p, q)
+		result, err := w.execute(ctx, p)
 		if err != nil {
 			return nil, &gpp.RPCError{Code: gpp.ErrCodeConnectorError, Message: publicError(err)}
 		}
@@ -187,7 +200,12 @@ func publicError(err error) string {
 	case errors.Is(err, errObject):
 		return errObject.Error()
 	default:
-		return "Read-only SQL operation failed. Check the connection, permissions and query."
+		for _, safe := range []error{errStatement, errConfig, errPolicy, errApproval, errScope, errBatch, errRehearse} {
+			if errors.Is(err, safe) {
+				return safe.Error()
+			}
+		}
+		return "SQL operation failed. Check the connection, permissions and query."
 	}
 }
 
@@ -195,6 +213,9 @@ func (w *worker) test(ctx context.Context, p gpp.TestParams) gpp.TestResult {
 	start := time.Now()
 	q, err := newQuery(p.Connection, "")
 	q.tool = "test"
+	if err == nil && q.kind == "sqlite" {
+		return w.sqliteProbe(ctx, q)
+	}
 	if err == nil {
 		_, err = w.perform(ctx, gpp.ExecuteParams{Connection: p.Connection, CallToken: p.CallToken, Limits: p.Limits, TimeoutMs: p.TimeoutMs, Egress: p.Egress}, q)
 	}
@@ -202,7 +223,7 @@ func (w *worker) test(ctx context.Context, p gpp.TestParams) gpp.TestResult {
 	if err != nil {
 		res.Error = &gpp.TestError{Code: "SQL_TEST_FAILED", Message: publicError(err)}
 	} else {
-		res.Permissions = &gpp.TestPermissions{Level: "READ_ONLY", Read: "Read-only SQL pilot"}
+		res.Permissions = &gpp.TestPermissions{Level: "READ_ONLY", Read: "SQL read access"}
 		res.Checks = []gpp.TestCheck{{Name: "Read-only transaction", OK: true, Ms: res.LatencyMs}}
 	}
 	return res
