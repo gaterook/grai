@@ -196,7 +196,7 @@ func publicError(err error) string {
 	case errors.Is(err, errObject):
 		return errObject.Error()
 	default:
-		for _, safe := range []error{errStatement, errConfig, errPolicy, errApproval, errScope, errBatch, errRehearse} {
+		for _, safe := range []error{errStatement, errConfig, errKeyRetrieval, errPolicy, errApproval, errScope, errBatch, errRehearse} {
 			if errors.Is(err, safe) {
 				return safe.Error()
 			}

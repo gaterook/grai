@@ -40,6 +40,14 @@ func (q *query) analyzeNative() error {
 func (q query) connect(ip string, port int, user, pw string, timeout time.Duration, encryption *tls.Config, dial dialFunc) (*sql.DB, error) {
 	addr := net.JoinHostPort(ip, strconv.Itoa(port))
 	if q.kind == "mysql" {
+		// The Go driver can request an RSA key on any non-TLS SHA-2
+		// challenge, even after an authentication plugin switch. It has no
+		// per-connection flag to forbid this. Require TLS for an explicit
+		// opt-out before the first network exchange. Omitted defaults to
+		// true, as specified by the connection schema.
+		if allow := q.cfg.Advanced.AllowPublicKeyRetrieval; allow != nil && !*allow && encryption == nil {
+			return nil, errKeyRetrieval
+		}
 		cfg := mysql.NewConfig()
 		cfg.ColumnsWithAlias = true
 		cfg.User, cfg.Passwd, cfg.DBName = user, pw, q.database

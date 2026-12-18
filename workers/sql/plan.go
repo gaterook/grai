@@ -13,9 +13,10 @@ import (
 )
 
 var (
-	errConfig    = errors.New("Invalid SQL connection settings or database selection.")
-	errStatement = errors.New("The SQL statement is not permitted for this tool.")
-	errObject    = errors.New("Choose an accessible object in the selected database.")
+	errKeyRetrieval = errors.New("Enable TLS to connect to MySQL with public key retrieval disabled.")
+	errConfig       = errors.New("Invalid SQL connection settings or database selection.")
+	errStatement    = errors.New("The SQL statement is not permitted for this tool.")
+	errObject       = errors.New("Choose an accessible object in the selected database.")
 )
 
 type tableName struct{ schema, name string }
@@ -33,7 +34,7 @@ type options struct {
 		ForeignKeys                                    *bool
 		DefaultSchema, DiscoveryDatabase               string
 		SchemaAllowlist, AllowedFunctions              []string
-		AllowPublicKeyRetrieval                        bool
+		AllowPublicKeyRetrieval                        *bool
 	}
 }
 

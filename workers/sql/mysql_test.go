@@ -3,6 +3,7 @@
 package main
 
 import (
+	"crypto/tls"
 	"github.com/gaterook/grai/internal/gpp"
 	"testing"
 )
@@ -35,5 +36,36 @@ func TestMySQLPolicy(t *testing.T) {
 	q, err := plan(c, "sql_query", js(object{"sql": "SELECT app.unknown_fn()", "database": "app"}), section)
 	if err != nil || !q.mutation {
 		t.Fatal("unknown function skipped approval")
+	}
+}
+
+func TestPublicKeyRetrievalPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		advanced         object
+		encrypted, allow bool
+	}{
+		{"schema default", object{}, false, true},
+		{"allowed", object{"allowPublicKeyRetrieval": true}, false, true},
+		{"opt out", object{"allowPublicKeyRetrieval": false}, false, false},
+		{"protected", object{"allowPublicKeyRetrieval": false}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, e := newQuery(gpp.ConnectionConfig{Type: "mysql", Config: js(object{"connection": object{"host": "localhost", "database": "app"}, "advanced": tc.advanced})}, "")
+			if e != nil {
+				t.Fatal(e)
+			}
+			var enc *tls.Config
+			if tc.encrypted {
+				enc = &tls.Config{ServerName: "localhost", MinVersion: tls.VersionTLS12}
+			}
+			db, e := q.connect("127.0.0.1", 3306, "reader", "example", 0, enc, nil)
+			if db != nil {
+				defer db.Close()
+			}
+			if tc.allow && (e != nil || db == nil) || !tc.allow && (e != errKeyRetrieval || db != nil) {
+				t.Fatal("unexpected connection decision", e)
+			}
+		})
 	}
 }
