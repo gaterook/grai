@@ -228,6 +228,9 @@ func (r *request) do(method, endpoint string, body any) (*http.Response, error) 
 		}
 	} else if !strings.HasPrefix(endpoint, r.emulator+"/") {
 		return nil, denied
+	} else if r.conn.Type == "firestore" {
+		// The local emulator expects a fixed administrator token, never Google credentials.
+		req.Header.Set("Authorization", "Bearer owner")
 	}
 	resp, e := r.s.Do(req)
 	if e != nil {
@@ -283,8 +286,9 @@ type adapter struct {
 
 func Drivers() map[string]worker.Driver {
 	return map[string]worker.Driver{
-		"bigquery": bigqueryDriver(),
-		"spanner":  spannerDriver(),
+		"bigquery":  bigqueryDriver(),
+		"spanner":   spannerDriver(),
+		"firestore": firestoreDriver(),
 	}
 }
 func driver(kind string, build func(*request) (provider, error), ops ...string) worker.Driver {
