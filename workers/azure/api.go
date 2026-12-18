@@ -39,18 +39,19 @@ func supports(p gpp.SupportsToolParams) gpp.SupportsToolResult {
 }
 func definitions(p gpp.ToolsParams, tools []gpp.ToolDefinition) ([]gpp.ToolDefinition, error) {
 	var lines, ids []string
-	for _, c := range p.Endpoint.Connections {
+	connections := slices.Clone(p.Endpoint.Connections)
+	slices.SortFunc(connections, func(a, b gpp.ConnectionConfig) int { return strings.Compare(a.Name, b.Name) })
+	for _, c := range connections {
 		s, e := config(c)
 		if e != nil {
 			continue
 		}
-		lines = append(lines, c.Name+" · "+strings.Join(s.subs, ", ")+" ("+s.account.Cloud+")")
+		lines = append(lines, c.Name+": "+strings.Join(s.subs, ", ")+" ("+s.account.Cloud+")")
 		ids = append(ids, s.subs...)
 	}
 	if len(lines) == 0 {
 		return tools, nil
 	}
-	slices.Sort(lines)
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
 	out := slices.Clone(tools)
@@ -58,7 +59,7 @@ func definitions(p gpp.ToolsParams, tools []gpp.ToolDefinition) ([]gpp.ToolDefin
 		if logTool(t.Name) {
 			continue
 		}
-		out[i].Description += " Subscriptions for " + strings.Join(lines, ", ") + "."
+		out[i].Description += " Subscriptions: " + strings.Join(lines, "; ") + "."
 		schema := object(decode(t.InputSchema))
 		if sub := object(at(schema, "properties", "subscription")); sub != nil {
 			sub["enum"] = ids
