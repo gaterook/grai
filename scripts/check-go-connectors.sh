@@ -1,36 +1,68 @@
 #!/usr/bin/env bash
-# Exercise the target-platform worker binaries and the original contracts.
-# Optional live tests use disposable local services, never saved connections.
+# Check the actual release, never a second independently packaged Go build.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export GOWORK=off
-runtime="$PWD/dist/runtime"
-packages="$PWD/dist/go-candidate"
-if [[ ! -f "$runtime/plugin-host.jar" ]]; then
-  echo "Build the runtime with scripts/build.sh first." >&2
+source scripts/jvm-tools.sh
+export GRAI_TEST_PACKAGE_DIR="$PWD/dist/packages"
+overlay="$GRAI_TEST_PACKAGE_DIR/overlay.json"
+if [[ ! -f "$overlay" || ! -f dist/runtime/plugin-host.jar ]]; then
+  echo "Run bash scripts/build.sh first." >&2
   exit 1
 fi
-rm -f "$packages/"grai-runtime-*.gz
-go run ./cmd/grai-pack -candidate-types all -runtime "$runtime" -out "$packages" -version "${VERSION:-0.0.0-dev}"
-export GRAI_TEST_PACKAGE_DIR="$packages" GRAI_TEST_GO_PROFILE=1
-CGO_ENABLED=0 go test -count=1 -overlay "$packages/overlay.json" ./internal/ops \
-  -run '^Test(PackagedConnectors.*|PackageParity|PackageAccess)$'
+
+# Only the comparison suite needs the original 22 JVM modules. Keep them
+# outside dist and stage identical bytes for the three retained artifacts.
+work="$(mktemp -d "${TMPDIR:-/tmp}/grai-connectors.XXXXXXXX")"
+trap 'rm -rf "$work"' EXIT
+runtime="$work/runtime"
+mkdir -p "$runtime/modules"
+if [[ -n "${GRAI_TEST_REFERENCE_DIR:-}" ]]; then
+  cp "$GRAI_TEST_REFERENCE_DIR/modules/"*.jar "$runtime/modules/"
+else
+  (cd jvm && "$MVN_BIN" -q -DskipTests package)
+  for jar in jvm/modules/*/target/*.jar; do
+    [[ "${jar##*/}" == original-* ]] || cp "$jar" "$runtime/modules/"
+  done
+fi
+cp dist/runtime/plugin-host.jar "$runtime/"
+cp dist/runtime/modules/*.jar "$runtime/modules/"
+export GRAI_TEST_REFERENCE_DIR="$runtime"
 export GRAI_FIREBASE_JVM="$runtime" GRAI_LOGS_JVM="$runtime" GRAI_MONITORING_JVM="$runtime"
 export GRAI_AWS_JVM="$runtime" GRAI_HTTP_JVM="$runtime" GRAI_SEARCH_JVM="$runtime"
+
+# Capture this run only. pipefail prevents partial or failed tests from
+# contributing passing coverage, even when an earlier assertion succeeded.
+verify() {
+  go test -count=1 -v "$@" | tee -a "$work/tests.log" | awk '/^ok[[:space:]]|^FAIL|^--- FAIL:|^panic:/'
+}
+trap 'if [[ -f "$work/tests.log" ]]; then tail -60 "$work/tests.log" >&2; fi' ERR
+CGO_ENABLED=0 verify -overlay "$overlay" ./internal/ops -run '^Test(PackagedConnectors.*|PackageParity|PackageAccess)$'
+if [[ "${GRAI_TEST_ALL_TOOLS:-0}" == 1 ]]; then
+  export GRAI_REDIS_DOCKER=1 GRAI_INFLUX_DOCKER=1 GRAI_CLICKHOUSE_DOCKER=1
+fi
 export CGO_ENABLED=1
 go vet ./workers/...
-go test -count=1 -race ./workers/...
+verify -race ./workers/...
 for mod in workers/*/go.mod; do
   (
     cd "$(dirname "$mod")"
+    if [[ "$mod" == workers/sql/go.mod && "${GRAI_TEST_ALL_TOOLS:-0}" == 1 ]]; then
+      export GRAI_SQL_TEST_DOCKER=1
+    fi
     go vet ./...
-    go test -count=1 -race ./...
+    verify -race ./...
   )
 done
 for engine in sqlserver oracle; do
   (
     cd workers/sql
     go vet -tags "$engine" ./...
-    go test -count=1 -race -tags "$engine" ./...
+    verify -race -tags "$engine" ./...
   )
 done
+if [[ "${GRAI_TEST_ALL_TOOLS:-0}" == 1 ]]; then
+  go run ./scripts/check-tools <"$work/tests.log"
+else
+  echo "Docker integration and the 469-tool check require GRAI_TEST_ALL_TOOLS=1."
+fi
