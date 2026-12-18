@@ -114,12 +114,6 @@ func Open(cfg Config) (*Engine, error) {
 		return nil, fmt.Errorf("ops: open store: %w", err)
 	}
 
-	pol := policy.NewEngine(nil)
-	appSvc := approval.NewService(st, pol)
-
-	// Reconcile any orphaned RUNNING approvals from a prior crash/stop.
-	_, _ = appSvc.ReconcileOnStartup(context.Background())
-
 	var disc *RuntimeDiscovery
 	var javaExe string
 	var javaMajor int
@@ -137,6 +131,18 @@ func Open(cfg Config) (*Engine, error) {
 		disc = DiscoverRuntime(home, cfg.RuntimeDir)
 		javaExe, javaMajor, _ = gpp.LocateJava(cfg.JavaPath, home)
 	}
+
+	source, err := connectorPolicies(disc, os.Getenv("GRAI_HTTP_ALLOWED_BASE_URLS"))
+	if err != nil {
+		st.Close()
+		v.Close()
+		return nil, err
+	}
+	pol := policy.NewEngine(source)
+	appSvc := approval.NewService(st, pol)
+
+	// Reconcile any orphaned RUNNING approvals from a prior crash/stop.
+	_, _ = appSvc.ReconcileOnStartup(context.Background())
 
 	reg := gpp.NewSecretCallbackRegistry()
 	hm := gpp.NewHostManager(gpp.HostManagerConfig{

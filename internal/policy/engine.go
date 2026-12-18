@@ -128,7 +128,7 @@ func DefaultSchemas() *SchemaRegistry {
 				"maxRequestKb":       {Stricter: "min", Default: 256, Defaults: map[gpp.Env]any{gpp.EnvProd: 64}},
 				"maxResponseKb":      {Stricter: "min", Default: 1024},
 				"toolTimeoutSeconds": {Stricter: "min", Default: 10},
-				"baseUrls":           {Stricter: "intersect", Empty: EmptyNone, Default: []any{}},
+				"allowedBaseUrls":    {Stricter: "intersect", Empty: EmptyNone, Default: []any{}},
 			}},
 			"logs": {Keys: map[string]KeySpec{
 				"maxRangeHours": {Stricter: "min-positive", Default: 0},
@@ -472,6 +472,10 @@ func narrowSections(schemas *SchemaRegistry, sections map[string]any, overrides 
 	sort.Strings(secNames)
 
 	for k, candVal := range overrides {
+		// Older endpoint limits used the connection field name.
+		if k == "baseUrls" {
+			k = "allowedBaseUrls"
+		}
 		for _, secName := range secNames {
 			secSchema := schemas.Sections[secName]
 			ks, ok := secSchema.Keys[k]

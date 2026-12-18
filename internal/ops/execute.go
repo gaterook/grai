@@ -2189,7 +2189,7 @@ func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 		if regions, ok := m["regions"].([]any); kind == "aws" && ok && len(regions) > 0 {
 			region, _ = regions[0].(string)
 		}
-		if kind == "s3" && region == "" {
+		if (kind == "s3" || kind == "aws") && region == "" {
 			region = "us-east-1"
 		}
 		if kind == "dynamodb" {
