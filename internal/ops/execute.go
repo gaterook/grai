@@ -2110,6 +2110,26 @@ func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 			}
 		}
 	}
+	switch connCfg.Type {
+	case "algolia":
+		id, _ := m["applicationId"].(string)
+		id = strings.ToLower(id)
+		if len(id) >= 6 && len(id) <= 32 && strings.Trim(id, "abcdefghijklmnopqrstuvwxyz0123456789") == "" {
+			for _, host := range []string{id + ".algolia.net", id + "-dsn.algolia.net"} {
+				addHost(host)
+				addTCP(host, 443)
+			}
+		}
+	case "azure-ai-search":
+		for _, host := range []string{"login.microsoftonline.com", "login.microsoftonline.us", "login.chinacloudapi.cn"} {
+			addHost(host)
+			addTCP(host, 443)
+		}
+	case "clickhouse":
+		if host, ok := m["host"].(string); ok && m["port"] == nil {
+			addTCP(host, 8443)
+		}
+	}
 	if connCfg.Type == "pinecone" {
 		addHost("api.pinecone.io")
 		addTCP("api.pinecone.io", 443)
@@ -2125,6 +2145,10 @@ func (e *Engine) egressGrantFor(connCfg gpp.ConnectionConfig) gpp.EgressGrant {
 	if connCfg.Env == gpp.EnvProd {
 		// On prod, only allow explicit loopback/RFC1918 if targeted; still deny link-local/IMDS in host.
 		allowPrivate = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}
+	}
+	switch connCfg.Type {
+	case "algolia", "azure-ai-search", "pinecone":
+		allowPrivate = nil
 	}
 	if connCfg.Type == "firebase-rtdb" {
 		if adv, _ := m["advanced"].(map[string]any); adv == nil || adv["emulator"] == nil || adv["emulator"] == "" {

@@ -69,7 +69,7 @@ func newHost(raw []byte, drivers map[string]Driver) (*host, error) {
 		if len(names) != 0 {
 			return nil, fmt.Errorf("incomplete tool set for %s", id)
 		}
-		implements := map[string]bool{"supportsTool": d.Supports != nil, "masked": d.Masked, "discoverProjects": d.DiscoverProjects != nil, "prepare": d.Prepare != nil, "health": d.Health != nil, "describe": d.Describe != nil, "suggest": d.Suggest != nil}
+		implements := map[string]bool{"discoverDatabases": d.DiscoverDatabases != nil, "supportsTool": d.Supports != nil, "masked": d.Masked, "discoverProjects": d.DiscoverProjects != nil, "prepare": d.Prepare != nil, "health": d.Health != nil, "describe": d.Describe != nil, "suggest": d.Suggest != nil}
 		for _, c := range def.Capabilities {
 			if !implements[c] {
 				return nil, fmt.Errorf("%s missing capability %s", id, c)
@@ -194,6 +194,14 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 		}
 		return v.Value, nil
 	}}
+	s.CallerScope = func(ctx context.Context) (string, error) {
+		raw, err := h.peer.Call(ctx, gpp.MethodCallerScope, map[string]string{"callToken": p.CallToken})
+		var v struct{ Scope string }
+		if err != nil || json.Unmarshal(raw, &v) != nil || v.Scope == "" {
+			return "", PublicError("Caller identity is unavailable.")
+		}
+		return v.Scope, nil
+	}
 	s.Seal = func(ctx context.Context, purpose string, payload json.RawMessage, ttl int64) (string, error) {
 		raw, err := h.peer.Call(ctx, gpp.MethodHandlesSeal, gpp.HandlesSealParams{CallToken: p.CallToken, Purpose: purpose, Payload: payload, TTLSeconds: ttl})
 		var v gpp.HandlesSealResult
@@ -232,13 +240,19 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 			return nil, badParams
 		}
 		return safe(d.Execute(ctx, s, v))
-	case gpp.MethodConnectorTest, gpp.MethodConnectorHealth, gpp.MethodConnectorDiscoverProjects:
+	case gpp.MethodConnectorTest, gpp.MethodConnectorHealth, gpp.MethodConnectorDiscoverDatabases, gpp.MethodConnectorDiscoverProjects:
 		var v gpp.TestParams
 		if json.Unmarshal(raw, &v) != nil {
 			return nil, badParams
 		}
 		if method == gpp.MethodConnectorTest {
 			return d.Test(ctx, s, v), nil
+		}
+		if method == gpp.MethodConnectorDiscoverDatabases {
+			if d.DiscoverDatabases == nil {
+				return nil, unknownMethod
+			}
+			return d.DiscoverDatabases(ctx, s, v), nil
 		}
 		if method == gpp.MethodConnectorDiscoverProjects {
 			if d.DiscoverProjects == nil {

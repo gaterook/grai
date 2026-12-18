@@ -67,6 +67,9 @@ func checkEndpoint(address string, g gpp.EgressGrant) (string, string, error) {
 // Dial only an IP checked against this call's grant. The HTTP transport keeps
 // the original hostname for SNI and certificate validation.
 func Dial(ctx context.Context, address string, g gpp.EgressGrant) (net.Conn, error) {
+	return dial(ctx, address, g, false)
+}
+func dial(ctx context.Context, address string, g gpp.EgressGrant, privateOnly bool) (net.Conn, error) {
 	host, port, err := checkEndpoint(address, g)
 	if err != nil {
 		return nil, err
@@ -76,7 +79,7 @@ func Dial(ctx context.Context, address string, g gpp.EgressGrant) (net.Conn, err
 		return nil, forbidden
 	}
 	for _, ip := range ips {
-		if !permitted(ip, g) {
+		if !permitted(ip, g) || privateOnly && !ip.Unmap().IsPrivate() && !ip.Unmap().IsLoopback() {
 			return nil, forbidden
 		}
 	}
@@ -116,6 +119,15 @@ func transport(ctx context.Context, c gpp.ConnectionConfig, g gpp.EgressGrant, s
 			if config.SSHTunnel.Host != "" {
 				return config.SSHTunnel.Dial(ctx, s, address, g)
 			}
+			if c.Type == "clickhouse" {
+				var options struct{ Options struct{ TLS *bool } }
+				if json.Unmarshal(c.Config, &options) != nil {
+					return nil, forbidden
+				}
+				if options.Options.TLS != nil && !*options.Options.TLS {
+					return dial(ctx, address, g, true)
+				}
+			}
 			return Dial(ctx, address, httpGrant(c, g, address))
 		},
 	}
@@ -128,7 +140,7 @@ func transport(ctx context.Context, c gpp.ConnectionConfig, g gpp.EgressGrant, s
 		if c.Type == "firebase-rtdb" && (config.SSHTunnel.Host != "" || ca != "") {
 			return nil, forbidden
 		}
-		if c.Type == "pinecone" && (r.URL.Scheme != "https" || config.SSHTunnel.Host != "" || ca != "") {
+		if (c.Type == "algolia" || c.Type == "azure-ai-search" || c.Type == "pinecone") && (r.URL.Scheme != "https" || config.SSHTunnel.Host != "" || ca != "") {
 			return nil, forbidden
 		}
 		if err := ctx.Err(); err != nil {
