@@ -167,6 +167,14 @@ func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionCon
 		res.Error.Message = e.masker.Text(res.Error.Message, callTaint.taint, mask.SecretsOnly).Text
 		res.Error.Technical = e.masker.Text(res.Error.Technical, callTaint.taint, mask.SecretsOnly).Text
 	}
+	if len(res.MetadataUpdate) > 0 {
+		data, outcome, err := e.masker.TreeJSON(res.MetadataUpdate, callTaint.taint, mask.SecretsOnly)
+		if err != nil || outcome.Masked() {
+			// Never turn redacted names into new service or resource bindings.
+			data = nil
+		}
+		res.MetadataUpdate = data
+	}
 	return res, nil
 }
 
@@ -331,6 +339,7 @@ func (e *Engine) CheckConnectionHealth(ctx context.Context, idOrName string) (Co
 		Env:          gpp.ParseEnv(conn.Env),
 		Version:      conn.ConfigVersion,
 		Config:       conn.ConfigJSON,
+		Metadata:     conn.MetadataJSON,
 		SecretFields: fields,
 	}.WithComputedHash()
 
@@ -560,7 +569,7 @@ func (e *Engine) ListConnectorResources(ctx context.Context, idOrName string) (j
 	defer permit.Close()
 	cfg, _ := gpp.ConnectionConfig{
 		ID: conn.ID, Name: conn.Name, Type: conn.Type, Env: gpp.ParseEnv(conn.Env),
-		Version: conn.ConfigVersion, Config: conn.ConfigJSON, SecretFields: fields,
+		Version: conn.ConfigVersion, Config: conn.ConfigJSON, Metadata: conn.MetadataJSON, SecretFields: fields,
 	}.WithComputedHash()
 	raw, err := hp.Resources(ctx, gpp.TestParams{
 		Generation: mod.Generation, CallID: callID, CallToken: permit.Token(),
@@ -621,7 +630,7 @@ func (e *Engine) ReadConnectorResource(ctx context.Context, idOrName, uri string
 	defer permit.Close()
 	cfg, _ := gpp.ConnectionConfig{
 		ID: conn.ID, Name: conn.Name, Type: conn.Type, Env: gpp.ParseEnv(conn.Env),
-		Version: conn.ConfigVersion, Config: conn.ConfigJSON, SecretFields: fields,
+		Version: conn.ConfigVersion, Config: conn.ConfigJSON, Metadata: conn.MetadataJSON, SecretFields: fields,
 	}.WithComputedHash()
 	lim := policy.LimitsFrom(policy.DefaultSchemas().DefaultsFor(cfg.Env), cfg.Env, policy.DefaultSchemas().SectionOf(cfg.Type))
 	raw, err := hp.ReadResource(ctx, gpp.ReadResourceParams{
@@ -658,7 +667,7 @@ func (e *Engine) FetchLiveConnectorTools(ctx context.Context, endpointSlug, conn
 			fields, _ := e.store.ListSecretFields(ctx, c.ID)
 			cfg, _ := gpp.ConnectionConfig{
 				ID: c.ID, Name: c.Name, Type: c.Type, Env: gpp.ParseEnv(c.Env),
-				Version: c.ConfigVersion, Config: c.ConfigJSON, SecretFields: fields,
+				Version: c.ConfigVersion, Config: c.ConfigJSON, Metadata: c.MetadataJSON, SecretFields: fields,
 			}.WithComputedHash()
 			viewConns = append(viewConns, cfg)
 		}
@@ -1318,6 +1327,7 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 		Env:          gpp.ParseEnv(conn.Env),
 		Version:      conn.ConfigVersion,
 		Config:       conn.ConfigJSON,
+		Metadata:     conn.MetadataJSON,
 		SecretFields: fields,
 	}
 
@@ -1670,6 +1680,7 @@ func (e *Engine) buildPairView(ctx context.Context, ep store.Endpoint, conn stor
 		Env:          gpp.ParseEnv(conn.Env),
 		Version:      conn.ConfigVersion,
 		Config:       conn.ConfigJSON,
+		Metadata:     conn.MetadataJSON,
 		SecretFields: fields,
 	}
 

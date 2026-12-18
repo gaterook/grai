@@ -383,6 +383,34 @@ func (s *Store) CreateConnection(ctx context.Context, c *Connection) error {
 	return mapSQLiteErr(err)
 }
 
+// UpdateDiscovery publishes the result of a successful connector probe only
+// for the exact signed connection that was tested. Discovery affects resource
+// resolution, so a change must invalidate outstanding approvals too.
+func (s *Store) UpdateDiscovery(ctx context.Context, c Connection, metadata json.RawMessage) error {
+	if !VerifyConnection(s.vault, c) || !json.Valid(metadata) {
+		return ErrConflict
+	}
+	if string(metadata) == string(c.MetadataJSON) {
+		return nil
+	}
+	oldMAC := c.RowMAC
+	c.MetadataJSON = metadata
+	c.ConfigVersion++
+	if err := SignConnection(s.vault, &c); err != nil {
+		return err
+	}
+	result, err := s.db.ExecContext(ctx,
+		`UPDATE connections SET metadata_json=?, config_version=?, updated_at=?, row_mac=? WHERE id=? AND row_mac=? AND config_version=?`,
+		string(metadata), c.ConfigVersion, s.now().UnixMilli(), c.RowMAC, c.ID, oldMAC, c.ConfigVersion-1)
+	if err != nil {
+		return mapSQLiteErr(err)
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return ErrConflict
+	}
+	return nil
+}
+
 func (s *Store) UpdateConnection(ctx context.Context, c *Connection) error {
 	c.ConfigVersion++
 	c.UpdatedAt = s.now().UnixMilli()

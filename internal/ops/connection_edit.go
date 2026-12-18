@@ -280,6 +280,9 @@ func (e *Engine) UpdateConnectionFromUI(ctx context.Context, idOrName string, re
 	defer cleanup()
 
 	conn.Name = newName
+	if string(conn.ConfigJSON) != string(cfgBytes) || len(resolvedSecrets) != 0 || newEnv != conn.Env {
+		conn.MetadataJSON = json.RawMessage(`{}`)
+	}
 	conn.Env = newEnv
 	conn.ConfigJSON = cfgBytes
 	if err := e.store.UpdateConnection(ctx, &conn); err != nil {

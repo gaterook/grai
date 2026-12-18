@@ -364,6 +364,7 @@ func (e *Engine) TestConnectionWithOptions(ctx context.Context, idOrName string,
 			Env:          gpp.ParseEnv(conn.Env),
 			Version:      conn.ConfigVersion,
 			Config:       conn.ConfigJSON,
+			Metadata:     conn.MetadataJSON,
 			SecretFields: fields,
 		}
 		res, err = e.runConnectorTest(ctx, connCfg, provider, false)
@@ -419,6 +420,13 @@ func (e *Engine) TestConnectionWithOptions(ctx context.Context, idOrName string,
 		}
 	}
 
+	if res.OK && len(res.MetadataUpdate) > 0 {
+		if metadata := discoveryMetadata(conn, res.MetadataUpdate); metadata != nil {
+			if err := e.store.UpdateDiscovery(ctx, conn, metadata); err != nil {
+				return gpp.TestResult{}, err
+			}
+		}
+	}
 	e.setConnectionHealth(conn.ID, e.healthFromTestResult(res, nil))
 	return res, nil
 }
@@ -574,6 +582,7 @@ func (e *Engine) commitDraftDirect(ctx context.Context, d store.ConnectionDraft,
 		conn.Type = d.Type
 		conn.Env = d.Env
 		conn.ConfigJSON = d.ConfigJSON
+		conn.MetadataJSON = json.RawMessage(`{}`)
 		conn.Enabled = true
 		if err := e.store.UpdateConnection(ctx, &conn); err != nil {
 			return ConnectionSummary{}, 0, err
