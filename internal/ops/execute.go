@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1971,11 +1972,14 @@ func (e *Engine) getConnectorHost(ctx context.Context, connType string, rwPaths 
 	return mod, hp, nil
 }
 
-// localDBWriteDirs returns the parent directory of a local-file database connection (SQLite/DuckDB)
-// when outside graiHome so macOS sandbox-exec permits approved read-write SQL operations and sibling
-// journal/WAL files while keeping <graiHome>/vault and <graiHome>/grai.db* strictly denied.
+// localDBWriteDirs allows approved writes outside GRAI's private directory.
+// SQLite and DuckDB need sibling journal files. Access only needs the
+// selected file, so never grant its entire parent directory.
 func localDBWriteDirs(connCfg gpp.ConnectionConfig, graiHome string) []string {
 	t := strings.ToLower(strings.TrimSpace(connCfg.Type))
+	if t == "msaccess" {
+		return accessWritePaths(connCfg.Config, graiHome)
+	}
 	if t != "sqlite" && t != "duckdb" {
 		return nil
 	}
@@ -2016,6 +2020,55 @@ func localDBWriteDirs(connCfg gpp.ConnectionConfig, graiHome string) []string {
 		}
 	}
 	return []string{dir}
+}
+
+func accessWritePaths(config json.RawMessage, graiHome string) []string {
+	var cfg struct{ File string }
+	if json.Unmarshal(config, &cfg) != nil {
+		return nil
+	}
+	path := strings.TrimSpace(cfg.File)
+	if strings.HasPrefix(path, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil
+		}
+		path = filepath.Join(home, path[2:])
+	}
+	if !filepath.IsAbs(path) || strings.HasPrefix(path, "//") || strings.HasPrefix(path, "\\\\") {
+		return nil
+	}
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil
+	}
+	info, err := os.Stat(real)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	home, err := filepath.EvalSymlinks(graiHome)
+	if err != nil {
+		return nil
+	}
+	rel, err := filepath.Rel(home, real)
+	if err != nil || filepath.IsLocal(rel) {
+		return nil
+	}
+	// Match the module's Jet/ACE file signature before allowing a write.
+	db, err := os.Open(real)
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+	var signature [len("Standard Jet DB")]byte
+	if _, err = db.ReadAt(signature[:], 4); err != nil {
+		return nil
+	}
+	switch string(signature[:]) {
+	case "Standard Jet DB", "Standard ACE DB":
+		return []string{real}
+	}
+	return nil
 }
 
 func (e *Engine) callServices(callTaint *taintWithFingerprints, callerScope string, configJSON json.RawMessage) *gpp.CallServices {
