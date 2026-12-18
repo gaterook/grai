@@ -207,6 +207,13 @@ func (r *request) do(method, endpoint string, body any) (*http.Response, error) 
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	return r.authorized(req)
+}
+
+func (r *request) authorized(req *http.Request) (*http.Response, error) {
+	if r.s.Do == nil {
+		return nil, invalid
+	}
 	if r.emulator == "" {
 		if req.URL.Scheme != "https" || req.URL.User != nil || !strings.HasSuffix(req.URL.Host, ".googleapis.com") {
 			return nil, denied
@@ -226,7 +233,7 @@ func (r *request) do(method, endpoint string, body any) (*http.Response, error) 
 		if r.auth.QuotaProject != "" {
 			req.Header.Set("X-Goog-User-Project", r.auth.QuotaProject)
 		}
-	} else if !strings.HasPrefix(endpoint, r.emulator+"/") {
+	} else if !strings.HasPrefix(req.URL.String(), r.emulator+"/") {
 		return nil, denied
 	} else if r.conn.Type == "firestore" {
 		// The local emulator expects a fixed administrator token, never Google credentials.
@@ -289,6 +296,7 @@ func Drivers() map[string]worker.Driver {
 		"bigquery":  bigqueryDriver(),
 		"spanner":   spannerDriver(),
 		"firestore": firestoreDriver(),
+		"gcp":       gcpDriver(),
 	}
 }
 func driver(kind string, build func(*request) (provider, error), ops ...string) worker.Driver {
@@ -331,6 +339,9 @@ func driver(kind string, build func(*request) (provider, error), ops ...string) 
 }
 func (a *adapter) make(ctx context.Context, s worker.Session, c gpp.ConnectionConfig, l gpp.Limits, call gpp.ToolCall, policy gpp.PolicyView) (*request, provider, error) {
 	r := &request{ctx: ctx, s: s, conn: c, limits: l, tool: call.Tool, op: strings.TrimPrefix(call.Tool, a.kind+"_"), policy: policy}
+	if l.MaxRequestBytes == 0 && policy.Limits != nil {
+		r.limits = *policy.Limits
+	}
 	if decode(c.Config, &r.cfg) != nil || r.cfg == nil {
 		return r, nil, invalid
 	}
