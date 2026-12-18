@@ -124,7 +124,8 @@ func (c Config) Validate() error {
 		}
 		u, err := url.Parse(raw)
 		if err != nil {
-			return fmt.Errorf("%w: invalid url: %v", ErrInvalidConfig, err)
+			// Go's error repeats the URL, which may carry a token.
+			return fmt.Errorf("%w: GRAI could not read the url; percent-encode special characters in it", ErrInvalidConfig)
 		}
 		scheme := strings.ToLower(u.Scheme)
 		if (scheme != "http" && scheme != "https") || u.Host == "" {

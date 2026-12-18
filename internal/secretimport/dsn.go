@@ -30,6 +30,9 @@ func (d *ParsedDSN) Zero() {
 	}
 }
 
+// errUnreadableDSN never repeats the DSN: it may hold a password.
+var errUnreadableDSN = errors.New("secretimport: GRAI could not read the DSN as a URL; percent-encode characters such as / ? # % @ ^ { } | [ ] and spaces in its user name and password")
+
 // ParseDSN parses postgres://, postgresql://, mysql://, mariadb://, redis://, rediss://,
 // mongodb://, mongodb+srv://, clickhouse://, clickhouses://, sqlserver://, mssql://,
 // and jdbc:* variants into non-secret connection config and secret pointers.
@@ -56,7 +59,21 @@ func ParseDSN(raw string) (*ParsedDSN, error) {
 
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return nil, fmt.Errorf("secretimport: parse DSN: %w", err)
+		// Go's error repeats the whole URL, password included: say what to fix instead.
+		return nil, errUnreadableDSN
+	}
+	if u.User == nil {
+		// A password with an unencoded '/', '?' or '#' ends the authority early, and part
+		// of it would be read as the host, port, path or fragment.
+		if i := strings.Index(trimmed, "://"); i >= 0 {
+			rest := trimmed[i+3:]
+			if q := strings.IndexByte(rest, '?'); q >= 0 {
+				rest = rest[:q]
+			}
+			if strings.Contains(rest, "@") {
+				return nil, errUnreadableDSN
+			}
+		}
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme == "" || u.Host == "" {
@@ -78,11 +95,22 @@ func ParseDSN(raw string) (*ParsedDSN, error) {
 	}
 
 	if u.User != nil {
-		if user := u.User.Username(); user != "" {
-			credCfg["user"] = user
-		}
-		if pass, ok := u.User.Password(); ok && pass != "" {
-			secrets["/credentials/password"] = []byte(pass)
+		user := u.User.Username()
+		pass, hasPass := u.User.Password()
+		switch {
+		case !hasPass && (scheme == "redis" || scheme == "rediss"):
+			// redis://secret@host: Redis clients such as Lettuce and Spring Boot read a
+			// lone user name as the password, so GRAI keeps it as one.
+			if user != "" {
+				secrets["/credentials/password"] = []byte(user)
+			}
+		default:
+			if user != "" {
+				credCfg["user"] = user
+			}
+			if hasPass && pass != "" {
+				secrets["/credentials/password"] = []byte(pass)
+			}
 		}
 	}
 

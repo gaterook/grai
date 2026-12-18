@@ -206,3 +206,19 @@ func TestCLIUpdateCheckAndApply(t *testing.T) {
 		t.Fatalf("binary was not replaced: got %q", string(got))
 	}
 }
+
+// Review of V-01: text from a repository cannot drive the terminal of the person who
+// reads grai scan's output.
+func TestTerminalTextEscapesControlSequences(t *testing.T) {
+	for in, want := range map[string]string{
+		"/repo/plain path/é.env":  "/repo/plain path/é.env",
+		"a\x1b[1A\x1b[2Kb":        `"a\x1b[1A\x1b[2Kb"`,
+		"a\u202eb":                `"a\u202eb"`,
+		"line\nbreak":             `"line\nbreak"`,
+		"osc\x1b]8;;http://x\x07": `"osc\x1b]8;;http://x\a"`,
+	} {
+		if got := terminalText(in); got != want {
+			t.Errorf("terminalText(%q) = %s, want %s", in, got, want)
+		}
+	}
+}

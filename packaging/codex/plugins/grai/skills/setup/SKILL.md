@@ -20,14 +20,14 @@ Guide the user through checking their local GRAI daemon, proactively discovering
 
 Whenever the user asks to analyze a repository — or whenever you notice databases, caches, search clusters, or APIs in repo config that are not yet in GRAI:
 
-1. **Scan safely in the daemon:** call `scan_repo_connectors(path="<abs-repo-path>")`.
+1. **Scan safely in the daemon:** call `scan_repo_connectors(path="<abs-repo-path>")` on the repository's own folder (GRAI refuses the file system root and the home folder).
    - GRAI scans `docker-compose.yml`, `.env*`, `application.yml`/`.properties`, `prisma/schema.prisma`, `package.json`, `pom.xml`, `go.mod`, `requirements.txt`, `pyproject.toml`, SQLite files, and `kubeconfig` locally inside the daemon.
    - GRAI automatically cross-checks against existing GRAI connections and returns `configuredCount`, `unconfiguredCount`, `missingConnectors`, per-connector `alreadyConfigured`/`matchedConnection`, `quickActions`, non-secret config, and ready-to-run `grai secret import` CLI commands (`secretHints[].cliTemplate`) — **ZERO secret values ever returned**.
    - Proactively highlight how many services are already connected vs. missing and offer to connect the missing services right now via GRAI!
 2. **Verify schemas if needed:** use `list_connector_types(query)` and `get_connector_schema(type)` to confirm config keys, `sshTunnel` options, and secret pointers.
 3. **Stage or patch each draft:** call `create_connection_draft(name, type, env, config)` with non-secret config only. Use `update_connection_draft(draft_id, config_patch)` to add an `sshTunnel` or adjust non-secret config. Settle where the connection goes and as whom it signs in (host, port, URL, TLS, tunnel, command, user, role) before the person imports secrets: changing them afterwards removes the secrets. A draft cannot take the name of an existing connection, and cannot change while its approval waits. (Never pass passwords/tokens/keys in `config`.)
 4. **Import credentials without reading them:**
-   - **Preferred CLI import:** run the exact command from `secretHints[].cliTemplate`, e.g.:
+   - **Preferred CLI import:** run the exact command from `secretHints[].cliTemplate`, changing only `<draft_id>` (file names and keys come from the repository; GRAI quotes them, and leaves `cliTemplate` empty when it cannot pass one safely, so use the widget for that secret), e.g.:
      ```bash
      grai secret import --draft <draft_id> --from-file /abs/path/.env --dotenv DATABASE_URL --parse-dsn
      grai secret import --draft <draft_id> --field /sshTunnel/credentials/privateKey --from-file ~/.ssh/id_ed25519 --whole

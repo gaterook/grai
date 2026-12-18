@@ -1088,6 +1088,11 @@ func (e *Engine) ScanRepo(repoPath string) (*RepoScanResult, error) {
 
 	for i := range report.Connectors {
 		dc := &report.Connectors[i]
+		// The scan reports settings that are not secret, but a repository may keep a
+		// secret anywhere: values that look like one are masked like any other result.
+		if masked, ok := e.masker.Tree(dc.NonSecretConfig, nil, mask.MaskPolicy{}).Tree.(map[string]any); ok {
+			dc.NonSecretConfig = masked
+		}
 		if matched, ok := matchDetectedConnector(dc, existing); ok {
 			dc.AlreadyConfigured = true
 			dc.MatchedConnection = matched.Name
@@ -1096,8 +1101,11 @@ func (e *Engine) ScanRepo(repoPath string) (*RepoScanResult, error) {
 			unconfiguredCount++
 			missing = append(missing, dc.SuggestedName)
 			cmd := ""
-			if len(dc.SecretHints) > 0 {
-				cmd = dc.SecretHints[0].CLITemplate
+			for _, h := range dc.SecretHints {
+				if h.CLITemplate != "" {
+					cmd = h.CLITemplate
+					break
+				}
 			}
 			quickActions = append(quickActions, QuickAction{
 				Label:   fmt.Sprintf("Connect %s (%s)", dc.SuggestedName, dc.Type),

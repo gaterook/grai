@@ -106,7 +106,7 @@ func coreTools() []mcpToolDef {
 		},
 		{
 			Name:        "scan_repo_connectors",
-			Description: "Safely scan a local repository (docker-compose, .env, application.yml/properties, Prisma, go.mod, package.json, pom.xml, requirements.txt, kubeconfig) in the GRAI daemon and cross-check against existing GRAI connections. Returns ONLY non-secret config, alreadyConfigured/matchedConnection delta, missingConnectors, quickActions, and ready-to-run `grai secret import` CLI commands (ZERO secret values ever returned!).",
+			Description: "Safely scan a local repository (docker-compose, .env, application.yml/properties, Prisma, go.mod, package.json, pom.xml, requirements.txt, kubeconfig) in the GRAI daemon and cross-check against existing GRAI connections. Scan a repository's own folder, not the file system root or the home folder. Returns ONLY non-secret config (URLs without user names or passwords, secret-looking values masked), alreadyConfigured/matchedConnection delta, missingConnectors, quickActions, and ready-to-run `grai secret import` CLI commands: run them changing only <draft_id>; an empty cliTemplate means GRAI could not pass that file or key to a shell safely (ZERO secret values ever returned!).",
 			InputSchema: objSchema(map[string]any{"path": strProp("Absolute path to the repository directory to scan")}, "path"),
 			Annotations: roAnn(),
 		},

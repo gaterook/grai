@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/gaterook/grai/internal/clients"
 	"github.com/gaterook/grai/internal/daemon"
@@ -206,7 +208,7 @@ func (a *App) cmdScan(args []string) error {
 		}
 		return a.writeJSON(scanRes.RepoScanReport)
 	}
-	fmt.Fprintf(a.Stdout, "Scanned %s (%d files, zero secret values disclosed):\n", scanRes.RepoPath, scanRes.FilesScanned)
+	fmt.Fprintf(a.Stdout, "Scanned %s (%d files, zero secret values disclosed):\n", terminalText(scanRes.RepoPath), scanRes.FilesScanned)
 	if usedDaemon && len(scanRes.Connectors) > 0 {
 		fmt.Fprintf(a.Stdout, "Status: %d already configured in GRAI, %d ready to connect.\n", scanRes.ConfiguredCount, scanRes.UnconfiguredCount)
 	}
@@ -219,13 +221,33 @@ func (a *App) cmdScan(args []string) error {
 		if c.AlreadyConfigured {
 			statusTag = "already configured: " + c.MatchedConnection
 		}
-		fmt.Fprintf(a.Stdout, "\n- %s (%s, confidence=%s, %s)\n", c.SuggestedName, c.Type, c.Confidence, statusTag)
-		fmt.Fprintf(a.Stdout, "  Evidence: %s\n", strings.Join(c.EvidenceFiles, ", "))
+		fmt.Fprintf(a.Stdout, "\n- %s (%s, confidence=%s, %s)\n", terminalText(c.SuggestedName), terminalText(c.Type), terminalText(c.Confidence), terminalText(statusTag))
+		evidence := make([]string, 0, len(c.EvidenceFiles))
+		for _, f := range c.EvidenceFiles {
+			evidence = append(evidence, terminalText(f))
+		}
+		fmt.Fprintf(a.Stdout, "  Evidence: %s\n", strings.Join(evidence, ", "))
 		for _, h := range c.SecretHints {
-			fmt.Fprintf(a.Stdout, "  Import secret (%s): %s\n", h.Pointer, h.CLITemplate)
+			if h.CLITemplate == "" {
+				fmt.Fprintf(a.Stdout, "  Import secret (%s): GRAI suggests no command for this file's name or key; enter the secret in GRAI's page (grai open)\n", h.Pointer)
+				continue
+			}
+			fmt.Fprintf(a.Stdout, "  Import secret (%s): %s\n", terminalText(h.Pointer), terminalText(h.CLITemplate))
 		}
 	}
 	return nil
+}
+
+// terminalText returns text a repository wrote for printing on a terminal: as it is when
+// every character is visible, otherwise quoted with escapes, so control sequences cannot
+// move the cursor or rewrite what the person reads.
+func terminalText(s string) string {
+	for _, r := range s {
+		if r != ' ' && !unicode.IsGraphic(r) {
+			return strconv.QuoteToGraphic(s)
+		}
+	}
+	return s
 }
 
 // ── connections ─────────────────────────────────────────────────────────────────────────────────

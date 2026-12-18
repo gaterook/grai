@@ -4,12 +4,17 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
+	"os/user"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -89,6 +94,9 @@ func ScanRepo(repoPath string, graiHome string) (*RepoScanReport, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := refuseBroadScanRoot(absRepo); err != nil {
+		return nil, err
+	}
 	if graiHome != "" && isInsideDir(absRepo, graiHome) {
 		return nil, fmt.Errorf("%w: %s", ErrInsideGraiHome, absRepo)
 	}
@@ -114,6 +122,7 @@ func ScanRepo(repoPath string, graiHome string) (*RepoScanReport, error) {
 		RepoPath:   absRepo,
 		Connectors: []DetectedConnector{},
 	}
+	skipHomes := graiHomeForms(absRepo, graiHome)
 
 	var envFiles []string
 	var candidates []*scanCandidate
@@ -141,6 +150,11 @@ func ScanRepo(repoPath string, graiHome string) (*RepoScanReport, error) {
 			if rel != "." {
 				if _, skip := skippedScanDirs[d.Name()]; skip {
 					return filepath.SkipDir
+				}
+				for _, h := range skipHomes {
+					if isInsideDir(path, h) {
+						return filepath.SkipDir
+					}
 				}
 				if depth > MaxScanDepth {
 					return filepath.SkipDir
@@ -263,25 +277,304 @@ func readBoundedScanFile(path string) ([]byte, bool) {
 	return b, true
 }
 
+// formatSecretImportCLI suggests the grai secret import command for a secret found in a
+// repository. File names and selectors come from the repository, which may have been
+// written to run code in the shell of whoever runs the command: a selector must be a
+// plain name, and every value is one shell word (see shellWord). When that is not
+// possible it suggests no command, and the person imports the secret in GRAI.
 func formatSecretImportCLI(absFile string, selType SelectorType, selector string, parseDSN bool) string {
-	flag := "--whole"
+	if hostOS == "windows" {
+		// Windows reads forward slashes too, and they need no quoting in any shell.
+		absFile = strings.ReplaceAll(absFile, `\`, "/")
+	}
+	file, ok := shellWord(absFile)
+	if !ok {
+		return ""
+	}
+	flag := ""
 	switch selType {
 	case SelectorDotEnv:
-		flag = "--dotenv " + selector
+		flag = "--dotenv"
 	case SelectorProperties:
-		flag = "--properties " + selector
+		flag = "--properties"
 	case SelectorYAML:
-		flag = "--yaml " + selector
+		flag = "--yaml"
 	case SelectorJSON:
-		flag = "--json " + selector
+		flag = "--json"
 	case SelectorPgPass:
-		flag = "--pgpass " + selector
+		flag = "--pgpass"
 	}
-	cmd := fmt.Sprintf("grai secret import --draft <draft_id> --from-file %s %s", absFile, flag)
+	cmd := "grai secret import --draft <draft_id> --from-file " + file
+	if flag == "" {
+		cmd += " --whole"
+	} else {
+		if !plainSelector(selector, selType == SelectorPgPass) {
+			return ""
+		}
+		word, ok := shellWord(selector)
+		if !ok {
+			return ""
+		}
+		cmd += " " + flag + " " + word
+	}
 	if parseDSN {
 		cmd += " --parse-dsn"
 	}
 	return cmd
+}
+
+// plainSelector says whether a selector found in a repository is a plain name: letters,
+// digits, '_', '.' and '-', starting with a letter, a digit or '_'. A .pgpass selector
+// may also hold ':' and '*'.
+func plainSelector(selector string, pgpass bool) bool {
+	if selector == "" || len(selector) > 256 {
+		return false
+	}
+	for i, r := range selector {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_':
+		case i > 0 && (r == '.' || r == '-'):
+		case pgpass && (r == ':' || r == '*'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// hostOS is the system whose shells read the suggested commands: the daemon runs on the
+// same computer as the agent.
+var hostOS = runtime.GOOS
+
+// shellWord returns s as one word that POSIX shells and PowerShell read alike: as it is
+// when it holds only letters, digits and _ . / : -, otherwise in single quotes, inside
+// which neither kind of shell expands anything. It reports false for text that single
+// quotes cannot hold safely in both: a quote character (PowerShell also reads the curly
+// single quotes as quotes), a control character or text that is not UTF-8. It also refuses
+// format characters, such as bidirectional overrides, that make a command display as
+// something other than what runs, and backslashes, which fish reads as escapes even in
+// single quotes. On Windows it refuses the characters cmd.exe acts on in any case.
+func shellWord(s string) (string, bool) {
+	if s == "" || !utf8.ValidString(s) {
+		return "", false
+	}
+	bare := true
+	for _, r := range s {
+		switch {
+		case r == '\'' || r == '\u2018' || r == '\u2019' || r == '\u201a' || r == '\u201b':
+			return "", false
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == '\u2028' || r == '\u2029' || unicode.Is(unicode.Cf, r):
+			return "", false
+		case r == '\\':
+			return "", false
+		case hostOS == "windows" && strings.ContainsRune(`&|<>^%!"`, r):
+			return "", false
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '_' || r == '.' || r == '/' || r == ':' || r == '-':
+		default:
+			bare = false
+		}
+	}
+	if bare && s[0] != '-' {
+		return s, true
+	}
+	return "'" + s + "'", true
+}
+
+// ErrScanRootTooBroad refuses a scan of the file system's root, of the home folder or
+// of a folder that holds it: a repository is a folder of its own.
+var ErrScanRootTooBroad = errors.New("secretimport: scan a repository's own folder")
+
+func refuseBroadScanRoot(absRepo string) error {
+	clean := filepath.Clean(absRepo)
+	paths := []string{clean}
+	// A path through a symbolic link, such as /tmp/link/Users with /tmp/link pointing to
+	// /, is judged by the folder it reaches.
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != clean {
+		paths = append(paths, resolved)
+	}
+	var homes []string
+	for _, home := range homeDirs() {
+		homes = append(homes, home)
+		if resolved, err := filepath.EvalSymlinks(home); err == nil && resolved != home {
+			homes = append(homes, resolved)
+		}
+	}
+	for _, p := range paths {
+		if filepath.Dir(p) == p {
+			return fmt.Errorf("%w, not %s", ErrScanRootTooBroad, clean)
+		}
+		for _, h := range homes {
+			if isInsideDir(h, p) {
+				return fmt.Errorf("%w, not %s: it holds the home folder", ErrScanRootTooBroad, clean)
+			}
+		}
+	}
+	return nil
+}
+
+// homeDirs lists the home folder as the environment and the user database name it: a
+// daemon started by the system may run without $HOME.
+var homeDirs = func() []string {
+	var out []string
+	if h, err := os.UserHomeDir(); err == nil && strings.TrimSpace(h) != "" {
+		out = append(out, h)
+	}
+	if u, err := user.Current(); err == nil && strings.TrimSpace(u.HomeDir) != "" && (len(out) == 0 || u.HomeDir != out[0]) {
+		out = append(out, u.HomeDir)
+	}
+	return out
+}
+
+// graiHomeForms lists the folders the scan of absRepo must skip for GRAI home: the path
+// as given, the path its links reach, and that folder as reached from absRepo when the
+// two are written through different links (/var and /private/var on macOS).
+func graiHomeForms(absRepo, graiHome string) []string {
+	if strings.TrimSpace(graiHome) == "" {
+		return nil
+	}
+	forms := []string{graiHome}
+	resolvedHome, err := filepath.EvalSymlinks(graiHome)
+	if err != nil {
+		return forms
+	}
+	forms = append(forms, resolvedHome)
+	if resolvedRepo, err := filepath.EvalSymlinks(absRepo); err == nil {
+		if rel, err := filepath.Rel(resolvedRepo, resolvedHome); err == nil && rel != "." && rel != ".." &&
+			!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+			forms = append(forms, filepath.Join(absRepo, rel))
+		}
+	}
+	return forms
+}
+
+// withoutCredentials returns a copy of scanned settings without credentials a
+// repository may have written into them; see scrubSetting.
+func withoutCredentials(v any) any {
+	out, _ := scrubSetting("", v)
+	return out
+}
+
+// scrubSetting cleans one scanned setting and reports false when it must be left out:
+//   - every URL loses its user name and password; a URL in which an '@' remains after
+//     that, because a password held a character that ends a URL's authority, is left out;
+//   - user:password@host written without a scheme keeps only what follows the '@';
+//   - a host must look like a host name or an IP address;
+//   - a user name keeps only what precedes a ':', the start of a password.
+func scrubSetting(key string, v any) (any, bool) {
+	switch t := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, x := range t {
+			if c, ok := scrubSetting(k, x); ok {
+				out[k] = c
+			}
+		}
+		return out, true
+	case []any:
+		out := make([]any, 0, len(t))
+		for _, x := range t {
+			if c, ok := scrubSetting(key, x); ok {
+				out = append(out, c)
+			}
+		}
+		return out, true
+	case []string:
+		out := make([]string, 0, len(t))
+		for _, x := range t {
+			if c, ok := scrubSetting(key, x); ok {
+				out = append(out, c.(string))
+			}
+		}
+		return out, true
+	case string:
+		clean := withoutUserinfo(t)
+		if strings.Contains(clean, "://") {
+			if strings.Contains(clean, "@") {
+				return nil, false
+			}
+		} else if at := strings.LastIndexByte(clean, '@'); at >= 0 && strings.Contains(clean[:at], ":") {
+			clean = clean[at+1:]
+		}
+		switch strings.ToLower(key) {
+		case "host", "hostname":
+			if !hostLike(clean) {
+				return nil, false
+			}
+		case "user", "username":
+			if i := strings.IndexByte(clean, ':'); i >= 0 {
+				clean = clean[:i]
+			}
+		}
+		return clean, true
+	default:
+		return v, true
+	}
+}
+
+// hostLike says whether s reads as a host name, an IPv4 address or an IPv6 address
+// (bracketed or not, with a zone), optionally followed by a port.
+func hostLike(s string) bool {
+	if s == "" || len(s) > 260 {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '.' || r == '-' || r == '_' || r == ':' || r == '[' || r == ']' || r == '%':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// plainEndpoint returns the first URL of a comma-separated list, rebuilt from its scheme,
+// host, port and path, or "" when the list may hide a password (see scrubSetting).
+func plainEndpoint(list string) string {
+	cleaned := withoutUserinfo(strings.TrimSpace(list))
+	if strings.Contains(cleaned, "@") {
+		return ""
+	}
+	u, err := url.Parse(strings.TrimSpace(strings.Split(cleaned, ",")[0]))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
+}
+
+// withoutUserinfo removes the user information from the authority of each URL in s. The
+// authority ends where URL parsers end it, at '/', '?' or '#': user information may hold
+// ',', ';' and other characters that separate list items.
+func withoutUserinfo(s string) string {
+	var out strings.Builder
+	if strings.HasPrefix(s, "//") {
+		// A URL without a scheme: //user:password@host/path.
+		out.WriteString("//")
+		s = afterUserinfo(s[2:])
+	}
+	for {
+		i := strings.Index(s, "://")
+		if i < 0 {
+			out.WriteString(s)
+			return out.String()
+		}
+		out.WriteString(s[:i+3])
+		s = afterUserinfo(s[i+3:])
+	}
+}
+
+// afterUserinfo returns rest, which starts with a URL's authority, without the user
+// information in that authority.
+func afterUserinfo(rest string) string {
+	end := strings.IndexAny(rest, "/?#")
+	if end < 0 {
+		end = len(rest)
+	}
+	if at := strings.LastIndexByte(rest[:end], '@'); at >= 0 {
+		return rest[at+1:]
+	}
+	return rest
 }
 
 // ── Docker Compose Scanner ──────────────────────────────────────────────────────────────────────
@@ -867,10 +1160,14 @@ func extractSpringCandidates(flat map[string]string, absPath, relPath, repoRoot 
 
 	// 4. spring.elasticsearch.uris
 	if uris := resolveNonSecretComposeVal(flat["spring.elasticsearch.uris"]); uris != "" {
+		conn := map[string]any{}
+		if endpoint := plainEndpoint(uris); endpoint != "" {
+			conn["endpoint"] = endpoint
+		}
 		c := &scanCandidate{
 			suggestedName: "spring-elasticsearch-dev",
 			connType:      "elasticsearch",
-			nonSecret:     map[string]any{"connection": map[string]any{"endpoint": strings.Split(uris, ",")[0]}},
+			nonSecret:     map[string]any{"connection": conn},
 			evidence:      []string{relPath},
 			confidence:    3,
 		}
@@ -1113,7 +1410,7 @@ func mergeAndDeduplicateCandidates(candidates []*scanCandidate) []DetectedConnec
 			Type:             c.connType,
 			CompatibleCardID: c.compatibleCardID,
 			Env:              "DEV",
-			NonSecretConfig:  c.nonSecret,
+			NonSecretConfig:  withoutCredentials(c.nonSecret).(map[string]any),
 			SecretHints:      dedupSecretHints(c.secretHints),
 			EvidenceFiles:    dedupStrings(c.evidence),
 			Confidence:       confidenceString(c.confidence),

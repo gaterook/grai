@@ -615,3 +615,11 @@ func TestStreamableHTTPAndSSEAndVerifiedProfiles(t *testing.T) {
 		t.Fatal("untrusted host should not match any verified profile")
 	}
 }
+
+// Review of V-03: an unreadable URL is not repeated in the error, since it may carry a token.
+func TestInvalidURLErrorHidesTheURL(t *testing.T) {
+	err := Config{Transport: TransportHTTP, URL: "https://user:T0kenSecret@exa mple.com/mcp"}.Validate()
+	if err == nil || strings.Contains(err.Error(), "T0kenSecret") || strings.Contains(err.Error(), "exa mple") {
+		t.Fatalf("the error repeats the URL: %v", err)
+	}
+}

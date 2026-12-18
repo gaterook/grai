@@ -960,3 +960,21 @@ func TestAuditCallDetailsAllowedBlockedErroredCanaryAndChainValidity(t *testing.
 		t.Fatalf("expected VerifyAuditChain valid, got err=%v chain=%+v", err, chain)
 	}
 }
+
+// V-02: values of a scan's non-secret settings that look like secrets are masked.
+func TestScanMasksSecretLookingSettings(t *testing.T) {
+	eng := newTestEngine(t)
+	repo := t.TempDir()
+	env := "DATABASE_URL=postgres://app@db.internal:5432/AKIAIOSFODNN7EXAMPLE\n"
+	if err := os.WriteFile(filepath.Join(repo, ".env"), []byte(env), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := eng.ScanRepo(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(res)
+	if strings.Contains(string(raw), "AKIAIOSFODNN7EXAMPLE") || !strings.Contains(string(raw), "db.internal") {
+		t.Fatalf("the scan reported a secret-looking value or lost the host: %s", raw)
+	}
+}
