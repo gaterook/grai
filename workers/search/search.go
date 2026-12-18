@@ -61,6 +61,7 @@ type engine struct {
 	resolve         func(*call, *gpp.ActionPreview) (bool, error)
 	mutation        func(*call) (request, error)
 	changed         func(*call, any) (object, error)
+	beforeTest      func(*call) *gpp.TestResult
 	test            func(*call, *gpp.TestResult)
 	local           func(*call) gpp.Suggestions
 	details         object
@@ -68,9 +69,10 @@ type engine struct {
 
 func Drivers() map[string]worker.Driver {
 	return map[string]worker.Driver{
-		"algolia":     algolia.driver(),
-		"meilisearch": meili.driver(),
-		"typesense":   typesense.driver(),
+		"algolia":         algolia.driver(),
+		"azure-ai-search": azure.driver(),
+		"meilisearch":     meili.driver(),
+		"typesense":       typesense.driver(),
 	}
 }
 func (e engine) driver() worker.Driver {
@@ -89,6 +91,8 @@ type call struct {
 	filter                            *node
 	limit, offset                     int
 	token                             string
+	azure                             *azureAccount
+	responseStatus                    int
 }
 type hits struct {
 	items    rows
@@ -346,6 +350,7 @@ func (c *call) send(r request, write bool) (any, error) {
 		return nil, failure
 	}
 	defer response.Body.Close()
+	c.responseStatus = response.StatusCode
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, httpFailure{response.StatusCode}
 	}
@@ -450,9 +455,14 @@ func (e engine) testConnection(ctx context.Context, s worker.Session, p gpp.Test
 	if err != nil {
 		return gpp.TestResult{Error: &gpp.TestError{Code: p.Connection.Type + ".settings", Message: err.Error()}}
 	}
+	if e.beforeTest != nil {
+		if result := e.beforeTest(c); result != nil {
+			return *result
+		}
+	}
 	start := time.Now()
 	items, err := c.indexes(c)
-	if len(items) > 0 && items[0]["listedBy"] != nil {
+	if c.azure == nil && len(items) > 0 && items[0]["listedBy"] != nil {
 		c.target = str(items[0]["name"])
 		c.limit = 1
 		c.args = object{}
@@ -464,6 +474,9 @@ func (e engine) testConnection(ctx context.Context, s worker.Session, p gpp.Test
 	visible := 0
 	for _, item := range items {
 		if c.allowed(str(item["name"])) {
+			if visible == 0 {
+				c.target = str(item["name"])
+			}
 			visible++
 		}
 	}
