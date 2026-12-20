@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/url"
 	"regexp"
@@ -61,6 +62,7 @@ type settings struct {
 
 var errConfig = worker.PublicError("Check the MongoDB host or URI, credentials, TLS options and namespace settings.")
 var errDial = worker.PublicError("MongoDB could not connect or authenticate. Check the configured seeds, TLS certificates, and credentials.")
+var errResolve = worker.PublicError("GRAI could not look up the SRV record of the MongoDB URI. Check DNS and network access.")
 var dbPattern = regexp.MustCompile(`^[^$\s/\\."\x00]{1,64}$`)
 var hostPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$`)
 
@@ -268,11 +270,9 @@ func (s *settings) open(ctx context.Context, w worker.Session, cfg gpp.Connectio
 		return nil, err
 	}
 	wait := time.Duration(max(1000, min(30000, s.Advanced.ServerSelectionTimeoutMs))) * time.Millisecond
-	opts := options.Client().ApplyURI(s.uri).SetAppName("GateRook").SetDialer(dialer{w}).
-		SetMaxPoolSize(uint64(max(1, min(10, s.Advanced.PoolSize)))).SetMinPoolSize(0).SetRetryWrites(false).SetRetryReads(false).
-		SetReadPreference(s.pref).SetServerSelectionTimeout(wait).SetConnectTimeout(wait)
-	if opts.Validate() != nil {
-		return nil, errConfig
+	opts, err := s.options(w, wait)
+	if err != nil {
+		return nil, err
 	}
 	if s.auto {
 		t, err := s.detect(ctx, w, opts.Hosts, wait)
@@ -290,6 +290,68 @@ func (s *settings) open(ctx context.Context, w worker.Session, cfg gpp.Connectio
 		return nil, errDial
 	}
 	return client, nil
+}
+
+// options builds the driver options of a connection, TLS and credentials
+// aside. ApplyURI resolves the SRV and TXT records of a mongodb+srv URI.
+func (s *settings) options(w worker.Session, wait time.Duration) (*options.ClientOptions, error) {
+	opts := options.Client().ApplyURI(s.uri).SetAppName("GateRook").SetDialer(dialer{w}).
+		SetMaxPoolSize(uint64(max(1, min(10, s.Advanced.PoolSize)))).SetMinPoolSize(0).SetRetryWrites(false).SetRetryReads(false).
+		SetReadPreference(s.pref).SetServerSelectionTimeout(wait).SetConnectTimeout(wait).
+		// Without this, the driver posts to every OCSP responder named by a
+		// server certificate that verifies, and a draft can supply the CA
+		// that signs it. Those requests bypass the dialer and its egress
+		// grant, and the driver reads their answers without a size limit.
+		// Stapled OCSP responses are still checked.
+		SetDisableOCSPEndpointCheck(true)
+	if err := opts.Validate(); err != nil {
+		// A DNS server that cannot be reached, times out or fails says
+		// nothing about the configuration. A name that does not exist does.
+		var dns *net.DNSError
+		if errors.As(err, &dns) && !dns.IsNotFound {
+			return nil, errResolve
+		}
+		return nil, errConfig
+	}
+	if err := limitSeeds(opts, strings.HasPrefix(s.uri, "mongodb+srv://")); err != nil {
+		return nil, err
+	}
+	return opts, nil
+}
+
+// maxSeeds caps the servers of one connection. The driver runs a monitor, an
+// RTT monitor and a pool for each seed, and an SRV record of thousands of
+// targets would hold all of those in a worker that other connections share.
+// A replica set has at most 50 members, and srvMaxHosts exists for larger
+// sharded clusters.
+const maxSeeds = 64
+
+var errSeeds = worker.PublicError("The MongoDB URI or its SRV record lists more than 64 servers, more than GRAI connects to.")
+
+// limitSeeds applies maxSeeds to the seed list that ApplyURI resolved. Only a
+// mongodb+srv cluster without a replica set name or a load balancer polls its
+// SRV record for new servers, so only there srvMaxHosts is set: it bounds what
+// polling adds, and the driver refuses it beside the other two. There the
+// seeds are also sampled down to the limit, as srvMaxHosts would have done in
+// the URI, since any mongos of a sharded cluster serves every request.
+func limitSeeds(opts *options.ClientOptions, srv bool) error {
+	balanced := opts.LoadBalanced != nil && *opts.LoadBalanced
+	if srv && opts.ReplicaSet == nil && !balanced {
+		limit := maxSeeds
+		if opts.SRVMaxHosts != nil && *opts.SRVMaxHosts > 0 {
+			limit = min(limit, *opts.SRVMaxHosts)
+		}
+		opts.SetSRVMaxHosts(limit)
+		if len(opts.Hosts) > limit {
+			hosts := slices.Clone(opts.Hosts)
+			rand.Shuffle(len(hosts), func(i, j int) { hosts[i], hosts[j] = hosts[j], hosts[i] })
+			opts.SetHosts(hosts[:limit])
+		}
+	}
+	if len(opts.Hosts) > maxSeeds {
+		return errSeeds
+	}
+	return nil
 }
 
 // Try TLS without credentials first. Only a closed socket followed by a

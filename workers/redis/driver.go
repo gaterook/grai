@@ -3,6 +3,7 @@ package redis
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
@@ -159,36 +160,27 @@ func execute(ctx context.Context, s worker.Session, p gpp.ExecuteParams) (gpp.To
 	defer ch.client.Close()
 	stop := context.AfterFunc(ctx, func() { ch.client.Close() })
 	defer stop()
-	cell := r.Advanced.MaxValueKB * 1024
-	if p.Limits.MaxCellChars > 0 {
-		cell = min(cell, p.Limits.MaxCellChars)
-	}
-	budget := int64(4 << 20)
-	if p.Limits.MaxResponseBytes > 0 {
-		budget = min(budget, p.Limits.MaxResponseBytes)
-	}
-	if r.tool == "redis_lpop" || r.tool == "redis_rpop" {
-		cell = min(cell, max(1, int(budget)/r.items/6-32))
-	}
+	cell := r.cell(p.Limits)
+	budget := responseBudget(p.Limits)
 	var out obj
 	switch {
 	case r.write:
-		out, e = r.change(ch, cell)
+		out, e = r.change(ch, cell, budget)
 	case p.Tool == "redis_get":
-		out, e = r.get(ch, s, cell)
+		out, e = r.get(ch, s, cell, budget)
 	case p.Tool == "redis_scan":
-		out, e = r.scan(ch, s)
+		out, e = r.scan(ch, s, cell)
 	case p.Tool == "redis_info":
-		out, e = r.info(ch, cell)
+		out, e = r.info(ch, cell, budget)
 	default:
-		out, e = r.inspect(ch)
+		out, e = r.inspect(ch, cell)
 	}
 	if e != nil {
 		return empty, e
 	}
-	b := raw(out)
-	if int64(len(b)) > budget && !r.write {
-		return empty, worker.PublicError("Redis response exceeds the configured byte limit.")
+	b, e := r.encode(out, budget)
+	if e != nil {
+		return empty, e
 	}
 	result := gpp.ToolResult{StructuredContent: b, Content: []gpp.Content{gpp.TextContent(string(b))}}
 	if flag(out["truncated"]) {
@@ -196,4 +188,31 @@ func execute(ctx context.Context, s worker.Session, p gpp.ExecuteParams) (gpp.To
 		result.TruncatedReason = "partial"
 	}
 	return result, nil
+}
+
+// encode returns a result in JSON within the response budget and within the
+// frame that carries it to the core, where it travels twice. Its size is
+// measured first, so a result over either is refused before json.Marshal
+// copies and escapes it; past the frame limit it would otherwise reach the
+// core as a generic error. It is measured only up to the budget, so a result
+// far over it is refused after reading about the budget's bytes of it. The
+// answer to a change is refused with an error that says the change may have
+// been applied, so that it is checked before it is asked for again.
+func (r request) encode(out obj, budget int64) ([]byte, error) {
+	large, unframed, odd := beyond(budget), frameTooLarge, mismatch
+	if r.write {
+		large, unframed, odd = answeredTooLarge, answeredTooLarge, unconfirmed
+	}
+	n := measureTo(out, budget)
+	if n.bytes > budget {
+		return nil, large
+	}
+	if n.framed() > frameRoom {
+		return nil, unframed
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return nil, odd
+	}
+	return b, nil
 }

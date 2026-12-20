@@ -3,6 +3,7 @@
 package main
 
 import (
+	"database/sql"
 	"strings"
 	"testing"
 	"time"
@@ -103,4 +104,11 @@ func TestSQLServerGPP(t *testing.T) {
 	mock = mockDB()
 	mock.ExpectQuery("SELECT COUNT").WillDelayFor(10 * time.Second).WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(1))
 	c.checkCancellation(t, "SELECT COUNT(*) FROM dbo.notes")
+}
+
+func TestSQLServerDriverRunsBehindTheGuard(t *testing.T) {
+	// go-mssqldb reads each reply in a goroutine of its own (see closeBroken).
+	checkGuarded(t, &sqlServerOpen, drainsResults, func(dial dialFunc) (*sql.DB, error) {
+		return query{kind: "sqlserver", database: "app"}.connect("127.0.0.1", 1433, "reader", "secret", time.Second, nil, dial)
+	})
 }

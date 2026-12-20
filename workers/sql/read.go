@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -59,6 +60,25 @@ func escapedLength(s string) int {
 	return n
 }
 
+// floatCell is the cell of a floating-point number. A number of a column that
+// holds 32 bits reads as the shortest decimal that is the same 32-bit number,
+// 0.1 rather than the 0.10000000149011612 that float64 would write, unless 32
+// bits cannot hold it. JSON has no infinity or NaN, so they read as the text
+// PostgreSQL writes.
+func floatCell(f float64, single bool) any {
+	switch {
+	case math.IsNaN(f):
+		return "NaN"
+	case math.IsInf(f, 1):
+		return "Infinity"
+	case math.IsInf(f, -1):
+		return "-Infinity"
+	case single && float64(float32(f)) == f:
+		f, _ = strconv.ParseFloat(strconv.FormatFloat(f, 'g', -1, 32), 64)
+	}
+	return f
+}
+
 func (q query) run(ctx context.Context, tx *sql.Tx, limits gpp.Limits) (gpp.ToolResult, error) {
 	var empty gpp.ToolResult
 	rows, err := tx.QueryContext(ctx, q.statement, q.values...)
@@ -71,6 +91,11 @@ func (q query) run(ctx context.Context, tx *sql.Tx, limits gpp.Limits) (gpp.Tool
 		return empty, err
 	}
 	if len(types) > 512 {
+		// A panic in a method that reports a column's type, which cannot
+		// return an error, leaves the rows' next call to report it.
+		if err := rows.Close(); errors.Is(err, errDriverFailed) {
+			return empty, err
+		}
 		return empty, errObject
 	}
 	table := &gpp.Table{Rows: []any{}}
@@ -131,6 +156,12 @@ func (q query) run(ctx context.Context, tx *sql.Tx, limits gpp.Limits) (gpp.Tool
 			return empty, err
 		}
 		for i, value := range values {
+			// A value that becomes text only here gets the cell limit and
+			// what the response may still take, so that it writes no more
+			// of its text than it needs to tell whether the cell fits.
+			if cell, ok := q.driverCell(types[i].DatabaseTypeName(), value, limits.MaxCellChars, left); ok {
+				value, values[i] = cell, cell
+			}
 			switch v := value.(type) {
 			case []byte:
 				if !utf8.Valid(v) || strings.EqualFold(types[i].DatabaseTypeName(), "BLOB") {
@@ -147,9 +178,11 @@ func (q query) run(ctx context.Context, tx *sql.Tx, limits gpp.Limits) (gpp.Tool
 				if v > 1<<53-1 || v < -(1<<53-1) {
 					values[i] = strconv.FormatInt(v, 10)
 				}
+			case float32:
+				values[i] = floatCell(float64(v), true)
 			case float64:
 				if math.IsInf(v, 0) || math.IsNaN(v) {
-					return empty, errObject
+					values[i] = floatCell(v, false)
 				}
 			case time.Time:
 				values[i] = v.Format(time.RFC3339Nano)

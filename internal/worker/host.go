@@ -34,7 +34,11 @@ func Serve(types string, drivers map[string]Driver) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	h.peer = gpp.NewPeer(os.Stdin, os.Stdout, h, gpp.PeerOptions{HostIDs: true, MaxIncoming: 16})
+	// The frames own standard output. A driver that prints, as go-ora does
+	// with each query's ID, writes to standard error instead.
+	frames := os.Stdout
+	os.Stdout = os.Stderr
+	h.peer = gpp.NewPeer(os.Stdin, frames, h, gpp.PeerOptions{HostIDs: true, MaxIncoming: 16})
 	<-h.peer.Start().Closed()
 }
 

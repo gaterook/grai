@@ -26,6 +26,92 @@ var oracleOpen = sql.OpenDB
 
 var oracleService = regexp.MustCompile(`^[[:alnum:]_.#$-]{1,128}$`)
 
+// oracleVector is go-ora's name for the type of a VECTOR column.
+const oracleVector = "TNSType(127)"
+
+// int8Text holds the text of each INT8 number, by the byte that holds it,
+// so that the numbers of an INT8 vector are measured and written without
+// formatting each one.
+var int8Text = func() (text [256]string) {
+	for b := range text {
+		text[b] = strconv.Itoa(int(int8(b)))
+	}
+	return text
+}()
+
+// driverCell returns the cell of a value of a type that only go-ora returns,
+// and false for any other value. go-ora returns a BFILE as the locator of a
+// file on the server, which reads as the BFILENAME call that names the file,
+// as Oracle's own tools show it; a CURSOR expression as its open result; and
+// a VECTOR as its numbers, those of an INT8 one as bytes.
+func (q query) driverCell(name string, value any, maxChars int, left int64) (any, bool) {
+	switch v := value.(type) {
+	case goora.BFile:
+		if !v.Valid {
+			return nil, true
+		}
+		quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+		return "BFILENAME(" + quote(v.GetDirName()) + ", " + quote(v.GetFileName()) + ")", true
+	case *goora.DataSet:
+		// Reading the cursor's rows would use the connection outside the
+		// guard.
+		return "[cursor: rows not shown]", true
+	case []float32:
+		return vectorText(len(v), maxChars, left, func(b []byte, i int) []byte { return strconv.AppendFloat(b, float64(v[i]), 'g', -1, 32) }), true
+	case []float64:
+		return vectorText(len(v), maxChars, left, func(b []byte, i int) []byte { return strconv.AppendFloat(b, v[i], 'g', -1, 64) }), true
+	case []byte:
+		if name == oracleVector {
+			return vectorText(len(v), maxChars, left, func(b []byte, i int) []byte { return append(b, int8Text[v[i]]...) }), true
+		}
+	}
+	return nil, false
+}
+
+// vectorText writes n numbers, each with number, as text such as [1.5,-2].
+// The text of an embedding, such as 3072 INT8 numbers or 1536 FLOAT32 ones,
+// is often longer than a cell may be, and the size check would cut the
+// result there, hiding that row and every row after it. So a text longer
+// than the cell limit, maxChars, reads as a placeholder that gives the
+// count, as a binary value reads as its size. Without a cell limit, a text
+// longer than what the response may still take, left, is cut by the size
+// check as any other cell is. A table of embeddings may hold thousands of
+// vectors longer than a cell, and a VECTOR up to 65535 numbers, so the text
+// is measured first, each number written into one small buffer, only until
+// it is longer than that limit, and then written once, into a buffer of its
+// length, unless it reads as the placeholder.
+func vectorText(n, maxChars int, left int64, number func([]byte, int) []byte) string {
+	limit := left
+	if maxChars > 0 {
+		limit = int64(maxChars)
+	}
+	// size is the length of the opening bracket and of the first count
+	// numbers with their commas; the closing bracket comes after them.
+	scratch := make([]byte, 0, 32)
+	size, count := int64(1), 0
+	for ; count < n && size <= limit; count++ {
+		if count > 0 {
+			size++
+		}
+		size += int64(len(number(scratch[:0], count)))
+	}
+	size++
+	if maxChars > 0 && size > int64(maxChars) {
+		return "[vector: " + strconv.Itoa(n) + " numbers]"
+	}
+	var text strings.Builder
+	text.Grow(int(size))
+	text.WriteByte('[')
+	for i := range count {
+		if i > 0 {
+			text.WriteByte(',')
+		}
+		text.Write(number(scratch[:0], i))
+	}
+	text.WriteByte(']')
+	return text.String()
+}
+
 func (q query) connect(ip string, port int, user, pw string, timeout time.Duration, encryption *tls.Config, dial dialFunc) (*sql.DB, error) {
 	if q.kind != "oracle" || !oracleService.MatchString(q.database) {
 		return nil, errConfig
@@ -41,7 +127,7 @@ func (q query) connect(ip string, port int, user, pw string, timeout time.Durati
 	if encryption != nil {
 		connector.WithTLSConfig(encryption)
 	}
-	return oracleOpen(connector), nil
+	return oracleOpen(guard(connector)), nil
 }
 
 func (q query) probe(ctx context.Context, db *sql.DB, discover bool, result *gpp.TestResult) error {
@@ -51,13 +137,14 @@ func (q query) probe(ctx context.Context, db *sql.DB, discover bool, result *gpp
 	return q.enterpriseProbe(ctx, db, result, "SELECT NVL((SELECT VERSION FROM PRODUCT_COMPONENT_VERSION WHERE ROWNUM=1),'Oracle'), SYS_CONTEXT('USERENV','SESSION_USER') FROM DUAL", "SELECT COUNT(*) FROM SESSION_PRIVS WHERE PRIVILEGE IN ('CREATE TABLE','UPDATE ANY TABLE','INSERT ANY TABLE','DELETE ANY TABLE')")
 }
 
-func (w *worker) runNative(ctx context.Context, p gpp.ExecuteParams, q query, conn *sql.Conn, cancel context.CancelFunc) (gpp.ToolResult, error) {
+func (w *worker) runNative(ctx context.Context, p gpp.ExecuteParams, q query, conn *sql.Conn, cancel context.CancelFunc) (_ gpp.ToolResult, err error) {
 	var empty gpp.ToolResult
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return empty, err
 	}
 	defer tx.Rollback()
+	defer markInTime(ctx, &err)
 	mode := "SET TRANSACTION READ ONLY"
 	if q.tool == "sql_execute" || q.tool == "sql_explain" {
 		mode = "SET TRANSACTION READ WRITE"

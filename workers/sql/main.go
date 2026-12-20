@@ -36,7 +36,11 @@ type worker struct {
 func main() {
 	shared.LimitMemory()
 	w := &worker{}
-	w.peer = gpp.NewPeer(os.Stdin, os.Stdout, w, gpp.PeerOptions{HostIDs: true, MaxIncoming: 16})
+	// The frames own standard output. A driver that prints, as go-ora does
+	// with each query's ID, writes to standard error instead.
+	frames := os.Stdout
+	os.Stdout = os.Stderr
+	w.peer = gpp.NewPeer(os.Stdin, frames, w, gpp.PeerOptions{HostIDs: true, MaxIncoming: 16})
 	<-w.peer.Start().Closed()
 }
 
@@ -184,6 +188,10 @@ func (w *worker) HandleRequest(ctx context.Context, method string, raw json.RawM
 	}
 }
 
+// failedMessage is what publicError says of an error without a message of
+// its own.
+const failedMessage = "SQL operation failed. Check the connection, permissions and query."
+
 func publicError(err error) string {
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
@@ -199,12 +207,12 @@ func publicError(err error) string {
 	case errors.Is(err, errObject):
 		return errObject.Error()
 	default:
-		for _, safe := range []error{errStatement, errConfig, errKeyRetrieval, errPolicy, errApproval, errScope, errBatch, errRehearse, errTooLarge, errLongSetting, errTypedValue, jsonbudget.ErrTooLarge, jsonbudget.ErrTooDeep} {
+		for _, safe := range []error{errStatement, errConfig, errKeyRetrieval, errPolicy, errApproval, errScope, errBatch, errPartialBatch, errRehearse, errTooLarge, errLongSetting, errTypedValue, errServerLimit, errDriverFailed, errCommitUnknown, jsonbudget.ErrTooLarge, jsonbudget.ErrTooDeep} {
 			if errors.Is(err, safe) {
 				return safe.Error()
 			}
 		}
-		return "SQL operation failed. Check the connection, permissions and query."
+		return failedMessage
 	}
 }
 

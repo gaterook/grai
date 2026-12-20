@@ -17,6 +17,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gaterook/grai/internal/gpp"
@@ -28,6 +30,20 @@ var (
 	errCredentials = errors.New("The SQL worker could not obtain a scoped database login.")
 	errDestination = errors.New("Database destination or TLS settings are outside the SQL worker's network grant.")
 	errTooLarge    = errors.New("The database sent a row or reply larger than GRAI reads. Select fewer or smaller columns.")
+	// errServerLimit reports a reply that no real server sends, such as a
+	// list a driver would decode into far more memory than it reads.
+	errServerLimit = errors.New("The database sent a reply outside its protocol's limits, so GRAI stopped reading it.")
+	// errDriverFailed reports a panic in a database driver, which the guard
+	// turns into this error.
+	errDriverFailed = errors.New("The database driver failed unexpectedly, so GRAI closed the connection.")
+	// errCommitUnknown reports a COMMIT whose outcome the worker never
+	// learned: the connection ended, or the call was stopped, before the
+	// database answered it, or the answer says that the connection to the
+	// database was lost, that the database cannot tell either, or, as
+	// CockroachDB's XXA00 does, that the transaction committed but a schema
+	// change in it then failed. A server that has received COMMIT usually
+	// finishes it, so the change may have been applied.
+	errCommitUnknown = errors.New("The database did not confirm that the commit completed, so GRAI cannot tell whether the change was applied. Check the data before you retry.")
 	// errAnswer reports a value that no database sends for the worker's own
 	// probe or catalog queries, such as a NULL login or a count that is not a
 	// number. publicError shows the generic failure for it.
@@ -53,6 +69,62 @@ const (
 // worker reads. The MySQL driver replaces the budget's error with its own.
 func oversized(err error, budget *shared.ReadBudget) bool {
 	return err != nil && (budget.Exceeded() || tooLarge(err))
+}
+
+// refusal is the error a call reports. A COMMIT with an unknown outcome, and
+// a CockroachDB batch that may have been applied in part, are reported as
+// such whatever else failed with them, as the change may have been applied.
+// A server outside the limits is named as such. A failure that
+// maybeTimeout says the call's end may have caused, once the call's context
+// has ended, is reported as the timeout or cancellation. Any other error is
+// reported as it is.
+func refusal(ctx context.Context, err error, budget *shared.ReadBudget) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, errCommitUnknown):
+		return errCommitUnknown
+	case errors.Is(err, errPartialBatch):
+		return errPartialBatch
+	case serverLimit(err):
+		return errServerLimit
+	case oversized(err, budget):
+		return errTooLarge
+	case ctx.Err() != nil && maybeTimeout(err):
+		return ctx.Err()
+	}
+	if own, ok := err.(notTimeout); ok {
+		return own.error
+	}
+	return err
+}
+
+// maybeTimeout reports whether err may be a call's timeout or cancellation
+// in disguise: a failure without a message of its own, such as the broken
+// connection a driver reports once its socket is closed. A notTimeout error
+// is known not to be one. Nor is errAnswer, the worker's verdict on an
+// answer it has read.
+func maybeTimeout(err error) bool {
+	var own notTimeout
+	return publicError(err) == failedMessage && !errors.Is(err, errAnswer) && !errors.As(err, &own)
+}
+
+// notTimeout is an error that the call's timeout or cancellation did not
+// cause: a statement or probe step returned it while the call's context was
+// still live, or the database answered COMMIT with it. So it keeps its own
+// message, however long the cleanup after it took.
+type notTimeout struct{ error }
+
+func (e notTimeout) Unwrap() error { return e.error }
+
+// markInTime marks *err as notTimeout if ctx is still live and refusal could
+// take it for the timeout. Defer it right after a transaction's deferred
+// Rollback, so that it runs first: MySQL's driver sends ROLLBACK without the
+// context, and a server may take past the deadline to undo a large change.
+func markInTime(ctx context.Context, err *error) {
+	if *err != nil && ctx.Err() == nil && maybeTimeout(*err) {
+		*err = notTimeout{*err}
+	}
 }
 
 // Resolve links for every open, including aliases of the core's own database.
@@ -146,7 +218,11 @@ func (q query) sqlite(home string) (*sql.DB, error) {
 		}
 	}
 	u.RawQuery = opts.Encode()
-	return sql.Open("sqlite", u.String())
+	connector, err := sqliteConnector(u.String())
+	if err != nil {
+		return nil, err
+	}
+	return sql.OpenDB(guard(connector)), nil
 }
 
 func (w *worker) login(ctx context.Context, p gpp.ExecuteParams, username string) (string, string, error) {
@@ -247,6 +323,9 @@ func (w *worker) open(ctx context.Context, p gpp.ExecuteParams, q query) (*sql.D
 		return nil, err
 	}
 	addr := net.JoinHostPort(ip, strconv.Itoa(port))
+	// Drivers dial with contexts of their own: pgx ends its dial context once
+	// connected. A connection's lifetime follows the call's context.
+	call := ctx
 	dial := func(ctx context.Context, network, target string) (net.Conn, error) {
 		if network != "tcp" || target != addr {
 			return nil, errDestination
@@ -262,7 +341,9 @@ func (w *worker) open(ctx context.Context, p gpp.ExecuteParams, q query) (*sql.D
 			return nil, err
 		}
 		// Count the database's bytes before the driver's own TLS layer.
-		return q.budget.Conn(conn), nil
+		conn = closeAfter(call, q.budget.Conn(conn))
+		trackSocket(ctx, conn)
+		return conn, nil
 	}
 	return q.connect(ip, port, user, pw, timeout, encryption, dial)
 }
@@ -273,24 +354,104 @@ func (d dialFunc) DialContext(ctx context.Context, network, address string) (net
 	return d(ctx, network, address)
 }
 
+// lingerGrace is how long a connection may outlive the call that dialed it.
+// A call closes its connections before its context ends, and pgx sends its
+// cancel request and goodbye, and waits for the server to hang up, within
+// 15 s of a call that timed out. A driver that ignores the context, or waits
+// for the server in Close, would otherwise keep the call, and its request
+// slot, for as long as the server likes. Once the grace has passed, the
+// worker closes the connection's socket. The driver's call then fails, and
+// the call reports the timeout or cancellation that ended it, unless an
+// error the database reported while the call was live came first: that
+// error keeps its message (see markInTime). A ROLLBACK still running is cut,
+// and the server rolls the transaction back when the connection closes. A
+// COMMIT in flight has commitGrace instead.
+var lingerGrace = 20 * time.Second
+
+// commitGrace is how long past the end of its call a connection may stay
+// open while it commits an approved change. go-sql-driver/mysql sends COMMIT
+// without the call's context, and a server may take long to commit, for
+// example while it waits for a semi-synchronous replica or a backup's lock.
+// A server that has received COMMIT usually finishes it after the client has
+// gone, so if the worker closes the connection first, the call reports
+// errCommitUnknown. Only an approved change commits, so neither a connection
+// test nor a query can keep a request slot this long.
+var commitGrace = 2 * time.Minute
+
+// commitMark tells closeAfter that a call's transaction is committing.
+type commitMark struct{ on atomic.Bool }
+
+type commitKey struct{}
+
+// closeAfter closes c once call has ended and lingerGrace has passed, or
+// commitGrace if the call's COMMIT is in flight then, unless c is closed
+// first. A connection dialed once call has ended, such as the one that
+// carries pgx's cancel request, is left alone.
+func closeAfter(call context.Context, c net.Conn) net.Conn {
+	if call.Err() != nil {
+		return c
+	}
+	grace, longer := lingerGrace, commitGrace
+	mark, _ := call.Value(commitKey{}).(*commitMark)
+	l := &lingering{Conn: c, closed: make(chan struct{})}
+	l.stop = context.AfterFunc(call, func() {
+		t := time.NewTimer(grace)
+		defer t.Stop()
+		select {
+		case <-l.closed:
+			return
+		case <-t.C:
+		}
+		if mark != nil && mark.on.Load() {
+			t.Reset(longer - grace)
+			select {
+			case <-l.closed:
+				return
+			case <-t.C:
+			}
+		}
+		c.Close()
+	})
+	return l
+}
+
+type lingering struct {
+	net.Conn
+	stop   func() bool
+	once   sync.Once
+	closed chan struct{}
+}
+
+// Close disarms the force close only once the connection has closed, so that
+// a close that blocks cannot cancel it.
+func (l *lingering) Close() error {
+	err := l.Conn.Close()
+	l.once.Do(func() {
+		l.stop()
+		close(l.closed)
+	})
+	return err
+}
+
 func (w *worker) perform(parent context.Context, p gpp.ExecuteParams, q query) (_ gpp.ToolResult, err error) {
 	var empty gpp.ToolResult
 	// One budget for every connection of the call: database/sql may dial
 	// again after a failed read, and that dial must not start afresh.
 	q.budget = shared.NewReadBudget(maxServerRead)
-	defer func() {
-		if oversized(err, q.budget) {
-			err = errTooLarge
-		}
-	}()
 	ms := int64(30000)
 	for _, timeout := range []int64{p.TimeoutMs, p.Limits.StatementTimeoutMs, p.Limits.ToolTimeoutMs, int64(q.cfg.Advanced.StatementTimeoutMs)} {
 		if timeout > 0 {
 			ms = min(ms, timeout)
 		}
 	}
-	ctx, cancel := context.WithTimeout(parent, time.Duration(ms)*time.Millisecond)
+	// The mark lets the call's connections outlast it while they commit.
+	ctx, cancel := context.WithTimeout(context.WithValue(parent, commitKey{}, &commitMark{}), time.Duration(ms)*time.Millisecond)
 	defer cancel()
+	// Deferred after cancel, so it runs before cancel ends ctx, but after
+	// runNative's deferred Rollback and the deferred conn.Close and db.Close
+	// below, which may run past the deadline. runNative marks an error that
+	// arrived in time before that cleanup starts.
+	defer func() { err = refusal(ctx, err, q.budget) }()
 	if q.tool == "sql_execute" && !p.Approved {
 		return empty, errApproval
 	}

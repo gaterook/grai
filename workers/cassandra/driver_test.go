@@ -10,6 +10,7 @@ import (
 	"math"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -115,8 +116,23 @@ func TestCursor(t *testing.T) {
 	c.w.Open = func(_ context.Context, purpose, id string) (json.RawMessage, error) { return saved, nil }
 	a := action{args: object{}, text: "SELECT * FROM demo.test"}
 	pos, _ := c.openCursor(a)
-	res, err := c.tableResult(a, page{rows: [][]any{{"a"}, {strings.Repeat("b", 6000)}}}, pos, 10)
-	if err != nil || res.Table.NextCursor != "cs1.sealed" || !res.Truncated {
+	var p page
+	text := []gocql.ColumnInfo{{Name: "v", TypeInfo: gocql.NewNativeType(4, gocql.TypeText, "")}}
+	if !p.add([]any{"a"}, text, c.budget()) || p.add([]any{strings.Repeat("b", 6000)}, text, c.budget()) || !p.full {
+		t.Fatalf("%+v", p)
+	}
+	// The first row is kept whatever its size: whole if it fits the budget, of
+	// at least 4,096 bytes, and otherwise cut as a later row would stop.
+	var first page
+	if !first.add([]any{strings.Repeat("b", 4000)}, text, c.budget()) || first.full || first.rows[0][0] != strings.Repeat("b", 4000) {
+		t.Fatalf("%+v", first)
+	}
+	first = page{}
+	if !first.add([]any{strings.Repeat("b", 6000)}, text, c.budget()) || !first.full || first.rows[0][0] != "…‹1 more cell›" {
+		t.Fatalf("%+v", first)
+	}
+	res, err := c.tableResult(a, p, &cursor{Hash: pos.Hash, Skip: 1})
+	if err != nil || res.Table.NextCursor != "cs1.sealed" || !res.Truncated || len(res.Table.Rows) != 1 {
 		t.Fatal(res, err)
 	}
 	a.args["cursor"] = res.Table.NextCursor
@@ -130,7 +146,21 @@ func TestCursor(t *testing.T) {
 }
 
 // Protocol v4 fixture, using the real driver's client-side PREPARE and EXECUTE.
-type frame struct{ bytes.Buffer }
+// A frame is the body of a response; warned marks one that starts with
+// warnings, which its header must announce.
+type frame struct {
+	bytes.Buffer
+	warned bool
+}
+
+// warn writes the warnings of a response, which come before the rest of it.
+func (b *frame) warn(warnings ...string) {
+	b.s(len(warnings))
+	for _, w := range warnings {
+		b.text(w)
+	}
+	b.warned = true
+}
 
 func (b *frame) i(n int)       { binary.Write(&b.Buffer, binary.BigEndian, int32(n)) }
 func (b *frame) s(n int)       { binary.Write(&b.Buffer, binary.BigEndian, uint16(n)) }
@@ -161,9 +191,62 @@ func (b *frame) rows(row map[string]string) {
 	}
 }
 
+// replies keeps reply buffers across connections: pages of large rows take
+// megabytes, and every call opens new connections.
+var replies = sync.Pool{New: func() any { return new(frame) }}
+
 type fixture struct {
 	writes atomic.Int32
+	// traced counts the statements sent with tracing on, and trace, when
+	// set, is the id of the trace that the answer to each of them carries.
+	traced atomic.Int32
+	trace  []byte
 	user   string
+	// answer, when set, may answer a QUERY or EXECUTE in place of the
+	// canned replies below.
+	answer func(r asked, reply *frame) bool
+}
+
+// asked is what a QUERY or EXECUTE asks for: the statement, which the fixture
+// also uses as the prepared ID, and the page.
+type asked struct {
+	q     string
+	size  int
+	state []byte
+}
+
+func parseAsked(op byte, data []byte) asked {
+	var r asked
+	if op == 10 {
+		n := int(binary.BigEndian.Uint16(data))
+		r.q, data = string(data[2:2+n]), data[2+n:]
+	} else {
+		n := int(binary.BigEndian.Uint32(data))
+		r.q, data = string(data[4:4+n]), data[4+n:]
+	}
+	flags := data[2]
+	data = data[3:]
+	if flags&0x01 != 0 {
+		count := int(binary.BigEndian.Uint16(data))
+		data = data[2:]
+		for range count {
+			if flags&0x40 != 0 {
+				data = data[2+int(binary.BigEndian.Uint16(data)):]
+			}
+			n := int(int32(binary.BigEndian.Uint32(data)))
+			data = data[4+max(n, 0):]
+		}
+	}
+	if flags&0x04 != 0 {
+		r.size = int(int32(binary.BigEndian.Uint32(data)))
+		data = data[4:]
+	}
+	if flags&0x08 != 0 {
+		if n := int(int32(binary.BigEndian.Uint32(data))); n > 0 {
+			r.state = bytes.Clone(data[4 : 4+n])
+		}
+	}
+	return r
 }
 
 func (f *fixture) dial(_ context.Context, addr string) (net.Conn, error) {
@@ -176,7 +259,9 @@ func (f *fixture) dial(_ context.Context, addr string) (net.Conn, error) {
 }
 func (f *fixture) serve(conn net.Conn) {
 	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	conn.SetDeadline(time.Now().Add(60 * time.Second))
+	reply := replies.Get().(*frame)
+	defer replies.Put(reply)
 	for {
 		var header [9]byte
 		if _, err := io.ReadFull(conn, header[:]); err != nil {
@@ -186,8 +271,13 @@ func (f *fixture) serve(conn net.Conn) {
 		if _, err := io.ReadFull(conn, data); err != nil {
 			return
 		}
-		var reply frame
+		reply.Reset()
+		reply.warned = false
 		op := header[4]
+		traced := (op == 7 || op == 10) && header[1]&0x02 != 0
+		if traced {
+			f.traced.Add(1)
+		}
 		header[0] = 0x84
 		header[1] = 0
 		header[4] = 8
@@ -220,14 +310,15 @@ func (f *fixture) serve(conn net.Conn) {
 				reply.i(4)
 				reply.text(q)
 				reply.i(0)
-				n := strings.Count(q, "?")
-				reply.i(n)
+				types := params(q)
+				reply.i(len(types))
 				reply.i(0)
-				for range n {
-					reply.column("name", 13)
+				for _, typ := range types {
+					reply.column("name", typ)
 				}
 				reply.i(0)
 				reply.i(0)
+			} else if f.answer != nil && f.answer(parseAsked(op, data), reply) {
 			} else {
 				switch {
 				case strings.HasPrefix(q, "USE "):
@@ -260,11 +351,44 @@ func (f *fixture) serve(conn net.Conn) {
 		default:
 			return
 		}
-		binary.BigEndian.PutUint32(header[5:], uint32(reply.Len()))
-		if _, err := conn.Write(append(header[:], reply.Bytes()...)); err != nil {
+		if reply.warned {
+			header[1] = 0x08
+		}
+		// The id of a trace comes first in the body, before the warnings.
+		var trace []byte
+		if traced && f.trace != nil {
+			header[1] |= 0x02
+			trace = f.trace
+		}
+		binary.BigEndian.PutUint32(header[5:], uint32(len(trace)+reply.Len()))
+		if _, err := conn.Write(append(header[:], trace...)); err != nil {
+			return
+		}
+		if reply.Len() == 0 {
+			continue
+		}
+		if _, err := conn.Write(reply.Bytes()); err != nil {
 			return
 		}
 	}
+}
+
+// params returns the types of the bind markers of q, as Cassandra prepares
+// them: the uuid of a trace's session and the int of a LIMIT, which the
+// worker binds to read a trace, and text for the others.
+func params(q string) []int {
+	var types []int
+	for _, before := range strings.Split(q, "?")[:strings.Count(q, "?")] {
+		switch {
+		case strings.HasSuffix(before, "session_id = "):
+			types = append(types, 0x0c)
+		case strings.HasSuffix(before, "LIMIT "):
+			types = append(types, 9)
+		default:
+			types = append(types, 13)
+		}
+	}
+	return types
 }
 func TestNativeDriver(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)

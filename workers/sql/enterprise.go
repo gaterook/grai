@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"github.com/antlr4-go/antlr/v4"
 	"github.com/gaterook/grai/internal/gpp"
 	"strings"
@@ -23,6 +24,12 @@ func (e *parseErrors) SyntaxError(antlr.Recognizer, any, int, int, string, antlr
 // Oracle drivers have no message limit of their own: the read budget covers
 // them.
 func tooLarge(error) bool { return false }
+
+// serverLimit reports a reply refused as outside the protocol's limits.
+func serverLimit(error) bool { return false }
+
+// sqliteConnector: these builds have no SQLite driver and no SQLite type.
+func sqliteConnector(string) (driver.Connector, error) { return nil, errConfig }
 
 func boundedTokens(sql string, tokens *antlr.CommonTokenStream) bool {
 	if len(sql) > 150000 || strings.ContainsRune(sql, 0) {

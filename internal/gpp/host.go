@@ -2,6 +2,7 @@ package gpp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -1122,12 +1123,42 @@ func verifyToolList(reported []ToolDefinition, declared map[string]string, hash 
 	return nil
 }
 
+// maxStderrLine bounds the lines of a host's standard error that reach
+// OnStderrLine: a line of this many bytes or more reaches it as its first
+// maxStderrLine bytes followed by stderrCutMark.
+const maxStderrLine = 64 << 10
+
+const stderrCutMark = " [cut]"
+
+// pumpStderr reads a host's standard error until it ends. It never stops
+// earlier: the host writes to a pipe, and once nobody reads the pipe, the
+// host's next write blocks, and with it the call that wrote, such as a driver
+// logging what a server sent. A line of any length is read to its end.
 func pumpStderr(specID string, r io.Reader, cb func(specID, line string)) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 4096), 64*1024)
-	for sc.Scan() {
-		if cb != nil {
-			cb(specID, sc.Text())
+	if cb == nil {
+		_, _ = io.Copy(io.Discard, r)
+		return
+	}
+	br := bufio.NewReaderSize(r, maxStderrLine)
+	cut := false
+	for {
+		line, err := br.ReadSlice('\n')
+		switch {
+		case errors.Is(err, bufio.ErrBufferFull):
+			if !cut {
+				cb(specID, string(line)+stderrCutMark)
+				cut = true
+			}
+			continue
+		case cut:
+			// The end of a line that was passed on cut.
+			cut = false
+		case len(line) > 0:
+			line = bytes.TrimSuffix(line, []byte{'\n'})
+			cb(specID, string(bytes.TrimSuffix(line, []byte{'\r'})))
+		}
+		if err != nil {
+			return
 		}
 	}
 }

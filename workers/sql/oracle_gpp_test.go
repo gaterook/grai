@@ -3,6 +3,7 @@
 package main
 
 import (
+	"database/sql"
 	"regexp"
 	"strings"
 	"testing"
@@ -83,4 +84,10 @@ func TestOracleGPP(t *testing.T) {
 	mock = begin(false)
 	mock.ExpectQuery("SELECT COUNT").WillDelayFor(10 * time.Second).WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(1))
 	c.checkCancellation(t, "SELECT COUNT(*) FROM notes")
+}
+
+func TestOracleDriverRunsBehindTheGuard(t *testing.T) {
+	checkGuarded(t, &oracleOpen, 0, func(dial dialFunc) (*sql.DB, error) {
+		return query{kind: "oracle", database: "FREEPDB1"}.connect("127.0.0.1", 1521, "reader", "secret", time.Second, nil, dial)
+	})
 }

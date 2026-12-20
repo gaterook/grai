@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
 )
 
@@ -20,6 +21,27 @@ func TestEscapedLengthMatchesEncodingJSON(t *testing.T) {
 		}
 		if got := escapedLength(s); got != len(raw)-2 {
 			t.Errorf("%q: want %d, got %d", s, len(raw)-2, got)
+		}
+	}
+}
+
+func TestFloatCell(t *testing.T) {
+	for _, tc := range []struct {
+		f      float64
+		single bool
+		want   any
+	}{
+		{float64(float32(0.1)), true, 0.1},
+		{float64(float32(0.1)), false, float64(float32(0.1))},
+		{float64(float32(-1e-45)), true, -1e-45},
+		// 32 bits cannot hold this number: it keeps every digit.
+		{0.123456789012, true, 0.123456789012},
+		{math.Inf(1), true, "Infinity"},
+		{math.Inf(-1), false, "-Infinity"},
+		{math.NaN(), true, "NaN"},
+	} {
+		if got := floatCell(tc.f, tc.single); got != tc.want {
+			t.Errorf("floatCell(%v, %v) = %#v, want %#v", tc.f, tc.single, got, tc.want)
 		}
 	}
 }

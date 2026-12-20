@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/workers/internal/jsonbudget"
 	"slices"
@@ -105,14 +106,26 @@ func (q query) remoteObjects(ctx context.Context, tx *sql.Tx, limits gpp.Limits,
 			}
 			obj["kind"] = kind
 			if describe {
+				// A login may see an object without the right to read its
+				// definition, and the object is listed without it. A driver
+				// failure closed the connection, so the call fails rather
+				// than report a success without this definition and the
+				// ones after it.
 				if q.kind == "mysql" {
-					if definition, err := q.mysqlDefinition(ctx, tx, kind, sch, name); err == nil && definition != "" {
+					definition, err := q.mysqlDefinition(ctx, tx, kind, sch, name)
+					if errors.Is(err, errDriverFailed) {
+						return empty, err
+					}
+					if err == nil && definition != "" {
 						obj["definition"] = definition
 					}
 				}
 				if q.kind == "oracle" {
 					var value any
 					err := tx.QueryRowContext(ctx, "SELECT DBMS_METADATA.GET_DDL(:1,:2,:3) FROM DUAL", strings.ToUpper(kind), name, sch).Scan(&value)
+					if errors.Is(err, errDriverFailed) {
+						return empty, err
+					}
 					if ddl, ok := asText(value); err == nil && ok {
 						obj["definition"] = ddl
 					} else {
@@ -362,6 +375,11 @@ func (q query) mysqlDefinition(ctx context.Context, tx *sql.Tx, kind, schema, na
 		return "", err
 	}
 	if !rows.Next() {
+		// A panic in Columns, which cannot return an error, leaves Next to
+		// report it.
+		if err := rows.Err(); err != nil {
+			return "", err
+		}
 		return "", errObject
 	}
 	values := make([]sql.NullString, len(names))

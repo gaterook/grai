@@ -59,7 +59,12 @@ func TestMainLimitsMemory(t *testing.T) {
 
 func rpc(t *testing.T, home string, handler gpp.PeerHandler) *gpp.JsonRpcPeer {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	// The deadline kills a worker process that never exits, and with it any
+	// call that never answers, so that the test fails rather than the whole
+	// run. It bounds the process's whole life, which spans the test: a test
+	// that runs two worker processes takes about 18 s under the race
+	// detector, and load on a shared machine has stretched that past 20 s.
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSQLChild$")
 	cmd.Env = append(os.Environ(), "GRAI_SQL_TEST_CHILD=1")
 	cmd.Stderr = os.Stderr

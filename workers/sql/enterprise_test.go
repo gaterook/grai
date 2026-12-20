@@ -58,6 +58,23 @@ func databaseFixture(t *testing.T, open *func(driver.Connector) *sql.DB) func() 
 	}
 }
 
+// checkGuarded checks that the database connect opens runs its driver behind
+// the guard, with options.
+func checkGuarded(t *testing.T, open *func(driver.Connector) *sql.DB, options guardOption, connect func(dialFunc) (*sql.DB, error)) {
+	t.Helper()
+	before := *open
+	t.Cleanup(func() { *open = before })
+	var connector driver.Connector
+	*open = func(c driver.Connector) *sql.DB {
+		connector = c
+		return before(c)
+	}
+	dialsBehindGuard(t, options, connect)
+	if _, ok := connector.(*guardedConnector); !ok {
+		t.Fatalf("the driver's connector is %T, not the guard", connector)
+	}
+}
+
 func TestEnterpriseRefusalsComeFromTheReadBudget(t *testing.T) {
 	// The SQL Server and Oracle drivers have no message limit of their own,
 	// so a driver error reads as too large only once the budget ran out.

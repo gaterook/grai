@@ -11,6 +11,12 @@ var errApproval = errors.New("The exact SQL operation requires approval.")
 var errPolicy = errors.New("SQL operation is outside the connection policy.")
 var errBatch = errors.New("Cannot verify transactional tables and triggers for this batch or rehearsal.")
 var errRehearse = errors.New("Only SQLite supports transactional rehearsals.")
+
+// errPartialBatch reports an approved CockroachDB batch that failed once
+// CockroachDB, which commits the open transaction before each schema change,
+// may have committed some or all of it (see mayHaveCommitted).
+var errPartialBatch = errors.New("CockroachDB may have committed some or all of this batch before the call failed, as it commits before each schema change. Check the data before you retry.")
+
 var errScope = errors.New("No matching active SQL read for this client and database.")
 var objectKinds = []string{"view", "materialized_view", "function", "procedure", "trigger", "sequence", "type"}
 

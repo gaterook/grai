@@ -401,21 +401,46 @@ func (t *stdioTransport) removePending(id int64) chan stdioOutcome {
 	return ch
 }
 
+const (
+	// keptStderrLines lines of a server's standard error are kept, the last
+	// ones, each cut to keptStderrBytes bytes.
+	keptStderrLines = 32
+	keptStderrBytes = 512
+)
+
+// drainStderr reads the server's standard error until it ends and keeps its
+// last lines. It never stops earlier: once nobody reads the pipe, the server's
+// next write blocks, and with it the server. A line of any length is read to
+// its end; only its start is kept.
 func (t *stdioTransport) drainStderr(r io.Reader) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 4096), 32*1024)
-	for sc.Scan() {
-		line := sc.Text()
-		if len(line) > 512 {
-			line = line[:512]
+	// A line longer than the buffer is longer than its kept start and line
+	// break together, so it is kept as the start of what the buffer holds.
+	br := bufio.NewReaderSize(r, 4096)
+	for {
+		line, err := br.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			t.keepStderrLine(line)
+			for errors.Is(err, bufio.ErrBufferFull) {
+				_, err = br.ReadSlice('\n')
+			}
+		} else if len(line) > 0 {
+			line = bytes.TrimSuffix(line, []byte{'\n'})
+			t.keepStderrLine(bytes.TrimSuffix(line, []byte{'\r'}))
 		}
-		t.stderrMu.Lock()
-		if len(t.stderrLines) >= 32 {
-			t.stderrLines = t.stderrLines[1:]
+		if err != nil {
+			return
 		}
-		t.stderrLines = append(t.stderrLines, line)
-		t.stderrMu.Unlock()
 	}
+}
+
+func (t *stdioTransport) keepStderrLine(line []byte) {
+	kept := string(line[:min(len(line), keptStderrBytes)])
+	t.stderrMu.Lock()
+	defer t.stderrMu.Unlock()
+	if len(t.stderrLines) >= keptStderrLines {
+		t.stderrLines = t.stderrLines[1:]
+	}
+	t.stderrLines = append(t.stderrLines, kept)
 }
 
 func (t *stdioTransport) finish(cause error) {

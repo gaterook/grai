@@ -26,6 +26,11 @@ type server struct {
 	mu                 sync.Mutex
 	writes             []bson.D
 	refuse, disconnect bool
+	// raw holds whole reply documents by lowercase command name, for replies
+	// a bson.D cannot express or that must not be built by recursion.
+	raw map[string][]byte
+	// setName makes hello describe a replica set primary of that name.
+	setName string
 }
 
 func (s *server) session() worker.Session {
@@ -73,14 +78,23 @@ func (s *server) serve(conn net.Conn) {
 			s.t.Error(e)
 			return
 		}
-		reply := s.reply(cmd)
-		if reply == nil {
-			return
+		name := strings.ToLower(cmd[0].Key)
+		data, ok := s.raw[name]
+		if (name == "hello" || name == "ismaster") && get(cmd, "helloOk") != nil {
+			// The driver's handshakes and heartbeats send helloOk. Only
+			// GRAI's own commands get a raw hello.
+			ok = false
 		}
-		data, e := bson.Marshal(add(reply, "ok", 1.0))
-		if e != nil {
-			s.t.Error(e)
-			return
+		if !ok {
+			reply := s.reply(cmd)
+			if reply == nil {
+				return
+			}
+			var e error
+			if data, e = bson.Marshal(add(reply, "ok", 1.0)); e != nil {
+				s.t.Error(e)
+				return
+			}
 		}
 		head := make([]byte, 21)
 		if op == 2004 {
@@ -106,7 +120,11 @@ func (s *server) reply(cmd bson.D) bson.D {
 	}
 	switch strings.ToLower(cmd[0].Key) {
 	case "ismaster", "hello":
-		return add(add(add(add(add(add(d("ismaster", true), "isWritablePrimary", true), "helloOk", true), "maxWireVersion", 21), "maxBsonObjectSize", 16777216), "maxWriteBatchSize", 100000), "maxMessageSizeBytes", 48000000)
+		hello := add(add(add(add(add(add(d("ismaster", true), "isWritablePrimary", true), "helloOk", true), "maxWireVersion", 21), "maxBsonObjectSize", 16777216), "maxWriteBatchSize", 100000), "maxMessageSizeBytes", 48000000)
+		if s.setName != "" {
+			hello = add(add(hello, "setName", s.setName), "hosts", bson.A{"db.test:27017"})
+		}
+		return hello
 	case "listcollections":
 		return cursor(add(add(d("name", "items"), "type", "collection"), "info", d("uuid", bson.Binary{Subtype: 4, Data: bytes.Repeat([]byte{3}, 16)})), add(d("name", "private"), "type", "collection"))
 	case "listindexes":

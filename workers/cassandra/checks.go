@@ -3,6 +3,7 @@ package cassandra
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -119,6 +120,11 @@ func testConnection(ctx context.Context, w worker.Session, p gpp.TestParams) gpp
 	}
 	defer c.session.Close()
 	rows, err := c.read("SELECT * FROM system.local", 1)
+	if errors.Is(err, tooManyPages) || errors.Is(err, badCell) || errors.Is(err, tooMuch) {
+		// The server answered: say what it did wrong rather than that it
+		// did not answer.
+		return failure("probe", err)
+	}
 	if err != nil || len(rows) == 0 {
 		return failure("probe", unavailable)
 	}

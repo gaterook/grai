@@ -7,37 +7,70 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
 )
 
+const (
+	// maxLabel bounds each server name, version, role, mode, module name, key
+	// type and identity GRAI keeps from a reply. Real ones are a few bytes.
+	maxLabel = 1024
+	// maxModules bounds the modules GRAI lists. A server loads a handful.
+	maxModules = 64
+)
+
+// label returns a short text reply, clipped to maxLabel, or nil for a reply
+// that is not text.
+func label(v any) any {
+	s, ok := v.(string)
+	if !ok {
+		return nil
+	}
+	return rawValue(clip(s, maxLabel))
+}
 func metadata(ch channel, c config) obj {
 	v, _ := ch.do("HELLO", 2)
-	m := pairs(v)
-	mods := []string{}
-	for _, row := range arr(m["modules"]) {
-		if name := text(pairs(row)["name"]); name != "" {
-			mods = append(mods, name)
+	out := obj{"server": nil, "version": nil, "role": nil, "mode": nil, "modules": []string{}, "keys": nil, "database": c.Connection.Database}
+	for rows := arr(v); len(rows) >= 2; rows = rows[2:] {
+		switch key := text(rows[0]); key {
+		case "server", "version", "role", "mode":
+			out[key] = label(rows[1])
+		case "modules":
+			mods := []string{}
+			list := arr(rows[1])
+			for _, row := range list[:min(len(list), maxModules)] {
+				if name := text(lookup(row, "name")); name != "" && utf8.ValidString(name) {
+					mods = append(mods, clip(name, maxLabel))
+				}
+			}
+			out["modules"] = mods
 		}
 	}
 	keys, _ := ch.do("DBSIZE")
-	return obj{"server": m["server"], "version": m["version"], "role": m["role"], "mode": m["mode"], "modules": mods, "keys": keys, "database": c.Connection.Database}
+	if n, ok := keys.(int64); ok {
+		out["keys"] = n
+	}
+	return out
 }
 func listing(ch channel, db int) ([]int, bool) {
 	v, _ := ch.do("CONFIG", "GET", "databases")
-	if n := number(pairs(v)["databases"], 0); n > 0 && n <= 1024 {
+	if n := number(lookup(v, "databases"), 0); n > 0 && n <= 1024 {
 		out := make([]int, n)
 		for i := range out {
 			out[i] = i
 		}
 		return out, true
 	}
+	// Only the names of the db lines matter: read them line by line.
 	ids := map[int]bool{db: true}
 	v, _ = ch.do("INFO", "keyspace")
-	for key := range infoFields(text(v)) {
-		if strings.HasPrefix(key, "db") {
-			if n, e := strconv.Atoi(key[2:]); e == nil && n >= 0 && n < 1024 {
+	for s := text(v); s != ""; {
+		var line string
+		line, s, _ = strings.Cut(s, "\n")
+		if key, _, ok := strings.Cut(line, ":"); ok {
+			if n, ok := database(key); ok {
 				ids[n] = true
 			}
 		}
@@ -65,7 +98,7 @@ func test(ctx context.Context, s worker.Session, p gpp.TestParams) gpp.TestResul
 	if c.Connection.TLS == "auto" {
 		details["connectionType"] = "auto"
 	}
-	return gpp.TestResult{OK: true, LatencyMs: time.Since(start).Milliseconds(), Identity: text(who), ServerVersion: text(m["version"]), MetadataUpdate: raw(m), Details: raw(details)}
+	return gpp.TestResult{OK: true, LatencyMs: time.Since(start).Milliseconds(), Identity: clip(text(who), maxLabel), ServerVersion: text(m["version"]), MetadataUpdate: raw(m), Details: raw(details)}
 }
 func discover(ctx context.Context, s worker.Session, p gpp.TestParams) gpp.TestResult {
 	return test(ctx, s, p)
@@ -132,7 +165,7 @@ func describe(ctx context.Context, s worker.Session, p gpp.DescribeConnectionPar
 	}
 	defer ch.client.Close()
 	m := metadata(ch, c)
-	scan, e := r.scan(ch, s)
+	scan, e := r.scan(ch, s, c.cell(p.Limits))
 	if e != nil {
 		return zero, e
 	}

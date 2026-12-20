@@ -117,10 +117,13 @@ func refusedAsTooLarge(t *testing.T, res gpp.TestResult) {
 }
 
 // pgFake is a PostgreSQL server. answer gives the parameter types and columns
-// of a statement and writes its rows straight to the connection.
+// of a statement and writes its rows straight to the connection. A statement
+// that calls pg_sleep is never answered. cancels, if set, receives the cancel
+// requests the server gets.
 type pgFake struct {
 	statuses []pgproto3.ParameterStatus
 	answer   func(sql string) pgAnswer
+	cancels  chan<- *pgproto3.CancelRequest
 }
 
 type pgAnswer struct {
@@ -136,7 +139,14 @@ func standardStatuses(extra ...pgproto3.ParameterStatus) []pgproto3.ParameterSta
 
 func (f pgFake) serve(c net.Conn) {
 	be := pgproto3.NewBackend(c, c)
-	if _, err := be.ReceiveStartupMessage(); err != nil {
+	startup, err := be.ReceiveStartupMessage()
+	if err != nil {
+		return
+	}
+	if cancel, ok := startup.(*pgproto3.CancelRequest); ok {
+		if f.cancels != nil {
+			f.cancels <- cancel
+		}
 		return
 	}
 	be.Send(&pgproto3.AuthenticationOk{})
@@ -170,6 +180,10 @@ func (f pgFake) serve(c net.Conn) {
 				return
 			}
 		case *pgproto3.Parse:
+			if strings.Contains(m.Query, "pg_sleep(") {
+				io.Copy(io.Discard, c)
+				return
+			}
 			statements[m.Name] = m.Query
 			be.Send(&pgproto3.ParseComplete{})
 		case *pgproto3.Describe:
@@ -280,12 +294,14 @@ func binaryRows(n, size int) func(net.Conn, []int16) (int, error) {
 
 func TestPostgresRefusesOversizedMessageHeader(t *testing.T) {
 	// A message header that announces 256 MiB and no body: pgx used to
-	// allocate the whole body and wait for it until the call timed out.
+	// allocate the whole body and wait for it until the call timed out. An
+	// authentication request this large is refused sooner, as outside the
+	// protocol's limits.
 	port := loopback(t, func(c net.Conn) {
 		if _, err := pgproto3.NewBackend(c, c).ReceiveStartupMessage(); err != nil {
 			return
 		}
-		c.Write([]byte{'R', 0x10, 0, 0, 4})
+		c.Write([]byte{'D', 0x10, 0, 0, 4})
 		c.Read(make([]byte, 1))
 	})
 	c := hostileClient(t, "postgres", port)
@@ -468,15 +484,25 @@ type mysqlResult struct {
 }
 
 // mysqlFake is a MySQL server that answers SELECT VERSION() with version and
-// login, starts transactions, and refuses every other statement.
+// login, SELECT 1 with 1, starts transactions, never answers a statement that
+// calls SLEEP, and refuses every other statement.
 func mysqlFake(version, login []byte) func(net.Conn) {
 	return mysqlServer(func(statement string) *mysqlResult {
-		if strings.HasPrefix(statement, "SELECT VERSION()") {
+		switch {
+		case strings.HasPrefix(statement, "SELECT VERSION()"):
 			return &mysqlResult{columns: [][]byte{[]byte("VERSION()"), []byte("CURRENT_USER()")}, rows: [][][]byte{{version, login}}}
+		case statement == "SELECT 1":
+			return &mysqlResult{columns: [][]byte{[]byte("1")}, rows: [][][]byte{{[]byte("1")}}}
+		case strings.Contains(statement, "SLEEP("):
+			return mysqlSilent
 		}
 		return nil
 	})
 }
+
+// mysqlSilent, given by an answer function, makes mysqlServer read on without
+// ever answering the statement.
+var mysqlSilent = &mysqlResult{}
 
 // mysqlServer is a MySQL server that starts and ends transactions, answers
 // each statement with the result set answer gives, and refuses a statement
@@ -548,6 +574,10 @@ func mysqlServer(answer func(statement string) *mysqlResult) func(net.Conn) {
 					continue
 				}
 				result = answer(statement)
+			}
+			if result == mysqlSilent {
+				io.Copy(io.Discard, c)
+				return
 			}
 			if result == nil {
 				packet(append([]byte{0xff, 0x28, 0x04, '#', '4', '2', '0', '0', '0'}, "refused"...))

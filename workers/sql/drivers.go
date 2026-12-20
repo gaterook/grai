@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"database/sql"
+	"database/sql/driver"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -28,6 +29,23 @@ import (
 //
 //go:embed tools.json
 var manifest []byte
+
+// mysqlConnector builds the MySQL driver's connector. Tests replace it with
+// a driver of their own.
+var mysqlConnector = mysql.NewConnector
+
+func sqliteConnector(dsn string) (driver.Connector, error) { return sqlite.NewConnector(dsn) }
+
+// driverCell returns the cell of a value that pgx returns in a wider type
+// than its column holds, and false for any other value: pgx returns a real
+// (FLOAT4) as float64. SQLite's REAL holds 64 bits whatever type a column
+// declares, so its values stay as they are.
+func (q query) driverCell(name string, value any, _ int, _ int64) (any, bool) {
+	if f, ok := value.(float64); ok && q.kind == "postgres" && name == "FLOAT4" {
+		return floatCell(f, true), true
+	}
+	return nil, false
+}
 
 func (q *query) analyzeNative() error {
 	switch q.kind {
@@ -55,11 +73,11 @@ func (q query) connect(ip string, port int, user, pw string, timeout time.Durati
 		cfg.ColumnsWithAlias = true
 		cfg.User, cfg.Passwd, cfg.DBName = user, pw, q.database
 		cfg.Net, cfg.Addr, cfg.TLS, cfg.Timeout, cfg.DialFunc = "tcp", addr, encryption, timeout, dial.DialContext
-		connector, err := mysql.NewConnector(cfg)
+		connector, err := mysqlConnector(cfg)
 		if err != nil {
 			return nil, err
 		}
-		return sql.OpenDB(connector), nil
+		return sql.OpenDB(guard(connector)), nil
 	}
 	// pgx requires ParseConfig to initialize its internal defaults. Do not
 	// interpolate any user, password or database data into connection strings.
@@ -79,12 +97,11 @@ func (q query) connect(ip string, port int, user, pw string, timeout time.Durati
 	cfg.BuildFrontend = func(r io.Reader, w io.Writer) *pgproto3.Frontend {
 		return pgproto3.NewFrontend(&pgStatuses{Reader: r}, w)
 	}
-	return stdlib.OpenDB(*cfg, boundedTypes), nil
+	return sql.OpenDB(guard(stdlib.GetConnector(*cfg, boundedTypes), scansColumns)), nil
 }
 
-func (w *worker) runNative(ctx context.Context, p gpp.ExecuteParams, q query, conn *sql.Conn, cancel context.CancelFunc) (gpp.ToolResult, error) {
+func (w *worker) runNative(ctx context.Context, p gpp.ExecuteParams, q query, conn *sql.Conn, cancel context.CancelFunc) (_ gpp.ToolResult, err error) {
 	var empty gpp.ToolResult
-	var err error
 	if q.kind == "sqlite" {
 		if _, err = sqlite.Limit(conn, sqlite3.SQLITE_LIMIT_ATTACHED, 0); err != nil {
 			return empty, err
@@ -95,11 +112,22 @@ func (w *worker) runNative(ctx context.Context, p gpp.ExecuteParams, q query, co
 			return empty, err
 		}
 	}
+	// Whether CockroachDB commits parts of the batch on their own depends on
+	// a setting of the session, which the worker reads before the batch
+	// begins.
+	autocommits := false
+	if q.kind == "postgres" && q.tool == "sql_execute" {
+		if autocommits, err = q.commitsBeforeDDL(ctx, conn); err != nil {
+			markInTime(ctx, &err)
+			return empty, err
+		}
+	}
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: q.tool != "sql_execute"})
 	if err != nil {
 		return empty, err
 	}
 	defer tx.Rollback()
+	defer markInTime(ctx, &err)
 	if p.Limits.MaxRows <= 0 || p.Limits.MaxResponseBytes <= 0 {
 		return empty, errConfig
 	}
@@ -127,7 +155,7 @@ func (w *worker) runNative(ctx context.Context, p gpp.ExecuteParams, q query, co
 	}
 	if q.kind == "postgres" {
 		if q.args.IndexHealth {
-			err := conn.Raw(func(c any) error {
+			err := withDriver(conn, func(c any) error {
 				pg, ok := c.(*stdlib.Conn)
 				if !ok {
 					return errObject
@@ -145,6 +173,10 @@ func (w *worker) runNative(ctx context.Context, p gpp.ExecuteParams, q query, co
 		case "sql_query":
 			if err := q.pgOrigins(ctx, conn); err != nil {
 				return empty, err
+			}
+		case "sql_execute":
+			if autocommits {
+				return q.cockroachChange(ctx, conn, tx, p.Limits)
 			}
 		}
 	}
@@ -182,12 +214,13 @@ func (w *worker) runNative(ctx context.Context, p gpp.ExecuteParams, q query, co
 	return empty, errStatement
 }
 
-func (q query) probe(ctx context.Context, db *sql.DB, discover bool, result *gpp.TestResult) error {
+func (q query) probe(ctx context.Context, db *sql.DB, discover bool, result *gpp.TestResult) (err error) {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	defer markInTime(ctx, &err)
 	whoami := "SELECT version(), current_user"
 	list := "SELECT datname FROM pg_catalog.pg_database WHERE datallowconn AND NOT datistemplate AND has_database_privilege(oid,'CONNECT') ORDER BY datname LIMIT 1001"
 	if q.kind == "mysql" {

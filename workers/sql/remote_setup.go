@@ -56,8 +56,10 @@ var (
 // and the SQL Server and Oracle drivers hand it over as they read it. Two
 // drivers decode by type first. go-sql-driver parses the integer and float
 // columns of an answer to a statement without values (MySQL's text protocol)
-// as it reads them. pgx's database/sql adapter decodes each PostgreSQL value
-// by its column's type: pg_values.go refuses the values its codecs would quote
+// as it reads them, and the guard has database/sql read its rows through
+// Next, which passes the driver's error on as it is: the worker never formats
+// it. pgx's database/sql adapter decodes each PostgreSQL value by its
+// column's type: pg_values.go refuses the values its codecs would quote
 // before they read them, and these queries measure their column names before
 // scanning, so the error of a value that still fails stays small.
 
@@ -312,10 +314,7 @@ func (w *worker) probeDatabase(ctx context.Context, p gpp.TestParams, q query, d
 		return err
 	}
 	defer db.Close()
-	if err = q.probe(ctx, db, discover, result); oversized(err, q.budget) {
-		return errTooLarge
-	}
-	return err
+	return refusal(ctx, q.probe(ctx, db, discover, result), q.budget)
 }
 func (w *worker) remoteSuggest(ctx context.Context, p gpp.SuggestParams) gpp.Suggestions {
 	fields := map[string]gpp.SuggestedField{}

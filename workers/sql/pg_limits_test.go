@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"testing"
 )
 
@@ -57,5 +58,25 @@ func TestParameterStatusCounterFollowsFraming(t *testing.T) {
 	}
 	if err := trickle(append(long, message('S', []byte{0})...), 4096); !errors.Is(err, errStatusFlood) {
 		t.Fatalf("statuses over %d bytes were accepted: %v", maxParameterStatusBytes, err)
+	}
+}
+
+func TestListMessagesFollowFraming(t *testing.T) {
+	// An authentication request or a protocol negotiation over 64 KiB is
+	// refused by what its header announces, however the reads split it;
+	// rows of any size around them pass.
+	const limit = 64 << 10
+	row := message('D', bytes.Repeat([]byte{'R'}, limit+1))
+	for _, kind := range []byte{'R', 'v'} {
+		largest := message(kind, make([]byte, limit))
+		over := message(kind, make([]byte, limit+1))
+		for _, size := range []int{1, 3, 5, 7, 4096} {
+			if err := trickle(slices.Concat(row, largest, row), size); err != nil {
+				t.Fatalf("%c of %d bytes in reads of %d bytes: %v", kind, limit, size, err)
+			}
+			if err := trickle(slices.Concat(row, over), size); !errors.Is(err, errListMessage) {
+				t.Fatalf("%c of %d bytes in reads of %d bytes was accepted: %v", kind, limit+1, size, err)
+			}
+		}
 	}
 }

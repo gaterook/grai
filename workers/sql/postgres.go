@@ -6,9 +6,13 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/workers/internal/jsonbudget"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
+	"slices"
 	"strings"
 )
 
@@ -20,7 +24,7 @@ const maxOriginName = 1024
 // Resolve PostgreSQL's RowDescription before producing a result. An alias
 // must not discard the table and source column used by the core masker.
 func (q *query) pgOrigins(ctx context.Context, conn *sql.Conn) error {
-	return conn.Raw(func(c any) error {
+	return withDriver(conn, func(c any) error {
 		pg, ok := c.(*stdlib.Conn)
 		if !ok {
 			return errObject
@@ -77,6 +81,101 @@ func (q *query) pgOrigins(ctx context.Context, conn *sql.Conn) error {
 		}
 		return nil
 	})
+}
+
+// commitsBeforeDDL reports whether CockroachDB will commit parts of an
+// approved batch on their own. CockroachDB, whose server reports a
+// crdb_version, does so for a batch of two or more statements with a schema
+// change when the session has autocommit_before_ddl on, its default since
+// version 25.1: it commits the open transaction before each schema change
+// and runs the schema change and every statement after it on its own. GRAI
+// leaves the batch to run in that mode, as running its schema changes in one
+// transaction changes what they write, and reads the setting once, before
+// the batch begins. Off, as a role or database default may set it, or NULL,
+// the answer of a version without the setting, the batch is one transaction,
+// as on PostgreSQL. Any other text counts as on, so that a failure is never
+// reported as one that left nothing applied when part of it may have been.
+func (q query) commitsBeforeDDL(ctx context.Context, conn *sql.Conn) (bool, error) {
+	if len(q.statements) < 2 || !slices.ContainsFunc(q.statements, func(st statement) bool { return st.ddl }) {
+		return false, nil
+	}
+	cockroach := false
+	err := withDriver(conn, func(c any) error {
+		pg, ok := c.(*stdlib.Conn)
+		if !ok {
+			return errObject
+		}
+		cockroach = pg.Conn().PgConn().ParameterStatus("crdb_version") != ""
+		return nil
+	})
+	if err != nil || !cockroach {
+		return false, err
+	}
+	// The simple protocol leaves no prepared statement on the connection.
+	var setting any
+	if err := queryRow(ctx, conn, "SELECT current_setting('autocommit_before_ddl', true)", pgx.QueryExecModeSimpleProtocol).Scan(&setting); err != nil {
+		return false, err
+	}
+	switch v := setting.(type) {
+	case nil:
+		return false, nil
+	case string:
+		return v != "off", nil
+	}
+	return false, errAnswer
+}
+
+// cockroachChange runs an approved batch that commitsBeforeDDL selects. A
+// failure once CockroachDB may have committed part of the batch reports
+// errPartialBatch, rather than the failure, the timeout or the unknown
+// outcome of the COMMIT, which would say that none of it, or all of it at
+// once, was applied.
+func (q query) cockroachChange(ctx context.Context, conn *sql.Conn, tx *sql.Tx, limits gpp.Limits) (gpp.ToolResult, error) {
+	var p progress
+	res, err := q.changeCounting(ctx, tx, limits, &p)
+	if err != nil && q.mayHaveCommitted(p) && !refusedInTransaction(conn, err, p) {
+		return gpp.ToolResult{}, errPartialBatch
+	}
+	return res, err
+}
+
+// mayHaveCommitted reports whether CockroachDB may have committed part of
+// the batch by the point p shows. It commits the open transaction as it
+// starts a schema change, and then runs the schema change and every
+// statement after it on its own, each committed as it completes. So once a
+// schema change was sent and a statement completed: either the schema change
+// is not the batch's first statement, and the statements before it were
+// committed, or it is, and it completed. A schema change that CockroachDB
+// refused counts as sent, as it reports some refusals, such as that of a
+// column that does not exist, only after it has committed; it reports
+// others before, which refusedInTransaction tells apart.
+func (q query) mayHaveCommitted(p progress) bool {
+	return p.done > 0 && slices.ContainsFunc(q.statements[:p.sent], func(st statement) bool { return st.ddl })
+}
+
+// refusedInTransaction reports whether CockroachDB refused a statement of
+// the batch, with err, while the batch's transaction was still open. It
+// refuses some schema changes, such as one it cannot parse, before it
+// commits the transaction, which then has failed, and the worker's rollback
+// discards the whole batch. A statement it refuses once it
+// has committed runs outside any transaction. pgx takes the transaction
+// status from the server's word that it is ready for the next statement, so
+// after a timeout, a cancellation or a lost connection the status is still
+// that of the statement before, which did not fail. A failed COMMIT does
+// not count, nor an answer that leaves the outcome unknown.
+func refusedInTransaction(conn *sql.Conn, err error, p progress) bool {
+	var answer *pgconn.PgError
+	if p.done == p.sent || !errors.As(err, &answer) || postgresCommitUnknown(answer) {
+		return false
+	}
+	var status byte
+	withDriver(conn, func(c any) error {
+		if pg, ok := c.(*stdlib.Conn); ok {
+			status = pg.Conn().PgConn().TxStatus()
+		}
+		return nil
+	})
+	return status == 'E'
 }
 
 func (q query) pgExplain(ctx context.Context, tx *sql.Tx) (gpp.ToolResult, error) {

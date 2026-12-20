@@ -38,9 +38,21 @@ func (c *forwarded) SetReadDeadline(t time.Time) error  { return c.socket.SetRea
 func (c *forwarded) SetWriteDeadline(t time.Time) error { return c.socket.SetWriteDeadline(t) }
 func (c *forwarded) SetDeadline(t time.Time) error      { return c.socket.SetDeadline(t) }
 
+// Close closes the socket first. A driver may close its connection while one
+// of its goroutines is blocked writing to the channel, or while the SSH
+// client is blocked answering the bastion, because the bastion has stopped
+// reading. Such a write holds the SSH transport's write lock. Closing the
+// channel first sends a message, which waited for that lock for as long as
+// the bastion liked. Closing the socket fails the blocked write, so the
+// channel and the client then close at once. The socket and its SSH
+// connection serve this channel alone. What the driver wrote before Close is
+// already in the socket and is still sent; the bastion sees the connection
+// end rather than the channel close.
 func (c *forwarded) Close() error {
-	defer c.client.Close()
-	return c.Conn.Close()
+	err := c.socket.Close()
+	c.Conn.Close()
+	c.client.Close()
+	return err
 }
 
 func (t Tunnel) Dial(ctx context.Context, s Session, target string, g gpp.EgressGrant) (net.Conn, error) {

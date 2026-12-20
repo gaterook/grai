@@ -22,7 +22,7 @@ func (r *request) planRead() error {
 			prefix = "rsc."
 		}
 		c := text(a["cursor"])
-		if len(c) <= len(prefix) || len(c) > 8192 || !strings.HasPrefix(c, prefix) {
+		if len(c) <= len(prefix) || len(c) > maxCursor || !strings.HasPrefix(c, prefix) {
 			return bad
 		}
 	}
@@ -131,14 +131,27 @@ func (r *request) planRead() error {
 	return bad
 }
 
-func pairs(v any) obj {
+// lookup returns the value after name in a reply of name, value pairs, such
+// as a row of XINFO GROUPS, or nil. Unlike a map of every pair, it costs
+// nothing for the pairs it does not need.
+func lookup(v any, name string) any {
 	rows := arr(v)
-	out := obj{}
 	for len(rows) >= 2 {
-		out[text(rows[0])] = rawValue(rows[1])
+		if k, ok := rows[0].(string); ok && k == name {
+			return rows[1]
+		}
 		rows = rows[2:]
 	}
-	return out
+	return nil
+}
+
+// integer returns a reply that is an integer, such as an idle time, or nil
+// for a reply of another shape.
+func integer(v any) any {
+	if n, ok := v.(int64); ok {
+		return n
+	}
+	return nil
 }
 
 // A filtered connection may see index statistics only if every indexed key
@@ -164,10 +177,10 @@ func (r request) covers(prefix string) bool {
 	}
 	return true
 }
-func (r request) inspect(ch channel) (obj, error) {
+func (r request) inspect(ch channel, cell int) (obj, error) {
 	if r.cmd[0] == "FT.INFO" || r.cmd[0] == "FT.SEARCH" {
 		server, e := ch.do("INFO", "server")
-		major, _, _ := strings.Cut(infoFields(text(server))["redis_version"], ".")
+		major, _, _ := strings.Cut(infoField(text(server), "redis_version"), ".")
 		n, _ := strconv.Atoi(major)
 		if e != nil || n < 8 {
 			return nil, denied
@@ -180,6 +193,12 @@ func (r request) inspect(ch channel) (obj, error) {
 	out := obj{"database": r.Connection.Database}
 	rows := arr(v)
 	items := []any{}
+	// Group and consumer names, IDs and index attributes are strings cut to
+	// the cell, and counts are integers, as real servers send them. Two parts
+	// are kept whole: each key of FT.SEARCH, which must pass the key lists,
+	// and a JSON.GET document of at most MaxValueKB. encode refuses a result
+	// that passes the response budget.
+	cut := false
 	switch r.cmd[0] {
 	case "JSON.GET":
 		if v != nil {
@@ -192,9 +211,8 @@ func (r request) inspect(ch channel) (obj, error) {
 		}
 		out["value"] = v
 	case "FT.INFO":
-		fields := pairs(v)
 		if r.filters() {
-			prefixes := arr(pairs(fields["index_definition"])["prefixes"])
+			prefixes := arr(lookup(lookup(v, "index_definition"), "prefixes"))
 			if len(prefixes) == 0 {
 				return nil, denied
 			}
@@ -205,20 +223,27 @@ func (r request) inspect(ch channel) (obj, error) {
 			}
 		}
 		out["index"] = r.args["index"]
-		out["documents"] = number(fields["num_docs"], 0)
-		attrs := arr(fields["attributes"])
+		out["documents"] = number(lookup(v, "num_docs"), 0)
+		attrs := arr(lookup(v, "attributes"))
 		for _, row := range attrs[:min(len(attrs), r.limit)] {
-			m := pairs(row)
-			items = append(items, obj{"name": m["attribute"], "type": m["type"]})
+			name, e := element(lookup(row, "attribute"), cell, &cut)
+			if e != nil {
+				return nil, e
+			}
+			typ, e := element(lookup(row, "type"), cell, &cut)
+			if e != nil {
+				return nil, e
+			}
+			items = append(items, obj{"name": name, "type": typ})
 		}
 		out["fields"] = items
-		out["truncated"] = len(attrs) > r.limit
+		out["truncated"] = len(attrs) > r.limit || cut
 	case "FT.SEARCH":
 		if len(rows) == 0 {
 			return nil, refused
 		}
-		if !r.filters() {
-			out["matches"] = rows[0]
+		if n, ok := rows[0].(int64); ok && !r.filters() {
+			out["matches"] = n
 		}
 		for _, v := range rows[1:] {
 			k, ok := v.(string)
@@ -230,22 +255,38 @@ func (r request) inspect(ch channel) (obj, error) {
 		out["keys"] = items
 	case "XINFO":
 		for _, row := range rows[:min(len(rows), r.limit)] {
-			p := pairs(row)
-			o := obj{"name": p["name"], "lastDeliveredId": p["last-delivered-id"]}
+			name, e := element(lookup(row, "name"), cell, &cut)
+			if e != nil {
+				return nil, e
+			}
+			last, e := element(lookup(row, "last-delivered-id"), cell, &cut)
+			if e != nil {
+				return nil, e
+			}
+			o := obj{"name": name, "lastDeliveredId": last}
 			for _, f := range []string{"consumers", "pending", "lag"} {
-				if x, ok := p[f].(int64); ok {
+				if x, ok := lookup(row, f).(int64); ok {
 					o[f] = x
 				}
 			}
 			items = append(items, o)
 		}
 		out["groups"] = items
-		out["truncated"] = len(rows) > r.limit
+		out["truncated"] = len(rows) > r.limit || cut
 	case "XPENDING":
-		for _, row := range rows {
+		// XPENDING returns at most the entries asked for.
+		for _, row := range rows[:min(len(rows), r.limit)] {
 			q := arr(row)
 			if len(q) == 4 {
-				items = append(items, obj{"id": rawValue(q[0]), "consumer": rawValue(q[1]), "idleMs": q[2], "deliveries": q[3]})
+				id, e := element(q[0], cell, &cut)
+				if e != nil {
+					return nil, e
+				}
+				consumer, e := element(q[1], cell, &cut)
+				if e != nil {
+					return nil, e
+				}
+				items = append(items, obj{"id": id, "consumer": consumer, "idleMs": integer(q[2]), "deliveries": integer(q[3])})
 			}
 		}
 		out["entries"] = items

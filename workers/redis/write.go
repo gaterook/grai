@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 var streamID = regexp.MustCompile("^[0-9]{1,20}-[0-9]{1,20}$")
@@ -226,7 +227,7 @@ func (r *request) planWrite() error {
 	}
 	return r.check(fields)
 }
-func (r request) change(ch channel, cell int) (obj, error) {
+func (r request) change(ch channel, cell int, budget int64) (obj, error) {
 	v, e := ch.do(r.cmd...)
 	if e != nil {
 		return nil, e
@@ -255,14 +256,21 @@ func (r request) change(ch channel, cell int) (obj, error) {
 	case "HDEL", "SREM", "ZREM":
 		out["removed"] = n
 	case "LPOP", "RPOP":
-		vals := []any{}
-		cut := false
-		for _, x := range arr(v) {
-			vals = append(vals, element(x, cell, &cut))
+		// With a count, Redis answers with the values it popped, at most that
+		// many, or nil when the list is empty. They are gone from Redis once
+		// popped, so an answer of another shape cannot be shown in part.
+		list, ok := v.([]any)
+		if (!ok && v != nil) || len(list) > r.items {
+			return nil, unconfirmedList
+		}
+		vals := make([]string, len(list))
+		for i, x := range list {
+			if vals[i], ok = x.(string); !ok {
+				return nil, unconfirmedList
+			}
 		}
 		out["popped"] = len(vals)
-		out["values"] = vals
-		out["truncated"] = cut
+		out["values"], out["truncated"] = popped(out, vals, cell, budget)
 	case "INCRBY":
 		if n < -9007199254740991 || n > 9007199254740991 {
 			out["value"] = strconv.FormatInt(n, 10)
@@ -272,7 +280,142 @@ func (r request) change(ch channel, cell int) (obj, error) {
 	case "PUBLISH":
 		out["receivers"] = n
 	case "XADD":
-		out["id"] = v
+		// Redis answers with the ID of the new entry, a few dozen bytes. The
+		// answer must fit the response budget, so the ID is cut to the cell.
+		id, ok := v.(string)
+		if !ok {
+			return nil, unconfirmedStream
+		}
+		cut := false
+		out["id"] = shown(id, cell, &cut)
+		if cut {
+			out["truncated"] = true
+		}
 	}
 	return out, nil
+}
+
+// share is what popped values may take: bytes of JSON, and bytes of the
+// frame, where a value goes twice and its quotes and backslashes are escaped
+// once more.
+type share struct{ json, frame int64 }
+
+func (l share) holds(s size) bool { return s.bytes <= l.json && 2*s.bytes+s.marks <= l.frame }
+
+// within reports whether s fits an equal share of l among left values.
+func (l share) within(s size, left int64) bool {
+	return s.bytes*left <= l.json && (2*s.bytes+s.marks)*left <= l.frame
+}
+
+// less returns what is left of l once s is taken.
+func (l share) less(s size) share { return share{l.json - s.bytes, l.frame - 2*s.bytes - s.marks} }
+
+// popped shows the values an LPOP or RPOP took. They are gone from Redis, so
+// the answer must fit the response budget and the frame whatever they hold.
+// Each value is cut to the cell as usual. Only when the answer would still
+// not fit, the values that fit an equal share of the room stay as they are,
+// and the others are cut to an equal share of what those leave, measured as
+// JSON writes them. A value whose least form, its marker alone or the value
+// itself when that is smaller, passes the share takes that form, and the
+// others share the rest, so the answer is refused only when the least forms
+// of all the values do not fit.
+func popped(out obj, list []string, cell int, budget int64) ([]any, bool) {
+	cut := false
+	vals := make([]any, len(list))
+	sizes := make([]size, len(list))
+	least := make([]size, len(list))
+	for i, s := range list {
+		vals[i] = shown(s, cell, &cut)
+		sizes[i] = measure(vals[i])
+		least[i] = sizes[i]
+		var marked bool
+		if m := measure(shown(s, 0, &marked)); m.bytes < least[i].bytes && 2*m.bytes+m.marks < 2*least[i].bytes+least[i].marks {
+			least[i] = m
+		}
+	}
+	// The room is what the rest of the answer leaves, less a comma between
+	// two values.
+	rest := maps.Clone(out)
+	rest["values"], rest["truncated"] = []any{}, false
+	fixed := measure(rest)
+	gaps := int64(max(len(list)-1, 0))
+	room := share{budget - fixed.bytes - gaps, frameRoom - fixed.framed() - 2*gaps}
+	whole, small, each, ok := divide(sizes, least, room, false)
+	if !ok {
+		whole, small, each, _ = divide(sizes, least, room, true)
+	}
+	for i, s := range list {
+		switch {
+		case whole[i]:
+		case small[i]:
+			// The least form differs from the value cut to the cell only
+			// when it is the marker alone.
+			if least[i] != sizes[i] {
+				vals[i] = shown(s, 0, &cut)
+			}
+		default:
+			vals[i] = shown(s, fit(s, cell, each), &cut)
+		}
+	}
+	return vals, cut
+}
+
+// divide decides which values stay whole and which take their least form,
+// and the share each other value is cut to. A value within an equal share of
+// the room stays whole, which leaves the others a share at least as large; a
+// value whose least form passes the share takes that form, which leaves the
+// others less. Each step repeats until no value changes. Whole values are
+// decided first, unless leastFirst: values kept whole can leave too little
+// for the least forms of the others, while least forms decided first always
+// fit when all of them fit the room. ok reports whether the answer fits.
+func divide(sizes, least []size, room share, leastFirst bool) (whole, small []bool, each share, ok bool) {
+	whole, small = make([]bool, len(sizes)), make([]bool, len(sizes))
+	left := int64(len(sizes))
+	settle := func(forms []size, mark []bool, fits bool) {
+		for more := true; more; {
+			more = false
+			for i, n := range forms {
+				if !whole[i] && !small[i] && room.within(n, left) == fits {
+					mark[i], more = true, true
+					room, left = room.less(n), left-1
+				}
+			}
+		}
+	}
+	if leastFirst {
+		settle(least, small, false)
+	}
+	settle(sizes, whole, true)
+	if !leastFirst {
+		settle(least, small, false)
+	}
+	if left > 0 {
+		each = share{room.json / left, room.frame / left}
+	}
+	return whole, small, each, room.json >= 0 && room.frame >= 0
+}
+
+// fit returns how many bytes of s, at most cell, shown keeps so that the
+// value it writes stays within each. It counts what shown writes without
+// writing it: whole characters of text before the marker, or bytes in base64,
+// where three bytes take four characters that JSON writes as they are.
+func fit(s string, cell int, each share) int {
+	var cut bool
+	// The value with nothing of s kept: the marker, or the base64 object with
+	// its count of bytes left out, a count that only gets shorter.
+	used := measure(shown(s, 0, &cut))
+	if !utf8.ValidString(s) {
+		n := min(each.json-used.bytes, (each.frame-2*used.bytes-used.marks)/2)
+		return min(cell, len(s), int(max(n, 0)/4*3))
+	}
+	kept := 0
+	for end := keep(s, cell); kept < end; {
+		n, c := char(s[kept:])
+		next := size{used.bytes + c.bytes, used.marks + c.marks}
+		if !each.holds(next) {
+			break
+		}
+		kept, used = kept+n, next
+	}
+	return kept
 }

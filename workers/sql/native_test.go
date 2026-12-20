@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/gaterook/grai/internal/gpp"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -78,4 +79,30 @@ func TestNativeSQLite(t *testing.T) {
 func TestScopedSQLiteActivity(t *testing.T) {
 	c := client{peer: rpc(t, t.TempDir(), scopeHandler{}), conn: fileConnection(seed(t, t.TempDir())), token: "client-one"}
 	c.checkCancellation(t, "WITH RECURSIVE seq(id) AS (VALUES(0) UNION ALL SELECT id+1 FROM seq WHERE id<1000000000) SELECT max(id) FROM seq")
+}
+
+func TestSQLiteFloatValues(t *testing.T) {
+	// SQLite's REAL holds 64 bits whatever a column's declared type, so a
+	// FLOAT4 column keeps every digit. An infinity, which JSON cannot hold,
+	// reads as text, in a query and in an approved change's RETURNING rows.
+	file := filepath.Join(t.TempDir(), "floats.db")
+	db, err := sql.Open("sqlite", file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec("CREATE TABLE f(id INTEGER PRIMARY KEY, x FLOAT4, y REAL); INSERT INTO f VALUES (1, 0.10000000149011612, 9e999), (2, 0.1, -9e999)"); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c := client{peer: inProcess(t), conn: fileConnection(file), token: "test-token"}
+	res, err := c.call(t.Context(), "floats", "sql_query", object{"sql": "SELECT x, y FROM f ORDER BY id"}, false)
+	if want := `[[0.10000000149011612,"Infinity"],[0.1,"-Infinity"]]`; err != nil || res.Table == nil || string(js(res.Table.Rows)) != want {
+		t.Fatalf("want %s, got %s %v", want, js(res.Table), err)
+	}
+	res, err = c.call(t.Context(), "returning", "sql_execute", object{"sql": "UPDATE f SET y = -y WHERE id = 1 RETURNING y"}, true)
+	if err != nil || !strings.Contains(string(res.StructuredContent), `"returning":[{"y":"-Infinity"}]`) {
+		t.Fatalf("RETURNING: %s %v", res.StructuredContent, err)
+	}
 }

@@ -59,7 +59,7 @@ func (q *query) guardSQLite(ctx context.Context, conn *sql.Conn, tx *sql.Tx) err
 			return errBatch
 		}
 	}
-	return conn.Raw(func(c any) error {
+	return withDriver(conn, func(c any) error {
 		authorizer, ok := c.(sqlite.AuthorizerRegisterer)
 		if !ok {
 			return errPolicy

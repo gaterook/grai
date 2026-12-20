@@ -454,3 +454,71 @@ func TestPostgresColumnNamesAreMeasuredBeforeScanning(t *testing.T) {
 		t.Fatalf("query: refusing the names allocated %d MiB", grown>>20)
 	}
 }
+
+func TestPostgresFloatValuesKeepTheirPrecision(t *testing.T) {
+	// pgx returns a real (FLOAT4) as float64, which writes 0.1 as
+	// 0.10000000149011612. JSON has no infinity or NaN, and a query that
+	// returned one failed with a message about choosing an object.
+	float4 := func(f float32) []byte { return binary.BigEndian.AppendUint32(nil, math.Float32bits(f)) }
+	float8 := func(f float64) []byte { return binary.BigEndian.AppendUint64(nil, math.Float64bits(f)) }
+	cells := []struct {
+		oid          uint32
+		text, binary []byte
+		want         any
+	}{
+		{pgtype.Float4OID, []byte("0.1"), float4(0.1), 0.1},
+		{pgtype.Float4OID, []byte("3.4028235e+38"), float4(math.MaxFloat32), 3.4028235e+38},
+		{pgtype.Float4OID, []byte("Infinity"), float4(float32(math.Inf(1))), "Infinity"},
+		{pgtype.Float4OID, []byte("-Infinity"), float4(float32(math.Inf(-1))), "-Infinity"},
+		{pgtype.Float4OID, []byte("NaN"), float4(float32(math.NaN())), "NaN"},
+		{pgtype.Float8OID, []byte("0.1"), float8(0.1), 0.1},
+		// A double precision value that a real could also hold keeps its
+		// digits.
+		{pgtype.Float8OID, []byte("0.10000000149011612"), float8(float64(float32(0.1))), 0.10000000149011612},
+		{pgtype.Float8OID, []byte("Infinity"), float8(math.Inf(1)), "Infinity"},
+		{pgtype.Float8OID, []byte("-Infinity"), float8(math.Inf(-1)), "-Infinity"},
+		{pgtype.Float8OID, []byte("NaN"), float8(math.NaN()), "NaN"},
+	}
+	fields := []pgproto3.FieldDescription{}
+	text := [][]byte{}
+	for i, cell := range cells {
+		fields = append(fields, typed(fmt.Sprintf("c%d", i), cell.oid, 0))
+		text = append(text, cell.text)
+	}
+	core := inProcess(t)
+	check := func(how string, serve func(net.Conn)) {
+		t.Helper()
+		res, err := hostile(core, "postgres", loopback(t, serve), "disable").call(t.Context(), how, "sql_query", object{"sql": "SELECT a FROM t"}, false)
+		if err != nil || res.Table == nil || len(res.Table.Rows) != 1 {
+			t.Fatalf("%s: want one row, got %s %v", how, js(res), err)
+		}
+		row, _ := res.Table.Rows[0].([]any)
+		if len(row) != len(cells) {
+			t.Fatalf("%s: want %d cells, got %s", how, len(cells), js(row))
+		}
+		for i, cell := range cells {
+			if row[i] != cell.want {
+				t.Errorf("%s: type %d %s: want %v, got %s", how, cell.oid, cell.text, cell.want, js(row[i]))
+			}
+		}
+	}
+	// pgx asks for these types in binary.
+	asked := pgFake{statuses: standardStatuses(), answer: func(sql string) pgAnswer {
+		if !strings.Contains(sql, "FROM t") {
+			return pgAnswer{}
+		}
+		return pgAnswer{fields: fields, rows: func(c net.Conn, formats []int16) (int, error) {
+			values := [][]byte{}
+			for i, cell := range cells {
+				if format(formats, i) == 1 {
+					values = append(values, cell.binary)
+				} else {
+					values = append(values, cell.text)
+				}
+			}
+			return rows(pgRow(values...))(c, formats)
+		}}
+	}}
+	check("formats pgx asks for", asked.serve)
+	check("text", portalFake{target: func(sql string) bool { return strings.Contains(sql, "FROM t") }, fields: fields, row: pgRow(text...)}.serve)
+}

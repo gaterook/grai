@@ -24,6 +24,26 @@ var manifest []byte
 
 var sqlServerOpen = sql.OpenDB
 
+// driverCell returns the cell of a value that go-mssqldb returns in another
+// form than SQL Server shows it, and false for any other value: the driver
+// returns a REAL as float64, and a uniqueidentifier as its 16 bytes in the
+// order SQL Server stores them, which mssql.UniqueIdentifier reads as the
+// usual text.
+func (q query) driverCell(name string, value any, _ int, _ int64) (any, bool) {
+	switch v := value.(type) {
+	case float64:
+		if name == "REAL" {
+			return floatCell(v, true), true
+		}
+	case []byte:
+		var id mssql.UniqueIdentifier
+		if name == "UNIQUEIDENTIFIER" && id.Scan(v) == nil {
+			return id.String(), true
+		}
+	}
+	return nil, false
+}
+
 func (q query) connect(ip string, port int, user, pw string, timeout time.Duration, encryption *tls.Config, dial dialFunc) (*sql.DB, error) {
 	if q.kind != "sqlserver" {
 		return nil, errConfig
@@ -47,7 +67,7 @@ func (q query) connect(ip string, port int, user, pw string, timeout time.Durati
 	}
 	connector := mssql.NewConnectorConfig(cfg)
 	connector.Dialer = dial
-	return sqlServerOpen(connector), nil
+	return sqlServerOpen(guard(connector, drainsResults)), nil
 }
 
 func (q query) probe(ctx context.Context, db *sql.DB, discover bool, result *gpp.TestResult) error {
@@ -84,7 +104,7 @@ func (q query) probe(ctx context.Context, db *sql.DB, discover bool, result *gpp
 	return nil
 }
 
-func (w *worker) runNative(ctx context.Context, p gpp.ExecuteParams, q query, conn *sql.Conn, cancel context.CancelFunc) (gpp.ToolResult, error) {
+func (w *worker) runNative(ctx context.Context, p gpp.ExecuteParams, q query, conn *sql.Conn, cancel context.CancelFunc) (_ gpp.ToolResult, err error) {
 	var empty gpp.ToolResult
 	// SQL Server has no read-only transaction option. The strict AST check
 	// and rollback are paired with a SELECT-only login for server enforcement.
@@ -93,6 +113,7 @@ func (w *worker) runNative(ctx context.Context, p gpp.ExecuteParams, q query, co
 		return empty, err
 	}
 	defer tx.Rollback()
+	defer markInTime(ctx, &err)
 	timeout := int64(30000)
 	if deadline, ok := ctx.Deadline(); ok {
 		timeout = max(1, time.Until(deadline).Milliseconds())

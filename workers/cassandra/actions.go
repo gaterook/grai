@@ -221,7 +221,7 @@ func prepare(ctx context.Context, w worker.Session, p gpp.PrepareParams) (gpp.Pr
 			return reject(err.Error())
 		}
 		defer c.session.Close()
-		if _, err := c.send(a, nil, 1, true); err != nil {
+		if _, err := c.send(a, true); err != nil {
 			return reject(err.Error())
 		}
 		view.Impact = append([]gpp.ActionField{{Label: "Checked", Value: "Cassandra prepared the statement and the values fit its columns."}}, view.Impact...)
