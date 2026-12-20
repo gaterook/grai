@@ -18,13 +18,13 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gaterook/grai/internal/ops"
-	"github.com/gaterook/grai/internal/platform"
 	"github.com/gaterook/grai/internal/store"
 	"github.com/gaterook/grai/ui"
 )
@@ -99,6 +99,9 @@ type Server struct {
 	openBrowser func(string) error
 	lastOpened  map[string]time.Time
 	openTimes   map[bool][]time.Time // keyed by "is an approval page"
+	// openFailed records when OpenInBrowser last could not open a page, by openKey.
+	openFailed         map[string]time.Time
+	lastTerminalSignIn time.Time
 }
 
 // New creates an unstarted loopback web Server. Call EnsureStarted() when a URL is requested.
@@ -291,7 +294,15 @@ const (
 const (
 	reopenInterval = 2 * time.Second // the same page is not opened twice within this time
 	opensPerMinute = 10              // per bucket: approval pages, and every other page
+
+	// terminalLinkWindow is how long after GRAI could not open a page in a browser it
+	// gives a sign-in link to that page for a terminal.
+	terminalLinkWindow = time.Minute
 )
+
+// terminalLinkOS is the system GRAI runs on, which decides whether a sign-in link may
+// be printed in a terminal (tests change it).
+var terminalLinkOS = runtime.GOOS
 
 // OpenResult says which page OpenInBrowser showed. AlreadyOpen is true when GRAI had
 // opened the same page a moment before and did not open another tab.
@@ -312,12 +323,7 @@ func (s *Server) SetBrowserOpener(open func(string) error) {
 // browser and is never returned, so an MCP client (the model) can ask for the page
 // without learning anything it could use to act as the person.
 func (s *Server) OpenInBrowser(ctx context.Context, screen, id, connType string) (OpenResult, error) {
-	screen = strings.ToLower(strings.TrimSpace(screen))
-	if screen == "" {
-		screen = ScreenConsole
-	}
-	id = strings.TrimSpace(id)
-	connType = strings.TrimSpace(connType)
+	screen, id, connType = normalizeOpen(screen, id, connType)
 
 	// One lock for the whole open: two calls for the same page never open two tabs.
 	s.openMu.Lock()
@@ -349,9 +355,18 @@ func (s *Server) OpenInBrowser(ctx context.Context, screen, id, connType string)
 	}
 	open := s.openBrowser
 	if open == nil {
-		open = platform.OpenBrowser
+		open = defaultBrowserOpener
 	}
 	if err := open(target); err != nil {
+		if s.openFailed == nil {
+			s.openFailed = make(map[string]time.Time)
+		}
+		for k, t := range s.openFailed {
+			if now.Sub(t) > terminalLinkWindow {
+				delete(s.openFailed, k)
+			}
+		}
+		s.openFailed[key] = now
 		return OpenResult{}, fmt.Errorf("web: could not open a browser (%v); run `grai open %s` in a terminal", err, screen)
 	}
 	if s.lastOpened == nil {
@@ -365,6 +380,76 @@ func (s *Server) OpenInBrowser(ctx context.Context, screen, id, connType string)
 	s.lastOpened[key] = now
 	s.openTimes[bucket] = append(s.openTimes[bucket], now)
 	return OpenResult{Screen: screen}, nil
+}
+
+// TerminalSignIn is a one-time sign-in link for the person to open by hand, with the
+// command that makes GRAI's page reachable from the computer where the browser runs.
+type TerminalSignIn struct {
+	URL  string
+	Port int
+	// SSHForward forwards GRAI's port, with the same number on both ends: the page
+	// answers only requests that name its own port.
+	SSHForward string
+}
+
+// Message is the text `grai open` prints for the person.
+func (t TerminalSignIn) Message() string {
+	return "GRAI could not open a browser on this computer.\n" +
+		"Open this link in a browser within two minutes. It signs one browser in to GRAI and works once:\n" +
+		"  " + t.URL + "\n" +
+		"If the browser runs on another computer, forward GRAI's port from there first, with the same number on both ends:\n" +
+		"  " + t.SSHForward + " <this computer>\n"
+}
+
+// SignInLinkForTerminal gives a one-time sign-in link to a page for `grai open` to
+// print, for a person whose browser GRAI cannot reach: a computer without a desktop,
+// or one the person reaches over SSH (M6). It gives one only on Linux, WSL included,
+// and only once for each time in the last minute that OpenInBrowser could not open
+// that page. On macOS and Windows a desktop browser is always there, and a sign-in
+// link never appears in a terminal, where scrollback and logs would keep it.
+func (s *Server) SignInLinkForTerminal(ctx context.Context, screen, id, connType string) (TerminalSignIn, error) {
+	if terminalLinkOS != "linux" {
+		return TerminalSignIn{}, fmt.Errorf("web: GRAI prints no sign-in link on %s; it signs in only the browser it opens", terminalLinkOS)
+	}
+	screen, id, connType = normalizeOpen(screen, id, connType)
+	key := openKey(screen, id, connType)
+	s.openMu.Lock()
+	failed, ok := s.openFailed[key]
+	delete(s.openFailed, key)
+	s.openMu.Unlock()
+	if !ok || time.Since(failed) > terminalLinkWindow {
+		return TerminalSignIn{}, errors.New("web: GRAI gives a sign-in link for a terminal only after it could not open that page in a browser")
+	}
+	path, err := s.ScreenPath(ctx, screen, id, connType)
+	if err != nil {
+		return TerminalSignIn{}, err
+	}
+	link, err := s.OneTimeSignInURL(ctx, path)
+	if err != nil {
+		return TerminalSignIn{}, err
+	}
+	port := s.Port()
+	s.openMu.Lock()
+	s.lastTerminalSignIn = time.Now()
+	s.openMu.Unlock()
+	return TerminalSignIn{URL: link, Port: port, SSHForward: fmt.Sprintf("ssh -L %d:127.0.0.1:%d", port, port)}, nil
+}
+
+// LastTerminalSignIn returns when SignInLinkForTerminal last gave a link, for GRAI's
+// status, or the zero time.
+func (s *Server) LastTerminalSignIn() time.Time {
+	s.openMu.Lock()
+	defer s.openMu.Unlock()
+	return s.lastTerminalSignIn
+}
+
+// normalizeOpen cleans the arguments of a request to open a page.
+func normalizeOpen(screen, id, connType string) (string, string, string) {
+	screen = strings.ToLower(strings.TrimSpace(screen))
+	if screen == "" {
+		screen = ScreenConsole
+	}
+	return screen, strings.TrimSpace(id), strings.TrimSpace(connType)
 }
 
 // openKey names a page for deduplication; it ignores the arguments a page does not use.
