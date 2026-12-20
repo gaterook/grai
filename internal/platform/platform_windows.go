@@ -18,33 +18,85 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// ListenDaemon creates a local Windows Named Pipe (`\\.\pipe\grai-<sha256(home)[:16]>`)
-// protected by an owner-only DACL ("D:P(A;;GA;;;OW)").
+// daemonPipeConfig is the configuration of the daemon's pipe: an owner-only
+// DACL ("D:P(A;;GA;;;OW)") and 64 KiB buffers.
+var daemonPipeConfig = winio.PipeConfig{
+	SecurityDescriptor: "D:P(A;;GA;;;OW)",
+	InputBufferSize:    65536,
+	OutputBufferSize:   65536,
+}
+
+// ListenDaemon creates the local Windows named pipe of home
+// (`\\.\pipe\grai-<sha256(home)[:16]>`) with an owner-only DACL.
+//
+// When the name exists already it dials it: this account's own running daemon
+// gives ErrDaemonAlreadyRunning, another account's process a
+// ForeignDaemonError or UnverifiedDaemonError. A name that nobody answers on,
+// such as that of a daemon that is still stopping, is retried for up to
+// listenRetryFor and then reported as a PipeNameHeldError.
 func ListenDaemon(home string) (net.Listener, string, error) {
 	if err := EnsureOwnerDir(RunDir(home)); err != nil {
 		return nil, "", err
 	}
 	pipeName := PipeName(home)
-	ln, err := winio.ListenPipe(pipeName, &winio.PipeConfig{
-		SecurityDescriptor: "D:P(A;;GA;;;OW)",
-		InputBufferSize:    65536,
-		OutputBufferSize:   65536,
-	})
-	if err != nil {
-		return nil, "", fmt.Errorf("platform: listen pipe %s: %w", pipeName, err)
+	deadline := time.Now().Add(listenRetryFor)
+	delay := 25 * time.Millisecond
+	for {
+		cfg := daemonPipeConfig
+		ln, err := listenPipe(pipeName, &cfg)
+		if err == nil {
+			return ln, pipeName, nil
+		}
+		if !isPipeNameCollision(err) {
+			return nil, "", fmt.Errorf("platform: listen pipe %s: %w", pipeName, err)
+		}
+		conn, derr := DialDaemon(home, 250*time.Millisecond)
+		if derr == nil {
+			_ = conn.Close()
+			return nil, "", fmt.Errorf("%w: %s", ErrDaemonAlreadyRunning, pipeName)
+		}
+		if errors.Is(derr, ErrForeignDaemon) || errors.Is(derr, ErrUnverifiedDaemon) {
+			return nil, "", derr
+		}
+		if !time.Now().Before(deadline) {
+			return nil, "", &PipeNameHeldError{Name: pipeName}
+		}
+		time.Sleep(delay)
+		if delay < 250*time.Millisecond {
+			delay *= 2
+		}
 	}
-	return ln, pipeName, nil
 }
 
-// DialDaemon connects to the local Windows Named Pipe for home.
+// DialDaemon connects to the local Windows named pipe of home and then checks
+// who serves it: the pipe's owner must be this account (or Administrators, for
+// an elevated daemon) and the serving process must run as this account (D-01).
+// Otherwise it closes the connection before sending anything and returns a
+// ForeignDaemonError or UnverifiedDaemonError. A pipe this account may not
+// open gives an UnverifiedDaemonError; a pipe whose instances all stayed busy
+// for the whole timeout gives an error wrapping ErrPipeBusy.
 func DialDaemon(home string, timeout time.Duration) (net.Conn, error) {
 	pipeName := PipeName(home)
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	conn, err := winio.DialPipe(pipeName, &timeout)
+	conn, err := dialPipe(pipeName, &timeout)
 	if err != nil {
+		switch {
+		case errors.Is(err, winio.ErrTimeout):
+			return nil, fmt.Errorf("platform: dial pipe %s: %w", pipeName, ErrPipeBusy)
+		case errors.Is(err, windows.ERROR_ACCESS_DENIED):
+			return nil, &UnverifiedDaemonError{Endpoint: pipeName, Reason: "this account cannot open the pipe"}
+		}
 		return nil, fmt.Errorf("platform: dial pipe %s: %w", pipeName, err)
+	}
+	facts := gatherPipeFacts(conn)
+	if hook := testHookPipeFact; hook != nil {
+		hook(facts)
+	}
+	if err := judgePipeServer(pipeName, selfSID(), facts); err != nil {
+		_ = conn.Close()
+		return nil, err
 	}
 	return conn, nil
 }
