@@ -57,7 +57,8 @@ func TestLoopbackServerAuthCSRFTicketsAndWebCryptoSave(t *testing.T) {
 		t.Fatalf("expected 401 without session cookie, got %d", resp.StatusCode)
 	}
 
-	// 2. A form ticket alone never signs a browser in: only a one-time sign-in link does.
+	// 2. A form ticket opens nothing at /t/: it never signs a browser in, and a signed-in
+	// browser gets no page for it either. The form uses its ticket only through the API.
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar}
 
@@ -69,7 +70,7 @@ func TestLoopbackServerAuthCSRFTicketsAndWebCryptoSave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if code, cookies := getNoSession(t, ticketURL); code != http.StatusUnauthorized || cookies != 0 {
+	if code, cookies := getNoSession(t, ticketURL); code != http.StatusNotFound || cookies != 0 {
 		t.Fatalf("a form ticket must not sign a browser in: status %d, %d cookies", code, cookies)
 	}
 	csrf := signIn(t, srv, client, "/connect?type=postgres")
@@ -79,14 +80,9 @@ func TestLoopbackServerAuthCSRFTicketsAndWebCryptoSave(t *testing.T) {
 	}
 	bodyBytes, _ := io.ReadAll(tResp.Body)
 	tResp.Body.Close()
-	if tResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 for /t/<ticket> in a signed-in browser, got %d", tResp.StatusCode)
-	}
-	if !strings.Contains(string(bodyBytes), "grai-bootstrap") {
-		t.Fatalf("expected grai-bootstrap JSON in loopback HTML")
-	}
-	if strings.Contains(string(bodyBytes), csrf) {
-		t.Fatalf("pages must not carry the session's CSRF token")
+	if tResp.StatusCode != http.StatusNotFound || strings.Contains(string(bodyBytes), "grai-bootstrap") ||
+		strings.Contains(string(bodyBytes), ft.Ticket) || strings.Contains(string(bodyBytes), csrf) {
+		t.Fatalf("a form ticket must open no page in a signed-in browser: status %d: %.200s", tResp.StatusCode, bodyBytes)
 	}
 
 	// 3. GET /api/status needs the session's CSRF token besides the cookie: the browser
@@ -190,9 +186,8 @@ func TestLoopbackServerAuthCSRFTicketsAndWebCryptoSave(t *testing.T) {
 		t.Fatalf("expected completed status in approval response, got %s", string(decBytes))
 	}
 
-	// 7. Verify /approvals renders the interactive approval queue for a signed-in browser
-	// (queueMode=true), /approvals?id= shows that request first, and /t/<ticket> for an
-	// approval also includes pendingQueue.
+	// 7. /approvals is the interactive queue's shell (queueMode=true): its script reads the
+	// pending requests through the API, and a ticket for an approval opens no page.
 	_, apPending, err := eng.RequestPolicyChange(ctx, ops.RequestPolicyChangeRequest{
 		ClientName:     "codex",
 		Connection:     "pg-web",
@@ -218,8 +213,13 @@ func TestLoopbackServerAuthCSRFTicketsAndWebCryptoSave(t *testing.T) {
 		t.Fatalf("expected 200 on /approvals, got %d", qResp.StatusCode)
 	}
 	qBody := string(qBodyBytes)
-	if !strings.Contains(qBody, `"queueMode":true`) || !strings.Contains(qBody, `"pendingQueue"`) || !strings.Contains(qBody, apPending.ID) {
-		t.Fatalf("expected /approvals to render interactive approval-card queue with %s, got snippet: %s", apPending.ID, qBody[:min(len(qBody), 400)])
+	if !strings.Contains(qBody, `id="approval-card"`) || !strings.Contains(qBody, `"queueMode":true`) ||
+		strings.Contains(qBody, `"pendingQueue"`) || strings.Contains(qBody, apPending.ID) {
+		t.Fatalf("expected /approvals to be the queue's shell without %s, got snippet: %s", apPending.ID, qBody[:min(len(qBody), 400)])
+	}
+	if body := getAPI(t, client, baseURL+"/api/approvals?status=PENDING", csrf); body.StatusCode != http.StatusOK ||
+		!strings.Contains(readBody(t, body), apPending.ID) {
+		t.Fatalf("the queue's script must find %s through the API", apPending.ID)
 	}
 	if strings.Contains(approvalsURL, "token") {
 		t.Fatalf("ApprovalsURL must carry no credentials, got %s", approvalsURL)
@@ -242,13 +242,11 @@ func TestLoopbackServerAuthCSRFTicketsAndWebCryptoSave(t *testing.T) {
 	}
 	apBodyBytes, _ := io.ReadAll(apResp.Body)
 	apResp.Body.Close()
-	if apResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on /t/approval, got %d", apResp.StatusCode)
+	if apResp.StatusCode != http.StatusNotFound || strings.Contains(string(apBodyBytes), apPending.ID) ||
+		strings.Contains(string(apBodyBytes), "grai-bootstrap") {
+		t.Fatalf("an approval ticket must open no page: status %d: %.200s", apResp.StatusCode, apBodyBytes)
 	}
-	if !strings.Contains(string(apBodyBytes), `"pendingQueue"`) || !strings.Contains(string(apBodyBytes), `"action-banner"`) {
-		t.Fatalf("expected /t/approval to include pendingQueue and action-banner")
-	}
-	if code, cookies := getNoSession(t, apURL); code != http.StatusUnauthorized || cookies != 0 {
+	if code, cookies := getNoSession(t, apURL); code != http.StatusNotFound || cookies != 0 {
 		t.Fatalf("an approval ticket must not sign a browser in: status %d, %d cookies", code, cookies)
 	}
 }
@@ -649,21 +647,21 @@ func TestConnectionEditAndHelperEndpoints(t *testing.T) {
 		return resp.StatusCode, raw
 	}
 
-	// 4. GET /connections/{id} returns connection-edit HTML with zero-secret bootstrap JSON; unknown ID returns 404 HTML.
-	status, pageBytes := doJSON(http.MethodGet, "/connections/"+connID, nil, false)
-	if status != http.StatusOK {
-		t.Fatalf("GET /connections/{id} status=%d", status)
+	// 4. GET /connections/{id} is the edit page's shell: it names the connection its script
+	// loads and holds nothing of it. The API says whether the connection exists.
+	for _, id := range []string{connID, "cn_does_not_exist"} {
+		status, pageBytes := doJSON(http.MethodGet, "/connections/"+id, nil, false)
+		pageHTML := string(pageBytes)
+		if status != http.StatusOK || !strings.Contains(pageHTML, `id="connection-edit-page"`) ||
+			!strings.Contains(pageHTML, `"connectionId":"`+id+`"`) {
+			t.Fatalf("GET /connections/%s: status=%d, want the edit page's shell", id, status)
+		}
+		if strings.Contains(pageHTML, "web-edit-pg") || strings.Contains(pageHTML, "devuser") || strings.Contains(pageHTML, initPW) {
+			t.Fatalf("SECURITY FAILURE: /connections/%s HTML carries the connection", id)
+		}
 	}
-	pageHTML := string(pageBytes)
-	if !strings.Contains(pageHTML, `id="connection-edit-page"`) || !strings.Contains(pageHTML, `"web-edit-pg"`) {
-		t.Fatalf("expected connection-edit HTML with bootstrap for web-edit-pg")
-	}
-	if strings.Contains(pageHTML, initPW) {
-		t.Fatalf("SECURITY FAILURE: /connections/{id} HTML leaked stored password!")
-	}
-	status404, notFoundBytes := doJSON(http.MethodGet, "/connections/cn_does_not_exist", nil, false)
-	if status404 != http.StatusNotFound || !strings.Contains(string(notFoundBytes), `"notFound":true`) {
-		t.Fatalf("expected 404 notFound page for unknown connection, got status=%d", status404)
+	if status, _ := doJSON(http.MethodGet, "/api/connections/cn_does_not_exist", nil, true); status != http.StatusNotFound {
+		t.Fatalf("expected 404 from the API for an unknown connection, got status=%d", status)
 	}
 
 	// 5. GET /api/connections/{id} works both with and without optional X-GRAI-CSRF header.
@@ -974,29 +972,49 @@ func TestApprovalPageShowsTheWholeAction(t *testing.T) {
 		t.Fatalf("the request page must show the whole action: truncated=%v canApprove=%v", full.Request.Truncated, full.CanApprove)
 	}
 
-	for _, page := range []string{"/approvals", "/approvals?id=" + ap.ID} {
-		resp, err := client.Get(baseURL + page)
-		if err != nil {
-			t.Fatal(err)
+	// The pages are shells: their script reads the whole action above through the API.
+	// /approvals?id= only names the request to show first.
+	for page, focus := range map[string]string{"/approvals": "", "/approvals?id=" + ap.ID: ap.ID} {
+		boot := pageBootstrap(t, client, baseURL+page)
+		if got, _ := boot["focus"].(string); got != focus || boot["queueMode"] != true {
+			t.Fatalf("%s: page parameters %v, want focus %q in queue mode", page, boot, focus)
 		}
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		const open = `<script id="grai-bootstrap" type="application/json">`
-		i := strings.Index(string(body), open)
-		j := strings.Index(string(body[max(i, 0):]), "</script>")
-		if resp.StatusCode != http.StatusOK || i < 0 || j < 0 {
-			t.Fatalf("%s: status %d, no bootstrap data", page, resp.StatusCode)
-		}
-		var boot struct {
-			InitialData cardView `json:"initialData"`
-		}
-		if err := json.Unmarshal(body[i+len(open):i+j], &boot); err != nil {
-			t.Fatalf("%s bootstrap: %v", page, err)
-		}
-		if first := boot.InitialData; first.Request.Truncated || !first.CanApprove || !strings.Contains(first.Request.Text, "TAIL-OF-THE-ACTION") {
-			t.Fatalf("%s must open on the whole action: truncated=%v canApprove=%v", page, first.Request.Truncated, first.CanApprove)
+		if _, ok := boot["initialData"]; ok {
+			t.Fatalf("%s must carry no request", page)
 		}
 	}
+}
+
+// pageBootstrap opens one of GRAI's pages with the session cookie alone, the way a
+// browser navigates, and returns what the page says about itself.
+func pageBootstrap(t *testing.T, client *http.Client, link string) map[string]any {
+	t.Helper()
+	resp, err := client.Get(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := readBody(t, resp)
+	const open = `<script id="grai-bootstrap" type="application/json">`
+	i := strings.Index(body, open)
+	j := strings.Index(body[max(i, 0):], "</script>")
+	if resp.StatusCode != http.StatusOK || i < 0 || j < 0 {
+		t.Fatalf("%s: status %d, no page parameters", link, resp.StatusCode)
+	}
+	var boot map[string]any
+	if err := json.Unmarshal([]byte(body[i+len(open):i+j]), &boot); err != nil {
+		t.Fatalf("%s page parameters: %v", link, err)
+	}
+	return boot
+}
+
+func readBody(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
 }
 
 // K-06: GRAI's lists show the person the action and the digest the person approves by, also
@@ -1057,48 +1075,20 @@ func TestApprovalListsShowThePersonTheActionAndItsDigest(t *testing.T) {
 		}
 	}
 
-	var list struct {
-		Items []cardView `json:"items"`
-	}
-	if err := json.NewDecoder(getAPI(t, client, baseURL+"/api/approvals?status=PENDING", csrf).Body).Decode(&list); err != nil || len(list.Items) != 1 {
-		t.Fatalf("list: %v %d", err, len(list.Items))
-	}
-	check("the list", list.Items[0])
-
-	bootstrap := func(page string, v any) {
-		t.Helper()
-		resp, err := client.Get(baseURL + page)
-		if err != nil {
-			t.Fatal(err)
+	// The queue reads the pending requests, the console reads all of them: both through
+	// the API, since the pages carry none.
+	for where, path := range map[string]string{"the queue": "/api/approvals?status=PENDING", "the console": "/api/approvals"} {
+		var list struct {
+			Items []cardView `json:"items"`
 		}
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		const open = `<script id="grai-bootstrap" type="application/json">`
-		i := strings.Index(string(body), open)
-		j := strings.Index(string(body[max(i, 0):]), "</script>")
-		if resp.StatusCode != http.StatusOK || i < 0 || j < 0 {
-			t.Fatalf("%s: status %d, no bootstrap data", page, resp.StatusCode)
+		if err := json.NewDecoder(getAPI(t, client, baseURL+path, csrf).Body).Decode(&list); err != nil || len(list.Items) != 1 {
+			t.Fatalf("%s: %v %d", where, err, len(list.Items))
 		}
-		if err := json.Unmarshal(body[i+len(open):i+j], v); err != nil {
-			t.Fatalf("%s bootstrap: %v", page, err)
+		check(where, list.Items[0])
+	}
+	for _, page := range []string{"/approvals", "/console"} {
+		if body := readBody(t, getAPI(t, client, baseURL+page, "")); strings.Contains(body, ap.Digest) || strings.Contains(body, oldLine) {
+			t.Fatalf("%s must carry no request", page)
 		}
 	}
-	var queue struct {
-		PendingQueue []cardView `json:"pendingQueue"`
-	}
-	bootstrap("/approvals", &queue)
-	if len(queue.PendingQueue) != 1 {
-		t.Fatalf("the queue lists %d requests", len(queue.PendingQueue))
-	}
-	check("the queue", queue.PendingQueue[0])
-	var console struct {
-		InitialData struct {
-			Approvals []cardView `json:"approvals"`
-		} `json:"initialData"`
-	}
-	bootstrap("/console", &console)
-	if len(console.InitialData.Approvals) != 1 {
-		t.Fatalf("the console lists %d requests", len(console.InitialData.Approvals))
-	}
-	check("the console", console.InitialData.Approvals[0])
 }

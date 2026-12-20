@@ -1627,16 +1627,10 @@ test('loopback approval queue shows pending pills, advances to next pending afte
     throw new Error(`unexpected fetch ${init.method} ${url}`);
   };
 
+  // GRAI's page is a shell: the queue and the first request come through the API.
   const h = createWindow(approvalHtml, {
     mode: 'loopback',
-    bootstrap: {
-      mode: 'loopback',
-      csrfToken: 'csrf_q',
-      queueMode: true,
-      consoleUrl: '/console',
-      pendingQueue: [card1, card2],
-      initialData: card1,
-    },
+    bootstrap: { mode: 'loopback', queueMode: true, consoleUrl: '/console' },
     fetchImpl,
   });
   const app = mountApprovalCard(h.win);
@@ -1665,16 +1659,15 @@ test('loopback approval queue shows pending pills, advances to next pending afte
   assert.match(h.el('action-banner').className, /grai-action-banner--prod/);
 
   // Empty queue mode renders "All caught up".
+  const emptyCalls = [];
   const hEmpty = createWindow(approvalHtml, {
     mode: 'loopback',
-    bootstrap: {
-      mode: 'loopback',
-      csrfToken: 'csrf_empty',
-      queueMode: true,
-      consoleUrl: '/console',
-      pendingQueue: [],
+    bootstrap: { mode: 'loopback', queueMode: true, consoleUrl: '/console' },
+    fetchImpl: async (url, init) => {
+      emptyCalls.push(`${init.method} ${url}`);
+      if (url === '/api/approvals?status=PENDING') return { ok: true, status: 200, text: async () => '{"items":[]}' };
+      throw new Error(`unexpected fetch ${init.method} ${url}`);
     },
-    fetchImpl,
   });
   const appEmpty = mountApprovalCard(hEmpty.win);
   t.after(() => appEmpty.destroy());
@@ -1682,6 +1675,85 @@ test('loopback approval queue shows pending pills, advances to next pending afte
   assert.equal(hEmpty.el('queue-empty').hidden, false);
   assert.equal(hEmpty.el('request-content').hidden, true);
   assert.equal(hEmpty.el('status-badge').textContent, 'All caught up');
+  assert.deepEqual(emptyCalls, ['GET /api/approvals?status=PENDING']);
+});
+
+test('GRAI approval page loads the request its address names through the API with the stored CSRF token', async t => {
+  const card1 = sampleApproval({ handle: 'ap_shell000001' }).structuredContent;
+  const card2 = sampleApproval({
+    handle: 'ap_shell000002',
+    request: { language: 'sql', text: 'DELETE FROM orders WHERE id = 7', truncated: false },
+  }).structuredContent;
+  const done = sampleApproval({ handle: 'ap_shell000003', status: 'completed', canApprove: false, canDecline: false }).structuredContent;
+  const cards = new Map([card1, card2, done].map(c => [c.handle, c]));
+
+  const open = (bootstrap, { list = [card1, card2], listStatus = 200 } = {}) => {
+    const calls = [];
+    const h = createWindow(approvalHtml, {
+      mode: 'loopback',
+      bootstrap,
+      fetchImpl: async (url, init) => {
+        calls.push({ what: `${init.method} ${url}`, csrf: init.headers['X-GRAI-CSRF'] });
+        if (url === '/api/approvals?status=PENDING') {
+          return listStatus === 200
+            ? { ok: true, status: 200, text: async () => JSON.stringify({ items: list }) }
+            : { ok: false, status: listStatus, text: async () => JSON.stringify({ error: 'Missing or invalid X-GRAI-CSRF token.' }) };
+        }
+        const m = /^\/api\/approvals\/([^/]+)$/.exec(url);
+        const found = m && cards.get(decodeURIComponent(m[1]));
+        return found
+          ? { ok: true, status: 200, text: async () => JSON.stringify(found) }
+          : { ok: false, status: 404, text: async () => JSON.stringify({ error: 'approval not found' }) };
+      },
+    });
+    h.win.localStorage = { getItem: key => (key === 'grai.csrf' ? 'csrf_shell' : null), setItem() {} };
+    const app = mountApprovalCard(h.win);
+    t.after(() => app.destroy());
+    return { h, calls };
+  };
+  const shell = { mode: 'loopback', queueMode: true, consoleUrl: '/console' };
+
+  // The address names the second request: the page shows it, with the whole action.
+  const focused = open({ ...shell, focus: 'ap_shell000002' });
+  await settle();
+  assert.equal(focused.h.el('request-handle').textContent, 'ap_shell000002');
+  assert.match(focused.h.el('request-text').textContent, /DELETE FROM orders WHERE id = 7/);
+  assert.equal(focused.h.el('queue-pills').children.length, 2);
+  assert.deepEqual(focused.calls.map(c => c.what), ['GET /api/approvals?status=PENDING', 'GET /api/approvals/ap_shell000002']);
+  assert.ok(focused.calls.every(c => c.csrf === 'csrf_shell'), 'every API call carries the stored token');
+
+  // A request that is no longer pending still opens by its address.
+  const finished = open({ ...shell, focus: 'ap_shell000003' });
+  await settle();
+  assert.equal(finished.h.el('request-handle').textContent, 'ap_shell000003');
+  assert.equal(finished.h.el('approve-button').disabled, true);
+
+  // GRAI has no such request: the page says so and shows the first pending one.
+  const missing = open({ ...shell, focus: 'ap_missing' });
+  await settle();
+  assert.equal(missing.h.el('request-handle').textContent, 'ap_shell000001');
+  assert.match(missing.h.el('error-message').textContent, /GRAI has no request ap_missing/);
+  assert.equal(missing.h.el('card-error').hidden, false);
+
+  // No such request and nothing pending: all caught up, and the page says what it could not find.
+  const nothing = open({ ...shell, focus: 'ap_missing' }, { list: [] });
+  await settle();
+  assert.equal(nothing.h.el('status-badge').textContent, 'All caught up');
+  assert.match(nothing.h.el('error-message').textContent, /GRAI has no request ap_missing/);
+
+  // Without a valid session token the API refuses, and the page shows no request.
+  const refused = open({ ...shell, focus: 'ap_shell000001' }, { listStatus: 403 });
+  await settle();
+  assert.equal(refused.h.el('status-badge').textContent, 'Unavailable');
+  assert.equal(refused.h.el('request-content').hidden, true);
+  assert.match(refused.h.el('error-message').textContent, /X-GRAI-CSRF/);
+  assert.equal(refused.h.el('approve-button').disabled, true);
+  assert.deepEqual(refused.calls.map(c => c.what), ['GET /api/approvals?status=PENDING']);
+
+  // A page parameter that is not a handle is ignored.
+  const odd = open({ ...shell, focus: 42 });
+  await settle();
+  assert.equal(odd.h.el('request-handle').textContent, 'ap_shell000001');
 });
 
 // ── 9. Health Checks & Vendor Logos Across Console, Connection Form, and Approval Card ──
@@ -1798,6 +1870,56 @@ test('connection-form renders vendor logos on all 124 catalog cards and in Step 
   await form.selectConnector(supaCard);
   assert.equal(h.el('selected-connector-logo').hidden, false);
   assert.equal(h.el('selected-connector-logo').querySelector('img')?.getAttribute('src'), '/assets/integrations/supabase.svg');
+});
+
+test('GRAI connection form loads the catalog, the names in use and its ticket through the API', async t => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ what: `${init.method} ${url.replace(/\?.*$/, '')}`, csrf: init.headers['X-GRAI-CSRF'] });
+    if (url === '/api/catalog') {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ types: [], cards: [] }) };
+    }
+    if (url === '/api/connections') {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ items: [{ id: 'cn_1', name: 'orders-db' }] }) };
+    }
+    if (url.startsWith('/api/connector-types/postgres/form')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ type: 'postgres', name: 'PostgreSQL', schema: REAL_TUNNEL_POSTGRES_SCHEMA, secretFields: [], ticket: 'ft_from_api' }),
+      };
+    }
+    return { ok: false, status: 404, text: async () => '{"error":"not found"}' };
+  };
+  const h = createWindow(connHtml, { mode: 'loopback', bootstrap: { mode: 'loopback', preselectType: 'postgres' }, fetchImpl });
+  h.win.localStorage = { getItem: key => (key === 'grai.csrf' ? 'csrf_form_shell' : null), setItem() {} };
+  const form = mountConnectionForm(h.win);
+  t.after(() => form.destroy());
+  for (let i = 0; i < 5; i++) await settle();
+
+  assert.deepEqual(calls.slice(0, 3).map(c => c.what), ['GET /api/catalog', 'GET /api/connections', 'GET /api/connector-types/postgres/form']);
+  assert.ok(calls.every(c => c.csrf === 'csrf_form_shell'), 'every API call carries the stored token');
+  assert.equal(h.el('selected-connector-title').textContent, 'PostgreSQL');
+  assert.equal(form.transport.getTicket(), 'ft_from_api');
+  assert.equal(h.el('form-error').hidden, true);
+
+  // The API refuses without a valid session token: the page says so and opens no form.
+  const refusedCalls = [];
+  const hr = createWindow(connHtml, {
+    mode: 'loopback',
+    bootstrap: { mode: 'loopback', preselectType: 'postgres' },
+    fetchImpl: async (url, init) => {
+      refusedCalls.push(`${init.method} ${url}`);
+      return { ok: false, status: 403, text: async () => '{"error":"Missing or invalid X-GRAI-CSRF token."}' };
+    },
+  });
+  const refused = mountConnectionForm(hr.win);
+  t.after(() => refused.destroy());
+  for (let i = 0; i < 5; i++) await settle();
+  assert.deepEqual(refusedCalls, ['GET /api/catalog']);
+  assert.equal(hr.el('form-error').hidden, false);
+  assert.match(hr.el('form-error-message').textContent, /X-GRAI-CSRF/);
+  assert.equal(refused.transport.getTicket(), '');
 });
 
 test('approval-card renders vendor logo from iconDataUri in widget mode and iconUrl in loopback mode', async t => {
@@ -2545,12 +2667,16 @@ test('connection-edit renders GateRook sections, in-place secret replace, Test +
     if (url === '/api/connections/cn_orders_1' && init.method === 'DELETE') {
       return { ok: true, status: 200, text: async () => JSON.stringify({ deleted: true }) };
     }
+    if (url === '/api/connections/cn_orders_1' && init.method === 'GET') {
+      return { ok: true, status: 200, text: async () => JSON.stringify(initialDetail) };
+    }
     throw new Error(`unexpected fetch ${init.method} ${url}`);
   };
 
+  // GRAI's page is a shell that names its connection: the script loads it through the API.
   const h = createWindow(connEditHtml, {
     mode: 'loopback',
-    bootstrap: { mode: 'loopback', csrfToken: 'csrf_edit', initialData: initialDetail },
+    bootstrap: { mode: 'loopback', connectionId: 'cn_orders_1' },
     fetchImpl,
   });
   h.win.location = { assign(u) { assignedUrl = u; } };
@@ -2563,6 +2689,10 @@ test('connection-edit renders GateRook sections, in-place secret replace, Test +
   assert.equal(h.el('breadcrumb-connections').getAttribute('href'), '/console');
   assert.equal(h.el('view-activity-link').getAttribute('href'), '/console#activity');
   assert.equal(h.el('breadcrumb-name').textContent, 'orders-pg');
+  assert.equal(calls[0].method, 'GET');
+  assert.equal(calls[0].url, '/api/connections/cn_orders_1');
+  assert.equal(h.el('not-found-card').hidden, true);
+  assert.equal(h.el('edit-ready-body').hidden, false);
   assert.equal(h.el('edit-connector-logo').querySelector('img')?.getAttribute('src'), '/assets/integrations/postgresql.svg');
   assert.equal(h.el('stat-tools-value').textContent, '2');
   assert.equal(h.el('stat-creds-value').textContent, '1 encrypted');
@@ -2642,6 +2772,47 @@ test('connection-edit renders GateRook sections, in-place secret replace, Test +
 });
 
 // ── 13. Shared Form Helpers, Discovery Pickers, Schema Validators & Form Integration (Step B) ──
+
+test('GRAI connection page says when GRAI has no such connection and shows no form when the API refuses', async t => {
+  const open = (bootstrap, answer) => {
+    const calls = [];
+    const h = createWindow(connEditHtml, {
+      mode: 'loopback',
+      bootstrap,
+      fetchImpl: async (url, init) => {
+        calls.push({ what: `${init.method} ${url}`, csrf: init.headers['X-GRAI-CSRF'] });
+        return answer;
+      },
+    });
+    h.win.localStorage = { getItem: key => (key === 'grai.csrf' ? 'csrf_edit_shell' : null), setItem() {} };
+    const edit = mountConnectionEdit(h.win);
+    t.after(() => edit.destroy());
+    return { h, calls };
+  };
+
+  const missing = open({ mode: 'loopback', connectionId: 'cn_gone' },
+    { ok: false, status: 404, text: async () => '{"error":"connection not found"}' });
+  await settle();
+  assert.deepEqual(missing.calls, [{ what: 'GET /api/connections/cn_gone', csrf: 'csrf_edit_shell' }]);
+  assert.equal(missing.h.el('not-found-card').hidden, false);
+  assert.equal(missing.h.el('edit-ready-body').hidden, true);
+  assert.match(missing.h.el('not-found-title').textContent, /cn_gone/);
+
+  const refused = open({ mode: 'loopback', connectionId: 'cn_orders_1' },
+    { ok: false, status: 403, text: async () => '{"error":"Missing or invalid X-GRAI-CSRF token."}' });
+  await settle();
+  assert.equal(refused.h.el('not-found-card').hidden, true);
+  assert.equal(refused.h.el('edit-ready-body').hidden, true);
+  assert.equal(refused.h.el('edit-connection-actions').hidden, true);
+  assert.equal(refused.h.el('edit-error').hidden, false);
+  assert.match(refused.h.el('edit-error-message').textContent, /X-GRAI-CSRF/);
+
+  // A page without a connection to load asks GRAI for nothing.
+  const none = open({ mode: 'loopback' }, { ok: true, status: 200, text: async () => '{}' });
+  await settle();
+  assert.deepEqual(none.calls, []);
+  assert.equal(none.h.el('not-found-card').hidden, false);
+});
 
 test('connectionUrlPlaceholder matches all 124 catalog cards, honors variants & schema examples, and round-trips through parseConnectionString', () => {
   assert.equal(typeof GraiFormHelpers.connectionUrlPlaceholder, 'function');

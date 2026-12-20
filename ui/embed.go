@@ -218,22 +218,41 @@ func escapeJSONForScriptTag(raw string) string {
 	return r.Replace(raw)
 }
 
+// LoopbackPage is all that a page of GRAI's loopback server says about itself. A page
+// carries no data from GRAI: the browser sends GRAI's session cookie to every server on
+// 127.0.0.1, so a program could fetch a page with the cookie alone. The page's script
+// loads its data through GRAI's API, which also needs the session's CSRF token from the
+// storage of GRAI's origin. The fields only repeat what the page's own address says.
+type LoopbackPage struct {
+	// QueueMode makes the approval page show the pending requests.
+	QueueMode bool `json:"queueMode,omitempty"`
+	// ConsoleURL is the console's path, for the approval page's links.
+	ConsoleURL string `json:"consoleUrl,omitempty"`
+	// Focus is the request that the approval page shows first.
+	Focus string `json:"focus,omitempty"`
+	// ConnectionID is the connection that the edit page loads.
+	ConnectionID string `json:"connectionId,omitempty"`
+	// PreselectType is the connector that the connection form opens.
+	PreselectType string `json:"preselectType,omitempty"`
+}
+
 // RenderLoopbackPage renders a self-contained single-file HTML page for the
-// daemon's ephemeral 127.0.0.1 loopback HTTP server, injecting validated and
-// script-tag-escaped JSON bootstrap state into `<script id="grai-bootstrap" type="application/json">`.
-func RenderLoopbackPage(name string, bootstrapJSON string) (html string, err error) {
+// daemon's ephemeral 127.0.0.1 loopback HTTP server, with the page's parameters as
+// script-tag-escaped JSON in `<script id="grai-bootstrap" type="application/json">`.
+func RenderLoopbackPage(name string, page LoopbackPage) (html string, err error) {
 	tpl, css, script, hashScript, hashStyle, err := assembleAssets(name)
 	if err != nil {
 		return "", err
 	}
 
-	trimmed := strings.TrimSpace(bootstrapJSON)
-	if trimmed == "" {
-		trimmed = `{"mode":"loopback"}`
+	raw, err := json.Marshal(struct {
+		Mode string `json:"mode"`
+		LoopbackPage
+	}{Mode: "loopback", LoopbackPage: page})
+	if err != nil {
+		return "", fmt.Errorf("ui: page parameters: %w", err)
 	}
-	if !json.Valid([]byte(trimmed)) {
-		return "", errors.New("ui: bootstrapJSON must be valid JSON")
-	}
+	trimmed := string(raw)
 
 	csp := fmt.Sprintf(
 		"default-src 'none'; script-src '%s'; style-src '%s'; connect-src 'self'; img-src 'self' data:; font-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'",

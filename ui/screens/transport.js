@@ -323,7 +323,9 @@ export function createTransport(win, options = {}) {
         if (!response.ok) {
           const message = (isRecord(data) && (data.detail || data.error || data.message))
             || `Request failed (${response.status}).`;
-          throw new Error(String(message));
+          const failure = new Error(String(message));
+          failure.status = response.status;
+          throw failure;
         }
         return data;
       } catch (err) {

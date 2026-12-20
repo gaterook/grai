@@ -434,14 +434,16 @@ func (s *Server) routes() http.Handler {
 func (s *Server) handleTicketEntry(w http.ResponseWriter, r *http.Request) {
 	ticketID := strings.TrimSpace(r.PathValue("ticketId"))
 	ticket, err := s.engine.Store().GetFormTicket(r.Context(), ticketID)
-	if err != nil {
+	// Only a sign-in link opens anything here. GRAI's pages carry no data, and a
+	// connection-form ticket is used only through the API.
+	if err != nil || ticket.Kind != signInTicketKind {
 		http.Error(w, "Invalid or unknown ticket.", http.StatusNotFound)
 		return
 	}
 	if ticket.Consumed || s.engine.Store().Now().UnixMilli() >= ticket.ExpiresAt {
 		// A browser that opens its sign-in link a second time is already signed in: give it
 		// its session's token again, in case its storage lost it, and show the page.
-		if csrf, ok := s.sessionFromRequest(r); ok && ticket.Kind == signInTicketKind && isLocalPath(ticket.TargetID) {
+		if csrf, ok := s.sessionFromRequest(r); ok && isLocalPath(ticket.TargetID) {
 			renderSignInPage(w, csrf, ticket.TargetID)
 			return
 		}
@@ -449,135 +451,49 @@ func (s *Server) handleTicketEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if ticket.Kind == signInTicketKind {
-		// A sign-in link works once: it gives this browser a session, then shows the page.
-		if _, err := s.engine.Store().ConsumeFormTicket(r.Context(), ticket.ID); err != nil {
-			http.Error(w, "This one-time link has expired or was already used.", http.StatusGone)
-			return
-		}
-		csrf, ok := s.sessionFromRequest(r)
-		if !ok {
-			id, token, err := s.newSession()
-			if err != nil {
-				http.Error(w, "Could not sign in.", http.StatusInternalServerError)
-				return
-			}
-			s.setSessionCookie(w, id)
-			csrf = token
-		}
-		target := ticket.TargetID
-		if !isLocalPath(target) {
-			target = "/console"
-		}
-		renderSignInPage(w, csrf, target)
+	// A sign-in link works once: it gives this browser a session, then shows the page.
+	if _, err := s.engine.Store().ConsumeFormTicket(r.Context(), ticket.ID); err != nil {
+		http.Error(w, "This one-time link has expired or was already used.", http.StatusGone)
 		return
 	}
-
-	// Any other ticket only opens its page in a browser that GRAI already signed in.
-	if !s.authenticatePage(w, r) {
-		return
-	}
-
-	switch ticket.Kind {
-	case "approval":
-		ap, err := s.engine.GetApproval(r.Context(), ticket.TargetID)
+	csrf, ok := s.sessionFromRequest(r)
+	if !ok {
+		id, token, err := s.newSession()
 		if err != nil {
-			http.Error(w, "Approval request not found.", http.StatusNotFound)
+			http.Error(w, "Could not sign in.", http.StatusInternalServerError)
 			return
 		}
-		card := s.engine.BuildApprovalCardInFull(r.Context(), ap)
-		pendingCards := s.pendingApprovalCards(r.Context())
-		s.renderScreen(w, "approval-card", map[string]any{
-			"mode":         "loopback",
-			"ticket":       ticket.ID,
-			"initialData":  card,
-			"pendingQueue": pendingCards,
-			"consoleUrl":   "/console",
-		})
-
-	case "console":
-		snap, err := s.engine.ConsoleSnapshot(r.Context())
-		if err != nil {
-			http.Error(w, "Could not load console state.", http.StatusInternalServerError)
-			return
-		}
-		s.renderScreen(w, "console", map[string]any{
-			"mode":        "loopback",
-			"ticket":      ticket.ID,
-			"initialData": snap,
-		})
-
-	default:
-		// connection-form (keep ticket unconsumed so WebCrypto submit consumes it atomically).
-		types, cards := s.engine.ListConnectorTypes("")
-		initial := map[string]any{
-			"ticket":             ticket.ID,
-			"ephemeralPublicKey": s.engine.Vault().WidgetPublicKeyJWK(),
-			"connectors":         types,
-			"cards":              cards,
-		}
-		if ticket.TargetID != "" {
-			initial["preselectType"] = ticket.TargetID
-		}
-		s.renderScreen(w, "connection-form", map[string]any{
-			"mode":               "loopback",
-			"ticket":             ticket.ID,
-			"ephemeralPublicKey": s.engine.Vault().WidgetPublicKeyJWK(),
-			"initialData":        initial,
-		})
+		s.setSessionCookie(w, id)
+		csrf = token
 	}
+	target := ticket.TargetID
+	if !isLocalPath(target) {
+		target = "/console"
+	}
+	renderSignInPage(w, csrf, target)
 }
+
+// GRAI's pages are static shells (M2). Their HTML holds no data from GRAI: no request,
+// digest, console state, connection, form ticket or key. The browser sends the session
+// cookie to every server on 127.0.0.1, so a program could fetch a page with the cookie
+// alone. The screens load their data through /api, which also needs the session's CSRF
+// token from the storage of GRAI's origin. A page repeats only what its own address
+// says (which request or connection to show, which form to open), and looks nothing up.
 
 func (s *Server) handleConsolePage(w http.ResponseWriter, r *http.Request) {
 	if !s.authenticatePage(w, r) {
 		return
 	}
-	snap, err := s.engine.ConsoleSnapshot(r.Context())
-	if err != nil {
-		http.Error(w, "Could not load console state.", http.StatusInternalServerError)
-		return
-	}
-	s.renderScreen(w, "console", map[string]any{
-		"mode":        "loopback",
-		"initialData": snap,
-	})
+	s.renderScreen(w, "console", ui.LoopbackPage{})
 }
 
 func (s *Server) handleApprovalsPage(w http.ResponseWriter, r *http.Request) {
 	if !s.authenticatePage(w, r) {
 		return
 	}
-	pendingCards := s.pendingApprovalCards(r.Context())
-	bootstrap := map[string]any{
-		"mode":         "loopback",
-		"queueMode":    true,
-		"pendingQueue": pendingCards,
-		"consoleUrl":   "/console",
-	}
-	if len(pendingCards) > 0 {
-		if ap, err := s.engine.GetApproval(r.Context(), pendingCards[0].Handle); err == nil {
-			bootstrap["initialData"] = s.engine.BuildApprovalCardInFull(r.Context(), ap)
-		}
-	}
 	// /approvals?id=ap_... shows that request first.
-	if id := strings.TrimSpace(r.URL.Query().Get("id")); id != "" {
-		if ap, err := s.engine.GetApproval(r.Context(), id); err == nil {
-			bootstrap["initialData"] = s.engine.BuildApprovalCardInFull(r.Context(), ap)
-		}
-	}
-	s.renderScreen(w, "approval-card", bootstrap)
-}
-
-func (s *Server) pendingApprovalCards(ctx context.Context) []ops.ApprovalCardView {
-	rows, err := s.engine.ListApprovals(ctx, store.ApprovalStatusPending, 100)
-	if err != nil {
-		return []ops.ApprovalCardView{}
-	}
-	cards := make([]ops.ApprovalCardView, 0, len(rows))
-	for _, row := range rows {
-		cards = append(cards, s.engine.BuildApprovalCardForPerson(ctx, row))
-	}
-	return cards
+	focus, _ := pageParam(r.URL.Query().Get("id"), maxPageIDLen)
+	s.renderScreen(w, "approval-card", ui.LoopbackPage{QueueMode: true, ConsoleURL: "/console", Focus: focus})
 }
 
 func (s *Server) handleConnectPage(w http.ResponseWriter, r *http.Request) {
@@ -588,88 +504,58 @@ func (s *Server) handleConnectPage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/connections/"+url.PathEscape(editID), http.StatusFound)
 		return
 	}
-	ft, err := s.engine.CreateFormTicket(r.Context(), "loopback", "connection-form", r.URL.Query().Get("type"), "", 15*time.Minute)
-	if err != nil {
-		http.Error(w, "Could not create form ticket.", http.StatusInternalServerError)
-		return
-	}
-	types, cards := s.engine.ListConnectorTypes("")
-	existingNames := []string{}
-	if conns, cerr := s.engine.ListConnections(r.Context()); cerr == nil {
-		for _, c := range conns {
-			if c.Name != "" {
-				existingNames = append(existingNames, c.Name)
-			}
-		}
-	}
-	initial := map[string]any{
-		"ticket":             ft.Ticket,
-		"ephemeralPublicKey": ft.EphemeralPublicKey,
-		"connectors":         types,
-		"cards":              cards,
-		"existingNames":      existingNames,
-	}
-	if pt := strings.TrimSpace(r.URL.Query().Get("type")); pt != "" {
-		initial["preselectType"] = pt
-	}
-	s.renderScreen(w, "connection-form", map[string]any{
-		"mode":               "loopback",
-		"ticket":             ft.Ticket,
-		"ephemeralPublicKey": ft.EphemeralPublicKey,
-		"initialData":        initial,
-	})
+	// The form asks the API for the catalog, the names in use and its form ticket.
+	connType, _ := pageParam(r.URL.Query().Get("type"), maxPageTypeLen)
+	s.renderScreen(w, "connection-form", ui.LoopbackPage{PreselectType: connType})
 }
 
 func (s *Server) handleConnectionEditPage(w http.ResponseWriter, r *http.Request) {
 	if !s.authenticatePage(w, r) {
 		return
 	}
-	id := strings.TrimSpace(r.PathValue("id"))
-	detail, err := s.engine.GetConnectionDetail(r.Context(), id)
-	if err != nil {
-		if errors.Is(err, ops.ErrNotFound) {
-			s.renderScreenStatus(w, http.StatusNotFound, "connection-edit", map[string]any{
-				"mode": "loopback",
-				"initialData": map[string]any{
-					"notFound":    true,
-					"requestedId": id,
-				},
-			})
-			return
+	// The page reads the connection through the API, which also says when there is none.
+	id, _ := pageParam(r.PathValue("id"), maxPageIDLen)
+	s.renderScreen(w, "connection-edit", ui.LoopbackPage{ConnectionID: id})
+}
+
+const (
+	maxPageIDLen   = 128
+	maxPageTypeLen = 64
+)
+
+// pageParam returns a value from a page's own address for the page to load through the
+// API, when it is short and made only of the characters of GRAI's handles, IDs,
+// connection names and connector types.
+func pageParam(raw string, maxLen int) (string, bool) {
+	v := strings.TrimSpace(raw)
+	if v == "" || len(v) > maxLen {
+		return "", false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.' || c == ':') {
+			return "", false
 		}
-		http.Error(w, "Could not load connection details.", http.StatusInternalServerError)
-		return
 	}
-	s.renderScreen(w, "connection-edit", map[string]any{
-		"mode":        "loopback",
-		"initialData": detail,
-	})
+	return v, true
 }
 
-func (s *Server) renderScreen(w http.ResponseWriter, name string, bootstrap map[string]any) {
-	s.renderScreenStatus(w, http.StatusOK, name, bootstrap)
-}
-
-func (s *Server) renderScreenStatus(w http.ResponseWriter, status int, name string, bootstrap map[string]any) {
-	raw, err := json.Marshal(bootstrap)
-	if err != nil {
-		http.Error(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	page, err := ui.RenderLoopbackPage(name, string(raw))
+func (s *Server) renderScreen(w http.ResponseWriter, name string, page ui.LoopbackPage) {
+	html, err := ui.RenderLoopbackPage(name, page)
 	if err != nil {
 		http.Error(w, "Internal error rendering page", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(status)
-	_, _ = io.WriteString(w, page)
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, html)
 }
 
 // ── Auth & CSRF Guards ──────────────────────────────────────────────────────────────────────────
 
 // authenticatePage admits a browser that GRAI signed in, or answers that it must sign
-// in first. Pages carry no CSRF token: the sign-in page stored it in GRAI's origin.
+// in first. Pages carry no data and no CSRF token: the sign-in page stored the token in
+// GRAI's origin, and the screens load their data through the API with it.
 func (s *Server) authenticatePage(w http.ResponseWriter, r *http.Request) bool {
 	if _, ok := s.sessionFromRequest(r); !ok {
 		s.signInRequired(w)

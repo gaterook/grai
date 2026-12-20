@@ -577,6 +577,45 @@ export function mountApprovalCard(win, options = {}) {
     }
   };
 
+  // GRAI's approvals page carries no requests: it reads the pending ones, then the request
+  // its address names (`focus`) or else the first pending one, through GRAI's API, which
+  // needs the session's token from this origin's storage.
+  const loadQueuePage = async focus => {
+    let items;
+    try {
+      const data = await transport.requestHttp('GET', '/api/approvals?status=PENDING');
+      items = Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
+    } catch (failure) {
+      if (!destroyed) resetUnavailable('Could not load the requests.', failure?.message || 'GRAI did not answer.');
+      return;
+    }
+    if (destroyed) return;
+    updateQueueFromList(items);
+    if (card) return;
+    const first = pendingQueueItems()[0]?.handle || '';
+    let handle = focus || first;
+    let missing = '';
+    while (handle) {
+      try {
+        const fresh = await transport.requestHttp('GET', `/api/approvals/${encodeURIComponent(handle)}`);
+        if (!destroyed && !card) accept(fresh, handle);
+        break;
+      } catch (failure) {
+        if (destroyed || card) return;
+        if (handle !== focus || failure?.status !== 404) {
+          resetUnavailable('Could not load this request.', failure?.message || 'GRAI did not answer.');
+          return;
+        }
+        // The address names a request GRAI does not have: show the first pending one.
+        missing = focus;
+        handle = first !== focus ? first : '';
+      }
+    }
+    if (destroyed) return;
+    if (!handle) renderEmptyQueueState();
+    if (missing) showError(`GRAI has no request ${missing}.`);
+  };
+
   const selectQueueItem = async handle => {
     if (!handle || destroyed || operation) return;
     const cached = queueByHandle.get(handle);
@@ -1034,7 +1073,12 @@ export function mountApprovalCard(win, options = {}) {
         updateQueueFromList(bootstrap.pendingQueue);
       }
 
-      if (queueMode && bootstrap?.initialData === undefined) {
+      if (queueMode && mode === 'loopback' && bootstrap?.initialData === undefined
+          && !Array.isArray(bootstrap?.pendingQueue)) {
+        byId('status-description').textContent = 'Loading requests…';
+        byId('status-badge').textContent = 'Loading';
+        void loadQueuePage(isNonEmptyString(bootstrap?.focus, 128) ? bootstrap.focus : '');
+      } else if (queueMode && bootstrap?.initialData === undefined) {
         const pending = pendingQueueItems();
         if (pending.length > 0) {
           void selectQueueItem(pending[0].handle);

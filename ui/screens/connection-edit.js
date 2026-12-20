@@ -2168,12 +2168,39 @@ export function mountConnectionEdit(win, options = {}) {
     }
   };
 
+  // GRAI's page carries no connection: it reads the one its address names through GRAI's
+  // API, which needs the session's token from this origin's storage.
+  const loadDetail = async connectionId => {
+    const requestedId = isNonEmptyString(connectionId, 128) ? connectionId : '';
+    if (!requestedId) {
+      applyInitialData({ notFound: true, requestedId: '' });
+      return;
+    }
+    byId('edit-ready-body').hidden = true;
+    byId('edit-connection-actions').hidden = true;
+    byId('edit-header-meta').hidden = true;
+    try {
+      const data = await transport.requestHttp('GET', `/api/connections/${encodeURIComponent(requestedId)}`);
+      if (!destroyed && !detail) applyInitialData(data);
+    } catch (err) {
+      if (destroyed || detail) return;
+      if (err?.status === 404) {
+        applyInitialData({ notFound: true, requestedId });
+      } else {
+        showError(err?.message || 'GRAI did not answer.', 'Could not load the connection');
+      }
+    }
+  };
+
   const transport = createTransport(win, {
     ...options,
     appInfo: { name: 'GRAI connection edit', version: '0.6.0' },
     displayModes: ['fullscreen', 'inline'],
-    onReady() {
+    onReady({ mode, bootstrap }) {
       syncThemeButtons();
+      if (mode === 'loopback' && bootstrap?.initialData === undefined) {
+        void loadDetail(bootstrap?.connectionId);
+      }
     },
     onInitialData(data) {
       applyInitialData(data);

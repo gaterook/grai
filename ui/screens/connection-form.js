@@ -2309,13 +2309,44 @@ export function mountConnectionForm(win, options = {}) {
     }
   };
 
+  // GRAI's page carries no catalog, names or form ticket: they come from GRAI's API, which
+  // needs the session's token from this origin's storage. The form gets a ticket when a
+  // connector's form opens (its schema answer) or before it is tested or saved.
+  const loadFromApi = async preselectType => {
+    let catalogData;
+    try {
+      catalogData = await transport.requestHttp('GET', '/api/catalog');
+    } catch (failure) {
+      if (!destroyed) showError(failure?.message || 'GRAI did not answer.', 'Could not load the connectors');
+      return;
+    }
+    if (destroyed) return;
+    let names = [];
+    try {
+      const list = await transport.requestHttp('GET', '/api/connections');
+      names = (Array.isArray(list?.items) ? list.items : []).map(c => c?.name).filter(n => typeof n === 'string');
+    } catch {
+      // The names only steer the proposed connection name; GRAI refuses a name in use.
+    }
+    if (destroyed) return;
+    applyIncomingData({
+      connectors: Array.isArray(catalogData?.types) ? catalogData.types : [],
+      cards: Array.isArray(catalogData?.cards) ? catalogData.cards : [],
+      existingNames: names,
+      ...(isNonEmptyString(preselectType, 64) ? { preselectType } : {}),
+    });
+  };
+
   const transport = createTransport(win, {
     ...options,
     appInfo: { name: 'GRAI connection form', version: '0.6.0' },
     displayModes: ['inline', 'fullscreen'],
-    onReady() {
+    onReady({ mode, bootstrap }) {
       updateSecurityBadge();
       transport.observeSize(byId('connection-form'));
+      if (mode === 'loopback' && bootstrap?.initialData === undefined) {
+        void loadFromApi(bootstrap?.preselectType);
+      }
     },
     onInitialData: applyIncomingData,
     onToolResult: applyIncomingData,

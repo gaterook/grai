@@ -3,6 +3,9 @@ package ui
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -75,8 +78,8 @@ func TestRenderMcpAppAllScreens(t *testing.T) {
 	}
 }
 
-func TestRenderLoopbackPageEscapesScriptTagAndValidatesJSON(t *testing.T) {
-	html, err := RenderLoopbackPage("approval-card", `{"mode":"loopback","ticket":"t1","evil":"</script><script>alert(1)</script>"}`)
+func TestRenderLoopbackPageEscapesScriptTag(t *testing.T) {
+	html, err := RenderLoopbackPage("approval-card", LoopbackPage{QueueMode: true, Focus: "</script><script>alert(1)</script>"})
 	if err != nil {
 		t.Fatalf("RenderLoopbackPage error: %v", err)
 	}
@@ -90,15 +93,15 @@ func TestRenderLoopbackPageEscapesScriptTagAndValidatesJSON(t *testing.T) {
 		t.Fatal("unescaped </script> leaked into loopback HTML")
 	}
 
-	if _, err := RenderLoopbackPage("approval-card", "{not-json"); err == nil {
-		t.Fatal("expected error for invalid JSON bootstrap")
+	if _, err := RenderLoopbackPage("does-not-exist", LoopbackPage{}); err == nil {
+		t.Fatal("expected error for unknown loopback screen")
 	}
 	if _, _, _, err := RenderMcpApp("does-not-exist"); err == nil {
 		t.Fatal("expected error for unknown screen")
 	}
 
 	// Verify connection-edit renders cleanly via RenderLoopbackPage with responsive & edit CSS embedded.
-	editHTML, err := RenderLoopbackPage("connection-edit", `{"mode":"loopback","csrfToken":"tok","initialData":{"id":"cn_1","name":"orders-db","type":"postgres","env":"dev"}}`)
+	editHTML, err := RenderLoopbackPage("connection-edit", LoopbackPage{ConnectionID: "cn_1"})
 	if err != nil {
 		t.Fatalf("RenderLoopbackPage(connection-edit) error: %v", err)
 	}
@@ -107,6 +110,44 @@ func TestRenderLoopbackPageEscapesScriptTagAndValidatesJSON(t *testing.T) {
 	}
 	if !strings.Contains(editHTML, `.grai-connections-table`) || !strings.Contains(editHTML, `.grai-status-btn`) {
 		t.Fatal("expected responsive connections table and connection-edit CSS classes in StrippedKitCSS")
+	}
+}
+
+// A loopback page is a static shell: what it says about itself repeats its own address,
+// and no field can carry data from GRAI (M2).
+func TestLoopbackPageCarriesOnlyItsAddress(t *testing.T) {
+	typ := reflect.TypeOf(LoopbackPage{})
+	for i := 0; i < typ.NumField(); i++ {
+		if k := typ.Field(i).Type.Kind(); k != reflect.String && k != reflect.Bool {
+			t.Fatalf("LoopbackPage.%s is a %s: a page parameter is a string or a flag, never data", typ.Field(i).Name, k)
+		}
+	}
+	bootstrap := func(page LoopbackPage) map[string]json.RawMessage {
+		t.Helper()
+		html, err := RenderLoopbackPage("console", page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(extractBetween(t, html, `<script id="grai-bootstrap" type="application/json">`, "</script>")), &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := bootstrap(LoopbackPage{}); len(got) != 1 || string(got["mode"]) != `"loopback"` {
+		t.Fatalf("an empty page must say only that it is GRAI's page, got %v", got)
+	}
+	got := bootstrap(LoopbackPage{QueueMode: true, ConsoleURL: "/console", Focus: "ap_1", ConnectionID: "cn_1", PreselectType: "postgres"})
+	keys := make([]string, 0, len(got))
+	for k, v := range got {
+		keys = append(keys, k)
+		if v[0] != '"' && string(v) != "true" {
+			t.Fatalf("page parameter %s must be a string or true, got %s", k, v)
+		}
+	}
+	sort.Strings(keys)
+	if want := "connectionId consoleUrl focus mode preselectType queueMode"; strings.Join(keys, " ") != want {
+		t.Fatalf("page parameters %v, want %s", keys, want)
 	}
 }
 
