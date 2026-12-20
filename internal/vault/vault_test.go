@@ -54,7 +54,7 @@ func TestOpenCreatesSecureFilesAndReopens(t *testing.T) {
 		t.Fatalf("generation MAC verify failed: err=%v mac=%q", err, genMAC)
 	}
 
-	ct, err := v.EncryptSecret("sec_1", 1, []byte("super-secret-value"))
+	ct, err := v.EncryptSecretFor(ConnectionSecret("cn_1"), "/credentials/password", 1, []byte("super-secret-value"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +72,7 @@ func TestOpenCreatesSecureFilesAndReopens(t *testing.T) {
 	if !v2.VerifyGenerationMAC(genMAC) {
 		t.Fatal("reopened vault failed to verify generation MAC")
 	}
-	pt, err := v2.DecryptSecret("sec_1", 1, ct)
+	pt, err := v2.DecryptSecretFor(ConnectionSecret("cn_1"), "/credentials/password", 1, ct)
 	if err != nil {
 		t.Fatalf("decrypt after reopen: %v", err)
 	}
@@ -81,27 +81,80 @@ func TestOpenCreatesSecureFilesAndReopens(t *testing.T) {
 	}
 }
 
+// V-04 part 3: a ciphertext opens only in the slot it was written for: its owner's kind
+// and id, its field and its version.
 func TestSecretAADTamperDetection(t *testing.T) {
-	v, err := Open(t.TempDir())
+	v, err := OpenWithOptions(t.TempDir(), OpenOptions{DisableOSKeystore: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer v.Close()
 
-	ct, err := v.EncryptSecret("conn1/password", 2, []byte("hunter2"))
+	prod := ConnectionSecret("cn_prod")
+	ct, err := v.EncryptSecretFor(prod, "/credentials/password", 2, []byte("hunter2"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v.DecryptSecret("conn1/password", 1, ct); !errors.Is(err, ErrDecryptFailed) {
-		t.Fatalf("expected ErrDecryptFailed on wrong version, got %v", err)
+	if pt, err := v.DecryptSecretFor(prod, "/credentials/password", 2, ct); err != nil || string(pt) != "hunter2" {
+		t.Fatalf("own slot: %q %v", pt, err)
 	}
-	if _, err := v.DecryptSecret("conn2/password", 2, ct); !errors.Is(err, ErrDecryptFailed) {
-		t.Fatalf("expected ErrDecryptFailed on wrong id, got %v", err)
+	for name, try := range map[string]func() ([]byte, error){
+		"version": func() ([]byte, error) { return v.DecryptSecretFor(prod, "/credentials/password", 1, ct) },
+		"connection": func() ([]byte, error) {
+			return v.DecryptSecretFor(ConnectionSecret("cn_dev"), "/credentials/password", 2, ct)
+		},
+		"field": func() ([]byte, error) { return v.DecryptSecretFor(prod, "/auth/token", 2, ct) },
+		"draft of that id": func() ([]byte, error) {
+			return v.DecryptSecretFor(DraftSecret("cn_prod"), "/credentials/password", 2, ct)
+		},
+		"legacy row id": func() ([]byte, error) { return v.DecryptLegacySecret("cn_prod:/credentials/password", 2, ct) },
+	} {
+		if _, err := try(); !errors.Is(err, ErrDecryptFailed) {
+			t.Errorf("another %s opened the secret: %v", name, err)
+		}
 	}
 	tampered := append([]byte(nil), ct...)
 	tampered[len(tampered)-1] ^= 0xff
-	if _, err := v.DecryptSecret("conn1/password", 2, tampered); !errors.Is(err, ErrDecryptFailed) {
+	if _, err := v.DecryptSecretFor(prod, "/credentials/password", 2, tampered); !errors.Is(err, ErrDecryptFailed) {
 		t.Fatalf("expected ErrDecryptFailed on tampered tag, got %v", err)
+	}
+	for name, o := range map[string]SecretOwner{"kind": {Kind: "endpoint", ID: "ep_1"}, "id": {Kind: SecretOwnerConnection}} {
+		if _, err := v.EncryptSecretFor(o, "/credentials/password", 1, []byte("x")); err == nil {
+			t.Errorf("an owner without a valid %s was accepted", name)
+		}
+	}
+	if _, err := v.EncryptSecretFor(prod, "", 1, []byte("x")); err == nil {
+		t.Error("a secret without a field was accepted")
+	}
+	if _, err := v.EncryptSecretFor(prod, "/credentials/password", 0, []byte("x")); err == nil {
+		t.Error("a secret without a version was accepted")
+	}
+}
+
+// A ciphertext of an earlier release opens only through the legacy decrypt, under the
+// row id it was written with.
+func TestLegacySecretDecrypt(t *testing.T) {
+	v, err := OpenWithOptions(t.TempDir(), OpenOptions{DisableOSKeystore: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	aad, err := legacySecretAAD("cn_1:/credentials/password", 3)
+	if err != nil || string(aad) != "secret:cn_1:/credentials/password:v3" {
+		t.Fatalf("legacy AAD %q %v", aad, err)
+	}
+	ct, err := v.sealSecret(aad, []byte("old"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pt, err := v.DecryptLegacySecret("cn_1:/credentials/password", 3, ct); err != nil || string(pt) != "old" {
+		t.Fatalf("legacy decrypt: %q %v", pt, err)
+	}
+	if _, err := v.DecryptLegacySecret("cn_2:/credentials/password", 3, ct); !errors.Is(err, ErrDecryptFailed) {
+		t.Fatalf("legacy decrypt under another id: %v", err)
+	}
+	if _, err := v.DecryptSecretFor(ConnectionSecret("cn_1"), "/credentials/password", 3, ct); !errors.Is(err, ErrDecryptFailed) {
+		t.Fatalf("a legacy ciphertext opened for its slot: %v", err)
 	}
 }
 
@@ -458,7 +511,7 @@ func TestZeroBytesAndClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	v.Close()
-	if _, err := v.EncryptSecret("id", 1, []byte("x")); !errors.Is(err, ErrClosed) {
+	if _, err := v.EncryptSecretFor(ConnectionSecret("cn_1"), "/f", 1, []byte("x")); !errors.Is(err, ErrClosed) {
 		t.Fatalf("expected ErrClosed, got %v", err)
 	}
 }

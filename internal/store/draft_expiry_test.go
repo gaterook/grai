@@ -211,18 +211,18 @@ func TestPurgeRemovesExpiredDraftsWithTheirSecrets(t *testing.T) {
 	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM draft_secrets WHERE draft_id = ?`, old.ID).Scan(&secrets); err != nil || secrets != 0 {
 		t.Fatalf("secrets of a purged draft remain: %d %v", secrets, err)
 	}
-	changes, err := st.ListSetupChanges(ctx, 10)
+	changes, err := st.ListSetupChanges(ctx, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(changes) == 0 || changes[0].What != "drafts-expired" || changes[0].Subject != "draft-dr_old" ||
-		!strings.Contains(string(changes[0].DetailsJSON), `"secrets":1`) {
+	if last := changes[len(changes)-1]; len(changes) == 0 || last.What != "drafts-expired" || last.Subject != "draft-dr_old" ||
+		!strings.Contains(string(last.DetailsJSON), `"secrets":1`) {
 		t.Fatalf("no drafts-expired row: %+v", changes)
 	}
 	if purged, err := st.PurgeExpiredConnectionDrafts(ctx); err != nil || len(purged) != 0 {
 		t.Fatalf("second purge: %v %v", purged, err)
 	}
-	if after, _ := st.ListSetupChanges(ctx, 10); len(after) != len(changes) {
+	if after, _ := st.ListSetupChanges(ctx, 0); len(after) != len(changes) {
 		t.Fatal("an empty purge wrote an audit row")
 	}
 }

@@ -13,7 +13,7 @@
 //     keyring generation to detect rollback while preserving full backward
 //     compatibility across key-protection upgrades.
 //   - Purpose-scoped 256-bit subkeys are derived via HKDF-SHA256 for secrets
-//     (XChaCha20-Poly1305 with AAD "secret:<id>:v<version>"), row MACs
+//     (XChaCha20-Poly1305 whose AAD binds the owner, field and version), row MACs
 //     (HMAC-SHA256), the audit head (HMAC-SHA256) and handles (XChaCha20-Poly1305
 //     sealed opaque handles, max 8192B payload).
 //   - An ephemeral ECDH P-256 keypair per daemon session decrypts browser widget
@@ -533,13 +533,98 @@ func (v *Vault) VerifyGenerationMAC(mac string) bool {
 	return hmac.Equal([]byte(expected), []byte(mac))
 }
 
-// EncryptSecret encrypts plaintext with XChaCha20-Poly1305 under the derived
-// secrets key, binding AAD to (secretID, version): "secret:<id>:v<version>".
-// Returned bytes are nonce (24 bytes) || ciphertext || poly1305 tag (16 bytes).
-func (v *Vault) EncryptSecret(id string, version int, plaintext []byte) ([]byte, error) {
-	if id == "" || version < 1 {
+// SecretOwner names the row a secret belongs to. Its kind is SecretOwnerConnection
+// or SecretOwnerDraft and its ID is the connection's or draft's id.
+type SecretOwner struct {
+	Kind string
+	ID   string
+}
+
+// Secret owner kinds.
+const (
+	SecretOwnerConnection = "connection"
+	SecretOwnerDraft      = "draft"
+)
+
+// ConnectionSecret names a secret of a saved connection.
+func ConnectionSecret(connectionID string) SecretOwner {
+	return SecretOwner{Kind: SecretOwnerConnection, ID: connectionID}
+}
+
+// DraftSecret names a secret of a connection draft.
+func DraftSecret(draftID string) SecretOwner {
+	return SecretOwner{Kind: SecretOwnerDraft, ID: draftID}
+}
+
+// secretAAD binds a ciphertext to its owner, its field and its version, so it opens
+// only in the slot it was written for: copied to another connection, draft or field,
+// it fails to decrypt.
+func secretAAD(o SecretOwner, field string, version int) ([]byte, error) {
+	if (o.Kind != SecretOwnerConnection && o.Kind != SecretOwnerDraft) || o.ID == "" || field == "" || version < 1 {
+		return nil, errors.New("vault: a secret needs an owner kind, an owner id, a field and a version >= 1")
+	}
+	return canonical.Marshal(map[string]any{
+		"t":  "secret/v2",
+		"o":  o.Kind,
+		"id": o.ID,
+		"f":  field,
+		"v":  version,
+	})
+}
+
+// legacySecretAAD is the AAD of releases before secrets were bound to their owner and
+// field: "secret:<row id>:v<version>". Only the one-time re-encryption reads it.
+func legacySecretAAD(rowID string, version int) ([]byte, error) {
+	if rowID == "" || version < 1 {
 		return nil, errors.New("vault: secret id must be non-empty and version >= 1")
 	}
+	return []byte(fmt.Sprintf("secret:%s:v%d", rowID, version)), nil
+}
+
+// EncryptSecretFor encrypts plaintext with XChaCha20-Poly1305 under the derived
+// secrets key for the slot (owner, field, version). Returned bytes are nonce (24
+// bytes) || ciphertext || poly1305 tag (16 bytes).
+func (v *Vault) EncryptSecretFor(o SecretOwner, field string, version int, plaintext []byte) ([]byte, error) {
+	aad, err := secretAAD(o, field, version)
+	if err != nil {
+		return nil, err
+	}
+	return v.sealSecret(aad, plaintext)
+}
+
+// DecryptSecretFor opens a ciphertext written by EncryptSecretFor for the same owner,
+// field and version. A ciphertext of any other slot fails with ErrDecryptFailed.
+func (v *Vault) DecryptSecretFor(o SecretOwner, field string, version int, ciphertext []byte) ([]byte, error) {
+	aad, err := secretAAD(o, field, version)
+	if err != nil {
+		return nil, err
+	}
+	return v.openSecret(aad, ciphertext)
+}
+
+// DecryptLegacySecret opens a ciphertext written before secrets were bound to their
+// owner and field, under the row id it was written with. Only the one-time
+// re-encryption uses it.
+func (v *Vault) DecryptLegacySecret(rowID string, version int, ciphertext []byte) ([]byte, error) {
+	aad, err := legacySecretAAD(rowID, version)
+	if err != nil {
+		return nil, err
+	}
+	return v.openSecret(aad, ciphertext)
+}
+
+// EncryptLegacySecret writes a ciphertext in the format of releases before secrets
+// were bound to their owner and field. GRAI itself never writes this format; tests
+// use it to build databases of earlier releases for the one-time re-encryption.
+func (v *Vault) EncryptLegacySecret(rowID string, version int, plaintext []byte) ([]byte, error) {
+	aad, err := legacySecretAAD(rowID, version)
+	if err != nil {
+		return nil, err
+	}
+	return v.sealSecret(aad, plaintext)
+}
+
+func (v *Vault) sealSecret(aad, plaintext []byte) ([]byte, error) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 	if v.closed {
@@ -553,18 +638,12 @@ func (v *Vault) EncryptSecret(id string, version int, plaintext []byte) ([]byte,
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, fmt.Errorf("vault: nonce: %w", err)
 	}
-	aad := secretAAD(id, version)
 	out := make([]byte, len(nonce), len(nonce)+len(plaintext)+aead.Overhead())
 	copy(out, nonce)
 	return aead.Seal(out, nonce, plaintext, aad), nil
 }
 
-// DecryptSecret authenticates and decrypts ciphertext produced by EncryptSecret
-// for the exact (id, version) tuple.
-func (v *Vault) DecryptSecret(id string, version int, ciphertext []byte) ([]byte, error) {
-	if id == "" || version < 1 {
-		return nil, errors.New("vault: secret id must be non-empty and version >= 1")
-	}
+func (v *Vault) openSecret(aad, ciphertext []byte) ([]byte, error) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 	if v.closed {
@@ -579,15 +658,11 @@ func (v *Vault) DecryptSecret(id string, version int, ciphertext []byte) ([]byte
 	}
 	nonce := ciphertext[:aead.NonceSize()]
 	body := ciphertext[aead.NonceSize():]
-	plaintext, err := aead.Open(nil, nonce, body, secretAAD(id, version))
+	plaintext, err := aead.Open(nil, nonce, body, aad)
 	if err != nil {
 		return nil, ErrDecryptFailed
 	}
 	return plaintext, nil
-}
-
-func secretAAD(id string, version int) []byte {
-	return []byte(fmt.Sprintf("secret:%s:v%d", id, version))
 }
 
 // RowMAC computes a base64url-encoded HMAC-SHA256 over (purpose, canonicalBytes)

@@ -182,6 +182,11 @@ func (s *Store) init() error {
 		return fmt.Errorf("store: record migration v3: %w", err)
 	}
 
+	// Bind secrets of an earlier release to their owner and field (once).
+	if err := s.reencryptLegacySecrets(ctx); err != nil {
+		return fmt.Errorf("store: bind stored secrets: %w", err)
+	}
+
 	// Ensure initial empty audit anchor exists if audit tables are empty and no anchor yet.
 	if _, err := s.GetMeta(ctx, audit.HeadAnchorMetaKey); errors.Is(err, ErrNotFound) {
 		heads, err := s.currentAuditHeads(ctx, s.db)
@@ -518,7 +523,7 @@ func scanConnection(row *sql.Row) (Connection, error) {
 	return c, nil
 }
 
-// ── Secrets (encrypted via Vault XChaCha20-Poly1305 with AAD secret:<id>:v<version>) ────────────
+// ── Secrets (encrypted via Vault XChaCha20-Poly1305, bound to owner, field and version) ─────────
 
 func (s *Store) PutSecret(ctx context.Context, connID, field string, plaintext []byte, source string, metadata json.RawMessage) (SecretMeta, error) {
 	if source == "" {
@@ -537,7 +542,7 @@ func (s *Store) PutSecret(ctx context.Context, connID, field string, plaintext [
 		if errors.Is(err, sql.ErrNoRows) {
 			id := connID + ":" + field
 			ver := 1
-			ct, err := s.vault.EncryptSecret(id, ver, plaintext)
+			ct, err := s.vault.EncryptSecretFor(vault.ConnectionSecret(connID), field, ver, plaintext)
 			if err != nil {
 				return err
 			}
@@ -554,7 +559,7 @@ func (s *Store) PutSecret(ctx context.Context, connID, field string, plaintext [
 			return err
 		}
 		newVer := existingVer + 1
-		ct, err := s.vault.EncryptSecret(existingID, newVer, plaintext)
+		ct, err := s.vault.EncryptSecretFor(vault.ConnectionSecret(connID), field, newVer, plaintext)
 		if err != nil {
 			return err
 		}
@@ -569,6 +574,9 @@ func (s *Store) PutSecret(ctx context.Context, connID, field string, plaintext [
 	return meta, err
 }
 
+// GetSecret decrypts the secret field of a connection. The ciphertext opens only for
+// the connection and field it was written for: a row copied from another connection or
+// field fails with ErrSecretMisplaced, whatever its id column says.
 func (s *Store) GetSecret(ctx context.Context, connID, field string) ([]byte, SecretMeta, error) {
 	var m SecretMeta
 	var ct []byte
@@ -584,9 +592,9 @@ func (s *Store) GetSecret(ctx context.Context, connID, field string) ([]byte, Se
 		return nil, SecretMeta{}, err
 	}
 	m.MetadataJSON = json.RawMessage(metaStr)
-	pt, err := s.vault.DecryptSecret(m.ID, m.Version, ct)
+	pt, err := s.vault.DecryptSecretFor(vault.ConnectionSecret(connID), field, m.Version, ct)
 	if err != nil {
-		return nil, SecretMeta{}, err
+		return nil, SecretMeta{}, secretOpenError(err, field, connID)
 	}
 	return pt, m, nil
 }
@@ -1860,7 +1868,7 @@ func (s *Store) PutDraftSecret(ctx context.Context, draftID, field string, plain
 		if errors.Is(err, sql.ErrNoRows) {
 			id := "draft:" + draftID + ":" + field
 			ver := 1
-			ct, err := s.vault.EncryptSecret(id, ver, plaintext)
+			ct, err := s.vault.EncryptSecretFor(vault.DraftSecret(draftID), field, ver, plaintext)
 			if err != nil {
 				return err
 			}
@@ -1877,7 +1885,7 @@ func (s *Store) PutDraftSecret(ctx context.Context, draftID, field string, plain
 			return err
 		}
 		newVer := existingVer + 1
-		ct, err := s.vault.EncryptSecret(existingID, newVer, plaintext)
+		ct, err := s.vault.EncryptSecretFor(vault.DraftSecret(draftID), field, newVer, plaintext)
 		if err != nil {
 			return err
 		}
@@ -1914,9 +1922,9 @@ func (s *Store) GetDraftSecret(ctx context.Context, draftID, field string) ([]by
 		return nil, SecretMeta{}, &DraftExpiredError{ID: draftID, ExpiresAt: expiresAt}
 	}
 	m.MetadataJSON = json.RawMessage(metaStr)
-	pt, err := s.vault.DecryptSecret(m.ID, m.Version, ct)
+	pt, err := s.vault.DecryptSecretFor(vault.DraftSecret(draftID), field, m.Version, ct)
 	if err != nil {
-		return nil, SecretMeta{}, err
+		return nil, SecretMeta{}, secretOpenError(err, field, "draft "+draftID)
 	}
 	return pt, m, nil
 }

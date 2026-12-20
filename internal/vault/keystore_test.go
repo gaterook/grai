@@ -197,7 +197,7 @@ func TestOSKeystoreCreateAndReopenWithoutPlaintextFile(t *testing.T) {
 		t.Fatalf("unexpected keyring protection metadata: %+v", kr)
 	}
 
-	ct, err := v.EncryptSecret("db/pass", 1, []byte("top-secret"))
+	ct, err := v.EncryptSecretFor(ConnectionSecret("cn_db"), "/credentials/password", 1, []byte("top-secret"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,9 +216,9 @@ func TestOSKeystoreCreateAndReopenWithoutPlaintextFile(t *testing.T) {
 	if !v2.VerifyGenerationMAC(genMAC) {
 		t.Fatal("reopened OS-protected vault failed GenerationMAC check")
 	}
-	pt, err := v2.DecryptSecret("db/pass", 1, ct)
+	pt, err := v2.DecryptSecretFor(ConnectionSecret("cn_db"), "/credentials/password", 1, ct)
 	if err != nil {
-		t.Fatalf("DecryptSecret: %v", err)
+		t.Fatalf("DecryptSecretFor: %v", err)
 	}
 	if string(pt) != "top-secret" {
 		t.Fatalf("got %q, want %q", pt, "top-secret")
@@ -279,7 +279,7 @@ func TestLegacyPlaintextVaultSeamlessMigrationPreservesGenerationMAC(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	origCT, err := vLegacy.EncryptSecret("legacy/token", 1, []byte("legacy-secret-value"))
+	origCT, err := vLegacy.EncryptSecretFor(ConnectionSecret("cn_legacy"), "/auth/token", 1, []byte("legacy-secret-value"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,7 +299,7 @@ func TestLegacyPlaintextVaultSeamlessMigrationPreservesGenerationMAC(t *testing.
 	if !vUpgraded.VerifyGenerationMAC(origMAC) {
 		t.Fatal("migrated vault MUST preserve legacy GenerationMAC for existing grai.db compatibility")
 	}
-	pt, err := vUpgraded.DecryptSecret("legacy/token", 1, origCT)
+	pt, err := vUpgraded.DecryptSecretFor(ConnectionSecret("cn_legacy"), "/auth/token", 1, origCT)
 	if err != nil || string(pt) != "legacy-secret-value" {
 		t.Fatalf("failed to decrypt legacy secret after migration: pt=%q err=%v", pt, err)
 	}
