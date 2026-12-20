@@ -361,23 +361,85 @@ func (e *Engine) ListActivity(ctx context.Context, limitN int, includeVerify boo
 
 // ListActivityForClient lists the activity a model's session may read: the tool calls of
 // its own client, whose results it already had, and the setup changes, which carry none.
+// An action whose connector wrote a version for the model (ActionPreview.ModelText) is
+// summarized from that version. Rows and the chain check come without audit hashes (see
+// modelChain).
 func (e *Engine) ListActivityForClient(ctx context.Context, clientName string, limitN int, includeVerify bool) (ActivityReport, error) {
-	return e.listActivity(ctx, limitN, includeVerify, func(it ActivityEntry) bool {
+	rep, err := e.listActivity(ctx, limitN, includeVerify, func(it ActivityEntry) bool {
 		return it.Kind != "tool_call" || sameClient(it.Client, clientName)
 	})
+	if err != nil {
+		return rep, err
+	}
+	type version struct {
+		text     string
+		replaces bool
+	}
+	versions := map[string]version{}
+	for i := range rep.Items {
+		it := &rep.Items[i]
+		it.Hash = ""
+		if !it.quotesAction || it.ApprovalID == "" {
+			continue
+		}
+		v, seen := versions[it.ApprovalID]
+		if !seen {
+			v.text, v.replaces = e.modelApprovalText(ctx, it.ApprovalID)
+			versions[it.ApprovalID] = v
+		}
+		if v.replaces {
+			it.SummaryReason = compactOneLine(v.text, maxSummaryReasonRunes)
+		}
+	}
+	if rep.Chain != nil {
+		chain := modelChain(*rep.Chain)
+		rep.Chain = &chain
+	}
+	return rep, nil
+}
+
+// modelChain is a check of the audit chain as a model's session reads it. A
+// row's audit hash covers every field of the row, the action hash too, which
+// no model's view shows, and the rows before it: with the hashes a model could
+// test guesses of what it isn't shown offline. So a model's views leave out
+// every audit hash, and keep whether the chain verified, how many rows it
+// holds and where it broke. The person's views keep the hashes.
+func modelChain(c AuditChainUI) AuditChainUI {
+	c.HeadHash = ""
+	return c
 }
 
 // GetActivityDetailForClient returns the detail of a tool call of the client or of a
-// setup change, and ErrNotFound for another client's tool call.
+// setup change, and ErrNotFound for another client's tool call. The action of a tool call
+// is the version its connector wrote for the model, when it wrote one. The detail comes
+// without the row's audit hashes.
 func (e *Engine) GetActivityDetailForClient(ctx context.Context, clientName, kind string, id int64) (ActivityDetail, error) {
-	det, err := e.GetActivityDetail(ctx, kind, id)
+	det, err := e.activityDetail(ctx, kind, id, true)
 	if err != nil {
 		return ActivityDetail{}, err
 	}
 	if det.Kind == "tool_call" && !sameClient(det.Client, clientName) {
 		return ActivityDetail{}, ErrNotFound
 	}
+	// See modelChain.
+	det.RowSHA256, det.PrevSHA256 = "", ""
 	return det, nil
+}
+
+// modelApprovalText returns what a model's session reads in place of the action text the
+// activity log keeps for approval id: the version its connector wrote for the model, masked
+// and bounded as the log keeps action text, or nothing when the approval cannot be read to
+// tell. It reports false when the session reads the log's text.
+func (e *Engine) modelApprovalText(ctx context.Context, id string) (string, bool) {
+	ap, err := e.store.GetApproval(ctx, id)
+	var preview gpp.ActionPreview
+	if err != nil || json.Unmarshal(ap.ActionPreviewJSON, &preview) != nil {
+		return "", true
+	}
+	if preview.ModelText == "" {
+		return "", false
+	}
+	return boundAuditText(e.masker.Text(preview.ModelText, nil, mask.SecretsOnly).Text, maxAuditDetailFieldBytes), true
 }
 
 func (e *Engine) listActivity(ctx context.Context, limitN int, includeVerify bool, keep func(ActivityEntry) bool) (ActivityReport, error) {
@@ -427,6 +489,7 @@ func (e *Engine) listActivity(ctx context.Context, limitN int, includeVerify boo
 		}
 
 		summaryReason := ""
+		quotesAction := false
 		switch outcome {
 		case "denied", "blocked":
 			summaryReason = firstNonEmptyStr(det.PolicyReason, r.ErrorMessage, formatPolicyReason(r.RuleID, "", ""))
@@ -439,6 +502,7 @@ func (e *Engine) listActivity(ctx context.Context, limitN int, includeVerify boo
 		default:
 			if det.ActionText != "" {
 				summaryReason = det.ActionText
+				quotesAction = true
 			} else if r.ResultPreview != "" {
 				summaryReason = r.ResultPreview
 			}
@@ -475,6 +539,7 @@ func (e *Engine) listActivity(ctx context.Context, limitN int, includeVerify boo
 			Detail:         firstNonEmptyStr(r.ErrorMessage, det.ErrorDetail),
 			SummaryReason:  summaryReason,
 			HasDetails:     true,
+			quotesAction:   quotesAction,
 		})
 	}
 
@@ -558,17 +623,23 @@ func (e *Engine) listActivity(ctx context.Context, limitN int, includeVerify boo
 // GetActivityDetail fetches and enriches full masked details for one audit_tool_calls or
 // audit_setup_changes row (supporting both new audit_call_details rows and historical rows).
 func (e *Engine) GetActivityDetail(ctx context.Context, kind string, id int64) (ActivityDetail, error) {
+	return e.activityDetail(ctx, kind, id, false)
+}
+
+// activityDetail reads one activity row for the person, or for a model's session when
+// forModel is set.
+func (e *Engine) activityDetail(ctx context.Context, kind string, id int64, forModel bool) (ActivityDetail, error) {
 	if id <= 0 {
 		return ActivityDetail{}, fmt.Errorf("%w: activity id must be positive", ErrInvalidInput)
 	}
 	k := strings.ToLower(strings.TrimSpace(kind))
 	switch k {
 	case "tool_call":
-		return e.getToolCallActivityDetail(ctx, id)
+		return e.getToolCallActivityDetail(ctx, id, forModel)
 	case "setup_change":
 		return e.getSetupChangeActivityDetail(ctx, id)
 	case "":
-		if det, err := e.getToolCallActivityDetail(ctx, id); err == nil {
+		if det, err := e.getToolCallActivityDetail(ctx, id, forModel); err == nil {
 			return det, nil
 		} else if !errors.Is(err, ErrNotFound) {
 			return ActivityDetail{}, err
@@ -579,7 +650,7 @@ func (e *Engine) GetActivityDetail(ctx context.Context, kind string, id int64) (
 	}
 }
 
-func (e *Engine) getToolCallActivityDetail(ctx context.Context, id int64) (ActivityDetail, error) {
+func (e *Engine) getToolCallActivityDetail(ctx context.Context, id int64, forModel bool) (ActivityDetail, error) {
 	row, err := e.store.GetToolCallByID(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
 		return ActivityDetail{}, ErrNotFound
@@ -667,6 +738,14 @@ func (e *Engine) getToolCallActivityDetail(ctx context.Context, id int64) (Activ
 		if json.Unmarshal(linkedAp.ActionPreviewJSON, &prev) == nil && strings.TrimSpace(prev.Text) != "" {
 			actionLang = normalizeActivityLanguage(prev.Language, connType, row.ToolName)
 			actionText = maskSafe(prev.Text)
+		}
+	}
+	if forModel && apID != "" {
+		// The log keeps the action as the person reviewed it. A model's session reads the
+		// version its connector wrote for the model, and nothing when the approval cannot
+		// be read to tell.
+		if text, replaces := e.modelApprovalText(ctx, apID); replaces {
+			actionText = text
 		}
 	}
 	if actionText == "" && len(row.ArgsMaskedJSON) > 0 {

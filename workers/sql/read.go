@@ -26,6 +26,39 @@ func structured(value any, truncated bool) (gpp.ToolResult, error) {
 	return result, nil
 }
 
+// escapedLength returns the length of s once encoding/json has escaped it,
+// without its quotes and without copying s. encoding/json writes U+FFFD in
+// place of a byte that is not UTF-8.
+func escapedLength(s string) int {
+	n := 0
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			switch {
+			case c == '"' || c == '\\' || c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t':
+				n += 2
+			case c < 0x20 || c == '<' || c == '>' || c == '&':
+				n += 6
+			default:
+				n++
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && size == 1:
+			n += len("\ufffd")
+		case r == '\u2028' || r == '\u2029':
+			n += 6
+		default:
+			n += size
+		}
+		i += size
+	}
+	return n
+}
+
 func (q query) run(ctx context.Context, tx *sql.Tx, limits gpp.Limits) (gpp.ToolResult, error) {
 	var empty gpp.ToolResult
 	rows, err := tx.QueryContext(ctx, q.statement, q.values...)
@@ -66,6 +99,15 @@ func (q query) run(ctx context.Context, tx *sql.Tx, limits gpp.Limits) (gpp.Tool
 		}
 		table.Columns = append(table.Columns, col)
 	}
+	// Names come from the server. Measure them as encoding will write them,
+	// where a control byte takes six bytes, before encoding them.
+	size := 0
+	for _, col := range table.Columns {
+		size += escapedLength(col.Name) + escapedLength(col.Type) + escapedLength(col.SourceSchema) + escapedLength(col.SourceTable) + escapedLength(col.SourceColumn)
+	}
+	if size > gpp.MaxFrameBytes/4 {
+		return empty, errObject
+	}
 	n, err := json.Marshal(table.Columns)
 	if err != nil || len(n) > gpp.MaxFrameBytes/4 {
 		return empty, errObject
@@ -73,6 +115,9 @@ func (q query) run(ctx context.Context, tx *sql.Tx, limits gpp.Limits) (gpp.Tool
 	left := min(limits.MaxResponseBytes, int64(gpp.MaxFrameBytes/2)) - int64(len(n))
 	reason := ""
 	for rows.Next() {
+		// rows.Next has read the whole row. The checks below bound what the
+		// result keeps of all rows, so the read budget only bounds each row.
+		q.budget.Renew()
 		if len(table.Rows) >= q.limit {
 			reason = "row_limit"
 			break
@@ -90,6 +135,10 @@ func (q query) run(ctx context.Context, tx *sql.Tx, limits gpp.Limits) (gpp.Tool
 			case []byte:
 				if !utf8.Valid(v) || strings.EqualFold(types[i].DatabaseTypeName(), "BLOB") {
 					values[i] = fmt.Sprintf("[binary: %d bytes]", len(v))
+				} else if int64(len(v)) > left || limits.MaxCellChars > 0 && utf8.RuneCount(v) > limits.MaxCellChars {
+					// Measure text before copying it: the check below
+					// would drop it anyway.
+					reason = "size_limit"
 				} else {
 					values[i] = string(v)
 				}
@@ -110,6 +159,8 @@ func (q query) run(ctx context.Context, tx *sql.Tx, limits gpp.Limits) (gpp.Tool
 			}
 			if text, ok := values[i].(string); ok && (int64(len(text)) > left || limits.MaxCellChars > 0 && utf8.RuneCountInString(text) > limits.MaxCellChars) {
 				reason = "size_limit"
+			}
+			if reason != "" {
 				break
 			}
 		}
@@ -127,8 +178,26 @@ func (q query) run(ctx context.Context, tx *sql.Tx, limits gpp.Limits) (gpp.Tool
 		}
 		table.Rows = append(table.Rows, values)
 	}
+	if q.tool == "sql_execute" && q.kind != "sqlite" {
+		// A change commits only after its statement has run to the end. Read
+		// the RETURNING rows the result leaves out here, one budget per row,
+		// rather than in rows.Close with one budget for all of them. SQLite
+		// makes every change in the first step and keeps the rows in memory.
+		for rows.Next() {
+			q.budget.Renew()
+		}
+	}
 	if err := rows.Err(); err != nil {
-		return empty, err
+		if !oversized(err, q.budget) {
+			return empty, err
+		}
+		// Keep the rows read before a row larger than the worker reads. A
+		// change fails instead and rolls back, and so does a result that
+		// would keep no row at all.
+		if q.tool == "sql_execute" || len(table.Rows) == 0 {
+			return empty, errTooLarge
+		}
+		reason = "size_limit"
 	}
 	// The core masks cells using source metadata, then renders the single
 	// masked table into both structured and text responses.

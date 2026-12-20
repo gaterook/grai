@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 )
 
 func Drivers() map[string]worker.Driver {
@@ -45,7 +47,13 @@ func str(v any) string {
 	}
 	return ""
 }
+
+// decode returns nil for invalid JSON and for a body the JSON budget refuses.
+// Answers of reads go through readJSON instead.
 func decode(b []byte) obj {
+	if jsonbudget.Check(b) != nil {
+		return nil
+	}
 	var v obj
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.UseNumber()
@@ -53,6 +61,13 @@ func decode(b []byte) obj {
 		return nil
 	}
 	return v
+}
+
+// same reports whether two JSON documents decode to equal values. A document
+// that does not decode, invalid or over the budget, matches nothing.
+func same(a, b []byte) bool {
+	x, y := decode(a), decode(b)
+	return x != nil && y != nil && reflect.DeepEqual(x, y)
 }
 func text(m obj, k string) string { s, _ := m[k].(string); return strings.TrimSpace(s) }
 func integer(m obj, k string, dflt, lo, hi int) int {

@@ -23,6 +23,7 @@ import (
 	"github.com/gaterook/grai/internal/canonical"
 	"github.com/gaterook/grai/internal/extmcp"
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/inspect"
 	"github.com/gaterook/grai/internal/limit"
 	"github.com/gaterook/grai/internal/mask"
 	"github.com/gaterook/grai/internal/policy"
@@ -974,6 +975,7 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 		// Explicit bypass authorizes a mutation, but never supplies a human
 		// approval ID. Prepare and bind it just as for a reviewed change.
 		bypass := dec.RuleID == "core.bypass" && cls.Kind == gpp.ClassificationMutation && e.nativeModule(mod)
+		var withheld *mask.Taint
 		if bypass {
 			current, action, state, prepErr := e.classifyAndDescribe(ctx, conn, connCfg, pv, mod, grant.ID, callID, toolName, argsRaw, true, recheck)
 			var unchanged noChange
@@ -987,8 +989,13 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 			if err != nil {
 				return ToolCallResponse{Status: "denied", RuleID: "core.prepare-error", Reason: "Unable to bind connector action."}, nil
 			}
+			withheld = preparedValues(action)
 		}
 		res, maskedCnt, err := e.executeConnectorTool(ctx, conn, *connCfg, mod, grant.ID, callID, toolName, argsRaw, bypass, "", preparedState, dec, recheck)
+		if withheld != nil {
+			res, err = e.withholdPrepared(res, err, withheld)
+			maskedCnt = res.MaskedCount
+		}
 		// The call ran, or failed, at the server: its audit rows are written even if the
 		// client cancels the request now.
 		ctx = context.WithoutCancel(ctx)
@@ -1108,17 +1115,7 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 			}
 		}
 		maskedArgs, _, _ := e.masker.TreeJSON(argsRaw, nil, dec.Mask)
-		if preview.Text == "" {
-			preview = gpp.ActionPreview{
-				Kind:     "tool_call",
-				Language: "json",
-				Text:     string(maskedArgs),
-				Target:   conn.Name,
-				Summary:  fmt.Sprintf("Run %s on %s (%s)", toolName, conn.Name, strings.ToUpper(conn.Env)),
-			}
-		}
-		preview.Text = e.masker.Text(preview.Text, nil, mask.SecretsOnly).Text
-		preview.Summary = e.masker.Text(preview.Summary, nil, mask.SecretsOnly).Text
+		preview = e.approvalPreview(preview, maskedArgs, conn, toolName)
 
 		if native {
 			preparedState, err = bindNativeAction(*mod, preparedState, preview.Payload)
@@ -1126,7 +1123,7 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 				return ToolCallResponse{Status: "denied", RuleID: "core.prepare-error", Reason: "Unable to bind connector action."}, nil
 			}
 		}
-		ticket, err := e.approvals.RequestOrReuse(ctx, approval.NewRequest{
+		return e.askApproval(ctx, approval.NewRequest{
 			Kind:          store.ApprovalKindToolCall,
 			EndpointID:    ep.ID,
 			EndpointSlug:  ep.Slug,
@@ -1146,44 +1143,132 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 			Preview:         preview,
 			PreparedState:   preparedState,
 			RuleID:          dec.RuleID,
-		})
-		if err != nil {
-			return ToolCallResponse{Status: "error", Reason: err.Error()}, nil
-		}
-		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
-		policyReason := formatPolicyReason(dec.RuleID, dec.Reason, dec.Hint)
-		// Store masked action & args under BOTH callID (received row) and approval ID (resolved/completed rows).
-		for _, cid := range []string{callID, ticket.Approval.ID} {
-			e.recordToolCallDetail(ctx, toolCallDetailInput{
-				CallID:         cid,
-				ConnectionType: conn.Type,
-				ConnectionEnv:  conn.Env,
-				ClientName:     grant.ClientName,
-				ToolName:       toolName,
-				ArgsRaw:        argsRaw,
-				MaskedArgs:     maskedArgs,
-				Preview:        preview,
-				PolicyReason:   policyReason,
-				ApprovalID:     ticket.Approval.ID,
-				MaskMode:       dec.Mask,
-			})
-		}
-		card := e.BuildApprovalCard(ctx, ticket.Approval)
-		return ToolCallResponse{
-			Status:       "pending",
-			Approval:     &ticket.Approval,
-			ApprovalCard: &card,
-			Inspection:   &ticket.Inspection,
-			ReviewURL:    card.ReviewURL,
-			ApprovalsURL: card.ApprovalsURL,
-			PendingCount: card.PendingCount,
-			RuleID:       dec.RuleID,
-			Reason:       dec.Reason,
-			Reused:       ticket.Reused,
-		}, nil
+		}, conn, dec), nil
 	}
 
 	return ToolCallResponse{Status: "denied", Reason: "Unsupported policy decision"}, nil
+}
+
+// approvalPreview returns the preview an approval keeps for a call: the connector's, or the
+// call's masked arguments when it gave no text, with its texts masked before they are stored.
+func (e *Engine) approvalPreview(preview gpp.ActionPreview, maskedArgs json.RawMessage, conn store.Connection, toolName string) gpp.ActionPreview {
+	if preview.Text == "" {
+		preview = gpp.ActionPreview{
+			Kind:     "tool_call",
+			Language: "json",
+			Text:     string(maskedArgs),
+			Target:   conn.Name,
+			Summary:  fmt.Sprintf("Run %s on %s (%s)", toolName, conn.Name, strings.ToUpper(conn.Env)),
+		}
+	}
+	preview.Text = e.masker.Text(preview.Text, nil, mask.SecretsOnly).Text
+	preview.ModelText = e.masker.Text(preview.ModelText, nil, mask.SecretsOnly).Text
+	preview.Summary = e.masker.Text(preview.Summary, nil, mask.SecretsOnly).Text
+	return preview
+}
+
+// askApproval stores a call as a pending approval, records its activity and answers with
+// the model's card. The answer inspects the card's text, not the whole action, which can
+// hold data the model may not see (ActionPreview.ModelText).
+func (e *Engine) askApproval(ctx context.Context, req approval.NewRequest, conn store.Connection, dec policy.Decision) ToolCallResponse {
+	ticket, err := e.approvals.RequestOrReuse(ctx, req)
+	if err != nil {
+		return ToolCallResponse{Status: "error", Reason: err.Error()}
+	}
+	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+	policyReason := formatPolicyReason(dec.RuleID, dec.Reason, dec.Hint)
+	// Store masked action & args under BOTH callID (received row) and approval ID (resolved/completed rows).
+	for _, cid := range []string{req.CallID, ticket.Approval.ID} {
+		e.recordToolCallDetail(ctx, toolCallDetailInput{
+			CallID:         cid,
+			ConnectionType: conn.Type,
+			ConnectionEnv:  conn.Env,
+			ClientName:     req.ClientLabel,
+			ToolName:       req.ToolName,
+			ArgsRaw:        req.Arguments,
+			MaskedArgs:     req.ArgumentsMasked,
+			Preview:        req.Preview,
+			PolicyReason:   policyReason,
+			ApprovalID:     ticket.Approval.ID,
+			MaskMode:       dec.Mask,
+		})
+	}
+	card := e.BuildApprovalCard(ctx, ticket.Approval)
+	inspection := cardInspection(card)
+	return ToolCallResponse{
+		Status:       "pending",
+		Approval:     &ticket.Approval,
+		ApprovalCard: &card,
+		Inspection:   &inspection,
+		ReviewURL:    card.ReviewURL,
+		ApprovalsURL: card.ApprovalsURL,
+		PendingCount: card.PendingCount,
+		RuleID:       dec.RuleID,
+		Reason:       dec.Reason,
+		Reused:       ticket.Reused,
+	}
+}
+
+// cardInspection is the inspection of the text a card shows.
+func cardInspection(card ApprovalCardView) inspect.Inspection {
+	segments := card.Request.Segments
+	if segments == nil {
+		segments = []inspect.Segment{}
+	}
+	return inspect.Inspection{Segments: segments, HiddenChars: card.Request.HiddenChars, Confusables: card.Request.Confusables}
+}
+
+// preparedValues returns the string values, at any depth, under the payload keys a connector
+// declared hidden from the model (ActionPreview.ModelHidden). The action's result and errors
+// reach the model with them masked wherever they occur: a write keeps the digest of the file
+// it replaces to check the file again, and the model may not read that file without
+// approval. Only the declaration decides. The call's arguments and the model's version of
+// the action are text the model wrote, so a value they repeat may be a guess it planted. It
+// returns nil when nothing is withheld.
+func preparedValues(preview gpp.ActionPreview) *mask.Taint {
+	// A payload that is not a JSON object has no keys to hide.
+	var payload map[string]any
+	_ = json.Unmarshal(preview.Payload, &payload)
+	var values []string
+	for _, key := range preview.ModelHidden {
+		eachJSONString(payload[key], func(s string) { values = append(values, s) })
+	}
+	withheld := mask.NewTaint()
+	withheld.AddAll(values)
+	if withheld.IsEmpty() {
+		return nil
+	}
+	return withheld
+}
+
+// eachJSONString calls fn with every string value in a decoded JSON value.
+func eachJSONString(v any, fn func(string)) {
+	switch t := v.(type) {
+	case string:
+		fn(t)
+	case []any:
+		for _, item := range t {
+			eachJSONString(item, fn)
+		}
+	case map[string]any:
+		for _, item := range t {
+			eachJSONString(item, fn)
+		}
+	}
+}
+
+// withholdPrepared masks the values preparedValues withholds in an action's result or error.
+func (e *Engine) withholdPrepared(res gpp.ToolResult, err error, withheld *mask.Taint) (gpp.ToolResult, error) {
+	if withheld == nil {
+		return res, err
+	}
+	defer withheld.Clear()
+	if err != nil {
+		return res, errors.New(e.masker.Text(err.Error(), withheld, mask.MaskPolicy{}).Text)
+	}
+	masked := e.masker.Result(res, withheld, mask.MaskPolicy{})
+	masked.Result.MaskedCount = res.MaskedCount + masked.Outcome.Fields
+	return masked.Result, nil
 }
 
 // ── Unified Human Approval Decision (NO PIN/Password) ───────────────────────────────────────────
@@ -1378,6 +1463,7 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 		}
 	}
 	res, _, execErr := e.executeConnectorTool(ctx, conn, connCfg, mod, ap.ClientID, ap.ID, ap.ToolName, args, true, ap.ID, ap.PreparedStateJSON, *verified.Decision, recheck)
+	res, execErr = e.withholdPrepared(res, execErr, preparedValues(preview))
 	if execErr != nil {
 		e.recordToolCallDetail(ctx, toolCallDetailInput{
 			CallID:         ap.ID,

@@ -469,10 +469,13 @@ type ActivityEntry struct {
 	RuleID         string `json:"ruleId,omitempty"`
 	ApprovalID     string `json:"approvalId,omitempty"`
 	DurationMs     *int64 `json:"durationMs,omitempty"`
-	Hash           string `json:"hash"`
+	Hash           string `json:"hash,omitempty"` // left out of a model's views
 	Detail         string `json:"detail,omitempty"`
 	SummaryReason  string `json:"summaryReason,omitempty"`
 	HasDetails     bool   `json:"hasDetails"`
+	// quotesAction says SummaryReason quotes the action text the log keeps, which a
+	// model's session reads in the version its connector wrote for the model.
+	quotesAction bool
 }
 
 // SetupDetailView captures structured metadata for setup_change audit entries.
@@ -522,8 +525,8 @@ type ActivityDetail struct {
 	MaskedCount    *int             `json:"maskedCount,omitempty"`
 	Truncated      *bool            `json:"truncated,omitempty"`
 	ResultSHA256   string           `json:"resultSha256,omitempty"`
-	RowSHA256      string           `json:"rowSha256"`
-	PrevSHA256     string           `json:"prevSha256"`
+	RowSHA256      string           `json:"rowSha256,omitempty"`  // left out of a model's views
+	PrevSHA256     string           `json:"prevSha256,omitempty"` // left out of a model's views
 	SetupDetail    *SetupDetailView `json:"setupDetail,omitempty"`
 }
 
@@ -537,7 +540,7 @@ type ActivityReport struct {
 type AuditChainUI struct {
 	Valid    bool               `json:"valid"`
 	Entries  int                `json:"entries"`
-	HeadHash string             `json:"headHash,omitempty"`
+	HeadHash string             `json:"headHash,omitempty"` // left out of a model's views
 	BrokenAt *int64             `json:"brokenAt,omitempty"`
 	Report   audit.VerifyReport `json:"report"`
 }

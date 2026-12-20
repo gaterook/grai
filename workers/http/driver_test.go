@@ -167,3 +167,32 @@ func TestHTTPRestrictions(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+// A JSON body that would decode into more values than the budget allows is
+// returned whole as text.
+func TestOverBudgetJSONStaysText(t *testing.T) {
+	var body bytes.Buffer
+	body.WriteString("[")
+	for body.Len() < 6<<20 {
+		body.WriteString(`{"a":0},`)
+	}
+	body.WriteString(`{"a":0}]`)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(body.Bytes())
+	}))
+	defer server.Close()
+	u, _ := url.Parse(server.URL)
+	cfg, policy := config(server.URL)
+	policy.Limits.MaxResponseBytes = 8 << 20
+	x := gpp.ExecuteParams{Connection: cfg, Policy: policy, Limits: *policy.Limits, Tool: get, Arguments: raw(object{"path": "/items"}), TimeoutMs: 10000, CallID: "test", Generation: "http@2.1.1", Egress: gpp.EgressGrant{Hosts: []string{u.Hostname()}, TCP: []string{u.Host}, AllowPrivate: []string{"127.0.0.0/8"}}}
+	result, e := workertest.Track(Drivers())["http"].Execute(t.Context(), worker.Session{Do: http.DefaultTransport.RoundTrip, Mask: passthrough}, x)
+	var got struct {
+		JSON      any
+		Text      string
+		Truncated bool
+	}
+	if e != nil || json.Unmarshal(result.StructuredContent, &got) != nil || got.JSON != nil || got.Text != body.String() || got.Truncated {
+		t.Fatal(e, got.JSON != nil, len(got.Text), got.Truncated)
+	}
+}

@@ -354,13 +354,26 @@ func (c *call) apply(p gpp.ExecuteParams) (object, string, error) {
 	case "metadata":
 		message = "Submitted the metadata update for record " + string(raw(c.args["id"])) + " in " + c.target + "."
 	case "deleteWhere":
+		// A filter delete has no upper bound, but a count below 0 describes no
+		// deletion, so the summary leaves such a number out, as it does when
+		// the store reports no count.
 		message = "Deleted the records of " + c.target + " that matched the filter"
-		if n, err := strconv.Atoi(fmt.Sprint(out["deleted"])); err == nil {
+		if n, ok := whole(out["deleted"]); ok && n >= 0 {
 			message += " (" + count(n, "record") + ")"
 		}
 		message += "."
 	case "delete":
-		message = "Deleted " + count(c.size(), "record") + " from " + c.target + "."
+		// A store that reports how many records it deleted, as Weaviate does,
+		// may have deleted fewer than the ids sent: quote its count. A delete
+		// by ids removes at most one record for each id, so a count below 0 or
+		// above the number of ids sent does not describe this change, and the
+		// summary keeps the number of ids sent, as it does when the store
+		// reports no count.
+		n := c.size()
+		if v, ok := whole(out["deleted"]); ok && v >= 0 && v <= n {
+			n = v
+		}
+		message = "Deleted " + count(n, "record") + " from " + c.target + "."
 	case "upsert":
 		message = "Upserted " + count(c.size(), "record") + " into " + c.target + "."
 	}

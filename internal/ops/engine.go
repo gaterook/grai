@@ -853,9 +853,11 @@ func (e *Engine) GetApproval(ctx context.Context, idOrHandle string) (store.Appr
 	return store.Approval{}, ErrNotFound
 }
 
-// Approval texts. The card the model, AI hosts and lists receive carries the first
-// approvalCardTextBytes of the action; GRAI's page and the CLI show the person all of it,
-// up to approvalReviewBytes, and only what they show in full can be approved.
+// Approval texts. The card the model and AI hosts receive carries the first
+// approvalCardTextBytes of the action, or of the version a connector wrote for the model
+// (ActionPreview.ModelText); the person's lists carry the first approvalCardTextBytes of
+// the action; GRAI's page and the CLI show the person all of the action, up to
+// approvalReviewBytes, and only what they show in full can be approved.
 const (
 	approvalCardTextBytes = 20000
 	approvalReviewBytes   = 1 << 20
@@ -869,19 +871,43 @@ const (
 // marks the same runs.
 var blankRunPattern = regexp.MustCompile(`(?:[ \t\r]*\n){4,}|[ \t]{64,}`)
 
+// cardReader is who an approval card is built for.
+type cardReader int
+
+const (
+	// modelReader is the model: every MCP tool, the answers of call_tool and
+	// call_read_tool, and a client's console.
+	modelReader cardReader = iota
+	// personListReader is the person's lists: GRAI's queue and console, and the CLI's list.
+	personListReader
+	// personReviewReader is the person reviewing one request in GRAI or the CLI.
+	personReviewReader
+)
+
 // BuildApprovalCard projects a store.Approval into the schema ui/screens/approval-card.js
-// validates. It returns the card for the model, AI hosts and lists: the action masked
-// for the model channel and cut to approvalCardTextBytes. A cut card cannot be approved:
-// the person approves on the card BuildApprovalCardInFull returns.
+// validates. It returns the card for the model and AI hosts: the action masked for the
+// model channel and cut to approvalCardTextBytes. When the connector wrote a version for
+// the model (ActionPreview.ModelText), because the action holds data read from the
+// backend that the model may not see without approval, the card shows that version
+// instead. A cut card, or one made from the model's version, cannot be approved: the
+// person approves on the card BuildApprovalCardInFull returns.
 func (e *Engine) BuildApprovalCard(ctx context.Context, a store.Approval) ApprovalCardView {
-	return e.buildApprovalCard(ctx, a, false)
+	return e.buildApprovalCard(ctx, a, modelReader)
+}
+
+// BuildApprovalCardForPerson returns the card the person's lists show: GRAI's queue and
+// console, and the CLI's list. Like the model's card it masks what looks like a secret
+// and is cut to approvalCardTextBytes, but it shows the action itself, never the model's
+// version, with the digest the person approves by.
+func (e *Engine) BuildApprovalCardForPerson(ctx context.Context, a store.Approval) ApprovalCardView {
+	return e.buildApprovalCard(ctx, a, personListReader)
 }
 
 // BuildApprovalCardInFull returns the card the person reviews in GRAI or the CLI: all of
 // the action up to approvalReviewBytes, with only the secrets GRAI holds masked, so
 // nothing the model wrote can hide behind ‹masked›.
 func (e *Engine) BuildApprovalCardInFull(ctx context.Context, a store.Approval) ApprovalCardView {
-	return e.buildApprovalCard(ctx, a, true)
+	return e.buildApprovalCard(ctx, a, personReviewReader)
 }
 
 // approvalActionText returns the text an approval asks the person to confirm.
@@ -893,6 +919,16 @@ func approvalActionText(a store.Approval, preview gpp.ActionPreview) (string, st
 		return string(a.CallJSON), "json"
 	}
 	return preview.Summary, "text"
+}
+
+// modelActionText returns the text of an approval's action that the model may see, and
+// whether it is the connector's version for the model rather than the action itself.
+func modelActionText(a store.Approval, preview gpp.ActionPreview) (string, bool) {
+	if preview.ModelText != "" {
+		return preview.ModelText, true
+	}
+	text, _ := approvalActionText(a, preview)
+	return text, false
 }
 
 // approvalReviewText returns the action as the person reviews it: only the secrets GRAI
@@ -925,25 +961,45 @@ func maskedParts(o mask.Outcome) int {
 	return n
 }
 
-func (e *Engine) buildApprovalCard(ctx context.Context, a store.Approval, inFull bool) ApprovalCardView {
+func (e *Engine) buildApprovalCard(ctx context.Context, a store.Approval, reader cardReader) ApprovalCardView {
 	var preview gpp.ActionPreview
 	_ = json.Unmarshal(a.ActionPreviewJSON, &preview)
 
 	review, lang := e.approvalReviewText(a, preview)
 	reviewable := len(review.Text) <= approvalReviewBytes
 	masked, limit := review, approvalReviewBytes
-	if !inFull {
-		// The model's card masks what looks like a secret, but not by entropy, which hid
-		// paths, payloads and URLs as if they were secrets.
+	modelVersion := false
+	if reader != personReviewReader {
+		// Cards for lists and for the model mask what looks like a secret, but not by
+		// entropy, which hid paths, payloads and URLs as if they were secrets.
 		text, _ := approvalActionText(a, preview)
+		if reader == modelReader {
+			text, modelVersion = modelActionText(a, preview)
+		}
 		masked = e.masker.Text(text, nil, mask.MaskPolicy{})
 		limit = approvalCardTextBytes
 	}
+	if modelVersion {
+		// Whether the action fits what a person can review would tell the model how long
+		// the action is, which for a write says whether it changes the file and how long
+		// the old text is. The model's card can't tell; GRAI's page tells the person.
+		reviewable = true
+	}
 	preview.Summary = e.masker.Text(preview.Summary, nil, mask.MaskPolicy{}).Text
 	shown, truncated := cutUTF8(masked.Text, limit)
-	shownInFull := !truncated && shown == review.Text
-	// Warnings count what the whole action holds, up to what a person can review.
-	inspected, _ := cutUTF8(review.Text, approvalReviewBytes)
+	// The model's version leaves out part of the action, so it never shows it in full.
+	shownInFull := !modelVersion && !truncated && shown == review.Text
+	// The digest binds the whole action, with the data the connector kept from the
+	// model, so the model could test guesses of that data against it. The model's card
+	// leaves it out when the connector kept any data from the model, in its version of
+	// the action or in payload values hidden from it; the person's cards show it.
+	digest := a.Digest
+	if modelVersion || reader == modelReader && len(preview.ModelHidden) > 0 {
+		digest = ""
+	}
+	// Warnings count what the whole text of the card holds, up to what a person can
+	// review: the action on the person's cards, what the model may see on the model's.
+	inspected, _ := cutUTF8(masked.Text, approvalReviewBytes)
 	whole := inspect.Inspect(inspected, lang)
 	insp := whole
 	if truncated {
@@ -1069,7 +1125,7 @@ func (e *Engine) buildApprovalCard(ctx context.Context, a store.Approval, inFull
 		Endpoint:       a.EndpointSlug,
 		Client:         a.ClientLabel,
 		Status:         statusLower,
-		Digest:         a.Digest,
+		Digest:         digest,
 		ExpiresAt:      time.UnixMilli(a.ExpiresAt).UTC().Format(time.RFC3339),
 		ServerTime:     now.Format(time.RFC3339),
 		Request: ApprovalCardRequestView{
@@ -1169,6 +1225,13 @@ func (e *Engine) VerifyAuditChain(ctx context.Context) (AuditChainUI, error) {
 		BrokenAt: brokenAt,
 		Report:   rep,
 	}, nil
+}
+
+// VerifyAuditChainForModel is VerifyAuditChain as a model's session reads it,
+// without the head hash (see modelChain).
+func (e *Engine) VerifyAuditChainForModel(ctx context.Context) (AuditChainUI, error) {
+	chain, err := e.VerifyAuditChain(ctx)
+	return modelChain(chain), err
 }
 
 func (e *Engine) ListClients(ctx context.Context) ([]ClientSummary, error) {
@@ -1378,18 +1441,22 @@ func isLocalHostAlias(a, b string) bool {
 	return isLoc(a) && isLoc(b)
 }
 
+// ConsoleSnapshot is the person's console in GRAI: every approval, on the cards of the
+// person's lists, and all activity.
 func (e *Engine) ConsoleSnapshot(ctx context.Context) (ConsoleSnapshot, error) {
-	return e.consoleSnapshot(ctx, "")
+	return e.consoleSnapshot(ctx, "", true)
 }
 
 // ConsoleSnapshotForClient is the console a model's session may read: the approvals and
-// tool calls of its own client.
+// tool calls of its own client, on the model's cards.
 func (e *Engine) ConsoleSnapshotForClient(ctx context.Context, clientName string) (ConsoleSnapshot, error) {
-	return e.consoleSnapshot(ctx, clientName)
+	return e.consoleSnapshot(ctx, clientName, false)
 }
 
-// consoleSnapshot reads the console for the person (clientName "") or for one client.
-func (e *Engine) consoleSnapshot(ctx context.Context, clientName string) (ConsoleSnapshot, error) {
+// consoleSnapshot reads the console for the person or for one client. The person's cards
+// hold what the model may not see, so only forPerson reads them, never an empty client
+// name.
+func (e *Engine) consoleSnapshot(ctx context.Context, clientName string, forPerson bool) (ConsoleSnapshot, error) {
 	st, err := e.Status(ctx)
 	if err != nil {
 		return ConsoleSnapshot{}, err
@@ -1405,7 +1472,9 @@ func (e *Engine) consoleSnapshot(ctx context.Context, clientName string) (Consol
 	}
 	var appRows []store.Approval
 	var act ActivityReport
-	if clientName == "" {
+	reader := modelReader
+	if forPerson {
+		reader = personListReader
 		appRows, err = e.ListApprovals(ctx, "", 50)
 		if err == nil {
 			act, err = e.ListActivity(ctx, 100, true)
@@ -1421,7 +1490,7 @@ func (e *Engine) consoleSnapshot(ctx context.Context, clientName string) (Consol
 	}
 	appCards := make([]ApprovalCardView, 0, len(appRows))
 	for _, a := range appRows {
-		appCards = append(appCards, e.BuildApprovalCard(ctx, a))
+		appCards = append(appCards, e.buildApprovalCard(ctx, a, reader))
 	}
 	if err != nil {
 		return ConsoleSnapshot{}, err

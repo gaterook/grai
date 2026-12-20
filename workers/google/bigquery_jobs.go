@@ -15,6 +15,10 @@ import (
 	"github.com/google/uuid"
 )
 
+// bqUnconfirmed reports an approved change BigQuery may have applied or begun
+// although its answer does not confirm it.
+const bqUnconfirmed = worker.PublicError("BigQuery did not confirm this change. Check the job before retrying.")
+
 type bqJob struct {
 	id, location, handle, owner, connection, op string
 	version                                     int64
@@ -178,7 +182,10 @@ func (b *bigquery) job(r *request, prepare bool) (gpp.ToolResult, error) {
 	if r.approvalID == "" {
 		return empty, denied
 	}
-	if _, e = r.api("POST", b.base+"/jobs/"+j.id+"/cancel?location="+url.QueryEscape(j.location), obj{}); e != nil {
+	if _, status, e := r.call("POST", b.base+"/jobs/"+j.id+"/cancel?location="+url.QueryEscape(j.location), obj{}); e != nil {
+		if mayHaveApplied(status, e) {
+			return empty, bqUnconfirmed
+		}
 		return empty, e
 	}
 	return result(obj{"handle": handle, "cancellationRequested": true}, "Cancellation requested."), nil
@@ -226,7 +233,7 @@ func (b *bigquery) query(r *request) (gpp.ToolResult, error) {
 		p, e = r.api("POST", b.base+"/queries", body)
 		if e != nil {
 			if r.write {
-				return empty, worker.PublicError("BigQuery did not confirm this change. Check the job before retrying.")
+				return empty, bqUnconfirmed
 			}
 			return empty, e
 		}
@@ -265,7 +272,7 @@ func (b *bigquery) query(r *request) (gpp.ToolResult, error) {
 		}
 		if e != nil {
 			if r.write {
-				return empty, worker.PublicError("BigQuery did not confirm this change. Check the job before retrying.")
+				return empty, bqUnconfirmed
 			}
 			if r.ctx.Err() != nil {
 				cleanup := *r

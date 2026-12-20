@@ -178,6 +178,29 @@ func TestDatabricks(t *testing.T) {
 		f.reject("query", obj{"sql": sql})
 	}
 }
+
+// Databricks accepted the stop request, so a refused answer leaves its outcome
+// unknown, as for every approved action a backend does not map itself.
+func TestDatabricksUnconfirmedAction(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case warehouseAPI + "/wh-1":
+			_, _ = w.Write(raw(obj{"id": "wh-1", "state": "RUNNING"}))
+		case warehouseAPI + "/wh-1/stop":
+			_, _ = io.WriteString(w, dense("{", 5<<20))
+		default:
+			t.Errorf("unexpected endpoint %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	f := setup(t, "databricks", obj{"host": server.URL, "auth": obj{"method": "token"}, "warehouseId": "wh-1", "catalog": "main", "schema": "sales"})
+	f.s.Do = server.Client().Do
+	p := f.approve(f.params("warehouse_action", obj{"action": "stop"}))
+	if _, e := f.d.Execute(f.ctx, f.s, p); e != unconfirmed {
+		t.Fatalf("refused stop answer: %v", e)
+	}
+}
 func TestDatabricksProfile(t *testing.T) {
 	f := setup(t, "databricks", obj{})
 	f.s.UserHome = t.TempDir()

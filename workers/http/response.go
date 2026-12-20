@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 	"io"
 	"maps"
 	"math/big"
@@ -295,7 +296,8 @@ func (p *plan) read(ctx context.Context, s worker.Session, res *http.Response, l
 	var body any
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	if !truncated && json.Valid(data) && dec.Decode(&body) == nil {
+	// A body the JSON budget refuses is returned as text instead.
+	if !truncated && json.Valid(data) && jsonbudget.Check(data) == nil && dec.Decode(&body) == nil {
 		m["json"] = body
 	} else if len(data) > 0 {
 		if utf8.Valid(data) && !bytes.ContainsRune(data, 0) && !strings.Contains(str(m["contentType"]), "octet-stream") {

@@ -16,6 +16,7 @@ import (
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
 	"github.com/gaterook/grai/workers/internal/awsauth"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 )
 
 var (
@@ -232,10 +233,17 @@ func (r *request) lambdaAnswer(a *answer, full, version, kind string, tail bool)
 	out["payloadTruncated"] = false
 	if len(a.data) > 0 {
 		var payload any
-		if decode(a.data, &payload) == nil {
+		switch e := decode(a.data, &payload); {
+		case e == nil:
 			out["masked"] = redact(payload)
 			out["payloadType"] = "json"
-		} else {
+		case jsonbudget.Refused(e):
+			// JSON too large to mask is withheld, never shown as raw text.
+			out["payloadType"] = "json"
+			out["truncated"] = true
+			out["payloadTruncated"] = true
+			out["payloadNote"] = "The JSON payload holds too many values to mask and show."
+		default:
 			payload = string(a.data)
 			out["payloadType"] = "text"
 		}

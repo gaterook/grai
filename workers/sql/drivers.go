@@ -12,7 +12,9 @@ import (
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/stdlib"
+	"io"
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 	"net"
@@ -68,7 +70,16 @@ func (q query) connect(ip string, port int, user, pw string, timeout time.Durati
 	cfg.Host, cfg.Port, cfg.User, cfg.Password, cfg.Database = ip, uint16(port), user, pw, q.database
 	cfg.TLSConfig, cfg.Fallbacks, cfg.ConnectTimeout, cfg.DialFunc = encryption, nil, timeout, dial.DialContext
 	cfg.RuntimeParams = map[string]string{"search_path": q.quote(q.schema), "standard_conforming_strings": "on", "application_name": "grai"}
-	return stdlib.OpenDB(*cfg), nil
+	cfg.MaxProtocolMessageBodyLen = maxServerMessage
+	if q.probing {
+		// A probe could never read a longer message in full. Refuse its
+		// header before pgx allocates the body it announces.
+		cfg.MaxProtocolMessageBodyLen = maxProbeRead
+	}
+	cfg.BuildFrontend = func(r io.Reader, w io.Writer) *pgproto3.Frontend {
+		return pgproto3.NewFrontend(&pgStatuses{Reader: r}, w)
+	}
+	return stdlib.OpenDB(*cfg, boundedTypes), nil
 }
 
 func (w *worker) runNative(ctx context.Context, p gpp.ExecuteParams, q query, conn *sql.Conn, cancel context.CancelFunc) (gpp.ToolResult, error) {
@@ -96,7 +107,7 @@ func (w *worker) runNative(ctx context.Context, p gpp.ExecuteParams, q query, co
 	maria := false
 	if q.kind == "mysql" {
 		var version, mode string
-		if err := tx.QueryRowContext(ctx, "SELECT VERSION(),@@SESSION.sql_mode").Scan(&version, &mode); err != nil {
+		if err := scanShort(tx.QueryRowContext(ctx, "SELECT VERSION(),@@SESSION.sql_mode"), &version, &mode); err != nil {
 			return empty, err
 		}
 		if strings.Contains(mode, "NO_BACKSLASH_ESCAPES") || strings.Contains(mode, "ANSI_QUOTES") {
@@ -177,21 +188,29 @@ func (q query) probe(ctx context.Context, db *sql.DB, discover bool, result *gpp
 		return err
 	}
 	defer tx.Rollback()
-	identify := "SELECT version(), current_user"
+	whoami := "SELECT version(), current_user"
 	list := "SELECT datname FROM pg_catalog.pg_database WHERE datallowconn AND NOT datistemplate AND has_database_privilege(oid,'CONNECT') ORDER BY datname LIMIT 1001"
 	if q.kind == "mysql" {
-		identify = "SELECT VERSION(), CURRENT_USER()"
+		whoami = "SELECT VERSION(), CURRENT_USER()"
 		list = "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY SCHEMA_NAME LIMIT 1001"
 	}
-	if err := tx.QueryRowContext(ctx, identify).Scan(&result.ServerVersion, &result.Identity); err != nil {
+	if err := identify(queryRow(ctx, tx, whoami), result); err != nil {
 		return err
 	}
 	if discover {
-		names := []string{}
+		names, complete := []string{}, true
 		err := scan(ctx, tx, list, func(rows *sql.Rows) error {
-			var name string
-			if err := rows.Scan(&name); err != nil {
+			var value any
+			if err := rows.Scan(&value); err != nil {
 				return err
+			}
+			// A server may ignore the LIMIT. No connection can select a
+			// longer name, or one that is not text, so leave it out like
+			// the names past the limit.
+			name, ok := asText(value)
+			if !ok || len(names) == maxDatabases || len(name) > maxName {
+				complete = false
+				return nil
 			}
 			names = append(names, name)
 			return nil
@@ -199,35 +218,44 @@ func (q query) probe(ctx context.Context, db *sql.DB, discover bool, result *gpp
 		if err != nil {
 			return err
 		}
-		result.Details = encode(object{"databases": names[:min(1000, len(names))], "discoveryComplete": len(names) <= 1000})
+		result.Details = encode(object{"databases": names, "discoveryComplete": complete})
 		return nil
 	}
 	metadata := object{"serverVersion": result.ServerVersion}
-	var readable, writable int
+	var counts [2]any // tables the login reads and tables it may change
 	if q.kind == "postgres" {
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE has_table_privilege(c.oid,'SELECT')), count(*) FILTER (WHERE has_table_privilege(c.oid,'INSERT,UPDATE,DELETE')) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','p','v','m','f') AND `+pgVisible).Scan(&readable, &writable); err != nil {
+		if err := queryRow(ctx, tx, `SELECT count(*) FILTER (WHERE has_table_privilege(c.oid,'SELECT')), count(*) FILTER (WHERE has_table_privilege(c.oid,'INSERT,UPDATE,DELETE')) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','p','v','m','f') AND `+pgVisible).Scan(&counts[0], &counts[1]); err != nil {
 			return err
 		}
+	} else {
+		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema=?", q.database).Scan(&counts[0]); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM information_schema.SCHEMA_PRIVILEGES WHERE table_schema=? AND PRIVILEGE_TYPE IN ('INSERT','UPDATE','DELETE')", q.database).Scan(&counts[1]); err != nil {
+			return err
+		}
+	}
+	readable, okReadable := asCount(counts[0])
+	writable, okWritable := asCount(counts[1])
+	if !okReadable || !okWritable {
+		return errAnswer
+	}
+	if q.kind == "postgres" {
 		var builtins []string
 		err := scan(ctx, tx, `SELECT DISTINCT proname FROM pg_catalog.pg_proc WHERE pronamespace='pg_catalog'::regnamespace ORDER BY proname LIMIT 10000`, func(rows *sql.Rows) error {
-			var name string
-			if err := rows.Scan(&name); err != nil {
+			var value any
+			if err := rows.Scan(&value); err != nil {
 				return err
 			}
-			builtins = append(builtins, name)
+			if name, ok := asText(value); ok && len(builtins) < maxBuiltins && len(name) <= maxName {
+				builtins = append(builtins, name)
+			}
 			return nil
 		})
 		if err != nil {
 			return err
 		}
 		metadata["builtinFunctions"] = builtins
-	} else {
-		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema=?", q.database).Scan(&readable); err != nil {
-			return err
-		}
-		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM information_schema.SCHEMA_PRIVILEGES WHERE table_schema=? AND PRIVILEGE_TYPE IN ('INSERT','UPDATE','DELETE')", q.database).Scan(&writable); err != nil {
-			return err
-		}
 	}
 	permissions := &gpp.TestPermissions{Level: "READ_ONLY", Read: fmt.Sprintf("%d accessible tables and views", readable)}
 	if writable > 0 {

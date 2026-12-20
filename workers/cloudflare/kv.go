@@ -13,6 +13,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 )
 
 var credentialKey = regexp.MustCompile("(?i)(secret|token|password|passwd|credential|private[_-]?key|api[_-]?key|access[_-]?key|session[_-]?key|signing[_-]?key|[.]pem|[.]p12|[.]pfx|[.]key|[.]env|id_rsa|id_ed25519|kubeconfig|tfstate)")
@@ -210,7 +211,12 @@ func excerpt(b []byte, limit int) string {
 		return "Binary value hidden"
 	}
 	var v any
-	if decode(b, &v) == nil && (object(v) != nil || array(v) != nil) {
+	e := decode(b, &v)
+	if jsonbudget.Refused(e) {
+		// Too large to redact, so none of it is shown.
+		return "Value too large to show"
+	}
+	if e == nil && (object(v) != nil || array(v) != nil) {
 		redact(v)
 		b = raw(v)
 	}

@@ -163,7 +163,10 @@ func (c *cloud) storage(r *request) (obj, error) {
 	}
 	op := str(r.args["operation"])
 	if op == "delete" {
-		_, _, e := r.send("DELETE", endpoint+"?ifGenerationMatch="+c.generation, nil)
+		_, status, e := r.send("DELETE", endpoint+"?ifGenerationMatch="+c.generation, nil)
+		if mayHaveApplied(status, e) {
+			return nil, cloudUnconfirmed
+		}
 		if e != nil {
 			return nil, e
 		}
@@ -176,10 +179,20 @@ func (c *cloud) storage(r *request) (obj, error) {
 		}
 		req.Header.Set("Content-Type", "text/plain; charset=utf-8")
 		resp, e := r.authorized(req)
+		// An upload that was written and got no answer may have been applied,
+		// and so may one answered with some error statuses: see
+		// mayHaveApplied. The upload reads no answer, so only its status
+		// counts.
+		if mayHaveApplied(0, e) {
+			return nil, cloudUnconfirmed
+		}
 		if e != nil {
 			return nil, e
 		}
 		defer resp.Body.Close()
+		if mayHaveApplied(resp.StatusCode, nil) {
+			return nil, cloudUnconfirmed
+		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return nil, failed
 		}
@@ -351,10 +364,17 @@ func (c *cloud) invoke(r *request) (obj, error) {
 		return nil, invalid
 	}
 	req.Header.Set("Content-Type", "text/plain; charset=utf-8")
-	resp, e := r.s.Do(req)
+	resp, e := r.roundTrip(req)
+	if e == unanswered {
+		return nil, invokeUnconfirmed
+	}
 	if e != nil {
-		return nil, failed
+		return nil, e
 	}
 	defer resp.Body.Close()
 	return obj{"resource": c.workload[0], "httpStatus": resp.StatusCode}, nil
 }
+
+// invokeUnconfirmed reports an approved invocation whose request was written
+// but got no answer: the workload may have received it and acted on it.
+const invokeUnconfirmed = worker.PublicError("The workload did not answer. It may have received the request, so check it before retrying.")

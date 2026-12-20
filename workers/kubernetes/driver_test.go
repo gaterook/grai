@@ -1,6 +1,8 @@
 package kubernetes
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -26,6 +28,7 @@ import (
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
 	"github.com/gaterook/grai/internal/workertest"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 	"github.com/gorilla/websocket"
 )
 
@@ -309,5 +312,103 @@ func TestCredentialOutputLimit(t *testing.T) {
 	src := struct{ io.Reader }{strings.NewReader(strings.Repeat("x", 1<<20+1))}
 	if _, err := io.Copy(&out, src); err != invalid || out.buf.Len() > 1<<20 {
 		t.Fatalf("unbounded credential output: %v %d", err, out.buf.Len())
+	}
+}
+
+// A compressed answer that inflates within the read cap but past the JSON
+// budget is refused with the budget's message. The answer to a change that the
+// budget refuses, dry run or real, leaves the outcome unknown.
+func TestClusterRefusesInflatedVersion(t *testing.T) {
+	var bomb bytes.Buffer
+	z := gzip.NewWriter(&bomb)
+	io.WriteString(z, `{"gitVersion":"v1.35.0","pad":[{"a":0}`)
+	for range 800000 {
+		io.WriteString(z, `,{"a":0}`)
+	}
+	io.WriteString(z, `]}`)
+	z.Close()
+	deep := strings.Repeat("[", 600) + strings.Repeat("]", 600)
+	var refuse atomic.Value
+	refuse.Store("")
+	var writes atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dry := r.URL.Query().Get("dryRun") == "All"
+		switch {
+		case r.URL.Path == "/version":
+			if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+				t.Error("the answer would not be compressed")
+			}
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Write(bomb.Bytes())
+		case r.Method == "PATCH":
+			if !dry {
+				writes.Add(1)
+			}
+			if mode := refuse.Load(); mode == "dry" && dry || mode == "real" && !dry {
+				io.WriteString(w, `{"metadata":{},"x":`+deep+`}`)
+				return
+			}
+			switch refuse.Load() {
+			case "large":
+				if !dry {
+					w.Write(bytes.Repeat([]byte(" "), 8<<20+1))
+					return
+				}
+			case "garbled":
+				if !dry {
+					io.WriteString(w, `{"metadata":`)
+					return
+				}
+			case "cut":
+				if !dry {
+					w.Header().Set("Content-Length", "100")
+					io.WriteString(w, `{"metadata":{}`)
+					return
+				}
+			}
+			var o obj
+			json.NewDecoder(r.Body).Decode(&o)
+			w.Write(raw(o))
+		case strings.HasSuffix(r.URL.Path, "/configmaps/data"):
+			w.Write(raw(obj{"metadata": obj{"namespace": "team", "name": "data", "resourceVersion": "1", "uid": "unique"}, "data": obj{"x": "old"}}))
+		default:
+			t.Errorf("unexpected route %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	u, _ := url.Parse(server.URL)
+	g := gpp.EgressGrant{Hosts: []string{u.Hostname()}, TCP: []string{u.Host}, AllowPrivate: []string{"127.0.0.1/32"}}
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	cfg := gpp.ConnectionConfig{ID: "test", Name: "cluster", Type: "kubernetes", Version: 1, Env: gpp.EnvDev, Config: raw(obj{"namespace": "team", "server": server.URL, "caCert": string(ca)})}
+	s := worker.Session{Secret: func(context.Context, string) (string, error) { return "local-test", nil }, Dial: func(ctx context.Context, address string) (net.Conn, error) { return worker.Dial(ctx, address, g) }}
+	d := workertest.Track(Drivers())[cfg.Type]
+	if r := d.Test(t.Context(), s, gpp.TestParams{Connection: cfg, Egress: g}); r.OK || r.Error == nil || r.Error.Message != string(jsonbudget.ErrTooLarge) {
+		t.Fatal(r.Error)
+	}
+	pol := gpp.PolicyView{Section: raw(obj{"namespaces": []string{"team"}})}
+	call := gpp.ToolCall{Tool: "k8s_patch", Arguments: raw(obj{"kind": "cm", "name": "data", "patch": obj{"data": obj{"x": "new"}}})}
+	prepare := gpp.PrepareParams{Connection: cfg, Call: call, Policy: pol, Egress: g}
+	refuse.Store("dry")
+	if _, e := d.Prepare(t.Context(), s, prepare); e != exchange {
+		t.Fatal(e)
+	}
+	refuse.Store("")
+	action, e := d.Prepare(t.Context(), s, prepare)
+	if e != nil || action.Outcome != gpp.PreparedApproval {
+		t.Fatal(e, action)
+	}
+	x := gpp.ExecuteParams{Tool: call.Tool, Arguments: call.Arguments, Connection: cfg, Egress: g, Policy: pol, Approved: true, ApprovalID: "human", ApprovedPayload: action.Preview.Payload, PreparedState: action.PreparedState}
+	refuse.Store("real")
+	if _, e := d.Execute(t.Context(), s, x); e != exchange || writes.Load() != 1 {
+		t.Fatal(e, writes.Load())
+	}
+	// An answer to an applied change that is too large, not JSON or cut short leaves the
+	// outcome unknown too: the change is not reported as invalid arguments.
+	for i, mode := range []string{"large", "garbled", "cut"} {
+		refuse.Store(mode)
+		if _, e := d.Execute(t.Context(), s, x); e != exchange || writes.Load() != int32(i+2) {
+			t.Fatal(mode, e, writes.Load())
+		}
 	}
 }

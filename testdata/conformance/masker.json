@@ -19,6 +19,8 @@
     {"name": "xml-password-attrs", "input": "<wsse:Password Type=\"t\">hunter2-prod-db</wsse:Password>", "expected": "<wsse:Password Type=\"t\">‹masked›</wsse:Password>", "rule": "xml-password"},
     {"name": "cli-password-dual", "input": "mysql --password first-pw-1 -psecond-pw-2 app", "expected": "mysql --password ‹masked› -p‹masked› app", "rule": "cli-password"},
     {"name": "sql-password", "input": "ALTER ROLE app PASSWORD 'n3w-p@ss''word'", "expected": "ALTER ROLE app PASSWORD ‹masked›", "rule": "sql-password"},
+    {"name": "env-assignment", "input": "cd /app; export API_TOKEN='a b' MODE=1 && docker run -e db-pw=x9 app", "expected": "cd /app; export API_TOKEN='‹masked›' MODE=1 && docker run -e db-pw=‹masked› app", "rule": "env-assignment"},
+    {"name": "env-assignment-code-names-a-secret", "input": "API_TOKEN = get_token()\nSIGNING_KEY = ${SIGNING_KEY}", "expected": "API_TOKEN = get_token()\nSIGNING_KEY = ${SIGNING_KEY}"},
     {"name": "entropy-random-token", "input": "session Zx8Qp3Lr7Vt2Wn9Ks4Jd6Hf1Bg5Mc0Ya8Ue issued", "expected": "session ‹masked› issued", "rule": "entropy"},
     {"name": "gateway-handle-exempt", "input": "lc1.eyJ2IjoxLCJjIjoiYXBwLWxvZ3MiLCJxIjoiYWJjZGVmMDEiLCJ0IjoxNzI5NjAwMDAwMDAwMDAwMDAwfQ.mU1uY2tZq3Lp0s9x", "expected": "lc1.eyJ2IjoxLCJjIjoiYXBwLWxvZ3MiLCJxIjoiYWJjZGVmMDEiLCJ0IjoxNzI5NjAwMDAwMDAwMDAwMDAwfQ.mU1uY2tZq3Lp0s9x"},
     {"name": "taint-encodings", "taint": ["Tr0ub@dor!x"], "input": "raw=Tr0ub@dor!x rfc=Tr0ub%40dor%21x uri=Tr0ub%40dor!x rev=x!rod@bu0rT", "expected": "raw=‹masked› rfc=‹masked› uri=‹masked› rev=‹masked›"},
@@ -44,6 +46,23 @@
         "credentials": {"user": "app", "password": "‹masked›"},
         "nextPageToken": "CgwIxZ3Lr7Vt2Wn9Ks4Jd6Hf1Bg5Mc0Ya8UeQ2",
         "orders": [{"customer_email": "‹masked›", "id": 1}]
+      }
+    },
+    {
+      "name": "name-value-pairs-environment-lists-and-pw-names",
+      "input": {
+        "Parameters": [{"ParameterKey": "DbPassword", "ParameterValue": "pw-123"}, {"ParameterKey": "Stage", "ParameterValue": "prod"}],
+        "Outputs": [{"OutputKey": "AdminSecret", "OutputValue": "out-123"}, {"OutputKey": "BucketName", "OutputValue": "logs"}],
+        "Env": ["MODE=prod", "SECRET_KEY_BASE=a b c", "ADMIN_PW=x1"],
+        "SMTP_PW": "pw-456",
+        "gpu_pw": 250
+      },
+      "expected": {
+        "Parameters": [{"ParameterKey": "DbPassword", "ParameterValue": "‹masked›"}, {"ParameterKey": "Stage", "ParameterValue": "prod"}],
+        "Outputs": [{"OutputKey": "AdminSecret", "OutputValue": "‹masked›"}, {"OutputKey": "BucketName", "OutputValue": "logs"}],
+        "Env": ["MODE=prod", "SECRET_KEY_BASE=‹masked›", "ADMIN_PW=‹masked›"],
+        "SMTP_PW": "‹masked›",
+        "gpu_pw": 250
       }
     }
   ],

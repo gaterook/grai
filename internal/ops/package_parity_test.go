@@ -2,6 +2,8 @@ package ops
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -9,7 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,6 +23,150 @@ import (
 	"github.com/gaterook/grai/internal/packages"
 	"github.com/gaterook/grai/internal/store"
 )
+
+// settingsChange is how the Go driver of a connector changed its connection
+// settings on purpose; the JVM reference keeps its own.
+type settingsChange struct {
+	why string
+	// moved maps a JSON pointer into the JVM reference's settings to where the
+	// Go settings keep the same definition. The Go settings name the field at
+	// the old place with true, so the form shows it for one sign-in mode only.
+	moved map[string]string
+	// changed lists the JSON pointers whose values the Go settings changed,
+	// added or removed.
+	changed []string
+}
+
+// settingsDivergence lists the connectors whose connection settings the Go
+// drivers changed on purpose. Only those parts leave the comparison with the
+// JVM reference: the rest of the settings and of each connector is still
+// compared, and cmd/grai-pack/testdata/contract.json pins the Go settings.
+// docs/go-connector-matrix.md describes each difference.
+var settingsDivergence = map[string]settingsChange{
+	"kubernetes": {
+		why: "with a kubeconfig, only the kubeconfig decides the CA and TLS verification, and only the person sets the proxy",
+		moved: map[string]string{
+			"/properties/caCert":                "/allOf/0/then/properties/caCert",
+			"/properties/insecureSkipTlsVerify": "/allOf/0/then/properties/insecureSkipTlsVerify",
+		},
+		changed: []string{
+			"/properties/proxy/description",
+			"/properties/proxy/x-person-only",
+			"/allOf/2/then/properties/pinnedCluster/description",
+			"/allOf/2/then/properties/pinnedCluster/properties/proxy",
+		},
+	},
+	"s3": {
+		why:     "bucket entries may name the account that owns them",
+		changed: []string{"/properties/buckets/description", "/properties/buckets/items/pattern"},
+	},
+}
+
+// withoutSettingsChanges returns copies of the JVM reference's settings and the
+// Go settings without the parts change names, and what is wrong with those
+// parts: one the two settings agree on again, which should leave the list, or a
+// definition that changed when it moved.
+func withoutSettingsChanges(change settingsChange, want, got map[string]any) (map[string]any, map[string]any, []string) {
+	want, got = copyJSON(want), copyJSON(got)
+	var problems []string
+	for _, from := range slices.Sorted(maps.Keys(change.moved)) {
+		to := change.moved[from]
+		w, _ := takeJSONPointer(want, from)
+		g, _ := takeJSONPointer(got, from)
+		moved, _ := takeJSONPointer(got, to)
+		switch {
+		case reflect.DeepEqual(w, g):
+			problems = append(problems, from+" matches the JVM reference again; remove it from settingsDivergence")
+		case g != true || !reflect.DeepEqual(w, moved):
+			problems = append(problems, fmt.Sprintf("%s is not the JVM reference's definition moved to %s", from, to))
+		}
+	}
+	for _, at := range change.changed {
+		w, inWant := takeJSONPointer(want, at)
+		g, inGot := takeJSONPointer(got, at)
+		if inWant == inGot && reflect.DeepEqual(w, g) {
+			problems = append(problems, at+" matches the JVM reference again; remove it from settingsDivergence")
+		}
+	}
+	return want, got, problems
+}
+
+// copyJSON returns a deep copy of a decoded JSON object, so that removing parts
+// of it leaves the runtime's own schema alone.
+func copyJSON(doc map[string]any) map[string]any {
+	b, err := json.Marshal(doc)
+	if err != nil {
+		panic(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(b, &out); err != nil {
+		panic(err)
+	}
+	return out
+}
+
+// takeJSONPointer removes the member a JSON pointer (RFC 6901) names from doc
+// and returns it. Arrays are only passed through: removing an element would
+// shift the ones after it.
+func takeJSONPointer(doc any, pointer string) (any, bool) {
+	parts := strings.Split(pointer, "/")[1:]
+	for i, part := range parts {
+		part = strings.NewReplacer("~1", "/", "~0", "~").Replace(part)
+		switch node := doc.(type) {
+		case map[string]any:
+			v, ok := node[part]
+			if !ok {
+				return nil, false
+			}
+			if i == len(parts)-1 {
+				delete(node, part)
+				return v, true
+			}
+			doc = v
+		case []any:
+			n, err := strconv.Atoi(part)
+			if err != nil || n < 0 || n >= len(node) {
+				return nil, false
+			}
+			doc = node[n]
+		default:
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
+// jsonDifferences lists up to eight JSON pointers at which two decoded JSON
+// documents differ.
+func jsonDifferences(a, b any) []string {
+	var out []string
+	var walk func(a, b any, at string)
+	walk = func(a, b any, at string) {
+		if len(out) == 8 || reflect.DeepEqual(a, b) {
+			return
+		}
+		am, aMap := a.(map[string]any)
+		bm, bMap := b.(map[string]any)
+		al, aList := a.([]any)
+		bl, bList := b.([]any)
+		switch {
+		case aMap && bMap:
+			keys := maps.Clone(am)
+			maps.Copy(keys, bm)
+			for _, k := range slices.Sorted(maps.Keys(keys)) {
+				walk(am[k], bm[k], at+"/"+strings.NewReplacer("~", "~0", "/", "~1").Replace(k))
+			}
+		case aList && bList && len(al) == len(bl):
+			for i := range al {
+				walk(al[i], bl[i], at+"/"+strconv.Itoa(i))
+			}
+		default:
+			out = append(out, at)
+		}
+	}
+	walk(a, b, "")
+	return out
+}
 
 // TestPackageParity compares the full release against the original 22-module
 // test runtime. The mirror is shut down before any JVM starts. No database,
@@ -122,8 +271,15 @@ func TestPackageParity(t *testing.T) {
 		// Includes config and policy schemas, secret pointers, capabilities,
 		// variants and the complete ordered list of tool names.
 		gotSchema, err := e.GetConnectorSchema(kind)
+		if change, ok := settingsDivergence[kind]; ok && err == nil {
+			var problems []string
+			wantSchema.Schema, gotSchema.Schema, problems = withoutSettingsChanges(change, wantSchema.Schema, gotSchema.Schema)
+			for _, p := range problems {
+				t.Errorf("%s: settings: %s", kind, p)
+			}
+		}
 		if err != nil || !gotSchema.Available || !reflect.DeepEqual(wantSchema, gotSchema) {
-			t.Errorf("%s: packaged schema differs from runtime JAR: %v", kind, err)
+			t.Errorf("%s: packaged schema differs from runtime JAR: %v; settings differ at %v", kind, err, jsonDifferences(wantSchema.Schema, gotSchema.Schema))
 		}
 		comparePackageTools(t, "index/"+kind, want.ToolDefs, got.ToolDefs)
 		total += len(want.ToolDefs)
@@ -335,4 +491,156 @@ func compareConfiguredTools(t *testing.T, ctx context.Context, kind string, lega
 		t.Fatalf("%s fixtures did not trigger the reference endpoint customizations", kind)
 	}
 	comparePackageTools(t, "configured/"+kind, want, got)
+}
+
+// The package check leaves out of its comparison only the parts of the settings
+// that a Go driver changed on purpose, still finds every other difference, and
+// asks for a part to leave the list once the two settings agree on it again or
+// a moved definition no longer matches the JVM reference's.
+func TestSettingsDivergenceLeavesOutOnlyTheChangedParts(t *testing.T) {
+	decode := func(s string) map[string]any {
+		t.Helper()
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(s), &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+	const jvm = `{"properties":{"server":{"type":"string"},"ca":{"type":"string","maxLength":20000},"proxy":{"type":"string","description":"Empty: direct"}},
+		"allOf":[{"then":{"properties":{"server":true}}},{"then":{"properties":{"pin":{"type":"object","description":"old","properties":{"host":{"type":"string"}}}}}}]}`
+	const goSettings = `{"properties":{"server":{"type":"string"},"ca":true,"proxy":{"type":"string","description":"Only the person sets it.","x-person-only":true}},
+		"allOf":[{"then":{"properties":{"server":true,"ca":{"type":"string","maxLength":20000}}}},{"then":{"properties":{"pin":{"type":"object","description":"new","properties":{"host":{"type":"string"},"proxy":{"type":"string"}}}}}}]}`
+	change := settingsChange{
+		moved:   map[string]string{"/properties/ca": "/allOf/0/then/properties/ca"},
+		changed: []string{"/properties/proxy/description", "/properties/proxy/x-person-only", "/allOf/1/then/properties/pin/description", "/allOf/1/then/properties/pin/properties/proxy"},
+	}
+	compare := func(want, got map[string]any) ([]string, []string) {
+		t.Helper()
+		w, g, problems := withoutSettingsChanges(change, want, got)
+		return problems, jsonDifferences(w, g)
+	}
+
+	want, got := decode(jvm), decode(goSettings)
+	if problems, diff := compare(want, got); len(problems) > 0 || len(diff) > 0 {
+		t.Fatalf("the intended changes: problems %v, differences %v", problems, diff)
+	}
+	if !reflect.DeepEqual(want, decode(jvm)) || !reflect.DeepEqual(got, decode(goSettings)) {
+		t.Fatal("the comparison changed the runtime's schemas")
+	}
+
+	for name, edit := range map[string]struct {
+		goSettings func(string) string
+		problems   []string
+		diff       []string
+	}{
+		"another property changes": {func(s string) string {
+			return strings.Replace(s, `"server":{"type":"string"}`, `"server":{"type":"string","pattern":".*"}`, 1)
+		}, nil, []string{"/properties/server/pattern"}},
+		"a changed part's neighbour": {func(s string) string {
+			return strings.Replace(s, `"type":"string","description":"Only`, `"type":"number","description":"Only`, 1)
+		}, nil, []string{"/properties/proxy/type"}},
+		"a moved field gains a default": {func(s string) string {
+			return strings.Replace(s, `"ca":{"type":"string","maxLength":20000}`, `"ca":{"type":"string","maxLength":20000,"default":"x"}`, 1)
+		},
+			[]string{"/properties/ca is not the JVM reference's definition moved to /allOf/0/then/properties/ca"}, nil},
+		"a moved field keeps a definition at the old place": {func(s string) string { return strings.Replace(s, `"ca":true`, `"ca":{"type":"string"}`, 1) },
+			[]string{"/properties/ca is not the JVM reference's definition moved to /allOf/0/then/properties/ca"}, nil},
+		"a moved field moves back": {func(s string) string {
+			return strings.Replace(s, `"ca":true`, `"ca":{"type":"string","maxLength":20000}`, 1)
+		},
+			[]string{"/properties/ca matches the JVM reference again; remove it from settingsDivergence"}, nil},
+		"a change is undone": {func(s string) string { return strings.Replace(s, `,"x-person-only":true`, ``, 1) },
+			[]string{"/properties/proxy/x-person-only matches the JVM reference again; remove it from settingsDivergence"}, nil},
+		"a changed value is restored": {func(s string) string { return strings.Replace(s, `"description":"new"`, `"description":"old"`, 1) },
+			[]string{"/allOf/1/then/properties/pin/description matches the JVM reference again; remove it from settingsDivergence"}, nil},
+		"a member only one side has is a change, even when null": {func(s string) string { return strings.Replace(s, `"x-person-only":true`, `"x-person-only":null`, 1) }, nil, nil},
+	} {
+		problems, diff := compare(decode(jvm), decode(edit.goSettings(goSettings)))
+		if !slices.Equal(problems, edit.problems) || !slices.Equal(diff, edit.diff) {
+			t.Errorf("%s: problems %q, differences %q", name, problems, diff)
+		}
+	}
+
+	// A pointer passes through arrays, removes object members only and unescapes ~1 and ~0.
+	doc := decode(`{"a/b":{"c~d":[{"e":1},2]}}`)
+	if v, ok := takeJSONPointer(doc, "/a~1b/c~0d/0/e"); !ok || v != 1.0 {
+		t.Fatalf("takeJSONPointer: %v %v", v, ok)
+	}
+	for _, missing := range []string{"/a~1b/c~0d/0/e", "/a~1b/c~0d/1", "/a~1b/c~0d/2/e", "/a~1b/c~0d/x/e", "/a~1b/c~0d/1/e", "/a~1b/x"} {
+		if v, ok := takeJSONPointer(doc, missing); ok {
+			t.Fatalf("takeJSONPointer(%s) = %v", missing, v)
+		}
+	}
+	if want := decode(`{"a/b":{"c~d":[{},2]}}`); !reflect.DeepEqual(doc, want) {
+		t.Fatalf("takeJSONPointer left %v", doc)
+	}
+	many := map[string]any{}
+	for i := range 10 {
+		many[strconv.Itoa(i)] = i
+	}
+	if diff := jsonDifferences(map[string]any{}, many); len(diff) != 8 || diff[0] != "/0" {
+		t.Fatalf("jsonDifferences reports %v", diff)
+	}
+	if diff := jsonDifferences([]any{1.0, 2.0}, []any{1.0}); !slices.Equal(diff, []string{""}) {
+		t.Fatalf("jsonDifferences of lists of different lengths reports %v", diff)
+	}
+	if diff := jsonDifferences(decode(`{"a/b":[{"c~d":1}]}`), decode(`{"a/b":[{"c~d":2}]}`)); !slices.Equal(diff, []string{"/a~1b/0/c~0d"}) {
+		t.Fatalf("jsonDifferences escapes member names as %v", diff)
+	}
+}
+
+// The parts of the Go settings that the package check leaves out are still
+// checked for what the Go drivers changed them for, whether or not a release
+// and the JVM reference are at hand.
+func TestGoSettingsKeepTheirIntendedChanges(t *testing.T) {
+	settings := func(kind string) map[string]any {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join("..", "..", "workers", "descriptors", kind+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var desc struct {
+			ConfigSchema map[string]any `json:"configSchema"`
+		}
+		if err := json.Unmarshal(b, &desc); err != nil {
+			t.Fatal(err)
+		}
+		return desc.ConfigSchema
+	}
+	at := func(kind string, doc map[string]any, pointer string) any {
+		t.Helper()
+		v, ok := takeJSONPointer(copyJSON(doc), pointer)
+		if !ok {
+			t.Fatalf("%s: the Go settings lack %s", kind, pointer)
+		}
+		return v
+	}
+	for _, kind := range slices.Sorted(maps.Keys(settingsDivergence)) {
+		doc, change := settings(kind), settingsDivergence[kind]
+		for from, to := range change.moved {
+			if at(kind, doc, from) != true || at(kind, doc, to) == nil {
+				t.Fatalf("%s: %s must name the field moved to %s with true", kind, from, to)
+			}
+		}
+		for _, p := range change.changed {
+			at(kind, doc, p)
+		}
+	}
+	k8s := settings("kubernetes")
+	if at("kubernetes", k8s, "/properties/proxy/x-person-only") != true {
+		t.Fatal("kubernetes: only the person may set the proxy")
+	}
+	if env, _ := at("kubernetes", k8s, "/allOf/0/then/properties/insecureSkipTlsVerify/x-forbidden-env").([]any); !slices.Contains(env, any("prod")) {
+		t.Fatalf("kubernetes: a production connection must verify TLS, forbidden in %v", env)
+	}
+	pattern, _ := at("s3", settings("s3"), "/properties/buckets/items/pattern").(string)
+	bucket := regexp.MustCompile(pattern)
+	for entry, ok := range map[string]bool{
+		"acme-reports-*": true, "acme-own": true, "partner-data@123456789012": true, "partner-*@123456789012": true, "open-data@any": true,
+		"acme-*@any": false, "acme-*@12345": false, "a@123456789012@210987654321": false, "acme data": false, "": false,
+	} {
+		if bucket.MatchString(entry) != ok {
+			t.Errorf("s3: the bucket entry %q is accepted=%v", entry, !ok)
+		}
+	}
 }

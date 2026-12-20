@@ -108,7 +108,11 @@ func (scopedIndex) fetch(ctx context.Context, p plan, s worker.Session, l gpp.Li
 	if e != nil {
 		return batch{}, e
 	}
-	m := object(decode(r.body))
+	v, e := parse(r.body)
+	if r.ok() && e != nil {
+		return batch{}, e
+	}
+	m := object(v)
 	if !r.ok() || m == nil {
 		return batch{}, worker.PublicError("OpenSearch could not read the log indices. Check permissions and field mappings.")
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gaterook/grai/internal/canonical"
 	"github.com/gaterook/grai/internal/gpp"
@@ -104,6 +105,41 @@ func (m *Masker) TreeJSON(raw json.RawMessage, taint *Taint, policy MaskPolicy) 
 func (m *Masker) Result(res gpp.ToolResult, taint *Taint, policy MaskPolicy) MaskedResult {
 	p := newPass(m.fingerprints, taint, policy)
 
+	// structuredContent goes first: workers often repeat it in text blocks, whole or in part
+	// and formatted their own way, and a value the tree hides by its key, pair or environment
+	// name must not stay readable in such a copy.
+	var structured json.RawMessage
+	treeMasked := false
+	if len(res.StructuredContent) > 0 {
+		if v, err := canonical.DecodeValue(res.StructuredContent); err == nil {
+			before := p.fields
+			p.echo = &echoValues{seen: map[string]struct{}{}}
+			v = applyMaskPaths(v, res.MaskPaths, p)
+			mv := p.maskNode(v, nil, false)
+			if b, err := json.Marshal(mv); err == nil {
+				structured = json.RawMessage(b)
+				treeMasked = p.fields > before
+			}
+		} else {
+			structured = res.StructuredContent
+		}
+	}
+	echo, overflow := p.echoTaint()
+	defer echo.Clear()
+	search := newEchoSearch(echo)
+	raw := ""
+	if treeMasked {
+		raw = string(res.StructuredContent)
+	}
+	// A verbatim copy becomes the masked tree, numbers and short values included.
+	copyOf := func(text *string) (*string, bool) {
+		if raw == "" || text == nil || !strings.Contains(*text, raw) {
+			return text, false
+		}
+		t := strings.ReplaceAll(*text, raw, string(structured))
+		return &t, *text == raw
+	}
+
 	content := make([]gpp.Content, 0, len(res.Content))
 	for _, c := range res.Content {
 		if c.Binary() && (p.carriesSecret(*c.Data) || p.decodesToSecret(*c.Data)) {
@@ -115,12 +151,24 @@ func (m *Masker) Result(res gpp.ToolResult, taint *Taint, policy MaskPolicy) Mas
 			content = append(content, gpp.TextContent(msg))
 			continue
 		}
+		text, whole := copyOf(c.Text)
+		switch {
+		case overflow && text != nil && !whole:
+			// Too many hidden values to look for: the structured result still carries them all.
+			text = p.withhold(echoWithheld)
+		case whole:
+			// A verbatim copy is the masked tree already: when searching it costs too much, it
+			// stays as the structured result does.
+			text = p.maskEchoPtr(text, search, nil)
+		default:
+			text = p.maskEchoPtr(text, search, &echoWithheld)
+		}
 		mc := gpp.Content{
 			Type:     c.Type,
-			Text:     p.maskStrPtr(c.Text),
-			URI:      p.maskStrPtr(c.URI),
+			Text:     text,
+			URI:      p.maskEchoPtr(c.URI, search, &withheldField),
 			MimeType: p.maskStrPtr(c.MimeType),
-			Name:     p.maskStrPtr(c.Name),
+			Name:     p.maskEchoPtr(c.Name, search, &withheldField),
 			Data:     c.Data,
 		}
 		if len(c.Meta) > 0 {
@@ -132,19 +180,6 @@ func (m *Masker) Result(res gpp.ToolResult, taint *Taint, policy MaskPolicy) Mas
 			}
 		}
 		content = append(content, mc)
-	}
-
-	var structured json.RawMessage
-	if len(res.StructuredContent) > 0 {
-		if v, err := canonical.DecodeValue(res.StructuredContent); err == nil {
-			v = applyMaskPaths(v, res.MaskPaths, p)
-			mv := p.maskNode(v, nil, false)
-			if b, err := json.Marshal(mv); err == nil {
-				structured = json.RawMessage(b)
-			}
-		} else {
-			structured = res.StructuredContent
-		}
 	}
 
 	var tbl *gpp.Table
@@ -297,6 +332,73 @@ func (m *Masker) LooksLikeSecret(value string, checkEntropy bool) (string, bool)
 
 const maxCleanNames = 4096
 
+// A Result's text blocks are searched for the values its structuredContent pass hid, in
+// every form Taint knows. Shorter values are words a text may hold for other reasons; the
+// caps bound the work, and past them a text block that is more than a verbatim copy is
+// withheld.
+const (
+	minEchoRunes  = 8
+	maxEchoValues = 4096
+	maxEchoBytes  = 512 << 10
+)
+
+// The search for hidden values may compare echoWorkPerByte bytes per byte of the text it
+// searches, plus echoWorkSlack once per Result. A text that holds the hidden values costs a few
+// comparisons per byte; one built to share long prefixes with them costs far more, and is
+// withheld when the budget runs out rather than searched in part.
+const (
+	echoWorkPerByte = 16
+	echoWorkSlack   = 1 << 20
+)
+
+var (
+	echoWithheld  = "[text withheld by GateRook: it may repeat secret values of the structured result]"
+	withheldField = Mask
+	cutWithheld   = "[text withheld by GateRook: its truncated parts could not be checked for cut-off secrets]"
+)
+
+// The search for secrets cut off before a CutMark may make cutWorkPerByte steps per byte of
+// the values that hold a mark, plus cutWorkSlack once per pass. A mark costs a few dozen
+// steps; a value with more marks than the budget covers, each after text built to match long
+// prefixes of the secrets, is withheld rather than searched in part.
+const (
+	cutWorkPerByte = 8
+	cutWorkSlack   = 1 << 20
+)
+
+// testHookCutSearch, nil outside tests, runs in maskTaint after it takes the index it searches
+// for cut-off secrets and before the search: a test replaces the index there.
+var testHookCutSearch func()
+
+type echoValues struct {
+	values   []string
+	seen     map[string]struct{}
+	bytes    int
+	overflow bool
+}
+
+// echoSearch finds the values a Result's tree pass hid in its text blocks, within one budget
+// for the whole Result.
+type echoSearch struct {
+	idx    *taintIndex
+	budget scanBudget
+}
+
+func newEchoSearch(t *Taint) *echoSearch {
+	if t.IsEmpty() {
+		return nil
+	}
+	return &echoSearch{idx: t.snapshot(), budget: scanBudget{left: echoWorkSlack}}
+}
+
+// find returns where hidden values occur in s; ok is false when the budget ran out first. A
+// text adds its own share to what earlier texts left, so one that runs out leaves the next
+// its share.
+func (e *echoSearch) find(s string) (ranges []spanRange, ok bool) {
+	e.budget.left += echoWorkPerByte * len(s)
+	return e.idx.scan(s, &e.budget)
+}
+
 var cardsOnlyPII = map[Pii]bool{PiiCard: true}
 
 type pass struct {
@@ -308,6 +410,8 @@ type pass struct {
 	checkScalars  bool
 	cleanNames    map[string]struct{}
 	fields        int
+	echo          *echoValues // values the structuredContent pass hid, while it runs
+	cut           scanBudget  // for the search for cut-off secrets, shared by the whole pass
 }
 
 func newPass(fp *SecretFingerprints, taint *Taint, policy MaskPolicy) *pass {
@@ -326,6 +430,7 @@ func newPass(fp *SecretFingerprints, taint *Taint, policy MaskPolicy) *pass {
 		fieldPatterns: patterns,
 		checkScalars:  scalars,
 		cleanNames:    make(map[string]struct{}),
+		cut:           scanBudget{left: cutWorkSlack},
 	}
 }
 
@@ -342,6 +447,65 @@ func (p *pass) maskStrPtr(s *string) *string {
 	}
 	m := p.maskString(*s, p.policy.Entropy)
 	return &m
+}
+
+// addEcho remembers a value the tree pass hid by key, pair, environment name or path.
+func (p *pass) addEcho(v string) {
+	e := p.echo
+	if e == nil || utf8.RuneCountInString(v) < minEchoRunes {
+		return
+	}
+	if _, ok := e.seen[v]; ok {
+		return
+	}
+	if len(e.values) >= maxEchoValues || e.bytes+len(v) > maxEchoBytes {
+		e.overflow = true
+		return
+	}
+	e.seen[v] = struct{}{}
+	e.values = append(e.values, v)
+	e.bytes += len(v)
+}
+
+// echoTaint ends the collection and returns the values as a Taint, nil when there are none.
+func (p *pass) echoTaint() (*Taint, bool) {
+	e := p.echo
+	p.echo = nil
+	if e == nil || len(e.values) == 0 {
+		return nil, e != nil && e.overflow
+	}
+	t := NewTaint()
+	t.AddAll(e.values)
+	return t, e.overflow
+}
+
+// maskEchoPtr masks a text block: the values the tree pass hid first, then as maskStrPtr. When
+// the search runs out of budget, s is replaced by spent, or masked as maskStrPtr does when
+// spent is nil.
+func (p *pass) maskEchoPtr(s *string, echo *echoSearch, spent *string) *string {
+	if s == nil || echo == nil {
+		return p.maskStrPtr(s)
+	}
+	ranges, ok := echo.find(*s)
+	if !ok && spent != nil {
+		return p.withhold(*spent)
+	}
+	if len(ranges) == 0 {
+		return p.maskStrPtr(s)
+	}
+	before := p.fields
+	out := p.maskString(replaceRanges(*s, ranges, Mask, p.counter, "sensitive-field"), p.policy.Entropy)
+	if p.fields == before {
+		p.fields++
+	}
+	return &out
+}
+
+// withhold returns a copy of notice to stand for a value that may repeat hidden values.
+func (p *pass) withhold(notice string) *string {
+	p.counter.Hit("sensitive-field")
+	p.fields++
+	return &notice
 }
 
 func (p *pass) carriesSecret(b64 string) bool {
@@ -408,63 +572,55 @@ func (p *pass) maskString(value string, checkEntropy bool) string {
 func (p *pass) maskTaint(value string) string {
 	out := value
 	if p.taint.OccursIn(out) {
-		out = p.maskTaintForms(out)
+		out = maskForms(p.taint, out, p.counter, "stored-secret")
 	}
-	// Check for cut secret prefixes right before CutMark ("…‹").
-	searchFrom := 0
-	for {
-		idx := strings.Index(out[searchFrom:], CutMark)
-		if idx < 0 {
+	if !strings.Contains(out, CutMark) {
+		return out
+	}
+	// A secret cut off right before a CutMark ("…‹") is masked from its start. A value adds
+	// its share to what earlier values left of the budget. The prefix before a mark never
+	// reaches back into a secret masked before an earlier mark.
+	idx := p.taint.cutSnapshot()
+	defer idx.cutDone()
+	if testHookCutSearch != nil {
+		testHookCutSearch()
+	}
+	p.cut.left += cutWorkPerByte * len(out)
+	var b strings.Builder
+	copied := 0
+	for from := 0; ; {
+		i := strings.Index(out[from:], CutMark)
+		if i < 0 {
 			break
 		}
-		mark := searchFrom + idx
-		if mark > 0 {
-			if prefix := p.taint.CutPrefix(out, mark); prefix > 0 {
-				out = out[:mark-prefix] + Mask + out[mark:]
-				p.counter.Hit("stored-secret")
-				mark = mark - prefix + len(Mask)
-			}
+		mark := from + i
+		prefix, ok := idx.cutPrefix(out[copied:mark], mark-copied, &p.cut)
+		if !ok {
+			p.counter.Hit("stored-secret")
+			return cutWithheld
 		}
-		searchFrom = mark + len(CutMark)
+		if prefix > 0 {
+			b.WriteString(out[copied : mark-prefix])
+			b.WriteString(Mask)
+			copied = mark
+			p.counter.Hit("stored-secret")
+		}
+		from = mark + len(CutMark)
 	}
-	return out
+	if copied == 0 {
+		return out
+	}
+	b.WriteString(out[copied:])
+	return b.String()
 }
 
-func (p *pass) maskTaintForms(value string) string {
-	idx := p.taint.snapshot()
-	var ranges []spanRange
-	for _, form := range idx.sorted {
-		formStr := string(form)
-		at := strings.Index(value, formStr)
-		for at >= 0 {
-			start := at
-			end := at + len(formStr)
-			next := indexFrom(value, formStr, at+1)
-			for next >= 0 && next < end {
-				if next+len(formStr) > end {
-					end = next + len(formStr)
-				}
-				next = indexFrom(value, formStr, next+1)
-			}
-			ranges = append(ranges, spanRange{start: start, end: end})
-			at = next
-		}
-	}
+// maskForms replaces every occurrence of a form t holds, one rule hit per merged span.
+func maskForms(t *Taint, value string, counter *Counter, rule string) string {
+	ranges := t.snapshot().spans(value)
 	if len(ranges) == 0 {
 		return value
 	}
-	return replaceRanges(value, ranges, Mask, p.counter, "stored-secret")
-}
-
-func indexFrom(s, sub string, from int) int {
-	if from >= len(s) {
-		return -1
-	}
-	i := strings.Index(s[from:], sub)
-	if i < 0 {
-		return -1
-	}
-	return from + i
+	return replaceRanges(value, ranges, Mask, counter, rule)
 }
 
 func (p *pass) maskName(name string) string {
@@ -490,14 +646,16 @@ func (p *pass) maskNode(node any, path []string, forced bool) any {
 		out := make(map[string]any, len(v))
 		// Sort keys for deterministic collision numbering (#2, #3...).
 		keys := sortStringsCopy(v)
+		// A pair's value is judged by the name its sibling field holds, as if it were its key.
+		pairNames := pairSecretNames(v, keys)
 		for _, k := range keys {
 			val := v[k]
 			nextPath := append(path, k)
-			var named bool
-			if isContainer(val) {
-				named = IsSensitiveContainerKey(k)
-			} else {
-				named = IsSensitiveKey(k)
+			named := secretUnder(k, val)
+			if !named && len(pairNames) > 0 && oneOfNorm(k, pairValueKeys) {
+				for _, name := range pairNames {
+					named = named || secretUnder(name, val)
+				}
 			}
 			forceChild := forced || named || p.fieldMatches(nextPath)
 			maskedKey := uniqueKey(out, p.maskName(k))
@@ -521,7 +679,16 @@ func (p *pass) maskNode(node any, path []string, forced bool) any {
 				return v
 			}
 			p.hitForcedField(path)
+			p.addEcho(v)
 			return Mask
+		}
+		if len(path) > 0 && strings.IndexByte(v, '=') > 0 && isEnvListKey(path[len(path)-1]) {
+			// An environment entry: everything after "=" is the value, spaces included.
+			if name, value, _ := strings.Cut(v, "="); value != "" && value != Mask && identifierLike(name) && (IsSensitiveKey(name) || isPWName(name)) {
+				p.hitForcedField(path)
+				p.addEcho(value)
+				return name + "=" + Mask
+			}
 		}
 		checkEntropy := p.policy.Entropy && (len(path) == 0 || !IsOpaqueKey(path[len(path)-1]))
 		return p.maskString(v, checkEntropy)
@@ -764,12 +931,18 @@ func applyMaskPaths(tree any, pointers []string, p *pass) any {
 		switch parent := cur.(type) {
 		case map[string]any:
 			if val, exists := parent[last]; exists && val != nil {
+				if s, ok := val.(string); ok {
+					p.addEcho(s)
+				}
 				parent[last] = Mask
 				p.counter.Hit("connector-path")
 				p.fields++
 			}
 		case []any:
 			if idx, err := strconv.Atoi(last); err == nil && idx >= 0 && idx < len(parent) {
+				if s, ok := parent[idx].(string); ok {
+					p.addEcho(s)
+				}
 				parent[idx] = Mask
 				p.counter.Hit("connector-path")
 				p.fields++

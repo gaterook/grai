@@ -5,24 +5,37 @@ import (
 	"database/sql"
 	"encoding/json"
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 	"slices"
 	"strings"
 )
 
 // Catalog queries return bounded JSON objects. The worker supplies all SQL
 // and binds catalog names. The same visibility checks apply to both listing
-// and describing a table, a view, or the table owning a trigger.
-func objects(ctx context.Context, tx *sql.Tx, stmt string, args ...any) ([]object, error) {
+// and describing a table, a view, or the table owning a trigger. The server
+// still writes the values, so each row is priced against budget before it is
+// decoded. One answer passes the same budget to all of its queries, because
+// it keeps the rows of every one of them until it is encoded.
+func objects(ctx context.Context, tx *sql.Tx, budget *jsonbudget.Budget, stmt string, args ...any) ([]object, error) {
 	out := []object{}
 	bytes := 0
 	err := scan(ctx, tx, stmt, func(rs *sql.Rows) error {
-		var raw []byte
-		if err := rs.Scan(&raw); err != nil {
+		// database/sql would quote the column name into its error for a
+		// value no []byte takes, such as go-ora's handle of a file column.
+		var value any
+		if err := rs.Scan(&value); err != nil {
 			return err
+		}
+		raw, ok := asBytes(value)
+		if !ok {
+			return errAnswer
 		}
 		bytes += len(raw)
 		if bytes > gpp.MaxFrameBytes || len(out) > 20000 {
 			return errObject
+		}
+		if err := budget.Spend(raw); err != nil {
+			return err
 		}
 		var item object
 		if err := json.Unmarshal(raw, &item); err != nil {
@@ -58,6 +71,7 @@ func (q query) remoteObjects(ctx context.Context, tx *sql.Tx, limits gpp.Limits,
 	}
 	out, skipped := []object{}, []object{}
 	budget := min(gpp.MaxFrameBytes/4, int(limits.MaxResponseBytes/3))
+	var decoded jsonbudget.Budget
 	cut := false
 	for _, kind := range kinds {
 		stmt := queries[kind]
@@ -72,7 +86,7 @@ func (q query) remoteObjects(ctx context.Context, tx *sql.Tx, limits gpp.Limits,
 				detail = 1
 			}
 		}
-		items, err := objects(ctx, tx, stmt, schema, pattern, q.table, detail)
+		items, err := objects(ctx, tx, &decoded, stmt, schema, pattern, q.table, detail)
 		if err != nil {
 			return empty, err
 		}
@@ -97,8 +111,9 @@ func (q query) remoteObjects(ctx context.Context, tx *sql.Tx, limits gpp.Limits,
 					}
 				}
 				if q.kind == "oracle" {
-					var ddl string
-					if err := tx.QueryRowContext(ctx, "SELECT DBMS_METADATA.GET_DDL(:1,:2,:3) FROM DUAL", strings.ToUpper(kind), name, sch).Scan(&ddl); err == nil {
+					var value any
+					err := tx.QueryRowContext(ctx, "SELECT DBMS_METADATA.GET_DDL(:1,:2,:3) FROM DUAL", strings.ToUpper(kind), name, sch).Scan(&value)
+					if ddl, ok := asText(value); err == nil && ok {
 						obj["definition"] = ddl
 					} else {
 						obj["note"] = "The database did not expose this object's definition."
@@ -154,36 +169,66 @@ func (q query) remoteList(ctx context.Context, tx *sql.Tx, stmt string, args ...
 	var empty gpp.ToolResult
 	schemas, tables := []object{}, []object{}
 	counts := map[string]object{}
-	cut := false
-	seen := 0
+	// full is set once a table is left out of the list. Every later table is
+	// left out too, so the list ends where it stops being complete.
+	cut, full := false, false
+	seen, size := 0, 0
+	// keep reports whether n more bytes fit what the listing may keep, and
+	// counts them if they do. The listing is encoded, and may grow several
+	// times, only after the last row. Rows it leaves out, by policy or past
+	// the limit, count for nothing.
+	keep := func(n int) bool {
+		if size+n > gpp.MaxFrameBytes/2 {
+			cut = true
+			return false
+		}
+		size += n
+		return true
+	}
 	err := scan(ctx, tx, stmt, func(rs *sql.Rows) error {
 		seen++
 		if seen > 20000 {
 			cut = true
 			return nil
 		}
-		var schema string
-		var name, kind, comment *string
-		var estimate *int64
-		if err := rs.Scan(&schema, &name, &kind, &estimate, &comment); err != nil {
+		var row [5]any // schema, name, kind, estimated rows, comment
+		if err := rs.Scan(&row[0], &row[1], &row[2], &row[3], &row[4]); err != nil {
 			return err
+		}
+		schema, ok := asText(row[0])
+		name, okName := optional(row[1], asText)
+		kind, okKind := optional(row[2], asText)
+		estimate, okEstimate := optional(row[3], asCount)
+		comment, okComment := optional(row[4], asText)
+		if !ok || !okName || !okKind || !okEstimate || !okComment {
+			return errAnswer
 		}
 		if !q.allowed(schema, "") {
 			return nil
 		}
-		if counts[schema] == nil {
-			counts[schema] = object{"name": schema, "tables": 0, "views": 0}
-			schemas = append(schemas, counts[schema])
+		// table reports whether the row names a table the list may show.
+		table := name != nil && kind != nil && q.allowed(schema, *name)
+		entry := counts[schema]
+		if entry == nil {
+			if !keep(len(schema)) {
+				// The table is left out with its schema.
+				full = full || table
+				return nil
+			}
+			entry = object{"name": schema, "tables": 0, "views": 0}
+			counts[schema] = entry
+			schemas = append(schemas, entry)
 		}
-		if name == nil || kind == nil || !q.allowed(schema, *name) {
+		if !table {
 			return nil
 		}
 		key := "tables"
 		if strings.Contains(*kind, "view") {
 			key = "views"
 		}
-		counts[schema][key] = counts[schema][key].(int) + 1
-		if len(tables) >= q.limit {
+		entry[key] = entry[key].(int) + 1
+		full = full || len(tables) >= q.limit || !keep(len(schema)+len(*name)+len(*kind)+length(comment))
+		if full {
 			cut = true
 			return nil
 		}
@@ -196,11 +241,39 @@ func (q query) remoteList(ctx context.Context, tx *sql.Tx, stmt string, args ...
 	return structured(object{"schemas": schemas, "tables": tables, "truncated": cut}, cut)
 }
 
+// optional reads a value of a nullable column with read, and returns nil for
+// NULL.
+func optional[T any](value any, read func(any) (T, bool)) (*T, bool) {
+	if value == nil {
+		return nil, true
+	}
+	v, ok := read(value)
+	return &v, ok
+}
+
+// length returns the length of an optional catalog value.
+func length(s *string) int {
+	if s == nil {
+		return 0
+	}
+	return len(*s)
+}
+
+// deref returns an optional value, or the zero value for NULL.
+func deref[T any](p *T) T {
+	if p == nil {
+		var zero T
+		return zero
+	}
+	return *p
+}
+
 func (q query) remoteTable(ctx context.Context, tx *sql.Tx, queries map[string]string) (gpp.ToolResult, error) {
 	var empty gpp.ToolResult
 	out := object{}
+	var decoded jsonbudget.Budget
 	for _, key := range []string{"table", "columns", "primaryKey", "foreignKeys", "referencedBy", "indexes", "checks"} {
-		rows, err := objects(ctx, tx, queries[key], q.schema, q.table)
+		rows, err := objects(ctx, tx, &decoded, queries[key], q.schema, q.table)
 		if err != nil {
 			return empty, err
 		}
@@ -230,10 +303,14 @@ func (q query) remoteTable(ctx context.Context, tx *sql.Tx, queries map[string]s
 	if q.kind == "oracle" {
 		defaults := map[string]*string{}
 		err := scan(ctx, tx, "SELECT COLUMN_NAME, DATA_DEFAULT FROM ALL_TAB_COLUMNS WHERE OWNER=:1 AND TABLE_NAME=:2", func(rs *sql.Rows) error {
-			var name string
-			var value *string
-			if err := rs.Scan(&name, &value); err != nil {
+			var row [2]any // column name, default
+			if err := rs.Scan(&row[0], &row[1]); err != nil {
 				return err
+			}
+			name, ok := asText(row[0])
+			value, okValue := optional(row[1], asText)
+			if !ok || !okValue {
+				return errAnswer
 			}
 			defaults[name] = value
 			return nil
@@ -249,7 +326,7 @@ func (q query) remoteTable(ctx context.Context, tx *sql.Tx, queries map[string]s
 		h := indexHealth(len(out["indexes"].([]object)), len(out["primaryKey"].([]string)))
 		out["indexHealth"] = h
 		if stmt := queries["issues"]; stmt != "" && !q.cockroach {
-			issues, err := objects(ctx, tx, stmt, q.schema, q.table)
+			issues, err := objects(ctx, tx, &decoded, stmt, q.schema, q.table)
 			if err != nil {
 				return empty, err
 			}

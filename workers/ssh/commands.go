@@ -58,6 +58,7 @@ type request struct {
 	conn       gpp.ConnectionConfig
 	tool, wire string
 	mutate     bool
+	text       bool // wire holds a runbook's text value, quoted by quote()
 	payload    obj
 	limits     gpp.Limits
 	timeout    int
@@ -72,6 +73,9 @@ func (d *shell) build(c gpp.ConnectionConfig, call gpp.ToolCall, lim gpp.Limits)
 	a := arguments{Lines: 50, Depth: 1, MaxBytes: 65536, Tail: 200}
 	if decode(call.Arguments, &a) != nil {
 		return r, invalid
+	}
+	if call.Tool == listTool || call.Tool == readTool || call.Tool == writeTool {
+		a.Path = resolved(a.Path)
 	}
 	r.arguments = a
 	switch call.Tool {
@@ -92,6 +96,7 @@ func (d *shell) build(c gpp.ConnectionConfig, call gpp.ToolCall, lim gpp.Limits)
 		}
 		r.payload = obj{"tool": runTool, "runbook": b.Name, "templateId": b.id, "version": b.version, "params": values}
 		r.mutate = !b.ReadOnly
+		r.text = slices.ContainsFunc(b.Params, func(p param) bool { return p.Type == "string" && values[p.Name] != nil })
 	case execTool:
 		if strings.TrimSpace(a.Command) == "" || len(a.Command) > 8000 || strings.IndexFunc(a.Command, func(v rune) bool { return control(v) && v != '\n' && v != '\t' }) >= 0 {
 			return r, invalid
@@ -123,6 +128,11 @@ func (d *shell) build(c gpp.ConnectionConfig, call gpp.ToolCall, lim gpp.Limits)
 	case listTool, readTool, writeTool:
 		if !absolute(a.Path) || a.Depth < 1 || a.Depth > 2 || a.MaxBytes < 1 || a.MaxBytes > 256<<10 || a.Offset < 0 || a.Offset > 1<<53-1 {
 			return r, invalid
+		}
+		if call.Tool != listTool {
+			if e := named(a.Path, call.Tool); e != nil {
+				return r, e
+			}
 		}
 		if a.Pattern != "" {
 			if len(a.Pattern) > 200 || !printable(a.Pattern) || strings.Contains(a.Pattern, "/") {
@@ -305,11 +315,13 @@ func (c *capture) Write(b []byte) (int, error) {
 func (r request) run(ctx context.Context, s worker.Session, x *session) (gpp.ToolResult, error) {
 	var zero gpp.ToolResult
 	start := time.Now()
-	ch, e := x.NewSession()
-	if e != nil {
-		return zero, refused
+	// The check uses a session channel of its own and closes it before the
+	// command's opens: a host may allow one at a time (MaxSessions 1).
+	if r.text {
+		if e := posix(ctx, x); e != nil {
+			return zero, e
+		}
 	}
-	defer ch.Close()
 	out, errlog := capture{limit: 256 << 10}, capture{limit: 64 << 10}
 	if n := r.limits.MaxOutputBytes; n > 0 {
 		out.limit = min(2<<20, n)
@@ -317,8 +329,6 @@ func (r request) run(ctx context.Context, s worker.Session, x *session) (gpp.Too
 	if n := r.limits.MaxStderrBytes; n > 0 {
 		errlog.limit = min(1<<20, n)
 	}
-	ch.Stdout = &out
-	ch.Stderr = &errlog
 	duration := time.Duration(r.timeout) * time.Second
 	if r.limits.CommandTimeoutMs > 0 {
 		duration = min(duration, r.limits.CommandTimeout())
@@ -327,7 +337,23 @@ func (r request) run(ctx context.Context, s worker.Session, x *session) (gpp.Too
 	defer cancel()
 	stop := context.AfterFunc(call, func() { x.Client.Close() })
 	defer stop()
-	e = ch.Run(r.wire)
+	// A channel that cannot open because the time ran out is reported as a
+	// timeout, like a command that runs out of it.
+	var ch *crypto.Session
+	var e error
+	if r.text {
+		ch, e = reopen(call, x)
+	} else {
+		ch, e = x.NewSession()
+	}
+	if e == nil {
+		defer ch.Close()
+		ch.Stdout = &out
+		ch.Stderr = &errlog
+		e = ch.Run(r.wire)
+	} else if call.Err() == nil {
+		return zero, refused
+	}
 	var status *crypto.ExitError
 	code := 0
 	var signal any

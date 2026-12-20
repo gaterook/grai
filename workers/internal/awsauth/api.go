@@ -12,6 +12,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 )
 
 type Statement struct {
@@ -138,6 +139,13 @@ func (c *RPC) Call(ctx context.Context, s worker.Session, op, policy string, bod
 	}
 	if len(b) == 0 {
 		return map[string]any{}, nil
+	}
+	if e := jsonbudget.Check(b); e != nil {
+		// A change may have happened even though its answer cannot be read.
+		if mutation {
+			return nil, Unknown
+		}
+		return nil, e
 	}
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.UseNumber()

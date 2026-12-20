@@ -302,7 +302,7 @@ func (a *action) entities(out obj, u, token string) (gpp.ToolResult, error) {
 		return empty, e
 	}
 	items := list(body["value"])
-	out["masked"] = redact(items, "")
+	out["masked"] = redact(a.ctx, items, "")
 	var next any
 	if key := r.headers.Get("x-ms-continuation-NextPartitionKey"); key != "" {
 		cursor := obj{"pk": key}

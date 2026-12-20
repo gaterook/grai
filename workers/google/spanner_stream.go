@@ -10,6 +10,39 @@ import (
 	"github.com/gaterook/grai/internal/worker"
 )
 
+// spElement caps the raw bytes of one streamed message, so the decoder stops
+// buffering and each message is priced before it is built. Spanner splits
+// large values into chunked messages far below it.
+const spElement = 32 << 20
+
+const spTooLarge = worker.PublicError("A Spanner result message is larger than 32 MiB. Narrow the query or select fewer columns.")
+
+// spValue caps the raw bytes of the messages that carry one chunked value.
+// Spanner keeps a cell under 10 MiB, so a value spread over more is not a real
+// answer, and joining it would copy it again with every message.
+const spValue = 64 << 20
+
+const spValueTooLarge = worker.PublicError("A Spanner value is larger than 64 MiB. Narrow the query or select fewer columns.")
+
+// window lets a decoder read its input only up to an absolute offset. It
+// remembers a refusal, which Decoder.More may report as the end of the array.
+type window struct {
+	r           io.Reader
+	read, until int64
+	full        bool
+}
+
+func (w *window) Read(p []byte) (int, error) {
+	if w.read >= w.until {
+		w.full = true
+		return 0, spTooLarge
+	}
+	p = p[:min(int64(len(p)), w.until-w.read)]
+	n, e := w.r.Read(p)
+	w.read += int64(n)
+	return n, e
+}
+
 // Spanner returns arrays of PartialResultSet messages. The emulator encodes
 // one object per line, wrapped in {"result": ...}.
 func joinValue(a, b any, depth int) (any, error) {
@@ -72,8 +105,8 @@ func (s *spanner) stream(r *request, body obj, skip int64, profile bool) (stream
 	}
 	p, _ := reader.Peek(1)
 	list := p[0] == '['
-	d := json.NewDecoder(reader)
-	d.UseNumber()
+	input := &window{r: reader, until: spElement}
+	d := json.NewDecoder(input)
 	if list {
 		if _, e = d.Token(); e != nil {
 			return out, malformed
@@ -83,10 +116,23 @@ func (s *spanner) stream(r *request, body obj, skip int64, profile bool) (stream
 	used := 0
 	var pending []any
 	chunked := false
-	for d.More() {
-		var envelope obj
-		if d.Decode(&envelope) != nil {
+	joined := 0
+	for {
+		// The next message may take spElement bytes from where the last ended.
+		input.until = d.InputOffset() + spElement
+		if !d.More() {
+			break
+		}
+		var item json.RawMessage
+		if d.Decode(&item) != nil {
+			if input.full {
+				return out, spTooLarge
+			}
 			return out, malformed
+		}
+		var envelope obj
+		if e := decode(item, &envelope); e != nil {
+			return out, e
 		}
 		if envelope["error"] != nil {
 			return out, failed
@@ -111,9 +157,13 @@ func (s *spanner) stream(r *request, body obj, skip int64, profile bool) (stream
 		if width == 0 {
 			return out, malformed
 		}
+		fresh := !chunked
 		if chunked {
 			if len(pending) == 0 {
 				return out, malformed
+			}
+			if joined += len(item); joined > spValue {
+				return out, spValueTooLarge
 			}
 			v, e := joinValue(pending[len(pending)-1], values[0], 0)
 			if e != nil {
@@ -122,8 +172,13 @@ func (s *spanner) stream(r *request, body obj, skip int64, profile bool) (stream
 			pending[len(pending)-1] = v
 			values = values[1:]
 		}
+		// A message that ends in a chunk starts a new value unless the chunk is the
+		// value it continued.
+		fresh = fresh || len(values) > 0
 		pending = append(pending, values...)
-		chunked = message["chunkedValue"] == true
+		if chunked = message["chunkedValue"] == true; chunked && fresh {
+			joined = len(item)
+		}
 		complete := len(pending)
 		if chunked {
 			complete--
@@ -151,6 +206,11 @@ func (s *spanner) stream(r *request, body obj, skip int64, profile bool) (stream
 			}
 			out.table.Rows = append(out.table.Rows, cells)
 		}
+	}
+	// Without this, a refusal met while looking for the next message would end
+	// a stream of separate objects early as if it were complete.
+	if input.full {
+		return out, spTooLarge
 	}
 	if list {
 		if _, e = d.Token(); e != nil {

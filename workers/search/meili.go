@@ -113,6 +113,12 @@ func meiliIndexes(c *call) (rows, error) {
 	var out rows
 	for _, v := range arr(obj(data)["results"]) {
 		m := obj(v)
+		if m == nil {
+			continue
+		}
+		if len(out) > maxListed {
+			break
+		}
 		uid := str(m["uid"])
 		row := object{"name": uid}
 		put(row, "primaryKey", m["primaryKey"])
@@ -242,6 +248,12 @@ func meiliSearch(c *call) (hits, error) {
 	}
 	for _, item := range arr(d["hits"]) {
 		doc := obj(item)
+		if doc == nil {
+			continue
+		}
+		if c.enough(len(page.items), c.limit, "hit") {
+			break
+		}
 		row := object{"document": doc}
 		if pk != "" {
 			put(row, "id", doc[pk])
@@ -254,11 +266,19 @@ func meiliSearch(c *call) (hits, error) {
 	}
 	return page, nil
 }
+
+// missingIDs lists the ids that no document carries in key. Each document's id
+// is formatted once: formatting it again for every id asked for would cost the
+// answer's size that many times over.
 func missingIDs(docs rows, ids []any, key string) []any {
 	var missing []any
 	if key != "" {
+		have := map[string]bool{}
+		for _, d := range docs {
+			have[fmt.Sprint(d[key])] = true
+		}
 		for _, id := range ids {
-			if !slices.ContainsFunc(docs, func(d object) bool { return fmt.Sprint(d[key]) == fmt.Sprint(id) }) {
+			if !have[fmt.Sprint(id)] {
 				missing = append(missing, id)
 			}
 		}
@@ -287,6 +307,12 @@ func meiliDocuments(c *call, ids []any, fields []string) (rows, []any, error) {
 	}
 	var docs rows
 	for _, d := range arr(obj(data)["results"]) {
+		if obj(d) == nil {
+			continue
+		}
+		if c.enough(len(docs), len(ids), "document") {
+			break
+		}
 		docs = append(docs, obj(d))
 	}
 	return docs, missingIDs(docs, ids, pk), nil

@@ -11,6 +11,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 )
 
 type change struct {
@@ -122,12 +123,19 @@ func (c *call) apply(m change) (gpp.ToolResult, error) {
 		b, _, e = c.send(m.method, m.path, m.kind, m.form)
 		if e == nil && len(b) > 0 {
 			var v obj
-			if decode(b, &v) != nil || v["success"] == false || len(array(v["errors"])) > 0 {
+			switch e = decode(b, &v); {
+			case jsonbudget.Refused(e):
+				// Kept, to be reported as unconfirmed below.
+			case e != nil || v["success"] == false || len(array(v["errors"])) > 0:
 				e = failed
 			}
 		}
 	} else {
 		res, e = c.api(m.method, m.path, m.body)
+	}
+	// Cloudflare accepted the request, but its answer cannot be read.
+	if jsonbudget.Refused(e) {
+		return gpp.ToolResult{}, unconfirmed
 	}
 	if e != nil {
 		return gpp.ToolResult{}, e

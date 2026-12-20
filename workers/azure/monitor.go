@@ -233,7 +233,7 @@ func (a *action) runMonitor() (gpp.ToolResult, error) {
 			}
 			row, _ := a.monitorItem(body)
 			row["resourceId"] = a.path.path
-			out["masked"] = redact(row, "")
+			out["masked"] = redact(a.ctx, row, "")
 			return a.page(out, "items", []any{row}, nil, ""), nil
 		}
 		path += "Microsoft.ResourceHealth/availabilityStatuses"
@@ -299,7 +299,7 @@ pages:
 				offset = index
 				break pages
 			}
-			count += redact(row, "")
+			count += redact(a.ctx, row, "")
 			items = append(items, row)
 		}
 		offset = 0

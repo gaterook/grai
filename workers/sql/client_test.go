@@ -5,11 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/gaterook/grai/internal/gpp"
+	shared "github.com/gaterook/grai/internal/worker"
 )
 
 const generation = "go-sql@0.1.0"
@@ -20,6 +24,41 @@ func js(v any) json.RawMessage {
 		panic(err)
 	}
 	return b
+}
+
+// allocated returns the bytes the process allocates while f runs.
+func allocated(f func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	f()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// names returns rows of the given names followed by n short ones.
+func names(column string, n int, first ...string) *sqlmock.Rows {
+	rows := sqlmock.NewRows([]string{column})
+	for _, name := range first {
+		rows.AddRow(name)
+	}
+	for i := range n {
+		rows.AddRow(fmt.Sprintf("n%05d", i))
+	}
+	return rows
+}
+
+// exceeded returns a read budget that a read has already exhausted.
+func exceeded(t *testing.T) *shared.ReadBudget {
+	t.Helper()
+	budget := shared.NewReadBudget(0)
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	if _, err := budget.Conn(client).Read(make([]byte, 1)); !errors.Is(err, shared.ErrReadBudget) {
+		t.Fatalf("want the budget to refuse the read, got %v", err)
+	}
+	return budget
 }
 
 type testSecrets string

@@ -2,12 +2,17 @@ package approval
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
 	"time"
 
+	"github.com/gaterook/grai/internal/canonical"
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/policy"
 	"github.com/gaterook/grai/internal/store"
@@ -141,6 +146,64 @@ func TestDedupMaxPendingAndDigestApproval(t *testing.T) {
 	rep, err := st.VerifyAuditChain(ctx)
 	if err != nil || !rep.OK || rep.ToolCallsChecked != 4 { // 2 received (orig + dedup) + 1 resolved + 1 completed
 		t.Fatalf("audit chain verification failed: rep=%+v err=%v", rep, err)
+	}
+}
+
+// The audit rows keep the action hash beside fields the model can read, so the
+// hash is keyed: from a guess of the payload the model could otherwise test
+// whether a file already holds its text, or which short secret was masked in
+// it. The key comes from the vault, so another home hashes the same action
+// differently; execution still checks the hash; and a closed vault refuses to
+// hash at all rather than hash under no key.
+func TestActionHashIsKeyedByTheVault(t *testing.T) {
+	ctx := context.Background()
+	const before = "9b74c9897bac770ffc029102a200c5de4f1a7b2c3d4e5f60718293a4b5c6d7e8"
+	req := NewRequest{
+		Kind: store.ApprovalKindToolCall, EndpointID: store.DefaultEndpointID, EndpointSlug: store.DefaultEndpointSlug,
+		ClientID: "cli_1", ClientLabel: "cursor", ConnectionID: "cn_1", Connection: "orders-db", ConfigVersion: 1, Env: gpp.EnvDev,
+		CallID: "call-1", ToolName: "sql_execute", Arguments: json.RawMessage(`{"sql":"UPDATE settings SET v = 9090"}`),
+		Preview: gpp.ActionPreview{Kind: "TEXT", Language: "diff", Text: "-listen 8080\n+listen 9090\n", ModelText: "+listen 9090\n",
+			ModelHidden: []string{"sha256Before"}, Payload: json.RawMessage(`{"sha256Before":"` + before + `"}`)},
+	}
+	st, svc, _ := setupApprovalTest(t)
+	ticket, err := svc.RequestOrReuse(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ap := ticket.Approval
+	unkeyed, err := canonical.SHA256Hex(map[string]any{"text": req.Preview.Text, "payload": map[string]any{"sha256Before": before}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := base64.RawURLEncoding.DecodeString(st.Vault().RowMAC("approval-action-key/v1", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(`{"payload":{"sha256Before":"` + before + `"},"text":"-listen 8080\n+listen 9090\n"}`))
+	if ap.ActionSHA256 == unkeyed || ap.ActionSHA256 != hex.EncodeToString(mac.Sum(nil)) {
+		t.Fatalf("the action hash %s: unkeyed %s", ap.ActionSHA256, unkeyed)
+	}
+	rows, err := st.ListToolCalls(ctx, 10)
+	if err != nil || len(rows) != 1 || rows[0].Phase != "received" || rows[0].ActionSHA256 != ap.ActionSHA256 {
+		t.Fatalf("the received row: %+v %v", rows, err)
+	}
+	otherStore, other, _ := setupApprovalTest(t)
+	elsewhere, err := other.RequestOrReuse(ctx, req)
+	if err != nil || elsewhere.Approval.Digest != ap.Digest || elsewhere.Approval.ActionSHA256 == ap.ActionSHA256 {
+		t.Fatalf("another home: digest %s, action hash %s, %v", elsewhere.Approval.Digest, elsewhere.Approval.ActionSHA256, err)
+	}
+	approved, err := svc.Decide(ctx, DecideRequest{ID: ap.ID, Action: DecisionApprove, Via: "app", DigestPrefix: ap.Digest[:8]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.VerifyBeforeExecute(ctx, approved.ID, VerifyOptions{Tool: gpp.ToolDefinition{Name: "sql_execute", Nature: gpp.NatureMutation}, PolicySection: "sql"}); err != nil {
+		t.Fatalf("execution refuses its own action hash: %v", err)
+	}
+	otherStore.Vault().Close()
+	req.CallID = "call-2"
+	if _, err := other.RequestOrReuse(ctx, req); !errors.Is(err, vault.ErrClosed) {
+		t.Fatalf("a closed vault: %v", err)
 	}
 }
 

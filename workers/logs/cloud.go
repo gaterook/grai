@@ -179,7 +179,11 @@ func cloudResponse(s worker.Session, r *http.Request) (obj, error) {
 	if e != nil || len(data) > 32<<20 {
 		return nil, worker.PublicError("Incomplete response or more than 32 MB. Narrow the query.")
 	}
-	m := object(decode(data))
+	v, e := parse(data)
+	if e != nil {
+		return nil, e
+	}
+	m := object(v)
 	if m == nil {
 		return nil, worker.PublicError("Invalid response from the cloud logs API.")
 	}

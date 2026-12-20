@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"reflect"
 	"regexp"
 	"regexp/syntax"
 	"slices"
@@ -435,7 +434,7 @@ func executeAM(ctx context.Context, s worker.Session, x gpp.ExecuteParams) (gpp.
 		if !change {
 			payload = encode(obj{"tool": p.tool, "arguments": p.args})
 		}
-		if !reflect.DeepEqual(decode(payload), decode(x.ApprovedPayload)) {
+		if !same(payload, x.ApprovedPayload) {
 			return gpp.ToolResult{}, worker.PublicError("The request differs from the approval. Nothing was executed.")
 		}
 	}

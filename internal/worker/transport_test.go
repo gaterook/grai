@@ -1,12 +1,15 @@
 package worker
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -75,6 +78,39 @@ func TestTransport(t *testing.T) {
 		}
 	}
 }
+
+// The transport inflates gzip answers, and a reader's cap bounds the inflated
+// bytes rather than the compressed ones.
+func TestTransportInflatesWithinReaderCap(t *testing.T) {
+	const limit = 1 << 20
+	var compressed bytes.Buffer
+	z := gzip.NewWriter(&compressed)
+	z.Write(bytes.Repeat([]byte("0"), 64<<20))
+	z.Close()
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			t.Error("the request did not accept gzip")
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Write(compressed.Bytes())
+	}))
+	defer server.Close()
+	host, _, _ := net.SplitHostPort(server.Listener.Addr().String())
+	grant := gpp.EgressGrant{Hosts: []string{host}, TCP: []string{server.Listener.Addr().String()}, AllowPrivate: []string{"127.0.0.0/8"}}
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	cfg, _ := json.Marshal(map[string]any{"advanced": map[string]any{"caCertificate": string(cert)}})
+	req, _ := http.NewRequestWithContext(t.Context(), "GET", server.URL, nil)
+	resp, err := transport(t.Context(), gpp.ConnectionConfig{Config: cfg}, grant, Session{})(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || !resp.Uncompressed || len(b) != limit+1 || compressed.Len() > limit {
+		t.Fatal(err, resp.Uncompressed, len(b), compressed.Len())
+	}
+}
+
 func TestSafeError(t *testing.T) {
 	_, err := safe(nil, errors.New("secret embedded by a downstream library"))
 	if strings.Contains(err.Error(), "secret") {

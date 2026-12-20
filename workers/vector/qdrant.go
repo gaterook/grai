@@ -56,7 +56,14 @@ var qdrant = store{
 		}
 		var out rows
 		for _, coll := range arr(obj(obj(data)["result"])["collections"]) {
-			out = append(out, object{"name": str(obj(coll)["name"])})
+			m := obj(coll)
+			if m == nil {
+				continue
+			}
+			if len(out) > maxListed {
+				break
+			}
+			out = append(out, object{"name": str(m["name"])})
 		}
 		return out, nil
 	},
@@ -111,8 +118,12 @@ func qdrantDescribe(c *call) (object, error) {
 		out["vector"] = vector(vectors)
 	} else {
 		named := object{}
-		for k, v := range vectors {
-			named[k] = vector(obj(v))
+		for _, k := range firstKeys(vectors, maxListed+1) {
+			if len(named) == maxListed {
+				addNote(out, c.describeCut("named vectors"))
+				break
+			}
+			named[k] = vector(obj(vectors[k]))
 		}
 		out["vectors"] = named
 	}
@@ -171,6 +182,12 @@ func qdrantRead(c *call) (rows, string, error) {
 	var out rows
 	for _, p := range items {
 		m := obj(p)
+		if m == nil {
+			continue
+		}
+		if c.full(len(out)) {
+			break
+		}
 		payload := obj(m["payload"])
 		if payload == nil {
 			payload = object{}

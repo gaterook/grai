@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 	"io"
 	"maps"
 	"net/url"
@@ -178,6 +179,10 @@ func (c client) run(language, db, q string, params obj, limit int) (rows, error)
 			return x, failure
 		}
 		if c.Version == "3" {
+			// Price the whole row once before its fields are decoded.
+			if e := jsonbudget.Check(b); e != nil {
+				return x, e
+			}
 			// Preserve the server's column order rather than sorting map keys.
 			fields := json.NewDecoder(bytes.NewReader(b))
 			fields.UseNumber()
@@ -216,7 +221,10 @@ func (c client) run(language, db, q string, params obj, limit int) (rows, error)
 				}
 			}
 		}
-		if decode(b, &chunk) != nil || chunk.Error != nil || chunk.Results == nil {
+		if e := decode(b, &chunk); e != nil || chunk.Error != nil || chunk.Results == nil {
+			if jsonbudget.Refused(e) {
+				return x, e
+			}
 			return x, failure
 		}
 		for _, part := range chunk.Results {
@@ -249,7 +257,10 @@ func (c client) databases() ([]string, error) {
 		b, code, e := c.read(get("/api/v3/configure/database", url.Values{"format": {"json"}}), c.budget)
 		if e == nil {
 			var dbs []obj
-			if decode(b, &dbs) != nil {
+			if e := decode(b, &dbs); e != nil {
+				if jsonbudget.Refused(e) {
+					return nil, e
+				}
 				return nil, failure
 			}
 			names := []string{}

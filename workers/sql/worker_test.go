@@ -13,11 +13,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gaterook/grai/internal/gpp"
+	shared "github.com/gaterook/grai/internal/worker"
 )
 
 // Run the actual program in another process, without running any database
@@ -26,6 +29,31 @@ func TestSQLChild(t *testing.T) {
 	if os.Getenv("GRAI_SQL_TEST_CHILD") == "1" {
 		main()
 		os.Exit(0)
+	}
+}
+
+// TestMainLimitsMemory runs main in a child process, as the worker binary runs.
+func TestMainLimitsMemory(t *testing.T) {
+	if os.Getenv("GRAI_SQL_TEST_MAIN") == "1" {
+		os.Stdin.Close()
+		main()
+		os.Stderr.WriteString(strconv.FormatInt(debug.SetMemoryLimit(-1), 10))
+		os.Exit(0)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMainLimitsMemory$")
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "GOMEMLIMIT=") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	cmd.Env = append(cmd.Env, "GRAI_SQL_TEST_MAIN=1")
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("child: %v: %s", err, stderr.String())
+	}
+	if got := strings.TrimSpace(stderr.String()); !strings.HasSuffix(got, strconv.Itoa(shared.MemoryLimit)) {
+		t.Fatalf("the worker's memory limit is %q, want %d", got, shared.MemoryLimit)
 	}
 }
 

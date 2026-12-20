@@ -15,6 +15,11 @@ func scan(ctx context.Context, tx *sql.Tx, stmt string, consume func(*sql.Rows) 
 		return err
 	}
 	defer rows.Close()
+	// The server names the columns, and database/sql quotes the name of a
+	// column into the error of a value it fails to scan.
+	if err := measureNames(rows); err != nil {
+		return err
+	}
 	for rows.Next() {
 		if err := consume(rows); err != nil {
 			return err

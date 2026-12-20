@@ -652,7 +652,7 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 		}
 		cards := make([]ops.ApprovalCardView, 0, len(rows))
 		for _, a := range rows {
-			cards = append(cards, d.engine.BuildApprovalCard(ctx, a))
+			cards = append(cards, d.engine.BuildApprovalCardForPerson(ctx, a))
 		}
 		return cards, nil
 

@@ -16,6 +16,12 @@ import (
 	"github.com/google/uuid"
 )
 
+// spUnconfirmed reports a DML commit or a schema change that Spanner may have
+// applied although it did not confirm it: the request that carried it ended
+// as mayHaveApplied says, or Spanner accepted the schema change and polling
+// its operation then failed.
+const spUnconfirmed = worker.PublicError("Spanner did not confirm this change. Check its result before retrying.")
+
 var (
 	spInstance = regexp.MustCompile("^[a-z][a-z0-9-]{0,62}[a-z0-9]$")
 	spDatabase = regexp.MustCompile("^[a-z][a-z0-9_-]{0,28}[a-z0-9]$")
@@ -341,12 +347,16 @@ func (s *spanner) schemaChange(r *request) (gpp.ToolResult, error) {
 	digest := sha256.Sum256([]byte(id))
 	operation := fmt.Sprintf("grai_%x", digest[:16])
 	p, status, e := r.send("PATCH", s.base+s.db+"/ddl", obj{"operationId": operation, "statements": []any{r.args["sql"]}})
+	if mayHaveApplied(status, e) {
+		return empty, spUnconfirmed
+	}
 	if e != nil && status != 409 {
 		return empty, e
 	}
 	var op obj
+	// Spanner accepted the schema change, but its operation cannot be read.
 	if status != 409 && decode(p, &op) != nil {
-		return empty, malformed
+		return empty, spUnconfirmed
 	}
 	name := str(op["name"])
 	if name == "" {
@@ -362,9 +372,11 @@ func (s *spanner) schemaChange(r *request) (gpp.ToolResult, error) {
 		if wait(r.ctx, delay) != nil {
 			break
 		}
-		op, e = r.api("GET", s.base+name, nil)
-		if e != nil {
-			return empty, e
+		// Spanner accepted the schema change and may still apply it, so a poll
+		// that fails in any way, with any status or with none, says nothing
+		// about the change and leaves it unconfirmed.
+		if op, e = r.api("GET", s.base+name, nil); e != nil {
+			return empty, spUnconfirmed
 		}
 		if str(op["name"]) != name {
 			return empty, denied
@@ -433,9 +445,17 @@ func (s *spanner) change(r *request) (gpp.ToolResult, error) {
 		}
 	}
 	commit = true
-	saved, e := r.api("POST", s.session+":commit", obj{"transactionId": id, "returnCommitStats": true})
+	saved, status, e := r.call("POST", s.session+":commit", obj{"transactionId": id, "returnCommitStats": true})
 	if e != nil {
-		return empty, worker.PublicError("Spanner did not confirm the commit. Check its result before retrying.")
+		// A commit may have been applied when mayHaveApplied says so: its
+		// request was written and got no answer, or Google answered with a
+		// status or an unreadable body that can follow a commit. Any other
+		// error status, such as 409 for ABORTED, committed nothing, and a
+		// commit that failed before it was written never reached Spanner.
+		if mayHaveApplied(status, e) {
+			return empty, spUnconfirmed
+		}
+		return empty, e
 	}
 	if t := saved["commitTimestamp"]; t != nil {
 		out["commitTimestamp"] = t

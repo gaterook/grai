@@ -575,7 +575,7 @@ func (s *Server) pendingApprovalCards(ctx context.Context) []ops.ApprovalCardVie
 	}
 	cards := make([]ops.ApprovalCardView, 0, len(rows))
 	for _, row := range rows {
-		cards = append(cards, s.engine.BuildApprovalCard(ctx, row))
+		cards = append(cards, s.engine.BuildApprovalCardForPerson(ctx, row))
 	}
 	return cards
 }
@@ -1230,7 +1230,7 @@ func (s *Server) apiListApprovals(w http.ResponseWriter, r *http.Request) {
 	}
 	cards := make([]ops.ApprovalCardView, 0, len(rows))
 	for _, a := range rows {
-		cards = append(cards, s.engine.BuildApprovalCard(r.Context(), a))
+		cards = append(cards, s.engine.BuildApprovalCardForPerson(r.Context(), a))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": cards})
 }

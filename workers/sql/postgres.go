@@ -7,9 +7,15 @@ import (
 	"database/sql"
 	"encoding/json"
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 	"github.com/jackc/pgx/v5/stdlib"
 	"strings"
 )
+
+// maxOriginName bounds each name kept as a column's origin. PostgreSQL names
+// stop at 63 bytes, CockroachDB names do not, and a column that loses its
+// origin no longer matches table-qualified masking rules.
+const maxOriginName = 1024
 
 // Resolve PostgreSQL's RowDescription before producing a result. An alias
 // must not discard the table and source column used by the core masker.
@@ -24,14 +30,20 @@ func (q *query) pgOrigins(ctx context.Context, conn *sql.Conn) error {
 		if err != nil {
 			return err
 		}
+		// run refuses a wider result. Refuse it before building its origins.
+		if len(desc.Fields) > 512 {
+			return errObject
+		}
 		type key struct {
 			oid uint32
 			num uint16
 		}
 		ids := []uint32{}
+		wanted := map[key]bool{}
 		for _, field := range desc.Fields {
 			if field.TableOID != 0 {
 				ids = append(ids, field.TableOID)
+				wanted[key{field.TableOID, field.TableAttributeNumber}] = true
 			}
 		}
 		names := map[key]gpp.Column{}
@@ -41,11 +53,16 @@ func (q *query) pgOrigins(ctx context.Context, conn *sql.Conn) error {
 				return err
 			}
 			defer rows.Close()
-			for rows.Next() {
+			// The answer lists every column of these tables, and a server may
+			// add rows of its own: keep only this result's columns.
+			for len(names) < len(wanted) && rows.Next() {
 				var k key
 				var col gpp.Column
 				if err := rows.Scan(&k.oid, &k.num, &col.SourceSchema, &col.SourceTable, &col.SourceColumn); err != nil {
 					return err
+				}
+				if !wanted[k] || max(len(col.SourceSchema), len(col.SourceTable), len(col.SourceColumn)) > maxOriginName {
+					continue
 				}
 				names[k] = col
 			}
@@ -68,7 +85,16 @@ func (q query) pgExplain(ctx context.Context, tx *sql.Tx) (gpp.ToolResult, error
 		e.command = "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)"
 	}
 	var raw []byte
-	if err := tx.QueryRowContext(ctx, e.command+" "+q.statement, q.values...).Scan(&raw); err != nil {
+	if err := queryRow(ctx, tx, e.command+" "+q.statement, q.values...).Scan(&raw); err != nil {
+		return gpp.ToolResult{}, err
+	}
+	// The plan text is part of the result, which structured caps at this
+	// size. Refuse a larger plan, or one that decodes into too many values,
+	// before decoding it.
+	if len(raw) > gpp.MaxFrameBytes/2 {
+		return gpp.ToolResult{}, errObject
+	}
+	if err := jsonbudget.Check(raw); err != nil {
 		return gpp.ToolResult{}, err
 	}
 	var plans []object

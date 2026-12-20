@@ -19,7 +19,7 @@ var (
 	assetOrder      = regexp.MustCompile("^(name|assetType|location|createTime|updateTime|state)( DESC)?$")
 	assetSegment    = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._~-]{0,254}$")
 	computeResource = regexp.MustCompile("^(instances|disks|instanceGroups|instanceGroupManagers|autoscalers|instanceTemplates|networks|subnetworks|firewalls|routers|routes|addresses|forwardingRules|backendServices|backendBuckets|healthChecks|urlMaps|targetHttpProxies|targetHttpsProxies|targetPools|sslCertificates|sslPolicies|images|snapshots|machineImages|networkEndpointGroups|securityPolicies|vpnGateways|vpnTunnels|targetVpnGateways|interconnectAttachments|reservations|resourcePolicies|nodeGroups|nodeTemplates)$")
-	secretField     = regexp.MustCompile("(?i)(password|passwd|secret|token|private_?key|client_?key|credential|connection_?string|user_?data|auth_?string|api_?key|authorization|cookie|access_?key)")
+	secretField     = regexp.MustCompile("(?i)(password|passwd|secret|token|private[._-]?key|client[._-]?key|credential|connection[._-]?string|user[._-]?data|auth[._-]?string|api[._-]?key|authorization|cookie|access[._-]?key)")
 	safeSuffix      = regexp.MustCompile("(?i)(count|ttl|seconds|enabled|type|policy|version|expir[a-z]*|time|duration|rotation[a-z]*|name|id|uri|url|ref|source|lifetime|pagetoken|nexttoken|continuationtoken|synctoken|resumetoken)$")
 )
 
@@ -31,9 +31,11 @@ func cloudRedact(tree any, parent string) int {
 	}
 	m := object(tree)
 	for k, v := range m {
-		env := slices.Contains([]string{"environmentVariables", "buildEnvironmentVariables", "envVariables", "userEnvVars", "envVars", "env", "envs"}, k)
+		env := cloudEnv(k)
+		// Batch keeps variables in taskSpec.environment and in taskGroups[].taskEnvironments[].
+		vars := k == "variables" && strings.Contains(strings.ToLower(parent), "environment")
 		metadata := k == "metadata" || k == "commonInstanceMetadata"
-		if env || k == "variables" && parent == "environment" || m["kind"] == "Secret" && (k == "data" || k == "stringData") || k == "metadata" && strings.HasSuffix(strings.ToLower(parent), "config") {
+		if env || vars || m["kind"] == "Secret" && (k == "data" || k == "stringData") || k == "metadata" && strings.HasSuffix(strings.ToLower(parent), "config") {
 			for field, x := range object(v) {
 				if x != nil && x != mask {
 					object(v)[field] = mask
@@ -46,9 +48,14 @@ func cloudRedact(tree any, parent string) int {
 			if metadata {
 				rows = array(at(v, "items"))
 			}
-			for _, row := range rows {
+			for i, row := range rows {
 				if x := at(row, "value"); x != nil && x != mask {
 					object(row)["value"] = mask
+					n++
+				}
+				// Cloud Build writes environment entries as "NAME=VALUE": the name stays.
+				if name, value, ok := strings.Cut(str(row), "="); env && ok && value != "" && value != mask {
+					rows[i] = name + "=" + mask
 					n++
 				}
 			}
@@ -61,6 +68,14 @@ func cloudRedact(tree any, parent string) int {
 		n += cloudRedact(v, k)
 	}
 	return n
+}
+
+// cloudEnv reports whether k holds environment variables: env, envs and names that end in
+// EnvVars, EnvVariables or EnvironmentVariables, in any case (App Engine's buildEnvVariables,
+// Composer's envVariables, Cloud Functions' buildEnvironmentVariables).
+func cloudEnv(k string) bool {
+	k = strings.ToLower(k)
+	return k == "env" || k == "envs" || strings.HasSuffix(k, "envvars") || strings.HasSuffix(k, "envvariables") || strings.HasSuffix(k, "environmentvariables")
 }
 func cloudLocation(name string) string {
 	parts := strings.Split(name, "/")

@@ -20,6 +20,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 )
 
 const (
@@ -285,6 +286,17 @@ func (c *cosmos) send(q cosmosRequest, allow ...int) (response, error) {
 			return response{}, cosmosUnknown
 		}
 		return response{}, cosmosBadResponse
+	}
+	// Every caller decodes the answer, and decode returns nothing for one the
+	// JSON budget refuses. Say so here, where a write knows that its outcome
+	// is then unknown.
+	if a.ok() && len(a.body) > 0 {
+		if e = jsonbudget.Check(a.body); e != nil {
+			if q.write {
+				return response{}, cosmosUnknown
+			}
+			return response{}, e
+		}
 	}
 	if !a.ok() && !slices.Contains(allow, a.status) {
 		return a, cosmosStatus(a.status, q.write)

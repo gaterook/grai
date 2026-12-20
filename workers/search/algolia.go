@@ -221,6 +221,12 @@ func algIndexes(c *call) (rows, error) {
 	var out rows
 	for _, v := range arr(obj(data)["items"]) {
 		item := obj(v)
+		if item == nil {
+			continue
+		}
+		if len(out) > maxListed {
+			break
+		}
 		row := object{"name": str(item["name"])}
 		put(row, "documents", item["entries"])
 		put(row, "replicaOf", item["primary"])
@@ -269,6 +275,12 @@ func algSearch(c *call) (hits, error) {
 	page := hits{total: d["nbHits"], estimate: exact == false, facets: obj(d["facets"])}
 	for _, item := range arr(d["hits"]) {
 		doc := obj(item)
+		if doc == nil {
+			continue
+		}
+		if c.enough(len(page.items), c.limit, "hit") {
+			break
+		}
 		delete(doc, "_rankingInfo")
 		delete(doc, "_highlightResult")
 		delete(doc, "_snippetResult")

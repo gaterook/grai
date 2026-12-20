@@ -17,6 +17,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 )
 
 type obj = map[string]any
@@ -26,10 +27,18 @@ const (
 	denied    = worker.PublicError("This statement is outside the connection's allowed scope.")
 	malformed = worker.PublicError("The warehouse returned an invalid or incomplete response.")
 	failed    = worker.PublicError("The warehouse request failed. Check credentials, permissions and service availability.")
+	// unconfirmed reports a change whose answer was too large to read: it may
+	// have happened, so it must be checked before it is retried.
+	unconfirmed = worker.PublicError("The change could not be confirmed. Check its result before retrying.")
 )
 
 func raw(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
+
+// decode returns the budget's refusal as it is and malformed for invalid JSON.
 func decode(b []byte, v any) error {
+	if e := jsonbudget.Check(b); e != nil {
+		return e
+	}
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.UseNumber()
 	if d.Decode(v) != nil || d.Decode(new(any)) != io.EOF {
@@ -126,7 +135,10 @@ func (r *request) send(ctx context.Context, method, endpoint, body string, heade
 		return obj{}, status, nil
 	}
 	var data obj
-	if decode(b, &data) != nil || data == nil {
+	if e := decode(b, &data); e != nil {
+		return nil, status, e
+	}
+	if data == nil {
 		return nil, status, malformed
 	}
 	if status == http.StatusUnprocessableEntity {
@@ -319,8 +331,16 @@ func (a *adapter) execute(ctx context.Context, s worker.Session, p gpp.ExecutePa
 			return gpp.ToolResult{}, worker.PublicError("A matching approved warehouse action is required.")
 		}
 	}
+	var res gpp.ToolResult
 	if strings.HasPrefix(r.op, "job_") {
-		return r.job(b, nil)
+		res, err = r.job(b, nil)
+	} else {
+		res, err = b.run(r)
 	}
-	return b.run(r)
+	// Backends report their own unconfirmed statements. This covers every other
+	// approved action, such as a cancellation, whose answer was refused.
+	if r.mutation() && jsonbudget.Refused(err) {
+		return gpp.ToolResult{}, unconfirmed
+	}
+	return res, err
 }

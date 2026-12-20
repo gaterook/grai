@@ -153,8 +153,15 @@ func weavCollections(c *call) (rows, error) {
 	}
 	var out rows
 	for _, item := range arr(obj(data)["classes"]) {
-		s := weavParse(obj(item))
-		row := object{"name": str(obj(item)["class"]), "properties": len(s.types), "vectorizer": s.vectorizer}
+		d := obj(item)
+		if d == nil {
+			continue
+		}
+		if len(out) > maxListed {
+			break
+		}
+		s := weavParse(d)
+		row := object{"name": str(d["class"]), "properties": len(s.types), "vectorizer": s.vectorizer}
 		if len(s.named) > 0 {
 			row["namedVectors"] = s.named
 		}
@@ -175,6 +182,13 @@ func weavDescribe(c *call) (object, error) {
 	put(out, "description", d["description"])
 	props := rows{}
 	for _, p := range arr(d["properties"]) {
+		if obj(p) == nil {
+			continue
+		}
+		if len(props) == maxListed {
+			addNote(out, c.describeCut("properties"))
+			break
+		}
 		name := str(obj(p)["name"])
 		kind := str(s.types[name])
 		row := object{"name": name, "type": kind}
@@ -193,7 +207,13 @@ func weavDescribe(c *call) (object, error) {
 	} else {
 		out["vectorizer"] = text(d["vectorizer"], "named vectors")
 		named := object{}
-		for k, v := range obj(d["vectorConfig"]) {
+		configs := obj(d["vectorConfig"])
+		for _, k := range firstKeys(configs, maxListed+1) {
+			if len(named) == maxListed {
+				addNote(out, c.describeCut("named vectors"))
+				break
+			}
+			v := configs[k]
 			data := object{"distance": str(obj(obj(v)["vectorIndexConfig"])["distance"])}
 			if keys := slices.Sorted(maps.Keys(obj(obj(v)["vectorizer"]))); len(keys) > 0 {
 				data["vectorizer"] = keys[0]
@@ -441,6 +461,12 @@ func weavRead(c *call) (rows, string, error) {
 	var out rows
 	for _, item := range objects {
 		o := obj(item)
+		if o == nil {
+			continue
+		}
+		if c.full(len(out)) {
+			break
+		}
 		add := obj(o["_additional"])
 		m := object{}
 		for k, v := range o {
@@ -540,20 +566,51 @@ func weavChanged(c *call, v any) (object, error) {
 		if results == nil {
 			return nil, errors.New("Missing batch result. Check the store before retrying.")
 		}
+		// Weaviate sends each count as a JSON integer. Anything else reads as
+		// 0, and is not formatted to find out, so a hostile count costs
+		// nothing.
+		value := func(key string) int { i, _ := whole(results[key]); return i }
+		matched, limit, deleted, failed := value("matches"), value("limit"), value("successful"), value("failed")
+		if c.op == "deleteWhere" && results["limit"] == nil {
+			limit = 10000
+		}
+		// A delete by ids lists at most one object for each id (output verbose).
+		// A delete by filter deletes at most its limit of objects, though more
+		// may match, and lists only those it failed to delete (output minimal),
+		// so it lists at most its limit. An answer that lists more objects does
+		// not describe this change. Each failure becomes a row, and an answer
+		// within the write cap can list hundreds of thousands of tiny objects,
+		// so the rows stop at maxListed.
+		most := c.size()
+		if c.op == "deleteWhere" {
+			most = limit
+		}
+		listed, cut := 0, false
 		for _, item := range arr(results["objects"]) {
 			o := obj(item)
-			if o["status"] != "SUCCESS" {
-				fail(o["id"], o, "Object deletion failed.")
+			if o == nil {
+				continue
 			}
+			if listed++; listed > most {
+				return nil, errUnknownOutcome
+			}
+			if o["status"] == "SUCCESS" {
+				continue
+			}
+			if len(failures) == maxListed {
+				cut = true
+				continue
+			}
+			fail(o["id"], o, "Object deletion failed.")
 		}
-		value := func(key string) int { i, _ := strconv.Atoi(fmt.Sprint(results[key])); return i }
-		matched, limit, deleted, failed := value("matches"), value("limit"), value("successful"), value("failed")
 		out["matched"] = matched
-		out["deleted"] = deleted
+		// An answer without a count of the objects it deleted leaves the count
+		// out rather than 0, so that a summary does not claim that nothing was
+		// deleted.
+		if _, ok := whole(results["successful"]); ok {
+			out["deleted"] = deleted
+		}
 		if c.op == "deleteWhere" {
-			if results["limit"] == nil {
-				limit = 10000
-			}
 			if failed > 0 && deleted == 0 {
 				return nil, errors.New("Weaviate refused to delete every matching object.")
 			}
@@ -561,7 +618,10 @@ func weavChanged(c *call, v any) (object, error) {
 				out["failedCount"] = failed
 			}
 			if limit > 0 && matched >= limit {
-				out["note"] = fmt.Sprintf("Weaviate deletes at most %d objects per request, so more may match: run the same delete again for the rest.", limit)
+				addNote(out, fmt.Sprintf("Weaviate deletes at most %d objects per request, so more may match: run the same delete again for the rest.", limit))
+			}
+			if cut {
+				addNote(out, fmt.Sprintf("Weaviate listed more than %d objects it could not delete; only the first %d are shown.", maxListed, maxListed))
 			}
 		} else if matched < c.size() {
 			out["note"] = fmt.Sprintf("%d ids matched no object.", c.size()-matched)

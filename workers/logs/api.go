@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 )
 
 func Drivers() map[string]worker.Driver {
@@ -29,14 +31,31 @@ func Drivers() map[string]worker.Driver {
 type obj = map[string]any
 
 func raw(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
-func decode(data []byte) any {
+
+// decode returns nil for invalid JSON and for a body the JSON budget refuses.
+func decode(data []byte) any { v, _ := parse(data); return v }
+
+// parse decodes one JSON document. A body that would decode into too many
+// values returns the budget's refusal; invalid JSON returns nil and no error,
+// so that callers keep their own message for it.
+func parse(data []byte) (any, error) {
+	if e := jsonbudget.Check(data); e != nil {
+		return nil, e
+	}
 	var v any
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.UseNumber()
 	if d.Decode(&v) != nil || d.Decode(new(any)) != io.EOF {
-		return nil
+		return nil, nil
 	}
-	return v
+	return v, nil
+}
+
+// same reports whether two JSON documents decode to equal values. A document
+// that does not decode, invalid or over the budget, matches nothing.
+func same(a, b []byte) bool {
+	x, y := decode(a), decode(b)
+	return x != nil && y != nil && reflect.DeepEqual(x, y)
 }
 func object(v any) obj  { m, _ := v.(obj); return m }
 func array(v any) []any { a, _ := v.([]any); return a }
@@ -277,7 +296,11 @@ func (c client) get(ctx context.Context, path string) (obj, error) {
 		}
 		return nil, worker.PublicError(fmt.Sprintf("The server answered HTTP %d. Check the URL and query.", r.status))
 	}
-	m := object(decode(r.body))
+	v, e := parse(r.body)
+	if e != nil {
+		return nil, e
+	}
+	m := object(v)
 	if m == nil {
 		return nil, worker.PublicError("Invalid JSON response. Check the server URL.")
 	}

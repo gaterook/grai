@@ -617,9 +617,13 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		if len(digestShort) > 12 {
 			digestShort = digestShort[:12]
 		}
-		summary := fmt.Sprintf("Approval card shown (%s): %s — the person approves it in GRAI (Approve in GRAI opens it in their browser) or declines it in the card (status: %s, digest: %s).", strings.ToUpper(card.Environment), card.WhatToConfirm, card.Status, digestShort)
+		digestNote := ""
+		if digestShort != "" {
+			digestNote = ", digest: " + digestShort
+		}
+		summary := fmt.Sprintf("Approval card shown (%s): %s — the person approves it in GRAI (Approve in GRAI opens it in their browser) or declines it in the card (status: %s%s).", strings.ToUpper(card.Environment), card.WhatToConfirm, card.Status, digestNote)
 		if !card.ActionRequired {
-			summary = fmt.Sprintf("Approval card for %s on %s (%s) — status: %s, digest: %s.", card.Tool, card.Connection, strings.ToUpper(card.Environment), card.Status, digestShort)
+			summary = fmt.Sprintf("Approval card for %s on %s (%s) — status: %s%s.", card.Tool, card.Connection, strings.ToUpper(card.Environment), card.Status, digestNote)
 		}
 		if card.ActionRequired && card.PendingCount > 1 {
 			summary += fmt.Sprintf(` %d requests are pending: open_in_grai(screen: "approvals") shows them all to the person in GRAI.`, card.PendingCount)
@@ -653,7 +657,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			"approvalHandle":    ap.Handle,
 			"status":            strings.ToLower(string(ap.Status)),
 			"actionRequired":    isPending,
-			"digest":            ap.Digest,
+			"digest":            card.Digest,
 			"whatToConfirm":     card.WhatToConfirm,
 			"reviewUrl":         card.ReviewURL,
 			"fallbackReviewUrl": card.ReviewURL,
@@ -744,7 +748,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		return jsonToolResult(rep), nil
 
 	case "verify_audit_chain":
-		chain, err := s.engine.VerifyAuditChain(ctx)
+		chain, err := s.engine.VerifyAuditChainForModel(ctx)
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
@@ -1081,12 +1085,18 @@ func (s *Session) callConnector(ctx context.Context, connection, tool string, ar
 			whatToConfirm = resp.ApprovalCard.WhatToConfirm
 		}
 		userInstr := ops.FormatInlineApprovalInstructions(resp.Approval.ID, whatToConfirm, resp.ReviewURL, approvalsURL, pendingCount)
+		// The card carries the digest the model may see: none when the connector kept
+		// part of the action from the model.
+		digest := ""
+		if resp.ApprovalCard != nil {
+			digest = resp.ApprovalCard.Digest
+		}
 		return jsonToolResult(map[string]any{
 			"status":            "pending_approval",
 			"actionRequired":    true,
 			"handle":            resp.Approval.ID,
 			"approvalHandle":    resp.Approval.Handle,
-			"digest":            resp.Approval.Digest,
+			"digest":            digest,
 			"reason":            resp.Reason,
 			"ruleId":            resp.RuleID,
 			"reused":            resp.Reused,

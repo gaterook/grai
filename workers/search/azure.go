@@ -75,7 +75,14 @@ func azureIndexes(c *call) (rows, error) {
 	}
 	var items rows
 	for _, item := range arr(obj(v)["value"]) {
-		items = append(items, object{"name": obj(item)["name"]})
+		m := obj(item)
+		if m == nil {
+			continue
+		}
+		if len(items) > maxListed {
+			break
+		}
+		items = append(items, object{"name": m["name"]})
 	}
 	return items, nil
 }
@@ -108,6 +115,13 @@ func azureDescribe(c *call) (object, error) {
 		out["key"] = key
 		var fields rows
 		for _, item := range arr(c.schema["fields"]) {
+			if obj(item) == nil {
+				continue
+			}
+			if len(fields) == maxListed {
+				out["note"] = c.describeCut("fields")
+				break
+			}
 			field := object{}
 			for _, name := range []string{"name", "type", "dimensions", "searchable", "filterable", "sortable", "facetable", "retrievable"} {
 				put(field, name, obj(item)[name])
@@ -268,6 +282,12 @@ func azureSearch(c *call) (hits, error) {
 	page := hits{total: obj(data)["@odata.count"], estimate: true, facets: object{}}
 	for _, item := range arr(obj(data)["value"]) {
 		doc := obj(item)
+		if doc == nil {
+			continue
+		}
+		if c.enough(len(page.items), c.limit, "hit") {
+			break
+		}
 		hit := object{"document": doc}
 		if key != "" {
 			put(hit, "id", doc[key])
@@ -279,12 +299,12 @@ func azureSearch(c *call) (hits, error) {
 		}
 		page.items = append(page.items, hit)
 	}
-	for field, buckets := range obj(obj(data)["@search.facets"]) {
-		counts := object{}
-		for _, b := range arr(buckets) {
-			counts[fmt.Sprint(obj(b)["value"])] = obj(b)["count"]
+	// Azure answers each facet asked for under its name, so only those are read.
+	facets := obj(obj(data)["@search.facets"])
+	for _, field := range stringsOf(a["facets"]) {
+		if buckets, ok := facets[field]; ok {
+			page.facets[field] = c.facetCounts(field, arr(buckets))
 		}
-		page.facets[field] = counts
 	}
 	return page, nil
 }
@@ -311,8 +331,15 @@ func azureDocuments(c *call, ids []any, fields []string) (rows, []any, error) {
 			return nil, nil, err
 		}
 		for _, item := range arr(obj(data)["value"]) {
-			delete(obj(item), "@search.score")
-			docs = append(docs, obj(item))
+			doc := obj(item)
+			if doc == nil {
+				continue
+			}
+			if c.enough(len(docs), len(ids), "document") {
+				break
+			}
+			delete(doc, "@search.score")
+			docs = append(docs, doc)
 		}
 		return docs, missingIDs(docs, ids, key), nil
 	}

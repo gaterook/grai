@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/gaterook/grai/internal/gpp"
+	shared "github.com/gaterook/grai/internal/worker"
 )
 
 var (
@@ -62,6 +63,8 @@ type query struct {
 	origin                                       []gpp.Column
 	owner                                        owner
 	serverInfo                                   struct{ BuiltinFunctions []string }
+	budget                                       *shared.ReadBudget // bytes this call reads from the server
+	probing                                      bool               // a connection test, which reads less than a tool call
 }
 
 func newQuery(c gpp.ConnectionConfig, database string) (query, error) {

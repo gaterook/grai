@@ -21,6 +21,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 	"github.com/gaterook/grai/workers/internal/store"
 )
 
@@ -40,6 +41,14 @@ const (
 	shared       = "search_get_shared_relevance"
 	updateShared = "search_change_shared_relevance"
 )
+
+// maxListed caps the indexes read from one listing answer. An answer within the
+// JSON budget can still hold millions of entries, and each becomes a row.
+// Listing loops keep one row more, so that callers can say the list was cut.
+const maxListed = 10000
+
+// maxFacets is the most facets a query can ask for.
+const maxFacets = 20
 
 type object = map[string]any
 type rows = []object
@@ -94,6 +103,8 @@ type call struct {
 	azure                             *azureAccount
 	responseStatus                    int
 	writeCredential                   string
+	// note says that a read stopped before the end of the engine's answer.
+	note string
 }
 type hits struct {
 	items    rows
@@ -202,7 +213,13 @@ func at(v any, i int) any {
 	return a[i]
 }
 func raw(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
+
+// decode returns the JSON budget's refusal for a document that would decode
+// into too many values.
 func decode(data []byte) (any, error) {
+	if err := jsonbudget.Check(data); err != nil {
+		return nil, err
+	}
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.UseNumber()
 	var v any
@@ -233,6 +250,64 @@ func stringsOf(v any) []string {
 		}
 	}
 	return out
+}
+
+// capped trims a listing to maxListed rows and reports whether it was longer.
+func capped(all rows) (rows, bool) {
+	if len(all) > maxListed {
+		return all[:maxListed], true
+	}
+	return all, false
+}
+
+// listCut says that an index listing was cut at maxListed.
+func (c *call) listCut() string {
+	return fmt.Sprintf("%s listed more than %s; only the first %d were read.", c.name, count(maxListed, "index"), maxListed)
+}
+
+// enough reports whether n results are all that a legitimate answer holds: as
+// many as the request asked for. An answer within the JSON budget can still
+// hold millions of results, and each would become a row, so a read stops at the
+// first result past that and notes that the engine sent more than asked.
+func (c *call) enough(n, want int, noun string) bool {
+	if n < want {
+		return false
+	}
+	c.cut(fmt.Sprintf("%s sent more than the %s asked for; only the first %d were read.", c.name, count(want, noun), want))
+	return true
+}
+
+// describeCut says that a description holds only the first maxListed of what
+// the engine listed. A legitimate schema holds far fewer, but an answer within
+// the JSON budget can list millions, and each would become a row.
+func (c *call) describeCut(what string) string {
+	return fmt.Sprintf("%s listed more than %d %s; only the first %d were read.", c.name, maxListed, what, maxListed)
+}
+
+// cut adds a note that a read stopped before the end of the engine's answer.
+func (c *call) cut(note string) {
+	c.note = strings.TrimSpace(c.note + " " + note)
+}
+
+// facetCounts reads the values of one facet. The engines return ten values for
+// each facet unless asked for more, so a facet that lists more than maxListed
+// is cut there, with a note.
+func (c *call) facetCounts(field string, values []any) object {
+	counts := object{}
+	read := 0
+	for _, v := range values {
+		m := obj(v)
+		if m == nil {
+			continue
+		}
+		if read == maxListed {
+			c.cut(fmt.Sprintf("%s listed more than %d values of facet %s; only the first %d were read.", c.name, maxListed, field, maxListed))
+			break
+		}
+		read++
+		counts[fmt.Sprint(m["value"])] = m["count"]
+	}
+	return counts
 }
 func put(m object, k string, v any) {
 	if v != nil {
@@ -374,6 +449,11 @@ func (c *call) send(r request, write bool) (any, error) {
 	}
 	v, err := decode(data)
 	if err != nil {
+		// A read reports the budget's refusal. A write may have been applied, so
+		// its outcome stays unknown.
+		if jsonbudget.Refused(err) && !write {
+			return nil, err
+		}
 		return nil, failure
 	}
 	return v, nil
@@ -430,6 +510,7 @@ func (e engine) suggest(ctx context.Context, s worker.Session, p gpp.SuggestPara
 	if err != nil {
 		return gpp.Suggestions{Notes: []string{err.Error()}}
 	}
+	items, cut := capped(items)
 	field := gpp.SuggestedField{Source: e.name}
 	var names []string
 	for _, item := range items {
@@ -452,9 +533,13 @@ func (e engine) suggest(ctx context.Context, s worker.Session, p gpp.SuggestPara
 	}
 	out := gpp.Suggestions{Fields: map[string]gpp.SuggestedField{"/indexes": field}, Notes: []string{"Signed in to " + c.name + ". " + count(len(names), "index") + "."}}
 	for _, name := range stringsOf(c.cfg["indexes"]) {
-		if len(out.Notes) <= 3 && !strings.Contains(name, "*") && !slices.Contains(names, name) {
+		// A name past the cut may exist, so a cut list proves nothing missing.
+		if !cut && len(out.Notes) <= 3 && !strings.Contains(name, "*") && !slices.Contains(names, name) {
 			out.Notes = append(out.Notes, "No index named "+name+".")
 		}
+	}
+	if cut {
+		out.Notes = append(out.Notes, c.listCut())
 	}
 	return out
 }
@@ -479,6 +564,7 @@ func (e engine) testConnection(ctx context.Context, s worker.Session, p gpp.Test
 	if err != nil {
 		return gpp.TestResult{Error: &gpp.TestError{Code: "search.read", Message: err.Error()}}
 	}
+	items, cut := capped(items)
 	visible := 0
 	for _, item := range items {
 		if c.allowed(str(item["name"])) {
@@ -489,7 +575,11 @@ func (e engine) testConnection(ctx context.Context, s worker.Session, p gpp.Test
 		}
 	}
 	latency := time.Since(start).Milliseconds()
-	result := gpp.TestResult{OK: true, LatencyMs: latency, ServerVersion: e.name, Identity: "API key", Permissions: &gpp.TestPermissions{Level: "UNKNOWN"}, Checks: []gpp.TestCheck{{Name: "indexes", OK: true, Ms: latency, Detail: count(visible, "index") + " agents may use"}}}
+	detail := count(visible, "index") + " agents may use"
+	if cut {
+		detail += ". " + c.listCut()
+	}
+	result := gpp.TestResult{OK: true, LatencyMs: latency, ServerVersion: e.name, Identity: "API key", Permissions: &gpp.TestPermissions{Level: "UNKNOWN"}, Checks: []gpp.TestCheck{{Name: "indexes", OK: true, Ms: latency, Detail: detail}}}
 	if visible == 0 {
 		result.Hints = append(result.Hints, gpp.TestHint{Code: p.Connection.Type + ".no-indexes", Field: "/indexes", Severity: "WARNING", Text: "No index agents may use."})
 	}
@@ -534,6 +624,7 @@ func (c *call) run(p gpp.ExecuteParams) (object, string, error) {
 		if err != nil {
 			return nil, "", err
 		}
+		all, cut := capped(all)
 		out = object{}
 		var shown rows
 		hidden := 0
@@ -550,6 +641,9 @@ func (c *call) run(p gpp.ExecuteParams) (object, string, error) {
 		if hidden > 0 {
 			out["notListed"] = hidden
 		}
+		if cut {
+			out["note"] = c.listCut()
+		}
 		n := fit(p.Limits, out, "indexes", shown)
 		return out, count(n, "index") + " of " + c.conn.Name + ".", nil
 	case describe:
@@ -562,6 +656,9 @@ func (c *call) run(p gpp.ExecuteParams) (object, string, error) {
 		}
 		if len(missing) > 0 {
 			out["missing"] = missing
+		}
+		if c.note != "" {
+			out["note"] = c.note
 		}
 		n := fit(p.Limits, out, "documents", docs)
 		return out, count(n, "document") + " of " + c.target + ".", nil
@@ -582,6 +679,9 @@ func (c *call) run(p gpp.ExecuteParams) (object, string, error) {
 		}
 		if len(page.facets) > 0 {
 			out["facets"] = page.facets
+		}
+		if c.note != "" {
+			out["note"] = c.note
 		}
 		next := c.offset + len(page.items)
 		if len(page.items) == c.limit && next <= 10000 && (page.total == nil || next < toInt(page.total, 0)) {

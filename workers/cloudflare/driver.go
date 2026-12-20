@@ -21,6 +21,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 )
 
 type obj = map[string]any
@@ -32,6 +33,9 @@ const (
 	changed   = worker.PublicError("The Cloudflare target or request changed since approval. Prepare it again.")
 	malformed = worker.PublicError("Cloudflare returned an unexpected response.")
 	failed    = worker.PublicError("Cloudflare request failed. Check access and permissions.")
+	// unconfirmed reports a change whose answer was too large to read: it may
+	// have happened, so it must be checked before it is retried.
+	unconfirmed = worker.PublicError("Cloudflare did not confirm this change. Check it in Cloudflare before retrying.")
 )
 
 var (
@@ -41,7 +45,12 @@ var (
 )
 
 func raw(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
+
+// decode returns the budget's refusal as it is and malformed for invalid JSON.
 func decode(b []byte, dst any) error {
+	if e := jsonbudget.Check(b); e != nil {
+		return e
+	}
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.UseNumber()
 	if d.Decode(dst) != nil || d.Decode(new(any)) != io.EOF {
@@ -404,7 +413,10 @@ func (c *call) api(method, path string, body any) (response, error) {
 		return res, e
 	}
 	var envelope obj
-	if decode(data, &envelope) != nil || envelope == nil {
+	if e := decode(data, &envelope); e != nil {
+		return res, e
+	}
+	if envelope == nil {
 		return res, malformed
 	}
 	if envelope["success"] == false || len(array(envelope["errors"])) > 0 {

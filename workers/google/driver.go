@@ -12,18 +12,21 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
 	"github.com/gaterook/grai/workers/internal/gcpauth"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 )
 
 type obj = map[string]any
@@ -39,7 +42,12 @@ const (
 var projectID = regexp.MustCompile("^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
 
 func raw(v any) json.RawMessage { p, _ := json.Marshal(v); return p }
+
+// decode returns the budget's refusal as it is and malformed for invalid JSON.
 func decode(data []byte, dst any) error {
+	if e := jsonbudget.Check(data); e != nil {
+		return e
+	}
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.UseNumber()
 	if d.Decode(dst) != nil || d.Decode(new(any)) != io.EOF {
@@ -239,11 +247,32 @@ func (r *request) authorized(req *http.Request) (*http.Response, error) {
 		// The local emulator expects a fixed administrator token, never Google credentials.
 		req.Header.Set("Authorization", "Bearer owner")
 	}
-	resp, e := r.s.Do(req)
-	if e != nil {
-		return nil, failed
+	return r.roundTrip(req)
+}
+
+// unanswered reads as failed, but marks a request that was written whole and
+// then got no answer: the connection broke or the call ended while it waited.
+// Unlike a request that failed before it was written (a failed lookup, dial
+// or TLS handshake), it may have reached the server, so an approved change
+// sent this way may have been applied (see mayHaveApplied).
+var unanswered = fmt.Errorf("%w", failed)
+
+// roundTrip sends req once and tells unanswered from failed. The worker's
+// transport is net/http's, which reports when it has written a request whole,
+// also through a tunnel, which is only its dialer. A request reported written
+// may still have lost its last buffered bytes, which errs on the side of
+// unconfirmed.
+func (r *request) roundTrip(req *http.Request) (*http.Response, error) {
+	var written atomic.Bool
+	trace := &httptrace.ClientTrace{WroteRequest: func(w httptrace.WroteRequestInfo) { written.Store(w.Err == nil) }}
+	resp, e := r.s.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+	switch {
+	case e == nil:
+		return resp, nil
+	case written.Load():
+		return nil, unanswered
 	}
-	return resp, nil
+	return nil, failed
 }
 func (r *request) send(method, endpoint string, body any) ([]byte, int, error) {
 	resp, e := r.do(method, endpoint, body)
@@ -252,29 +281,64 @@ func (r *request) send(method, endpoint string, body any) ([]byte, int, error) {
 	}
 	defer resp.Body.Close()
 	status := resp.StatusCode
+	// An error status is returned with its code before any body is read, as no
+	// caller reads an error body. It is then a rejection whatever its body
+	// holds, even cut or oversized, unless an approved change may have been
+	// applied before it came: see mayHaveApplied.
+	if status < 200 || status >= 300 {
+		return nil, status, worker.PublicError(fmt.Sprintf("Google service rejected the request (HTTP %d).", status))
+	}
 	const cap = 32 << 20
 	data, e := io.ReadAll(io.LimitReader(resp.Body, cap+1))
 	if e != nil || len(data) > cap {
 		return nil, status, malformed
 	}
-	if status < 200 || status >= 300 {
-		return data, status, worker.PublicError(fmt.Sprintf("Google service rejected the request (HTTP %d).", status))
-	}
 	return data, status, nil
 }
-func (r *request) api(method, endpoint string, body any) (obj, error) {
-	data, _, e := r.send(method, endpoint, body)
+
+// mayHaveApplied reports whether an approved change whose request ended with
+// status and e may still have taken effect, so that it is reported unconfirmed
+// rather than rejected. Google answers CANCELLED with 499, INTERNAL and
+// UNKNOWN with 500, UNAVAILABLE with 503 and DEADLINE_EXCEEDED with 504, and
+// its front end answers 502 when the service behind it failed: each can come
+// after the change was applied, and Google's own clients treat a cancel during
+// a commit as an unknown outcome. Any other error status refused the request
+// and applied nothing: another client error (4xx), or a server error such as
+// 501, which Google sends for UNIMPLEMENTED. A request that got no answer
+// after it was written (unanswered) may have been applied too, unlike one
+// that failed before. An answer that cannot be read (cut, oversized, invalid
+// or refused by the JSON budget) comes only with a success status, and a
+// success that was read is no failure.
+func mayHaveApplied(status int, e error) bool {
+	switch status {
+	case 499, 500, 502, 503, 504:
+		return true
+	}
+	return e == unanswered || e == malformed || jsonbudget.Refused(e)
+}
+
+// call is api that also returns the HTTP status, which a caller of an approved
+// change needs to tell a rejection from a change that may have been applied.
+func (r *request) call(method, endpoint string, body any) (obj, int, error) {
+	data, status, e := r.send(method, endpoint, body)
 	if e != nil {
-		return nil, e
+		return nil, status, e
 	}
 	if len(data) == 0 {
-		return obj{}, nil
+		return obj{}, status, nil
 	}
 	var out obj
-	if decode(data, &out) != nil || out == nil {
-		return nil, malformed
+	if e := decode(data, &out); e != nil {
+		return nil, status, e
 	}
-	return out, nil
+	if out == nil {
+		return nil, status, malformed
+	}
+	return out, status, nil
+}
+func (r *request) api(method, endpoint string, body any) (obj, error) {
+	out, _, e := r.call(method, endpoint, body)
+	return out, e
 }
 
 type provider interface {

@@ -3,6 +3,7 @@ package warehouses
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 )
 
 type trino struct {
@@ -153,7 +155,66 @@ type trinoResult struct {
 	id, cut string
 	columns []any
 	rows    [][]any
-	page    obj
+	// facts holds what is read from the last page after the statement ends,
+	// copied so that no page is held while the next one is read.
+	facts obj
+}
+
+// trinoUpdateType is an update type as a coordinator sends it: a few words,
+// such as INSERT or CREATE TABLE.
+var trinoUpdateType = regexp.MustCompile("^[A-Za-z0-9_ ]{1,64}$")
+
+// trinoFacts copies what is read from a page after the statement ends: its
+// update type and count, and the processed rows and bytes of its stats. Each
+// is kept only in the form a coordinator sends it, the update type a few words
+// and each count an integer, and anything else is dropped. A write echoes its
+// update type and count, so a longer value could push the result of a
+// committed change over the frame limit, and a large value would also be held
+// while the next page is read.
+func trinoFacts(page obj) obj {
+	out := obj{}
+	// A value that is not a string reads as "", which is no update type.
+	if v := str(page["updateType"]); trinoUpdateType.MatchString(v) {
+		out["updateType"] = v
+	}
+	count := func(k string, v any) {
+		if n, ok := v.(json.Number); ok {
+			if _, e := strconv.ParseInt(n.String(), 10, 64); e == nil {
+				out[k] = n
+			}
+		}
+	}
+	count("updateCount", page["updateCount"])
+	stats := object(page["stats"])
+	count("processedRows", stats["processedRows"])
+	count("processedBytes", stats["processedBytes"])
+	return out
+}
+
+// rowBudget prices what one statement keeps until it ends, its columns and its
+// rows, against one JSON budget. Each page is priced alone when it is read, so
+// a statement holds about two budgets at most: what it keeps, and the page it
+// is reading.
+type rowBudget struct {
+	spent jsonbudget.Budget
+	kept  int
+	full  bool
+}
+
+// keep reports whether one more document, the columns or a row, may be kept.
+// The first is always kept, so that no statement returns nothing because one
+// document is large; when it alone is over the budget, nothing after it is
+// kept. An IO plan's one large cell follows small columns, and the byte budget
+// cuts a cell long before it could exceed what they leave.
+func (k *rowBudget) keep(doc []byte) bool {
+	if k.full || k.spent.Spend(doc) != nil {
+		if k.kept > 0 {
+			return false
+		}
+		k.full = true
+	}
+	k.kept++
+	return true
 }
 
 func (t trinoResult) cell(i, j int) string {
@@ -187,6 +248,7 @@ func (s *trino) statement(r *request, sql string, limit int, write, track bool) 
 	if !track {
 		budget = 32 << 20
 	}
+	var kept rowBudget
 	for err == nil {
 		if page["error"] != nil {
 			return out, worker.PublicError("The coordinator rejected the statement. Check syntax and permissions.")
@@ -203,7 +265,7 @@ func (s *trino) statement(r *request, sql string, limit int, write, track bool) 
 		if out.id == "" {
 			return out, malformed
 		}
-		out.page = page
+		out.facts = trinoFacts(page)
 		next = ""
 		if page["nextUri"] != nil {
 			u := str(page["nextUri"])
@@ -212,7 +274,14 @@ func (s *trino) statement(r *request, sql string, limit int, write, track bool) 
 			}
 			next = u
 		}
-		if cols := array(page["columns"]); cols != nil {
+		// The columns are kept until the statement ends, so they share the rows'
+		// budget. A coordinator repeats them on later pages; only the first
+		// are kept.
+		if cols := array(page["columns"]); len(cols) > 0 && out.columns == nil {
+			if !kept.keep(raw(cols)) {
+				out.cut = "response_limit"
+				return out, nil
+			}
 			out.columns = cols
 		}
 		if page["data"] != nil && array(page["data"]) == nil {
@@ -230,8 +299,9 @@ func (s *trino) statement(r *request, sql string, limit int, write, track bool) 
 				out.cut = "row_limit"
 				return out, nil
 			}
-			used += len(raw(row))
-			if used > max(4096, budget) {
+			b := raw(row)
+			used += len(b)
+			if used > max(4096, budget) || !kept.keep(b) {
 				out.cut = "response_limit"
 				return out, nil
 			}
@@ -420,10 +490,10 @@ func (s *trino) run(r *request) (gpp.ToolResult, error) {
 		o["committed"] = true
 		o["statement"] = r.sql.kind
 		o["target"] = r.sql.target
-		if v := t.page["updateType"]; v != nil {
+		if v := t.facts["updateType"]; v != nil {
 			o["updateType"] = v
 		}
-		if v := t.page["updateCount"]; v != nil {
+		if v := t.facts["updateCount"]; v != nil {
 			o["rowsAffected"] = v
 		}
 		return result(o, "The change was committed."), nil
@@ -432,7 +502,7 @@ func (s *trino) run(r *request) (gpp.ToolResult, error) {
 		o["tablesRead"] = inputs[:min(50, len(inputs))]
 	}
 	for _, k := range []string{"processedRows", "processedBytes"} {
-		if v := object(t.page["stats"])[k]; v != nil {
+		if v := t.facts[k]; v != nil {
 			o[k] = v
 		}
 	}

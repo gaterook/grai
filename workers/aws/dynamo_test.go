@@ -1,12 +1,15 @@
 package aws
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/workers/internal/awsauth"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 )
 
 func TestDynamo(t *testing.T) {
@@ -147,5 +150,28 @@ func TestDynamo(t *testing.T) {
 	f.c.Config = raw(m)
 	if f.classify(f.params("list_tables", nil)).Kind != gpp.ClassificationDeny {
 		t.Fatal("production local endpoint")
+	}
+}
+
+// An answer within the byte cap that would decode to more than the budget is
+// refused before it is decoded. After an approved change it leaves the outcome
+// unknown, so the change is never retried.
+func TestDynamoRefusesDenseAnswer(t *testing.T) {
+	f := setup(t, "dynamodb", obj{"region": "eu-west-1", "credentials": obj{"source": "accessKey", "accessKeyId": "AKIA1234567890123456"}, "tables": []string{"ord*"}})
+	dense := `{"TableNames":[` + strings.Repeat(`{"a":0},`, 5<<20/8) + `{"a":0}]}`
+	var ops []string
+	f.s.Do = func(q *http.Request) (*http.Response, error) {
+		ops = append(ops, q.Header.Get("X-Amz-Target"))
+		return reply(dense), nil
+	}
+	if _, e := f.d.Execute(t.Context(), f.s, f.params("list_tables", nil)); !errors.Is(e, jsonbudget.ErrTooLarge) {
+		t.Fatal("dense answer:", e)
+	}
+	p := f.approve(f.params("execute", obj{"statement": "UPDATE orders SET a='one' WHERE pk=1"}))
+	if _, e := f.d.Execute(t.Context(), f.s, p); !errors.Is(e, awsauth.Unknown) {
+		t.Fatal("refused change answer:", e)
+	}
+	if strings.Join(ops, " ") != "DynamoDB_20120810.ListTables DynamoDB_20120810.ExecuteStatement" {
+		t.Fatal("unexpected calls", ops)
 	}
 }

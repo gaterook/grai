@@ -20,13 +20,40 @@ import (
 	"time"
 
 	"github.com/gaterook/grai/internal/gpp"
+	shared "github.com/gaterook/grai/internal/worker"
 )
 
 var (
 	errFile        = errors.New("Choose an existing local SQLite file outside GRAI's private directory.")
 	errCredentials = errors.New("The SQL worker could not obtain a scoped database login.")
 	errDestination = errors.New("Database destination or TLS settings are outside the SQL worker's network grant.")
+	errTooLarge    = errors.New("The database sent a row or reply larger than GRAI reads. Select fewer or smaller columns.")
+	// errAnswer reports a value that no database sends for the worker's own
+	// probe or catalog queries, such as a NULL login or a count that is not a
+	// number. publicError shows the generic failure for it.
+	errAnswer = errors.New("the database's answer does not have the expected form")
 )
+
+const (
+	// maxServerRead caps the bytes one call reads from a server, renewed after
+	// each row of a result. 64 MiB is the default max_allowed_packet of MySQL 8
+	// and of the Go MySQL driver. The budget counts bytes below TLS, and the
+	// first row also pays for the connection setup, so one more MiB covers
+	// TLS records and setup: every row such a server sends still fits.
+	maxServerRead = 64<<20 + 1<<20
+	// maxServerMessage caps one PostgreSQL message, such as a row. pgx
+	// allocates the length a message header announces before the body
+	// arrives, so a larger announcement fails before any allocation. Binary
+	// cells come back as size placeholders whatever their size, so a row may
+	// be as large as on MySQL.
+	maxServerMessage = maxServerRead
+)
+
+// oversized reports whether err comes from a server that sent more than the
+// worker reads. The MySQL driver replaces the budget's error with its own.
+func oversized(err error, budget *shared.ReadBudget) bool {
+	return err != nil && (budget.Exceeded() || tooLarge(err))
+}
 
 // Resolve links for every open, including aliases of the core's own database.
 func sqliteFile(file, home string) (string, error) {
@@ -224,10 +251,18 @@ func (w *worker) open(ctx context.Context, p gpp.ExecuteParams, q query) (*sql.D
 		if network != "tcp" || target != addr {
 			return nil, errDestination
 		}
+		var conn net.Conn
+		var err error
 		if q.cfg.SSHTunnel.Host != "" {
-			return w.tunnel(ctx, p, q, timeout)
+			conn, err = w.tunnel(ctx, p, q, timeout)
+		} else {
+			conn, err = (&net.Dialer{Timeout: timeout}).DialContext(ctx, network, addr)
 		}
-		return (&net.Dialer{Timeout: timeout}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		// Count the database's bytes before the driver's own TLS layer.
+		return q.budget.Conn(conn), nil
 	}
 	return q.connect(ip, port, user, pw, timeout, encryption, dial)
 }
@@ -238,8 +273,16 @@ func (d dialFunc) DialContext(ctx context.Context, network, address string) (net
 	return d(ctx, network, address)
 }
 
-func (w *worker) perform(parent context.Context, p gpp.ExecuteParams, q query) (gpp.ToolResult, error) {
+func (w *worker) perform(parent context.Context, p gpp.ExecuteParams, q query) (_ gpp.ToolResult, err error) {
 	var empty gpp.ToolResult
+	// One budget for every connection of the call: database/sql may dial
+	// again after a failed read, and that dial must not start afresh.
+	q.budget = shared.NewReadBudget(maxServerRead)
+	defer func() {
+		if oversized(err, q.budget) {
+			err = errTooLarge
+		}
+	}()
 	ms := int64(30000)
 	for _, timeout := range []int64{p.TimeoutMs, p.Limits.StatementTimeoutMs, p.Limits.ToolTimeoutMs, int64(q.cfg.Advanced.StatementTimeoutMs)} {
 		if timeout > 0 {

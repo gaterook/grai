@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -129,7 +128,7 @@ func search(service string) worker.Driver {
 			if e != nil {
 				return gpp.ToolResult{}, e
 			}
-			if x.Approved && !reflect.DeepEqual(decode(x.ApprovedPayload), decode(raw(r.payload()))) {
+			if x.Approved && !same(x.ApprovedPayload, raw(r.payload())) {
 				return gpp.ToolResult{}, worker.PublicError("The approved request does not match this connection and operation.")
 			}
 			return r.execute(ctx, session, x.Limits)
@@ -214,7 +213,10 @@ func (r rest) execute(ctx context.Context, s worker.Session, l gpp.Limits) (gpp.
 	}
 	out := obj{"status": a.status, "contentType": a.headers.Get("Content-Type"), "truncated": a.cut, "body": string(a.body)}
 	if !a.cut && json.Valid(a.body) {
-		out["body"] = decode(a.body)
+		// A body the JSON budget refuses stays text.
+		if v, e := parse(a.body); e == nil {
+			out["body"] = v
+		}
 	}
 	cap := l.MaxResponseBytes / 2
 	if int64(len(raw(out))) > cap {
@@ -315,13 +317,25 @@ func (p plan) discoverSearch(ctx context.Context, c client, l gpp.Limits) (gpp.T
 	if e != nil {
 		return gpp.ToolResult{}, e
 	}
-	m := object(decode(r.body))
+	v, e := parse(r.body)
+	if r.ok() && e != nil {
+		return gpp.ToolResult{}, e
+	}
+	m := object(v)
 	if !r.ok() || m == nil {
 		return gpp.ToolResult{}, worker.PublicError("Unable to count field values. Check permissions and field type.")
 	}
 	agg := object(object(m["aggregations"])["values"])
 	for _, v := range array(agg["buckets"]) {
 		b := object(v)
+		if b == nil {
+			continue
+		}
+		// The request asked for p.limit buckets, and one more lets
+		// discoveryResult report the cut. An admitted answer can hold millions.
+		if len(items) > p.limit {
+			break
+		}
 		key := b["key"]
 		if b["key_as_string"] != nil {
 			key = b["key_as_string"]

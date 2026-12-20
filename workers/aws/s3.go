@@ -3,6 +3,7 @@ package aws
 import (
 	"bytes"
 
+	"cmp"
 	"context"
 	"encoding/xml"
 	"fmt"
@@ -10,10 +11,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -51,7 +54,7 @@ var (
 	s3Bucket    = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{1,220}[A-Za-z0-9]$")
 	s3AWSBucket = regexp.MustCompile("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 	s3Label     = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
-	s3Glob      = regexp.MustCompile("^[A-Za-z0-9._*-]{1,222}$")
+	s3Glob      = regexp.MustCompile("^([A-Za-z0-9._*-]{1,222})(?:@([0-9]{12}|any))?$")
 	s3Version   = regexp.MustCompile("^[A-Za-z0-9._+/=-]+$")
 	s3Prefix    = regexp.MustCompile("^[A-Za-z0-9._-]{0,222}$")
 	s3Account   = regexp.MustCompile("^[0-9]{12}$")
@@ -63,7 +66,9 @@ type s3 struct {
 	base                                *url.URL
 	custom, pathStyle                   bool
 	region, bucket, key, version, owner string
-	buckets                             []string
+	buckets, entries                    []string // names or patterns, and the entries as written
+	owners                              []string // the account written after "@" in entries[i], "any" or ""
+	accountKey                          string
 }
 
 func openS3(r *request) (backend, error) {
@@ -80,9 +85,23 @@ func openS3(r *request) (backend, error) {
 	if config["buckets"] != nil && (array(config["buckets"]) == nil || len(s.buckets) != len(array(config["buckets"]))) {
 		return nil, invalid
 	}
-	for _, g := range s.buckets {
-		if !s3Glob.MatchString(g) {
+	s.entries = slices.Clone(s.buckets)
+	for i, g := range s.entries {
+		parts := s3Glob.FindStringSubmatch(g)
+		// "@any" accepts whoever owns one exact bucket, such as a public dataset; never a pattern.
+		// Other storage has no AWS accounts.
+		if parts == nil || s.custom && parts[2] != "" || parts[2] == "any" && strings.Contains(parts[1], "*") || slices.Contains(s.buckets[:i], parts[1]) {
 			return nil, invalid
+		}
+		s.buckets[i] = parts[1]
+		s.owners = append(s.owners, parts[2])
+	}
+	// Two patterns that match one name would leave its owner to their order.
+	for i, a := range s.buckets {
+		for j, b := range s.buckets[:i] {
+			if s.owners[i] != s.owners[j] && s3Overlap(a, b) {
+				return nil, invalid
+			}
 		}
 	}
 	var e error
@@ -112,6 +131,7 @@ func openS3(r *request) (backend, error) {
 		}
 		s.base = &url.URL{Scheme: "https", Host: s.Spec.Endpoint("s3")}
 	}
+	s.accountKey = strings.Join([]string{r.cfg.ID, strconv.FormatInt(r.cfg.Version, 10), s.Spec.Source, s.Spec.AccessKeyID, s.Spec.Profile}, "|")
 	return s, nil
 }
 func s3Dot(key string) bool {
@@ -125,6 +145,77 @@ func s3Dot(key string) bool {
 }
 func validKey(key string, write bool) bool {
 	return key != "" && len(key) <= 1024 && utf8.ValidString(key) && strings.IndexFunc(key, unicode.IsControl) < 0 && !strings.Contains(key, "\\") && !s3Dot(key) && (!write || !s3Hidden.MatchString(key))
+}
+
+// s3Overlap reports whether two bucket patterns match a common name. With "*" as the only
+// wildcard, two patterns that both hold one do exactly when their literal prefixes agree and
+// their literal suffixes agree.
+func s3Overlap(a, b string) bool {
+	if !strings.Contains(a, "*") || !strings.Contains(b, "*") {
+		return false // an exact name decides before any pattern
+	}
+	ap, as := a[:strings.IndexByte(a, '*')], a[strings.LastIndexByte(a, '*')+1:]
+	bp, bs := b[:strings.IndexByte(b, '*')], b[strings.LastIndexByte(b, '*')+1:]
+	return (strings.HasPrefix(ap, bp) || strings.HasPrefix(bp, ap)) && (strings.HasSuffix(as, bs) || strings.HasSuffix(bs, as))
+}
+
+// ownerOf returns the owner written for bucket: that of its exact entry, else that of the
+// matching pattern with the longest literal prefix. "" means the credentials' own account.
+func (s *s3) ownerOf(bucket string) string {
+	owner, best := "", -1
+	for i, g := range s.buckets {
+		if g == bucket {
+			return s.owners[i]
+		}
+		if ok, _ := path.Match(g, bucket); ok && strings.IndexByte(g, '*') > best {
+			owner, best = s.owners[i], strings.IndexByte(g, '*')
+		}
+	}
+	return owner
+}
+
+const s3AccountTTL = time.Hour
+
+// s3Accounts keeps the credentials' own account per connection version and credentials for an
+// hour, as the reference connector does, so each call does not ask STS again.
+var s3Accounts = struct {
+	sync.Mutex
+	m map[string]s3Known
+}{m: map[string]s3Known{}}
+
+type s3Known struct {
+	account string
+	at      time.Time
+}
+
+// ownAccount returns the account of an assumed role, else the one kept for these credentials,
+// else what lookup finds.
+func (s *s3) ownAccount(lookup func() (string, error)) (string, error) {
+	if s.Spec.RoleARN != "" {
+		return strings.Split(s.Spec.RoleARN, ":")[4], nil
+	}
+	s3Accounts.Lock()
+	known, ok := s3Accounts.m[s.accountKey]
+	s3Accounts.Unlock()
+	if ok && time.Since(known.at) < s3AccountTTL {
+		return known.account, nil
+	}
+	account, e := lookup()
+	if e == nil {
+		s.remember(account)
+	}
+	return account, e
+}
+func (s *s3) remember(account string) {
+	if s.custom || s.Spec.RoleARN != "" || !s3Account.MatchString(account) {
+		return
+	}
+	s3Accounts.Lock()
+	defer s3Accounts.Unlock()
+	if len(s3Accounts.m) > 1000 {
+		clear(s3Accounts.m)
+	}
+	s3Accounts.m[s.accountKey] = s3Known{account, time.Now()}
 }
 func (s *s3) allowed(bucket string) bool {
 	valid := s3Bucket.MatchString(bucket)
@@ -238,7 +329,7 @@ func (a s3Response) err() error {
 	case 301, 307:
 		return worker.PublicError("Check the bucket region. S3 redirects are disabled.")
 	case 403:
-		return worker.PublicError("S3 denied access. Verify the credentials, bucket owner and permissions.")
+		return worker.PublicError("S3 denied access. Verify the credentials, permissions and bucket owner: a bucket of another account is listed as name@account.")
 	case 404:
 		return worker.PublicError("The requested S3 bucket, object or version was not found.")
 	case 412:
@@ -260,19 +351,32 @@ func (s *s3) send(r *request, q s3Request, policy string, maxBytes int) (s3Respo
 	}
 	req.Header = q.headers.Clone()
 	req.Header.Set("Accept-Encoding", "identity")
-	if !s.custom && len(s.buckets) == 0 && q.bucket != "" {
-		if s.owner == "" {
-			_, s.owner, e = s.Spec.CallerIdentity(ctx, r.s, keys)
+	// A bucket name is global: whoever holds a name that a pattern or a stale entry matches
+	// would receive reads and writes. S3 refuses requests to a bucket another account owns.
+	if !s.custom && q.bucket != "" {
+		source, _, _ := strings.Cut(q.headers.Get("X-Amz-Copy-Source"), "/")
+		owner, sourceOwner := s.ownerOf(q.bucket), ""
+		if source != "" {
+			sourceOwner = s.ownerOf(source)
+		}
+		if s.owner == "" && (owner == "" || source != "" && sourceOwner == "") {
+			s.owner, e = s.ownAccount(func() (string, error) {
+				_, account, e := s.Spec.CallerIdentity(ctx, r.s, keys)
+				return account, e
+			})
 			if e != nil {
 				return zero, e
 			}
 		}
-		if !s3Account.MatchString(s.owner) {
+		owner, sourceOwner = cmp.Or(owner, s.owner), cmp.Or(sourceOwner, s.owner)
+		if owner != "any" && !s3Account.MatchString(owner) || source != "" && sourceOwner != "any" && !s3Account.MatchString(sourceOwner) {
 			return zero, denied
 		}
-		req.Header.Set("X-Amz-Expected-Bucket-Owner", s.owner)
-		if q.headers.Get("X-Amz-Copy-Source") != "" {
-			req.Header.Set("X-Amz-Source-Expected-Bucket-Owner", s.owner)
+		if owner != "any" {
+			req.Header.Set("X-Amz-Expected-Bucket-Owner", owner)
+		}
+		if source != "" && sourceOwner != "any" {
+			req.Header.Set("X-Amz-Source-Expected-Bucket-Owner", sourceOwner)
 		}
 	}
 	if e = s.Spec.SignWith(ctx, r.s, keys, req, q.body, "s3"); e != nil {

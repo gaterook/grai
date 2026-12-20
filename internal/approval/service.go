@@ -1,7 +1,7 @@
 // Package approval implements GRAI's unified ApprovalService for both tool_call
 // and change_request approvals without PIN/password prompts, strictly enforcing:
 //   - exact action previews with ActionInspector hidden/confusable analysis
-//   - canonical SHA-256 digest & actionSha256 binding (digestPrefix >= 8 on Approve)
+//   - canonical SHA-256 digest and keyed actionSha256 binding (digestPrefix >= 8 on Approve)
 //   - deduplication of unexpired PENDING requests per (endpointID, clientID, digest)
 //   - max 10 pending requests per client
 //   - versioned CAS transitions (PENDING -> RUNNING|REJECTED|EXPIRED, RUNNING -> COMPLETED|FAILED)
@@ -12,7 +12,9 @@ package approval
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
@@ -29,6 +31,7 @@ import (
 	"github.com/gaterook/grai/internal/inspect"
 	"github.com/gaterook/grai/internal/policy"
 	"github.com/gaterook/grai/internal/store"
+	"github.com/gaterook/grai/internal/vault"
 )
 
 const (
@@ -227,19 +230,47 @@ func CanonicalCall(req NewRequest) (json.RawMessage, error) {
 	return json.RawMessage(b), err
 }
 
-// ComputeActionSHA256 computes SHA-256 over the exact action text and payload.
-func ComputeActionSHA256(actionPreviewJSON json.RawMessage) (string, error) {
+// actionKeyPurpose labels the key of action hashes. The vault derives it from
+// its row-MAC key under this label, which no row MAC uses, so the key serves
+// action hashes alone.
+const actionKeyPurpose = "approval-action-key/v1"
+
+// ComputeActionSHA256 computes HMAC-SHA256 under key over the exact action text
+// and payload. The audit log's rows keep it beside fields the model can read,
+// so an unkeyed hash would let the model test guesses of what the payload
+// holds offline, such as whether a file already holds a text, or a short
+// secret masked in it.
+func ComputeActionSHA256(key []byte, actionPreviewJSON json.RawMessage) (string, error) {
+	if len(key) == 0 {
+		return "", vault.ErrClosed
+	}
 	v, err := canonical.DecodeValue(actionPreviewJSON)
 	if err != nil {
 		return "", err
 	}
 	obj, _ := v.(map[string]any)
 	text, _ := obj["text"].(string)
-	payload := obj["payload"]
-	return canonical.SHA256Hex(map[string]any{
+	b, err := canonical.Marshal(map[string]any{
 		"text":    text,
-		"payload": payload,
+		"payload": obj["payload"],
 	})
+	if err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write(b)
+	return hex.EncodeToString(mac.Sum(nil)), nil
+}
+
+// actionSHA256 is ComputeActionSHA256 under the key the vault derives for
+// action hashes. It fails while the vault is closed.
+func (s *Service) actionSHA256(actionPreviewJSON json.RawMessage) (string, error) {
+	key, err := base64.RawURLEncoding.DecodeString(s.store.Vault().RowMAC(actionKeyPurpose, nil))
+	if err != nil {
+		return "", err
+	}
+	defer clear(key)
+	return ComputeActionSHA256(key, actionPreviewJSON)
 }
 
 // ComputeDigest computes the canonical SHA-256 digest binding canonical call/changeRequest,
@@ -354,7 +385,7 @@ func (s *Service) RequestOrReuse(ctx context.Context, req NewRequest) (Ticket, e
 	if err != nil {
 		return Ticket{}, err
 	}
-	actionSHA, err := ComputeActionSHA256(actionPreviewJSON)
+	actionSHA, err := s.actionSHA256(actionPreviewJSON)
 	if err != nil {
 		return Ticket{}, err
 	}
@@ -794,7 +825,7 @@ func (s *Service) VerifyBeforeExecute(ctx context.Context, id string, opts Verif
 	if err != nil || reDigest != row.Digest {
 		return VerifiedApproval{}, fmt.Errorf("%w: approval digest changed outside GRAI", ErrVerifyRefused)
 	}
-	reActionSHA, err := ComputeActionSHA256(row.ActionPreviewJSON)
+	reActionSHA, err := s.actionSHA256(row.ActionPreviewJSON)
 	if err != nil || reActionSHA != row.ActionSHA256 {
 		return VerifiedApproval{}, fmt.Errorf("%w: approval action hash changed outside GRAI", ErrVerifyRefused)
 	}

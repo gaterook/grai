@@ -167,6 +167,12 @@ func pineCollections(c *call) (rows, error) {
 	var out rows
 	for _, item := range arr(obj(data)["indexes"]) {
 		d := obj(item)
+		if d == nil {
+			continue
+		}
+		if len(out) > maxListed {
+			break
+		}
 		o := pineInfo(d)
 		o["ready"] = flag(obj(d["status"])["ready"])
 		if embed := obj(d["embed"]); embed != nil {
@@ -261,6 +267,12 @@ func pineRead(c *call) (rows, string, error) {
 			}
 			for _, item := range arr(obj(obj(response)["result"])["hits"]) {
 				hit := obj(item)
+				if hit == nil {
+					continue
+				}
+				if c.full(len(out)) {
+					break
+				}
 				m := obj(hit["fields"])
 				if m == nil {
 					m = object{}
@@ -285,6 +297,12 @@ func pineRead(c *call) (rows, string, error) {
 			return nil, "", err
 		}
 		for _, hit := range arr(obj(response)["matches"]) {
+			if obj(hit) == nil {
+				continue
+			}
+			if c.full(len(out)) {
+				break
+			}
 			out = append(out, pineRecord(hit, true, vectors))
 		}
 		return out, "", nil
@@ -299,8 +317,12 @@ func pineRead(c *call) (rows, string, error) {
 		if err != nil {
 			return nil, "", err
 		}
+		// One key past the limit is enough to tell that the answer held more.
 		found := obj(obj(response)["vectors"])
-		for _, id := range slices.Sorted(maps.Keys(found)) {
+		for _, id := range firstKeys(found, c.want()+1) {
+			if c.full(len(out)) {
+				break
+			}
 			out = append(out, pineRecord(found[id], false, vectors))
 		}
 		return out, str(obj(obj(response)["pagination"])["next"]), nil
@@ -317,8 +339,17 @@ func pineRead(c *call) (rows, string, error) {
 			return nil, "", err
 		}
 		cursor = str(obj(obj(response)["pagination"])["next"])
+		// Each listed id goes into the fetch request, so the ids stop at the
+		// limit too.
 		for _, item := range arr(obj(response)["vectors"]) {
-			ids = append(ids, obj(item)["id"])
+			id := str(obj(item)["id"])
+			if id == "" {
+				continue
+			}
+			if c.full(len(ids)) {
+				break
+			}
+			ids = append(ids, id)
 		}
 		if len(ids) == 0 {
 			return nil, cursor, nil

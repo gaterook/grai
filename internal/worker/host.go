@@ -28,6 +28,7 @@ type host struct {
 // Serve accepts only the types compiled into this particular archive. A library
 // may implement more types than the ones selected for this release.
 func Serve(types string, drivers map[string]Driver) {
+	LimitMemory()
 	h, err := newHost([]byte(types), drivers)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

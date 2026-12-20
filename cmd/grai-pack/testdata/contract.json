@@ -419,7 +419,7 @@
   "redshift/redshift_list_schemas": "e26f0af9d2d5c587d748ddc636eeef433adc960e88a7884c602d846000635c06",
   "redshift/redshift_list_tables": "f5b3eac99c5a02f2bd95489853035038dbdc96912ea5078d773c01404507d014",
   "redshift/redshift_query": "f4d5e6339f48f0e788f91f78ec0c2f0cbc1fdfa0859fb4d163dd16a0fb1d138a",
-  "s3": "da87f92e8b801702d4f68ea9b03777bb065733260ba7416661885b9e29a0c576",
+  "s3": "5988110f9fe3e618f22bee6adf912341a2fd18a054bd1f20bdf5546227788ffd",
   "s3/s3_copy_object": "2872aa6a85cf37aafb95c6339077b2c794ce915c63c172b7f7329b69eebfda14",
   "s3/s3_delete_object": "72377a80d2f15ddf851dd917c0b16087276ddfb736a8febda6bd7cba6ce2c538",
   "s3/s3_delete_objects": "12fe6cad15daf2bc8172117801e49a948621013fa9d1aa0e8379298a44a9f9bd",

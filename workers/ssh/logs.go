@@ -13,7 +13,6 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
-	"github.com/pkg/sftp"
 )
 
 const logList = "ssh_logs_list"
@@ -225,16 +224,19 @@ func (d *logDriver) classify(p gpp.ClassifyParams) gpp.Classification {
 func logPreview(p gpp.DescribeActionParams) gpp.ActionPreview {
 	return gpp.ActionPreview{Kind: "JSON", Language: "json", Text: string(p.Call.Arguments), Target: p.Connection.Name, Summary: "Read selected remote log files", Payload: p.Call.Arguments}
 }
-func directory(fs *sftp.Client, root string) (obj, error) {
+func directory(ctx context.Context, x *session, root string) (obj, error) {
+	fs, e := x.sftp()
+	if e != nil {
+		return nil, e
+	}
 	if _, e := checkPath(fs, root, true); e != nil {
 		return nil, e
 	}
-	files, e := fs.ReadDir(root)
+	files, cut, e := x.list(ctx, root)
 	if e != nil {
 		return nil, unreadable
 	}
 	entries := []obj{}
-	cut := false
 	for _, f := range files {
 		if len(entries) >= 1000 {
 			cut = true
@@ -279,7 +281,7 @@ func inspect(ctx context.Context, s worker.Session, conn gpp.ConnectionConfig, f
 	}
 	details := obj{}
 	if folder != "" {
-		details, e = directory(fs, folder)
+		details, e = directory(ctx, x, folder)
 	} else if root := c.Logs.Root; root != "" {
 		_, e = checkPath(fs, root, true)
 		if e == nil && verify {

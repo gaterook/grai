@@ -93,7 +93,7 @@ func TestAlertmanagerChanges(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var writes atomic.Int32
-			var stale, unknown atomic.Bool
+			var stale, unknown, deep atomic.Bool
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				if r.Method == "GET" {
@@ -123,6 +123,10 @@ func TestAlertmanagerChanges(t *testing.T) {
 					b, _ := io.ReadAll(r.Body)
 					if strings.Contains(string(b), "private") || decode(b)["createdBy"] != "GateRook (local)" {
 						t.Error(string(b))
+					}
+					if deep.Load() {
+						fmt.Fprintf(w, `{"silenceID":"%s","x":%s%s}`, silenceID, strings.Repeat("[", 600), strings.Repeat("]", 600))
+						return
 					}
 					fmt.Fprintf(w, `{"silenceID":"%s"}`, silenceID)
 				}
@@ -170,6 +174,14 @@ func TestAlertmanagerChanges(t *testing.T) {
 				t.Fatal("ambiguous change replayed or not reported", e)
 			}
 			unknown.Store(false)
+			if tc.method == "POST" {
+				// An answer the JSON budget refuses cannot confirm the silence.
+				deep.Store(true)
+				if _, e := d.Execute(t.Context(), session, x); e == nil || !strings.Contains(e.Error(), "Outcome unknown") || writes.Load() != 3 {
+					t.Fatal("unreadable answer reported as success", e)
+				}
+				deep.Store(false)
+			}
 			if h == nil {
 				return
 			}

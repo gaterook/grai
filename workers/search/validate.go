@@ -104,7 +104,7 @@ func (c *call) parseQuery(maxRows int) error {
 	if err != nil {
 		return refusal{"bad-filter", err.Error()}
 	}
-	for name, max := range map[string]int{"facets": 20, "fields": 100, "searchFields": 50} {
+	for name, max := range map[string]int{"facets": maxFacets, "fields": 100, "searchFields": 50} {
 		if err := c.fields(name, max); err != nil {
 			return err
 		}

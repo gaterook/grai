@@ -58,7 +58,14 @@ var milvus = store{
 			return nil, err
 		}
 		var out rows
-		for _, name := range stringsOf(data) {
+		for _, v := range arr(data) {
+			name := str(v)
+			if name == "" {
+				continue
+			}
+			if len(out) > maxListed {
+				break
+			}
 			out = append(out, object{"name": name})
 		}
 		return out, nil
@@ -188,8 +195,16 @@ func milvusDescribe(c *call) (object, error) {
 	}
 	d := c.schema
 	fields, indexes := rows{}, rows{}
+	var notes []string
 	for _, item := range arr(d["fields"]) {
 		f := obj(item)
+		if f == nil {
+			continue
+		}
+		if len(fields) == maxListed {
+			notes = append(notes, c.describeCut("fields"))
+			break
+		}
 		row := object{"name": str(f["name"]), "type": str(f["type"])}
 		for _, p := range arr(f["params"]) {
 			n, _ := strconv.Atoi(fmt.Sprint(obj(p)["value"]))
@@ -206,9 +221,20 @@ func milvusDescribe(c *call) (object, error) {
 		fields = append(fields, row)
 	}
 	for _, item := range arr(d["indexes"]) {
-		indexes = append(indexes, object{"field": str(obj(item)["fieldName"]), "metric": str(obj(item)["metricType"])})
+		index := obj(item)
+		if index == nil {
+			continue
+		}
+		if len(indexes) == maxListed {
+			notes = append(notes, c.describeCut("indexes"))
+			break
+		}
+		indexes = append(indexes, object{"field": str(index["fieldName"]), "metric": str(index["metricType"])})
 	}
 	out := object{"name": c.target, "database": milvusDB(c), "primaryKey": s.pk, "primaryKeyType": s.pkType, "fields": fields, "indexes": indexes, "loaded": str(d["load"]), "score": "Milvus's distance by the index's metric: higher is nearer for COSINE and IP, lower for L2."}
+	if len(notes) > 0 {
+		out["note"] = strings.Join(notes, " ")
+	}
 	if str(d["description"]) != "" {
 		out["description"] = d["description"]
 	}
@@ -380,6 +406,12 @@ func milvusRead(c *call) (rows, string, error) {
 	var out rows
 	for _, item := range arr(data) {
 		row := obj(item)
+		if row == nil {
+			continue
+		}
+		if c.full(len(out)) {
+			break
+		}
 		id := row[s.pk]
 		if id == nil {
 			id = row["id"]
@@ -575,11 +607,13 @@ func milvusTest(c *call) gpp.TestResult {
 }
 func milvusSuggest(c *call, out *gpp.Suggestions) error {
 	data, _ := milvusPost(c, "databases/list", object{})
-	var names []string
+	var listed []string
 	for _, item := range arr(data) {
-		if name := text(item, str(obj(item)["name"])); name != "" && !slices.Contains(names, name) {
-			names = append(names, name)
-		}
+		listed = append(listed, text(item, str(obj(item)["name"])))
+	}
+	names, cut := distinct(listed)
+	if cut {
+		out.Notes = append(out.Notes, c.databasesCut())
 	}
 	if len(names) > 0 {
 		c.offerNames(out, "database", names)

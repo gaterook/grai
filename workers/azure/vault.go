@@ -125,7 +125,7 @@ func (a *action) runVault() (gpp.ToolResult, error) {
 	if expires > 0 {
 		notes = append(notes, fmt.Sprintf("%d items have expired or expire within 30 days.", expires))
 	}
-	out := obj{"provider": "azure", "vault": a.owner, "action": a.op, "masked": redact(rows, ""), "notes": notes}
+	out := obj{"provider": "azure", "vault": a.owner, "action": a.op, "masked": redact(a.ctx, rows, ""), "notes": notes}
 	if a.entity != "" {
 		out["name"] = a.entity
 	}

@@ -59,13 +59,18 @@ func (c *call) checkList(start time.Time, server, identity, where string, open b
 	if err != nil {
 		return failed(err, check)
 	}
+	all, cut := capped(all)
 	n := 0
 	for _, item := range all {
 		if c.allowed(str(item["name"])) {
 			n++
 		}
 	}
-	checks := []gpp.TestCheck{check, {Name: "collections", OK: true, Ms: time.Since(listed).Milliseconds(), Detail: count(n, c.noun) + " agents may use" + where}}
+	detail := count(n, c.noun) + " agents may use" + where
+	if cut {
+		detail += ". " + c.listCut()
+	}
+	checks := []gpp.TestCheck{check, {Name: "collections", OK: true, Ms: time.Since(listed).Milliseconds(), Detail: detail}}
 	permissions := &gpp.TestPermissions{Level: "UNKNOWN", Read: c.name + " doesn't say what the credentials may do."}
 	result := gpp.TestResult{OK: true, LatencyMs: latency, ServerVersion: server, Identity: identity, Permissions: permissions, Checks: checks, MetadataUpdate: raw(object{"serverVersion": server})}
 	if open {
@@ -108,6 +113,30 @@ func (s store) suggestions(ctx context.Context, session worker.Session, p gpp.Su
 	}
 	return out
 }
+
+// distinct keeps the first maxListed distinct names, leaving out "" and "*",
+// and reports whether there were more. A set keeps it linear: a server may
+// list millions of databases.
+func distinct(names []string) ([]string, bool) {
+	var out []string
+	seen := map[string]bool{}
+	for _, s := range names {
+		if s == "" || s == "*" || seen[s] {
+			continue
+		}
+		if len(out) == maxListed {
+			return out, true
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out, false
+}
+
+// databasesCut says that a database listing was cut at maxListed.
+func (c *call) databasesCut() string {
+	return fmt.Sprintf("%s listed more than %d databases; only the first %d are offered.", c.name, maxListed, maxListed)
+}
 func (c *call) offerNames(out *gpp.Suggestions, key string, names []string) {
 	f := gpp.SuggestedField{Source: c.name}
 	for _, name := range names {
@@ -123,6 +152,7 @@ func (c *call) offerList(out *gpp.Suggestions) error {
 	if err != nil {
 		return err
 	}
+	all, cut := capped(all)
 	f := gpp.SuggestedField{Source: c.name}
 	var names []string
 	for _, item := range all {
@@ -148,13 +178,17 @@ func (c *call) offerList(out *gpp.Suggestions) error {
 	}
 	out.Fields["/collections"] = f
 	out.Notes = append(out.Notes, "Signed in to "+c.name+". "+count(len(names), c.noun)+".")
+	if cut {
+		out.Notes = append(out.Notes, c.listCut())
+	}
 	var missing []string
 	for _, m := range stringsOf(c.cfg["collections"]) {
 		if !strings.Contains(m, "*") && !slices.Contains(names, m) && len(missing) < 3 {
 			missing = append(missing, m)
 		}
 	}
-	if len(missing) > 0 {
+	// A name past the cut may exist, so a cut list proves nothing missing.
+	if len(missing) > 0 && !cut {
 		out.Notes = append(out.Notes, "Check the names of these missing collections. "+strings.Join(missing, ", "))
 	}
 	return nil

@@ -191,7 +191,10 @@ func (s *firestore) stream(r *request, parent, op string, body obj) ([]obj, erro
 		return nil, e
 	}
 	var items []obj
-	if decode(data, &items) != nil || items == nil {
+	if e := decode(data, &items); e != nil {
+		return nil, e
+	}
+	if items == nil {
 		return nil, malformed
 	}
 	for _, v := range items {

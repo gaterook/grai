@@ -14,7 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gaterook/grai/internal/approval"
+	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/ops"
+	"github.com/gaterook/grai/internal/store"
 	"github.com/gaterook/grai/internal/vault"
 )
 
@@ -994,4 +997,108 @@ func TestApprovalPageShowsTheWholeAction(t *testing.T) {
 			t.Fatalf("%s must open on the whole action: truncated=%v canApprove=%v", page, first.Request.Truncated, first.CanApprove)
 		}
 	}
+}
+
+// K-06: GRAI's lists show the person the action and the digest the person approves by, also
+// for a write whose connector wrote a version of it for the model.
+func TestApprovalListsShowThePersonTheActionAndItsDigest(t *testing.T) {
+	ctx := context.Background()
+	eng, err := ops.Open(ops.Config{HomeDir: t.TempDir(), DisableSandbox: true})
+	if err != nil {
+		t.Fatalf("ops.Open: %v", err)
+	}
+	defer eng.Close(ctx)
+	srv, err := New(eng)
+	if err != nil {
+		t.Fatalf("web.New: %v", err)
+	}
+	defer srv.Close(ctx)
+	baseURL, err := srv.EnsureStarted()
+	if err != nil {
+		t.Fatal(err)
+	}
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	csrf := signIn(t, srv, client, "/approvals")
+
+	const oldLine = "server_name billing-7f2.internal.example;"
+	grant, ep, err := eng.EnsureClientGrant(ctx, "codex", "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket, err := eng.Approvals().RequestOrReuse(ctx, approval.NewRequest{
+		Kind: store.ApprovalKindToolCall, EndpointID: ep.ID, EndpointSlug: ep.Slug, ClientID: grant.ID, ClientLabel: grant.ClientName,
+		Connection: "box", Env: gpp.EnvDev, CallID: "call-k06", ToolName: "ssh_write_file", ToolKey: "ssh_write_file",
+		Arguments: json.RawMessage(`{"path":"/srv/app/site.conf","content":"server_name app.example;\n"}`),
+		Preview: gpp.ActionPreview{Kind: "TEXT", Language: "diff", Summary: "replace /srv/app/site.conf",
+			Text:        "--- /srv/app/site.conf\n+++ /srv/app/site.conf\n-" + oldLine + "\n+server_name app.example;\n",
+			ModelText:   "--- /srv/app/site.conf\n+++ /srv/app/site.conf\nThe current file (42 bytes) is shown to the person only.\n+server_name app.example;\n",
+			ModelHidden: []string{"sha256Before"},
+			Payload:     json.RawMessage(`{"path":"/srv/app/site.conf","sha256Before":"9b74c9897bac770ffc029102a200c5de4f1a7b2c3d4e5f60718293a4b5c6d7e8"}`)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ap := ticket.Approval
+	type cardView struct {
+		Handle     string `json:"handle"`
+		Digest     string `json:"digest"`
+		CanApprove bool   `json:"canApprove"`
+		Request    struct {
+			Text       string `json:"text"`
+			Reviewable bool   `json:"reviewable"`
+		} `json:"request"`
+	}
+	check := func(where string, c cardView) {
+		t.Helper()
+		if ap.Digest == "" || c.Handle != ap.ID || c.Digest != ap.Digest || !strings.Contains(c.Request.Text, "-"+oldLine) ||
+			strings.Contains(c.Request.Text, "shown to the person only") || !c.Request.Reviewable || !c.CanApprove {
+			t.Fatalf("%s: handle %q digest %q reviewable=%v canApprove=%v text %q", where, c.Handle, c.Digest, c.Request.Reviewable, c.CanApprove, c.Request.Text)
+		}
+	}
+
+	var list struct {
+		Items []cardView `json:"items"`
+	}
+	if err := json.NewDecoder(getAPI(t, client, baseURL+"/api/approvals?status=PENDING", csrf).Body).Decode(&list); err != nil || len(list.Items) != 1 {
+		t.Fatalf("list: %v %d", err, len(list.Items))
+	}
+	check("the list", list.Items[0])
+
+	bootstrap := func(page string, v any) {
+		t.Helper()
+		resp, err := client.Get(baseURL + page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		const open = `<script id="grai-bootstrap" type="application/json">`
+		i := strings.Index(string(body), open)
+		j := strings.Index(string(body[max(i, 0):]), "</script>")
+		if resp.StatusCode != http.StatusOK || i < 0 || j < 0 {
+			t.Fatalf("%s: status %d, no bootstrap data", page, resp.StatusCode)
+		}
+		if err := json.Unmarshal(body[i+len(open):i+j], v); err != nil {
+			t.Fatalf("%s bootstrap: %v", page, err)
+		}
+	}
+	var queue struct {
+		PendingQueue []cardView `json:"pendingQueue"`
+	}
+	bootstrap("/approvals", &queue)
+	if len(queue.PendingQueue) != 1 {
+		t.Fatalf("the queue lists %d requests", len(queue.PendingQueue))
+	}
+	check("the queue", queue.PendingQueue[0])
+	var console struct {
+		InitialData struct {
+			Approvals []cardView `json:"approvals"`
+		} `json:"initialData"`
+	}
+	bootstrap("/console", &console)
+	if len(console.InitialData.Approvals) != 1 {
+		t.Fatalf("the console lists %d requests", len(console.InitialData.Approvals))
+	}
+	check("the console", console.InitialData.Approvals[0])
 }

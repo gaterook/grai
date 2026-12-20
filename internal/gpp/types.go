@@ -390,9 +390,19 @@ type ActionField struct {
 }
 
 type ActionPreview struct {
-	Kind        string            `json:"kind"`
-	Language    string            `json:"language,omitempty"`
-	Text        string            `json:"text,omitempty"`
+	Kind     string `json:"kind"`
+	Language string `json:"language,omitempty"`
+	Text     string `json:"text,omitempty"`
+	// ModelText, when set, is what the model's card and every other model channel
+	// show in place of Text, because Text holds data read from the backend that
+	// the model may not see without approval, such as the current content of a
+	// file a write replaces. The person's card always shows Text.
+	ModelText string `json:"modelText,omitempty"`
+	// ModelHidden names the top-level payload keys whose values the model may
+	// not see, such as the digest of the file a write replaces. GRAI masks those
+	// values in the action's result and errors on every model channel, whatever
+	// the call's arguments hold: the model could otherwise plant guesses in them.
+	ModelHidden []string          `json:"modelHidden,omitempty"`
 	Target      string            `json:"target,omitempty"`
 	Summary     string            `json:"summary,omitempty"`
 	Fields      []ActionField     `json:"fields"`

@@ -16,6 +16,7 @@ import (
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
 	"github.com/gaterook/grai/workers/internal/azureauth"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 )
 
 type client struct {
@@ -39,7 +40,11 @@ func (r response) json() (obj, error) {
 	if !r.ok() {
 		return nil, worker.PublicError(fmt.Sprintf("Azure returned HTTP %d.", r.status))
 	}
-	o := object(decode(r.body))
+	v, e := decodeJSON(r.body)
+	if jsonbudget.Refused(e) {
+		return nil, e
+	}
+	o := object(v)
 	if o == nil || r.cut {
 		return nil, errAPI
 	}

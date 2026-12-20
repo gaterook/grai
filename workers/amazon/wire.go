@@ -31,6 +31,8 @@ type answer struct {
 	headers http.Header
 	status  int
 	id      string
+	// change marks the answer to an operation that may have changed something.
+	change bool
 }
 
 func (r *request) exchange(m *model, op operation, params obj, policy string, change bool, quota string) (*answer, error) {
@@ -81,7 +83,7 @@ func (r *request) exchange(m *model, op operation, params obj, policy string, ch
 	if e != nil || len(data) > 8<<20 {
 		return nil, failure
 	}
-	return &answer{data, resp.Header, resp.StatusCode, cmp.Or(resp.Header.Get("x-amzn-requestid"), resp.Header.Get("x-amz-request-id"))}, nil
+	return &answer{data, resp.Header, resp.StatusCode, cmp.Or(resp.Header.Get("x-amzn-requestid"), resp.Header.Get("x-amz-request-id")), change}, nil
 }
 func (r *request) invoke(serviceName, operation string, params obj, policy, quota string) (obj, error) {
 	m, e := service(serviceName)

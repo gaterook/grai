@@ -256,6 +256,10 @@ func transport(ctx context.Context, c gpp.ConnectionConfig, g gpp.EgressGrant, s
 			}
 		}
 	}
+	// Keep transparent gzip. Every reader caps the inflated bytes, and
+	// workers/internal/jsonbudget bounds what a body may decode into.
+	// DisableCompression would multiply the transfer of large answers and still
+	// not stop an uncompressed answer of the same size.
 	t := &http.Transport{
 		TLSClientConfig: tlsConfig, DisableKeepAlives: true, TLSHandshakeTimeout: 10 * time.Second,
 		MaxResponseHeaderBytes: 1 << 20,

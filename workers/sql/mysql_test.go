@@ -4,8 +4,14 @@ package main
 
 import (
 	"crypto/tls"
-	"github.com/gaterook/grai/internal/gpp"
+	"database/sql/driver"
+	"errors"
+	"regexp"
+	"strings"
 	"testing"
+
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/gaterook/grai/internal/gpp"
 )
 
 func TestMySQLPolicy(t *testing.T) {
@@ -67,5 +73,105 @@ func TestPublicKeyRetrievalPolicy(t *testing.T) {
 				t.Fatal("unexpected connection decision", e)
 			}
 		})
+	}
+}
+
+func TestMySQLBatchReadsPartialRevokesAsTheyCame(t *testing.T) {
+	// driver.Bool quotes text it cannot read into its error, and no text
+	// longer than "false" is a boolean.
+	for _, tc := range []struct {
+		value any
+		off   bool
+	}{
+		{int64(0), true}, {[]byte("0"), true}, {"false", true}, {[]byte("FALSE"), true},
+		{int64(1), false}, {[]byte("ON"), false}, {nil, false}, {"falsey", false}, {[]byte("FALSE!"), false},
+	} {
+		if disabled(tc.value) != tc.off {
+			t.Fatalf("disabled(%T %v) = %v", tc.value, tc.value, !tc.off)
+		}
+	}
+	long := strings.Repeat("\x01", 4<<20)
+	for _, value := range []any{long, []byte(long)} {
+		var off bool
+		if grown := allocated(func() { off = disabled(value) }); off || grown > 1<<20 {
+			t.Fatalf("refusing %d MiB of %T as a boolean allocated %d KiB", len(long)>>20, value, grown>>10)
+		}
+	}
+	// The batch goes on to the tables only when partial revokes are off.
+	for _, tc := range []struct {
+		value   any
+		reached bool
+	}{{int64(0), true}, {int64(1), false}, {long, false}} {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mock.ExpectBegin()
+		mock.ExpectQuery("partial_revokes").WillReturnRows(sqlmock.NewRows([]string{long}).AddRow(tc.value))
+		mock.ExpectQuery("SELECT 1 FROM").WillReturnError(errors.New("no such table"))
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := query{kind: "mysql", tables: map[tableName]bool{{"app", "notes"}: true}}
+		grown := allocated(func() { err = q.mysqlBatch(t.Context(), tx, false) })
+		if reached := mock.ExpectationsWereMet() == nil; err != errBatch || reached != tc.reached {
+			t.Fatalf("partial revokes %.20v: want the tables checked %v, got %v and %v", tc.value, tc.reached, reached, err)
+		}
+		if grown > 1<<20 {
+			t.Fatalf("reading partial revokes allocated %d MiB", grown>>20)
+		}
+		tx.Rollback()
+		db.Close()
+	}
+}
+
+func TestMySQLBatchChecksReadValuesItself(t *testing.T) {
+	// The checks before an approved batch scan what the server sends as it
+	// came: database/sql would quote the column name of a value it cannot
+	// convert into its error, at about 30 times its size.
+	long := strings.Repeat("\x01", 8<<20)
+	batch := func(t *testing.T, created *sqlmock.Rows, found driver.Value) error {
+		t.Helper()
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta("SELECT 1 FROM `app`.`notes` LIMIT 0")).WillReturnRows(sqlmock.NewRows([]string{"1"}))
+		mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE TABLE `app`.`notes`")).WillReturnRows(created)
+		mock.ExpectQuery("USER_PRIVILEGES").WillReturnRows(sqlmock.NewRows([]string{long}).AddRow(found))
+		mock.ExpectQuery("information_schema.TABLES t").WillReturnRows(sqlmock.NewRows([]string{long}).AddRow(found))
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		q := query{kind: "mysql", tables: map[tableName]bool{{"app", "notes"}: true}}
+		grown := allocated(func() { err = q.mysqlBatch(t.Context(), tx, true) })
+		if grown > 16<<20 {
+			t.Fatalf("checking the batch allocated %d MiB", grown>>20)
+		}
+		return err
+	}
+	created := func(definition driver.Value) *sqlmock.Rows {
+		return sqlmock.NewRows([]string{long, long}).AddRow([]byte("notes"), definition)
+	}
+	table := []byte("CREATE TABLE `notes` (`id` int NOT NULL) ENGINE=InnoDB")
+	// Each check holds when the server returns a row, whatever its value.
+	for _, found := range []driver.Value{int64(1), nil} {
+		if err := batch(t, created(table), found); err != nil {
+			t.Fatalf("want rows of %v to pass the checks, got %v", found, err)
+		}
+	}
+	for _, definition := range []driver.Value{nil, int64(1), []byte("CREATE VIEW `notes` AS SELECT 1")} {
+		if err := batch(t, created(definition), int64(1)); err != errBatch {
+			t.Fatalf("want a definition of %.20v refused, got %v", definition, err)
+		}
+	}
+	// A definition from a statement that ended in an error is no answer.
+	if err := batch(t, created(table).CloseError(errors.New("lost connection")), int64(1)); err != errBatch {
+		t.Fatalf("want the definition of a failed statement refused, got %v", err)
 	}
 }

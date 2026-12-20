@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/worker"
 )
 
 func (s *firestore) changes(r *request) error {
@@ -104,7 +105,12 @@ func (s *firestore) prepare(r *request) error {
 	return nil
 }
 func (s *firestore) commit(r *request) (obj, error) {
-	reply, e := r.api("POST", s.base+s.docs+":commit", obj{"writes": s.writes})
+	reply, status, e := r.call("POST", s.base+s.docs+":commit", obj{"writes": s.writes})
+	if mayHaveApplied(status, e) {
+		// The commit may have been applied although Google did not confirm
+		// it: see mayHaveApplied.
+		return nil, worker.PublicError("Firestore did not confirm the commit. Check the documents before retrying.")
+	}
 	if e != nil {
 		return nil, e
 	}
@@ -190,11 +196,15 @@ func (s *firestore) indexes(r *request) (obj, error) {
 		if r.approvalID == "" {
 			return nil, denied
 		}
+		var status int
 		var e error
 		if r.op == "delete_index" {
-			_, _, e = r.send("DELETE", endpoint+"/"+str(r.args["indexId"]), nil)
+			_, status, e = r.send("DELETE", endpoint+"/"+str(r.args["indexId"]), nil)
 		} else {
-			_, _, e = r.send("POST", endpoint, s.definition)
+			_, status, e = r.send("POST", endpoint, s.definition)
+		}
+		if mayHaveApplied(status, e) {
+			return nil, cloudUnconfirmed
 		}
 		return obj{"accepted": true, "collectionGroup": s.group}, e
 	}

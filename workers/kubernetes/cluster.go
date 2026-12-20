@@ -23,6 +23,7 @@ import (
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 	yaml "sigs.k8s.io/yaml"
 )
 
@@ -31,6 +32,20 @@ type obj = map[string]any
 const denied = worker.PublicError("Kubernetes operation is outside the allowed scope.")
 const invalid = worker.PublicError("Invalid Kubernetes configuration or arguments.")
 const stale = worker.PublicError("The Kubernetes target or reviewed change has changed. Review it again.")
+
+// exchange reports a request whose outcome is unknown: the API server may have
+// applied a change it was sent.
+const exchange = worker.PublicError("Kubernetes API exchange failed. Verify the target before retrying a change.")
+
+// unreadable reports an accepted answer the worker cannot read. Only reads use GET:
+// any other request is a change, dry run included, and the server may have applied
+// it, so its outcome is unknown rather than the read's error.
+func unreadable(method string, e error) error {
+	if method != http.MethodGet {
+		return exchange
+	}
+	return e
+}
 
 func raw(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
 func hash(b []byte) string      { return fmt.Sprintf("%x", sha256.Sum256(b)) }
@@ -387,11 +402,14 @@ func (c *cluster) send(ctx context.Context, method, path string, q url.Values, b
 	}
 	res, e := c.client.RoundTrip(r)
 	if e != nil {
-		return nil, 0, worker.PublicError("Kubernetes API exchange failed. Verify the target before retrying a change.")
+		return nil, 0, exchange
 	}
 	defer res.Body.Close()
 	b, e := io.ReadAll(io.LimitReader(res.Body, (8<<20)+1))
 	if e != nil || len(b) > 8<<20 {
+		if res.StatusCode/100 == 2 {
+			return nil, res.StatusCode, unreadable(method, invalid)
+		}
 		return nil, 0, invalid
 	}
 	if res.StatusCode/100 != 2 {
@@ -404,9 +422,12 @@ func (c *cluster) call(ctx context.Context, method, path string, q url.Values, b
 	if e != nil {
 		return nil, status, e
 	}
+	if e := jsonbudget.Check(data); e != nil {
+		return nil, status, unreadable(method, e)
+	}
 	var o obj
 	if json.Unmarshal(data, &o) != nil || o == nil {
-		return nil, status, invalid
+		return nil, status, unreadable(method, invalid)
 	}
 	return o, status, nil
 }

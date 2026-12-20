@@ -227,9 +227,9 @@
     },
     "properties": {
       "buckets": {
-        "description": "The buckets agents may use; * matches any characters, such as acme-reports-*. Empty: every bucket the credentials list, on Amazon S3 only buckets of the credentials' own account.",
+        "description": "The buckets agents may use; * matches any characters, such as acme-reports-*. On Amazon S3 a bucket must belong to the credentials' own account unless its entry names another, such as partner-data@123456789012, or is one exact bucket marked @any, such as a public dataset. Writing @account for your own buckets too skips the STS call that looks up the account. Empty: every bucket the credentials list, on Amazon S3 only buckets of the credentials' own account.",
         "items": {
-          "pattern": "^[A-Za-z0-9._*-]{1,222}$",
+          "pattern": "^([A-Za-z0-9._-]{1,222}@any|[A-Za-z0-9._*-]{1,222}(@[0-9]{12})?)$",
           "type": "string"
         },
         "maxItems": 50,

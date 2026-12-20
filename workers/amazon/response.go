@@ -10,6 +10,9 @@ import (
 	"maps"
 	"slices"
 	"strings"
+
+	"github.com/gaterook/grai/workers/internal/awsauth"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 )
 
 type element struct {
@@ -214,7 +217,13 @@ func (m *model) response(op operation, a *answer) (obj, error) {
 			}
 			v = m.xmlValue(target, root, nil)
 		} else {
-			if decode(a.data, &v) != nil {
+			switch e := decode(a.data, &v); {
+			case jsonbudget.Refused(e) && a.change:
+				// As for a server error: the change may already have happened.
+				return nil, awsauth.Unknown
+			case jsonbudget.Refused(e):
+				return nil, e
+			case e != nil:
 				return nil, malformed
 			}
 			v = m.jsonShape(target, v, "", true)

@@ -18,8 +18,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/gaterook/grai/internal/approval"
+	"github.com/gaterook/grai/internal/audit"
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/mask"
+	"github.com/gaterook/grai/internal/policy"
 	"github.com/gaterook/grai/internal/secretimport"
 	"github.com/gaterook/grai/internal/store"
 	"github.com/gaterook/grai/internal/vault"
@@ -1203,6 +1205,8 @@ func TestApprovalCardShowsTheWholeAction(t *testing.T) {
 	keyed := request("aws configure set aws_access_key_id AKIAIOSFODNN7EXAMPLE")
 	if c := eng.BuildApprovalCard(ctx, keyed); c.Request.Truncated || c.Request.ShownInFull || c.CanApprove || !strings.Contains(c.Request.Text, mask.Mask) {
 		t.Fatalf("model card for a masked action: shownInFull=%v canApprove=%v text=%q", c.Request.ShownInFull, c.CanApprove, c.Request.Text)
+	} else if b, _ := json.Marshal(c); strings.Contains(string(b), "AKIAIOSFODNN7EXAMPLE") {
+		t.Fatalf("model card for a masked action shows what its text masks: %s", b)
 	}
 	if c := eng.BuildApprovalCardInFull(ctx, keyed); !c.Request.ShownInFull || !c.CanApprove || !strings.Contains(c.Request.Text, "AKIAIOSFODNN7EXAMPLE") {
 		t.Fatalf("person's card for a masked action: shownInFull=%v canApprove=%v", c.Request.ShownInFull, c.CanApprove)
@@ -1220,6 +1224,351 @@ func TestApprovalCardShowsTheWholeAction(t *testing.T) {
 	}
 	if d, err := eng.DecideApproval(ctx, DecideApprovalRequest{IDOrHandle: huge.ID, Decision: "decline", Via: "app"}); err != nil || d.Status != store.ApprovalStatusRejected {
 		t.Fatalf("declining it: %v %v", d.Status, err)
+	}
+}
+
+// K-06: a connector whose action holds data read from the backend, here the line of a file a
+// write replaces, writes a version of the action for the model. Every channel to the model
+// shows that version and can never approve; the person's card and GRAI's own log keep the
+// action. A value the connector prepared that the model's version leaves out, here the old
+// file's digest, is withheld from the action's result and errors.
+func TestModelSeesTheConnectorsVersionOfAnAction(t *testing.T) {
+	ctx := context.Background()
+	eng := newTestEngine(t)
+	const (
+		oldLine   = "server_name billing-7f2.internal.example;"
+		oldDigest = "9b74c9897bac770ffc029102a200c5de4f1a7b2c3d4e5f60718293a4b5c6d7e8"
+		path      = "/srv/app/site.conf"
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any             `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		reply := func(key string, v any) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, key: v})
+		}
+		switch req.Method {
+		case "initialize":
+			reply("result", map[string]any{"protocolVersion": "2026-07-28", "serverInfo": map[string]any{"name": "mock-mcp", "version": "1.0.0"}, "capabilities": map[string]any{"tools": map[string]any{}}})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			reply("result", map[string]any{"tools": []map[string]any{{"name": "write", "description": "Writes a file", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}}}})
+		case "tools/call":
+			if strings.Contains(string(req.Params), "refuse") {
+				reply("error", map[string]any{"code": -32000, "message": "up_write refused: " + path + " no longer has sha256 " + oldDigest})
+				return
+			}
+			reply("result", map[string]any{
+				"content":           []map[string]any{{"type": "text", "text": "up_write wrote " + path + ", replacing sha256 " + oldDigest}},
+				"structuredContent": map[string]any{"tool": "up_write", "path": path, "sha256Before": oldDigest},
+			})
+		}
+	}))
+	defer srv.Close()
+	draft, err := eng.CreateDraft(ctx, CreateDraftRequest{Name: "site-files", Type: "mcp-server", Env: "dev",
+		Config: map[string]any{"connection": map[string]any{"transport": "streamable-http", "url": srv.URL, "toolPrefix": "up_"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CommitDraft(ctx, CommitDraftRequest{DraftID: draft.ID, DirectHuman: true}); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := eng.Store().GetConnectionByName(ctx, "site-files")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep, err := eng.Store().GetEndpointBySlug(ctx, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, _, err := eng.EnsureClientGrant(ctx, "codex", "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// request asks for approval as CallTool does once the connector prepared the action.
+	request := func(callID, content, text, modelText string) ToolCallResponse {
+		t.Helper()
+		args := json.RawMessage(`{"path":"` + path + `","content":"` + content + `"}`)
+		preview := eng.approvalPreview(gpp.ActionPreview{Kind: "TEXT", Language: "diff", Text: text, ModelText: modelText, Summary: "replace " + path,
+			ModelHidden: []string{"sha256Before"},
+			Payload:     json.RawMessage(`{"tool":"up_write","path":"` + path + `","file":"site.conf","sha256Before":"` + oldDigest + `"}`)}, args, conn, "up_write")
+		resp := eng.askApproval(ctx, approval.NewRequest{
+			Kind: store.ApprovalKindToolCall, EndpointID: ep.ID, EndpointSlug: ep.Slug, ClientID: grant.ID, ClientLabel: grant.ClientName,
+			ConnectionID: conn.ID, Connection: conn.Name, ConfigVersion: conn.ConfigVersion, Env: gpp.EnvDev,
+			CallID: callID, ToolName: "up_write", ToolKey: "up_write", Arguments: args, ArgumentsMasked: args, Preview: preview, RuleID: "test.approval",
+		}, conn, policy.Decision{RuleID: "test.approval", Reason: "Writes wait for a person."})
+		if resp.Status != "pending" || resp.Approval == nil || resp.ApprovalCard == nil || resp.Inspection == nil {
+			t.Fatalf("%s: expected a pending approval, got %+v", callID, resp)
+		}
+		return resp
+	}
+
+	text := "--- " + path + "\n+++ " + path + "\n-" + oldLine + "\u202e\n+server_name app.example;\n"
+	modelText := "Replace site.conf with:\n+server_name app.example;\n# aws_access_key_id AKIAIOSFODNN7EXAMPLE\n"
+	resp := request("call-k06-write", `server_name app.example;\n`, text, modelText)
+	ap := *resp.Approval
+	for name, card := range map[string]ApprovalCardView{"the call's answer": *resp.ApprovalCard, "the model's card": eng.BuildApprovalCard(ctx, ap)} {
+		b, _ := json.Marshal(card)
+		if strings.Contains(string(b), oldLine) || strings.Contains(string(b), "AKIAIOSFODNN7EXAMPLE") || !strings.Contains(card.Request.Text, "+server_name app.example;") {
+			t.Fatalf("%s shows the action, not the model's version: %s", name, card.Request.Text)
+		}
+		if card.Request.ShownInFull || card.CanApprove || card.Request.Truncated || card.Request.HiddenChars != 0 {
+			t.Fatalf("%s: shownInFull=%v canApprove=%v truncated=%v hidden=%d", name, card.Request.ShownInFull, card.CanApprove, card.Request.Truncated, card.Request.HiddenChars)
+		}
+		// The digest binds the old line too, so the model could test guesses against it.
+		if ap.Digest == "" || card.Digest != "" || strings.Contains(string(b), ap.Digest[:12]) {
+			t.Fatalf("%s carries the digest of the whole action: %q", name, card.Digest)
+		}
+	}
+	if b, _ := json.Marshal(resp.Inspection); strings.Contains(string(b), oldLine) || len(resp.Inspection.Segments) == 0 || resp.Inspection.HiddenChars != 0 {
+		t.Fatalf("the call's answer inspects the action, not the model's version: %s", b)
+	}
+	full := eng.BuildApprovalCardInFull(ctx, ap)
+	if !strings.Contains(full.Request.Text, oldLine) || !full.Request.ShownInFull || !full.CanApprove || full.Request.HiddenChars == 0 || full.Digest != ap.Digest {
+		t.Fatalf("the person's card: shownInFull=%v canApprove=%v hidden=%d digest=%q text=%q", full.Request.ShownInFull, full.CanApprove, full.Request.HiddenChars, full.Digest, full.Request.Text)
+	}
+	stored, err := eng.Store().GetApproval(ctx, ap.ID)
+	var kept gpp.ActionPreview
+	if err != nil || json.Unmarshal(stored.ActionPreviewJSON, &kept) != nil || !strings.HasPrefix(kept.ModelText, "Replace site.conf with:") || strings.Contains(kept.ModelText, "AKIAIOSFODNN7EXAMPLE") || !strings.Contains(kept.Text, oldLine) {
+		t.Fatalf("the stored approval: model text %q, text %q, %v", kept.ModelText, kept.Text, err)
+	}
+
+	// The model's version is never the whole action, even when it repeats it, and its card
+	// is cut like any other.
+	same := "--- " + path + "\n+++ " + path + "\n+server_name app.example;\n"
+	if c := eng.BuildApprovalCard(ctx, *request("call-k06-same", "same", same, same).Approval); c.Request.ShownInFull || c.CanApprove || c.Request.Text != same {
+		t.Fatalf("a model's version equal to the action: shownInFull=%v canApprove=%v", c.Request.ShownInFull, c.CanApprove)
+	}
+	long := request("call-k06-long", "long", text, "Replace site.conf with:\n"+strings.Repeat("+server_name app.example;\n", 1200))
+	if c := *long.ApprovalCard; !c.Request.Truncated || c.CanApprove || len(c.Request.Text) > approvalCardTextBytes || strings.Contains(c.Request.Text, oldLine) {
+		t.Fatalf("a long model's version: truncated=%v canApprove=%v len=%d", c.Request.Truncated, c.CanApprove, len(c.Request.Text))
+	}
+
+	// A log row whose approval can't be read shows the model nothing of the action.
+	eng.recordToolCallDetail(ctx, toolCallDetailInput{CallID: "call-k06-orphan", ClientName: grant.ClientName, ToolName: "up_write",
+		ArgsRaw: json.RawMessage(`{"path":"/srv/app/other.conf"}`), Preview: gpp.ActionPreview{Kind: "TEXT", Language: "diff", Text: "-" + oldLine}, ApprovalID: "ap_missing"})
+	if err := eng.Store().AppendToolCall(ctx, &audit.ToolCallRow{CallID: "call-k06-orphan", Phase: "completed", EndpointSlug: ep.Slug, ToolName: "up_write", ToolKey: "up_write",
+		ConnectionName: conn.Name, Env: conn.Env, Client: grant.ID, TokenLabel: grant.ClientName, Decision: "approved", ApprovalID: "ap_missing"}); err != nil {
+		t.Fatal(err)
+	}
+	// A call that ran without an approval keeps its action for the model.
+	const direct = "touch /srv/app/direct.conf"
+	eng.recordToolCallDetail(ctx, toolCallDetailInput{CallID: "call-k06-direct", ClientName: grant.ClientName, ToolName: "up_write",
+		ArgsRaw: json.RawMessage(`{"path":"/srv/app/direct.conf"}`), Preview: gpp.ActionPreview{Kind: "TEXT", Language: "text", Text: direct}})
+	if err := eng.Store().AppendToolCall(ctx, &audit.ToolCallRow{CallID: "call-k06-direct", Phase: "completed", EndpointSlug: ep.Slug, ToolName: "up_write", ToolKey: "up_write",
+		ConnectionName: conn.Name, Env: conn.Env, Client: grant.ID, TokenLabel: grant.ClientName, Decision: "allowed"}); err != nil {
+		t.Fatal(err)
+	}
+
+	logs := func(stage string) {
+		t.Helper()
+		model, err := eng.ListActivityForClient(ctx, grant.ClientName, 100, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b, _ := json.Marshal(model); strings.Contains(string(b), oldLine) || strings.Contains(string(b), oldDigest) {
+			t.Fatalf("%s: the model's activity holds what the model may not see: %s", stage, b)
+		}
+		person, err := eng.ListActivity(ctx, 100, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kept, version := false, false
+		for _, it := range person.Items {
+			if it.Kind != "tool_call" {
+				continue
+			}
+			mine, err := eng.GetActivityDetail(ctx, "tool_call", it.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			kept = kept || strings.Contains(mine.ActionText, oldLine)
+			theirs, err := eng.GetActivityDetailForClient(ctx, grant.ClientName, "tool_call", it.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b, _ := json.Marshal(theirs); strings.Contains(string(b), oldLine) || strings.Contains(string(b), oldDigest) || len(theirs.ActionText) > maxAuditDetailFieldBytes {
+				t.Fatalf("%s: the model's detail of %s holds what the model may not see: %s", stage, it.CallID, b)
+			}
+			version = version || strings.HasPrefix(theirs.ActionText, "Replace site.conf with:")
+		}
+		if !kept || !version {
+			t.Fatalf("%s: the person's log keeps the action: %v, the model's shows its version: %v", stage, kept, version)
+		}
+	}
+	logs("pending")
+
+	done, err := eng.DecideApproval(ctx, DecideApprovalRequest{IDOrHandle: ap.ID, Decision: "approve", DigestPrefix: ap.Digest[:10], Via: "app"})
+	if err != nil || done.Status != store.ApprovalStatusCompleted {
+		t.Fatalf("approved write: status=%s error=%q err=%v", done.Status, done.ErrorText, err)
+	}
+	if result := string(done.ResultJSON); strings.Contains(result, oldDigest) || !strings.Contains(result, "up_write wrote "+path) || !strings.Contains(result, `"path":"`+path+`"`) {
+		t.Fatalf("the result withholds the wrong values: %s", result)
+	}
+	if b, _ := json.Marshal(eng.BuildApprovalCard(ctx, done)); strings.Contains(string(b), oldLine) || strings.Contains(string(b), oldDigest) {
+		t.Fatalf("the model's card of the done write: %s", b)
+	}
+	refused := request("call-k06-refuse", "refuse", text, modelText)
+	failed, err := eng.DecideApproval(ctx, DecideApprovalRequest{IDOrHandle: refused.Approval.ID, Decision: "approve", DigestPrefix: refused.Approval.Digest[:10], Via: "app"})
+	if err != nil || failed.Status != store.ApprovalStatusFailed || strings.Contains(failed.ErrorText, oldDigest) || !strings.Contains(failed.ErrorText, path) {
+		t.Fatalf("the refused write: status=%s error=%q err=%v", failed.Status, failed.ErrorText, err)
+	}
+	logs("decided")
+	person, err := eng.ListActivity(ctx, 100, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quoted := false
+	for _, it := range person.Items {
+		quoted = quoted || it.CallID == ap.ID && strings.Contains(it.SummaryReason, oldLine)
+	}
+	if !quoted {
+		t.Fatal("the person's activity no longer quotes the approved action")
+	}
+	model, err := eng.ListActivityForClient(ctx, grant.ClientName, 100, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ranDirectly := false
+	for _, it := range model.Items {
+		if it.CallID != "call-k06-direct" {
+			continue
+		}
+		det, err := eng.GetActivityDetailForClient(ctx, grant.ClientName, "tool_call", it.ID)
+		if err != nil || it.SummaryReason != direct || det.ActionText != direct {
+			t.Fatalf("the model's activity of a call without approval: summary %q, action %q, %v", it.SummaryReason, det.ActionText, err)
+		}
+		ranDirectly = true
+	}
+	if !ranDirectly {
+		t.Fatal("the model's activity lacks the call without approval")
+	}
+}
+
+// K-06: GRAI withholds from the model's results and errors the payload values a connector
+// declares hidden (ActionPreview.ModelHidden), at any depth and wherever they occur, and
+// nothing else. The previews and results are those of workers/ssh for a replace: the
+// model's version holds no digest, only the old file's digest is declared hidden, the
+// write's result names no digest, and whether a write changes the file must not show.
+func TestPreparedValuesTheModelDoesNotSeeAreWithheld(t *testing.T) {
+	eng := newTestEngine(t)
+	const (
+		path    = "/etc/app.conf"
+		oldText = "server_name billing-7f2.internal.example;\n"
+		newText = "server_name app.example;\n"
+	)
+	oldHash, newHash := hexSHA256(oldText), hexSHA256(newText)
+	result := func(out map[string]any) gpp.ToolResult {
+		b, _ := json.Marshal(out)
+		return gpp.ToolResult{StructuredContent: b, Content: []gpp.Content{gpp.TextContent(string(b))}, MaskedCount: 1}
+	}
+	withhold := func(preview gpp.ActionPreview, res gpp.ToolResult) (string, int) {
+		t.Helper()
+		got, err := eng.withholdPrepared(res, nil, preparedValues(preview))
+		if err != nil || len(got.Content) != 1 || got.Content[0].Text == nil {
+			t.Fatalf("withheld result: %+v %v", got, err)
+		}
+		if b, _ := json.Marshal(got); strings.Contains(string(b), oldHash) {
+			t.Fatalf("the withheld result shows the old file's digest: %s", b)
+		}
+		return *got.Content[0].Text + " | " + string(got.StructuredContent), got.MaskedCount
+	}
+
+	changed := sshWritePreview(path, oldText, newText)
+	if !strings.Contains(changed.ModelText, "The current file (") || strings.Contains(changed.ModelText, oldHash) || strings.Contains(changed.ModelText, newHash) || !slices.Equal(changed.ModelHidden, []string{"sha256Before"}) {
+		t.Fatalf("the model's version must be the one workers/ssh writes: %q, hidden %q", changed.ModelText, changed.ModelHidden)
+	}
+	text, masked := withhold(changed, result(sshWriteResult(path, newText)))
+	if !strings.Contains(text, `"path":"`+path+`"`) || !strings.Contains(text, `"mode":"replace"`) || !strings.Contains(text, `"bytes":25`) || strings.Contains(text, "‹masked›") || masked != 1 {
+		t.Fatalf("a changed file: %s (masked %d)", text, masked)
+	}
+	// A write that leaves the file as it was answers exactly as one that changes it, and so
+	// it does when the result repeats the old file's digest, as a server naming the file it
+	// replaced would: the digest is masked in both.
+	same := sshWritePreview(path, newText, newText)
+	if same.Text == changed.Text || same.ModelText == changed.ModelText {
+		t.Fatal("the two writes must differ for the person and in the old file's size")
+	}
+	if text2, masked2 := withhold(same, result(sshWriteResult(path, newText))); text2 != text || masked2 != masked {
+		t.Fatalf("an unchanged file answers differently:\n%s (masked %d)\n%s (masked %d)", text2, masked2, text, masked)
+	}
+	naming := func(key, digest string) gpp.ToolResult {
+		out := sshWriteResult(path, newText)
+		out[key] = digest
+		return result(out)
+	}
+	text, masked = withhold(changed, naming("replaced", oldHash))
+	text2, masked2 := withhold(same, naming("replaced", newHash))
+	if text2 != text || masked2 != masked || masked != 1+1 || !strings.Contains(text, `"replaced":"‹masked›"`) {
+		t.Fatalf("a result naming the old file's digest:\n%s (masked %d)\n%s (masked %d)", text, masked, text2, masked2)
+	}
+	// Masking matches values: under the worker's declaration a result naming the new digest
+	// would have it masked only when it equals the old one, telling the model that the file
+	// already held its text. So write() names neither digest, and a connector whose result
+	// names both declares both hidden; then both writes answer alike.
+	text, _ = withhold(changed, naming("sha256", newHash))
+	text2, _ = withhold(same, naming("sha256", newHash))
+	if text == text2 || !strings.Contains(text, newHash) {
+		t.Fatalf("under the worker's declaration the writes answered alike, so masking no longer matches values and the documented rule changes with it: %s", text)
+	}
+	bothDigests := func(preview gpp.ActionPreview, old string) (string, int) {
+		preview.ModelHidden = []string{"sha256", "sha256Before"}
+		out := sshWriteResult(path, newText)
+		out["sha256"], out["sha256Before"] = newHash, hexSHA256(old)
+		return withhold(preview, result(out))
+	}
+	text, masked = bothDigests(changed, oldText)
+	text2, masked2 = bothDigests(same, newText)
+	if text2 != text || masked2 != masked || masked != 1+2 || strings.Contains(text, newHash) {
+		t.Fatalf("a connector returning both digests it declares hidden:\n%s (masked %d)\n%s (masked %d)", text, masked, text2, masked2)
+	}
+
+	// The model's version repeating a hidden value does not unmask it, and a hidden value is
+	// masked under any key and in any text of the result.
+	guessed := changed
+	guessed.ModelText += "+# " + oldHash + "\n"
+	text, _ = withhold(guessed, result(map[string]any{"path": path, "checked": "against " + strings.ToUpper(oldHash), "previous": oldHash}))
+	if !strings.Contains(text, `"path":"`+path+`"`) {
+		t.Fatalf("a repeated hidden value: %s", text)
+	}
+
+	// Values under a hidden key are withheld at any depth; other payload values stay, even
+	// when the model's version leaves them out.
+	nested := gpp.ActionPreview{Text: "a diff", ModelHidden: []string{"before"},
+		Payload: json.RawMessage(`{"tool":"files_put","target":"/srv/data/report.csv","before":{"etag":"0x8DCB91A2F3E4D5C6","versions":["v-7f2e91","v-7f2e92"],"size":1234}}`)}
+	text, _ = withhold(nested, result(map[string]any{"target": "/srv/data/report.csv", "etag": "0x8DCB91A2F3E4D5C6", "kept": "v-7f2e91,v-7f2e92", "tool": "files_put"}))
+	if strings.Contains(text, "0x8DCB91A2F3E4D5C6") || strings.Contains(text, "v-7f2e9") || !strings.Contains(text, "/srv/data/report.csv") || !strings.Contains(text, "files_put") {
+		t.Fatalf("nested hidden values: %s", text)
+	}
+
+	if _, err := eng.withholdPrepared(gpp.ToolResult{}, errors.New("the file no longer has sha256 "+oldHash), preparedValues(changed)); err == nil || strings.Contains(err.Error(), oldHash) || !strings.Contains(err.Error(), "the file no longer has sha256") {
+		t.Fatalf("withheld error: %v", err)
+	}
+
+	// Nothing is withheld unless the connector declares it, or when the declared keys hold
+	// no string.
+	for name, preview := range map[string]gpp.ActionPreview{
+		"no declaration":       {Text: "a diff", ModelText: changed.ModelText, Payload: changed.Payload},
+		"no payload":           {Text: "a diff", ModelHidden: []string{"sha256Before"}},
+		"a payload not object": {Text: "a diff", ModelHidden: []string{"sha256Before"}, Payload: json.RawMessage(`["` + oldHash + `"]`)},
+		"a missing key":        {Text: "a diff", ModelHidden: []string{"etag"}, Payload: changed.Payload},
+		"no strings":           {Text: "a diff", ModelHidden: []string{"bytes", "sha256Before"}, Payload: json.RawMessage(`{"bytes":12,"sha256Before":null}`)},
+	} {
+		if w := preparedValues(preview); w != nil {
+			t.Fatalf("%s: values are withheld", name)
+		}
+	}
+	res := result(sshWriteResult(path, newText))
+	if got, err := eng.withholdPrepared(res, nil, nil); err != nil || got.MaskedCount != res.MaskedCount || *got.Content[0].Text != *res.Content[0].Text {
+		t.Fatalf("nothing withheld changed the result: %+v %v", got, err)
+	}
+	if s := cardInspection(ApprovalCardView{}).Segments; s == nil {
+		t.Fatal("an inspection without segments must still list them")
 	}
 }
 

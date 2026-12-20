@@ -143,6 +143,12 @@ func TestDriver(t *testing.T) {
 		target := q.Header.Get("X-Amz-Target")
 		switch {
 		case strings.HasSuffix(target, ".GetResource"):
+			switch get(args, "TypeName") {
+			case "AWS::ApiGateway::ApiKey":
+				return reply(`{"ResourceDescription":{"Identifier":"k1","Properties":"{\"APIKeyId\":\"k1\",\"Name\":\"partner\",\"Value\":\"do-not-show\"}"}}`), nil
+			case "AWS::ApiGateway::Stage":
+				return reply(`{"ResourceDescription":{"Identifier":"prod","Properties":"{\"RestApiId\":\"a1\",\"StageName\":\"prod\",\"Variables\":{\"backendHost\":\"do-not-show\",\"mode\":\"do-not-show\"}}"}}`), nil
+			}
 			return reply(`{"ResourceDescription":{"Identifier":"i-a","Properties":"{\"State\":{\"Name\":\"running\"},\"UserData\":\"do-not-show\"}"}}`), nil
 		case strings.HasSuffix(target, ".ListResources"):
 			return reply(`{"ResourceDescriptions":[{"Identifier":"i-a","Properties":"{\"State\":{\"Name\":\"running\"},\"Tags\":[{\"Key\":\"env\",\"Value\":\"stage\"}],\"Password\":\"do-not-show\"}"},{"Identifier":"i-b","Properties":"{\"Tags\":{\"env\":\"stage\"}}" }]}`), nil
@@ -176,6 +182,13 @@ func TestDriver(t *testing.T) {
 				return nil, errors.New("lost response")
 			}
 			return reply(`{"service":{"serviceName":"demo"}}`), nil
+		case q.URL.Path == "/usageplans/p1/keys":
+			if q.Method != "POST" || args["keyId"] != "k1" {
+				t.Fatal(q.URL, string(b))
+			}
+			resp := reply(`{"id":"k1","type":"API_KEY","name":"partner","value":"do-not-show"}`)
+			resp.StatusCode = 201
+			return resp, nil
 		case strings.HasSuffix(q.URL.Path, "/configuration"):
 			if q.Method != "GET" || q.URL.Query().Get("Qualifier") != "live" {
 				t.Fatal(q.URL)
@@ -221,6 +234,11 @@ func TestDriver(t *testing.T) {
 	if _, e := f.d.Execute(t.Context(), f.s, change); e != awsauth.Unknown || changes != 2 {
 		t.Fatal(e, changes)
 	}
+	// Adding a key to a usage plan stays an approved change; its answer holds the key itself.
+	key := f.approve(f.check("api_change", obj{"service": "apigateway", "operation": "CreateUsagePlanKey", "parameters": obj{"usagePlanId": "p1", "keyId": "k1", "keyType": "API_KEY"}}, obj{}, gpp.ClassificationMutation))
+	if out := f.run(key); integer(out["masked"], -1) != 1 || !strings.Contains(string(raw(out)), "partner") {
+		t.Fatal(out)
+	}
 	list := obj{"type": "AWS::EC2::Instance", "where": obj{"tags.env": "ST*"}, "limit": 1}
 	first := f.run(f.check("describe", list, obj{}, gpp.ClassificationRead))
 	if first["nextCursor"] == nil || integer(first["count"], 0) != 1 || integer(first["masked"], 0) != 1 {
@@ -237,6 +255,13 @@ func TestDriver(t *testing.T) {
 	getOne := f.run(f.check("describe", obj{"type": "AWS::EC2::Instance", "identifier": "i-a"}, obj{}, gpp.ClassificationRead))
 	if v := object(getOne["resource"]); v["complete"] != true || v["status"] != "running" || v["arn"] != "arn:aws:ec2:eu-west-1:123456789012:instance/i-a" {
 		t.Fatal(getOne)
+	}
+	// describe masks Cloud Control properties by their resource type: an API key's value and
+	// a stage's variables.
+	for typ, want := range map[string]int{"AWS::ApiGateway::ApiKey": 1, "AWS::ApiGateway::Stage": 2} {
+		if got := f.run(f.check("describe", obj{"type": typ, "identifier": "k1"}, obj{}, gpp.ClassificationRead)); integer(got["masked"], 0) != want {
+			t.Fatal(typ, got)
+		}
 	}
 	query := obj{"metrics": []obj{{"namespace": "AWS/EC2", "metric": "CPUUtilization"}}, "expressions": []obj{{"id": "e1", "expression": "AVG([m1])"}}}
 	out := f.run(f.check("metrics", query, obj{}, gpp.ClassificationRead))

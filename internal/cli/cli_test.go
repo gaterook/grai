@@ -15,7 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gaterook/grai/internal/approval"
 	"github.com/gaterook/grai/internal/daemon"
+	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/ops"
+	"github.com/gaterook/grai/internal/store"
 	"github.com/gaterook/grai/internal/version"
 )
 
@@ -129,7 +133,9 @@ func TestCLIVersionScanClientsAndDaemonLifecycle(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("second draft failed")
 	}
-	var draft2 struct{ ID string `json:"id"` }
+	var draft2 struct {
+		ID string `json:"id"`
+	}
 	_ = json.Unmarshal([]byte(out), &draft2)
 	code, out, stderr = run("RedisPipeSecret!\n", "secret", "set", "--draft", draft2.ID, "--field", "/credentials/password")
 	if code != 0 || strings.Contains(out, "RedisPipeSecret!") {
@@ -145,6 +151,87 @@ func TestCLIVersionScanClientsAndDaemonLifecycle(t *testing.T) {
 	// stop daemon cleanly
 	code, out, stderr = run("", "stop")
 	if code != 0 {
+		t.Fatalf("stop failed: code=%d err=%q", code, stderr)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("daemon shutdown err: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon did not exit after grai stop")
+	}
+}
+
+// K-06: grai approvals list prints the digest the person approves by, also for a write
+// whose connector wrote a version of it for the model.
+func TestCLIApprovalsListShowsTheDigest(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	home := shortHomeDir(t)
+
+	// The request waits in GRAI's store before the daemon starts.
+	eng, err := ops.Open(ops.Config{HomeDir: home, DisableSandbox: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, ep, err := eng.EnsureClientGrant(ctx, "codex", "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket, err := eng.Approvals().RequestOrReuse(ctx, approval.NewRequest{
+		Kind: store.ApprovalKindToolCall, EndpointID: ep.ID, EndpointSlug: ep.Slug, ClientID: grant.ID, ClientLabel: grant.ClientName,
+		Connection: "box", Env: gpp.EnvDev, CallID: "call-k06", ToolName: "ssh_write_file", ToolKey: "ssh_write_file",
+		Arguments: json.RawMessage(`{"path":"/srv/app/site.conf","content":"server_name app.example;\n"}`),
+		Preview: gpp.ActionPreview{Kind: "TEXT", Language: "diff", Summary: "replace /srv/app/site.conf",
+			Text:        "--- /srv/app/site.conf\n+++ /srv/app/site.conf\n-server_name billing-7f2.internal.example;\n+server_name app.example;\n",
+			ModelText:   "--- /srv/app/site.conf\n+++ /srv/app/site.conf\nThe current file (42 bytes) is shown to the person only.\n+server_name app.example;\n",
+			ModelHidden: []string{"sha256Before"},
+			Payload:     json.RawMessage(`{"path":"/srv/app/site.conf","sha256Before":"9b74c9897bac770ffc029102a200c5de4f1a7b2c3d4e5f60718293a4b5c6d7e8"}`)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ap := ticket.Approval
+	if err := eng.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- daemon.Run(ctx, daemon.RunConfig{
+			HomeDir:                      home,
+			DisableSandbox:               true,
+			DisableBackgroundUpdateCheck: true,
+			OnReady:                      func(daemon.Meta) { close(ready) },
+		})
+	}()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("daemon exited early: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon ready timeout")
+	}
+	run := func(args ...string) (int, string, string) {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		code := Run(ctx, &App{HomeDir: home, ExePath: filepath.Join(t.TempDir(), "grai"), Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf}, args)
+		return code, out.String(), errBuf.String()
+	}
+
+	code, out, stderr := run("approvals", "list")
+	if code != 0 || len(ap.Digest) < 12 || !strings.Contains(out, ap.ID) || !strings.Contains(out, "digest="+ap.Digest[:12]+"\n") {
+		t.Fatalf("approvals list: code=%d out=%q err=%q", code, out, stderr)
+	}
+	code, out, stderr = run("approvals", "list", "--json")
+	var cards []ops.ApprovalCardView
+	if code != 0 || json.Unmarshal([]byte(out), &cards) != nil || len(cards) != 1 || cards[0].Digest != ap.Digest || !strings.Contains(cards[0].Request.Text, "-server_name billing-7f2.internal.example;") {
+		t.Fatalf("approvals list --json: code=%d out=%q err=%q", code, out, stderr)
+	}
+
+	if code, _, stderr = run("stop"); code != 0 {
 		t.Fatalf("stop failed: code=%d err=%q", code, stderr)
 	}
 	select {

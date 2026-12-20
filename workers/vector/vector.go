@@ -18,9 +18,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 )
 
 const (
@@ -34,6 +36,11 @@ const (
 	drop     = "vector_delete_collection"
 	metadata = "vector_update_metadata"
 )
+
+// maxListed caps the collections read from one listing answer. An answer within
+// the JSON budget can still hold millions of entries, and each becomes a row.
+// Listing loops keep one row more, so that callers can say the list was cut.
+const maxListed = 10000
 
 type object = map[string]any
 type rows = []object
@@ -90,6 +97,8 @@ type call struct {
 	limit                      int
 	filter                     *condition
 	ids, records               []any
+	// note says that a read stopped before the end of the store's answer.
+	note string
 	// Per-call only. A new approval/execution must see current service state.
 	schema          object
 	writeCredential string
@@ -107,7 +116,13 @@ func at(v any, i int) any {
 	return a[i]
 }
 func raw(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
+
+// decode returns the JSON budget's refusal for a document that would decode
+// into too many values.
 func decode(data []byte) (any, error) {
+	if err := jsonbudget.Check(data); err != nil {
+		return nil, err
+	}
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.UseNumber()
 	var v any
@@ -117,6 +132,26 @@ func decode(data []byte) (any, error) {
 	return v, nil
 }
 func number(v any) bool { _, ok := v.(json.Number); return ok }
+
+// whole reads v as a count: an int the worker set itself, or an integer in a
+// store's answer, which decode reads as a json.Number. Anything else, such as
+// a fraction, a string or a list, is no count. It is never formatted to find
+// out, and a number longer than any int is not parsed, so checking a hostile
+// value costs nothing however large it is.
+func whole(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case json.Number:
+		if len(n) > len("-9223372036854775808") {
+			return 0, false
+		}
+		if i, err := strconv.Atoi(string(n)); err == nil {
+			return i, true
+		}
+	}
+	return 0, false
+}
 func integer(v any) bool {
 	if n, ok := v.(json.Number); ok {
 		_, err := n.Int64()
@@ -138,6 +173,77 @@ func stringsOf(v any) []string {
 		}
 	}
 	return out
+}
+
+// capped trims a listing to maxListed rows and reports whether it was longer.
+func capped(all rows) (rows, bool) {
+	if len(all) > maxListed {
+		return all[:maxListed], true
+	}
+	return all, false
+}
+
+// listCut says that a listing answer was cut at maxListed.
+func (c *call) listCut() string {
+	return fmt.Sprintf("%s listed more than %s; only the first %d were read.", c.name, count(maxListed, c.noun), maxListed)
+}
+
+// describeCut says that a description holds only the first maxListed of what
+// the store listed. A legitimate schema holds far fewer, but an answer within
+// the JSON budget can list millions, and each would become a row.
+func (c *call) describeCut(what string) string {
+	return fmt.Sprintf("%s listed more than %d %s; only the first %d were read.", c.name, maxListed, what, maxListed)
+}
+
+// addNote adds a sentence to the note of out.
+func addNote(out object, note string) {
+	out["note"] = strings.TrimSpace(str(out["note"]) + " " + note)
+}
+
+// want is the most records a legitimate answer to a read holds: one for each id
+// asked for, or the limit sent with the request.
+func (c *call) want() int {
+	if len(c.ids) > 0 {
+		return len(c.ids)
+	}
+	return c.limit
+}
+
+// full reports whether n records are all that a legitimate answer can hold. An
+// answer within the JSON budget can still hold millions of records, and each
+// would become a row, so a read stops at the first record past that and notes
+// that the store sent more than it was asked for.
+func (c *call) full(n int) bool {
+	if n < c.want() {
+		return false
+	}
+	noun := "record"
+	if c.tool == query {
+		noun = "match"
+	}
+	c.note = fmt.Sprintf("%s sent more than the %s asked for; only the first %d were read.", c.name, count(c.want(), noun), c.want())
+	return true
+}
+
+// firstKeys returns, in order, the n smallest keys of m whose values are
+// objects. It never holds more than n keys, so an answer with millions of
+// entries costs no more memory than one with n.
+func firstKeys(m object, n int) []string {
+	keys := make([]string, 0, n)
+	for k, v := range m {
+		if obj(v) == nil {
+			continue
+		}
+		i, _ := slices.BinarySearch(keys, k)
+		if i == n {
+			continue
+		}
+		if len(keys) == n {
+			keys = keys[:n-1]
+		}
+		keys = slices.Insert(keys, i, k)
+	}
+	return keys
 }
 func put(m object, k string, v any) {
 	if v != nil {
@@ -242,6 +348,10 @@ func (c *call) header(shown bool, name, prefix, ptr string) (http.Header, error)
 	return h, nil
 }
 
+// errUnknownOutcome reports a change whose answer does not confirm it: the
+// store may have applied it, so it must be checked before it is retried.
+var errUnknownOutcome = errors.New("The outcome of the change is unknown. Check the store before retrying.")
+
 type httpFailure struct{ status int }
 
 func (e httpFailure) Error() string {
@@ -277,7 +387,7 @@ func (c *call) send(r request, write bool) (any, error) {
 			req.Body = io.NopCloser(strings.NewReader(""))
 		}
 		maxBytes = 1 << 20
-		failure = errors.New("The outcome of the change is unknown. Check the store before retrying.")
+		failure = errUnknownOutcome
 	}
 	response, err := c.session.Do(req)
 	if err != nil {
@@ -296,6 +406,11 @@ func (c *call) send(r request, write bool) (any, error) {
 	}
 	v, err := decode(data)
 	if err != nil {
+		// A read reports the budget's refusal. A write may have been applied, so
+		// its outcome stays unknown.
+		if jsonbudget.Refused(err) && !write {
+			return nil, err
+		}
 		return nil, failure
 	}
 	return v, nil
@@ -377,6 +492,7 @@ func (c *call) run(p gpp.ExecuteParams) (object, string, error) {
 		if err != nil {
 			return nil, "", err
 		}
+		all, cut := capped(all)
 		var hidden int
 		shown := rows{}
 		for _, row := range all {
@@ -393,6 +509,9 @@ func (c *call) run(p gpp.ExecuteParams) (object, string, error) {
 		if hidden > 0 {
 			out["notListed"] = hidden
 		}
+		if cut {
+			out["note"] = c.listCut()
+		}
 		n := fit(p.Limits, out, "collections", shown)
 		return out, count(n, "collection") + " of " + c.conn.Name + ".", nil
 	case describe:
@@ -404,6 +523,9 @@ func (c *call) run(p gpp.ExecuteParams) (object, string, error) {
 			return nil, "", err
 		}
 		out := c.result()
+		if c.note != "" {
+			out["note"] = c.note
+		}
 		if p.Tool == query {
 			n := fit(p.Limits, out, "matches", recs)
 			return out, count(n, "match") + " in " + c.target + ".", nil
@@ -447,6 +569,21 @@ func fit(limits gpp.Limits, out object, key string, items rows) int {
 func (c *call) sameID(got, want any) bool {
 	if got == want {
 		return true
+	}
+	// Only a string or a number can match an id a call names, and no such id is
+	// longer than 512 characters. Normalizing or formatting a longer value would
+	// cost its whole length again for every id asked for.
+	var s string
+	switch v := got.(type) {
+	case string:
+		s = v
+	case json.Number:
+		s = string(v)
+	default:
+		return false
+	}
+	if len(s) > utf8.UTFMax*512 {
+		return false
 	}
 	if c.name == "Weaviate" {
 		return strings.EqualFold(str(got), str(want))

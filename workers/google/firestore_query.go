@@ -225,7 +225,6 @@ func (s *firestore) search(r *request) (obj, error) {
 	}
 	// Stop reading as soon as the response budget is exhausted.
 	d := json.NewDecoder(io.LimitReader(resp.Body, 32<<20))
-	d.UseNumber()
 	if tok, err := d.Token(); err != nil || tok != json.Delim('[') {
 		return nil, malformed
 	}
@@ -233,8 +232,16 @@ func (s *firestore) search(r *request) (obj, error) {
 	var last obj
 	budget := r.budget() - 512
 	for d.More() {
+		// Price each row before it is built: the stream holds up to 32 MiB.
+		var item json.RawMessage
+		if d.Decode(&item) != nil {
+			return nil, malformed
+		}
 		var row obj
-		if d.Decode(&row) != nil || row == nil || row["error"] != nil {
+		if e := decode(item, &row); e != nil {
+			return nil, e
+		}
+		if row == nil || row["error"] != nil {
 			return nil, malformed
 		}
 		if row["readTime"] != nil {

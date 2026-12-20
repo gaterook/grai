@@ -6,11 +6,13 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"net"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/gaterook/grai/internal/gpp"
+	shared "github.com/gaterook/grai/internal/worker"
 )
 
 func enterpriseClient(t *testing.T, c gpp.ConnectionConfig, grant gpp.EgressGrant, secret string) client {
@@ -53,5 +55,14 @@ func databaseFixture(t *testing.T, open *func(driver.Connector) *sql.DB) func() 
 		})
 		mock.ExpectBegin()
 		return mock
+	}
+}
+
+func TestEnterpriseRefusalsComeFromTheReadBudget(t *testing.T) {
+	// The SQL Server and Oracle drivers have no message limit of their own,
+	// so a driver error reads as too large only once the budget ran out.
+	err := errors.New("read tcp: connection reset by peer")
+	if oversized(err, shared.NewReadBudget(maxServerRead)) || oversized(nil, exceeded(t)) || !oversized(err, exceeded(t)) {
+		t.Fatal("want only an error after the read budget ran out taken as too large")
 	}
 }

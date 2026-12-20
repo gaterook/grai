@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gaterook/grai/internal/approval"
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/ops"
 	"github.com/gaterook/grai/internal/store"
@@ -403,4 +404,112 @@ func TestSessionsReadOnlyTheirOwnApprovalsAndActivity(t *testing.T) {
 	if res := discoveryRPC(t, b, "activity_detail", map[string]any{"id": id, "kind": "tool_call"}); res["isError"] != true {
 		t.Fatalf("client-b read client-a's call: %v", res)
 	}
+}
+
+// K-06: every tool that shows the model an approval or the activity shows the version of an
+// action its connector wrote for the model, never the action, which holds a line of the file
+// the write replaces, and masks that version even when it was stored as it came. The person's
+// log keeps the action.
+func TestModelToolsShowTheConnectorsVersionOfAnAction(t *testing.T) {
+	s := discoverySession(t)
+	s.supportsUI = true
+	ctx := context.Background()
+	const (
+		oldLine = "server_name billing-7f2.internal.example;"
+		version = "Replace site.conf with:\n+server_name app.example;\n"
+		key     = "AKIAIOSFODNN7EXAMPLE"
+	)
+	grant, ep, err := s.engine.EnsureClientGrant(ctx, s.clientName, s.endpointSlug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(callID string, preview gpp.ActionPreview) store.Approval {
+		t.Helper()
+		ticket, err := s.engine.Approvals().RequestOrReuse(ctx, approval.NewRequest{
+			Kind: store.ApprovalKindToolCall, EndpointID: ep.ID, EndpointSlug: ep.Slug, ClientID: grant.ID, ClientLabel: grant.ClientName,
+			Connection: "box", Env: gpp.EnvDev, CallID: callID, ToolName: "ssh_write_file", ToolKey: "ssh_write_file",
+			Arguments: json.RawMessage(`{"path":"/srv/app/site.conf","content":"server_name app.example;\n","call":"` + callID + `"}`),
+			Preview:   preview,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ticket.Approval
+	}
+	const oldDigest = "9b74c9897bac770ffc029102a200c5de4f1a7b2c3d4e5f60718293a4b5c6d7e8"
+	written := request("call-k06", gpp.ActionPreview{Kind: "TEXT", Language: "diff", Text: "-" + oldLine + "\n+server_name app.example;\n",
+		ModelText: version + "# aws_access_key_id " + key + "\n", Summary: "replace /srv/app/site.conf",
+		ModelHidden: []string{"sha256Before"}, Payload: json.RawMessage(`{"path":"/srv/app/site.conf","sha256Before":"` + oldDigest + `"}`)})
+	// A connector may hide payload values without writing a version for the model.
+	hidden := request("call-k06-hidden", gpp.ActionPreview{Kind: "TEXT", Language: "text", Text: "put /srv/data/report.csv (12 bytes)", Summary: "put report.csv",
+		ModelHidden: []string{"before"}, Payload: json.RawMessage(`{"before":{"etag":"0x8DCB91A2F3E4D5C6"}}`)})
+	handle := written.ID
+	// The digest binds the whole action, so the model could test guesses of the old line
+	// or the hidden values against it: no model tool shows it, whole or as the short form
+	// in summaries. The person's lists show it.
+	digests := []string{written.Digest[:12], hidden.Digest[:12]}
+	for _, ap := range []store.Approval{written, hidden} {
+		if c := s.engine.BuildApprovalCardForPerson(ctx, ap); c.Digest != ap.Digest {
+			t.Fatalf("the person's list card of %s has digest %q", ap.ID, c.Digest)
+		}
+	}
+	check := func(stage string) {
+		t.Helper()
+		for name, args := range map[string]map[string]any{
+			"approval_card":          {"handle": handle},
+			"approval_status":        {"handle": handle},
+			"approval_card_action":   {"handle": handle, "action": "status"},
+			"approval_card/hidden":   {"handle": hidden.ID},
+			"approval_status/hidden": {"handle": hidden.ID},
+			"list_approvals":         {},
+			"list_activity":          {},
+			"grai_console_snapshot":  {},
+		} {
+			res := discoveryRPC(t, s, strings.TrimSuffix(name, "/hidden"), args)
+			b, _ := json.Marshal(res)
+			if res["isError"] == true || strings.Contains(string(b), oldLine) || strings.Contains(string(b), key) || strings.Contains(string(b), oldDigest) || strings.Contains(string(b), "0x8DCB91A2F3E4D5C6") {
+				t.Fatalf("%s: %s shows the model the action: %s", stage, name, b)
+			}
+			for _, digest := range digests {
+				if strings.Contains(string(b), digest) {
+					t.Fatalf("%s: %s shows the model a digest: %s", stage, name, b)
+				}
+			}
+		}
+		snapshot := discoveryRPC(t, s, "grai_console_snapshot", map[string]any{})
+		if b, _ := json.Marshal(snapshot); !strings.Contains(string(b), "Replace site.conf with:") {
+			t.Fatalf("%s: the model's console lacks the model's version: %s", stage, b)
+		}
+		items, _ := discoveryRPC(t, s, "list_activity", map[string]any{})["structuredContent"].(map[string]any)["items"].([]any)
+		shown, kept := false, false
+		for _, it := range items {
+			m := it.(map[string]any)
+			if m["kind"] != "tool_call" {
+				continue
+			}
+			res := discoveryRPC(t, s, "activity_detail", map[string]any{"id": m["id"], "kind": "tool_call"})
+			b, _ := json.Marshal(res)
+			if res["isError"] == true || strings.Contains(string(b), oldLine) || strings.Contains(string(b), key) {
+				t.Fatalf("%s: activity_detail shows the model the action: %s", stage, b)
+			}
+			shown = shown || strings.Contains(string(b), "Replace site.conf with:")
+			det, err := s.engine.GetActivityDetail(ctx, "tool_call", int64(m["id"].(float64)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			kept = kept || strings.Contains(det.ActionText, oldLine)
+		}
+		if !shown || !kept {
+			t.Fatalf("%s: the model's detail shows its version: %v, the person's log keeps the action: %v", stage, shown, kept)
+		}
+	}
+	check("pending")
+	card := discoveryRPC(t, s, "approval_card", map[string]any{"handle": handle})["structuredContent"].(map[string]any)
+	if req := card["request"].(map[string]any); !strings.HasPrefix(fmt.Sprint(req["text"]), version) || req["shownInFull"] == true || card["canApprove"] == true {
+		t.Fatalf("the model's card: %v", card)
+	}
+	if res := discoveryRPC(t, s, "approval_card_action", map[string]any{"handle": handle, "action": "decline"}); res["isError"] == true {
+		t.Fatalf("decline: %v", res)
+	}
+	check("declined")
 }

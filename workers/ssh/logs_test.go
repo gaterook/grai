@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -29,9 +30,21 @@ type fixture struct {
 	session worker.Session
 	root    string
 	reads   atomic.Int32
+	// Options set these before the server starts. tap wraps each SFTP
+	// session's stream; serve, when set, serves it in place of sftp.Server;
+	// sessions refuses a session channel while that many are open on the
+	// connection, as OpenSSH's MaxSessions does; linger keeps a finished
+	// session counted until the client has closed its channel too, and this
+	// long after, as OpenSSH frees it on a later pass of its loop; delay holds
+	// each session channel this long before accepting it.
+	tap      func(io.ReadWriteCloser) io.ReadWriteCloser
+	serve    func(io.ReadWriteCloser)
+	sessions int32
+	linger   time.Duration
+	delay    time.Duration
 }
 
-func server(t *testing.T, command func(string, crypto.Channel) uint32) *fixture {
+func server(t *testing.T, command func(string, crypto.Channel) uint32, options ...func(*fixture)) *fixture {
 	t.Helper()
 	dir := t.TempDir()
 	root, e := filepath.EvalSymlinks(dir)
@@ -55,6 +68,10 @@ func server(t *testing.T, command func(string, crypto.Channel) uint32) *fixture 
 		t.Fatal(e)
 	}
 	t.Cleanup(func() { listener.Close() })
+	f := &fixture{root: root}
+	for _, option := range options {
+		option(f)
+	}
 	go func() {
 		for {
 			conn, e := listener.Accept()
@@ -69,24 +86,51 @@ func server(t *testing.T, command func(string, crypto.Channel) uint32) *fixture 
 				}
 				defer srv.Close()
 				go crypto.DiscardRequests(reqs)
+				var open atomic.Int32
 				for ch := range chans {
 					if ch.ChannelType() != "session" {
 						ch.Reject(crypto.UnknownChannelType, "no")
 						continue
 					}
+					if f.sessions > 0 && open.Load() >= f.sessions {
+						ch.Reject(crypto.Prohibited, "open failed")
+						continue
+					}
+					time.Sleep(f.delay)
 					stream, requests, e := ch.Accept()
 					if e != nil {
 						return
 					}
+					open.Add(1)
 					go func() {
-						defer stream.Close()
+						defer func() {
+							if f.linger == 0 {
+								// Free the session before the client sees the channel close.
+								open.Add(-1)
+								stream.Close()
+								return
+							}
+							stream.Close()
+							for range requests {
+							}
+							time.Sleep(f.linger)
+							open.Add(-1)
+						}()
 						for req := range requests {
 							var v struct{ Value string }
 							crypto.Unmarshal(req.Payload, &v)
 							switch {
 							case req.Type == "subsystem" && v.Value == "sftp":
 								req.Reply(true, nil)
-								fs, e := sftp.NewServer(stream)
+								var rw io.ReadWriteCloser = stream
+								if f.tap != nil {
+									rw = f.tap(stream)
+								}
+								if f.serve != nil {
+									f.serve(rw)
+									return
+								}
+								fs, e := sftp.NewServer(rw)
 								if e != nil {
 									return
 								}
@@ -107,7 +151,6 @@ func server(t *testing.T, command func(string, crypto.Channel) uint32) *fixture 
 			}()
 		}
 	}()
-	f := &fixture{root: root}
 	f.cfg = obj{"connection": obj{"host": "127.0.0.1", "username": "tester", "port": listener.Addr().(*net.TCPAddr).Port}, "credentials": obj{"method": "password"}, "hostKeys": obj{"pinned": []string{strings.TrimSpace(string(crypto.MarshalAuthorizedKey(key.PublicKey())))}}, "logs": obj{"root": root, "allowedFiles": []string{"a.log", "b.log"}}}
 	f.conn = gpp.ConnectionConfig{ID: "id", Type: "ssh-logs", Version: 1, Config: raw(f.cfg)}
 	handles := map[string]json.RawMessage{}

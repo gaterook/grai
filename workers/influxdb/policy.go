@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 	"github.com/influxdata/influxql"
 	lp "github.com/influxdata/line-protocol/v2/lineprotocol"
 	"net/url"
@@ -19,9 +20,15 @@ import (
 type obj = map[string]any
 
 func raw(x any) json.RawMessage { b, _ := json.Marshal(x); return b }
+
+// decode returns the JSON budget's refusal for a document that would decode
+// into too many values.
 func decode(b []byte, v any) error {
 	if !json.Valid(b) {
 		return invalid
+	}
+	if e := jsonbudget.Check(b); e != nil {
+		return e
 	}
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.UseNumber()

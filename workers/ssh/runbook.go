@@ -3,6 +3,7 @@ package ssh
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"regexp"
@@ -10,9 +11,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
+	crypto "golang.org/x/crypto/ssh"
 )
 
 type shell struct {
@@ -42,6 +45,88 @@ var bookName = regexp.MustCompile("^[a-z][a-z0-9-]{1,47}$")
 var boolOption = regexp.MustCompile("^[-a-zA-Z0-9_./=:]*$")
 
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
+
+// sshd hands every command line to the account's login shell, and quote()
+// makes one word only for a shell that reads single quotes as POSIX sh does.
+// probeValue holds what other shells read differently there: a backslash
+// before a quote or another backslash (fish), a quote, which quote() closes,
+// escapes and reopens (rc and PowerShell double it instead), a caret (cmd.exe)
+// and a history mark (csh). A shell that prints it back unchanged reads a
+// quoted runbook value as that value.
+const probeValue = `a\\b\'c^d!e`
+
+var posixProbe = "printf '%s\\n' " + quote(probeValue)
+
+// shellCheck is the longest the login shell check may take, within the call's
+// time. The command's own limit starts after it.
+const shellCheck = 5 * time.Second
+
+const (
+	posixOnly = worker.PublicError("This runbook passes text to the host, and the login shell of the SSH account does not read quoted text as POSIX sh does (sh, bash, dash, ksh or zsh). Not run.")
+	shellSlow = worker.PublicError("The host did not answer the login shell check in time.")
+)
+
+// answered reports whether out holds probeValue as a line of its own, so that
+// a banner or a footer around the answer does not matter, nor a CR before the
+// line end.
+func answered(out string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSuffix(line, "\r") == probeValue {
+			return true
+		}
+	}
+	return false
+}
+
+// posix asks the login shell to print probeValue before a runbook passes it
+// text. It opens a session channel of its own and closes it before the
+// command's opens, for hosts that allow one at a time (MaxSessions 1).
+func posix(ctx context.Context, x *session) error {
+	check, cancel := context.WithTimeout(ctx, shellCheck)
+	defer cancel()
+	stop := context.AfterFunc(check, func() { x.Client.Close() })
+	defer stop()
+	ch, e := x.NewSession()
+	if e != nil {
+		if check.Err() != nil {
+			return shellSlow
+		}
+		return refused
+	}
+	defer ch.Close()
+	out := capture{limit: 64 << 10}
+	ch.Stdout = &out
+	_ = ch.Run(posixProbe)
+	stop()
+	switch {
+	case check.Err() != nil:
+		// The time ran out, and the connection may be closing.
+		return shellSlow
+	case answered(out.String()):
+		return nil
+	}
+	return posixOnly
+}
+
+// reopen opens the command's session channel after the check. A host that
+// allows one session at a time may still count the check's channel just after
+// both sides closed it: OpenSSH frees it on a later pass of its loop. So a
+// refused channel is asked for again for about a second.
+func reopen(ctx context.Context, x *session) (*crypto.Session, error) {
+	for wait := 5 * time.Millisecond; ; wait *= 2 {
+		ch, e := x.NewSession()
+		var refusal *crypto.OpenChannelError
+		if !errors.As(e, &refusal) || wait > time.Second {
+			return ch, e
+		}
+		select {
+		case <-ctx.Done():
+			return nil, e
+		case <-time.After(wait):
+		}
+	}
+}
+
 func (b book) render(values obj) (string, obj, error) {
 	args := obj{}
 	words := map[string]string{}

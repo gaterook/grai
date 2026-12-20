@@ -60,18 +60,26 @@ func (q query) probe(ctx context.Context, db *sql.DB, discover bool, result *gpp
 			return err
 		}
 		defer rows.Close()
-		names := []string{}
+		names, complete := []string{}, true
 		for rows.Next() {
-			var name string
-			if err := rows.Scan(&name); err != nil {
+			var value any
+			if err := rows.Scan(&value); err != nil {
 				return err
+			}
+			// A server may ignore TOP. No connection can select a longer
+			// name, or one that is not text, so leave it out like the names
+			// past the limit.
+			name, ok := asText(value)
+			if !ok || len(names) == maxDatabases || len(name) > maxName {
+				complete = false
+				continue
 			}
 			names = append(names, name)
 		}
 		if rows.Err() != nil {
 			return rows.Err()
 		}
-		result.Details = encode(object{"databases": names[:min(len(names), 1000)], "discoveryComplete": len(names) <= 1000})
+		result.Details = encode(object{"databases": names, "discoveryComplete": complete})
 	}
 	return nil
 }
@@ -93,7 +101,7 @@ func (w *worker) runNative(ctx context.Context, p gpp.ExecuteParams, q query, co
 		return empty, err
 	}
 	var schema string
-	if err := tx.QueryRowContext(ctx, "SELECT SCHEMA_NAME()").Scan(&schema); err != nil || q.cfg.Advanced.DefaultSchema != "" && q.cfg.Advanced.DefaultSchema != schema {
+	if err := scanShort(tx.QueryRowContext(ctx, "SELECT SCHEMA_NAME()"), &schema); err != nil || q.cfg.Advanced.DefaultSchema != "" && q.cfg.Advanced.DefaultSchema != schema {
 		return empty, errConfig
 	}
 	switch q.tool {
@@ -138,7 +146,8 @@ func (q query) sqlServerBatch(ctx context.Context, tx *sql.Tx) error {
 		if rows.Close() != nil {
 			return errBatch
 		}
-		var value int
+		// The check holds when the server returns a row.
+		var value any
 		if tx.QueryRowContext(ctx, `SELECT 1 FROM sys.tables t JOIN sys.schemas s ON t.schema_id=s.schema_id WHERE s.name=@p1 AND t.name=@p2 AND t.is_external=0 AND HAS_PERMS_BY_NAME(@p3,'OBJECT','VIEW DEFINITION')=1 AND OBJECTPROPERTYEX(t.object_id,'TableHasForeignRef')=0 AND NOT EXISTS(SELECT 1 FROM sys.triggers tr WHERE tr.parent_id=t.object_id AND tr.is_disabled=0)`, ref.schema, ref.name, table).Scan(&value) != nil {
 			return errBatch
 		}
@@ -167,11 +176,26 @@ func (q query) sqlServerExplain(ctx context.Context, tx *sql.Tx) (gpp.ToolResult
 		if err != nil {
 			return empty, err
 		}
+		// SQL Server names the plan's column "Microsoft SQL Server 2005 XML
+		// Showplan". Decide once for the result set, without copying the
+		// name the server sent, whether its rows hold the plan.
+		showplan := len(cols) == 1 && containsFold(cols[0], "showplan")
 		for rows.Next() {
-			if len(cols) == 1 && strings.Contains(strings.ToLower(cols[0]), "showplan") {
-				if err := rows.Scan(&xmlText); err != nil {
-					return empty, err
-				}
+			// rows.Next has read the whole row. With STATISTICS XML the
+			// statement's own rows come before the plan, and only the plan
+			// is kept, so the read budget bounds each row, as in run.
+			q.budget.Renew()
+			if !showplan {
+				continue
+			}
+			var plan any
+			if err := rows.Scan(&plan); err != nil {
+				return empty, err
+			}
+			// Only text is a plan. With STATISTICS XML the statement's own
+			// rows come first, and they may hold anything.
+			if text, ok := asText(plan); ok {
+				xmlText = text
 			}
 		}
 		if err := rows.Err(); err != nil {
@@ -181,12 +205,15 @@ func (q query) sqlServerExplain(ctx context.Context, tx *sql.Tx) (gpp.ToolResult
 			break
 		}
 	}
-	if xmlText == "" {
+	// The plan text is part of the result, which structured caps at this
+	// size. Refuse a larger plan before splitting or parsing it.
+	if xmlText == "" || len(xmlText) > gpp.MaxFrameBytes/2 {
 		return empty, errObject
 	}
 	e := explainResult{command: "SET " + option + " ON", format: "xml", analyze: q.args.Analyze, lines: strings.Split(xmlText, "\n"), summary: object{}}
 	decoder := xml.NewDecoder(strings.NewReader(xmlText))
 	var stack []object
+tokens:
 	for {
 		token, err := decoder.Token()
 		if err != nil {
@@ -203,6 +230,11 @@ func (q query) sqlServerExplain(ctx context.Context, tx *sql.Tx) (gpp.ToolResult
 			}
 			switch node.Name.Local {
 			case "RelOp":
+				// Keep at most 1000 operators, as for the other plans.
+				if len(e.operators) >= 1000 {
+					e.cut = true
+					break tokens
+				}
 				op := object{"depth": len(stack), "operator": attrs["PhysicalOp"], "estimatedRows": attrs["EstimateRows"], "estimatedCost": attrs["EstimatedTotalSubtreeCost"]}
 				if len(stack) == 0 {
 					e.summary["estimatedRows"] = op["estimatedRows"]
@@ -235,6 +267,17 @@ func (q query) sqlServerExplain(ctx context.Context, tx *sql.Tx) (gpp.ToolResult
 		}
 	}
 	return e.result()
+}
+
+// containsFold reports whether s holds word in any letter case, without
+// copying s.
+func containsFold(s, word string) bool {
+	for i := 0; i+len(word) <= len(s); i++ {
+		if strings.EqualFold(s[i:i+len(word)], word) {
+			return true
+		}
+	}
+	return false
 }
 
 func unavailableStats(err error) bool {

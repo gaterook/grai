@@ -1,6 +1,7 @@
 package azure
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -117,7 +118,10 @@ func unquote(s string) string {
 	}
 	return s
 }
-func (m *locked) show(maxBytes int) obj {
+
+// show returns the message as a read shows it, masked, and how many values
+// it masked.
+func (m *locked) show(ctx context.Context, maxBytes int) (obj, int) {
 	props := obj{}
 	for k, v := range m.properties {
 		props[k] = unquote(v)
@@ -128,7 +132,8 @@ func (m *locked) show(maxBytes int) obj {
 	if !bin {
 		text = whole(body, maxBytes)
 	}
-	row := obj{"sequenceNumber": m.sequence, "properties": props, "size": len(body), "text": text, "binary": bin, "truncated": bin || len(text) != len(body) || m.reply.cut}
+	cut := len(text) != len(body) || m.reply.cut
+	row := obj{"sequenceNumber": m.sequence, "properties": props, "size": len(body), "binary": bin, "truncated": bin || cut}
 	for key, label := range map[string]string{"MessageId": "messageId", "EnqueuedTimeUtc": "enqueuedTime", "DeliveryCount": "deliveryCount", "DeadLetterSource": "deadLetterSource", "Label": "label", "CorrelationId": "correlationId"} {
 		if v := m.broker[key]; v != nil {
 			row[label] = v
@@ -139,7 +144,12 @@ func (m *locked) show(maxBytes int) obj {
 			row[label] = unquote(v)
 		}
 	}
-	return row
+	n := redact(ctx, row, "")
+	// A text cut short may end inside a secret value, which then runs to the
+	// cut.
+	var k int
+	row["text"], k = maskText(ctx, text, cut)
+	return row, n + k
 }
 func (a *action) resubmit(base string, m *locked) (bool, string) {
 	if m.reply.cut {
@@ -208,7 +218,7 @@ func (a *action) runBus() (gpp.ToolResult, error) {
 			wanted = append(wanted, n)
 		}
 	}
-	scanned := 0
+	scanned, masked := 0, 0
 	done := []int64{}
 	failed := []obj{}
 	messages := []any{}
@@ -222,7 +232,12 @@ func (a *action) runBus() (gpp.ToolResult, error) {
 		}
 		scanned++
 		if !a.mutable {
-			messages = append(messages, m.show(number(a.args["maxBytes"], 4096)))
+			// Each message is masked while its lock is held: releasing the
+			// locks may outlast the call, and masking that the end of the
+			// call cut short would cost the read its answer (see execute).
+			row, n := m.show(a.ctx, number(a.args["maxBytes"], 4096))
+			messages = append(messages, row)
+			masked += n
 		}
 		if pos := slices.Index(wanted, m.sequence); a.mutable && pos >= 0 {
 			wanted = slices.Delete(wanted, pos, pos+1)
@@ -246,7 +261,7 @@ func (a *action) runBus() (gpp.ToolResult, error) {
 		out["resubmitted"], out["failed"], out["notFound"], out["scanned"] = done, failed, wanted, scanned
 	} else {
 		notes = append(notes, "Messages were locked and released. Their delivery counts increased by one.")
-		out["masked"] = redact(messages, "")
+		out["masked"] = masked
 		for len(messages) > 0 && len(raw(messages)) > a.budget()-1024 {
 			messages = messages[:len(messages)-1]
 		}

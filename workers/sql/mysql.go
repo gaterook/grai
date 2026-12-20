@@ -5,12 +5,32 @@ package main
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 	"regexp"
 	"slices"
 	"strings"
 )
+
+// disabled reports whether a boolean setting is off. driver.Bool quotes text
+// it cannot read into its error, and no text longer than "false" is a
+// boolean, so such text is refused first.
+func disabled(value any) bool {
+	switch v := value.(type) {
+	case string:
+		if len(v) > 5 {
+			return false
+		}
+	case []byte:
+		if len(v) > 5 {
+			return false
+		}
+	}
+	on, err := driver.Bool.ConvertValue(value)
+	return err == nil && on == false
+}
 
 // Check transactional storage under held metadata locks, including permission
 // to see every trigger. A hidden trigger must never look like no triggers.
@@ -19,8 +39,8 @@ func (q query) mysqlBatch(ctx context.Context, tx *sql.Tx, maria bool) error {
 		return errBatch
 	}
 	if !maria {
-		var partial bool
-		if err := tx.QueryRowContext(ctx, "SELECT @@GLOBAL.partial_revokes").Scan(&partial); err != nil || partial {
+		var partial any
+		if err := tx.QueryRowContext(ctx, "SELECT @@GLOBAL.partial_revokes").Scan(&partial); err != nil || !disabled(partial) {
 			return errBatch
 		}
 	}
@@ -43,14 +63,16 @@ func (q query) mysqlBatch(ctx context.Context, tx *sql.Tx, maria bool) error {
 		if rows.Close() != nil {
 			return errBatch
 		}
-		var name, def string
-		if tx.QueryRowContext(ctx, "SHOW CREATE TABLE "+table).Scan(&name, &def) != nil || !strings.HasPrefix(def, "CREATE TABLE ") {
+		var created [2]any // table name, statement
+		err = tx.QueryRowContext(ctx, "SHOW CREATE TABLE "+table).Scan(&created[0], &created[1])
+		if def, _ := asText(created[1]); err != nil || !strings.HasPrefix(def, "CREATE TABLE ") {
 			return errBatch
 		}
 		const account = `CONCAT(QUOTE(LEFT(CURRENT_USER(),CHAR_LENGTH(CURRENT_USER())-CHAR_LENGTH(SUBSTRING_INDEX(CURRENT_USER(),'@',-1))-1)),'@',QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',-1)))`
 		const visible = `SELECT 1 FROM information_schema.USER_PRIVILEGES WHERE BINARY GRANTEE=BINARY ` + account + ` AND PRIVILEGE_TYPE='TRIGGER' UNION ALL SELECT 1 FROM information_schema.SCHEMA_PRIVILEGES WHERE BINARY GRANTEE=BINARY ` + account + ` AND PRIVILEGE_TYPE='TRIGGER' AND BINARY TABLE_SCHEMA=BINARY ? UNION ALL SELECT 1 FROM information_schema.TABLE_PRIVILEGES WHERE BINARY GRANTEE=BINARY ` + account + ` AND PRIVILEGE_TYPE='TRIGGER' AND BINARY TABLE_SCHEMA=BINARY ? AND BINARY TABLE_NAME=BINARY ?`
 		const safe = `SELECT 1 FROM information_schema.TABLES t WHERE BINARY t.TABLE_SCHEMA=BINARY ? AND BINARY t.TABLE_NAME=BINARY ? AND t.TABLE_TYPE='BASE TABLE' AND t.ENGINE='InnoDB' AND NOT EXISTS(SELECT 1 FROM information_schema.TRIGGERS g WHERE g.EVENT_OBJECT_SCHEMA=t.TABLE_SCHEMA AND g.EVENT_OBJECT_TABLE=t.TABLE_NAME)`
-		var one int
+		// Each check holds when the server returns a row.
+		var one any
 		if tx.QueryRowContext(ctx, visible, key.schema, key.schema, key.name).Scan(&one) != nil || tx.QueryRowContext(ctx, safe, key.schema, key.name).Scan(&one) != nil {
 			return errBatch
 		}
@@ -74,12 +96,22 @@ func (q query) mysqlExplain(ctx context.Context, tx *sql.Tx, maria bool) (gpp.To
 	if err := tx.QueryRowContext(ctx, e.command+" "+q.statement, q.values...).Scan(&data); err != nil {
 		return gpp.ToolResult{}, err
 	}
+	// The plan text is part of the result, which structured caps at this
+	// size. Refuse a larger plan before splitting or decoding it.
+	if len(data) > gpp.MaxFrameBytes/2 {
+		return gpp.ToolResult{}, errObject
+	}
 	e.lines = strings.Split(string(data), "\n")
 	if e.format == "text" {
 		for _, line := range e.lines {
 			text := strings.TrimSpace(line)
 			if text == "" {
 				continue
+			}
+			// Keep at most 1000 operators, as for a JSON plan below.
+			if len(e.operators) >= 1000 {
+				e.cut = true
+				break
 			}
 			op := object{"depth": (len(line) - len(strings.TrimLeft(line, " "))) / 4, "operator": strings.TrimPrefix(text, "-> ")}
 			if m := mysqlTreeOp.FindStringSubmatch(text); m != nil {
@@ -94,6 +126,9 @@ func (q query) mysqlExplain(ctx context.Context, tx *sql.Tx, maria bool) (gpp.To
 			e.operators = append(e.operators, op)
 		}
 	} else {
+		if err := jsonbudget.Check(data); err != nil {
+			return gpp.ToolResult{}, err
+		}
 		var raw object
 		if json.Unmarshal(data, &raw) != nil {
 			return gpp.ToolResult{}, errObject

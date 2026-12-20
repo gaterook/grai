@@ -38,13 +38,19 @@ func (p plan) discoverLoki(ctx context.Context, c client, l gpp.Limits) (gpp.Too
 	}
 	var items []obj
 	for _, v := range array(m["data"]) {
-		if _, ok := v.(string); !ok {
+		name, ok := v.(string)
+		if !ok || !p.matches(name) {
 			continue
 		}
+		// One row past the limit lets discoveryResult report the cut. An answer
+		// within the JSON budget can hold millions of names, and each row is a map.
+		if len(items) > p.limit {
+			break
+		}
 		if p.values() {
-			items = append(items, obj{"value": v})
+			items = append(items, obj{"value": name})
 		} else {
-			items = append(items, obj{"name": v, "kind": "label"})
+			items = append(items, obj{"name": name, "kind": "label"})
 		}
 	}
 	p.notes = append(p.notes, note)
@@ -74,6 +80,11 @@ func maskValue(ctx context.Context, s worker.Session, field, value string) (stri
 		return text, nil
 	}
 	return "‹masked›", nil
+}
+
+// matches reports whether a discovered name passes the match filter.
+func (p plan) matches(name string) bool {
+	return p.match == "" || strings.Contains(strings.ToLower(name), strings.ToLower(p.match))
 }
 func (p plan) discoveryResult(ctx context.Context, c client, l gpp.Limits, items []obj, window, more bool, requests int) (gpp.ToolResult, error) {
 	m := obj{"backend": p.service, "supported": true, "stats": obj{"requests": requests}}
@@ -108,7 +119,7 @@ func (p plan) discoveryResult(ctx context.Context, c client, l gpp.Limits, items
 	var lines []string
 	for _, r := range items {
 		name := str(r[label])
-		if p.match != "" && !strings.Contains(strings.ToLower(name), strings.ToLower(p.match)) {
+		if !p.matches(name) {
 			continue
 		}
 		if len(rows) >= p.limit {

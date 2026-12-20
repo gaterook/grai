@@ -66,7 +66,7 @@ func (w *worker) runNative(ctx context.Context, p gpp.ExecuteParams, q query, co
 		return empty, err
 	}
 	var username string
-	if err := tx.QueryRowContext(ctx, "SELECT SYS_CONTEXT('USERENV','SESSION_USER') FROM DUAL").Scan(&username); err != nil {
+	if err := scanShort(tx.QueryRowContext(ctx, "SELECT SYS_CONTEXT('USERENV','SESSION_USER') FROM DUAL"), &username); err != nil {
 		return empty, err
 	}
 	if username == "SYS" {
@@ -109,28 +109,54 @@ func (q query) oracleExplain(ctx context.Context, tx *sql.Tx) (gpp.ToolResult, e
 		return empty, err
 	}
 	e := explainResult{command: "EXPLAIN PLAN INTO SYS.PLAN_TABLE$", format: "text", summary: object{}, operators: []object{}}
+	// The result keeps the operators' text and the plan's lines, and
+	// structured caps its JSON at gpp.MaxFrameBytes/2. Count them as JSON
+	// as they arrive, where a control byte takes six bytes, and refuse a plan
+	// over that size before encoding it.
+	size := 0
 	err := scan(ctx, tx, `SELECT DEPTH,OPERATION,OPTIONS,OBJECT_NAME,CARDINALITY,COST FROM SYS.PLAN_TABLE$ WHERE STATEMENT_ID=:1 ORDER BY ID`, func(rs *sql.Rows) error {
-		var depth sql.NullInt64
-		var operation, option, name sql.NullString
-		var cardinality, cost sql.NullFloat64
-		if err := rs.Scan(&depth, &operation, &option, &name, &cardinality, &cost); err != nil {
+		var row [6]any // depth, operation, options, object name, cardinality, cost
+		if err := rs.Scan(&row[0], &row[1], &row[2], &row[3], &row[4], &row[5]); err != nil {
 			return err
 		}
-		op := object{"depth": depth.Int64, "operator": strings.TrimSpace(operation.String + " " + option.String)}
-		if cardinality.Valid {
-			op["estimatedRows"] = cardinality.Float64
+		// PLAN_TABLE holds at most 255 bytes in each of these columns.
+		if max(textSize(row[1]), textSize(row[2]), textSize(row[3])) > maxIdentity {
+			return errAnswer
 		}
-		if cost.Valid {
-			op["estimatedCost"] = cost.Float64
+		depth, okDepth := optional(row[0], asCount)
+		operation, okOperation := optional(row[1], asText)
+		option, okOption := optional(row[2], asText)
+		name, okName := optional(row[3], asText)
+		cardinality, okCardinality := optional(row[4], asNumber)
+		cost, okCost := optional(row[5], asNumber)
+		if !okDepth || !okOperation || !okOption || !okName || !okCardinality || !okCost {
+			return errAnswer
 		}
-		if name.Valid {
-			if operation.String == "INDEX" {
-				op["index"] = name.String
+		// Keep at most 1000 operators, as for the other plans.
+		if len(e.operators) >= 1000 {
+			e.cut = true
+			return nil
+		}
+		action, how := deref(operation), deref(option)
+		operator := strings.TrimSpace(action + " " + how)
+		if size += escapedLength(operator) + escapedLength(deref(name)); size > gpp.MaxFrameBytes/2 {
+			return errObject
+		}
+		op := object{"depth": deref(depth), "operator": operator}
+		if cardinality != nil {
+			op["estimatedRows"] = *cardinality
+		}
+		if cost != nil {
+			op["estimatedCost"] = *cost
+		}
+		if name != nil {
+			if action == "INDEX" {
+				op["index"] = *name
 			} else {
-				op["object"] = name.String
+				op["object"] = *name
 			}
 		}
-		if operation.String == "TABLE ACCESS" && option.String == "FULL" {
+		if action == "TABLE ACCESS" && how == "FULL" {
 			op["fullScan"] = true
 		}
 		if len(e.operators) == 0 {
@@ -144,11 +170,20 @@ func (q query) oracleExplain(ctx context.Context, tx *sql.Tx) (gpp.ToolResult, e
 		return empty, err
 	}
 	err = scan(ctx, tx, `SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY('SYS.PLAN_TABLE$',:1,'TYPICAL'))`, func(rs *sql.Rows) error {
-		var line sql.NullString
-		if err := rs.Scan(&line); err != nil {
+		var value any
+		if err := rs.Scan(&value); err != nil {
 			return err
 		}
-		e.lines = append(e.lines, line.String)
+		// NULL is an empty line.
+		line, ok := optional(value, asText)
+		if !ok {
+			return errAnswer
+		}
+		// Each line also takes two quotes and a comma.
+		if size += escapedLength(deref(line)) + 3; size > gpp.MaxFrameBytes/2 {
+			return errObject
+		}
+		e.lines = append(e.lines, deref(line))
 		return nil
 	}, id)
 	if err != nil {

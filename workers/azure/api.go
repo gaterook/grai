@@ -74,7 +74,7 @@ type action struct {
 	tool, method, op, sub, owner, location, entity, service string
 	path                                                    resource
 	args, facts                                             obj
-	mutable, data                                           bool
+	mutable, data, secretPath                               bool
 	limit                                                   int
 	query                                                   url.Values
 	monitor                                                 window
@@ -286,14 +286,30 @@ func execute(ctx context.Context, w worker.Session, p gpp.ExecuteParams) (gpp.To
 	if a.mutable && (approved == nil || approved["connectionId"] != p.Connection.ID || fmt.Sprint(approved["version"]) != fmt.Sprint(p.Connection.Version) || a.data && p.ApprovalID == "") {
 		return empty, errApproval
 	}
-	a.ctx, a.w = ctx, w
-	switch a.tool {
-	case "logs_search", "logs_tail":
+	a.ctx, a.w = watchMasking(ctx), w
+	if a.tool == "logs_search" || a.tool == "logs_tail" {
 		p.Connection = a.logs()
 		p.Tool = logName(a.tool)
 		p.Policy = a.logView(p.Policy)
 		p.Limits = *p.Policy.Limits
 		return logDriver.Execute(ctx, w, p)
+	}
+	res, e := a.run(approved)
+	if e == nil && !a.mutable && maskingStopped(a.ctx) {
+		// Masking stops when the call ends and masks what it has not read,
+		// so such a read reports the end of the call, not an answer with
+		// parts hidden. A read masked in full keeps its answer, however
+		// late it is. A change was sent: its answer shows its outcome, and
+		// an error would invite sending it again, so it stays, with a note
+		// (see callARM).
+		return empty, ctx.Err()
+	}
+	return res, e
+}
+
+// run runs an Azure tool other than the log tools.
+func (a *action) run(approved obj) (gpp.ToolResult, error) {
+	switch a.tool {
 	case "azure_describe":
 		return a.graph()
 	case "azure_api_read", "azure_api_change":

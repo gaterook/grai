@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+
+	"github.com/gaterook/grai/internal/worker"
 )
 
 var (
@@ -199,9 +201,20 @@ func discovery(r *request, endpoint string) (obj, error) {
 	if resp.StatusCode != 200 {
 		return nil, failed
 	}
-	data, e := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	const limit = 16 << 20
+	data, e := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if e != nil {
+		return nil, malformed
+	}
+	// A cut document would only fail to parse: say why instead.
+	if len(data) > limit {
+		return nil, worker.PublicError("The Google API discovery document is larger than 16 MiB and cannot be read.")
+	}
 	var doc obj
-	if e != nil || decode(data, &doc) != nil || doc == nil {
+	if e := decode(data, &doc); e != nil {
+		return nil, e
+	}
+	if doc == nil {
 		return nil, malformed
 	}
 	return doc, nil
@@ -403,6 +416,12 @@ func (c *cloud) resolveMethod(r *request) (obj, error) {
 	}
 	return pinned, nil
 }
+
+// cloudUnconfirmed reports an approved change whose request ended as
+// mayHaveApplied says: Google may have applied it, so it must be checked
+// before it is retried.
+const cloudUnconfirmed = worker.PublicError("Google did not confirm this change. Check it before retrying.")
+
 func (c *cloud) callMethod(r *request) (obj, error) {
 	m := &c.api
 	pin, e := c.resolveMethod(r)
@@ -416,8 +435,18 @@ func (c *cloud) callMethod(r *request) (obj, error) {
 		return nil, e
 	}
 	verb, endpoint := str(pin["method"]), str(pin["url"])
-	data, e := r.api(verb, endpoint, pin["body"])
+	data, status, e := r.call(verb, endpoint, pin["body"])
 	if e != nil {
+		// An approved change may have been applied although Google answered it
+		// with an error status such as 503 or 499, with an answer that cannot
+		// be read (cut, over the size cap or the JSON budget, or not valid
+		// JSON), or not at all after its request was written. Any other error
+		// status, such as 403 or 501, whatever its body holds, remains a
+		// rejection, and a request that failed before it was written remains a
+		// failure. mayHaveApplied tells them apart.
+		if r.write && mayHaveApplied(status, e) {
+			return nil, cloudUnconfirmed
+		}
 		return nil, e
 	}
 	hidden := 0

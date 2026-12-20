@@ -2,6 +2,7 @@ package logs
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
 
@@ -147,25 +148,38 @@ func legacy() worker.Driver {
 			if e != nil {
 				return out, e
 			}
-			data := object(decode(out.Value))
-			switch x.Connection.Type {
-			case "logs":
-				data["scope"] = "Server permissions control REST targets. Configured log index patterns and filters apply to log tools."
-				data["sources"] = texts(m["indices"])
-				if m["indices"] == nil {
-					data["sources"] = []string{"*"}
-				}
-			case "azure-monitor":
-				data["sources"] = append(texts(m["workspaces"]), texts(m["applicationInsights"])...)
-			case "gcp-logging":
-				data["sources"] = texts(m["resourceNames"])
-			case "cloudwatch":
-				data["sources"] = texts(m["logGroups"])
-			}
-			data["discovery"] = "Use logs_fields and logs_field_values for this log source."
-			data["tailWaitsUpToSeconds"] = min(8, max(0, x.Limits.ToolTimeoutMs/1000-2))
-			out.Value = raw(data)
-			return out, nil
+			return legacyDescription(out.Value, x, m)
 		},
 	}
+}
+
+// legacyDescription adds the fields of saved "logs" connections to the
+// description of their backend. Encoded again, a description can grow past the
+// JSON budget although the backend's answer was within it: it is then refused.
+func legacyDescription(value json.RawMessage, x gpp.DescribeConnectionParams, m obj) (gpp.DescribeConnectionResult, error) {
+	v, e := parse(value)
+	if e != nil {
+		return gpp.DescribeConnectionResult{}, e
+	}
+	data := object(v)
+	if data == nil {
+		return gpp.DescribeConnectionResult{}, worker.PublicError("The connection description could not be read.")
+	}
+	switch x.Connection.Type {
+	case "logs":
+		data["scope"] = "Server permissions control REST targets. Configured log index patterns and filters apply to log tools."
+		data["sources"] = texts(m["indices"])
+		if m["indices"] == nil {
+			data["sources"] = []string{"*"}
+		}
+	case "azure-monitor":
+		data["sources"] = append(texts(m["workspaces"]), texts(m["applicationInsights"])...)
+	case "gcp-logging":
+		data["sources"] = texts(m["resourceNames"])
+	case "cloudwatch":
+		data["sources"] = texts(m["logGroups"])
+	}
+	data["discovery"] = "Use logs_fields and logs_field_values for this log source."
+	data["tailWaitsUpToSeconds"] = min(8, max(0, x.Limits.ToolTimeoutMs/1000-2))
+	return gpp.DescribeConnectionResult{Value: raw(data)}, nil
 }

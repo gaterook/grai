@@ -123,7 +123,14 @@ func chromaCollections(c *call) (rows, error) {
 	}
 	var out rows
 	for _, item := range arr(v) {
-		out = append(out, chromaInfo(obj(item)))
+		d := obj(item)
+		if d == nil {
+			continue
+		}
+		if len(out) > maxListed {
+			break
+		}
+		out = append(out, chromaInfo(d))
 	}
 	return out, nil
 }
@@ -210,6 +217,13 @@ func chromaRead(c *call) (rows, string, error) {
 	}
 	var out rows
 	for i, id := range arr(data["ids"]) {
+		// Chroma ids are nonempty strings.
+		if str(id) == "" {
+			continue
+		}
+		if c.full(len(out)) {
+			break
+		}
 		m := obj(at(data["metadatas"], i))
 		if m == nil {
 			m = object{}
@@ -334,7 +348,6 @@ func chromaSuggest(c *call, out *gpp.Suggestions) error {
 		c.cfg["tenant"] = t
 		c.offerNames(out, "tenant", []string{t})
 	}
-	var dbs []string
 	names := stringsOf(obj(identity)["databases"])
 	if len(names) == 0 || slices.Contains(names, "*") {
 		list, _ := c.fetch("/api/v2/tenants/" + url.PathEscape(tenant(c)) + "/databases?limit=200")
@@ -342,10 +355,9 @@ func chromaSuggest(c *call, out *gpp.Suggestions) error {
 			names = append(names, str(obj(d)["name"]))
 		}
 	}
-	for _, s := range names {
-		if s != "" && s != "*" && !slices.Contains(dbs, s) {
-			dbs = append(dbs, s)
-		}
+	dbs, cut := distinct(names)
+	if cut {
+		out.Notes = append(out.Notes, c.databasesCut())
 	}
 	if len(dbs) > 0 {
 		c.offerNames(out, "database", dbs)

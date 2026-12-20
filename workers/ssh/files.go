@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -22,6 +23,134 @@ import (
 func digest(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
 func reviewable(s string) bool {
 	return utf8.ValidString(s) && strings.IndexFunc(s, func(v rune) bool { return control(v) && v != '\n' && v != '\t' && v != '\r' }) < 0
+}
+
+// The file tools never read or write a file whose name or folder says it
+// holds keys, credentials, tokens or password hashes, whatever the policy
+// allows: an approver who reads a path alone would not see that. The lists
+// and patterns are those of the Java connector.
+var (
+	// copySuffixes are what editors, package managers and people add to the
+	// name of a copy: a copy is what it copies.
+	copySuffixes = []string{"~", ".bak", ".old", ".orig", ".backup", ".save", ".swp", ".tmp", ".rpmsave", ".rpmnew", ".dpkg-old", ".dpkg-dist", ".dpkg-new", "-"}
+	keyFile      = regexp.MustCompile(`^(?:.*\.(pem|key|p12|pfx|p8|jks|keystore|bks|ppk|kdbx|kdb|keytab|gpg|pgp|ovpn))$`)
+	sshKey       = regexp.MustCompile(`^(?:id_(rsa|dsa|ecdsa|ed25519|xmss)(_sk)?([._-].*)?|.*[._-](rsa|dsa|ecdsa|ed25519)(_sk)?|ssh_host_.*_key)$`)
+	tokenFile    = regexp.MustCompile(`^(?:(^|.*[._-])tokens?($|[._-].*))$`)
+	privateKey   = regexp.MustCompile(`^(?:.*(private[-_.]?key|privkey).*)$`)
+	// sshPublic is what ssh_read_file may read directly in .ssh: public keys
+	// and the files that only name hosts and keys.
+	sshPublic     = regexp.MustCompile(`^(?:.*\.pub|known_hosts(\.old)?|authorized_keys2?|config)$`)
+	secretNames   = []string{".netrc", "_netrc", ".pgpass", ".my.cnf", ".mylogin.cnf", ".npmrc", ".yarnrc", ".yarnrc.yml", ".pypirc", ".dockercfg", ".boto", ".s3cfg", ".terraformrc", "terraform.rc", ".gitcookies", "rclone.conf", "wallet.dat", ".histfile", ".history", "shadow", "gshadow", "master.passwd", "spwd.db", "k3s.yaml", "rke2.yaml"}
+	secretFolders = []string{".ssh", ".gnupg", ".password-store", ".aws", ".azure", ".kube", ".docker", ".oci", ".terraform.d", "kubernetes.io~secret"}
+)
+
+// credential names what the file at target holds more often than not when its
+// name or folder says it holds keys or credentials, or returns "". A write is
+// refused anywhere in .ssh, even for a public key or authorized_keys.
+func credential(target string, write bool) string {
+	// The name is lower-cased as Java's toLowerCase(Locale.ROOT) does it, so the
+	// rules judge the same text. Go maps İ (U+0130) to a lone i, which would turn
+	// .ssh/confİg into config and allow its read; Java gives i and a combining
+	// dot. No other character lower-cases differently into ASCII.
+	lower := strings.ToLower(strings.ReplaceAll(target, "\u0130", "i\u0307"))
+	segments := strings.Split(strings.TrimPrefix(lower, "/"), "/")
+	if segments[0] == "" {
+		return ""
+	}
+	name := segments[len(segments)-1]
+	for i, folder := range segments[:len(segments)-1] {
+		switch {
+		case folder == ".ssh":
+			if write || !sshPublic.MatchString(name) || i < len(segments)-2 {
+				return "SSH keys (in .ssh)"
+			}
+		case slices.Contains(secretFolders, folder):
+			return "keys or credentials (in " + folder + ")"
+		case folder == ".config" && i+1 < len(segments)-1 && slices.Contains([]string{"gcloud", "gh", "hub", "rclone"}, segments[i+1]):
+			return "keys or credentials (in .config/" + segments[i+1] + ")"
+		case folder == "private" && i > 0 && (segments[i-1] == "ssl" || segments[i-1] == "tls"):
+			return "private keys (in " + segments[i-1] + "/private)"
+		case folder == "secrets" && i > 0 && segments[i-1] == "run":
+			return "secrets (in run/secrets)"
+		case folder == "keyrings" && i > 1 && segments[i-1] == "share":
+			return "keys (in a keyring)"
+		}
+	}
+	if strings.HasPrefix(lower, "/etc/kubernetes/") && strings.HasSuffix(name, ".conf") {
+		return "a kubeconfig"
+	}
+	n := withoutCopySuffix(name)
+	switch {
+	case strings.HasPrefix(n, ".env") || strings.HasSuffix(n, ".env"):
+		return ".env settings"
+	case sshKey.MatchString(n):
+		return "SSH keys"
+	case strings.HasSuffix(n, ".tfstate") || strings.HasSuffix(n, ".tfstate.backup"):
+		return "Terraform state"
+	case strings.HasPrefix(n, "kubeconfig") || strings.HasSuffix(n, ".kubeconfig"):
+		return "a kubeconfig"
+	case keyFile.MatchString(n) || privateKey.MatchString(n):
+		return "keys"
+	case strings.Contains(n, "credential"):
+		return "credentials"
+	case strings.Contains(n, "secret"):
+		return "secrets"
+	case strings.Contains(n, "password") || strings.Contains(n, "vault_pass") || strings.Contains(n, "vault-pass") || strings.Contains(n, "passwd") && n != "passwd":
+		return "passwords"
+	case tokenFile.MatchString(n):
+		return "a token"
+	case slices.Contains(secretNames, n):
+		if strings.Contains(n, "shadow") || strings.Contains(n, "passwd") || n == "spwd.db" {
+			return "password hashes"
+		}
+		return "credentials"
+	case strings.HasSuffix(n, "_history"):
+		return "a shell history, where typed passwords end up"
+	}
+	return ""
+}
+
+// withoutCopySuffix gives id_ed25519 of id_ed25519.bak and shadow of shadow-.
+func withoutCopySuffix(name string) string {
+	n := name
+	for again := true; again && len(n) > 1; {
+		again = false
+		for _, suffix := range copySuffixes {
+			if strings.HasSuffix(n, suffix) && len(n) > len(suffix) {
+				n = n[:len(n)-len(suffix)]
+				again = true
+			}
+		}
+	}
+	return n
+}
+
+// pseudo reports the kernel views and devices under /proc, /sys and /dev,
+// which hold no regular files to read or write.
+func pseudo(target string) bool {
+	for _, root := range []string{"/proc", "/sys", "/dev"} {
+		if target == root || strings.HasPrefix(target, root+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// named refuses a read or a write of a file named like a credential, in the
+// words of the Java connector.
+func named(target, tool string) error {
+	write := tool == writeTool
+	verb, verbs := "read", "reads"
+	if write {
+		verb, verbs = "write", "writes"
+	}
+	if held := credential(target, write); held != "" {
+		return worker.PublicError(target + " is named like a file that holds " + held + ", so " + tool + " doesn't " + verb + " it. The file tools never read or write keys, credentials, tokens, .env settings, Terraform state or password hashes.")
+	}
+	if pseudo(target) {
+		return worker.PublicError(target + " is in /proc, /sys or /dev, which hold no regular files: " + tool + " " + verbs + " text files.")
+	}
+	return nil
 }
 func before(fs *sftp.Client, target, mode string) ([]byte, os.FileInfo, error) {
 	if _, e := checkPath(fs, path.Dir(target), true); e != nil {
@@ -56,15 +185,20 @@ func (r request) prepareWrite(ctx context.Context, s worker.Session, x *session)
 	if e != nil {
 		return gpp.PreparedAction{Outcome: gpp.PreparedReject, Message: e.Error()}, nil
 	}
+	// The person sees the whole diff. The model, which asked for the write,
+	// sees only the text it sent: it may see the file only through
+	// ssh_read_file and its rules, so neither the file's lines, nor its digest,
+	// nor whether the write would change it reach the model. Identical text
+	// still goes to the person.
 	var hash any
 	if info != nil {
-		if bytes.Equal(data, []byte(r.Content)) {
-			return gpp.PreparedAction{Outcome: gpp.PreparedNoChange, Message: "The file already contains the requested text."}, nil
-		}
 		hash = digest(data)
 	}
 	r.payload["sha256Before"] = hash
 	v := r.action()
+	// The approved payload carries the file's digest for execute to check, and
+	// GRAI keeps it from the model whatever the model's arguments hold.
+	v.ModelHidden = []string{"sha256Before"}
 	v.Kind = "TEXT"
 	v.Language = "diff"
 	v.Summary = r.Mode + " " + r.Path
@@ -76,18 +210,33 @@ func (r request) prepareWrite(ctx context.Context, s worker.Session, x *session)
 	if e != nil {
 		return gpp.PreparedAction{}, e
 	}
-	v.Text = "--- " + r.Path + "\n+++ " + r.Path + "\n"
-	for _, pair := range []struct{ prefix, body string }{{"-", oldText}, {"+", newText}} {
-		if pair.body != "" {
-			v.Text += pair.prefix + strings.ReplaceAll(strings.TrimSuffix(pair.body, "\n"), "\n", "\n"+pair.prefix) + "\n"
-			if !strings.HasSuffix(pair.body, "\n") {
-				v.Text += "\\ No newline at end of file\n"
-			}
-		}
+	head := "--- " + r.Path + "\n+++ " + r.Path + "\n"
+	switch {
+	case info == nil:
+		v.Text = head + diffLines("+", newText)
+	case bytes.Equal(data, []byte(r.Content)):
+		v.Text = head + "The file already holds the requested text, so the write would not change its content.\n"
+	default:
+		v.Text = head + diffLines("-", oldText) + diffLines("+", newText)
+	}
+	if info != nil {
+		v.ModelText = head + fmt.Sprintf("The current file (%d bytes) is shown to the person only.\n", len(data)) + diffLines("+", newText)
 	}
 	v.Fields = []gpp.ActionField{{Label: "Mode", Value: r.Mode}, {Label: "New SHA-256", Value: text(r.payload["sha256"])}}
 	v.AuditFacets = map[string]string{"path": r.Path, "mode": r.Mode}
 	return gpp.PreparedAction{Outcome: gpp.PreparedApproval, Preview: &v, PreparedState: raw(obj{"path": r.Path, "mode": r.Mode, "sha256": hash})}, nil
+}
+
+// diffLines writes body as the lines of one side of a unified diff.
+func diffLines(prefix, body string) string {
+	if body == "" {
+		return ""
+	}
+	out := prefix + strings.ReplaceAll(strings.TrimSuffix(body, "\n"), "\n", "\n"+prefix) + "\n"
+	if !strings.HasSuffix(body, "\n") {
+		out += "\\ No newline at end of file\n"
+	}
+	return out
 }
 func fileInfo(info os.FileInfo) obj {
 	typ := "unknown"
@@ -180,7 +329,12 @@ func (r request) write(fs *sftp.Client, a obj) (gpp.ToolResult, error) {
 	if e != nil {
 		return empty, worker.PublicError("The remote write was not confirmed. Check the destination before retrying.")
 	}
-	out := obj{"path": r.Path, "mode": r.Mode, "bytes": n, "sha256": a["sha256"], "sha256Before": expected}
+	// No digest goes back: the person approved the diff, and both digests were
+	// checked above. The old one would tell the model what the file held. The
+	// new one the model can compute from its own text, and when GRAI masks it
+	// for equalling the old one, it would tell the model that the file already
+	// held that text.
+	out := obj{"path": r.Path, "mode": r.Mode, "bytes": n}
 	if info, e := fs.Lstat(r.Path); e == nil {
 		meta := fileInfo(info)
 		for _, k := range []string{"permissions", "owner", "group", "modified"} {
@@ -269,7 +423,7 @@ func (r request) files(ctx context.Context, s worker.Session, x *session, a obj)
 		if _, e := checkPath(fs, dir, true); e != nil {
 			return empty, e
 		}
-		files, e := fs.ReadDir(dir)
+		files, cut, e := x.list(ctx, dir)
 		if e != nil {
 			if i == 0 {
 				return empty, unreadable
@@ -306,6 +460,11 @@ func (r request) files(ctx context.Context, s worker.Session, x *session, a obj)
 				break
 			}
 			entries = append(entries, meta)
+		}
+		// A folder that sent more than listBudget is listed in part: its
+		// entries are sorted among those that came, and the listing ends.
+		if cut {
+			reason = "scan_limit"
 		}
 	}
 	out := obj{"path": r.Path, "depth": r.Depth, "pattern": nil, "entries": entries, "unreadable": skipped, "truncated": reason != "", "truncatedReason": nil}

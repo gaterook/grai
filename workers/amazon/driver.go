@@ -21,6 +21,7 @@ import (
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/worker"
 	"github.com/gaterook/grai/workers/internal/awsauth"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 )
 
 type obj = map[string]any
@@ -33,7 +34,12 @@ const (
 )
 
 func raw(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
+
+// decode returns the budget's refusal as it is and invalid for invalid JSON.
 func decode(b []byte, v any) error {
+	if e := jsonbudget.Check(b); e != nil {
+		return e
+	}
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.UseNumber()
 	if d.Decode(v) != nil || d.Decode(new(any)) != io.EOF {

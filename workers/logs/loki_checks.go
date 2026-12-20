@@ -142,6 +142,27 @@ func testLoki(ctx context.Context, s worker.Session, x gpp.TestParams) gpp.TestR
 	out.Permissions = &gpp.TestPermissions{Level: level, Read: "Reads its tenant's logs", Write: write}
 	return out
 }
+
+// maxListed caps the label names a description lists. An answer within the JSON
+// budget can hold millions of names, and a description is returned whole.
+const maxListed = 10000
+
+// lokiStrings keeps the first n strings of a Loki list and reports whether the
+// list holds more. Loki lists label names and values as strings; other values
+// are left out.
+func lokiStrings(list []any, n int) ([]string, bool) {
+	out := []string{}
+	for _, v := range list {
+		if s, ok := v.(string); ok {
+			if len(out) == n {
+				return out, true
+			}
+			out = append(out, s)
+		}
+	}
+	return out, false
+}
+
 func describeLoki(ctx context.Context, s worker.Session, x gpp.DescribeConnectionParams) (gpp.DescribeConnectionResult, error) {
 	cfg, e := settings("loki", x.Connection)
 	if e != nil {
@@ -162,9 +183,14 @@ func describeLoki(ctx context.Context, s worker.Session, x gpp.DescribeConnectio
 	out := obj{"backend": "loki", "title": "Loki", "language": "LogQL", "example": `{app="api"} |= "ERROR"`, "tailWaitsUpToSeconds": min(8, max(0, x.Limits.ToolTimeoutMs/1000-2)), "discovery": "loki_labels lists the names a query can use; loki_label_values lists the values of one."}
 	data := array(m["data"])
 	if key == "" {
-		out["labels"], out["labelsSince"] = data, "1h"
+		labels, more := lokiStrings(data, maxListed)
+		out["labels"], out["labelsSince"], out["labelsTruncated"] = labels, "1h", more
+		if more {
+			out["labelsNote"] = fmt.Sprintf("Loki reported more than %d labels in the last hour; only the first %d are listed.", maxListed, maxListed)
+		}
 	} else {
-		out["label"], out["values"], out["valuesTruncated"] = key, data[:min(100, len(data))], len(data) > 100
+		values, more := lokiStrings(data, 100)
+		out["label"], out["values"], out["valuesTruncated"] = key, values, more
 	}
 	return gpp.DescribeConnectionResult{Value: raw(out)}, nil
 }

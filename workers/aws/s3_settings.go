@@ -235,6 +235,7 @@ func (s *s3) test(r *request, health bool) (gpp.TestResult, error) {
 		}
 		out.Identity = id
 		s.owner = account
+		s.remember(account)
 		meta["account"] = account
 		out.Checks = append(out.Checks, gpp.TestCheck{Name: "identity", Detail: id, OK: true, Ms: time.Since(start).Milliseconds()})
 	} else {
@@ -294,7 +295,7 @@ func (s *s3) test(r *request, health bool) (gpp.TestResult, error) {
 	return out, nil
 }
 func (s *s3) describe(name string) obj {
-	out := obj{"storage": "Amazon S3", "region": s.region, "addressing": "virtual-hosted style", "buckets": s.buckets, "reads": "List buckets, read bucket settings, list objects or versions, inspect tags and metadata, or read bounded text and binary objects.", "changes": "Each object write, copy, tag replacement and deletion requires approval of the exact request."}
+	out := obj{"storage": "Amazon S3", "region": s.region, "addressing": "virtual-hosted style", "buckets": s.entries, "reads": "List buckets, read bucket settings, list objects or versions, inspect tags and metadata, or read bounded text and binary objects.", "changes": "Each object write, copy, tag replacement and deletion requires approval of the exact request."}
 	if s.custom {
 		out["storage"] = s.base.String()
 	}
@@ -306,6 +307,8 @@ func (s *s3) describe(name string) obj {
 		if s.custom {
 			out["buckets"] = "Every bucket the credentials may read"
 		}
+	} else if !s.custom {
+		out["bucketOwners"] = "A bucket listed as name@account must belong to that account, one listed as name@any to any account, every other bucket to the credentials' own account."
 	}
 	if name != "" {
 		out["bucket"] = "Call s3_list_objects with bucket " + name + "."

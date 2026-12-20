@@ -19,6 +19,11 @@ func (e *parseErrors) SyntaxError(antlr.Recognizer, any, int, int, string, antlr
 	e.failed = true
 }
 
+// tooLarge reports driver errors for oversized messages. The SQL Server and
+// Oracle drivers have no message limit of their own: the read budget covers
+// them.
+func tooLarge(error) bool { return false }
+
 func boundedTokens(sql string, tokens *antlr.CommonTokenStream) bool {
 	if len(sql) > 150000 || strings.ContainsRune(sql, 0) {
 		return false
@@ -69,13 +74,17 @@ func (q *query) recordTable(text string) error {
 	return nil
 }
 
-func (q query) enterpriseProbe(ctx context.Context, db *sql.DB, result *gpp.TestResult, identify, permissions string) error {
-	var canWrite int
-	if err := db.QueryRowContext(ctx, identify).Scan(&result.ServerVersion, &result.Identity); err != nil {
+func (q query) enterpriseProbe(ctx context.Context, db *sql.DB, result *gpp.TestResult, whoami, permissions string) error {
+	if err := identify(db.QueryRowContext(ctx, whoami), result); err != nil {
 		return err
 	}
-	if err := db.QueryRowContext(ctx, permissions).Scan(&canWrite); err != nil {
+	var value any
+	if err := db.QueryRowContext(ctx, permissions).Scan(&value); err != nil {
 		return err
+	}
+	canWrite, ok := asCount(value)
+	if !ok {
+		return errAnswer
 	}
 	result.Permissions = &gpp.TestPermissions{Level: "READ_ONLY", Read: "Database catalog available"}
 	if canWrite > 0 {

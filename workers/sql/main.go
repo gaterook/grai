@@ -14,6 +14,8 @@ import (
 	"sync"
 
 	"github.com/gaterook/grai/internal/gpp"
+	shared "github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 )
 
 // Release archives may limit registration to the migrated dialects.
@@ -32,6 +34,7 @@ type worker struct {
 }
 
 func main() {
+	shared.LimitMemory()
 	w := &worker{}
 	w.peer = gpp.NewPeer(os.Stdin, os.Stdout, w, gpp.PeerOptions{HostIDs: true, MaxIncoming: 16})
 	<-w.peer.Start().Closed()
@@ -196,7 +199,7 @@ func publicError(err error) string {
 	case errors.Is(err, errObject):
 		return errObject.Error()
 	default:
-		for _, safe := range []error{errStatement, errConfig, errKeyRetrieval, errPolicy, errApproval, errScope, errBatch, errRehearse} {
+		for _, safe := range []error{errStatement, errConfig, errKeyRetrieval, errPolicy, errApproval, errScope, errBatch, errRehearse, errTooLarge, errLongSetting, errTypedValue, jsonbudget.ErrTooLarge, jsonbudget.ErrTooDeep} {
 			if errors.Is(err, safe) {
 				return safe.Error()
 			}

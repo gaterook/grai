@@ -241,7 +241,7 @@ func (r *request) describe() (action, error) {
 					hiddenCount++
 					continue
 				}
-				n := redact(props)
+				n := redactResource(typ, props)
 				view := resource(typ, identifier, arn, props, only, id != "")
 				if id == "" {
 					ok, e := r.matches(view, props, where)

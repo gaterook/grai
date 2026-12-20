@@ -44,6 +44,7 @@ type fixture struct {
 	replaced, badHost                  bool
 	handles                            map[string]json.RawMessage
 	requests                           []string
+	setting                            string
 }
 
 func (f *fixture) session() worker.Session {
@@ -199,7 +200,7 @@ func (f *fixture) request(r *http.Request) *http.Response {
 		return answer(200, obj{"value": []obj{{"id": "https://our-vault.vault.azure.net/secrets/mail/abc", "value": "hidden-value", "attributes": obj{"enabled": true}}}})
 	case "store001.azconfig.io":
 		if r.Method == "GET" {
-			return answer(200, obj{"key": "theme", "value": "light", "label": nil})
+			return answer(200, obj{"key": "theme", "value": choose(f.setting, "light"), "label": nil})
 		}
 		f.creates++
 		return answer(200, nil)

@@ -141,8 +141,15 @@ func typesIndexes(c *call) (rows, error) {
 	}
 	var out rows
 	for _, v := range arr(data) {
-		row := object{"name": str(obj(v)["name"])}
-		put(row, "documents", obj(v)["num_documents"])
+		m := obj(v)
+		if m == nil {
+			continue
+		}
+		if len(out) > maxListed {
+			break
+		}
+		row := object{"name": str(m["name"])}
+		put(row, "documents", m["num_documents"])
 		out = append(out, row)
 	}
 	return out, nil
@@ -178,8 +185,16 @@ func typesDescribe(c *call) (object, error) {
 	}
 	d := c.schema
 	fields := rows{}
+	cut := false
 	for _, v := range arr(d["fields"]) {
 		f := obj(v)
+		if f == nil {
+			continue
+		}
+		if len(fields) == maxListed {
+			cut = true
+			break
+		}
 		row := object{"name": f["name"], "type": f["type"]}
 		for _, k := range []string{"facet", "sort", "optional", "index"} {
 			put(row, k, f[k])
@@ -192,6 +207,9 @@ func typesDescribe(c *call) (object, error) {
 	out := object{"name": c.target, "documents": d["num_documents"], "fields": fields, "search": "Searches the string fields (" + strings.Join(text, ", ") + ") unless searchFields names others; filters any indexed field; facets the fields with facet."}
 	if str(d["default_sorting_field"]) != "" {
 		out["defaultSortingField"] = d["default_sorting_field"]
+	}
+	if cut {
+		out["note"] = c.describeCut("fields")
 	}
 	return out, nil
 }
@@ -286,6 +304,12 @@ func typesSearch(c *call) (hits, error) {
 	page := hits{total: result["found"], facets: object{}}
 	for _, v := range arr(result["hits"]) {
 		d := obj(v)
+		if d == nil {
+			continue
+		}
+		if c.enough(len(page.items), c.limit, "hit") {
+			break
+		}
 		row := object{"document": d["document"]}
 		put(row, "id", obj(d["document"])["id"])
 		if d["vector_distance"] != nil {
@@ -296,12 +320,21 @@ func typesSearch(c *call) (hits, error) {
 		}
 		page.items = append(page.items, row)
 	}
+	// Typesense answers each facet asked for once, and a query asks for at most
+	// maxFacets.
+	read := 0
 	for _, item := range arr(result["facet_counts"]) {
-		counts := object{}
-		for _, v := range arr(obj(item)["counts"]) {
-			counts[fmt.Sprint(obj(v)["value"])] = obj(v)["count"]
+		facet := obj(item)
+		if facet == nil {
+			continue
 		}
-		page.facets[str(obj(item)["field_name"])] = counts
+		if read == maxFacets {
+			c.cut(fmt.Sprintf("Typesense listed more than %d facets; only the first %d were read.", maxFacets, maxFacets))
+			break
+		}
+		read++
+		name := str(facet["field_name"])
+		page.facets[name] = c.facetCounts(name, arr(facet["counts"]))
 	}
 	return page, nil
 }
@@ -312,7 +345,14 @@ func typesDocuments(c *call, ids []any, fields []string) (rows, []any, error) {
 	}
 	var docs rows
 	for _, v := range arr(result["hits"]) {
-		docs = append(docs, obj(obj(v)["document"]))
+		doc := obj(obj(v)["document"])
+		if doc == nil {
+			continue
+		}
+		if c.enough(len(docs), len(ids), "document") {
+			break
+		}
+		docs = append(docs, doc)
 	}
 	return docs, missingIDs(docs, ids, "id"), nil
 }

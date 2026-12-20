@@ -291,10 +291,10 @@ func (a *action) transfer(reviewed obj) (gpp.ToolResult, error) {
 			if flag["id"] != id {
 				return empty, errAPI
 			}
-			redact(flag, "")
+			redact(a.ctx, flag, "")
 			out["flag"] = flag
 		} else {
-			out["value"] = value
+			out["value"], _ = maskText(a.ctx, value, false)
 		}
 	}
 	return a.result(out, ""), nil
