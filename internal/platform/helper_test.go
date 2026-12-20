@@ -2,6 +2,7 @@ package platform
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,10 +17,18 @@ import (
 // running tests. Its value names what the child does.
 const helperEnv = "GRAI_PLATFORM_TEST_HELPER"
 
+// errTestOpener is what OpenBrowser returns in tests. No test may hand a link
+// to the real system opener: one that needs the opener's code path sets
+// openURL to systemOpenURL itself, with a fake program behind it.
+var errTestOpener = errors.New("platform tests: the system opener is disabled")
+
+func testOpener(string) error { return errTestOpener }
+
 func TestMain(m *testing.M) {
 	if mode := os.Getenv(helperEnv); mode != "" {
 		os.Exit(runHelper(mode))
 	}
+	openURL = testOpener
 	os.Exit(m.Run())
 }
 

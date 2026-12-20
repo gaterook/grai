@@ -3,26 +3,10 @@
 package platform
 
 import (
-	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 )
-
-// OpenBrowser opens an http or https URL in the default Linux browser via xdg-open.
-func OpenBrowser(rawURL string) error {
-	safeURL, err := validateBrowserURL(rawURL)
-	if err != nil {
-		return err
-	}
-	cmd := exec.Command("xdg-open", safeURL)
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("platform: xdg-open: %w", err)
-	}
-	go func() { _ = cmd.Wait() }()
-	return nil
-}
 
 func clientPathsForHome(userHome string) ClientConfigPaths {
 	codexHome, codexCfg, claudeCodeDir, claudeCodeCfg, cursorCfg := commonClientPaths(userHome)

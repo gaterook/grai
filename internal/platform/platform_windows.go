@@ -112,20 +112,6 @@ func ConfigureDetached(cmd *exec.Cmd) {
 	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS | windows.CREATE_NO_WINDOW
 }
 
-// OpenBrowser opens an http or https URL in the default Windows browser.
-func OpenBrowser(rawURL string) error {
-	safeURL, err := validateBrowserURL(rawURL)
-	if err != nil {
-		return err
-	}
-	cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", safeURL)
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("platform: open browser: %w", err)
-	}
-	go func() { _ = cmd.Wait() }()
-	return nil
-}
-
 // CheckOwnerOnly verifies on Windows that path is not a symlink or NTFS reparse point,
 // matches isDir vs regular file, and (on ACL-capable volumes) does not grant access to
 // principals other than the current user, SYSTEM, or Builtin Administrators.
