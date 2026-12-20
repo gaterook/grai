@@ -29,6 +29,20 @@ const (
 
 	// DefaultIdleTimeout is the default inactivity period before a HostManager stops an idle JVM host.
 	DefaultIdleTimeout = 5 * time.Minute
+
+	// DefaultMaxDisposable is how many disposable hosts may run at once.
+	DefaultMaxDisposable = 4
+
+	// DefaultMaxModelDisposable is how many of those calls a model started may hold.
+	DefaultMaxModelDisposable = 2
+
+	// DefaultDisposableLifetime is how long a disposable host may live before it is killed.
+	DefaultDisposableLifetime = 60 * time.Second
+
+	// outputDrainTimeout bounds how long the core waits, after a host process
+	// exited, for the end of its standard error and output. A process the host
+	// started can keep them open after the host is gone.
+	outputDrainTimeout = time.Second
 )
 
 // SandboxProfileMode chooses between strict third-party plugin confinement and
@@ -52,6 +66,10 @@ type HostSpec struct {
 	MaxHeapMB      int    // clamped to [64, 1024], default 256
 	MaxMetaspaceMB int    // clamped to [64, 512], default 128
 	MaxInFlight    int    // default 16
+	// MemoryCapMB caps the process's memory in MiB. A Go worker gets it as
+	// EnvWorkerMemoryCap and stops itself above it; a JVM host's heap is
+	// lowered to it. Zero leaves the process uncapped.
+	MemoryCapMB    int
 	SandboxMode    SandboxProfileMode
 	ReadOnlyPaths  []string
 	ReadWritePaths []string
@@ -79,6 +97,15 @@ type HostManagerConfig struct {
 	OnHostLog      func(specID string, lp LogParams)
 	OnStderrLine   func(specID, line string)
 	OnToolsChanged func(specID string)
+
+	// MaxDisposable is how many disposable hosts may run at once, default 4.
+	MaxDisposable int
+	// MaxModelDisposable is how many of those slots calls a model started may
+	// hold at once, default 2, so a model never takes every slot from the person.
+	MaxModelDisposable int
+	// DisposableLifetime is how long a disposable host may live before it is
+	// killed, whatever it is doing, default 60 s.
+	DisposableLifetime time.Duration
 }
 
 var nextHostInstance atomic.Int64
@@ -94,14 +121,119 @@ type HostProcess struct {
 	cmd       *exec.Cmd
 	peer      *JsonRpcPeer
 
+	// memoryCapMB is the cap the process runs under: a Go worker's cap, or
+	// a JVM host's heap.
+	memoryCapMB int
+	// disposable is set for a host StartDisposable started.
+	disposable bool
+	// exited closes once the process has ended and its standard error was
+	// read to the end; exit is final from then on.
+	exited  chan struct{}
+	exit    HostExit
+	killed  atomic.Bool
+	expired atomic.Bool
+
 	mu         sync.Mutex
 	active     int
 	lastUsedAt time.Time
 	stopped    bool
 }
 
+// HostExit says how a host process ended.
+type HostExit struct {
+	// Code is the exit code, or -1 when a signal ended the process.
+	Code int
+	// OutOfMemory is set when the process stopped for lack of memory: a Go
+	// worker reached its memory cap, or the Go runtime or the JVM said on
+	// standard error that it ran out of memory.
+	OutOfMemory bool
+	// MemoryCapMB is the cap the process ran under: a Go worker's cap or a
+	// JVM host's heap, zero for none.
+	MemoryCapMB int
+	// Killed is set when the core killed the process because it did not stop
+	// when asked or, for a disposable host, outlived its lifetime.
+	Killed bool
+	// Expired is set when the core killed a disposable host that outlived
+	// its lifetime.
+	Expired bool
+}
+
+// MemoryCapError fails a call whose host process stopped for lack of memory.
+// It never quotes what the process wrote.
+type MemoryCapError struct {
+	// CapMB is the cap the process ran under, zero for none.
+	CapMB int
+	// Disposable is set when the process was a disposable host, which is
+	// not started again.
+	Disposable bool
+}
+
+func (e *MemoryCapError) Error() string {
+	what := "ran out of memory"
+	if e.CapMB > 0 {
+		what = "used more than " + sizeMiB(e.CapMB) + " of memory"
+	}
+	then := "was restarted"
+	if e.Disposable {
+		then = "was stopped"
+	}
+	return "The connector " + what + " and " + then + ". The server probably sent an oversized or malformed answer."
+}
+
+// Unwrap keeps the error a closed peer for callers that check for one.
+func (e *MemoryCapError) Unwrap() error { return ErrPeerClosed }
+
+// sizeMiB writes a size given in MiB, in GiB when it is a whole number of them.
+func sizeMiB(mib int) string {
+	if mib >= 1024 && mib%1024 == 0 {
+		return strconv.Itoa(mib/1024) + " GiB"
+	}
+	return strconv.Itoa(mib) + " MiB"
+}
+
 // Peer returns the underlying JsonRpcPeer.
 func (h *HostProcess) Peer() *JsonRpcPeer { return h.peer }
+
+// Exited returns a channel that closes once the process has ended and its
+// standard error was read to the end, or nil for a host without a process.
+func (h *HostProcess) Exited() <-chan struct{} { return h.exited }
+
+// Exit reports how the process ended. ok is false while it still runs.
+func (h *HostProcess) Exit() (exit HostExit, ok bool) {
+	if h.exited == nil {
+		return HostExit{}, false
+	}
+	select {
+	case <-h.exited:
+		return h.exit, true
+	default:
+		return HostExit{}, false
+	}
+}
+
+// WaitExit waits up to d for the process to end and reports how it ended.
+// ok is false while it still runs.
+func (h *HostProcess) WaitExit(d time.Duration) (exit HostExit, ok bool) {
+	if h.exited == nil {
+		return HostExit{}, false
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-h.exited:
+		return h.exit, true
+	case <-timer.C:
+		return HostExit{}, false
+	}
+}
+
+// kill ends the process at once.
+func (h *HostProcess) kill() {
+	h.killed.Store(true)
+	if h.cmd != nil && h.cmd.Process != nil {
+		_ = h.cmd.Process.Kill()
+	}
+}
 
 // Alive reports whether the host process and its peer are still running.
 func (h *HostProcess) Alive() bool {
@@ -132,37 +264,76 @@ func (h *HostProcess) release() {
 }
 
 // Stop sends host/shutdown gracefully and kills the subprocess if it does not exit before ctx ends.
+// It returns once the process has ended, also when another Stop already asked it to.
 func (h *HostProcess) Stop(ctx context.Context) error {
 	h.mu.Lock()
-	if h.stopped {
-		h.mu.Unlock()
-		return nil
-	}
+	first := !h.stopped
 	h.stopped = true
 	h.mu.Unlock()
 
-	shutCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	_, _ = h.peer.Call(shutCtx, MethodHostShutdown, nil)
-	cancel()
-	h.peer.Close()
+	if first {
+		shutCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_, _ = h.peer.Call(shutCtx, MethodHostShutdown, nil)
+		cancel()
+		h.peer.Close()
+	}
 
-	if h.cmd == nil || h.cmd.Process == nil {
+	if h.exited == nil {
 		return nil
 	}
-	done := make(chan error, 1)
-	go func() { done <- h.cmd.Wait() }()
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
 	select {
-	case <-done:
+	case <-h.exited:
 		return nil
 	case <-ctx.Done():
-		_ = h.cmd.Process.Kill()
-		<-done
+		h.kill()
+		<-h.exited
 		return ctx.Err()
-	case <-time.After(3 * time.Second):
-		_ = h.cmd.Process.Kill()
-		<-done
+	case <-timer.C:
+		h.kill()
+		<-h.exited
 		return nil
 	}
+}
+
+// awaitExit reaps the process, waits for the end of its standard error and
+// records how it ended. pumped yields whether a line of standard error
+// reported running out of memory, once the reader reached the end.
+func (h *HostProcess) awaitExit(stderr io.Closer, pumped <-chan bool) {
+	_ = h.cmd.Wait()
+	var outOfMemory bool
+	drain := time.NewTimer(outputDrainTimeout)
+	select {
+	case outOfMemory = <-pumped:
+	case <-drain.C:
+		// A process the host started still holds its standard error.
+		_ = stderr.Close()
+		outOfMemory = <-pumped
+	}
+	drain.Stop()
+	code := -1
+	if st := h.cmd.ProcessState; st != nil {
+		code = st.ExitCode()
+	}
+	h.exit = HostExit{
+		Code:        code,
+		OutOfMemory: outOfMemory || code == WorkerMemoryCapExitCode,
+		MemoryCapMB: h.memoryCapMB,
+		Killed:      h.killed.Load(),
+		Expired:     h.expired.Load(),
+	}
+	close(h.exited)
+
+	// The peer reads what is left of standard output by itself. Close it if
+	// a process the host started still holds that open.
+	drain.Reset(outputDrainTimeout)
+	select {
+	case <-h.peer.Closed():
+	case <-drain.C:
+	}
+	drain.Stop()
+	h.peer.Close()
 }
 
 // ── Typed GPP/1 RPC Wrappers ────────────────────────────────────────────────────────────────────
@@ -172,6 +343,14 @@ func (h *HostProcess) callJSON(ctx context.Context, method string, params any, o
 	defer h.release()
 	raw, err := h.peer.Call(ctx, method, params)
 	if err != nil {
+		var rpcErr *RPCError
+		if !errors.As(err, &rpcErr) && ctx.Err() == nil {
+			// Say so when the process ended for lack of memory, without
+			// quoting anything it wrote.
+			if exit, ok := h.WaitExit(2 * outputDrainTimeout); ok && exit.OutOfMemory {
+				return &MemoryCapError{CapMB: exit.MemoryCapMB, Disposable: h.disposable}
+			}
+		}
 		return err
 	}
 	if out == nil || len(raw) == 0 || string(raw) == "null" {
@@ -616,15 +795,25 @@ func normalizePorts(ports []int) []int {
 // ── HostManager ─────────────────────────────────────────────────────────────────────────────────
 
 // HostManager lazily launches, caches, and idle-reaps JVM plugin-host subprocesses.
+// It also starts disposable hosts, which serve one caller and are never shared.
 type HostManager struct {
 	cfg      HostManagerConfig
 	registry *SecretCallbackRegistry
+
+	// Slots for disposable hosts: every disposable host holds one of
+	// disposableSlots, and one a model started also one of modelSlots.
+	disposableSlots chan struct{}
+	modelSlots      chan struct{}
 
 	mu       sync.Mutex
 	hosts    map[string]*HostProcess
 	starting map[string]chan struct{}
 	stopCh   chan struct{}
 	stopped  bool
+	// disposables are the disposable hosts not released yet, and
+	// disposableUsed when a disposable host of each module last ran.
+	disposables    map[*HostProcess]struct{}
+	disposableUsed map[string]time.Time
 }
 
 // NewHostManager creates a HostManager with an optional idle shutdown reaper.
@@ -638,15 +827,29 @@ func NewHostManager(cfg HostManagerConfig, registry *SecretCallbackRegistry) *Ho
 	if cfg.IdleTimeout == 0 {
 		cfg.IdleTimeout = DefaultIdleTimeout
 	}
+	if cfg.MaxDisposable <= 0 {
+		cfg.MaxDisposable = DefaultMaxDisposable
+	}
+	if cfg.MaxModelDisposable <= 0 {
+		cfg.MaxModelDisposable = DefaultMaxModelDisposable
+	}
+	cfg.MaxModelDisposable = min(cfg.MaxModelDisposable, cfg.MaxDisposable)
+	if cfg.DisposableLifetime <= 0 {
+		cfg.DisposableLifetime = DefaultDisposableLifetime
+	}
 	if registry == nil {
 		registry = NewSecretCallbackRegistry()
 	}
 	m := &HostManager{
-		cfg:      cfg,
-		registry: registry,
-		hosts:    make(map[string]*HostProcess),
-		starting: make(map[string]chan struct{}),
-		stopCh:   make(chan struct{}),
+		cfg:             cfg,
+		registry:        registry,
+		disposableSlots: make(chan struct{}, cfg.MaxDisposable),
+		modelSlots:      make(chan struct{}, cfg.MaxModelDisposable),
+		hosts:           make(map[string]*HostProcess),
+		starting:        make(map[string]chan struct{}),
+		stopCh:          make(chan struct{}),
+		disposables:     make(map[*HostProcess]struct{}),
+		disposableUsed:  make(map[string]time.Time),
 	}
 	if cfg.IdleTimeout > 0 {
 		go m.reapLoop()
@@ -669,6 +872,19 @@ func (m *HostManager) RunningHostIDs() []string {
 	}
 	sort.Strings(ids)
 	return ids
+}
+
+// Started reports whether module id is in use: its shared host is alive, or
+// one of its disposable hosts ran within the idle timeout, the time a shared
+// host it had started would have lived.
+func (m *HostManager) Started(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if h, ok := m.hosts[id]; ok && h.Alive() {
+		return true
+	}
+	used, ok := m.disposableUsed[id]
+	return ok && (m.cfg.IdleTimeout <= 0 || time.Since(used) < m.cfg.IdleTimeout)
 }
 
 // InvalidateConnection sends connection/invalidate notifications to all currently alive
@@ -722,7 +938,7 @@ func (m *HostManager) GetOrStart(ctx context.Context, spec HostSpec) (*HostProce
 		m.starting[spec.ID] = waitCh
 		m.mu.Unlock()
 
-		host, err := m.startHost(ctx, spec)
+		host, err := m.startHost(ctx, spec, false)
 
 		m.mu.Lock()
 		delete(m.starting, spec.ID)
@@ -745,17 +961,128 @@ func (m *HostManager) GetOrStart(ctx context.Context, spec HostSpec) (*HostProce
 	}
 }
 
+// StartDisposable starts a host process for one caller, such as a test of a
+// configuration nobody has saved yet. It is started and verified as
+// GetOrStart starts a shared host, but it is never shared, reused, reaped or
+// listed by RunningHostIDs, and only its own ReadWritePaths are writable.
+//
+// At most MaxDisposable run at once, and at most MaxModelDisposable of them
+// for calls a model started (byModel). A caller waits for a slot until ctx
+// ends and then gets ErrDisposableBusy. The process is killed once it
+// outlives DisposableLifetime, which also frees its slots. The caller must
+// call release when done: it stops the process, waits for it to end and
+// returns how it ended.
+func (m *HostManager) StartDisposable(ctx context.Context, spec HostSpec, byModel bool) (hp *HostProcess, release func() HostExit, err error) {
+	if m.isStopped() {
+		return nil, nil, errManagerStopped
+	}
+	// Preparing can take a download: do it before holding a slot.
+	if spec.Prepare != nil {
+		if err := spec.Prepare(ctx, &spec); err != nil {
+			return nil, nil, fmt.Errorf("prepare %s: %w", spec.ID, err)
+		}
+		spec.Prepare = nil
+	}
+	if byModel {
+		select {
+		case m.modelSlots <- struct{}{}:
+		case <-ctx.Done():
+			return nil, nil, ErrDisposableBusy
+		}
+	}
+	freeSlots := func() {
+		if byModel {
+			<-m.modelSlots
+		}
+	}
+	select {
+	case m.disposableSlots <- struct{}{}:
+		freeSlots = func() {
+			<-m.disposableSlots
+			if byModel {
+				<-m.modelSlots
+			}
+		}
+	case <-ctx.Done():
+		freeSlots()
+		return nil, nil, ErrDisposableBusy
+	}
+
+	hp, err = m.startHost(ctx, spec, true)
+	if err != nil {
+		freeSlots()
+		return nil, nil, err
+	}
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		_ = hp.Stop(context.Background())
+		freeSlots()
+		return nil, nil, errManagerStopped
+	}
+	m.disposables[hp] = struct{}{}
+	m.disposableUsed[spec.ID] = time.Now()
+	m.mu.Unlock()
+
+	// unregister frees the slots once the process ended, at release or at
+	// the end of the lifetime, whichever comes first: a caller that never
+	// releases the host, as one that panicked, must not keep them.
+	var unregisterOnce sync.Once
+	unregister := func() {
+		unregisterOnce.Do(func() {
+			m.mu.Lock()
+			delete(m.disposables, hp)
+			m.disposableUsed[spec.ID] = time.Now()
+			m.mu.Unlock()
+			freeSlots()
+		})
+	}
+	lifetime := time.AfterFunc(m.cfg.DisposableLifetime, func() {
+		hp.expired.Store(true)
+		over, cancel := context.WithCancel(context.Background())
+		cancel()
+		_ = hp.Stop(over)
+		unregister()
+	})
+	var once sync.Once
+	var exit HostExit
+	release = func() HostExit {
+		once.Do(func() {
+			lifetime.Stop()
+			stopCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+			_ = hp.Stop(stopCtx)
+			cancel()
+			exit, _ = hp.Exit()
+			unregister()
+		})
+		return exit
+	}
+	return hp, release, nil
+}
+
+var errManagerStopped = errors.New("gpp: host manager stopped")
+
+func (m *HostManager) isStopped() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stopped
+}
+
 // ShutdownAll gracefully shuts down all running plugin hosts and stops the idle reaper.
+// Disposable hosts are stopped too; their callers still release them.
 func (m *HostManager) ShutdownAll(ctx context.Context) {
 	m.mu.Lock()
 	if !m.stopped {
 		m.stopped = true
 		close(m.stopCh)
 	}
-	all := make([]*HostProcess, 0, len(m.hosts))
+	all := make([]*HostProcess, 0, len(m.hosts)+len(m.disposables))
 	for k, h := range m.hosts {
 		all = append(all, h)
 		delete(m.hosts, k)
+	}
+	for h := range m.disposables {
+		all = append(all, h)
 	}
 	m.mu.Unlock()
 
@@ -814,7 +1141,7 @@ func (m *HostManager) reapIdle(now time.Time) {
 	}
 }
 
-func (m *HostManager) startHost(ctx context.Context, spec HostSpec) (*HostProcess, error) {
+func (m *HostManager) startHost(ctx context.Context, spec HostSpec, disposable bool) (*HostProcess, error) {
 	if spec.ID == "" || spec.JarPath == "" {
 		return nil, errors.New("gpp: HostSpec requires ID and JarPath")
 	}
@@ -862,6 +1189,13 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec) (*HostProces
 	}
 
 	heap := clampInt(spec.MaxHeapMB, 64, 1024, 256)
+	if spec.MemoryCapMB > 0 {
+		heap = max(min(heap, spec.MemoryCapMB), 64)
+	}
+	memoryCap := spec.MemoryCapMB
+	if !spec.Native {
+		memoryCap = heap
+	}
 	meta := clampInt(spec.MaxMetaspaceMB, 64, 512, 128)
 	maxInFlight := spec.MaxInFlight
 	if maxInFlight <= 0 {
@@ -881,6 +1215,9 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec) (*HostProces
 		"-XX:-UsePerfData",
 		"-XX:+DisableAttachMechanism",
 		"-XX:+ExitOnOutOfMemoryError",
+		// The JVM's own messages, such as the one it writes when it ends for
+		// lack of memory, belong on standard error, not among the frames.
+		"-XX:+DisplayVMOutputToStderr",
 		"-XX:ErrorFile=" + filepath.Join(dataDir, "hs_err_%p.log"),
 		"--enable-native-access=ALL-UNNAMED",
 		"-Dfile.encoding=UTF-8",
@@ -951,28 +1288,43 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec) (*HostProces
 		}
 	}
 
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		return nil, err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		_ = stdin.Close()
-		_ = stdout.Close()
-		return nil, err
+	if spec.Native && spec.MemoryCapMB > 0 {
+		cmd.Env = append(cmd.Env, EnvWorkerMemoryCap+"="+strconv.Itoa(spec.MemoryCapMB))
 	}
 
-	if err := cmd.Start(); err != nil {
+	// The core owns the read ends of standard output and error, so that
+	// reaping the process never closes them before they were read to the end:
+	// the last lines may tell why the process ended.
+	stdout, stdoutW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	stderr, stderrW, err := os.Pipe()
+	if err != nil {
+		_ = stdout.Close()
+		_ = stdoutW.Close()
+		return nil, err
+	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+	stdin, err := cmd.StdinPipe()
+	if err == nil {
+		err = cmd.Start()
+	}
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+	if err != nil {
+		_ = stdout.Close()
+		_ = stderr.Close()
+		if stdin != nil {
+			_ = stdin.Close()
+		}
 		return nil, fmt.Errorf("gpp: spawn host process: %w", err)
 	}
 
 	instance := nextHostInstance.Add(1)
-	go pumpStderr(spec.ID, stderr, m.cfg.OnStderrLine)
+	pumped := make(chan bool, 1)
+	go func() { pumped <- pumpStderr(spec.ID, stderr, m.cfg.OnStderrLine) }()
 
 	handler := m.registry.HandlerForHost(instance,
 		func(lp LogParams) {
@@ -1000,14 +1352,18 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec) (*HostProces
 	}).Start()
 
 	hp := &HostProcess{
-		Instance:   instance,
-		Spec:       spec,
-		StartedAt:  time.Now(),
-		Sandbox:    sandboxKind,
-		cmd:        cmd,
-		peer:       peer,
-		lastUsedAt: time.Now(),
+		Instance:    instance,
+		Spec:        spec,
+		StartedAt:   time.Now(),
+		Sandbox:     sandboxKind,
+		cmd:         cmd,
+		peer:        peer,
+		memoryCapMB: memoryCap,
+		disposable:  disposable,
+		exited:      make(chan struct{}),
+		lastUsedAt:  time.Now(),
 	}
+	go hp.awaitExit(stderr, pumped)
 
 	// Step 1: host/hello
 	helloCtx, cancelHello := context.WithTimeout(ctx, 30*time.Second)
@@ -1130,15 +1486,37 @@ const maxStderrLine = 64 << 10
 
 const stderrCutMark = " [cut]"
 
+// outOfMemoryLines start the lines with which a process says it ends for lack
+// of memory: a Go worker's memory cap, the Go runtime on Unix and on Windows,
+// and the JVM run with -XX:+ExitOnOutOfMemoryError.
+var outOfMemoryLines = [][]byte{
+	[]byte(WorkerMemoryCapLine),
+	[]byte("fatal error: runtime: out of memory"),
+	[]byte("fatal error: out of memory"),
+	[]byte("runtime: out of memory: cannot allocate"),
+	[]byte("runtime: VirtualAlloc of"),
+	[]byte("Terminating due to java.lang.OutOfMemoryError"),
+}
+
+func outOfMemoryLine(line []byte) bool {
+	line = bytes.TrimLeft(line, " \t")
+	for _, start := range outOfMemoryLines {
+		if bytes.HasPrefix(line, start) {
+			return true
+		}
+	}
+	return false
+}
+
 // pumpStderr reads a host's standard error until it ends. It never stops
 // earlier: the host writes to a pipe, and once nobody reads the pipe, the
 // host's next write blocks, and with it the call that wrote, such as a driver
 // logging what a server sent. A line of any length is read to its end.
-func pumpStderr(specID string, r io.Reader, cb func(specID, line string)) {
-	if cb == nil {
-		_, _ = io.Copy(io.Discard, r)
-		return
-	}
+//
+// It reports whether a line said the process ends for lack of memory. The Go
+// runtime writes that line first and then every goroutine's stack, so the
+// answer is only known once the stream ended.
+func pumpStderr(specID string, r io.Reader, cb func(specID, line string)) (outOfMemory bool) {
 	br := bufio.NewReaderSize(r, maxStderrLine)
 	cut := false
 	for {
@@ -1146,7 +1524,10 @@ func pumpStderr(specID string, r io.Reader, cb func(specID, line string)) {
 		switch {
 		case errors.Is(err, bufio.ErrBufferFull):
 			if !cut {
-				cb(specID, string(line)+stderrCutMark)
+				outOfMemory = outOfMemory || outOfMemoryLine(line)
+				if cb != nil {
+					cb(specID, string(line)+stderrCutMark)
+				}
 				cut = true
 			}
 			continue
@@ -1155,10 +1536,14 @@ func pumpStderr(specID string, r io.Reader, cb func(specID, line string)) {
 			cut = false
 		case len(line) > 0:
 			line = bytes.TrimSuffix(line, []byte{'\n'})
-			cb(specID, string(bytes.TrimSuffix(line, []byte{'\r'})))
+			line = bytes.TrimSuffix(line, []byte{'\r'})
+			outOfMemory = outOfMemory || outOfMemoryLine(line)
+			if cb != nil {
+				cb(specID, string(line))
+			}
 		}
 		if err != nil {
-			return
+			return outOfMemory
 		}
 	}
 }

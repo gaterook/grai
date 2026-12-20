@@ -104,7 +104,9 @@ func (e *Engine) PrefetchConnector(ctx context.Context, kind string) error {
 	return e.runtime.index.Prime(ctx, e.homeDir, kind, io.Discard)
 }
 
-// Automatic checks only touch workers that a person has already started.
+// Automatic checks only touch workers that a person has already started: the
+// module's shared worker runs, or one of its disposable workers ran recently,
+// as for a draft test.
 func (e *Engine) inactivePackage(kind string) bool {
 	if !e.runtime.managed() || kind == "mcp-server" {
 		return false
@@ -113,12 +115,7 @@ func (e *Engine) inactivePackage(kind string) bool {
 	if !ok {
 		return true
 	}
-	for _, id := range e.hosts.RunningHostIDs() {
-		if id == m.ModuleID {
-			return false
-		}
-	}
-	return true
+	return !e.hosts.Started(m.ModuleID)
 }
 
 func (e *Engine) configurePackagedHost(spec *gpp.HostSpec, mod ModuleInfo) error {

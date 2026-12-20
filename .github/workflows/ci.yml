@@ -64,6 +64,12 @@ jobs:
           go test -count=1 ./internal/vault/...
           go test -count=1 -run '^TestInstallerJava$' ./scripts
           go test -count=1 -run '^TestMCPB' ./internal/cli ./internal/e2e
+      - name: Check worker memory caps and disposable workers on macOS and Windows
+        if: matrix.os == 'darwin' || (matrix.os == 'windows' && matrix.arch == 'amd64')
+        shell: bash
+        run: |
+          go test -count=1 -run '^Test(WorkerMemoryCap|Watchdog)' ./internal/worker
+          go test -count=1 -run '^Test(Disposable|SharedHostAtMemoryCap|PumpStderr|HostKeepsAnswering|JVMHostHeap)' ./internal/gpp
       - name: Fetch disposable database fixtures
         if: matrix.os == 'linux' && matrix.arch == 'amd64'
         run: |

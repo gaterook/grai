@@ -189,8 +189,9 @@ func (e *Engine) TestConnectionEdit(ctx context.Context, idOrName string, req Te
 			Config:       json.RawMessage(cfgBytes),
 			SecretFields: allSecretFields,
 		}
-		// isDraft=true guarantees per-call mask.Taint ONLY (never polluting process-wide SecretFingerprints!).
-		res, err = e.runConnectorTest(ctx, connCfg, provider, true)
+		// A draft test keeps its secrets in a per-call mask.Taint only (never in the
+		// process-wide SecretFingerprints) and runs on a disposable worker.
+		res, err = e.runConnectorTest(ctx, connCfg, provider, draftByPerson)
 		if err != nil {
 			return res, err
 		}

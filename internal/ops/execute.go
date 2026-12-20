@@ -86,7 +86,10 @@ func (t *taintWithFingerprints) Clear() {
 
 // ── Connector Test & Extension Dispatch ─────────────────────────────────────────────────────────
 
-func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionConfig, provider gpp.SecretProvider, isDraft bool) (gpp.TestResult, error) {
+// runConnectorTest tests a connection. A saved connection is tested on its
+// module's shared worker, unsaved settings on a disposable worker of their own.
+func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionConfig, provider gpp.SecretProvider, caller testCaller) (gpp.TestResult, error) {
+	isDraft := caller != savedConnection
 	if connCfg.Type == "mcp-server" {
 		var callTaint *taintWithFingerprints
 		if isDraft {
@@ -129,9 +132,24 @@ func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionCon
 		return res, nil
 	}
 
-	mod, hp, err := e.getConnectorHost(ctx, connCfg.Type, localDBWriteDirs(connCfg, e.homeDir)...)
-	if err != nil {
-		return gpp.TestResult{OK: false, Error: &gpp.TestError{Code: "RUNTIME_UNAVAILABLE", Message: err.Error()}}, nil
+	var (
+		mod ModuleInfo
+		hp  *gpp.HostProcess
+		err error
+	)
+	if isDraft {
+		var release func() gpp.HostExit
+		mod, hp, release, err = e.draftHost(ctx, connCfg.Type, caller == draftByModel, localDBWriteDirs(connCfg, e.homeDir)...)
+		if err != nil {
+			return gpp.TestResult{OK: false, Error: draftStartFailure(err)}, nil
+		}
+		// Deferred first, so it runs last: after the call token is closed.
+		defer release()
+	} else {
+		mod, hp, err = e.getConnectorHost(ctx, connCfg.Type, localDBWriteDirs(connCfg, e.homeDir)...)
+		if err != nil {
+			return gpp.TestResult{OK: false, Error: &gpp.TestError{Code: "RUNTIME_UNAVAILABLE", Message: err.Error()}}, nil
+		}
 	}
 
 	var callTaint *taintWithFingerprints
@@ -155,16 +173,27 @@ func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionCon
 
 	hashed, _ := connCfg.WithComputedHash()
 	lim := policy.LimitsFrom(policy.DefaultSchemas().DefaultsFor(connCfg.Env), connCfg.Env, policy.DefaultSchemas().SectionOf(connCfg.Type))
-	res, err := hp.Test(ctx, gpp.TestParams{
+	callCtx := ctx
+	if isDraft {
+		var cancel context.CancelFunc
+		callCtx, cancel = context.WithTimeout(ctx, connectorTestTimeout+draftCallGrace)
+		defer cancel()
+	}
+	res, err := hp.Test(callCtx, gpp.TestParams{
 		Generation: mod.Generation,
 		CallID:     callID,
 		CallToken:  permit.Token(),
 		Connection: hashed,
-		TimeoutMs:  15000,
+		TimeoutMs:  connectorTestTimeout.Milliseconds(),
 		Limits:     lim,
 		Egress:     e.egressGrantFor(connCfg),
 	})
 	if err != nil {
+		if isDraft {
+			if failure := draftWorkerFailure(ctx, callCtx, hp, err, "testing this draft"); failure != nil {
+				return gpp.TestResult{OK: false, Error: failure}, nil
+			}
+		}
 		return gpp.TestResult{
 			OK:    false,
 			Error: &gpp.TestError{Code: "TEST_ERROR", Message: e.masker.Text(err.Error(), callTaint.taint, mask.SecretsOnly).Text},
@@ -2345,18 +2374,14 @@ func (e *Engine) executeConnectorTool(
 	return limited, masked.Outcome.Fields, nil
 }
 
+// getConnectorHost returns the module's shared worker, which serves the saved
+// connections. Calls on unsaved settings use draftHost instead.
 func (e *Engine) getConnectorHost(ctx context.Context, connType string, rwPaths ...string) (ModuleInfo, *gpp.HostProcess, error) {
-	mod, ok := e.runtime.ByType[strings.ToLower(strings.TrimSpace(connType))]
-	if !ok {
-		return ModuleInfo{}, nil, fmt.Errorf("no JVM module JAR discovered for connector type %q", connType)
-	}
-	spec := mod.HostSpec(e.homeDir)
-	if err := e.configurePackagedHost(&spec, mod); err != nil {
+	mod, spec, err := e.hostSpecFor(connType, rwPaths)
+	if err != nil {
 		return ModuleInfo{}, nil, err
 	}
-	if len(rwPaths) > 0 {
-		spec.ReadWritePaths = append(spec.ReadWritePaths, rwPaths...)
-	}
+	spec.MemoryCapMB = gpp.SharedMemoryCapMB
 	hp, err := e.hosts.GetOrStart(ctx, spec)
 	if err != nil {
 		return ModuleInfo{}, nil, err

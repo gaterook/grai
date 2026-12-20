@@ -313,11 +313,14 @@ func (e *Engine) SuggestConnection(ctx context.Context, req HelperRequest) (*Sug
 			SecretFields: prep.allSecretFields,
 		}.WithComputedHash()
 
-		mod, hp, herr := e.getConnectorHost(ctx, prep.connType, localDBWriteDirs(connCfg, e.homeDir)...)
-		if herr != nil && start {
+		mod, hp, release, herr := e.draftHost(ctx, prep.connType, false, localDBWriteDirs(connCfg, e.homeDir)...)
+		if errors.Is(herr, gpp.ErrDisposableBusy) {
+			rawSuggestions.Notes = append(rawSuggestions.Notes, draftBusyMessage)
+		} else if herr != nil && start {
 			prep.skipped = true
 			rawSuggestions.Notes = append(rawSuggestions.Notes, "Could not start the connector. Check the download and retry.")
 		} else if herr == nil {
+			defer release()
 			provider := &overlaySecretProvider{
 				base:            prep.baseProvider,
 				denyBaseReads:   !isService,
@@ -331,7 +334,7 @@ func (e *Engine) SuggestConnection(ctx context.Context, req HelperRequest) (*Sug
 				provider, e.vault, callTaint, e.callServices(callTaint, "suggest", connCfg.Config), true,
 			)
 			if perr == nil {
-				callCtx, cancel := context.WithTimeout(ctx, timeout)
+				callCtx, cancel := context.WithTimeout(ctx, timeout+draftCallGrace)
 				lim := policy.LimitsFrom(policy.DefaultSchemas().DefaultsFor(connCfg.Env), connCfg.Env, policy.DefaultSchemas().SectionOf(connCfg.Type))
 				sugg, serr := hp.Suggest(callCtx, gpp.SuggestParams{
 					Generation: mod.Generation,
@@ -343,9 +346,11 @@ func (e *Engine) SuggestConnection(ctx context.Context, req HelperRequest) (*Sug
 					Egress:     e.egressGrantFor(connCfg),
 					Scope:      gppScope,
 				})
+				failure := draftWorkerFailure(ctx, callCtx, hp, serr, "suggesting settings")
 				cancel()
 				taintOver := permit.TaintOverLimit()
 				permit.Close()
+				release()
 
 				if taintOver {
 					// Fail closed: withhold all suggestions if connector exceeded per-call taint cap.
@@ -354,7 +359,9 @@ func (e *Engine) SuggestConnection(ctx context.Context, req HelperRequest) (*Sug
 						Notes:  []string{},
 					}, nil
 				}
-				if serr != nil {
+				if failure != nil {
+					rawSuggestions.Notes = append(rawSuggestions.Notes, failure.Message)
+				} else if serr != nil {
 					if note := suggestErrorNote(serr); note != "" {
 						rawSuggestions.Notes = append(rawSuggestions.Notes, note)
 					}
@@ -867,9 +874,10 @@ func (e *Engine) DiscoverDatabases(ctx context.Context, req HelperRequest) (*Dis
 			SecretFields: prep.allSecretFields,
 		}.WithComputedHash()
 
-		mod, hp, herr := e.getConnectorHost(ctx, prep.connType, localDBWriteDirs(connCfg, e.homeDir)...)
+		mod, hp, release, herr := e.draftHost(ctx, prep.connType, false, localDBWriteDirs(connCfg, e.homeDir)...)
 		if herr != nil {
-			out.Error = &gpp.TestError{Code: "RUNTIME_UNAVAILABLE", Message: e.masker.Text(herr.Error(), callTaint.taint, mask.SecretsOnly).Text}
+			out.Error = draftStartFailure(herr)
+			out.Error.Message = e.masker.Text(out.Error.Message, callTaint.taint, mask.SecretsOnly).Text
 			return out, nil
 		}
 
@@ -884,10 +892,11 @@ func (e *Engine) DiscoverDatabases(ctx context.Context, req HelperRequest) (*Dis
 			provider, e.vault, callTaint, e.callServices(callTaint, "discover", connCfg.Config), true,
 		)
 		if perr != nil {
+			release()
 			return nil, perr
 		}
 
-		callCtx, cancel := context.WithTimeout(ctx, discoverHelperTimeout)
+		callCtx, cancel := context.WithTimeout(ctx, discoverHelperTimeout+draftCallGrace)
 		lim := policy.LimitsFrom(policy.DefaultSchemas().DefaultsFor(connCfg.Env), connCfg.Env, policy.DefaultSchemas().SectionOf(connCfg.Type))
 		var derr error
 		res, derr = hp.DiscoverDatabases(callCtx, gpp.TestParams{
@@ -899,12 +908,18 @@ func (e *Engine) DiscoverDatabases(ctx context.Context, req HelperRequest) (*Dis
 			Limits:     lim,
 			Egress:     e.egressGrantFor(connCfg),
 		})
+		failure := draftWorkerFailure(ctx, callCtx, hp, derr, "listing databases")
 		cancel()
 		taintOver := permit.TaintOverLimit()
 		permit.Close()
+		release()
 
 		if taintOver {
 			out.Error = &gpp.TestError{Code: "TAINT_LIMIT", Message: "Response withheld by GRAI: connector exceeded per-call taint limit."}
+			return out, nil
+		}
+		if failure != nil {
+			out.Error = failure
 			return out, nil
 		}
 		if derr != nil {
@@ -1022,11 +1037,13 @@ func (e *Engine) DiscoverProjects(ctx context.Context, req HelperRequest) (*Disc
 		SecretFields: prep.allSecretFields,
 	}.WithComputedHash()
 
-	mod, hp, herr := e.getConnectorHost(ctx, prep.connType, localDBWriteDirs(connCfg, e.homeDir)...)
+	mod, hp, release, herr := e.draftHost(ctx, prep.connType, false, localDBWriteDirs(connCfg, e.homeDir)...)
 	if herr != nil {
-		out.Error = &gpp.TestError{Code: "RUNTIME_UNAVAILABLE", Message: e.masker.Text(herr.Error(), callTaint.taint, mask.SecretsOnly).Text}
+		out.Error = draftStartFailure(herr)
+		out.Error.Message = e.masker.Text(out.Error.Message, callTaint.taint, mask.SecretsOnly).Text
 		return out, nil
 	}
+	defer release()
 
 	provider := &overlaySecretProvider{
 		base:            prep.baseProvider,
@@ -1042,7 +1059,7 @@ func (e *Engine) DiscoverProjects(ctx context.Context, req HelperRequest) (*Disc
 		return nil, perr
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, discoverHelperTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, discoverHelperTimeout+draftCallGrace)
 	lim := policy.LimitsFrom(policy.DefaultSchemas().DefaultsFor(connCfg.Env), connCfg.Env, policy.DefaultSchemas().SectionOf(connCfg.Type))
 	res, derr := hp.DiscoverProjects(callCtx, gpp.TestParams{
 		Generation: mod.Generation,
@@ -1053,12 +1070,18 @@ func (e *Engine) DiscoverProjects(ctx context.Context, req HelperRequest) (*Disc
 		Limits:     lim,
 		Egress:     e.egressGrantFor(connCfg),
 	})
+	failure := draftWorkerFailure(ctx, callCtx, hp, derr, "listing projects")
 	cancel()
 	taintOver := permit.TaintOverLimit()
 	permit.Close()
+	release()
 
 	if taintOver {
 		out.Error = &gpp.TestError{Code: "TAINT_LIMIT", Message: "Response withheld by GRAI: connector exceeded per-call taint limit."}
+		return out, nil
+	}
+	if failure != nil {
+		out.Error = failure
 		return out, nil
 	}
 	if derr != nil {
@@ -1178,9 +1201,10 @@ func (e *Engine) BrowseRemoteFiles(ctx context.Context, req HelperRequest) (*Bro
 			SecretFields: prep.allSecretFields,
 		}.WithComputedHash()
 
-		mod, hp, herr := e.getConnectorHost(ctx, prep.connType, localDBWriteDirs(connCfg, e.homeDir)...)
+		mod, hp, release, herr := e.draftHost(ctx, prep.connType, false, localDBWriteDirs(connCfg, e.homeDir)...)
 		if herr != nil {
-			out.Error = &gpp.TestError{Code: "RUNTIME_UNAVAILABLE", Message: e.masker.Text(herr.Error(), callTaint.taint, mask.SecretsOnly).Text}
+			out.Error = draftStartFailure(herr)
+			out.Error.Message = e.masker.Text(out.Error.Message, callTaint.taint, mask.SecretsOnly).Text
 			return out, nil
 		}
 
@@ -1195,10 +1219,11 @@ func (e *Engine) BrowseRemoteFiles(ctx context.Context, req HelperRequest) (*Bro
 			provider, e.vault, callTaint, e.callServices(callTaint, "browse", connCfg.Config), true,
 		)
 		if perr != nil {
+			release()
 			return nil, perr
 		}
 
-		callCtx, cancel := context.WithTimeout(ctx, discoverHelperTimeout)
+		callCtx, cancel := context.WithTimeout(ctx, discoverHelperTimeout+draftCallGrace)
 		lim := policy.LimitsFrom(policy.DefaultSchemas().DefaultsFor(connCfg.Env), connCfg.Env, policy.DefaultSchemas().SectionOf(connCfg.Type))
 		var berr error
 		res, berr = hp.BrowseFiles(callCtx, gpp.BrowseFilesParams{
@@ -1211,12 +1236,18 @@ func (e *Engine) BrowseRemoteFiles(ctx context.Context, req HelperRequest) (*Bro
 			Limits:     lim,
 			Egress:     e.egressGrantFor(connCfg),
 		})
+		failure := draftWorkerFailure(ctx, callCtx, hp, berr, "listing files")
 		cancel()
 		taintOver := permit.TaintOverLimit()
 		permit.Close()
+		release()
 
 		if taintOver {
 			out.Error = &gpp.TestError{Code: "TAINT_LIMIT", Message: "Response withheld by GRAI: connector exceeded per-call taint limit."}
+			return out, nil
+		}
+		if failure != nil {
+			out.Error = failure
 			return out, nil
 		}
 		if berr != nil {

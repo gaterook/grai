@@ -4,6 +4,8 @@
 // and lazy HostProcess / HostManager lifecycle management.
 package gpp
 
+import "errors"
+
 const (
 	// ProtocolVersion is the GPP wire protocol version negotiated in host/hello.
 	ProtocolVersion = 1
@@ -17,6 +19,35 @@ const (
 	// MaxFrameBytes is the maximum frame payload size (8 MiB, excluding trailing '\n').
 	MaxFrameBytes = 8 * 1024 * 1024
 )
+
+// Memory caps, shared by the core and the Go workers.
+const (
+	// EnvWorkerMemoryCap names the environment variable that gives a Go
+	// worker its memory cap in MiB. A worker started without it keeps its
+	// soft memory limit and has no cap.
+	EnvWorkerMemoryCap = "GRAI_WORKER_MEMORY_CAP_MB"
+
+	// WorkerMemoryCapExitCode is the exit code of a Go worker that stopped
+	// itself because it held more memory than its cap.
+	WorkerMemoryCapExitCode = 86
+
+	// WorkerMemoryCapLine starts the one line a Go worker writes to its
+	// standard error before it stops at its memory cap.
+	WorkerMemoryCapLine = "grai worker memory cap:"
+
+	// DisposableMemoryCapMB caps a disposable worker, which serves one call
+	// on a configuration nobody has saved yet. It stays well above the
+	// largest answer a worker accepts in one call.
+	DisposableMemoryCapMB = 512
+
+	// SharedMemoryCapMB caps a module's shared worker, which serves the
+	// saved connections. It only turns a memory storm into a restart.
+	SharedMemoryCapMB = 4096
+)
+
+// ErrDisposableBusy reports that every slot for disposable hosts stayed
+// taken until the caller's context ended.
+var ErrDisposableBusy = errors.New("gpp: too many disposable hosts are running")
 
 // Core -> Host JSON-RPC methods.
 const (

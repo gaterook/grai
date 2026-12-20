@@ -338,7 +338,11 @@ func (e *Engine) TestDraftWithOptions(ctx context.Context, draftID string, opts 
 			Config:       d.ConfigJSON,
 			SecretFields: storedFields,
 		}
-		res, err = e.runConnectorTest(ctx, connCfg, provider, true)
+		caller := draftByModel
+		if opts.ByPerson {
+			caller = draftByPerson
+		}
+		res, err = e.runConnectorTest(ctx, connCfg, provider, caller)
 		if err != nil {
 			return res, err
 		}
@@ -437,7 +441,7 @@ func (e *Engine) TestConnectionWithOptions(ctx context.Context, idOrName string,
 			Metadata:     conn.MetadataJSON,
 			SecretFields: fields,
 		}
-		res, err = e.runConnectorTest(ctx, connCfg, provider, false)
+		res, err = e.runConnectorTest(ctx, connCfg, provider, savedConnection)
 		if err != nil {
 			return res, err
 		}
