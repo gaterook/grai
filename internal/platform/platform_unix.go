@@ -5,7 +5,6 @@ package platform
 import (
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -70,57 +69,6 @@ func DialDaemon(home string, timeout time.Duration) (net.Conn, error) {
 		return nil, fmt.Errorf("platform: dial unix %s: %w", sockPath, err)
 	}
 	return conn, nil
-}
-
-type unixFileLock struct {
-	f *os.File
-}
-
-func (l *unixFileLock) Close() error {
-	if l.f == nil {
-		return nil
-	}
-	f := l.f
-	l.f = nil
-	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	return f.Close()
-}
-
-// AcquireStartLock acquires an exclusive advisory flock on <home>/run/daemon.lock.
-func AcquireStartLock(home string) (io.Closer, error) {
-	return acquireUnixFileLock(home, LockPath(home))
-}
-
-// AcquireBindLock acquires an exclusive advisory flock on <home>/run/daemon-bind.lock.
-func AcquireBindLock(home string) (io.Closer, error) {
-	return acquireUnixFileLock(home, BindLockPath(home))
-}
-
-func acquireUnixFileLock(home, lockPath string) (io.Closer, error) {
-	if err := EnsureOwnerDir(RunDir(home)); err != nil {
-		return nil, err
-	}
-	if info, err := os.Lstat(lockPath); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("%w: %s", ErrSymlink, lockPath)
-		}
-	}
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("platform: open lock file %s: %w", lockPath, err)
-	}
-	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
-		if err == nil {
-			break
-		}
-		if errors.Is(err, syscall.EINTR) {
-			continue
-		}
-		_ = f.Close()
-		return nil, fmt.Errorf("platform: flock %s: %w", lockPath, err)
-	}
-	return &unixFileLock{f: f}, nil
 }
 
 // ConfigureDetached configures cmd to run in a new session detached from the caller's controlling terminal.
