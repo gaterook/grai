@@ -22,11 +22,11 @@ import (
 )
 
 var (
-	ErrNotFound         = errors.New("store: not found")
-	ErrConflict         = errors.New("store: conflict")
-	ErrKeyringRollback  = errors.New("store: vault keyring generation MAC mismatch (possible rollback or wrong master.key)")
-	ErrTicketInvalid    = errors.New("store: form ticket invalid, expired, or already consumed")
-	ErrAuditTampered    = errors.New("store: audit chain verification failed")
+	ErrNotFound        = errors.New("store: not found")
+	ErrConflict        = errors.New("store: conflict")
+	ErrKeyringRollback = errors.New("store: vault keyring generation MAC mismatch (possible rollback or wrong master.key)")
+	ErrTicketInvalid   = errors.New("store: form ticket invalid, expired, or already consumed")
+	ErrAuditTampered   = errors.New("store: audit chain verification failed")
 )
 
 // Store wraps the SQLite database and local Vault.
@@ -760,9 +760,13 @@ func scanToolPair(row interface{ Scan(...any) error }) (ToolPair, error) {
 
 const approvalSelectCols = `id, handle, kind, endpoint_id, endpoint_slug, client_id, client_label,
 	connection_id, connection_name, env, tool_name, tool_key, status, version, digest, action_sha256,
-	rule_id, comment_policy, call_json, action_preview_json, prepared_state_json, change_request_json,
+	rule_id, comment_policy, call_json, action_preview_json, prepared_state_json,
 	result_json, result_expires_at, error_text, outcome_unknown, created_at, expires_at, resolved_at,
 	resolved_by, decided_via, comment, row_mac`
+
+// The approvals table keeps a change_request_json column from earlier releases. No MAC
+// or digest covers it, so GRAI neither writes nor reads it: the change request a person
+// approves is the one inside the digest-covered call_json.
 
 func (s *Store) CreateApprovalTx(ctx context.Context, tx *sql.Tx, a *Approval) error {
 	if err := SignApproval(s.vault, a); err != nil {
@@ -774,11 +778,11 @@ func (s *Store) CreateApprovalTx(ctx context.Context, tx *sql.Tx, a *Approval) e
 	}
 	_, err := tx.ExecContext(ctx,
 		`INSERT INTO approvals(`+approvalSelectCols+`)
-		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		a.ID, a.Handle, string(a.Kind), a.EndpointID, a.EndpointSlug, a.ClientID, a.ClientLabel,
 		a.ConnectionID, a.ConnectionName, a.Env, a.ToolName, a.ToolKey, string(a.Status), a.Version,
 		a.Digest, a.ActionSHA256, a.RuleID, a.CommentPolicy, rawStrOrDefault(a.CallJSON, "{}"),
-		rawStrOrDefault(a.ActionPreviewJSON, "{}"), string(a.PreparedStateJSON), string(a.ChangeRequestJSON),
+		rawStrOrDefault(a.ActionPreviewJSON, "{}"), string(a.PreparedStateJSON),
 		resJSON, a.ResultExpiresAt, a.ErrorText, boolInt(a.OutcomeUnknown), a.CreatedAt, a.ExpiresAt,
 		a.ResolvedAt, a.ResolvedBy, a.DecidedVia, a.Comment, a.RowMAC)
 	return mapSQLiteErr(err)
@@ -982,7 +986,7 @@ func (s *Store) ForgetExpiredApprovalResults(ctx context.Context, nowMs int64) (
 
 func scanApprovalRow(row *sql.Row) (Approval, error) {
 	var a Approval
-	var kind, status, callJSON, previewJSON, preparedJSON, crJSON string
+	var kind, status, callJSON, previewJSON, preparedJSON string
 	var resultJSON sql.NullString
 	var resultExp, resolvedAt sql.NullInt64
 	var outcomeUnk int
@@ -990,7 +994,7 @@ func scanApprovalRow(row *sql.Row) (Approval, error) {
 		&a.ID, &a.Handle, &kind, &a.EndpointID, &a.EndpointSlug, &a.ClientID, &a.ClientLabel,
 		&a.ConnectionID, &a.ConnectionName, &a.Env, &a.ToolName, &a.ToolKey, &status, &a.Version,
 		&a.Digest, &a.ActionSHA256, &a.RuleID, &a.CommentPolicy, &callJSON, &previewJSON,
-		&preparedJSON, &crJSON, &resultJSON, &resultExp, &a.ErrorText, &outcomeUnk,
+		&preparedJSON, &resultJSON, &resultExp, &a.ErrorText, &outcomeUnk,
 		&a.CreatedAt, &a.ExpiresAt, &resolvedAt, &a.ResolvedBy, &a.DecidedVia, &a.Comment, &a.RowMAC,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -999,14 +1003,14 @@ func scanApprovalRow(row *sql.Row) (Approval, error) {
 	if err != nil {
 		return Approval{}, err
 	}
-	return hydrateApproval(a, kind, status, callJSON, previewJSON, preparedJSON, crJSON, resultJSON, resultExp, resolvedAt, outcomeUnk), nil
+	return hydrateApproval(a, kind, status, callJSON, previewJSON, preparedJSON, resultJSON, resultExp, resolvedAt, outcomeUnk), nil
 }
 
 func scanApprovals(rows *sql.Rows) ([]Approval, error) {
 	var out []Approval
 	for rows.Next() {
 		var a Approval
-		var kind, status, callJSON, previewJSON, preparedJSON, crJSON string
+		var kind, status, callJSON, previewJSON, preparedJSON string
 		var resultJSON sql.NullString
 		var resultExp, resolvedAt sql.NullInt64
 		var outcomeUnk int
@@ -1014,17 +1018,17 @@ func scanApprovals(rows *sql.Rows) ([]Approval, error) {
 			&a.ID, &a.Handle, &kind, &a.EndpointID, &a.EndpointSlug, &a.ClientID, &a.ClientLabel,
 			&a.ConnectionID, &a.ConnectionName, &a.Env, &a.ToolName, &a.ToolKey, &status, &a.Version,
 			&a.Digest, &a.ActionSHA256, &a.RuleID, &a.CommentPolicy, &callJSON, &previewJSON,
-			&preparedJSON, &crJSON, &resultJSON, &resultExp, &a.ErrorText, &outcomeUnk,
+			&preparedJSON, &resultJSON, &resultExp, &a.ErrorText, &outcomeUnk,
 			&a.CreatedAt, &a.ExpiresAt, &resolvedAt, &a.ResolvedBy, &a.DecidedVia, &a.Comment, &a.RowMAC,
 		); err != nil {
 			return nil, err
 		}
-		out = append(out, hydrateApproval(a, kind, status, callJSON, previewJSON, preparedJSON, crJSON, resultJSON, resultExp, resolvedAt, outcomeUnk))
+		out = append(out, hydrateApproval(a, kind, status, callJSON, previewJSON, preparedJSON, resultJSON, resultExp, resolvedAt, outcomeUnk))
 	}
 	return out, rows.Err()
 }
 
-func hydrateApproval(a Approval, kind, status, callJSON, previewJSON, preparedJSON, crJSON string,
+func hydrateApproval(a Approval, kind, status, callJSON, previewJSON, preparedJSON string,
 	resultJSON sql.NullString, resultExp, resolvedAt sql.NullInt64, outcomeUnk int) Approval {
 	a.Kind = ApprovalKind(kind)
 	a.Status = ApprovalStatus(status)
@@ -1036,9 +1040,6 @@ func hydrateApproval(a Approval, kind, status, callJSON, previewJSON, preparedJS
 	}
 	if preparedJSON != "" {
 		a.PreparedStateJSON = json.RawMessage(preparedJSON)
-	}
-	if crJSON != "" {
-		a.ChangeRequestJSON = json.RawMessage(crJSON)
 	}
 	if resultJSON.Valid {
 		a.ResultJSON = json.RawMessage(resultJSON.String)

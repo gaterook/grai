@@ -1798,8 +1798,13 @@ func TestPolicyChangeAppliesOnlyToWhatWasShown(t *testing.T) {
 	}
 
 	// The column outside the digest does not decide what is applied.
-	if _, err := eng.store.DB().ExecContext(ctx, `UPDATE approvals SET change_request_json = ? WHERE id = ?`,
-		strings.Replace(string(ap.ChangeRequestJSON), `"tempBypassMinutes":30`, `"tempBypassMinutes":1440`, 1), ap.ID); err != nil {
+	longer := shown(ap)
+	longer["tempBypassMinutes"] = 1440
+	longerJSON, err := json.Marshal(longer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.store.DB().ExecContext(ctx, `UPDATE approvals SET change_request_json = ? WHERE id = ?`, string(longerJSON), ap.ID); err != nil {
 		t.Fatal(err)
 	}
 	done, err := eng.DecideApproval(ctx, DecideApprovalRequest{IDOrHandle: ap.ID, Decision: "approve", DigestPrefix: ap.Digest[:10], Via: "app"})

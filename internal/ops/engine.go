@@ -1015,8 +1015,7 @@ func (e *Engine) buildApprovalCard(ctx context.Context, a store.Approval, reader
 	var changes []ApprovalCardChangeItem
 	if a.Kind == store.ApprovalKindChangeRequest {
 		reqKind = "change_request"
-		var cr map[string]any
-		if err := json.Unmarshal(a.ChangeRequestJSON, &cr); err == nil {
+		if cr, err := approval.ChangeRequestOf(a); err == nil {
 			if ct, ok := cr["changeType"].(string); ok {
 				changeType = ct
 			}

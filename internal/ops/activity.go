@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gaterook/grai/internal/approval"
 	"github.com/gaterook/grai/internal/audit"
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/limit"
@@ -886,17 +887,14 @@ func (e *Engine) getSetupChangeActivityDetail(ctx context.Context, id int64) (Ac
 		apID = row.Subject
 		if ap, aerr := e.store.GetApproval(ctx, row.Subject); aerr == nil {
 			apStatus = strings.ToLower(string(ap.Status))
-			if connType == "" && len(ap.ChangeRequestJSON) > 0 {
-				var cr map[string]any
-				if json.Unmarshal(ap.ChangeRequestJSON, &cr) == nil {
-					if t, ok := cr["type"].(string); ok {
-						connType = t
-					}
+			if cr, crErr := approval.ChangeRequestOf(ap); crErr == nil {
+				if t, ok := cr["type"].(string); ok && connType == "" {
+					connType = t
 				}
-			}
-			if detailsJSON == "" && len(ap.ChangeRequestJSON) > 0 {
-				if masked, _, merr := e.masker.TreeJSON(ap.ChangeRequestJSON, nil, mask.SecretsOnly); merr == nil {
-					detailsJSON = boundAuditText(prettyJSONText(masked), maxAuditDetailFieldBytes)
+				if crJSON, jerr := json.Marshal(cr); jerr == nil && detailsJSON == "" {
+					if masked, _, merr := e.masker.TreeJSON(crJSON, nil, mask.SecretsOnly); merr == nil {
+						detailsJSON = boundAuditText(prettyJSONText(masked), maxAuditDetailFieldBytes)
+					}
 				}
 			}
 			if errDetail == "" && ap.ErrorText != "" {

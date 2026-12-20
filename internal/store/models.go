@@ -121,7 +121,6 @@ type Approval struct {
 	CallJSON          json.RawMessage `json:"call,omitempty"`
 	ActionPreviewJSON json.RawMessage `json:"actionPreview"`
 	PreparedStateJSON json.RawMessage `json:"preparedState,omitempty"`
-	ChangeRequestJSON json.RawMessage `json:"changeRequest,omitempty"`
 	ResultJSON        json.RawMessage `json:"result,omitempty"`
 	ResultExpiresAt   *int64          `json:"resultExpiresAt,omitempty"`
 	ErrorText         string          `json:"error,omitempty"`

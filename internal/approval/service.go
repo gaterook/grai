@@ -72,6 +72,11 @@ var (
 	ErrInvalidChannel  = errors.New("approval: invalid decision channel")
 	ErrProdChannel     = errors.New("approval: production approvals must be decided in the app or CLI")
 	ErrVerifyRefused   = errors.New("approval: pre-execution verification failed")
+
+	// ErrTampered reports a request whose row MAC, digest or action hash no longer
+	// verifies: its content was changed in grai.db after GRAI made it. Such a request
+	// can be declined but never approved, shown as an action or run.
+	ErrTampered = errors.New("this request was changed outside GRAI after it was made, so it can't be approved; decline it")
 )
 
 // NewRequest specifies a tool_call or change_request awaiting human approval.
@@ -265,12 +270,65 @@ func ComputeActionSHA256(key []byte, actionPreviewJSON json.RawMessage) (string,
 // actionSHA256 is ComputeActionSHA256 under the key the vault derives for
 // action hashes. It fails while the vault is closed.
 func (s *Service) actionSHA256(actionPreviewJSON json.RawMessage) (string, error) {
-	key, err := base64.RawURLEncoding.DecodeString(s.store.Vault().RowMAC(actionKeyPurpose, nil))
+	return vaultActionSHA256(s.store.Vault(), actionPreviewJSON)
+}
+
+func vaultActionSHA256(v *vault.Vault, actionPreviewJSON json.RawMessage) (string, error) {
+	if v == nil {
+		return "", vault.ErrClosed
+	}
+	key, err := base64.RawURLEncoding.DecodeString(v.RowMAC(actionKeyPurpose, nil))
 	if err != nil {
 		return "", err
 	}
 	defer clear(key)
 	return ComputeActionSHA256(key, actionPreviewJSON)
+}
+
+// VerifyContent checks what an approval row asks for: its row MAC, the digest
+// recomputed from the stored call, action and prepared state, and the keyed
+// action hash recomputed from the stored action. A failed check returns
+// ErrTampered; a closed vault returns vault.ErrClosed. Cards, activity details
+// and decisions use a row's content only after this check passes.
+func VerifyContent(v *vault.Vault, row store.Approval) error {
+	if v == nil || v.Closed() {
+		return vault.ErrClosed
+	}
+	if !store.VerifyApproval(v, row) {
+		return ErrTampered
+	}
+	digest, err := ComputeDigest(row.Kind, row.CallJSON, row.ActionPreviewJSON, row.PreparedStateJSON)
+	if err != nil || !hmac.Equal([]byte(digest), []byte(row.Digest)) {
+		return ErrTampered
+	}
+	actionSHA, err := vaultActionSHA256(v, row.ActionPreviewJSON)
+	if errors.Is(err, vault.ErrClosed) {
+		return err
+	}
+	if err != nil || !hmac.Equal([]byte(actionSHA), []byte(row.ActionSHA256)) {
+		return ErrTampered
+	}
+	return nil
+}
+
+// ChangeRequestOf returns the change request inside the row's digest-covered
+// call JSON. The change_request_json column is never consulted: no MAC or digest
+// covers it. Callers use the result only after VerifyContent passed for the row.
+func ChangeRequestOf(row store.Approval) (map[string]any, error) {
+	if row.Kind != store.ApprovalKindChangeRequest {
+		return nil, fmt.Errorf("approval: %s is not a change request", row.ID)
+	}
+	var call struct {
+		Kind          string         `json:"kind"`
+		ChangeRequest map[string]any `json:"changeRequest"`
+	}
+	if err := json.Unmarshal(row.CallJSON, &call); err != nil {
+		return nil, fmt.Errorf("approval: decode change request %s: %w", row.ID, err)
+	}
+	if call.Kind != string(store.ApprovalKindChangeRequest) || call.ChangeRequest == nil {
+		return nil, fmt.Errorf("approval: %s holds no change request", row.ID)
+	}
+	return call.ChangeRequest, nil
 }
 
 // ComputeDigest computes the canonical SHA-256 digest binding canonical call/changeRequest,
@@ -454,7 +512,6 @@ func (s *Service) RequestOrReuse(ctx context.Context, req NewRequest) (Ticket, e
 			CallJSON:          callJSON,
 			ActionPreviewJSON: actionPreviewJSON,
 			PreparedStateJSON: req.PreparedState,
-			ChangeRequestJSON: req.ChangeRequest,
 			CreatedAt:         nowMs,
 			ExpiresAt:         now.Add(timeout).UnixMilli(),
 		}
@@ -483,7 +540,7 @@ func (s *Service) writeReceivedAuditTx(ctx context.Context, tx *sql.Tx, req NewR
 			Env:            row.Env,
 			EndpointSlug:   row.EndpointSlug,
 			ConnectionName: row.ConnectionName,
-			DetailsJSON:    row.ChangeRequestJSON,
+			DetailsJSON:    req.ChangeRequest,
 		})
 	}
 	return s.store.AppendToolCallTx(ctx, tx, &audit.ToolCallRow{
@@ -555,6 +612,14 @@ func (s *Service) Decide(ctx context.Context, req DecideRequest) (store.Approval
 	}
 	if req.Action == DecisionApprove && cur.CommentPolicy == "required" && comment == "" {
 		return store.Approval{}, ErrCommentRequired
+	}
+	// Approve only what GRAI made: a request whose content changed in grai.db is
+	// refused and stays PENDING. Declining is always allowed, so the person can
+	// clear such a request.
+	if req.Action == DecisionApprove {
+		if err := VerifyContent(s.store.Vault(), cur); err != nil {
+			return store.Approval{}, err
+		}
 	}
 
 	toStatus := store.ApprovalStatusRejected
@@ -818,16 +883,8 @@ func (s *Service) VerifyBeforeExecute(ctx context.Context, id string, opts Verif
 	}
 
 	// 1. Verify Row MAC, Digest, and ActionSHA256.
-	if !store.VerifyApproval(v, row) {
-		return VerifiedApproval{}, fmt.Errorf("%w: approval row MAC verification failed", ErrVerifyRefused)
-	}
-	reDigest, err := ComputeDigest(row.Kind, row.CallJSON, row.ActionPreviewJSON, row.PreparedStateJSON)
-	if err != nil || reDigest != row.Digest {
-		return VerifiedApproval{}, fmt.Errorf("%w: approval digest changed outside GRAI", ErrVerifyRefused)
-	}
-	reActionSHA, err := s.actionSHA256(row.ActionPreviewJSON)
-	if err != nil || reActionSHA != row.ActionSHA256 {
-		return VerifiedApproval{}, fmt.Errorf("%w: approval action hash changed outside GRAI", ErrVerifyRefused)
+	if err := VerifyContent(v, row); err != nil {
+		return VerifiedApproval{}, fmt.Errorf("%w: %w", ErrVerifyRefused, err)
 	}
 
 	// 2. Verify Endpoint exists, MAC valid, slug unchanged, enabled.

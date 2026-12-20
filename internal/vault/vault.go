@@ -12,11 +12,10 @@
 //     generation, mode="file", keyProtection, keyAccount) so SQLite can MAC-track
 //     keyring generation to detect rollback while preserving full backward
 //     compatibility across key-protection upgrades.
-//   - Purpose-scoped 256-bit subkeys are derived via HKDF-SHA256 for:
-//       * secrets    (XChaCha20-Poly1305 with AAD "secret:<id>:v<version>")
-//       * row-mac    (HMAC-SHA256)
-//       * audit-head (HMAC-SHA256)
-//       * handles    (XChaCha20-Poly1305 sealed opaque handles, max 8192B payload)
+//   - Purpose-scoped 256-bit subkeys are derived via HKDF-SHA256 for secrets
+//     (XChaCha20-Poly1305 with AAD "secret:<id>:v<version>"), row MACs
+//     (HMAC-SHA256), the audit head (HMAC-SHA256) and handles (XChaCha20-Poly1305
+//     sealed opaque handles, max 8192B payload).
 //   - An ephemeral ECDH P-256 keypair per daemon session decrypts browser widget
 //     secret submissions (ECDH P-256 + HKDF-SHA256 + AES-256-GCM bound to a
 //     one-time form ticket AAD).
@@ -96,7 +95,8 @@ type KeyringMeta struct {
 // WidgetEnvelope carries a browser/client-encrypted secret submission for a one-time form ticket.
 //
 // Canonical WebCrypto JWK format (emitted by ui/screens/transport.js):
-//   {"alg":"ECDH-P256-HKDF-AES256GCM","epk":{"kty":"EC","crv":"P-256","x":"...","y":"..."},"iv":"...","ct":"...","ticket":"...","field":"..."}
+//
+//	{"alg":"ECDH-P256-HKDF-AES256GCM","epk":{"kty":"EC","crv":"P-256","x":"...","y":"..."},"iv":"...","ct":"...","ticket":"...","field":"..."}
 //
 // Legacy raw/SPKI format (ephemeralPubKey/salt/nonce/ciphertext) is also accepted for backward compatibility.
 type WidgetEnvelope struct {
@@ -454,6 +454,14 @@ func (v *Vault) Close() {
 	v.auditHeadKey = nil
 	v.handleKey = nil
 	v.ecdhPriv = nil
+}
+
+// Closed reports whether Close has run. A closed vault holds no keys, and every
+// operation that needs one fails or reports a mismatch.
+func (v *Vault) Closed() bool {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.closed
 }
 
 // Dir returns the vault directory path (<home>/vault).
