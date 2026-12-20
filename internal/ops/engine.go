@@ -408,6 +408,11 @@ func (e *Engine) ExpirePendingApprovals(ctx context.Context) (int, error) {
 	n, err := e.approvals.ExpireDue(ctx)
 	_, _ = e.approvals.ForgetExpiredResults(ctx)
 	_, _ = e.store.PurgeExpiredFormTickets(ctx)
+	if purged, perr := e.store.PurgeExpiredConnectionDrafts(ctx); perr == nil {
+		for _, id := range purged {
+			e.takeDraftHealth(id)
+		}
+	}
 	for _, row := range due {
 		e.notifyApproval(row.ID, row.Handle)
 	}

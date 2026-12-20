@@ -25,6 +25,14 @@ import (
 
 const draftTTL = 2 * time.Hour
 
+// directSubmissionTTL is the life of the temporary draft of a direct submission. It
+// holds secrets the person typed, so a crash must not keep them for draftTTL.
+const directSubmissionTTL = 15 * time.Minute
+
+// approvalDraftMargin keeps a draft alive this long past its change request's expiry,
+// and past the start of its approved commit.
+const approvalDraftMargin = 30 * time.Minute
+
 // CreateDraft stages a new non-secret connection draft.
 // Any attempt to pass plaintext values at secret schema pointers is refused.
 func (e *Engine) CreateDraft(ctx context.Context, req CreateDraftRequest) (DraftSummary, error) {
@@ -675,6 +683,10 @@ func (e *Engine) CommitDraft(ctx context.Context, req CommitDraftRequest) (Commi
 	if err != nil {
 		return CommitDraftResult{}, err
 	}
+	// The draft stays while its request waits, so the person's approval finds it.
+	if cur, gerr := e.store.GetConnectionDraft(ctx, d.ID); gerr == nil {
+		_, _ = e.store.ExtendConnectionDraft(ctx, cur, ticket.Approval.ExpiresAt+approvalDraftMargin.Milliseconds())
+	}
 	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	card := e.BuildApprovalCard(ctx, ticket.Approval)
 	return CommitDraftResult{
@@ -910,7 +922,7 @@ func (e *Engine) stageDirectSubmission(ctx context.Context, sub DirectConnection
 		Status:           "draft",
 		CreatedAt:        now.UnixMilli(),
 		UpdatedAt:        now.UnixMilli(),
-		ExpiresAt:        now.Add(draftTTL).UnixMilli(),
+		ExpiresAt:        now.Add(directSubmissionTTL).UnixMilli(),
 	}
 	if err := e.store.CreateConnectionDraft(ctx, &d); err != nil {
 		return store.ConnectionDraft{}, err

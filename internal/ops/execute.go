@@ -1572,6 +1572,11 @@ func (e *Engine) executeApprovedChangeRequest(ctx context.Context, ap store.Appr
 			applyErr = fmt.Errorf("connection draft %s expired or not found: %w", draftID, err)
 			break
 		}
+		// The commit may take a while (an external server is asked for its tools):
+		// the draft and its secrets stay for it.
+		if extended, xerr := e.store.ExtendConnectionDraft(ctx, d, e.store.Now().Add(approvalDraftMargin).UnixMilli()); xerr == nil {
+			d = extended
+		}
 		approved, _ := cr["draftDigest"].(string)
 		current, err := e.draftDigest(ctx, d)
 		if err != nil {

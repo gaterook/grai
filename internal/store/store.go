@@ -1698,6 +1698,9 @@ func (s *Store) CreateConnectionDraft(ctx context.Context, d *ConnectionDraft) e
 	if len(d.SecretFieldsJSON) == 0 {
 		d.SecretFieldsJSON = json.RawMessage(`[]`)
 	}
+	if err := checkDraftLifetime(*d); err != nil {
+		return err
+	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO connection_drafts(id, name, type, env, config_json, secret_fields_json, status, created_at, updated_at, expires_at)
 		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1721,11 +1724,18 @@ func (s *Store) GetConnectionDraft(ctx context.Context, id string) (ConnectionDr
 	}
 	d.ConfigJSON = json.RawMessage(cfg)
 	d.SecretFieldsJSON = json.RawMessage(sf)
+	if d.ExpiresAt <= s.now().UnixMilli() {
+		return ConnectionDraft{}, &DraftExpiredError{ID: d.ID, ExpiresAt: d.ExpiresAt}
+	}
 	return d, nil
 }
 
+// UpdateConnectionDraft saves a draft's name, type, settings, secret fields and status.
+// It never changes when the draft expires (only ExtendConnectionDraft does) and refuses
+// a draft that has expired.
 func (s *Store) UpdateConnectionDraft(ctx context.Context, d *ConnectionDraft) error {
-	d.UpdatedAt = s.now().UnixMilli()
+	nowMs := s.now().UnixMilli()
+	d.UpdatedAt = nowMs
 	if len(d.ConfigJSON) == 0 {
 		d.ConfigJSON = json.RawMessage(`{}`)
 	}
@@ -1733,13 +1743,14 @@ func (s *Store) UpdateConnectionDraft(ctx context.Context, d *ConnectionDraft) e
 		d.SecretFieldsJSON = json.RawMessage(`[]`)
 	}
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE connection_drafts SET name=?, type=?, env=?, config_json=?, secret_fields_json=?, status=?, updated_at=?, expires_at=? WHERE id=?`,
-		d.Name, d.Type, d.Env, string(d.ConfigJSON), string(d.SecretFieldsJSON), d.Status, d.UpdatedAt, d.ExpiresAt, d.ID)
+		`UPDATE connection_drafts SET name=?, type=?, env=?, config_json=?, secret_fields_json=?, status=?, updated_at=?
+		 WHERE id=? AND expires_at > ?`,
+		d.Name, d.Type, d.Env, string(d.ConfigJSON), string(d.SecretFieldsJSON), d.Status, d.UpdatedAt, d.ID, nowMs)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
+		return s.draftWriteRefusal(ctx, s.db, d.ID, nowMs)
 	}
 	return nil
 }
@@ -1759,9 +1770,10 @@ func (s *Store) DeleteConnectionDraft(ctx context.Context, id string) error {
 // are still the expected ones, those a test ran with, and says whether it did. A change
 // made while the test ran wins over what the test would write.
 func (s *Store) UpdateTestedConnectionDraft(ctx context.Context, id string, expected, config json.RawMessage, status string) (bool, error) {
+	nowMs := s.now().UnixMilli()
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE connection_drafts SET config_json=?, status=?, updated_at=? WHERE id=? AND config_json=?`,
-		string(config), status, s.now().UnixMilli(), id, string(expected))
+		`UPDATE connection_drafts SET config_json=?, status=?, updated_at=? WHERE id=? AND config_json=? AND expires_at > ?`,
+		string(config), status, nowMs, id, string(expected), nowMs)
 	if err != nil {
 		return false, err
 	}
@@ -1773,9 +1785,10 @@ func (s *Store) UpdateTestedConnectionDraft(ctx context.Context, id string, expe
 // the type and the list of secret fields) only while the draft still has the expected
 // settings, those the import started from, and says whether it did.
 func (s *Store) UpdateImportedConnectionDraft(ctx context.Context, id string, expected, config json.RawMessage, connType string, secretFields json.RawMessage) (bool, error) {
+	nowMs := s.now().UnixMilli()
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE connection_drafts SET config_json=?, type=?, secret_fields_json=?, updated_at=? WHERE id=? AND config_json=?`,
-		string(config), connType, string(secretFields), s.now().UnixMilli(), id, string(expected))
+		`UPDATE connection_drafts SET config_json=?, type=?, secret_fields_json=?, updated_at=? WHERE id=? AND config_json=? AND expires_at > ?`,
+		string(config), connType, string(secretFields), nowMs, id, string(expected), nowMs)
 	if err != nil {
 		return false, err
 	}
@@ -1793,10 +1806,11 @@ func (s *Store) DeleteDraftSecrets(ctx context.Context, draftID string) (int64, 
 	return res.RowsAffected()
 }
 
+// ListConnectionDrafts lists the drafts that have not expired.
 func (s *Store) ListConnectionDrafts(ctx context.Context) ([]ConnectionDraft, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, name, type, env, config_json, secret_fields_json, status, created_at, updated_at, expires_at
-		 FROM connection_drafts ORDER BY updated_at DESC`)
+		 FROM connection_drafts WHERE expires_at > ? ORDER BY updated_at DESC`, s.now().UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -1827,9 +1841,21 @@ func (s *Store) PutDraftSecret(ctx context.Context, draftID, field string, plain
 	nowMs := s.now().UnixMilli()
 	var meta SecretMeta
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		// A secret goes only into a draft that is still alive.
+		var expiresAt int64
+		err := tx.QueryRowContext(ctx, `SELECT expires_at FROM connection_drafts WHERE id=?`, draftID).Scan(&expiresAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if expiresAt <= nowMs {
+			return &DraftExpiredError{ID: draftID, ExpiresAt: expiresAt}
+		}
 		var existingID string
 		var existingVer int
-		err := tx.QueryRowContext(ctx,
+		err = tx.QueryRowContext(ctx,
 			`SELECT id, version FROM draft_secrets WHERE draft_id=? AND field=?`, draftID, field).Scan(&existingID, &existingVer)
 		if errors.Is(err, sql.ErrNoRows) {
 			id := "draft:" + draftID + ":" + field
@@ -1866,19 +1892,26 @@ func (s *Store) PutDraftSecret(ctx context.Context, draftID, field string, plain
 	return meta, err
 }
 
+// GetDraftSecret decrypts a secret of a draft that has not expired. The secret of an
+// expired draft is never decrypted: the draft's expiry comes from the same read.
 func (s *Store) GetDraftSecret(ctx context.Context, draftID, field string) ([]byte, SecretMeta, error) {
 	var m SecretMeta
 	var ct []byte
 	var metaStr string
+	var expiresAt int64
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, draft_id, field, version, ciphertext, source, metadata_json, updated_at
-		 FROM draft_secrets WHERE draft_id=? AND field=?`, draftID, field).
-		Scan(&m.ID, &m.ConnectionID, &m.Field, &m.Version, &ct, &m.Source, &metaStr, &m.UpdatedAt)
+		`SELECT s.id, s.draft_id, s.field, s.version, s.ciphertext, s.source, s.metadata_json, s.updated_at, d.expires_at
+		 FROM draft_secrets s JOIN connection_drafts d ON d.id = s.draft_id
+		 WHERE s.draft_id=? AND s.field=?`, draftID, field).
+		Scan(&m.ID, &m.ConnectionID, &m.Field, &m.Version, &ct, &m.Source, &metaStr, &m.UpdatedAt, &expiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, SecretMeta{}, ErrNotFound
 	}
 	if err != nil {
 		return nil, SecretMeta{}, err
+	}
+	if expiresAt <= s.now().UnixMilli() {
+		return nil, SecretMeta{}, &DraftExpiredError{ID: draftID, ExpiresAt: expiresAt}
 	}
 	m.MetadataJSON = json.RawMessage(metaStr)
 	pt, err := s.vault.DecryptSecret(m.ID, m.Version, ct)
