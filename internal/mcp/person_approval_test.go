@@ -1,9 +1,12 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -200,18 +203,29 @@ func TestOpenInGRAIWithoutAWebServerPointsToTheCLI(t *testing.T) {
 	}
 }
 
-// signInTarget returns the page a one-time sign-in link opens.
-func signInTarget(t *testing.T, s *Session, link string) string {
+// signInTarget returns the page a one-time sign-in link opens. Sign-in links live only
+// in the web server's memory, so the test opens the link and reads the sign-in page.
+func signInTarget(t *testing.T, _ *Session, link string) string {
 	t.Helper()
-	i := strings.LastIndex(link, "/t/")
-	if i < 0 {
+	if !strings.Contains(link, "/t/") {
 		t.Fatalf("expected a one-time sign-in link, got %s", link)
 	}
-	ft, err := s.engine.Store().GetFormTicket(context.Background(), link[i+3:])
-	if err != nil || ft.Kind != "signin" {
-		t.Fatalf("expected a sign-in ticket behind %s, got %+v, %v", link, ft, err)
+	resp, err := http.Get(link)
+	if err != nil {
+		t.Fatalf("open %s: %v", link, err)
 	}
-	return ft.TargetID
+	page, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	const open = `<script id="grai-signin" type="application/json">`
+	var data struct {
+		Target string `json:"target"`
+	}
+	i := bytes.Index(page, []byte(open))
+	j := bytes.Index(page[max(i, 0):], []byte("</script>"))
+	if resp.StatusCode != http.StatusOK || i < 0 || j < 0 || json.Unmarshal(page[i+len(open):i+j], &data) != nil || data.Target == "" {
+		t.Fatalf("expected a sign-in page behind %s, got status %d", link, resp.StatusCode)
+	}
+	return data.Target
 }
 
 func toolText(res map[string]any) string {

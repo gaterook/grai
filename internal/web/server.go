@@ -38,7 +38,12 @@ const (
 	sessionMaxAge      = 7 * 24 * time.Hour
 	maxSessions        = 32
 	signInTicketTTL    = 2 * time.Minute
-	signInTicketKind   = "signin"
+
+	// maxSignInLinks bounds the sign-in links the server remembers, live or spent.
+	maxSignInLinks = 256
+	// spentSignInLinkMemory is how long a link is remembered after it expired, so that
+	// opening it again is answered as a used link rather than an unknown one.
+	spentSignInLinkMemory = 30 * time.Minute
 )
 
 // webSession is one browser that GRAI signed in. Every session has its own CSRF token.
@@ -47,6 +52,25 @@ type webSession struct {
 	created  time.Time
 	lastSeen time.Time
 }
+
+// signInLink is a one-time sign-in link. It lives only in this server's memory, never
+// in grai.db: a program that can write the database cannot add a link that signs a
+// browser in, and one that can read it cannot race the person's browser to a real
+// link (store M1).
+type signInLink struct {
+	target  string
+	created time.Time
+	expires time.Time
+	used    bool
+}
+
+type signInLinkState int
+
+const (
+	signInLinkUnknown signInLinkState = iota
+	signInLinkSpent                   // used or expired
+	signInLinkFresh                   // unused and unexpired: now used
+)
 
 // Server is a lazily started 127.0.0.1 ephemeral-port HTTP server backed by ops.Engine.
 //
@@ -59,6 +83,9 @@ type Server struct {
 
 	sessMu   sync.Mutex
 	sessions map[string]*webSession
+
+	linkMu      sync.Mutex
+	signInLinks map[string]*signInLink
 
 	mu      sync.Mutex
 	ln      net.Listener
@@ -129,6 +156,10 @@ func (s *Server) Close(ctx context.Context) error {
 	s.baseURL = ""
 	s.port = 0
 	s.mu.Unlock()
+	// Links for this address die with it.
+	s.linkMu.Lock()
+	s.signInLinks = nil
+	s.linkMu.Unlock()
 	if srv == nil {
 		return nil
 	}
@@ -180,15 +211,61 @@ func (s *Server) ApprovalsURL() (string, error) {
 // OneTimeSignInURL returns a link that signs one browser in to GRAI and then shows
 // target, a path on this server. The link works once and for two minutes. It is for
 // the person's browser and the local command line only: never return it over MCP.
-func (s *Server) OneTimeSignInURL(ctx context.Context, target string) (string, error) {
+// The link exists only in this server's memory.
+func (s *Server) OneTimeSignInURL(_ context.Context, target string) (string, error) {
 	if !isLocalPath(target) {
 		return "", fmt.Errorf("%w: sign-in target must be a path on GRAI's page, got %q", ops.ErrInvalidInput, target)
 	}
-	ft, err := s.engine.CreateFormTicket(ctx, "loopback", signInTicketKind, target, "", signInTicketTTL)
+	if _, err := s.EnsureStarted(); err != nil {
+		return "", err
+	}
+	id, err := randomHexToken(32)
 	if err != nil {
 		return "", err
 	}
-	return s.ticketURL(ft.Ticket)
+	s.addSignInLink(id, target, time.Now())
+	return s.ticketURL(id)
+}
+
+// addSignInLink remembers a new sign-in link. It first forgets links that expired
+// long ago and, when the server still remembers too many, the oldest ones.
+func (s *Server) addSignInLink(id, target string, now time.Time) {
+	s.linkMu.Lock()
+	defer s.linkMu.Unlock()
+	if s.signInLinks == nil {
+		s.signInLinks = make(map[string]*signInLink)
+	}
+	for key, link := range s.signInLinks {
+		if now.Sub(link.expires) > spentSignInLinkMemory {
+			delete(s.signInLinks, key)
+		}
+	}
+	for len(s.signInLinks) >= maxSignInLinks {
+		oldest := ""
+		for key, link := range s.signInLinks {
+			if oldest == "" || link.created.Before(s.signInLinks[oldest].created) {
+				oldest = key
+			}
+		}
+		delete(s.signInLinks, oldest)
+	}
+	s.signInLinks[id] = &signInLink{target: target, created: now, expires: now.Add(signInTicketTTL)}
+}
+
+// useSignInLink uses a sign-in link: a fresh link becomes used and gives its target
+// once. A used or expired link gives its target with signInLinkSpent.
+func (s *Server) useSignInLink(id string, now time.Time) (string, signInLinkState) {
+	s.linkMu.Lock()
+	defer s.linkMu.Unlock()
+	link, ok := s.signInLinks[id]
+	if !ok {
+		return "", signInLinkUnknown
+	}
+	if link.used || !now.Before(link.expires) {
+		return link.target, signInLinkSpent
+	}
+	link.used = true
+	return link.target, signInLinkFresh
 }
 
 // isLocalPath accepts "/path?query" on this server and nothing that could leave it.
@@ -432,19 +509,20 @@ func (s *Server) routes() http.Handler {
 // ── Page Handlers ───────────────────────────────────────────────────────────────────────────────
 
 func (s *Server) handleTicketEntry(w http.ResponseWriter, r *http.Request) {
-	ticketID := strings.TrimSpace(r.PathValue("ticketId"))
-	ticket, err := s.engine.Store().GetFormTicket(r.Context(), ticketID)
-	// Only a sign-in link opens anything here. GRAI's pages carry no data, and a
-	// connection-form ticket is used only through the API.
-	if err != nil || ticket.Kind != signInTicketKind {
+	// Only a sign-in link opens anything here, and sign-in links live only in this
+	// server's memory: grai.db is never asked, so no row in it signs a browser in
+	// (store M1). GRAI's pages carry no data, and a connection-form ticket is used only
+	// through the API.
+	target, state := s.useSignInLink(strings.TrimSpace(r.PathValue("ticketId")), time.Now())
+	switch state {
+	case signInLinkUnknown:
 		http.Error(w, "Invalid or unknown ticket.", http.StatusNotFound)
 		return
-	}
-	if ticket.Consumed || s.engine.Store().Now().UnixMilli() >= ticket.ExpiresAt {
+	case signInLinkSpent:
 		// A browser that opens its sign-in link a second time is already signed in: give it
 		// its session's token again, in case its storage lost it, and show the page.
-		if csrf, ok := s.sessionFromRequest(r); ok && isLocalPath(ticket.TargetID) {
-			renderSignInPage(w, csrf, ticket.TargetID)
+		if csrf, ok := s.sessionFromRequest(r); ok && isLocalPath(target) {
+			renderSignInPage(w, csrf, target)
 			return
 		}
 		http.Error(w, "This one-time link has expired or was already used.", http.StatusGone)
@@ -452,10 +530,6 @@ func (s *Server) handleTicketEntry(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// A sign-in link works once: it gives this browser a session, then shows the page.
-	if _, err := s.engine.Store().ConsumeFormTicket(r.Context(), ticket.ID); err != nil {
-		http.Error(w, "This one-time link has expired or was already used.", http.StatusGone)
-		return
-	}
 	csrf, ok := s.sessionFromRequest(r)
 	if !ok {
 		id, token, err := s.newSession()
@@ -466,7 +540,6 @@ func (s *Server) handleTicketEntry(w http.ResponseWriter, r *http.Request) {
 		s.setSessionCookie(w, id)
 		csrf = token
 	}
-	target := ticket.TargetID
 	if !isLocalPath(target) {
 		target = "/console"
 	}

@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/cookiejar"
 	"strings"
@@ -10,6 +11,32 @@ import (
 
 	"github.com/gaterook/grai/internal/ops"
 )
+
+// storeSignInKind is the kind that sign-in tickets had in grai.db's form_tickets. The
+// server neither writes nor reads such rows; the tests plant them.
+const storeSignInKind = "signin"
+
+// signInLinkID returns the id of a sign-in link.
+func signInLinkID(t *testing.T, link string) string {
+	t.Helper()
+	i := strings.LastIndex(link, "/t/")
+	if i < 0 || link[i+3:] == "" {
+		t.Fatalf("not a sign-in link: %s", link)
+	}
+	return link[i+3:]
+}
+
+// expireSignInLink makes a sign-in link expire now.
+func expireSignInLink(t *testing.T, srv *Server, link string) {
+	t.Helper()
+	srv.linkMu.Lock()
+	defer srv.linkMu.Unlock()
+	l, ok := srv.signInLinks[signInLinkID(t, link)]
+	if !ok {
+		t.Fatalf("the server does not know %s", link)
+	}
+	l.expires = time.Now().Add(-time.Second)
+}
 
 func newSignInTestServer(t *testing.T) (*ops.Engine, *Server, string) {
 	t.Helper()
@@ -33,7 +60,7 @@ func newSignInTestServer(t *testing.T) (*ops.Engine, *Server, string) {
 
 func TestSignInLinkWorksOnceAndOnlyForLocalPages(t *testing.T) {
 	ctx := context.Background()
-	eng, srv, base := newSignInTestServer(t)
+	_, srv, base := newSignInTestServer(t)
 
 	for _, target := range []string{"", "console", "//evil.example/x", "http://evil.example/", "/\\evil.example", "/console\r\nX: y"} {
 		if _, err := srv.OneTimeSignInURL(ctx, target); err == nil {
@@ -75,12 +102,12 @@ func TestSignInLinkWorksOnceAndOnlyForLocalPages(t *testing.T) {
 	}
 
 	// An expired link does not sign in either.
-	ft, err := eng.CreateFormTicket(ctx, "loopback", signInTicketKind, "/console", "", time.Millisecond)
+	expired, err := srv.OneTimeSignInURL(ctx, "/console")
 	if err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(20 * time.Millisecond)
-	if code, cookies := getNoSession(t, base+"/t/"+ft.Ticket); code != http.StatusGone || cookies != 0 {
+	expireSignInLink(t, srv, expired)
+	if code, cookies := getNoSession(t, expired); code != http.StatusGone || cookies != 0 {
 		t.Fatalf("an expired sign-in link must not sign in: status %d, %d cookies", code, cookies)
 	}
 
@@ -156,7 +183,7 @@ func TestOnlyConnectionFormTicketsCarrySecrets(t *testing.T) {
 		t.Fatalf("the page must not mint other ticket kinds, got %d", resp.StatusCode)
 	}
 
-	ft, err := eng.CreateFormTicket(ctx, "loopback", signInTicketKind, "/console", "", time.Minute)
+	ft, err := eng.CreateFormTicket(ctx, "loopback", storeSignInKind, "/console", "", time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,5 +267,140 @@ func TestSessionsAreBoundedAndExpire(t *testing.T) {
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: id})
 	if _, ok := srv.sessionFromRequest(req); ok {
 		t.Fatal("expected a session past its maximum age to expire")
+	}
+}
+
+// Store M1: sign-in links live only in the web server's memory. A row in grai.db never
+// signs a browser in, whoever wrote it, and the links GRAI makes never reach grai.db, so
+// a program that reads it cannot race the person's browser to one.
+func TestSignInLinksLiveOnlyInMemory(t *testing.T) {
+	ctx := context.Background()
+	eng, srv, base := newSignInTestServer(t)
+	db := eng.Store().DB()
+	countTickets := func(where string, args ...any) int {
+		t.Helper()
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM form_tickets`+where, args...).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// A sign-in row planted by a program that can write grai.db, raw or through the engine.
+	const planted = "ft_planted0000000000000000"
+	if _, err := db.ExecContext(ctx, `INSERT INTO form_tickets(id, client_id, kind, target_id, field, consumed, created_at, expires_at)
+		VALUES(?, 'loopback', ?, '/console', '', 0, 0, 9999999999999)`, planted, storeSignInKind); err != nil {
+		t.Fatal(err)
+	}
+	viaEngine, err := eng.CreateFormTicket(ctx, "loopback", storeSignInKind, "/approvals", "", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jar, _ := cookiejar.New(nil)
+	signedIn := &http.Client{Jar: jar}
+	csrf := signIn(t, srv, signedIn, "/console")
+	for _, id := range []string{planted, viaEngine.Ticket} {
+		for _, client := range []*http.Client{{}, signedIn} {
+			resp, err := client.Get(base + "/t/" + id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := readBody(t, resp)
+			if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusGone {
+				t.Fatalf("a planted sign-in row %s: status %d", id, resp.StatusCode)
+			}
+			if len(resp.Cookies()) != 0 || resp.Header.Get("Set-Cookie") != "" || strings.Contains(body, "grai-signin") ||
+				strings.Contains(body, "csrf") || strings.Contains(body, csrf) {
+				t.Fatalf("a planted sign-in row %s gave a cookie or a token: %q", id, body)
+			}
+		}
+	}
+	srv.sessMu.Lock()
+	sessions := len(srv.sessions)
+	srv.sessMu.Unlock()
+	if sessions != 1 {
+		t.Fatalf("planted rows made %d sessions", sessions-1)
+	}
+
+	// The links GRAI makes never reach grai.db.
+	before := countTickets("")
+	link, err := srv.OneTimeSignInURL(ctx, "/approvals?id=ap_m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := signInLinkID(t, link)
+	if n := countTickets(` WHERE id = ? OR target_id = ?`, id, "/approvals?id=ap_m1"); n != 0 || countTickets("") != before {
+		t.Fatalf("a sign-in link reached grai.db: %d rows with its id or target", n)
+	}
+	if _, err := eng.Store().GetFormTicket(ctx, id); err == nil {
+		t.Fatal("grai.db knows the sign-in link")
+	}
+	if len(id) != 64 {
+		t.Fatalf("a sign-in link's id carries 256 random bits, got %q", id)
+	}
+
+	// The link works once, in one browser.
+	freshJar, _ := cookiejar.New(nil)
+	fresh := &http.Client{Jar: freshJar}
+	if _, target := openSignInPage(t, fresh, link); target != "/approvals?id=ap_m1" {
+		t.Fatalf("the link leads to %q", target)
+	}
+	if code, cookies := getNoSession(t, link); code != http.StatusGone || cookies != 0 {
+		t.Fatalf("a used link: status %d, %d cookies", code, cookies)
+	}
+	// An id GRAI never made is unknown, and so is an unused link once GRAI's page has
+	// stopped: the links die with the address.
+	if code, cookies := getNoSession(t, base+"/t/"+strings.Repeat("0", 64)); code != http.StatusNotFound || cookies != 0 {
+		t.Fatalf("an unknown link: status %d, %d cookies", code, cookies)
+	}
+	unused, err := srv.OneTimeSignInURL(ctx, "/console")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := srv.EnsureStarted()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, cookies := getNoSession(t, restarted+"/t/"+signInLinkID(t, unused)); code != http.StatusNotFound || cookies != 0 {
+		t.Fatalf("a link from before a restart: status %d, %d cookies", code, cookies)
+	}
+}
+
+func TestSignInLinksAreBounded(t *testing.T) {
+	srv := &Server{}
+	now := time.Now()
+	srv.addSignInLink("first", "/console", now)
+	for i := 0; i < maxSignInLinks+10; i++ {
+		srv.addSignInLink(fmt.Sprintf("link-%d", i), "/console", now.Add(time.Duration(i+1)*time.Millisecond))
+	}
+	if len(srv.signInLinks) != maxSignInLinks {
+		t.Fatalf("the server remembers %d links, want at most %d", len(srv.signInLinks), maxSignInLinks)
+	}
+	if _, state := srv.useSignInLink("first", now); state != signInLinkUnknown {
+		t.Fatal("the oldest link must be forgotten first")
+	}
+	newest := fmt.Sprintf("link-%d", maxSignInLinks+9)
+	if target, state := srv.useSignInLink(newest, now); state != signInLinkFresh || target != "/console" {
+		t.Fatalf("the newest link: %q %v", target, state)
+	}
+	if _, state := srv.useSignInLink(newest, now); state != signInLinkSpent {
+		t.Fatal("a link works once")
+	}
+
+	// A link is spent when it expires, and forgotten a while after.
+	srv = &Server{}
+	srv.addSignInLink("old", "/console", now)
+	if _, state := srv.useSignInLink("old", now.Add(signInTicketTTL)); state != signInLinkSpent {
+		t.Fatal("a link must expire after its time")
+	}
+	srv.addSignInLink("new", "/console", now.Add(signInTicketTTL+spentSignInLinkMemory+time.Second))
+	if _, state := srv.useSignInLink("old", now); state != signInLinkUnknown || len(srv.signInLinks) != 1 {
+		t.Fatalf("a link long expired must be forgotten: %d links", len(srv.signInLinks))
+	}
+	if _, state := srv.useSignInLink("", now); state != signInLinkUnknown {
+		t.Fatal("an empty id is no link")
 	}
 }
