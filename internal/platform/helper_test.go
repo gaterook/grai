@@ -66,6 +66,18 @@ func runHelper(mode string) int {
 		_, _ = io.Copy(io.Discard, os.Stdin)
 		_ = conn.Close()
 		return 0
+	case "dial-tcp":
+		// Connect to the TCP address in the first argument and stay connected
+		// until stdin closes.
+		conn, err := net.Dial("tcp", helperArg(0))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Println("ready")
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		_ = conn.Close()
+		return 0
 	case "dial-unix":
 		// Connect to the Unix socket in the first argument and stay connected
 		// until stdin closes.
