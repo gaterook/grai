@@ -231,3 +231,17 @@ func clientPathsForHome(userHome string) ClientConfigPaths {
 	}
 	return out
 }
+
+// daemonServerPID returns the PID of the process serving the named pipe that
+// conn is connected to, or 0 when Windows does not report it.
+func daemonServerPID(conn net.Conn) int {
+	fd, ok := conn.(interface{ Fd() uintptr })
+	if !ok {
+		return 0
+	}
+	var pid uint32
+	if err := windows.GetNamedPipeServerProcessId(windows.Handle(fd.Fd()), &pid); err != nil {
+		return 0
+	}
+	return int(pid)
+}

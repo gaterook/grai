@@ -131,3 +131,13 @@ func SetOwnerOnlyACL(path string, isDir bool) error {
 	}
 	return os.Chmod(path, mode)
 }
+
+// daemonServerPID returns the PID of the process at the other end of a daemon
+// socket connection, or 0 when the kernel does not report it.
+func daemonServerPID(conn net.Conn) int {
+	peer, err := SocketPeer(conn)
+	if err != nil {
+		return 0
+	}
+	return peer.PID
+}

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"strings"
@@ -31,6 +32,52 @@ func runHelper(mode string) int {
 		return 0
 	case "exit":
 		return 0
+	case "serve-daemon":
+		// Listen on the daemon endpoint of the home in the first argument and
+		// keep accepted connections open until stdin closes.
+		ln, _, err := ListenDaemon(helperArg(0))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		go func() {
+			var conns []net.Conn
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				conns = append(conns, conn)
+			}
+		}()
+		fmt.Println("ready")
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		_ = ln.Close()
+		return 0
+	case "dial-daemon":
+		// Connect to the daemon endpoint of the home in the first argument and
+		// stay connected until stdin closes.
+		conn, err := DialDaemon(helperArg(0), 10*time.Second)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Println("ready")
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		_ = conn.Close()
+		return 0
+	case "dial-unix":
+		// Connect to the Unix socket in the first argument and stay connected
+		// until stdin closes.
+		conn, err := net.Dial("unix", helperArg(0))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Println("ready")
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		_ = conn.Close()
+		return 0
 	default:
 		if h, ok := extraHelpers[mode]; ok {
 			return h()
@@ -38,6 +85,14 @@ func runHelper(mode string) int {
 		fmt.Fprintf(os.Stderr, "unknown helper mode %q\n", mode)
 		return 2
 	}
+}
+
+// helperArg returns the i-th argument that startHelper passed to the helper.
+func helperArg(i int) string {
+	if len(os.Args) < 3+i {
+		return ""
+	}
+	return os.Args[2+i]
 }
 
 // extraHelpers lets OS-specific test files add helper modes.
@@ -54,6 +109,13 @@ type helperProcess struct {
 // the child when the test ends.
 func startHelper(t *testing.T, mode string, wantReady bool, args ...string) *helperProcess {
 	t.Helper()
+	return startHelperWith(t, mode, wantReady, nil, args...)
+}
+
+// startHelperWith is startHelper with a function that adjusts the command
+// before it starts, such as to run it as another user.
+func startHelperWith(t *testing.T, mode string, wantReady bool, adjust func(*exec.Cmd), args ...string) *helperProcess {
+	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -69,6 +131,9 @@ func startHelper(t *testing.T, mode string, wantReady bool, args ...string) *hel
 		t.Fatal(err)
 	}
 	cmd.Stderr = os.Stderr
+	if adjust != nil {
+		adjust(cmd)
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
