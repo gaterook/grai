@@ -16,6 +16,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/gaterook/grai/internal/localpath"
 	"gopkg.in/yaml.v3"
 )
 
@@ -86,12 +87,24 @@ type scanCandidate struct {
 
 // ScanRepo walks repoPath safely (max depth 5, max 2000 files, skipping vendor/build/git dirs
 // and symlinks) and discovers configured databases and services with STRICT ZERO-DISCLOSURE.
+// repoPath must be a full path on this computer's own drives (a leading ~ is expanded);
+// network, device and relative paths are refused before any file-system call.
 func ScanRepo(repoPath string, graiHome string) (*RepoScanReport, error) {
 	if strings.TrimSpace(repoPath) == "" {
 		return nil, errors.New("secretimport: repoPath is required")
 	}
-	absRepo, err := filepath.Abs(filepath.Clean(repoPath))
+	// A full path on this computer's own drives, with every link target
+	// checked, before any file-system call on it.
+	home, _ := os.UserHomeDir()
+	expanded, err := localpath.ExpandHome(repoPath, home)
 	if err != nil {
+		return nil, err
+	}
+	if err := localpath.CheckLocal(expanded); err != nil {
+		return nil, err
+	}
+	absRepo := filepath.Clean(expanded)
+	if _, err := localpath.Resolve(absRepo, localpath.FollowLocalLinks); err != nil {
 		return nil, err
 	}
 	if err := refuseBroadScanRoot(absRepo); err != nil {

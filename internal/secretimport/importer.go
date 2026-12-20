@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/gaterook/grai/internal/localpath"
 	"github.com/gaterook/grai/internal/vault"
 	"gopkg.in/yaml.v3"
 )
@@ -35,6 +36,7 @@ var (
 	ErrInvalidSelector   = errors.New("secretimport: invalid selector")
 	ErrForbiddenEnv      = errors.New("secretimport: refusing to import internal GRAI_* environment variable")
 	ErrUnsupportedScheme = errors.New("secretimport: unsupported secret reference scheme")
+	ErrNotLocal          = errors.New("secretimport: secret file must be on this computer's own drives")
 )
 
 // SelectorType identifies how a secret value is extracted from a local file.
@@ -194,10 +196,15 @@ func expandTildePath(path string) (string, error) {
 
 // ReadSecretFile reads a local secret file while strictly enforcing:
 //   - absolute path only (after expanding leading ~/ or ~\)
-//   - rejects symlinks on the target file and user-controlled symlinked parent directories
+//   - a path on this computer's own drives, checked before any file-system call
+//     (network shares, device paths and mapped network drives are refused)
+//   - no links on the way to the file, checked from the top down: only links this
+//     user cannot have made (root's links in root-owned folders, Windows
+//     junctions) are followed, after their targets pass the same checks
+//   - rejects symlinks on the target file itself
 //   - rejects non-regular files (directories, FIFOs, sockets, devices)
 //   - rejects files > 64 KiB (65536 bytes)
-//   - rejects any file inside graiHome (checked both raw and symlink-resolved)
+//   - rejects any file inside graiHome (checked by name, resolved path and identity)
 //   - opens with O_NOFOLLOW on Unix (reparse-point checked on Windows)
 func ReadSecretFile(path, graiHome string) ([]byte, error) {
 	expanded, err := expandTildePath(path)
@@ -207,10 +214,18 @@ func ReadSecretFile(path, graiHome string) ([]byte, error) {
 	if expanded == "" || !filepath.IsAbs(expanded) {
 		return nil, fmt.Errorf("%w: %q", ErrRelativePath, path)
 	}
+	if err := localpath.CheckLocal(expanded); err != nil {
+		return nil, localPathRefusal(err)
+	}
 	cleanPath := filepath.Clean(expanded)
 
 	if graiHome != "" && isInsideDir(cleanPath, graiHome) {
 		return nil, fmt.Errorf("%w: %s", ErrInsideGraiHome, cleanPath)
+	}
+
+	resolved, err := localpath.Resolve(cleanPath, localpath.RefuseLinks)
+	if err != nil {
+		return nil, localPathRefusal(err)
 	}
 
 	info, err := os.Lstat(cleanPath)
@@ -218,7 +233,9 @@ func ReadSecretFile(path, graiHome string) ([]byte, error) {
 		return nil, err
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%w: %s", ErrSymlink, cleanPath)
+		// The walk followed a link that root made; the file itself must still
+		// not be a link. Name the real file so that the retry is one paste.
+		return nil, fmt.Errorf("%w: %w", ErrSymlink, &localpath.LinkError{Link: cleanPath, Real: resolved})
 	}
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: %s", ErrNotRegularFile, cleanPath)
@@ -227,24 +244,11 @@ func ReadSecretFile(path, graiHome string) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %d bytes", ErrFileTooLarge, info.Size())
 	}
 
-	if err := rejectUserSymlinkParents(cleanPath); err != nil {
-		return nil, err
+	if graiHome != "" && (isInsideDir(resolved, graiHome) || localpath.Contains(graiHome, resolved)) {
+		return nil, fmt.Errorf("%w: %s", ErrInsideGraiHome, cleanPath)
 	}
 
-	resolved, err := filepath.EvalSymlinks(cleanPath)
-	if err != nil {
-		return nil, err
-	}
-	if graiHome != "" {
-		if isInsideDir(resolved, graiHome) {
-			return nil, fmt.Errorf("%w: %s", ErrInsideGraiHome, cleanPath)
-		}
-		if resolvedHome, rerr := filepath.EvalSymlinks(graiHome); rerr == nil && isInsideDir(resolved, resolvedHome) {
-			return nil, fmt.Errorf("%w: %s", ErrInsideGraiHome, cleanPath)
-		}
-	}
-
-	f, err := openNoFollow(cleanPath)
+	f, err := openNoFollow(resolved)
 	if err != nil {
 		return nil, err
 	}
@@ -273,37 +277,19 @@ func ReadSecretFile(path, graiHome string) ([]byte, error) {
 	return data, nil
 }
 
-// rejectUserSymlinkParents walks parent directories of cleanPath and rejects any symlink
-// component, exempting macOS's standard OS-level root symlinks (/var, /tmp, /etc -> /private/*).
-func rejectUserSymlinkParents(cleanPath string) error {
-	dir := filepath.Dir(cleanPath)
-	for {
-		info, err := os.Lstat(dir)
-		if err != nil {
-			return err
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			if !isOSSystemRootSymlink(dir) {
-				return fmt.Errorf("%w: parent directory %s", ErrSymlink, dir)
-			}
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-		dir = parent
+// localPathRefusal files a localpath refusal under the importer's sentinels,
+// keeping its text: a link under ErrSymlink, a path form under
+// ErrRelativePath, a network or device path under ErrNotLocal.
+func localPathRefusal(err error) error {
+	switch {
+	case errors.Is(err, localpath.ErrLink):
+		return fmt.Errorf("%w: %w", ErrSymlink, err)
+	case errors.Is(err, localpath.ErrPathForm):
+		return fmt.Errorf("%w: %w", ErrRelativePath, err)
+	case errors.Is(err, localpath.ErrRefused):
+		return fmt.Errorf("%w: %w", ErrNotLocal, err)
 	}
-	return nil
-}
-
-func isOSSystemRootSymlink(dir string) bool {
-	if runtime.GOOS == "darwin" {
-		switch dir {
-		case "/var", "/tmp", "/etc":
-			return true
-		}
-	}
-	return false
+	return err
 }
 
 func isInsideDir(target, baseDir string) bool {
