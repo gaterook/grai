@@ -141,10 +141,7 @@ func TestReencryptionBindsOnlyMatchingRows(t *testing.T) {
 	rawExec(t, st, `UPDATE secrets SET id = 'cn_c:/credentials/password' WHERE connection_id = 'cn_b'`)
 	legacySecretFixture(t, st, "secrets", "cn_c:/credentials/password", 1, "c-password")
 	legacySecretFixture(t, st, "draft_secrets", "draft:dr_a:/credentials/password", 1, "draft-password")
-	rawExec(t, st, `DELETE FROM meta WHERE key = ?`, secretsAADMetaKey)
-	if err := st.Close(); err != nil {
-		t.Fatal(err)
-	}
+	h.asEarlierRelease(t, st)
 
 	st = h.open(t)
 	if pt, _, err := st.GetSecret(ctx, "cn_a", "/credentials/password"); err != nil || string(pt) != "a-password" {
@@ -159,33 +156,40 @@ func TestReencryptionBindsOnlyMatchingRows(t *testing.T) {
 	if marker, err := st.GetMeta(ctx, secretsAADMetaKey); err != nil || marker != secretsAADv2 {
 		t.Fatalf("marker: %q %v", marker, err)
 	}
-	changes, err := st.ListSetupChanges(ctx, 0)
-	if err != nil || len(changes) == 0 || changes[len(changes)-1].What != "secrets-reencrypted" {
-		t.Fatalf("no secrets-reencrypted row: %+v %v", changes, err)
+	row, ok := lastSetupChange(t, st, "secrets-reencrypted")
+	if !ok {
+		t.Fatal("no secrets-reencrypted row")
 	}
-	if last := changes[len(changes)-1]; !strings.Contains(last.Reason, "2 stored secret(s) bound") || !strings.Contains(string(last.DetailsJSON), `"owner":"cn_b"`) {
-		t.Fatalf("the row doesn't list what happened: %s %s", last.Reason, last.DetailsJSON)
+	if !strings.Contains(row.Reason, "2 stored secret(s) bound") || !strings.Contains(string(row.DetailsJSON), `"owner":"cn_b"`) {
+		t.Fatalf("the row doesn't list what happened: %s %s", row.Reason, row.DetailsJSON)
 	}
 
-	// Reopening with the marker set changes nothing; resetting it re-runs only the check.
+	// Once GRAI protects the database, the binding never runs again, also when
+	// the marker is gone: an old ciphertext put back later stays unusable.
+	rawExec(t, st, `DELETE FROM meta WHERE key = ?`, secretsAADMetaKey)
+	legacySecretFixture(t, st, "secrets", "cn_a:/credentials/password", 1, "old-password")
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
 	st = h.open(t)
-	if same, _ := st.ListSetupChanges(ctx, 0); len(same) != len(changes) {
-		t.Fatalf("an open with the marker set ran the re-encryption again: %d rows", len(same))
+	if n := countSetupChanges(t, st, "secrets-reencrypted"); n != 1 {
+		t.Fatalf("an open of a protected database ran the binding again: %d rows", n)
 	}
-	rawExec(t, st, `DELETE FROM meta WHERE key = ?`, secretsAADMetaKey)
-	if err := st.Close(); err != nil {
-		t.Fatal(err)
+	if pt, _, err := st.GetSecret(ctx, "cn_a", "/credentials/password"); !errors.Is(err, ErrSecretMisplaced) {
+		t.Fatalf("an old ciphertext put back was bound again: %q %v", pt, err)
 	}
+
+	// An earlier release's database again: the binding runs, and the row of
+	// another slot's name is listed again.
+	legacySecretFixture(t, st, "secrets", "cn_a:/credentials/password", 1, "a-password")
+	h.asEarlierRelease(t, st)
 	st = h.open(t)
 	if pt, _, err := st.GetSecret(ctx, "cn_a", "/credentials/password"); err != nil || string(pt) != "a-password" {
 		t.Fatalf("after a second run: %q %v", pt, err)
 	}
-	again, _ := st.ListSetupChanges(ctx, 0)
-	if last := again[len(again)-1].Reason; len(again) != len(changes)+1 || !strings.HasPrefix(last, "0 stored secret(s) bound") || !strings.Contains(last, "; 1 left unusable") {
-		t.Fatalf("second run: %+v", again[len(again)-1])
+	again, _ := lastSetupChange(t, st, "secrets-reencrypted")
+	if n := countSetupChanges(t, st, "secrets-reencrypted"); n != 2 || !strings.HasPrefix(again.Reason, "1 stored secret(s) bound") || !strings.Contains(again.Reason, "; 1 left unusable") {
+		t.Fatalf("second run: %d %+v", n, again)
 	}
 }
 

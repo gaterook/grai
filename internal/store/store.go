@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gaterook/grai/internal/audit"
@@ -31,22 +32,57 @@ var (
 
 // Store wraps the SQLite database and local Vault.
 type Store struct {
-	db     *sql.DB
-	dbPath string
-	vault  *vault.Vault
-	now    func() time.Time
+	db        *sql.DB
+	dbPath    string
+	vault     *vault.Vault
+	now       func() time.Time
+	integ     *integrity
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// OpenOptions adjust Open.
+type OpenOptions struct {
+	// ReadOnly opens an existing grai.db without writing anything, for a second
+	// program on a home whose GRAI may be running (doctor when the daemon
+	// doesn't answer). It runs the startup checks and keeps what they find in
+	// memory; every write fails with ErrReadOnly.
+	ReadOnly bool
+	// Records overrides the outside record store (tests); nil means the vault's.
+	Records vault.RecordStore
+	// Clock overrides time.Now.
+	Clock func() time.Time
+	// RecordReadTries and RecordReadGap set how often an outside record read that
+	// fails is tried at startup before GRAI holds (default 3 tries, 500 ms apart).
+	RecordReadTries int
+	RecordReadGap   time.Duration
+	// RecordGap is the least time between background record writes (default 1 s).
+	RecordGap time.Duration
 }
 
 // Open opens or initializes <homeDir>/grai.db using modernc.org/sqlite (CGO_ENABLED=0),
 // enables WAL mode and foreign keys, enforces 0600 file permissions, runs migrations,
-// verifies/records the vault keyring generation MAC, and ensures the unified default endpoint exists.
+// verifies/records the vault keyring generation MAC, establishes GRAI's integrity head
+// against its outside record, and ensures the unified default endpoint exists.
 func Open(homeDir string, v *vault.Vault) (*Store, error) {
-	return openWithClock(homeDir, v, time.Now)
+	return OpenWithOptions(homeDir, v, OpenOptions{})
 }
 
 func openWithClock(homeDir string, v *vault.Vault, clock func() time.Time) (*Store, error) {
+	return OpenWithOptions(homeDir, v, OpenOptions{Clock: clock})
+}
+
+// OpenWithOptions is Open with options.
+func OpenWithOptions(homeDir string, v *vault.Vault, opts OpenOptions) (*Store, error) {
 	if v == nil {
 		return nil, errors.New("store: vault is required")
+	}
+	clock := opts.Clock
+	if clock == nil {
+		clock = time.Now
+	}
+	if opts.ReadOnly {
+		return openReadOnly(homeDir, v, opts, clock)
 	}
 	if err := os.MkdirAll(homeDir, 0o700); err != nil {
 		return nil, fmt.Errorf("store: create home dir: %w", err)
@@ -86,23 +122,125 @@ func openWithClock(homeDir string, v *vault.Vault, clock func() time.Time) (*Sto
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	s := &Store{
-		db:     db,
-		dbPath: dbPath,
-		vault:  v,
-		now:    clock,
+	s := newStore(db, dbPath, v, opts, clock, false)
+	if err := s.init(opts); err != nil {
+		s.integ.rec.close(0)
+		_ = db.Close()
+		return nil, err
 	}
-	if err := s.init(); err != nil {
+	s.integ.rec.start()
+	return s, nil
+}
+
+func newStore(db *sql.DB, dbPath string, v *vault.Vault, opts OpenOptions, clock func() time.Time, readOnly bool) *Store {
+	rs := opts.Records
+	if rs == nil {
+		rs = v.IntegrityRecord()
+	}
+	gap := opts.RecordGap
+	if gap <= 0 {
+		gap = time.Second
+	}
+	s := &Store{db: db, dbPath: dbPath, vault: v, now: clock}
+	s.integ = &integrity{v: v, readOnly: readOnly, rec: newRecorder(rs, gap), now: clock}
+	s.integ.rec.onWritten = s.seal
+	return s
+}
+
+// openReadOnly opens an existing grai.db with SQLite's read-only mode and
+// query_only, and runs no DDL, migration or other write (S4).
+func openReadOnly(homeDir string, v *vault.Vault, opts OpenOptions, clock func() time.Time) (*Store, error) {
+	dbPath := filepath.Join(homeDir, "grai.db")
+	if _, err := os.Lstat(dbPath); err != nil {
+		return nil, fmt.Errorf("store: open grai.db read-only: %w", err)
+	}
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=query_only(1)", filepath.ToSlash(dbPath))
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("store: open sqlite: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	s := newStore(db, dbPath, v, opts, clock, true)
+	if err := s.initReadOnly(opts); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *Store) init() error {
+// initReadOnly checks what init would write, without writing.
+func (s *Store) initReadOnly(opts OpenOptions) error {
+	ctx := context.Background()
+	for _, c := range schemaV4Columns {
+		ok, err := hasColumn(ctx, s.db, c.table, c.column)
+		if err != nil {
+			return fmt.Errorf("store: read schema: %w", err)
+		}
+		if !ok {
+			// A database of an earlier release: GRAI must start once to protect it.
+			s.integ.notProtected = true
+			s.integ.head = integrityHead{V: integrityHeadVersion}
+			return nil
+		}
+	}
+	storedMAC, err := s.GetMeta(ctx, KeyringGenerationMetaKey)
+	if err == nil && !s.vault.VerifyGenerationMAC(storedMAC) {
+		return ErrKeyringRollback
+	}
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	return s.openIntegrity(ctx, recordTries(opts), recordGap(opts))
+}
+
+func recordTries(opts OpenOptions) int {
+	if opts.RecordReadTries > 0 {
+		return opts.RecordReadTries
+	}
+	return 3
+}
+
+func recordGap(opts OpenOptions) time.Duration {
+	if opts.RecordReadTries > 0 || opts.RecordReadGap > 0 {
+		return opts.RecordReadGap
+	}
+	return 500 * time.Millisecond
+}
+
+func hasColumn(ctx context.Context, q queryer, table, column string) (bool, error) {
+	rows, err := q.QueryContext(ctx, `SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func (s *Store) init(opts OpenOptions) error {
 	ctx := context.Background()
 	if _, err := s.db.ExecContext(ctx, schemaV1SQL); err != nil {
 		return fmt.Errorf("store: apply schema: %w", err)
+	}
+	for _, c := range schemaV4Columns {
+		ok, err := hasColumn(ctx, s.db, c.table, c.column)
+		if err != nil {
+			return fmt.Errorf("store: read schema: %w", err)
+		}
+		if !ok {
+			if _, err := s.db.ExecContext(ctx, `ALTER TABLE `+c.table+` ADD COLUMN `+c.column+` `+c.decl); err != nil {
+				return fmt.Errorf("store: apply schema v4: %w", err)
+			}
+		}
 	}
 	nowMs := s.now().UnixMilli()
 	if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, ?)`, nowMs); err != nil {
@@ -123,6 +261,20 @@ func (s *Store) init() error {
 		return err
 	} else if !s.vault.VerifyGenerationMAC(storedMAC) {
 		return ErrKeyringRollback
+	}
+
+	// Apply schema v3 (non-breaking companion audit detail tables).
+	if _, err := s.db.ExecContext(ctx, schemaV3SQL); err != nil {
+		return fmt.Errorf("store: apply schema v3: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, ?), (4, ?)`, nowMs, nowMs); err != nil {
+		return fmt.Errorf("store: record migration v3 and v4: %w", err)
+	}
+
+	// Establish the integrity head against the outside record before any
+	// protected write (a database of an earlier release is protected now).
+	if err := s.openIntegrity(ctx, recordTries(opts), recordGap(opts)); err != nil {
+		return fmt.Errorf("store: check integrity: %w", err)
 	}
 
 	// Auto-create unified default endpoint (env = "") if missing, or migrate legacy env='dev' default endpoint atomically.
@@ -174,36 +326,21 @@ func (s *Store) init() error {
 		}
 	}
 
-	// Apply schema v3 (non-breaking companion audit detail tables).
-	if _, err := s.db.ExecContext(ctx, schemaV3SQL); err != nil {
-		return fmt.Errorf("store: apply schema v3: %w", err)
-	}
-	if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, ?)`, nowMs); err != nil {
-		return fmt.Errorf("store: record migration v3: %w", err)
-	}
-
-	// Bind secrets of an earlier release to their owner and field (once).
-	if err := s.reencryptLegacySecrets(ctx); err != nil {
-		return fmt.Errorf("store: bind stored secrets: %w", err)
-	}
-
-	// Ensure initial empty audit anchor exists if audit tables are empty and no anchor yet.
-	if _, err := s.GetMeta(ctx, audit.HeadAnchorMetaKey); errors.Is(err, ErrNotFound) {
-		heads, err := s.currentAuditHeads(ctx, s.db)
-		if err != nil {
-			return err
-		}
-		if heads.ToolCallID == 0 && heads.SetupChangeID == 0 {
-			if _, err := s.UpdateAuditHeadAnchor(ctx); err != nil {
-				return err
-			}
-		}
-	}
 	return nil
 }
 
-// Close closes the SQLite connection.
-func (s *Store) Close() error { return s.db.Close() }
+// Close writes the integrity head to the outside record a last time (waiting
+// at most 3 seconds) and closes the SQLite connection. The vault must still be
+// open.
+func (s *Store) Close() error {
+	s.closeOnce.Do(func() {
+		if !s.integ.readOnly {
+			s.integ.rec.close(3 * time.Second)
+		}
+		s.closeErr = s.db.Close()
+	})
+	return s.closeErr
+}
 
 // DB returns the underlying *sql.DB for advanced queries.
 func (s *Store) DB() *sql.DB { return s.db }
@@ -216,19 +353,6 @@ func (s *Store) Vault() *vault.Vault { return s.vault }
 
 // Now returns the current time from the store's clock.
 func (s *Store) Now() time.Time { return s.now() }
-
-// WithTx executes fn inside a SQLite transaction, committing on nil error and rolling back otherwise.
-func (s *Store) WithTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	if err := fn(tx); err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	return tx.Commit()
-}
 
 type queryer interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
@@ -1160,24 +1284,32 @@ func (s *Store) AppendToolCall(ctx context.Context, row *audit.ToolCallRow) erro
 	})
 }
 
+// AppendToolCallTx appends an agent call row inside WithTx. It checks the last
+// row against GRAI's head first (rows added, removed or changed outside GRAI
+// raise alarms), chains the new row after the actual last row, signs it with
+// the audit row MAC and moves the head to it.
 func (s *Store) AppendToolCallTx(ctx context.Context, tx *sql.Tx, row *audit.ToolCallRow) error {
+	st, err := s.stage()
+	if err != nil {
+		return err
+	}
 	if row.CreatedAtMs == 0 {
 		row.CreatedAtMs = s.now().UnixMilli()
 	}
 	row.HourBucket = audit.HourBucket(row.CreatedAtMs)
 
-	prev := audit.Genesis
-	var lastSHA string
-	err := tx.QueryRowContext(ctx, `SELECT row_sha256 FROM audit_tool_calls ORDER BY id DESC LIMIT 1`).Scan(&lastSHA)
-	if err == nil {
-		prev = lastSHA
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	row.PrevSHA256 = prev
-	row.RowSHA256, err = audit.HashToolCall(prev, *row)
+	tail, err := s.checkAuditTail(ctx, tx, st, audit.TableToolCalls)
 	if err != nil {
 		return err
+	}
+	row.PrevSHA256 = tail.SHA
+	row.RowSHA256, err = audit.HashToolCall(row.PrevSHA256, *row)
+	if err != nil {
+		return err
+	}
+	row.RowMAC = s.vault.AuditMAC(audit.RowMACPurpose, audit.RowMACData(audit.TableToolCalls, row.RowSHA256))
+	if row.RowMAC == "" {
+		return vault.ErrClosed
 	}
 
 	res, err := tx.ExecContext(ctx,
@@ -1189,8 +1321,8 @@ func (s *Store) AppendToolCallTx(ctx context.Context, tx *sql.Tx, row *audit.Too
 			approval_id, duration_ms, gateway_ms, resource_ms, approval_wait_ms, result_bytes,
 			result_sha256, result_preview, masked_count, truncated, error_kind, error_message,
 			facets_json, action_sha256, executed_sha256, outcome_unknown, decided_via,
-			comment_sha256, prev_sha256, row_sha256
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			comment_sha256, prev_sha256, row_sha256, row_mac
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		row.CallID, row.Phase, row.CreatedAtMs, row.HourBucket, row.EndpointSlug, row.ToolName, row.ToolKey,
 		row.ConnectionName, row.Env, row.Client, nullRaw(row.ClientInfoJSON), row.TokenLabel, row.PrincipalKind,
 		row.Ingress, row.CallerIP, row.ProtocolVersion, row.ApprovalDelivery, row.TraceID, row.SpanID,
@@ -1198,14 +1330,17 @@ func (s *Store) AppendToolCallTx(ctx context.Context, tx *sql.Tx, row *audit.Too
 		row.ApprovalID, row.DurationMs, row.GatewayMs, row.ResourceMs, row.ApprovalWaitMs, row.ResultBytes,
 		row.ResultSHA256, row.ResultPreview, row.MaskedCount, boolPtrToNullInt(row.Truncated), row.ErrorKind, row.ErrorMessage,
 		nullRaw(row.FacetsJSON), row.ActionSHA256, row.ExecutedSHA256, boolPtrToNullInt(row.OutcomeUnknown), row.DecidedVia,
-		row.CommentSHA256, row.PrevSHA256, row.RowSHA256)
+		row.CommentSHA256, row.PrevSHA256, row.RowSHA256, row.RowMAC)
 	if err != nil {
 		return err
 	}
 	id, err := res.LastInsertId()
-	if err == nil {
-		row.ID = id
+	if err != nil {
+		return err
 	}
+	row.ID = id
+	st.head.Audit.Tool = audit.Position{ID: id, SHA: row.RowSHA256}
+	st.changed = true
 	return nil
 }
 
@@ -1215,41 +1350,64 @@ func (s *Store) AppendSetupChange(ctx context.Context, row *audit.SetupChangeRow
 	})
 }
 
+// AppendSetupChangeTx appends a setup change row inside WithTx, like
+// AppendToolCallTx. Setup changes record changes of GRAI's configuration, so
+// the transaction waits for the outside record before it reports success
+// (M4.3); a failed record write returns a RecordNotSavedError after the commit.
 func (s *Store) AppendSetupChangeTx(ctx context.Context, tx *sql.Tx, row *audit.SetupChangeRow) error {
+	st, err := s.stage()
+	if err != nil {
+		return err
+	}
+	if err := s.appendSetupChangeStaged(ctx, tx, st, row); err != nil {
+		return err
+	}
+	st.sync = true
+	return nil
+}
+
+func (s *Store) appendSetupChangeStaged(ctx context.Context, tx *sql.Tx, st *integStage, row *audit.SetupChangeRow) error {
 	if row.CreatedAtMs == 0 {
 		row.CreatedAtMs = s.now().UnixMilli()
 	}
-	prev := audit.Genesis
-	var lastSHA string
-	err := tx.QueryRowContext(ctx, `SELECT row_sha256 FROM audit_setup_changes ORDER BY id DESC LIMIT 1`).Scan(&lastSHA)
-	if err == nil {
-		prev = lastSHA
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	row.PrevSHA256 = prev
-	row.RowSHA256, err = audit.HashSetupChange(prev, *row)
+	tail, err := s.checkAuditTail(ctx, tx, st, audit.TableSetupChanges)
 	if err != nil {
 		return err
+	}
+	row.PrevSHA256 = tail.SHA
+	row.RowSHA256, err = audit.HashSetupChange(row.PrevSHA256, *row)
+	if err != nil {
+		return err
+	}
+	row.RowMAC = s.vault.AuditMAC(audit.RowMACPurpose, audit.RowMACData(audit.TableSetupChanges, row.RowSHA256))
+	if row.RowMAC == "" {
+		return vault.ErrClosed
 	}
 	res, err := tx.ExecContext(ctx,
 		`INSERT INTO audit_setup_changes(
 			created_at, what, subject, change_from, change_to, reason, by_actor,
-			env, endpoint_slug, connection_name, details_json, prev_sha256, row_sha256
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			env, endpoint_slug, connection_name, details_json, prev_sha256, row_sha256, row_mac
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		row.CreatedAtMs, row.What, row.Subject, row.ChangeFrom, row.ChangeTo, row.Reason, row.ByActor,
-		row.Env, row.EndpointSlug, row.ConnectionName, nullRaw(row.DetailsJSON), row.PrevSHA256, row.RowSHA256)
+		row.Env, row.EndpointSlug, row.ConnectionName, nullRaw(row.DetailsJSON), row.PrevSHA256, row.RowSHA256, row.RowMAC)
 	if err != nil {
 		return err
 	}
 	id, err := res.LastInsertId()
-	if err == nil {
-		row.ID = id
+	if err != nil {
+		return err
 	}
+	row.ID = id
+	st.head.Audit.Setup = audit.Position{ID: id, SHA: row.RowSHA256}
+	st.changed = true
 	return nil
 }
 
 func (s *Store) ListToolCalls(ctx context.Context, limit int) ([]audit.ToolCallRow, error) {
+	return listToolCalls(ctx, s.db, limit)
+}
+
+func listToolCalls(ctx context.Context, db queryer, limit int) ([]audit.ToolCallRow, error) {
 	q := `SELECT id, call_id, phase, created_at, hour_bucket, endpoint_slug, tool_name, tool_key,
 			connection_name, env, client, client_info_json, token_label, principal_kind,
 			ingress, caller_ip, protocol_version, approval_delivery, trace_id, span_id,
@@ -1257,16 +1415,16 @@ func (s *Store) ListToolCalls(ctx context.Context, limit int) ([]audit.ToolCallR
 			approval_id, duration_ms, gateway_ms, resource_ms, approval_wait_ms, result_bytes,
 			result_sha256, result_preview, masked_count, truncated, error_kind, error_message,
 			facets_json, action_sha256, executed_sha256, outcome_unknown, decided_via,
-			comment_sha256, prev_sha256, row_sha256
+			comment_sha256, prev_sha256, row_sha256, row_mac
 		  FROM audit_tool_calls ORDER BY id ASC`
 	var (
 		rows *sql.Rows
 		err  error
 	)
 	if limit > 0 {
-		rows, err = s.db.QueryContext(ctx, q+` LIMIT ?`, limit)
+		rows, err = db.QueryContext(ctx, q+` LIMIT ?`, limit)
 	} else {
-		rows, err = s.db.QueryContext(ctx, q)
+		rows, err = db.QueryContext(ctx, q)
 	}
 	if err != nil {
 		return nil, err
@@ -1286,7 +1444,7 @@ func (s *Store) ListToolCalls(ctx context.Context, limit int) ([]audit.ToolCallR
 			&r.ApprovalID, &durMs, &gwMs, &resMs, &waitMs, &resBytes,
 			&r.ResultSHA256, &r.ResultPreview, &maskedCnt, &trunc, &r.ErrorKind, &r.ErrorMessage,
 			&facets, &r.ActionSHA256, &r.ExecutedSHA256, &outUnk, &r.DecidedVia,
-			&r.CommentSHA256, &r.PrevSHA256, &r.RowSHA256,
+			&r.CommentSHA256, &r.PrevSHA256, &r.RowSHA256, &r.RowMAC,
 		); err != nil {
 			return nil, err
 		}
@@ -1317,17 +1475,21 @@ func (s *Store) ListToolCalls(ctx context.Context, limit int) ([]audit.ToolCallR
 }
 
 func (s *Store) ListSetupChanges(ctx context.Context, limit int) ([]audit.SetupChangeRow, error) {
+	return listSetupChanges(ctx, s.db, limit)
+}
+
+func listSetupChanges(ctx context.Context, db queryer, limit int) ([]audit.SetupChangeRow, error) {
 	q := `SELECT id, created_at, what, subject, change_from, change_to, reason, by_actor,
-			env, endpoint_slug, connection_name, details_json, prev_sha256, row_sha256
+			env, endpoint_slug, connection_name, details_json, prev_sha256, row_sha256, row_mac
 		  FROM audit_setup_changes ORDER BY id ASC`
 	var (
 		rows *sql.Rows
 		err  error
 	)
 	if limit > 0 {
-		rows, err = s.db.QueryContext(ctx, q+` LIMIT ?`, limit)
+		rows, err = db.QueryContext(ctx, q+` LIMIT ?`, limit)
 	} else {
-		rows, err = s.db.QueryContext(ctx, q)
+		rows, err = db.QueryContext(ctx, q)
 	}
 	if err != nil {
 		return nil, err
@@ -1339,7 +1501,7 @@ func (s *Store) ListSetupChanges(ctx context.Context, limit int) ([]audit.SetupC
 		var details sql.NullString
 		if err := rows.Scan(
 			&r.ID, &r.CreatedAtMs, &r.What, &r.Subject, &r.ChangeFrom, &r.ChangeTo, &r.Reason, &r.ByActor,
-			&r.Env, &r.EndpointSlug, &r.ConnectionName, &details, &r.PrevSHA256, &r.RowSHA256,
+			&r.Env, &r.EndpointSlug, &r.ConnectionName, &details, &r.PrevSHA256, &r.RowSHA256, &r.RowMAC,
 		); err != nil {
 			return nil, err
 		}
@@ -1360,7 +1522,7 @@ func (s *Store) GetToolCallByID(ctx context.Context, id int64) (audit.ToolCallRo
 			approval_id, duration_ms, gateway_ms, resource_ms, approval_wait_ms, result_bytes,
 			result_sha256, result_preview, masked_count, truncated, error_kind, error_message,
 			facets_json, action_sha256, executed_sha256, outcome_unknown, decided_via,
-			comment_sha256, prev_sha256, row_sha256
+			comment_sha256, prev_sha256, row_sha256, row_mac
 		 FROM audit_tool_calls WHERE id=?`, id)
 	var r audit.ToolCallRow
 	var clientInfo, argsMasked, facets sql.NullString
@@ -1374,7 +1536,7 @@ func (s *Store) GetToolCallByID(ctx context.Context, id int64) (audit.ToolCallRo
 		&r.ApprovalID, &durMs, &gwMs, &resMs, &waitMs, &resBytes,
 		&r.ResultSHA256, &r.ResultPreview, &maskedCnt, &trunc, &r.ErrorKind, &r.ErrorMessage,
 		&facets, &r.ActionSHA256, &r.ExecutedSHA256, &outUnk, &r.DecidedVia,
-		&r.CommentSHA256, &r.PrevSHA256, &r.RowSHA256,
+		&r.CommentSHA256, &r.PrevSHA256, &r.RowSHA256, &r.RowMAC,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return audit.ToolCallRow{}, ErrNotFound
@@ -1409,13 +1571,13 @@ func (s *Store) GetToolCallByID(ctx context.Context, id int64) (audit.ToolCallRo
 func (s *Store) GetSetupChangeByID(ctx context.Context, id int64) (audit.SetupChangeRow, error) {
 	row := s.db.QueryRowContext(ctx,
 		`SELECT id, created_at, what, subject, change_from, change_to, reason, by_actor,
-			env, endpoint_slug, connection_name, details_json, prev_sha256, row_sha256
+			env, endpoint_slug, connection_name, details_json, prev_sha256, row_sha256, row_mac
 		 FROM audit_setup_changes WHERE id=?`, id)
 	var r audit.SetupChangeRow
 	var details sql.NullString
 	err := row.Scan(
 		&r.ID, &r.CreatedAtMs, &r.What, &r.Subject, &r.ChangeFrom, &r.ChangeTo, &r.Reason, &r.ByActor,
-		&r.Env, &r.EndpointSlug, &r.ConnectionName, &details, &r.PrevSHA256, &r.RowSHA256,
+		&r.Env, &r.EndpointSlug, &r.ConnectionName, &details, &r.PrevSHA256, &r.RowSHA256, &r.RowMAC,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return audit.SetupChangeRow{}, ErrNotFound
@@ -1544,87 +1706,87 @@ func (s *Store) FindApprovalForToolCall(ctx context.Context, connName, toolName 
 		connName, toolName, createdAtMs-windowMs, createdAtMs+windowMs, createdAtMs))
 }
 
-// UpdateAuditHeadAnchor computes and stores the HMAC-authenticated audit head anchor in meta.
+// UpdateAuditHeadAnchor no longer signs anything: GRAI's integrity head moves
+// with every audit row in the same transaction. It runs CheckIntegrity, which
+// verifies the head in grai.db against the trusted one before anything is
+// written (an alarm when they differ, and GRAI's head is written back), and
+// returns the head's audit positions in the old anchor's shape. Its callers go
+// in the cleanup step.
 func (s *Store) UpdateAuditHeadAnchor(ctx context.Context) (audit.HeadAnchor, error) {
-	heads, err := s.currentAuditHeads(ctx, s.db)
-	if err != nil {
+	_, err := s.CheckIntegrity(ctx)
+	a, _ := s.GetAuditHeadAnchor(ctx)
+	if a == nil {
 		return audit.HeadAnchor{}, err
 	}
-	from := audit.ChainHeads{
-		ToolCallID:     1,
-		ToolCallSHA:    audit.Genesis,
-		SetupChangeID:  1,
-		SetupChangeSHA: audit.Genesis,
-	}
-	if existing, err := s.GetAuditHeadAnchor(ctx); err == nil && existing != nil && existing.Links {
-		from = existing.VerifiedFrom
-	}
-	anchor, err := audit.SignHeadAnchor(s.vault, heads, from, s.now().UnixMilli())
-	if err != nil {
-		return audit.HeadAnchor{}, err
-	}
-	b, err := json.Marshal(anchor)
-	if err != nil {
-		return audit.HeadAnchor{}, err
-	}
-	if err := s.SetMeta(ctx, audit.HeadAnchorMetaKey, string(b)); err != nil {
-		return audit.HeadAnchor{}, err
-	}
-	return anchor, nil
+	return *a, err
 }
 
+// GetAuditHeadAnchor returns the trusted head's audit positions in the old
+// anchor's shape (Links and MAC are empty), or nil before GRAI protects the
+// database.
 func (s *Store) GetAuditHeadAnchor(ctx context.Context) (*audit.HeadAnchor, error) {
-	raw, err := s.GetMeta(ctx, audit.HeadAnchorMetaKey)
-	if errors.Is(err, ErrNotFound) {
+	in := s.integ
+	if in.notProtected {
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	var anchor audit.HeadAnchor
-	if err := json.Unmarshal([]byte(raw), &anchor); err != nil {
-		return nil, err
-	}
-	return &anchor, nil
+	h := in.snapshot()
+	return &audit.HeadAnchor{
+		Heads: audit.ChainHeads{
+			ToolCallID:     h.Audit.Tool.ID,
+			ToolCallSHA:    nonEmptySHA(h.Audit.Tool.SHA),
+			SetupChangeID:  h.Audit.Setup.ID,
+			SetupChangeSHA: nonEmptySHA(h.Audit.Setup.SHA),
+		},
+		VerifiedFrom: audit.ChainHeads{ToolCallSHA: audit.Genesis, SetupChangeSHA: audit.Genesis},
+		AtMs:         h.At,
+	}, nil
 }
 
-// VerifyAuditChain walks both audit tables and verifies every hash link, hour bucket, and HMAC anchor.
-func (s *Store) VerifyAuditChain(ctx context.Context) (audit.VerifyReport, error) {
-	anchor, err := s.GetAuditHeadAnchor(ctx)
-	if err != nil {
-		return audit.VerifyReport{}, err
+func nonEmptySHA(sha string) string {
+	if sha == "" {
+		return audit.Genesis
 	}
+	return sha
+}
+
+// VerifyAuditChain walks both audit chains and checks every link, hash, hour
+// bucket and row MAC against GRAI's trusted head (audit.VerifyChain). The
+// report also carries the open alarms and the hold, and is not OK while any is
+// open. It reads the rows and the head together, so a concurrent write can't
+// look like tampering; it must not run inside WithTx.
+func (s *Store) VerifyAuditChain(ctx context.Context) (audit.VerifyReport, error) {
+	in := s.integ
+	if in.notProtected {
+		return audit.VerifyReport{Problems: []string{"GRAI must start once to protect its records"}}, nil
+	}
+	in.mu.Lock()
+	h := in.snapshot()
 	calls, err := s.ListToolCalls(ctx, 0)
 	if err != nil {
+		in.mu.Unlock()
 		return audit.VerifyReport{}, err
 	}
 	changes, err := s.ListSetupChanges(ctx, 0)
+	in.mu.Unlock()
 	if err != nil {
 		return audit.VerifyReport{}, err
 	}
-	return audit.VerifyChain(s.vault, anchor, calls, changes), nil
-}
-
-func (s *Store) currentAuditHeads(ctx context.Context, q queryer) (audit.ChainHeads, error) {
-	h := audit.ChainHeads{
-		ToolCallSHA:    audit.Genesis,
-		SetupChangeSHA: audit.Genesis,
+	rep := audit.VerifyChain(s.vault, h.Audit, audit.Heads{Tool: h.Base.Tool, Setup: h.Base.Setup}, calls, changes)
+	rep.AnchorPresent = true
+	rep.AnchorValid = true
+	for _, a := range h.Alarms {
+		rep.Alarms = append(rep.Alarms, a.Text)
 	}
-	var id int64
-	var sha string
-	if err := q.QueryRowContext(ctx, `SELECT id, row_sha256 FROM audit_tool_calls ORDER BY id DESC LIMIT 1`).Scan(&id, &sha); err == nil {
-		h.ToolCallID = id
-		h.ToolCallSHA = sha
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return h, err
+	if h.AlarmsDropped > 0 {
+		rep.Alarms = append(rep.Alarms, fmt.Sprintf("%d more problem(s) were found; the activity log lists them", h.AlarmsDropped))
 	}
-	if err := q.QueryRowContext(ctx, `SELECT id, row_sha256 FROM audit_setup_changes ORDER BY id DESC LIMIT 1`).Scan(&id, &sha); err == nil {
-		h.SetupChangeID = id
-		h.SetupChangeSHA = sha
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return h, err
+	if h.Hold != nil {
+		rep.Hold = h.Hold.Text
 	}
-	return h, nil
+	if len(rep.Alarms) > 0 || rep.Hold != "" {
+		rep.OK = false
+	}
+	return rep, nil
 }
 
 // ── Form Tickets ────────────────────────────────────────────────────────────────────────────────

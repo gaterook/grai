@@ -53,23 +53,25 @@ var legacySecretTables = []legacySecretTable{
 	},
 }
 
-// reencryptLegacySecrets binds the secrets of a database from an earlier release to their
-// owner and field, once. A row that already opens for its slot stays. A row whose id is
-// the one GRAI wrote for its slot and whose ciphertext opens under that id is
-// re-encrypted for the slot, keeping its version and updated_at (so pending draft
-// approvals keep their digest). Any other row stays as it is, so it never opens, and is
-// listed: it was stored under another slot's name, which only happens when a row was
-// copied outside GRAI. The marker and a setup change row listing what happened are
-// written in the same transaction.
-func (s *Store) reencryptLegacySecrets(ctx context.Context) error {
-	marker, err := s.GetMeta(ctx, secretsAADMetaKey)
-	if err == nil && marker == secretsAADv2 {
-		return nil
-	}
-	if err != nil && !errors.Is(err, ErrNotFound) {
+// reencryptLegacySecretsTx binds the secrets of a database from an earlier release to their
+// owner and field, once: GRAI runs it in the transaction that first protects such a
+// database (integrity_upgrade.go), never on a database it already protects, so an old
+// ciphertext put back later is never re-bound. A row that already opens for its slot
+// stays. A row whose id is the one GRAI wrote for its slot and whose ciphertext opens
+// under that id is re-encrypted for the slot, keeping its version and updated_at (so
+// pending draft approvals keep their digest). Any other row stays as it is, so it never
+// opens, and is listed: it was stored under another slot's name, which only happens when
+// a row was copied outside GRAI. The marker and a setup change row listing what happened
+// are written in the same transaction.
+func (s *Store) reencryptLegacySecretsTx(ctx context.Context, tx *sql.Tx) error {
+	marker, err := readMetaBytes(ctx, tx, secretsAADMetaKey)
+	if err != nil {
 		return err
 	}
-	return s.WithTx(ctx, func(tx *sql.Tx) error {
+	if string(marker) == secretsAADv2 {
+		return nil
+	}
+	{
 		type problem struct {
 			Table string `json:"table"`
 			Owner string `json:"owner"`
@@ -159,5 +161,5 @@ func (s *Store) reencryptLegacySecrets(ctx context.Context) error {
 			ByActor:     "grai",
 			DetailsJSON: details,
 		})
-	})
+	}
 }

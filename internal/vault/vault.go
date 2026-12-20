@@ -77,6 +77,8 @@ var (
 	ErrInvalidHandle     = errors.New("vault: invalid or expired handle")
 	ErrHandlePayloadSize = errors.New("vault: handle payload exceeds 8192 bytes")
 	ErrInvalidPurpose    = errors.New("vault: invalid handle purpose")
+	// ErrNoVault is returned by a read-only open of a home without a vault.
+	ErrNoVault = errors.New("vault: this home has no vault yet: GRAI must start once")
 
 	purposePattern = regexp.MustCompile(`^[a-z][a-z0-9.-]{0,47}$`)
 )
@@ -166,6 +168,11 @@ func OpenWithOptions(homeDir string, opts OpenOptions) (*Vault, error) {
 	}
 
 	vaultDir := filepath.Join(homeDir, "vault")
+	if opts.ReadOnly {
+		if _, err := os.Lstat(vaultDir); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrNoVault, err)
+		}
+	}
 	if err := ensureSecureDir(homeDir, vaultDir); err != nil {
 		return nil, err
 	}
@@ -196,6 +203,9 @@ func OpenWithOptions(homeDir string, opts OpenOptions) (*Vault, error) {
 		fallbackReason string
 	)
 
+	if !keyExists && !metaExists && opts.ReadOnly {
+		return nil, ErrNoVault
+	}
 	if !keyExists && !metaExists {
 		masterKey = make([]byte, MasterKeyBytes)
 		if _, err := io.ReadFull(rand.Reader, masterKey); err != nil {
@@ -285,7 +295,9 @@ func OpenWithOptions(homeDir string, opts OpenOptions) (*Vault, error) {
 			meta.KeyProtection = ProtectionFile
 
 			// Seamlessly upgrade legacy/file vault to OS keystore when available.
-			if !disableOS && osProtector != nil {
+			if opts.ReadOnly {
+				// A read-only open moves nothing.
+			} else if !disableOS && osProtector != nil {
 				avail, reason := osProtector.Available()
 				if avail {
 					account := DefaultKeyAccount(meta.VaultID)
@@ -328,7 +340,7 @@ func OpenWithOptions(homeDir string, opts OpenOptions) (*Vault, error) {
 			}
 			// Complete cleanup if a previous migration crashed after writing keyring.json
 			// but before wiping the old plaintext master.key.
-			if keyExists {
+			if keyExists && !opts.ReadOnly {
 				if stale, serr := fileProtector.Load(meta.VaultID, ""); serr == nil {
 					if subtle.ConstantTimeCompare(stale, masterKey) == 1 {
 						_ = fileProtector.Delete(meta.VaultID, "")
@@ -712,6 +724,31 @@ func (v *Vault) VerifyAuditHeadMAC(canonicalBytes []byte, mac string) bool {
 		return false
 	}
 	expected := computeMAC(v.auditHeadKey, "audit-head/v1", canonicalBytes)
+	return hmac.Equal([]byte(expected), []byte(mac))
+}
+
+// AuditMAC computes a base64url-encoded HMAC-SHA256 over (purpose, data) under the
+// audit subkey: the MACs of audit rows and of GRAI's integrity head.
+func (v *Vault) AuditMAC(purpose string, data []byte) string {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if v.closed {
+		return ""
+	}
+	return computeMAC(v.auditHeadKey, purpose, data)
+}
+
+// VerifyAuditMAC performs constant-time verification of an AuditMAC value.
+func (v *Vault) VerifyAuditMAC(purpose string, data []byte, mac string) bool {
+	if mac == "" {
+		return false
+	}
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if v.closed {
+		return false
+	}
+	expected := computeMAC(v.auditHeadKey, purpose, data)
 	return hmac.Equal([]byte(expected), []byte(mac))
 }
 

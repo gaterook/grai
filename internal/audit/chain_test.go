@@ -77,7 +77,7 @@ func TestHashChainAndAnchorVerification(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rep := VerifyChain(v, &anchor, []ToolCallRow{r1, r2}, []SetupChangeRow{sc1})
+	rep := VerifyLegacyChain(v, &anchor, []ToolCallRow{r1, r2}, []SetupChangeRow{sc1})
 	if !rep.OK || !rep.AnchorValid || rep.ToolCallsChecked != 2 || rep.SetupChangesChecked != 1 {
 		t.Fatalf("expected clean chain report, got %+v", rep)
 	}
@@ -85,7 +85,7 @@ func TestHashChainAndAnchorVerification(t *testing.T) {
 	// Tamper hour_bucket -> must fail!
 	r1BadBucket := r1
 	r1BadBucket.HourBucket++
-	repBadBucket := VerifyChain(v, &anchor, []ToolCallRow{r1BadBucket, r2}, []SetupChangeRow{sc1})
+	repBadBucket := VerifyLegacyChain(v, &anchor, []ToolCallRow{r1BadBucket, r2}, []SetupChangeRow{sc1})
 	if repBadBucket.OK || repBadBucket.BrokenTable != "audit_tool_calls" || repBadBucket.BrokenRowID != 1 {
 		t.Fatalf("expected broken hour_bucket detection, got %+v", repBadBucket)
 	}
@@ -93,13 +93,13 @@ func TestHashChainAndAnchorVerification(t *testing.T) {
 	// Tamper anchor MAC -> must fail!
 	badAnchor := anchor
 	badAnchor.MAC = "tampered"
-	repBadAnchor := VerifyChain(v, &badAnchor, []ToolCallRow{r1, r2}, []SetupChangeRow{sc1})
+	repBadAnchor := VerifyLegacyChain(v, &badAnchor, []ToolCallRow{r1, r2}, []SetupChangeRow{sc1})
 	if repBadAnchor.OK || repBadAnchor.AnchorValid {
 		t.Fatalf("expected invalid anchor detection, got %+v", repBadAnchor)
 	}
 
 	// Delete row 2 (anchored head missing) -> must fail!
-	repDeleted := VerifyChain(v, &anchor, []ToolCallRow{r1}, []SetupChangeRow{sc1})
+	repDeleted := VerifyLegacyChain(v, &anchor, []ToolCallRow{r1}, []SetupChangeRow{sc1})
 	if repDeleted.OK || repDeleted.BrokenRowID != 2 {
 		t.Fatalf("expected missing anchored row detection, got %+v", repDeleted)
 	}

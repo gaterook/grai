@@ -75,6 +75,10 @@ type OpenOptions struct {
 	DisableOSKeystore bool
 	// Clock overrides time.Now for deterministic tests.
 	Clock func() time.Time
+	// ReadOnly opens an existing vault without writing anything: no new vault,
+	// no move of the key to the OS keystore and no clean-up of an old key file.
+	// A home without a vault fails with ErrNoVault.
+	ReadOnly bool
 }
 
 // DefaultKeyAccount returns the per-vault OS keystore account identifier so multiple

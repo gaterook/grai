@@ -169,7 +169,8 @@ CREATE TABLE IF NOT EXISTS audit_tool_calls (
 	decided_via       TEXT NOT NULL DEFAULT '',
 	comment_sha256    TEXT NOT NULL DEFAULT '',
 	prev_sha256       TEXT NOT NULL,
-	row_sha256        TEXT NOT NULL
+	row_sha256        TEXT NOT NULL,
+	row_mac           TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_tool_calls_call_id ON audit_tool_calls(call_id);
@@ -201,7 +202,8 @@ CREATE TABLE IF NOT EXISTS audit_setup_changes (
 	connection_name TEXT NOT NULL DEFAULT '',
 	details_json    TEXT,
 	prev_sha256     TEXT NOT NULL,
-	row_sha256      TEXT NOT NULL
+	row_sha256      TEXT NOT NULL,
+	row_mac         TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_setup_changes_created ON audit_setup_changes(created_at);
@@ -282,3 +284,11 @@ CREATE TABLE IF NOT EXISTS audit_setup_details (
 	error_detail     TEXT NOT NULL DEFAULT ''
 );
 `
+
+// schemaV4Columns are the columns schema v4 adds to tables of earlier releases.
+// CREATE TABLE above already has them for a new database; ALTER TABLE ... ADD
+// COLUMN is not idempotent, so each is added only when PRAGMA table_info lacks it.
+var schemaV4Columns = []struct{ table, column, decl string }{
+	{"audit_tool_calls", "row_mac", "TEXT NOT NULL DEFAULT ''"},
+	{"audit_setup_changes", "row_mac", "TEXT NOT NULL DEFAULT ''"},
+}
