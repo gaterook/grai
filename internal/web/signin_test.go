@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -92,13 +95,10 @@ func TestSignInLinkWorksOnceAndOnlyForLocalPages(t *testing.T) {
 	}
 	srv.sessMu.Unlock()
 
-	// The same link does not sign in a second browser.
+	// The same link does not sign in a second browser, and the browser that used it gets
+	// sent to its page without a token (TestUsedSignInLinkGivesNoToken).
 	if code, cookies := getNoSession(t, link); code != http.StatusGone || cookies != 0 {
 		t.Fatalf("a used sign-in link must not sign in again: status %d, %d cookies", code, cookies)
-	}
-	// The browser that used it, opening it again, gets its own token back and the page.
-	if again, target := openSignInPage(t, client, link); again != csrf || target != "/approvals?id=ap_x" {
-		t.Fatalf("expected a repeated open to restore the session's token and lead to the approval, got %q", target)
 	}
 
 	// An expired link does not sign in either.
@@ -111,20 +111,187 @@ func TestSignInLinkWorksOnceAndOnlyForLocalPages(t *testing.T) {
 		t.Fatalf("an expired sign-in link must not sign in: status %d, %d cookies", code, cookies)
 	}
 
-	// A browser that is already signed in keeps its session when GRAI opens another page.
+}
+
+// G-11 rotation: a fresh sign-in always starts a new session with a new token and ends
+// the session the browser's cookie named, so copies of the old cookie stop working.
+func TestSignInRotatesTheSession(t *testing.T) {
+	_, srv, base := newSignInTestServer(t)
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	baseURL, _ := url.Parse(base)
+	cookieOf := func() string {
+		t.Helper()
+		for _, c := range jar.Cookies(baseURL) {
+			if c.Name == srv.sessionCookieName() {
+				return c.Value
+			}
+		}
+		t.Fatal("no session cookie")
+		return ""
+	}
+	tokenA := signIn(t, srv, client, "/console")
+	cookieA := cookieOf()
+	tokenB := signIn(t, srv, client, "/approvals")
+	cookieB := cookieOf()
+	if cookieB == cookieA || tokenB == tokenA {
+		t.Fatalf("a second sign-in must rotate the session: same cookie %v, same token %v", cookieB == cookieA, tokenB == tokenA)
+	}
 	srv.sessMu.Lock()
-	before := len(srv.sessions)
+	sessions := len(srv.sessions)
 	srv.sessMu.Unlock()
-	second, err := srv.OneTimeSignInURL(ctx, "/console")
+	if sessions != 1 {
+		t.Fatalf("the old session must end: %d sessions", sessions)
+	}
+	status := func(cookie, token string) int {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, base+"/api/status", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.AddCookie(&http.Cookie{Name: srv.sessionCookieName(), Value: cookie})
+		req.Header.Set(csrfHeaderName, token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	for name, code := range map[string]int{
+		"old cookie, old token": status(cookieA, tokenA),
+		"old cookie, new token": status(cookieA, tokenB),
+		"new cookie, old token": status(cookieB, tokenA),
+	} {
+		if code != http.StatusUnauthorized && code != http.StatusForbidden {
+			t.Fatalf("%s: status %d, want a refusal", name, code)
+		}
+	}
+	if code := status(cookieB, tokenB); code != http.StatusOK {
+		t.Fatalf("new cookie and token: status %d", code)
+	}
+}
+
+// G-11 restore: a used or expired link opened again by a signed-in browser leads to its
+// page with 303, no token and no page; without a session it is gone (410).
+func TestUsedSignInLinkGivesNoToken(t *testing.T) {
+	ctx := context.Background()
+	_, srv, _ := newSignInTestServer(t)
+	jar, _ := cookiejar.New(nil)
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	browser := &http.Client{Jar: jar, CheckRedirect: noRedirect}
+	link, err := srv.OneTimeSignInURL(ctx, "/approvals?id=ap_used")
 	if err != nil {
 		t.Fatal(err)
 	}
-	again, _ := openSignInPage(t, client, second)
+	csrf, _ := openSignInPage(t, browser, link)
+	expired, err := srv.OneTimeSignInURL(ctx, "/connections/cn_x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expireSignInLink(t, srv, expired)
+
+	for spent, target := range map[string]string{link: "/approvals?id=ap_used", expired: "/connections/cn_x"} {
+		resp, err := browser.Get(spent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := readBody(t, resp)
+		if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != target {
+			t.Fatalf("a spent link in a signed-in browser: status %d, Location %q, want 303 to %s", resp.StatusCode, resp.Header.Get("Location"), target)
+		}
+		if body != "" || strings.Contains(body, "grai-signin") || strings.Contains(body, csrf) || len(resp.Cookies()) != 0 {
+			t.Fatalf("a spent link must give no token, page or cookie: %q", body)
+		}
+		resp, err = (&http.Client{CheckRedirect: noRedirect}).Get(spent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body = readBody(t, resp)
+		if resp.StatusCode != http.StatusGone || !strings.Contains(body, "This one-time link has expired or was already used.") ||
+			strings.Contains(body, csrf) || len(resp.Cookies()) != 0 {
+			t.Fatalf("a spent link without a session: status %d: %q", resp.StatusCode, body)
+		}
+	}
+	// The browser's session still works with the token its page stored.
 	srv.sessMu.Lock()
-	after := len(srv.sessions)
+	sessions := len(srv.sessions)
 	srv.sessMu.Unlock()
-	if again != csrf || before != 1 || after != 1 {
-		t.Fatalf("expected the signed-in browser to reuse its session: sessions %d -> %d, same token %v", before, after, again == csrf)
+	if sessions != 1 {
+		t.Fatalf("opening a spent link must not start or end sessions: %d", sessions)
+	}
+}
+
+// G-11 cookie: the session cookie is named after the page's port, and a sign-in expires
+// every other GRAI session cookie the browser sends, the legacy one included.
+func TestSessionCookieNameCarriesThePort(t *testing.T) {
+	ctx := context.Background()
+	_, srv, base := newSignInTestServer(t)
+	want := "grai_session_" + strconv.Itoa(srv.Port())
+	if srv.sessionCookieName() != want {
+		t.Fatalf("cookie name %q, want %q", srv.sessionCookieName(), want)
+	}
+	link, err := srv.OneTimeSignInURL(ctx, "/console")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodGet, link, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []*http.Cookie{
+		{Name: "grai_session", Value: "legacy"},
+		{Name: "grai_session_1", Value: "earlier-port"},
+		{Name: "grai_session_1", Value: "duplicate"},
+		{Name: "other_app", Value: "keep"},
+	} {
+		req.AddCookie(c)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readBody(t, resp)
+	set := map[string]*http.Cookie{}
+	for _, c := range resp.Cookies() {
+		if set[c.Name] != nil {
+			t.Fatalf("cookie %s set twice", c.Name)
+		}
+		set[c.Name] = c
+	}
+	session := set[want]
+	if len(set) != 3 || session == nil || session.Value == "" || session.MaxAge != 0 || !session.HttpOnly ||
+		session.SameSite != http.SameSiteStrictMode || session.Path != "/" {
+		t.Fatalf("sign-in cookies: %v", resp.Header.Values("Set-Cookie"))
+	}
+	for _, name := range []string{"grai_session", "grai_session_1"} {
+		if c := set[name]; c == nil || c.MaxAge >= 0 || c.Value != "" || c.Path != "/" {
+			t.Fatalf("the sign-in must expire %s: %v", name, resp.Header.Values("Set-Cookie"))
+		}
+	}
+
+	// Only the port's own cookie is a session.
+	page := func(cookie *http.Cookie) int {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, base+"/console", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.AddCookie(cookie)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		readBody(t, resp)
+		return resp.StatusCode
+	}
+	if code := page(&http.Cookie{Name: want, Value: session.Value}); code != http.StatusOK {
+		t.Fatalf("the port's cookie: status %d", code)
+	}
+	for _, name := range []string{"grai_session", "grai_session_" + strconv.Itoa(srv.Port()+1), "grai_session_0" + strconv.Itoa(srv.Port())} {
+		if code := page(&http.Cookie{Name: name, Value: session.Value}); code != http.StatusUnauthorized {
+			t.Fatalf("cookie %s must not be a session: status %d", name, code)
+		}
 	}
 }
 
@@ -195,33 +362,86 @@ func TestOnlyConnectionFormTicketsCarrySecrets(t *testing.T) {
 	}
 }
 
-func TestRequestsForAnotherHostAreRefused(t *testing.T) {
-	_, _, base := newSignInTestServer(t)
+// G-11 Host check: GRAI answers only requests made to its own address, 127.0.0.1 or
+// localhost with its own port written exactly. Others get 421 before anything else
+// happens: no page, no sign-in, no API.
+func TestHostHeaderMustNameGRAIsPort(t *testing.T) {
+	ctx := context.Background()
+	_, srv, base := newSignInTestServer(t)
+	p := strconv.Itoa(srv.Port())
+	next := strconv.Itoa(srv.Port() + 1)
+	jar, _ := cookiejar.New(nil)
+	browser := &http.Client{Jar: jar}
+	csrf := signIn(t, srv, browser, "/console")
+	baseURL, _ := url.Parse(base)
+	// The table goes to the handler of the running server, so that the Host header can be
+	// anything, even empty; a few requests go through the network as well.
+	h := srv.routes()
+	do := func(host, path string) int {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Host = host
+		for _, c := range jar.Cookies(baseURL) {
+			req.AddCookie(c)
+		}
+		req.Header.Set(csrfHeaderName, csrf)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code == http.StatusMisdirectedRequest && len(rec.Result().Cookies()) != 0 {
+			t.Fatalf("Host %q: a refusal set a cookie", host)
+		}
+		return rec.Code
+	}
 	// No spare connections: the server's shutdown would wait for them.
 	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
-	for host, want := range map[string]int{
-		"evil.example":       http.StatusMisdirectedRequest,
-		"evil.example:80":    http.StatusMisdirectedRequest,
-		"127.0.0.1.nip.io:1": http.StatusMisdirectedRequest,
-		"localhost:1":        http.StatusUnauthorized,
-		"127.0.0.1:1":        http.StatusUnauthorized,
-		"[::1]:1":            http.StatusUnauthorized,
-		"[::1":               http.StatusMisdirectedRequest,
-		"]localhost":         http.StatusMisdirectedRequest,
-	} {
-		req, err := http.NewRequest(http.MethodGet, base+"/console", nil)
+	for host, want := range map[string]int{"127.0.0.1:" + p: http.StatusOK, "localhost:" + p: http.StatusOK, "127.0.0.1:" + next: http.StatusMisdirectedRequest} {
+		req, err := http.NewRequest(http.MethodGet, base+"/api/status", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		req.Host = host
+		for _, c := range jar.Cookies(baseURL) {
+			req.AddCookie(c)
+		}
+		req.Header.Set(csrfHeaderName, csrf)
 		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp.Body.Close()
+		readBody(t, resp)
 		if resp.StatusCode != want {
-			t.Fatalf("Host %q: expected %d, got %d", host, want, resp.StatusCode)
+			t.Fatalf("Host %q over the network: status %d, want %d", host, resp.StatusCode, want)
 		}
+	}
+	for _, host := range []string{"127.0.0.1:" + p, "localhost:" + p, "LOCALHOST:" + p, "LocalHost:" + p} {
+		for _, path := range []string{"/console", "/api/status"} {
+			if code := do(host, path); code != http.StatusOK {
+				t.Fatalf("Host %q %s: status %d, want 200", host, path, code)
+			}
+		}
+	}
+	for _, host := range []string{
+		"127.0.0.1", "localhost", "127.0.0.1:1", "127.0.0.1:" + next, "localhost:" + next, "[::1]:" + p, "[::1]",
+		"127.0.0.1.:" + p, "localhost.:" + p, "evil.example:" + p, "127.0.0.1.nip.io:" + p, "127.0.0.1:0" + p,
+		"127.0.0.1:+" + p, "127.0.0.1: " + p, "127.0.0.2:" + p, "0.0.0.0:" + p, "localhoſt:" + p, "Klocalhost:" + p,
+		"127.0.0.1:" + p + ":" + p, "127.0.0.1:", ":" + p, "[127.0.0.1]:" + p, "]localhost", "[::1", "",
+	} {
+		for _, path := range []string{"/console", "/api/status"} {
+			if code := do(host, path); code != http.StatusMisdirectedRequest {
+				t.Fatalf("Host %q %s: status %d, want 421", host, path, code)
+			}
+		}
+	}
+	// A sign-in link sent to another host is refused before it is used.
+	link, err := srv.OneTimeSignInURL(ctx, "/console")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := do("127.0.0.1:"+next, "/t/"+signInLinkID(t, link)); code != http.StatusMisdirectedRequest {
+		t.Fatalf("a sign-in link through another port: status %d", code)
+	}
+	if code, cookies := getNoSession(t, link); code != http.StatusOK || cookies != 1 {
+		t.Fatalf("the link must still work at GRAI's address: status %d, %d cookies", code, cookies)
 	}
 }
 
@@ -249,7 +469,7 @@ func TestSessionsAreBoundedAndExpire(t *testing.T) {
 		t.Fatal(err)
 	}
 	req, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1/console", nil)
-	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: id})
+	req.AddCookie(&http.Cookie{Name: srv.sessionCookieName(), Value: id})
 	if _, ok := srv.sessionFromRequest(req); !ok {
 		t.Fatal("expected a fresh session to be valid")
 	}
@@ -264,7 +484,7 @@ func TestSessionsAreBoundedAndExpire(t *testing.T) {
 	id, _, _ = srv.newSession()
 	srv.sessions[id].created = time.Now().Add(-sessionMaxAge - time.Minute)
 	req, _ = http.NewRequest(http.MethodGet, "http://127.0.0.1/console", nil)
-	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: id})
+	req.AddCookie(&http.Cookie{Name: srv.sessionCookieName(), Value: id})
 	if _, ok := srv.sessionFromRequest(req); ok {
 		t.Fatal("expected a session past its maximum age to expire")
 	}

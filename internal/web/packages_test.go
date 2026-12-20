@@ -46,7 +46,8 @@ func (f *blockingPackageSource) PrefetchConnector(ctx context.Context, kind stri
 
 func TestPackagePreparationAuthAndRetry(t *testing.T) {
 	src := &blockingPackageSource{started: make(chan struct{}), release: make(chan struct{})}
-	s := Server{downloads: newPackageDownloads(src)}
+	// The page is not listening: the handler checks the Host against the port it would have.
+	s := Server{downloads: newPackageDownloads(src), port: 1}
 	defer s.Close(context.Background())
 	sessionID, sessionCSRF, err := s.newSession()
 	if err != nil {
@@ -58,7 +59,7 @@ func TestPackagePreparationAuthAndRetry(t *testing.T) {
 		req := httptest.NewRequest(method, "/api/connector-types/"+kind+"/package", nil)
 		req.Host = "127.0.0.1:1"
 		if session {
-			req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sessionID})
+			req.AddCookie(&http.Cookie{Name: s.sessionCookieName(), Value: sessionID})
 		}
 		if csrf {
 			req.Header.Set(csrfHeaderName, sessionCSRF)

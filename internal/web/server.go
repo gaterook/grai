@@ -30,9 +30,11 @@ import (
 )
 
 const (
-	sessionCookieName = "grai_session"
-	csrfHeaderName    = "X-GRAI-CSRF"
-	maxJSONBodyBytes  = 1 << 20 // 1 MiB
+	// sessionCookiePrefix starts the name of GRAI's session cookies. The name of the
+	// cookie in use carries the page's port (sessionCookieName).
+	sessionCookiePrefix = "grai_session"
+	csrfHeaderName      = "X-GRAI-CSRF"
+	maxJSONBodyBytes    = 1 << 20 // 1 MiB
 
 	sessionIdleTimeout = 12 * time.Hour
 	sessionMaxAge      = 7 * 24 * time.Hour
@@ -492,9 +494,12 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/drafts/save", s.apiGuard(s.apiSaveDirectConnection))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// GRAI listens on 127.0.0.1 only; any other Host means a page on another site
-		// reached it through DNS rebinding.
-		if !isLoopbackHost(r.Host) {
+		// GRAI listens on 127.0.0.1 only. A request for another name came from a page on
+		// another site through DNS rebinding, and one for another port through a relay,
+		// such as a development server that forwards requests to GRAI. This is hygiene:
+		// a relay that rewrites the Host header gets past it, and what stops a program
+		// holding the session cookie is that the cookie alone opens nothing.
+		if !s.hostAllowed(r.Host) {
 			http.Error(w, "Misdirected request.", http.StatusMisdirectedRequest)
 			return
 		}
@@ -519,27 +524,30 @@ func (s *Server) handleTicketEntry(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid or unknown ticket.", http.StatusNotFound)
 		return
 	case signInLinkSpent:
-		// A browser that opens its sign-in link a second time is already signed in: give it
-		// its session's token again, in case its storage lost it, and show the page.
-		if csrf, ok := s.sessionFromRequest(r); ok && isLocalPath(target) {
-			renderSignInPage(w, csrf, target)
+		// A signed-in browser that opens a used or expired link again goes to the link's
+		// page, with no token and no page: its page has the token in the storage of
+		// GRAI's origin already. Anything else that sends the cookie, which the browser
+		// sends to every server on 127.0.0.1, gets no token either.
+		if _, ok := s.sessionFromRequest(r); ok && isLocalPath(target) {
+			w.Header().Set("Location", target)
+			w.WriteHeader(http.StatusSeeOther)
 			return
 		}
 		http.Error(w, "This one-time link has expired or was already used.", http.StatusGone)
 		return
 	}
 
-	// A sign-in link works once: it gives this browser a session, then shows the page.
-	csrf, ok := s.sessionFromRequest(r)
-	if !ok {
-		id, token, err := s.newSession()
-		if err != nil {
-			http.Error(w, "Could not sign in.", http.StatusInternalServerError)
-			return
-		}
-		s.setSessionCookie(w, id)
-		csrf = token
+	// A sign-in link works once. Every sign-in starts a new session with its own token
+	// and ends the session that this browser's cookie named, so copies of the old cookie
+	// stop working (rotation).
+	s.endRequestSession(r)
+	id, csrf, err := s.newSession()
+	if err != nil {
+		http.Error(w, "Could not sign in.", http.StatusInternalServerError)
+		return
 	}
+	s.setSessionCookie(w, id)
+	s.expireOtherSessionCookies(w, r)
 	if !isLocalPath(target) {
 		target = "/console"
 	}
@@ -707,9 +715,17 @@ func (s *Server) newSession() (string, string, error) {
 	return id, csrf, nil
 }
 
+// sessionCookieName is the name of this server's session cookie: grai_session_<port>.
+// Browsers send the cookies of 127.0.0.1 to every port, so the name does not keep them
+// from other servers; it keeps two GRAI daemons on one computer from overwriting each
+// other's cookie.
+func (s *Server) sessionCookieName() string {
+	return sessionCookiePrefix + "_" + strconv.Itoa(s.Port())
+}
+
 // sessionFromRequest returns the CSRF token of the request's session.
 func (s *Server) sessionFromRequest(r *http.Request) (string, bool) {
-	c, err := r.Cookie(sessionCookieName)
+	c, err := r.Cookie(s.sessionCookieName())
 	if err != nil || c.Value == "" {
 		return "", false
 	}
@@ -734,7 +750,7 @@ func sessionExpired(sess *webSession, now time.Time) bool {
 
 func (s *Server) setSessionCookie(w http.ResponseWriter, id string) {
 	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
+		Name:     s.sessionCookieName(),
 		Value:    id,
 		Path:     "/",
 		HttpOnly: true,
@@ -742,16 +758,73 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, id string) {
 	})
 }
 
-// isLoopbackHost accepts the Host header of a request made to GRAI's own address.
-func isLoopbackHost(hostport string) bool {
-	host := hostport
-	if h, _, err := net.SplitHostPort(hostport); err == nil {
-		host = h
-	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-		host = host[1 : len(host)-1]
+// endRequestSession ends the session that the request's cookie names, if any.
+func (s *Server) endRequestSession(r *http.Request) {
+	c, err := r.Cookie(s.sessionCookieName())
+	if err != nil || c.Value == "" {
+		return
 	}
-	host = strings.ToLower(host)
-	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+	s.sessMu.Lock()
+	delete(s.sessions, c.Value)
+	s.sessMu.Unlock()
+}
+
+// expireOtherSessionCookies expires every GRAI session cookie the browser sent besides
+// this server's own: the grai_session of older versions and the cookies of the ports
+// earlier GRAI runs used. They would stay until the browser restarts, and a browser
+// keeps a limited number of cookies for 127.0.0.1.
+func (s *Server) expireOtherSessionCookies(w http.ResponseWriter, r *http.Request) {
+	seen := map[string]bool{s.sessionCookieName(): true}
+	for _, c := range r.Cookies() {
+		if !strings.HasPrefix(c.Name, sessionCookiePrefix) || seen[c.Name] {
+			continue
+		}
+		seen[c.Name] = true
+		http.SetCookie(w, &http.Cookie{
+			Name:     c.Name,
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			HttpOnly: true,
+			SameSite: http.SameSiteStrictMode,
+		})
+	}
+}
+
+// hostAllowed accepts the Host header of a request made to GRAI's own address: the
+// name 127.0.0.1 or localhost, in any ASCII case and without a trailing dot, and GRAI's
+// port written exactly. GRAI listens on 127.0.0.1 only, so no IPv6 address is accepted.
+func (s *Server) hostAllowed(hostport string) bool {
+	host, port, err := net.SplitHostPort(hostport)
+	if err != nil || hostport != host+":"+port { // no [bracketed] host
+		return false
+	}
+	if !asciiEqualFold(host, "127.0.0.1") && !asciiEqualFold(host, "localhost") {
+		return false
+	}
+	p := s.Port()
+	return p != 0 && port == strconv.Itoa(p)
+}
+
+// asciiEqualFold reports whether a and b are equal when the case of ASCII letters is
+// ignored. Unlike strings.EqualFold it folds no other letter: "ſ" is not "s".
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if 'A' <= ca && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if 'A' <= cb && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
 }
 
 // apiGuard admits a request that carries a session cookie and that session's CSRF token.
