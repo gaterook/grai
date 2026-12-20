@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -827,9 +828,10 @@ func TestToolListsAreBounded(t *testing.T) {
 }
 
 // TestHelperStdioX09 is a stdio MCP server started by the X-09 tests. HELPER_MODE picks how
-// it misbehaves: exit-after-call ends the process after answering a call, hang-list never
-// answers tools/list, ask-roots asks GRAI for roots/list (with a string id) before it
-// answers tools/list.
+// it misbehaves: exit-after-call ends the process after answering a call, exit-leave-child
+// does so too but first starts a process that holds its output open (its pid is added to
+// the file HELPER_CHILDREN names), hang-list never answers tools/list, ask-roots asks GRAI
+// for roots/list (with a string id) before it answers tools/list.
 func TestHelperStdioX09(t *testing.T) {
 	if os.Getenv("GO_WANT_HELPER_STDIO_X09") != "1" {
 		return
@@ -841,6 +843,11 @@ func TestHelperStdioX09(t *testing.T) {
 		_ = f.Close()
 	}
 	if mode == "exit-at-start" {
+		os.Exit(0)
+	}
+	if mode == "hold-output" {
+		// Started by exit-leave-child: keeps the server's output pipes open.
+		time.Sleep(20 * time.Second)
 		os.Exit(0)
 	}
 	in := bufio.NewScanner(os.Stdin)
@@ -887,8 +894,20 @@ func TestHelperStdioX09(t *testing.T) {
 			}
 			answer(msg.ID, map[string]any{"tools": []map[string]any{{"name": "echo", "inputSchema": map[string]any{"type": "object"}}}})
 		case "tools/call":
+			if mode == "exit-leave-child" {
+				// A process the server leaves behind, holding its output open.
+				child := exec.Command(os.Args[0], "-test.run=^TestHelperStdioX09$")
+				child.Env = append(os.Environ(), "HELPER_MODE=hold-output")
+				child.Stdout, child.Stderr = os.Stdout, os.Stderr
+				if child.Start() != nil {
+					os.Exit(4)
+				}
+				f, _ := os.OpenFile(os.Getenv("HELPER_CHILDREN"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+				_, _ = fmt.Fprintln(f, child.Process.Pid)
+				_ = f.Close()
+			}
 			answer(msg.ID, map[string]any{"content": []map[string]any{{"type": "text", "text": "ok"}}})
-			if mode == "exit-after-call" {
+			if mode == "exit-after-call" || mode == "exit-leave-child" {
 				os.Exit(0)
 			}
 		}
@@ -898,7 +917,8 @@ func TestHelperStdioX09(t *testing.T) {
 func x09Config(mode string, callTimeout int) Config {
 	return Config{
 		Name: "x09", Transport: TransportStdio, Command: os.Args[0], Args: []string{"-test.run=^TestHelperStdioX09$"},
-		Env:                map[string]string{"GO_WANT_HELPER_STDIO_X09": "1", "HELPER_MODE": mode},
+		// GORACE: under -race, a process otherwise waits a second before it exits.
+		Env:                map[string]string{"GO_WANT_HELPER_STDIO_X09": "1", "HELPER_MODE": mode, "GORACE": "atexit_sleep_ms=0"},
 		CallTimeoutSeconds: callTimeout,
 	}
 }
@@ -962,6 +982,95 @@ func TestStdioServerIsStartedAgainAfterItExits(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := again.CallTool(ctx, "x09_echo", json.RawMessage(`{}`)); err != nil {
+		t.Fatalf("a call after the server exited: %v", err)
+	}
+}
+
+// A server that answers and exits at once: GRAI reads the answer however late its reader
+// gets to it, as GRAI, not Wait, closes the read end of the server's output.
+func TestStdioAnswerWrittenBeforeExitIsRead(t *testing.T) {
+	slow := func() { time.Sleep(500 * time.Millisecond) }
+	testHookReadLine.Store(&slow)
+	t.Cleanup(func() { testHookReadLine.Store(nil) })
+	cl := x09StdioClient(t, "exit-after-call", 5)
+	if _, err := cl.CallTool(t.Context(), "x09_echo", json.RawMessage(`{}`)); err != nil {
+		t.Fatalf("the answer of a server that exited right after it: %v", err)
+	}
+	// The read loop then ends where the server's output ends, not because GRAI closed it.
+	cl.mu.Lock()
+	tr, _ := cl.tr.(*stdioTransport)
+	cl.mu.Unlock()
+	if tr == nil {
+		t.Fatal("no stdio transport")
+	}
+	for deadline := time.Now().Add(exitDrainDelay + 3*time.Second); ; time.Sleep(20 * time.Millisecond) {
+		tr.mu.Lock()
+		ended, cause := tr.closed, tr.closeErr
+		tr.mu.Unlock()
+		if ended {
+			if cause != nil {
+				t.Fatalf("the read loop ended with %v, not at the end of the output", cause)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the read loop did not end")
+		}
+	}
+}
+
+// A server that exits while a process it started still holds its output: the transport
+// is not alive from the exit on, its read loop ends exitDrainDelay later instead of when
+// that process ends, and the next call starts the server again.
+func TestStdioServerExitsLeavingAChild(t *testing.T) {
+	ctx := t.Context()
+	children := filepath.Join(t.TempDir(), "children")
+	t.Cleanup(func() {
+		b, _ := os.ReadFile(children)
+		for _, line := range strings.Fields(string(b)) {
+			if pid, err := strconv.Atoi(line); err == nil {
+				if p, err := os.FindProcess(pid); err == nil {
+					_ = p.Kill()
+				}
+			}
+		}
+	})
+	cfg := x09Config("exit-leave-child", 5)
+	cfg.Env["HELPER_CHILDREN"] = children
+	cl, err := NewClient(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cl.Close() })
+	if _, err := cl.CallTool(ctx, "x09_echo", json.RawMessage(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	cl.mu.Lock()
+	tr, _ := cl.tr.(*stdioTransport)
+	cl.mu.Unlock()
+	if tr == nil {
+		t.Fatal("no stdio transport")
+	}
+	select {
+	case <-tr.waitDoneCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the server did not exit")
+	}
+	if tr.Alive() {
+		t.Fatal("the transport of a server that exited is still alive")
+	}
+	for deadline := time.Now().Add(exitDrainDelay + 3*time.Second); ; time.Sleep(20 * time.Millisecond) {
+		tr.mu.Lock()
+		ended := tr.closed
+		tr.mu.Unlock()
+		if ended {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the read loop waits for the process the server left behind")
+		}
+	}
+	if _, err := cl.CallTool(ctx, "x09_echo", json.RawMessage(`{}`)); err != nil {
 		t.Fatalf("a call after the server exited: %v", err)
 	}
 }

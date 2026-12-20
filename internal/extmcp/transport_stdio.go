@@ -26,9 +26,14 @@ type stdioOutcome struct {
 }
 
 type stdioTransport struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout io.ReadCloser
+	cmd   *exec.Cmd
+	stdin io.WriteCloser
+	// stdout and stderr are the read ends of the server's output pipes. GRAI
+	// owns them, unlike pipes from cmd.StdoutPipe, which Wait closes as soon
+	// as the server exits: an answer written just before the exit was then
+	// lost. They are closed exitDrainDelay after the exit, or by Close.
+	stdout *os.File
+	stderr *os.File
 
 	// writeSem lets one frame be written at a time; a writer waits for it no longer than
 	// its context allows.
@@ -36,10 +41,14 @@ type stdioTransport struct {
 	answering atomic.Int32 // replies to server requests on their way
 	nextID    atomic.Int64
 
-	mu         sync.Mutex
-	pending    map[int64]chan stdioOutcome
-	closed     bool
-	closeErr   error
+	mu       sync.Mutex
+	pending  map[int64]chan stdioOutcome
+	closed   bool
+	closeErr error
+	// exited is set once the server process has exited. Its last answers
+	// may still be in the pipe, and calls already sent still get them, but
+	// the transport is no longer alive.
+	exited     bool
 	doneCh     chan struct{}
 	waitDoneCh chan struct{}
 
@@ -63,19 +72,27 @@ func startStdioTransport(ctx context.Context, cfg Config, secrets SecretResolver
 	if err != nil {
 		return nil, fmt.Errorf("extmcp: stdio stdin pipe: %w", err)
 	}
-	stdout, err := cmd.StdoutPipe()
+	stdout, stdoutW, err := os.Pipe()
 	if err != nil {
 		_ = stdin.Close()
 		return nil, fmt.Errorf("extmcp: stdio stdout pipe: %w", err)
 	}
-	stderr, err := cmd.StderrPipe()
+	stderr, stderrW, err := os.Pipe()
 	if err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
+		_ = stdoutW.Close()
 		return nil, fmt.Errorf("extmcp: stdio stderr pipe: %w", err)
 	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	// The server holds its own copies of the write ends; with these closed,
+	// the readers see the pipes end once it and its children have exited.
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+	if err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
 		_ = stderr.Close()
@@ -86,6 +103,7 @@ func startStdioTransport(ctx context.Context, cfg Config, secrets SecretResolver
 		cmd:        cmd,
 		stdin:      stdin,
 		stdout:     stdout,
+		stderr:     stderr,
 		pending:    make(map[int64]chan stdioOutcome),
 		writeSem:   make(chan struct{}, 1),
 		doneCh:     make(chan struct{}),
@@ -95,11 +113,28 @@ func startStdioTransport(ctx context.Context, cfg Config, secrets SecretResolver
 	go t.drainStderr(stderr)
 	go t.readLoop()
 	go func() {
-		defer close(t.waitDoneCh)
 		_ = cmd.Wait()
+		t.mu.Lock()
+		t.exited = true
+		t.mu.Unlock()
+		close(t.waitDoneCh)
+		// What the server wrote before it exited is still in the pipes, and
+		// the readers drain it before they see the pipes end. A process the
+		// server started may hold the pipes open; they are closed
+		// exitDrainDelay after the exit, so the readers end in any case.
+		time.AfterFunc(exitDrainDelay, t.closePipes)
 	}()
 
 	return t, nil
+}
+
+// exitDrainDelay is how long after a server's exit its output pipes stay open
+// for the readers to drain what it wrote before it exited.
+const exitDrainDelay = 2 * time.Second
+
+func (t *stdioTransport) closePipes() {
+	_ = t.stdout.Close()
+	_ = t.stderr.Close()
 }
 
 func buildSubprocessEnv(ctx context.Context, cfg Config, secrets SecretResolver) ([]string, error) {
@@ -173,7 +208,7 @@ func (t *stdioTransport) SetProtocolVersion(string) {}
 func (t *stdioTransport) Alive() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return !t.closed
+	return !t.closed && !t.exited
 }
 
 func (t *stdioTransport) Request(ctx context.Context, method string, params any) (json.RawMessage, error) {
@@ -315,10 +350,16 @@ func (t *stdioTransport) writeMessage(ctx context.Context, msg any) error {
 	}
 }
 
+// testHookReadLine, when set, runs before the read loop reads each line.
+var testHookReadLine atomic.Pointer[func()]
+
 func (t *stdioTransport) readLoop() {
 	reader := bufio.NewReaderSize(t.stdout, 64*1024)
 	var readErr error
 	for {
+		if hook := testHookReadLine.Load(); hook != nil {
+			(*hook)()
+		}
 		line, err := readBoundedLine(reader, maxFrameBytes)
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
@@ -470,10 +511,6 @@ func (t *stdioTransport) finish(cause error) {
 
 // Close closes stdin, waits briefly for clean exit, kills if needed, and always reaps the child process.
 func (t *stdioTransport) Close() error {
-	t.mu.Lock()
-	alreadyClosed := t.closed
-	t.mu.Unlock()
-
 	_ = t.stdin.Close()
 
 	select {
@@ -488,10 +525,8 @@ func (t *stdioTransport) Close() error {
 		}
 	}
 
-	_ = t.stdout.Close()
-	if !alreadyClosed {
-		t.finish(nil)
-	}
+	t.closePipes()
+	t.finish(nil)
 	<-t.doneCh
 	return nil
 }
