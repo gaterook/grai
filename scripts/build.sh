@@ -47,6 +47,16 @@ if [[ ! "$VERSION" =~ ^[a-zA-Z0-9][a-zA-Z0-9.+_-]*$ || ! "$ARCH" =~ ^(amd64|arm6
   echo "Invalid CLI version or target architecture" >&2
   exit 1
 fi
+# An Intel build on Apple silicon runs the Go build tools under Rosetta 2, so
+# the cgo DuckDB worker is compiled and validated as on an Intel Mac.
+if [[ "$OS" == darwin && "$ARCH" == amd64 && "$("$GO_BIN" env GOHOSTARCH)" == arm64 ]]; then
+  if ! /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
+    echo "An amd64 build on Apple silicon needs Rosetta 2: softwareupdate --install-rosetta" >&2
+    exit 1
+  fi
+  export GOARCH=amd64
+  echo "==> Running the Go build tools under Rosetta 2 for darwin/amd64..."
+fi
 if [[ "${GRAI_CONNECTOR_BUILD:-go}" != go ]]; then
   echo "Only the Go distribution is supported. Use scripts/check-go-connectors.sh for the JVM comparison." >&2
   exit 1

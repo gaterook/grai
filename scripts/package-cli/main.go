@@ -82,17 +82,8 @@ func pack(dist, goos, arch string, idx packages.Index) error {
 	if err := os.Rename(tmp.Name(), filepath.Join(dir, file)); err != nil {
 		return err
 	}
-	// Keep the directory consumable as a single-version CLI mirror on rebuild.
-	stale, err := filepath.Glob(filepath.Join(dir, "grai-*-"+goos+"-"+arch+ext))
-	if err != nil {
+	if err := removeOtherArchives(dir, file); err != nil {
 		return err
-	}
-	for _, path := range stale {
-		if filepath.Base(path) != file {
-			if err := os.Remove(path); err != nil {
-				return err
-			}
-		}
 	}
 	if err := os.WriteFile(filepath.Join(dir, "checksums.txt"), []byte(fmt.Sprintf("%x  %s\n", h.Sum(nil), file)), 0644); err != nil {
 		return err
@@ -101,6 +92,26 @@ func pack(dist, goos, arch string, idx packages.Index) error {
 		HomeDir: dist, BinaryPath: exe, OutputPath: filepath.Join(dist, "grai.mcpb"), TargetOS: goos, NoOpen: true,
 	})
 	return err
+}
+
+// removeOtherArchives keeps the directory consumable as a single-version CLI
+// mirror on rebuild: checksums.txt lists only keep, so archives from earlier
+// builds go, including those for another architecture.
+func removeOtherArchives(dir, keep string) error {
+	for _, pattern := range []string{"grai-*.tar.gz", "grai-*.zip"} {
+		stale, err := filepath.Glob(filepath.Join(dir, pattern))
+		if err != nil {
+			return err
+		}
+		for _, path := range stale {
+			if filepath.Base(path) != keep {
+				if err := os.Remove(path); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func archive(dst io.Writer, name string, data []byte) error {
