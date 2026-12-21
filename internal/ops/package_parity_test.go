@@ -243,15 +243,18 @@ func TestPackageParity(t *testing.T) {
 	requests := map[string]int{"/" + host.File: 1}
 	byModule := map[string][]string{}
 	nativeTypes, nativeTools := 0, 0
+	nativeModules := map[string]bool{}
 	total := 0
 	for _, kind := range slices.Sorted(maps.Keys(local.Runtime().ByType)) {
 		want := local.Runtime().ByType[kind]
 		got, ok := discovery.ByType[kind]
 		a, exists := idx.Driver(kind)
-		if (a.Platform != "") != (kind != "h2" && kind != "msaccess") {
+		jdbc := kind == "duckdb" || kind == "h2" || kind == "msaccess"
+		if !exists || (a.Platform == "") != jdbc {
 			t.Fatalf("wrong runtime for %s", kind)
 		}
-		if exists && a.Platform != "" {
+		if !jdbc {
+			nativeModules[a.ID] = true
 			nativeTypes++
 			nativeTools += len(want.ToolDefs)
 			want.ModuleID = a.ID
@@ -260,7 +263,7 @@ func TestPackageParity(t *testing.T) {
 			want.Generation = a.ID + "@" + idx.Version
 			want.Resources = ModuleResources{}
 		}
-		if !ok || !exists || got.JARPath != packages.ActivePath(home, a) || got.SHA256 != want.SHA256 ||
+		if !ok || got.JARPath != packages.ActivePath(home, a) || got.SHA256 != want.SHA256 ||
 			got.ModuleID != want.ModuleID || got.Generation != want.Generation || got.Version != want.Version || got.Resources != want.Resources {
 			t.Fatalf("incorrect artifact or generation for %s", kind)
 		}
@@ -287,8 +290,8 @@ func TestPackageParity(t *testing.T) {
 		requests["/"+a.File] = 1
 	}
 
-	if len(idx.Assets) != 27 || nativeTypes != 50 || nativeTools != 461 {
-		t.Fatalf("native profile has %d types with %d tools", nativeTypes, nativeTools)
+	if len(idx.Assets) != 27 || len(nativeModules) != 23 || nativeTypes != 49 || nativeTools != 457 {
+		t.Fatalf("release has %d assets, %d native modules with %d types and %d tools", len(idx.Assets), len(nativeModules), nativeTypes, nativeTools)
 	}
 	archives, err := filepath.Glob(filepath.Join(root, "grai-runtime-*.gz"))
 	if err != nil || len(archives) != len(idx.Assets) {

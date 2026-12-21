@@ -13,16 +13,31 @@ import org.h2.tools.Server;
 // through the separately downloaded and sandboxed GRAI workers.
 public class JdbcFixtures {
   public static void main(String[] args) throws Exception {
+    if (args[0].equals("duckdb")) {
+      // The shaded module carries the driver without JDBC service metadata.
+      Class.forName("org.duckdb.DuckDBDriver");
+      try (var db = DriverManager.getConnection("jdbc:duckdb:" + args[1]);
+           var statement = db.createStatement()) {
+        statement.execute("CREATE TABLE NOTES (ID INT PRIMARY KEY, BODY VARCHAR(40))");
+        statement.execute("INSERT INTO NOTES VALUES (1, 'seed')");
+      }
+      return;
+    }
+    if (args[0].equals("msaccess")) {
+      try (var access = DatabaseBuilder.create(Database.FileFormat.V2010, new File(args[1]))) {
+        var notes = new TableBuilder("NOTES")
+            .addColumn(new ColumnBuilder("ID", DataType.LONG))
+            .addColumn(new ColumnBuilder("BODY", DataType.TEXT).withLength(40))
+            .withPrimaryKey("ID").toTable(access);
+        notes.addRow(1, "seed");
+      }
+      return;
+    }
+    if (!args[0].equals("h2")) {
+      throw new IllegalArgumentException(args[0]);
+    }
     var input = new BufferedReader(new InputStreamReader(System.in));
     String password = input.readLine();
-    try (var access = DatabaseBuilder.create(Database.FileFormat.V2010, new File(args[0]))) {
-      var notes = new TableBuilder("NOTES")
-          .addColumn(new ColumnBuilder("ID", DataType.LONG))
-          .addColumn(new ColumnBuilder("BODY", DataType.TEXT).withLength(40))
-          .withPrimaryKey("ID").toTable(access);
-      notes.addRow(1, "seed");
-    }
-
     System.setProperty("h2.bindAddress", "127.0.0.1");
     try (var db = DriverManager.getConnection("jdbc:h2:mem:shop", "sa", password);
          var statement = db.createStatement()) {
@@ -32,7 +47,7 @@ public class JdbcFixtures {
       try {
         System.out.println(server.getPort());
         System.out.flush();
-        input.readLine(); // The parent closes the pipe when both checks finish.
+        input.readLine(); // The parent closes the pipe when the H2 checks finish.
       } finally {
         server.stop();
       }

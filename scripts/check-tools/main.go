@@ -38,13 +38,13 @@ func run(log io.Reader, out io.Writer) error {
 		kind, _, _ := strings.Cut(key, "/")
 		counts[kind]++
 	}
-	if len(counts) != 52 || len(pairs) != 469 || counts["h2"] != 4 || counts["msaccess"] != 4 {
+	if len(counts) != 52 || len(pairs) != 469 || counts["duckdb"] != 4 || counts["h2"] != 4 || counts["msaccess"] != 4 {
 		return fmt.Errorf("unexpected tool totals: %d types with %d tools", len(counts), len(pairs))
 	}
 	for _, kind := range slices.Sorted(maps.Keys(counts)) {
 		fmt.Fprintf(out, "%-20s %3d\n", kind, counts[kind])
 	}
-	fmt.Fprintf(out, "Verified %d tools across %d connector types (461 Go, 8 JDBC)\n", len(pairs), len(counts))
+	fmt.Fprintf(out, "Verified %d tools across %d connector types (457 Go, 12 JDBC)\n", len(pairs), len(counts))
 	return nil
 }
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -22,21 +23,33 @@ import (
 	"github.com/gaterook/grai/internal/store"
 )
 
-// Use the sibling release JARs only to create an Access file and an H2 TCP
-// server. Every connector operation must use the managed package mirror.
-func jdbcFixtures(t *testing.T, ctx context.Context, java, source, root, password, access string) int {
+// Use the sibling release JARs only to seed disposable databases. Every
+// connector operation must use the managed package mirror.
+func jdbcFixture(t *testing.T, ctx context.Context, java, source, root, password, kind string) map[string]any {
 	t.Helper()
 	runtimeDir := filepath.Join(filepath.Dir(root), "runtime")
 	cp := []string{filepath.Join(runtimeDir, "plugin-host.jar")}
-	for _, kind := range []string{"h2", "msaccess"} {
-		jars, err := filepath.Glob(filepath.Join(runtimeDir, "modules", kind+"-*.jar"))
+	for _, module := range []string{"h2", "msaccess", "duckdb"} {
+		jars, err := filepath.Glob(filepath.Join(runtimeDir, "modules", module+"-*.jar"))
 		if err != nil || len(jars) != 1 {
-			t.Fatalf("expected one %s fixture JAR in %s: %v", kind, runtimeDir, err)
+			t.Fatalf("expected one %s fixture JAR in %s: %v", module, runtimeDir, err)
 		}
 		cp = append(cp, jars[0])
 	}
-	cmd := exec.CommandContext(ctx, java, "--class-path", strings.Join(cp, string(os.PathListSeparator)), source, access)
-	cmd.Dir = t.TempDir()
+	dir := t.TempDir()
+	args := []string{"--enable-native-access=ALL-UNNAMED", "-Djava.io.tmpdir=" + dir, "-Duser.home=" + dir,
+		"--class-path", strings.Join(cp, string(os.PathListSeparator)), source, kind}
+	if kind != "h2" {
+		file := filepath.Join(t.TempDir(), map[string]string{"msaccess": "notes.accdb", "duckdb": "notes.duckdb"}[kind])
+		cmd := exec.CommandContext(ctx, java, append(args, file)...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s fixture: %v, %s", kind, err, out)
+		}
+		return map[string]any{"file": file}
+	}
+	cmd := exec.CommandContext(ctx, java, args...)
+	cmd.Dir = dir
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -67,7 +80,7 @@ func jdbcFixtures(t *testing.T, ctx context.Context, java, source, root, passwor
 	if err != nil || port < 1 || port > 65535 {
 		t.Fatal("fixture port", line)
 	}
-	return port
+	return map[string]any{"host": "127.0.0.1", "port": port, "database": "mem:shop", "user": "sa"}
 }
 
 func TestPackagedConnectorsJDBC(t *testing.T) {
@@ -92,11 +105,9 @@ func TestPackagedConnectorsJDBC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	t.Cleanup(cancel)
 	password := rand.Text()
-	file := filepath.Join(t.TempDir(), "notes.accdb")
-	port := jdbcFixtures(t, ctx, java, fixture, root, password, file)
 	mirror := httptest.NewServer(http.FileServer(http.Dir(root)))
 	defer mirror.Close()
 	t.Setenv("GRAI_BASE_URL", mirror.URL)
@@ -110,25 +121,39 @@ func TestPackagedConnectorsJDBC(t *testing.T) {
 		t.Fatal("missing package overlay")
 	}
 	idx := packages.Release()
-	for _, tc := range []struct {
-		kind, prefix string
-		config       map[string]any
-	}{
-		{"h2", "h2_", map[string]any{"host": "127.0.0.1", "port": port, "database": "mem:shop", "user": "sa"}},
-		{"msaccess", "access_", map[string]any{"file": file}},
+	for _, tc := range []struct{ kind, prefix string }{
+		{"h2", "h2_"},
+		{"msaccess", "access_"},
+		{"duckdb", "duckdb_"},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
 			asset, ok := idx.Driver(tc.kind)
-			if !ok || asset.Platform != "" {
+			if !ok || asset.Platform != "" || asset.ID != tc.kind {
 				t.Fatalf("%s must be a JDBC package", tc.kind)
 			}
 			name := "fixture-" + tc.kind
-			d, err := eng.CreateDraft(ctx, CreateDraftRequest{Name: name, Type: tc.kind, Env: "dev", Config: tc.config})
+			fixtureJava, _, err := gpp.LocateJavaFor(tc.kind, java, home)
+			if err != nil {
+				t.Fatal(err)
+			}
+			config := jdbcFixture(t, ctx, fixtureJava, fixture, root, password, tc.kind)
+			d, err := eng.CreateDraft(ctx, CreateDraftRequest{Name: name, Type: tc.kind, Env: "dev", Config: config})
 			if err != nil {
 				t.Fatal(err)
 			}
 			if tc.kind == "h2" {
 				if _, err = eng.SetDraftSecretDirect(ctx, d.ID, "/password", []byte(password), "test"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var dataDir string
+			if tc.kind == "duckdb" {
+				dataDir = t.TempDir()
+				grant := map[string]any{"dataFolders": []any{dataDir}}
+				if _, err := eng.PatchDraft(ctx, d.ID, grant, false); !errors.Is(err, ErrAccessDenied) {
+					t.Fatalf("non-human folder grant: %v", err)
+				}
+				if _, err := eng.PatchDraft(ctx, d.ID, grant, true); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -143,7 +168,7 @@ func TestPackagedConnectorsJDBC(t *testing.T) {
 			if err != nil || saved.Status != "committed" {
 				t.Fatalf("save: %v, %s", err, saved.Status)
 			}
-			call := func(op string, args map[string]any) ToolCallResponse {
+			invoke := func(op string, args map[string]any) ToolCallResponse {
 				t.Helper()
 				args["connection"] = name
 				raw, err := json.Marshal(args)
@@ -151,8 +176,16 @@ func TestPackagedConnectorsJDBC(t *testing.T) {
 					t.Fatal(err)
 				}
 				resp, err := eng.CallTool(ctx, ToolCallRequest{ClientName: "codex", Connection: name, ToolName: tc.prefix + op, ReadOnlyCall: op != "execute", Arguments: raw})
-				if err != nil || op != "execute" && (resp.Status != "ok" || resp.Result == nil || resp.Result.IsError) {
-					t.Fatalf("%s: %v status %s %s %+v", op, err, resp.Status, resp.Reason, resp.Result)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return resp
+			}
+			call := func(op string, args map[string]any) ToolCallResponse {
+				t.Helper()
+				resp := invoke(op, args)
+				if op != "execute" && (resp.Status != "ok" || resp.Result == nil || resp.Result.IsError) {
+					t.Fatalf("%s: status %s %s %+v", op, resp.Status, resp.Reason, resp.Result)
 				}
 				return resp
 			}
@@ -183,10 +216,20 @@ func TestPackagedConnectorsJDBC(t *testing.T) {
 				}
 			}
 			query("SELECT ID, BODY FROM NOTES ORDER BY ID", "[[1,\"seed\"]]")
+			if tc.kind == "duckdb" {
+				checkDuckDBAccess(t, dataDir, invoke)
+			}
 			verified("query")
-			write := call("execute", map[string]any{"sql": "INSERT INTO NOTES (ID, BODY) VALUES (2, 'approved')"})
+			const insert = "INSERT INTO NOTES (ID, BODY) VALUES (2, 'approved')"
+			write := call("execute", map[string]any{"sql": insert})
 			if write.Status != "pending" || write.Approval == nil || len(write.Approval.Digest) < 10 {
 				t.Fatalf("missing pending approval: %+v", write)
+			}
+			if tc.kind == "duckdb" {
+				var action gpp.ActionPreview
+				if err := json.Unmarshal(write.Approval.ActionPreviewJSON, &action); err != nil || action.Text != insert {
+					t.Fatalf("approval does not show the exact DuckDB statement: %s", write.Approval.ActionPreviewJSON)
+				}
 			}
 			query("SELECT ID, BODY FROM NOTES WHERE ID=2", "[]")
 			approved, err := eng.DecideApproval(ctx, DecideApprovalRequest{IDOrHandle: write.Approval.ID, Decision: "approve", DigestPrefix: write.Approval.Digest[:10], Via: "app"})
@@ -202,6 +245,49 @@ func TestPackagedConnectorsJDBC(t *testing.T) {
 	}
 	if audit, err := eng.VerifyAuditChain(ctx); err != nil || !audit.Valid {
 		t.Fatalf("audit: %v, %+v", err, audit)
+	}
+}
+
+// Exercise both the SQL classifier and the file checks made by the running
+// connector after a person has granted exactly one folder.
+func checkDuckDBAccess(t *testing.T, dataDir string, invoke func(string, map[string]any) ToolCallResponse) {
+	t.Helper()
+	csv := func(dir, row string) string {
+		t.Helper()
+		path := filepath.Join(dir, "orders.csv")
+		if err := os.WriteFile(path, []byte("id,body\n"+row+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	read := func(path string) string {
+		return "SELECT id, body FROM read_csv('" + strings.ReplaceAll(filepath.ToSlash(path), "'", "''") + "')"
+	}
+	allowed := csv(dataDir, "1,granted")
+	outside := csv(t.TempDir(), "2,ungranted")
+	for _, sql := range []string{"DELETE FROM NOTES", "SELECT 1; DELETE FROM NOTES", read(outside)} {
+		resp := invoke("query", map[string]any{"sql": sql})
+		if resp.Status != "denied" || resp.Approval != nil || resp.RuleID == "core.classify-error" {
+			t.Fatalf("expected DuckDB to refuse %q: %+v", sql, resp)
+		}
+	}
+	resp := invoke("query", map[string]any{"sql": read(allowed)})
+	if resp.Status != "ok" || resp.Result == nil || resp.Result.IsError || resp.Result.Table == nil ||
+		string(mustJDBCRows(t, resp.Result.Table.Rows)) != `[[1,"granted"]]` {
+		t.Fatalf("read granted CSV: %+v %+v", resp, resp.Result)
+	}
+	// A link created after the connection test must not extend the grant.
+	link := filepath.Join(dataDir, "linked.csv")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Logf("cannot exercise symlinks: %v", err)
+		return
+	}
+	defer os.Remove(link)
+	for _, path := range []string{link, filepath.Join(dataDir, "*.csv")} {
+		resp := invoke("query", map[string]any{"sql": read(path)})
+		if resp.Status != "denied" && resp.Status != "error" || resp.Result != nil || resp.Approval != nil {
+			t.Fatalf("read through an escaping link: %+v %+v", resp, resp.Result)
+		}
 	}
 }
 
