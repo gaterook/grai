@@ -12,6 +12,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/go-sql-driver/mysql"
 )
 
 func TestMySQLPolicy(t *testing.T) {
@@ -42,6 +43,46 @@ func TestMySQLPolicy(t *testing.T) {
 	q, err := plan(c, "sql_query", js(object{"sql": "SELECT app.unknown_fn()", "database": "app"}), section)
 	if err != nil || !q.mutation {
 		t.Fatal("unknown function skipped approval")
+	}
+}
+
+func TestMySQLAutoDirectUsesPinnedIP(t *testing.T) {
+	saved := mysqlConnector
+	t.Cleanup(func() { mysqlConnector = saved })
+	for _, tc := range []struct {
+		ip, mode string
+		prefer   bool
+	}{
+		{"127.0.0.1", "", true},
+		{"::1", "auto", true},
+		{"10.0.0.1", "auto", false},
+		{"192.0.2.10", "", false},
+		{"2001:db8::1", "auto", false},
+		{"127.0.0.1", "verify-full", false},
+	} {
+		t.Run(tc.ip+"/"+tc.mode, func(t *testing.T) {
+			q := query{kind: "mysql"}
+			q.cfg.Connection.Host = "localhost"
+			q.cfg.Connection.SSLMode = tc.mode
+			enc, err := q.tlsConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			mysqlConnector = func(cfg *mysql.Config) (driver.Connector, error) {
+				if cfg.TLS == nil || cfg.TLS.InsecureSkipVerify != tc.prefer || cfg.AllowFallbackToPlaintext != tc.prefer {
+					t.Errorf("expected preferred TLS = %v", tc.prefer)
+				}
+				return saved(cfg)
+			}
+			db, err := q.connect(tc.ip, 3306, "", "", 0, enc, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db.Close()
+			if enc.InsecureSkipVerify {
+				t.Error("modified shared TLS configuration")
+			}
+		})
 	}
 }
 

@@ -3244,6 +3244,20 @@ test('connection-edit sets quick-paste placeholder to match connection type and 
   assert.equal(hSqlite.el('edit-quick-paste-bar').hidden, true);
 });
 
+test('JDBC credentials in query parameters and URL userinfo are decoded exactly once', () => {
+  for (const scheme of ['mysql', 'mariadb', 'postgresql']) {
+    for (const address of [
+      'db.example/orders?user=read%2540team&password=test%2521%2B%20',
+      'read%2540team:test%2521%2B%20@db.example/orders',
+    ]) {
+      const parsed = parseConnectionString(`jdbc:${scheme}://${address}`);
+      assert.equal(parsed.configPatch['/credentials/user'], 'read%40team');
+      assert.equal(parsed.secretPatch['/credentials/password'], 'test%21+ ');
+      assert.doesNotMatch(JSON.stringify(parsed.configPatch), /test%21/);
+    }
+  }
+});
+
 test('parseConnectionString parses PostgreSQL, MySQL, MongoDB+SRV, Redis/Rediss, ClickHouse, SQL Server, JDBC, and HTTP without leaking passwords into configPatch', () => {
   assert.equal(typeof GraiFormHelpers.parseConnectionString, 'function');
 
@@ -3733,6 +3747,97 @@ test('package preparation runs only after explicit selection, preserves input an
   await h.advance(2000);
   assert.equal(h.el('package-panel').hidden, true);
   assert.deepEqual(calls, ['POST', 'GET', 'GET', 'POST', 'POST'], 'back cancels polling without sending a test');
+});
+
+test('MySQL waits for Load databases and keeps the selection when the password changes', async t => {
+  const { configSchema: schema } = JSON.parse(await readFile(new URL('../../workers/descriptors/mysql.json', screensDir), 'utf8'));
+  const requests = [];
+  const h = createWindow(connHtml, {
+    mode: 'loopback', bootstrap: { mode: 'loopback', csrfToken: 'test' },
+    fetchImpl: async (url, init) => {
+      let response = {};
+      if (url.startsWith('/api/connector-types/mysql/form')) response = { schema, secretFields: ['/credentials/password'] };
+      if (url === '/api/connections/databases') {
+        requests.push(JSON.parse(init.body));
+        response = requests.length === 1 ? { ok: false, error: { message: 'Access denied (1045)' } }
+          : { ok: true, databases: ['orders', 'inventory'], discoveryComplete: false };
+        if (requests.length === 3) response = { ok: false, needsConfirmation: { kind: 'host-key', configPatch: { sshTunnel: { hostKeys: { pinned: ['example'] } } } } };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(response) };
+    },
+  });
+  const form = mountConnectionForm(h.win);
+  t.after(() => form.destroy());
+  await settle();
+  await form.selectConnector({ type: 'mysql', name: 'MySQL' }, parseConnectionString('mysql://reader@db.example:3306/orders?sslMode=DISABLED'));
+  const field = ptr => h.document.querySelector(`[data-field-pointer="${ptr}"]`);
+  const set = (ptr, value) => {
+    const input = field(ptr);
+    input.value = value;
+    input.dispatchEvent(new FakeEvent('input'));
+  };
+  const load = () => h.document.querySelector('[data-db-picker-action="load"]').click();
+  const status = () => h.document.querySelector('[data-db-picker-status]').textContent;
+  set('/sshTunnel/host', 'jump.example');
+  set('/sshTunnel/username', 'ssh-user');
+  await h.advance(2000);
+  assert.equal(requests.length, 0);
+  load();
+  await settle();
+  assert.match(status(), /1045/);
+  set('/credentials/password', '  example+%  ');
+  assert.doesNotMatch(status(), /1045/);
+  await h.advance(2000);
+  assert.equal(requests.length, 1);
+  load();
+  await settle();
+  assert.equal(requests[1].secrets['/credentials/password'], '  example+%  ');
+  assert.equal(requests[1].config.credentials.user, 'reader');
+  assert.equal(requests[1].config.sshTunnel.username, 'ssh-user');
+  assert.ok(h.document.querySelector('[data-db-checkbox="inventory"]'));
+  set('/sshTunnel/host', 'other.example');
+  assert.equal(h.document.querySelector('[data-db-checkbox="inventory"]'), null);
+  assert.equal(h.document.querySelector('[data-db-checkbox="orders"]').checked, true);
+  assert.equal(h.document.querySelector('[data-db-picker-partial]').hidden, true);
+  load();
+  await settle();
+  assert.equal(h.el('host-key-confirm-box').hidden, false);
+  set('/sshTunnel/host', 'new.example');
+  assert.equal(h.el('host-key-confirm-box').hidden, true);
+  h.el('trust-host-key-button').click();
+  load();
+  await settle();
+  assert.equal(requests[3].trustHostKey, false);
+  assert.equal(requests[3].config.sshTunnel.hostKeys?.pinned, undefined);
+});
+
+test('late MySQL database replies cannot change a new request, SSH trust or selection', async t => {
+  const h = createWindow(connHtml, { mode: 'loopback' });
+  const pending = [];
+  const changes = [];
+  const picker = createDatabasePicker({
+    win: h.win, doc: h.document, getType: () => 'mysql', getSelected: () => ['orders'],
+    requestDatabases: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
+    onConfigPatch: patch => changes.push(patch),
+    onNeedsConfirmation: prompt => changes.push(prompt),
+  });
+  t.after(() => picker.destroy());
+  const first = picker.load();
+  picker.scheduleAutoLoad();
+  const second = picker.load();
+  pending[0].resolve({ ok: false, autoTrustedConfigPatch: { old: true }, needsConfirmation: { kind: 'host-key' } });
+  await first;
+  assert.deepEqual(changes, []);
+  assert.equal(picker.element.querySelector('[data-db-picker-action="load"]').disabled, true);
+  picker.scheduleAutoLoad();
+  const third = picker.load();
+  pending[2].resolve({ ok: true, databases: ['inventory'] });
+  await third;
+  pending[1].reject(new Error('old error'));
+  await second;
+  assert.doesNotMatch(picker.element.textContent, /old error/);
+  assert.ok(picker.element.querySelector('[data-db-checkbox="inventory"]'));
+  assert.equal(picker.element.querySelector('[data-db-checkbox="orders"]').checked, true);
 });
 
 test('automatic database discovery can be skipped without affecting manual loading', async t => {
@@ -4606,9 +4711,14 @@ test('MySQL keeps TLS and key retrieval together without changing explicit trans
   assert.ok(fields.every(f => f.sectionKey !== 'advanced' || f.advanced));
   assert.ok(fields.some(f => f.sectionKey === 'sshTunnel' && !f.advanced));
   const tls = fields.find(f => f.pointer === ssl);
-  assert.match(tls.options.find(o => o.value === 'auto').label, /verify CA and host name/);
-  assert.match(tls.description, /requires TLS.*SSH/);
-  for (const [mode, allowed, conflict] of [['disable', false, true], ['disable', true, false], ['auto', false, false]]) {
+  assert.equal(tls.defaultValue, 'auto');
+  assert.equal(tls.options.find(o => o.value === 'auto').label, 'Auto (TLS when offered)');
+  assert.match(tls.description, /Locally or over SSH.*skips certificate checks.*custom CA.*Direct remote connections require TLS/);
+  const retrieval = fields.find(f => f.pointer === key);
+  assert.equal(retrieval.defaultValue, true);
+  assert.match(retrieval.description, /offers no TLS.*only locally or over SSH.*enabled.*no custom CA/);
+  for (const [mode, allowed, conflict] of [['disable', false, true], ['disable', true, false], ['auto', false, false],
+    ['auto', true, false], ['require', false, false], ['verify-ca', false, false], ['verify-full', false, false]]) {
     const values = new Map([[ssl, mode], [key, allowed]]);
     const result = validateSchemaFields({ fields, values });
     assert.equal(Boolean(result.errorsByPointer[ssl]), conflict);
@@ -4624,12 +4734,13 @@ test('MySQL edit blocks discovery, test and save before POST until the user reso
     mode: 'loopback',
     bootstrap: { mode: 'loopback', csrfToken: 'test', initialData: {
       id: 'cn_mysql', name: 'demo-mysql', type: 'mysql', env: 'dev', enabled: true, schema,
+      secrets: [{ field: '/credentials/password', source: 'loopback', version: 1 }],
       config: { connection: { host: 'mysql.example.test', port: 3306, databases: ['demo'], sslMode: 'auto' },
         credentials: { user: 'reader' }, advanced: { allowPublicKeyRetrieval: false } },
     } },
     fetchImpl: async (url, init) => {
       calls.push({ url, body: init.body && JSON.parse(init.body) });
-      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, databases: ['demo'] }) };
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, databases: ['demo', 'inventory'] }) };
     },
   });
   const edit = mountConnectionEdit(h.win);
@@ -4649,7 +4760,7 @@ test('MySQL edit blocks discovery, test and save before POST until the user reso
     assert.equal(advanced.hidden, false);
     assert.equal(h.document.activeElement, ssl);
     assert.equal(ssl.getAttribute('aria-invalid'), 'true');
-    assert.match(h.el('edit-error-message').textContent, /Auto for TLS.*trusted development MySQL/);
+    assert.match(h.el('edit-error-message').textContent, /public key retrieval off.*Auto requires TLS.*trusted server on localhost or over SSH/);
     assert.equal(allow.checked, false);
     assert.equal(calls.length, 0);
   }
@@ -4662,6 +4773,20 @@ test('MySQL edit blocks discovery, test and save before POST until the user reso
   assert.equal(calls[0].url, '/api/connections/databases');
   assert.equal(calls[0].body.config.connection.sslMode, 'disable');
   assert.equal(calls[0].body.config.advanced.allowPublicKeyRetrieval, true);
+  assert.ok(h.document.querySelector('[data-db-checkbox="inventory"]'));
+  const password = () => h.document.querySelector('[data-secret-pointer="/credentials/password"]');
+  password().querySelector('[data-secret-action="replace"]').click();
+  const input = password().querySelector('[data-field-pointer="/credentials/password"]');
+  input.value = 'updated';
+  input.dispatchEvent(new FakeEvent('input'));
+  assert.equal(h.document.querySelector('[data-db-checkbox="inventory"]'), null);
+  assert.equal(h.document.querySelector('[data-db-checkbox="demo"]').checked, true);
+  load.click();
+  await settle();
+  assert.equal(calls[1].body.secrets['/credentials/password'], 'updated');
+  assert.ok(h.document.querySelector('[data-db-checkbox="inventory"]'));
+  password().querySelector('[data-secret-action="cancel"]').click();
+  assert.equal(h.document.querySelector('[data-db-checkbox="inventory"]'), null);
 });
 
 test('Connection logs are browser-only, fetched on demand and isolated from Activity', async t => {

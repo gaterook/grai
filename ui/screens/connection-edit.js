@@ -740,12 +740,18 @@ export function mountConnectionEdit(win, options = {}) {
     }
   };
 
+  const resetDatabaseDiscovery = () => {
+    if (detail?.type !== 'mysql') return;
+    for (const p of activePickers) if (p.kind === 'database') p.picker.invalidate();
+  };
+
   const notifyEditFieldMutated = pointer => {
     dirtyFields.add(pointer);
     suggestionCtrl?.clearAutoFilled(pointer);
     clearMysqlConflict(pointer, validationErrors, clearEditFieldError, showError);
     clearEditFieldError(pointer);
     markDirty(true);
+    resetDatabaseDiscovery();
     suggestionCtrl?.schedule('both');
   };
 
@@ -876,6 +882,9 @@ export function mountConnectionEdit(win, options = {}) {
         },
         onConfigPatch: onTofuPatch,
         onNeedsConfirmation: (conf, retryFn) => openTrustDialog(conf, retryFn),
+        onDismissConfirmation: conf => {
+          if (pendingConfirmation === conf) onTrustClose();
+        },
       });
       slot.appendChild(picker.element);
       activePickers.push({ kind: 'database', picker });
@@ -1176,7 +1185,7 @@ export function mountConnectionEdit(win, options = {}) {
           area.placeholder = field.placeholder || `Paste new ${field.title.toLowerCase()}…`;
           area.value = st.value;
           area.setAttribute('data-field-pointer', field.pointer);
-          area.addEventListener('input', () => { st.value = area.value; });
+          area.addEventListener('input', () => { st.value = area.value; resetDatabaseDiscovery(); });
           return area;
         }
         const input = doc.createElement('input');
@@ -1187,7 +1196,7 @@ export function mountConnectionEdit(win, options = {}) {
         input.placeholder = field.placeholder || `Enter new ${field.title.toLowerCase()}…`;
         input.value = st.value;
         input.setAttribute('data-field-pointer', field.pointer);
-        input.addEventListener('input', () => { st.value = input.value; });
+        input.addEventListener('input', () => { st.value = input.value; resetDatabaseDiscovery(); });
         return input;
       };
 
@@ -1200,7 +1209,7 @@ export function mountConnectionEdit(win, options = {}) {
         pathIn.type = 'text';
         pathIn.placeholder = '/abs/path/to/.env or secret file';
         pathIn.value = st.path;
-        pathIn.addEventListener('input', () => { st.path = pathIn.value; });
+        pathIn.addEventListener('input', () => { st.path = pathIn.value; resetDatabaseDiscovery(); });
         secretEl.appendChild(pathIn);
       } else {
         const refIn = doc.createElement('input');
@@ -1209,7 +1218,7 @@ export function mountConnectionEdit(win, options = {}) {
         refIn.type = 'text';
         refIn.placeholder = st.source === 'env' ? 'ENV_VAR_NAME' : 'vault://secret/data/db#password';
         refIn.value = st.ref;
-        refIn.addEventListener('input', () => { st.ref = refIn.value; });
+        refIn.addEventListener('input', () => { st.ref = refIn.value; resetDatabaseDiscovery(); });
         secretEl.appendChild(refIn);
       }
 
@@ -1226,6 +1235,7 @@ export function mountConnectionEdit(win, options = {}) {
         st.value = '';
         st.path = '';
         st.ref = '';
+        resetDatabaseDiscovery();
         renderAllFieldSections();
       });
       const saveBtn = doc.createElement('button');
@@ -1260,6 +1270,7 @@ export function mountConnectionEdit(win, options = {}) {
       }
       srcSelect.addEventListener('change', () => {
         st.source = srcSelect.value;
+        resetDatabaseDiscovery();
         renderAllFieldSections();
       });
       srcRow.appendChild(srcSelect);
@@ -1274,13 +1285,13 @@ export function mountConnectionEdit(win, options = {}) {
           if (s === st.selector) opt.selected = true;
           selSel.appendChild(opt);
         }
-        selSel.addEventListener('change', () => { st.selector = selSel.value; });
+        selSel.addEventListener('change', () => { st.selector = selSel.value; resetDatabaseDiscovery(); });
         const keyIn = doc.createElement('input');
         keyIn.className = 'gw-input gw-input--sm gw-input--mono';
         keyIn.type = 'text';
         keyIn.placeholder = 'Optional key (e.g. DB_PASSWORD)';
         keyIn.value = st.key;
-        keyIn.addEventListener('input', () => { st.key = keyIn.value; });
+        keyIn.addEventListener('input', () => { st.key = keyIn.value; resetDatabaseDiscovery(); });
         srcRow.appendChild(selSel);
         srcRow.appendChild(keyIn);
       }
@@ -2293,6 +2304,7 @@ export function mountConnectionEdit(win, options = {}) {
   };
   const onTestClick = () => void runTestEdit(false);
   const onTrustConfirm = () => {
+    if (!pendingConfirmation) return;
     const retryFn = pendingTrustRetry;
     if (pendingConfirmation && isRecord(pendingConfirmation.configPatch)) {
       configPatchOverlay = editDeepMerge(configPatchOverlay, pendingConfirmation.configPatch);

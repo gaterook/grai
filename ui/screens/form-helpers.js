@@ -535,7 +535,7 @@ function fhFormPropertyEntries(properties) {
 
 const FH_MYSQL_SSL = '/connection/sslMode';
 const FH_MYSQL_KEY = '/advanced/allowPublicKeyRetrieval';
-const FH_MYSQL_CONFLICT = 'SSL and public key retrieval are both off. Choose Auto for TLS. For a trusted development MySQL server without TLS, select “Allow public key retrieval”.';
+const FH_MYSQL_CONFLICT = 'With public key retrieval off, even Auto requires TLS. Choose a TLS mode or enable “Allow public key retrieval” only for a trusted server on localhost or over SSH.';
 
 function fhMysqlConflict(values) {
   return fhReadFieldValue(values, FH_MYSQL_SSL) === 'disable' && fhReadFieldValue(values, FH_MYSQL_KEY) === false;
@@ -721,10 +721,9 @@ export function compileFormSchemaFields(schema, env = 'dev', secretFields = [], 
   if (ssl) {
     for (const field of fields) if (field.sectionKey === 'advanced') field.advanced = true;
     const auto = ssl.options.find(o => o.value === 'auto');
-    if (auto) auto.label = 'Auto (verify CA and host name)';
-    ssl.description = 'Auto requires TLS and verifies the CA and host name.' + (normEnv === 'dev'
-      ? ' If a trusted development server lacks TLS, connect over SSH, choose Off and enable public key retrieval.' : '');
-    key.description = 'Use only with a trusted MySQL server. Without TLS, a fake server could capture your password.';
+    if (auto) auto.label = 'Auto (TLS when offered)';
+    ssl.description = 'Auto uses TLS when offered. Locally or over SSH, Auto skips certificate checks unless you supply a custom CA. Direct remote connections require TLS.';
+    key.description = 'On by default. If MySQL offers no TLS, Auto can connect only locally or over SSH with this enabled and no custom CA. Use only with trusted servers to protect your password.';
     key.pairWithPrevious = true;
     return [ssl, key, ...fields.filter(f => f !== ssl && f !== key)];
   }
@@ -848,14 +847,21 @@ export function parseConnectionString(rawText, preferredType = '') {
   return { matched: false };
 }
 
+function fhDatabaseCredentials(u) {
+  // URLSearchParams has already decoded the query. Only userinfo is still escaped.
+  return {
+    user: u.username ? fhSafeDecode(u.username) : u.searchParams.get('user') || u.searchParams.get('username') || '',
+    password: u.password ? fhSafeDecode(u.password) : u.searchParams.get('password') || '',
+  };
+}
+
 function fhParsePostgresUrl(urlStr, label) {
   const u = fhParseUrlSafe(urlStr);
   if (!u || !u.hostname) return { matched: false };
   const host = u.hostname;
   const port = fhParsePort(u.port, 5432);
   const db = fhSafeDecode(u.pathname.replace(/^\/+/, '').split('/')[0] || '');
-  const user = fhSafeDecode(u.username || u.searchParams.get('user') || u.searchParams.get('username') || '');
-  const password = fhSafeDecode(u.password || u.searchParams.get('password') || '');
+  const { user, password } = fhDatabaseCredentials(u);
   const sslMode = fhMapPgSslMode(u.searchParams.get('sslmode') || u.searchParams.get('sslMode'));
 
   const configPatch = {
@@ -903,8 +909,7 @@ function fhParseMysqlUrl(urlStr, isMaria) {
   const host = u.hostname;
   const port = fhParsePort(u.port, 3306);
   const db = fhSafeDecode(u.pathname.replace(/^\/+/, '').split('/')[0] || '');
-  const user = fhSafeDecode(u.username || u.searchParams.get('user') || u.searchParams.get('username') || '');
-  const password = fhSafeDecode(u.password || u.searchParams.get('password') || '');
+  const { user, password } = fhDatabaseCredentials(u);
   const sslMode = fhMapMysqlSslMode(u.searchParams);
 
   const configPatch = {
@@ -2390,6 +2395,8 @@ export function createDatabasePicker(opts = {}) {
   let errorText = '';
   let autoTimer = null;
   let lastAutoFp = '';
+  let requestVersion = 0;
+  let confirmation = null;
   let destroyed = false;
 
   const canDiscover = () => {
@@ -2591,14 +2598,42 @@ export function createDatabasePicker(opts = {}) {
     render();
   };
 
+  const dismissConfirmation = () => {
+    if (confirmation) opts.onDismissConfirmation?.(confirmation);
+    confirmation = null;
+  };
+
+  // The user can edit the connection while discovery is in flight. Forget
+  // results from the old settings, retaining the user's database choices.
+  const resetDiscovery = () => {
+    requestVersion++;
+    dismissConfirmation();
+    loading = false;
+    loadedOnce = false;
+    discoveryComplete = true;
+    discovered = [];
+    statusText = '';
+    searchInput.value = searchQuery = '';
+  };
+
+  const invalidate = () => {
+    if (destroyed || (!loading && !statusText && !loadedOnce)) return;
+    resetDiscovery();
+    render();
+  };
+
   const load = async (trustHostKey = false, automatic = false) => {
     if (!canDiscover() || loading || destroyed) return;
     const type = opts.getType?.() || '';
+    if (type === 'mysql' && automatic) return;
     const config = opts.getConfig?.() || {};
     if (type === 'mysql' && fhMysqlConflict(config)) {
-      if (!automatic) opts.onValidationError?.(fhValidationResult({ [FH_MYSQL_SSL]: FH_MYSQL_CONFLICT }, ['advanced']));
+      opts.onValidationError?.(fhValidationResult({ [FH_MYSQL_SSL]: FH_MYSQL_CONFLICT }, ['advanced']));
       return;
     }
+    const version = ++requestVersion;
+    const current = () => !destroyed && version === requestVersion;
+    dismissConfirmation();
     loading = true;
     statusText = 'Loading databases…';
     statusTone = 'muted';
@@ -2617,7 +2652,7 @@ export function createDatabasePicker(opts = {}) {
 
     try {
       const res = await doRequest(body);
-      if (destroyed) return;
+      if (!current()) return;
       if (automatic && res?.skipped) {
         statusText = '';
         return;
@@ -2637,28 +2672,34 @@ export function createDatabasePicker(opts = {}) {
       } else if (fhIsRecord(res?.needsConfirmation)) {
         statusText = res.needsConfirmation.text || 'SSH host key verification required before loading databases.';
         statusTone = 'muted';
-        opts.onNeedsConfirmation?.(res.needsConfirmation, () => void load(true));
+        confirmation = res.needsConfirmation;
+        opts.onNeedsConfirmation?.(confirmation, () => { if (current()) void load(true); });
       } else {
         statusText = res?.error?.message || res?.message || 'Could not load databases.';
         statusTone = 'danger';
       }
     } catch (err) {
-      if (!destroyed) {
+      if (current()) {
         statusText = err?.message || 'Could not load databases.';
         statusTone = 'danger';
       }
     } finally {
-      loading = false;
-      if (!destroyed) render();
+      if (current()) {
+        loading = false;
+        render();
+      }
     }
   };
 
   const scheduleAutoLoad = () => {
-    if (mode !== 'create' || !canDiscover() || destroyed) return;
+    if (mode !== 'create' || !canDiscover()) return;
+    // Host and user alone can trigger an empty-password login while the
+    // person is still entering MySQL or SSH credentials.
+    const type = opts.getType?.() || '';
+    if (type === 'mysql') return invalidate();
     const cfg = opts.getConfig?.() || {};
     const host = getByPointer(cfg, '/connection/host') || getByPointer(cfg, '/host') || getByPointer(cfg, '/connection/uri') || '';
     const user = getByPointer(cfg, '/credentials/user') || getByPointer(cfg, '/user') || '';
-    const type = opts.getType?.() || '';
     const ready = typeof host === 'string' && host.trim().length > 0 && (type === 'mongodb' || (typeof user === 'string' && user.trim().length > 0));
     if (!ready) return;
 
@@ -2699,8 +2740,10 @@ export function createDatabasePicker(opts = {}) {
     element: root,
     path: targetPath,
     load,
+    invalidate,
     scheduleAutoLoad,
     sync: () => {
+      if (opts.getType?.() === 'mysql') resetDiscovery();
       migrateLegacy();
       render();
     },
@@ -2710,6 +2753,7 @@ export function createDatabasePicker(opts = {}) {
     },
     destroy: () => {
       destroyed = true;
+      dismissConfirmation();
       if (autoTimer !== null) win.clearTimeout(autoTimer);
       loadBtn.removeEventListener('click', onLoadClick);
       searchInput.removeEventListener('input', onSearchInput);

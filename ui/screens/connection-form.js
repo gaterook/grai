@@ -1189,6 +1189,13 @@ export function mountConnectionForm(win, options = {}) {
         },
         onConfigPatch: onTofuPatch,
         onNeedsConfirmation: (conf, retryFn) => showHostKeyConfirmationBox(conf, retryFn),
+        onDismissConfirmation: conf => {
+          if (pendingConfirmation !== conf) return;
+          pendingConfirmation = null;
+          pendingTrustRetry = null;
+          byId('host-key-confirm-box').hidden = true;
+          byId('test-result-box').hidden = true;
+        },
       });
       slot.appendChild(picker.element);
       activePickers.push({ kind: 'database', picker });
@@ -1480,13 +1487,19 @@ export function mountConnectionForm(win, options = {}) {
       if (s === state.selector) opt.selected = true;
       selSelect.appendChild(opt);
     }
-    selSelect.addEventListener('change', () => { state.selector = selSelect.value; });
+    selSelect.addEventListener('change', () => {
+      state.selector = selSelect.value;
+      notifyFieldMutated(field.pointer, true);
+    });
     const keyInput = doc.createElement('input');
     keyInput.className = 'gw-input gw-input--mono';
     keyInput.type = 'text';
     keyInput.placeholder = 'Optional key / JSON pointer (e.g. DB_PASSWORD)';
     keyInput.value = state.key;
-    keyInput.addEventListener('input', () => { state.key = keyInput.value; });
+    keyInput.addEventListener('input', () => {
+      state.key = keyInput.value;
+      notifyFieldMutated(field.pointer, true);
+    });
     selectorRow.appendChild(selSelect);
     selectorRow.appendChild(keyInput);
     fileWrap.appendChild(pathInput);
@@ -1514,6 +1527,7 @@ export function mountConnectionForm(win, options = {}) {
     modeSelect.addEventListener('change', () => {
       state.source = secretSources.some(([val]) => val === modeSelect.value) ? modeSelect.value : 'direct';
       syncVisibility();
+      notifyFieldMutated(field.pointer, true);
     });
     syncVisibility();
 
