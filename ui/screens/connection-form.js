@@ -12,6 +12,7 @@ import {
   appendPathInput,
   renderSshFields,
   revealSshErrors,
+  clearMysqlConflict,
   compileFormSchemaFields,
   createDatabasePicker,
   createFileBrowser,
@@ -1004,6 +1005,7 @@ export function mountConnectionForm(win, options = {}) {
   const notifyFieldMutated = (pointer, isSecret = false) => {
     dirtyFields.add(pointer);
     suggestionCtrl?.clearAutoFilled(pointer);
+    clearMysqlConflict(pointer, validationErrors, clearFieldError, showError);
     clearFieldError(pointer);
     if (!isSecret) scheduleProposeName(false);
     suggestionCtrl?.schedule('both');
@@ -1166,6 +1168,7 @@ export function mountConnectionForm(win, options = {}) {
     if (isRecord(schema['x-database-selection'])) {
       const spec = schema['x-database-selection'];
       const picker = createDatabasePicker({
+        onValidationError: applyValidationFeedback,
         win,
         doc,
         mode: 'create',
@@ -1786,7 +1789,14 @@ export function mountConnectionForm(win, options = {}) {
     for (const field of compiledFields) {
       if (ownedDiscoveryPointers.has(field.pointer)) continue;
       if (field.advanced) {
-        advNodes.push(field.secret ? renderSecretField(field) : renderStandardField(field));
+        const node = field.secret ? renderSecretField(field) : renderStandardField(field);
+        if (field.pairWithPrevious && advNodes.length) {
+          const row = doc.createElement('div');
+          row.className = 'gw-form__row';
+          row.appendChild(advNodes.pop());
+          row.appendChild(node);
+          advNodes.push(row);
+        } else advNodes.push(node);
         continue;
       }
       const key = field.sectionKey || 'configuration';

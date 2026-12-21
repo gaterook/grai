@@ -1613,6 +1613,7 @@ export function mountConsole(win, options = {}) {
   };
 
   const browser = transport.mode === 'loopback';
+  const liveBrowser = browser && !transport.getBootstrap()?.initialData;
   const explorer = mountActivity(win, {
     key: activityKeyFor, expanded: key => expandedActivity.has(key),
     toggle: toggleActivityRow, detail: buildActivityDetailDrawer,
@@ -1621,7 +1622,8 @@ export function mountConsole(win, options = {}) {
       selectTab('overview');
       byId('insights').scrollIntoView?.({ block: 'start' });
     } : null,
-    fetchPage: browser && !transport.getBootstrap()?.initialData
+    fetchLogs: liveBrowser ? () => transport.requestHttp('GET', '/api/connection-logs') : null,
+    fetchPage: liveBrowser
       ? (from, to, cursor) => transport.requestHttp('GET', '/api/activity?limit=1000&from=' + from +
         '&to=' + to + (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''))
       : null,

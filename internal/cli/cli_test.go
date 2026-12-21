@@ -45,6 +45,10 @@ func TestUIHelpAndArguments(t *testing.T) {
 		{[]string{"--help"}, 0, "Open the local settings overview"},
 		{[]string{"ui", "--help"}, 0, "grai ui [--no-browser]"},
 		{[]string{"ui", "unexpected"}, 1, "grai ui [--no-browser]"},
+		{[]string{"logs", "--help"}, 0, "Maximum entries"},
+		{[]string{"logs", "--limit", "0"}, 1, "usage: grai logs"},
+		{[]string{"logs", "--limit", "101"}, 1, "usage: grai logs"},
+		{[]string{"logs", "unexpected"}, 1, "usage: grai logs"},
 	} {
 		out.Reset()
 		if code := Run(t.Context(), app, tc.args); code != tc.code || !strings.Contains(out.String(), tc.want) {
@@ -149,6 +153,26 @@ func TestCLIVersionScanClientsAndDaemonLifecycle(t *testing.T) {
 	code, out, stderr = run("", "connections", "test", draft.ID, "--trust")
 	if code != 1 || !strings.Contains(stderr, "Only the person") || strings.Contains(out+stderr, "/t/") {
 		t.Fatalf("trust flag: code=%d out=%q err=%q", code, out, stderr)
+	}
+
+	// The refused trust action is not a test. Test the still empty draft
+	// before importing any addresses or credentials.
+	code, out, stderr = run("", "logs", "--json")
+	if code != 0 || strings.TrimSpace(out) != "[]" {
+		t.Fatalf("empty connection logs: %d %q %q", code, out, stderr)
+	}
+	code, out, stderr = run("", "connections", "test", draft.ID, "--json")
+	if code != 0 || !strings.Contains(out, `"ok": false`) {
+		t.Fatalf("empty draft test: %d %q %q", code, out, stderr)
+	}
+	code, out, stderr = run("", "logs", "--limit", "1", "--json")
+	var logs []ops.ConnectionLog
+	if code != 0 || json.Unmarshal([]byte(out), &logs) != nil || len(logs) != 1 || logs[0].Type != "postgres" || logs[0].Code == "OK" || strings.Contains(out, draft.ID) {
+		t.Fatalf("connection logs: %d %q %q", code, out, stderr)
+	}
+	code, out, stderr = run("", "logs")
+	if code != 0 || !strings.Contains(out, "test postgres") || !strings.Contains(out, logs[0].Code) {
+		t.Fatalf("connection logs text: %d %q %q", code, out, stderr)
 	}
 
 	code, out, stderr = run("", "secret", "import", "--draft", draft.ID, "--from-file", envPath, "--dotenv", "DATABASE_URL", "--parse-dsn", "--apply")

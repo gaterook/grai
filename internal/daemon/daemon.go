@@ -456,6 +456,15 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 	case "connections/list":
 		return d.engine.ListConnections(ctx)
 
+	case "connections/logs":
+		var p struct {
+			Limit int `json:"limit"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		return d.engine.ConnectionLogs(p.Limit), nil
+
 	case "connections/show":
 		var p struct {
 			Name string `json:"name"`

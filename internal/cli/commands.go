@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/gaterook/grai/internal/clients"
@@ -883,6 +884,48 @@ func (a *App) cmdApprovals(ctx context.Context, args []string) error {
 }
 
 // ── activity ────────────────────────────────────────────────────────────────────────────────────
+
+func (a *App) cmdLogs(ctx context.Context, args []string) error {
+	fs := a.newFlagSet("logs")
+	limit := fs.Int("limit", ops.MaxConnectionLogs, "Maximum entries, newest first")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 || *limit < 1 || *limit > ops.MaxConnectionLogs {
+		return fmt.Errorf("usage: grai logs [--limit 1-%d] [--json]", ops.MaxConnectionLogs)
+	}
+	var entries []ops.ConnectionLog
+	if err := a.callDaemon(ctx, "connections/logs", map[string]int{"limit": *limit}, &entries); err != nil {
+		return err
+	}
+	if *asJSON {
+		return a.writeJSON(entries)
+	}
+	if len(entries) == 0 {
+		fmt.Fprintln(a.Stdout, "No connection tests or database discovery since this daemon started.")
+	}
+	for _, item := range entries {
+		fmt.Fprintf(a.Stdout, "%s  %s %s  %s (%d ms)", item.Time.Format(time.RFC3339), item.Operation, item.Type, item.Code, item.DurationMs)
+		if item.Database != "" {
+			fmt.Fprintf(a.Stdout, "  database=%s", item.Database)
+		}
+		if item.SSH != "" {
+			fmt.Fprintf(a.Stdout, "  ssh=%s", item.SSH)
+		}
+		if item.SSLMode != "" {
+			fmt.Fprintf(a.Stdout, "  sslMode=%s", item.SSLMode)
+		}
+		if item.AllowPublicKeyRetrieval != nil {
+			fmt.Fprintf(a.Stdout, "  allowPublicKeyRetrieval=%t", *item.AllowPublicKeyRetrieval)
+		}
+		fmt.Fprintln(a.Stdout)
+		if item.Message != "" {
+			fmt.Fprintln(a.Stdout, " ", item.Message)
+		}
+	}
+	return nil
+}
 
 func (a *App) cmdActivity(ctx context.Context, args []string) error {
 	fs := a.newFlagSet("activity")

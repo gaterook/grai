@@ -126,6 +126,7 @@ type Engine struct {
 	onToolsChanged func()
 	waiters        map[string][]chan struct{}
 	lastUpdate     *updater.CheckResult
+	connectionLogs []ConnectionLog
 
 	healthMu         sync.RWMutex
 	healthCache      map[string]ConnectionHealth
