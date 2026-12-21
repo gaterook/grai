@@ -2,6 +2,7 @@ package com.gaterook.connectors.duckdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -219,6 +220,22 @@ class DuckSqlTest {
   })
   void filesOutsideTheDataFoldersAreRefused(String sql) {
     assertThat(read(sql).ok()).as(sql).isFalse();
+  }
+
+  @Test
+  void windowsShortNamesStayInsideTheGrantedFolder() {
+    List<String> folders = List.of("C:/Users/RUNNER~1/AppData/Local/Temp/data/");
+    for (String path : List.of("C:/Users/RUNNER~1/AppData/Local/Temp/data/orders.csv",
+        "c:\\Users\\runner~1\\AppData\\Local\\Temp\\data\\orders.csv")) {
+      List<DuckSql.FileRef> files = new ArrayList<>();
+      assertThat(DuckSql.inFolders(path, folders, files, true)).as(path).isNull();
+      assertThat(files).containsExactly(new DuckSql.FileRef(path, false));
+    }
+    for (String path : List.of("~/orders.csv", "~user/orders.csv", "C:/Users/RUNNER~2/AppData/Local/Temp/data/x.csv",
+        folders.getFirst() + "../other/orders.csv", folders.getFirst() + "~user/orders.csv",
+        folders.getFirst() + "~\\orders.csv")) {
+      assertThat(DuckSql.inFolders(path, folders, new ArrayList<>(), true)).as(path).isNotNull();
+    }
   }
 
   @Test

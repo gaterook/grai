@@ -563,6 +563,10 @@ final class DuckSql {
 
   /** Whether {@code path} is an absolute local path inside one of {@code folders}; adds it to {@code out}. */
   static String inFolders(String path, List<String> folders, List<FileRef> out) {
+    return inFolders(path, folders, out, DuckDbFiles.WINDOWS);
+  }
+
+  static String inFolders(String path, List<String> folders, List<FileRef> out, boolean windows) {
     if (folders.isEmpty()) {
       return "Queries read files only from the connection's data folders, and this connection has none: "
           + "a person can add one in its settings.";
@@ -571,28 +575,29 @@ final class DuckSql {
       return "Queries read local files only, not " + path + ".";
     }
     String p = path;
-    if (DuckDbFiles.WINDOWS) {
+    if (windows) {
       p = p.replace('\\', '/');
     } else if (p.indexOf('\\') >= 0) {
       return "A file path can't contain a backslash: DuckDB reads it as a folder separator.";
     }
-    if (p.indexOf('~') >= 0) {
-      return "Write the file path in full, without ~.";
+    // Windows short names such as RUNNER~1 contain a literal tilde. Never expand a home shorthand.
+    if (p.startsWith("~") || p.contains("/~")) {
+      return "Write the file path in full. A path component cannot start with ~.";
     }
-    boolean absolute = DuckDbFiles.WINDOWS ? p.matches("^[A-Za-z]:/.*") : p.startsWith("/");
+    boolean absolute = windows ? p.matches("^[A-Za-z]:/.*") : p.startsWith("/");
     if (!absolute) {
       return "Write the file path in full, from the root (" + path + " isn't): DuckDB reads files only inside the "
           + "data folders.";
     }
-    String rest = DuckDbFiles.WINDOWS ? p.substring(3) : p.substring(1);
+    String rest = windows ? p.substring(3) : p.substring(1);
     for (String segment : rest.split("/", -1)) {
       if (segment.equals("..") || segment.equals(".") || segment.isEmpty()) {
         return "A file path can't contain " + (segment.isEmpty() ? "an empty part" : segment) + ": " + path + ".";
       }
     }
-    String compared = DuckDbFiles.WINDOWS ? p.toLowerCase(Locale.ROOT) : p;
+    String compared = windows ? p.toLowerCase(Locale.ROOT) : p;
     for (String folder : folders) {
-      String prefix = DuckDbFiles.WINDOWS ? folder.toLowerCase(Locale.ROOT) : folder;
+      String prefix = windows ? folder.toLowerCase(Locale.ROOT) : folder;
       if (compared.startsWith(prefix) && compared.length() > prefix.length()) {
         out.add(new FileRef(path, p.chars().anyMatch(c -> c == '*' || c == '?' || c == '[' || c == '{')));
         return null;
