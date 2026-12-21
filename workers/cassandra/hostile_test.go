@@ -387,6 +387,8 @@ const scenarioEnv = "GRAI_CASSANDRA_GUARD_SCENARIO"
 type scenarioResult struct {
 	Conns   int    `json:"conns"`
 	Refusal string `json:"refusal"`
+	// Controls counts distinct connections that read system.local by QUERY.
+	Controls int `json:"controls"`
 	// Peers reports that the server sent the peers after closing the
 	// control connection.
 	Peers bool `json:"peers"`
@@ -412,7 +414,10 @@ func TestDriverGoroutines(t *testing.T) {
 		// The server closes the control connection, and the one that
 		// replaces it reads system.peers with 40 valid peers, which gocql
 		// would pool connections to.
-		{"closed-control-peers", 3, nil},
+		// Count pool connections only: both the failed heartbeat and
+		// HandleError can reconnect the control connection. They may
+		// overlap (one reconnect) or run in sequence (two).
+		{"closed-control-peers", 1, nil},
 		// The server answers heartbeats with READY, on which gocql panics
 		// in each connection's heartbeat goroutine.
 		{"heartbeat-ready", 2, errAnswer},
@@ -447,7 +452,14 @@ func TestDriverGoroutines(t *testing.T) {
 			if tc.want != nil {
 				want = tc.want.Error()
 			}
-			if r.Conns != tc.conns || r.Refusal != want || r.Peers != (tc.name == "closed-control-peers") {
+			conns := r.Conns
+			if tc.name == "closed-control-peers" {
+				if r.Controls < 2 || r.Controls > 3 {
+					t.Fatalf("unexpected number of control connections: %+v", r)
+				}
+				conns -= r.Controls
+			}
+			if conns != tc.conns || r.Refusal != want || r.Peers != (tc.name == "closed-control-peers") {
 				t.Fatalf("%+v\n%s", r, tailOf(out))
 			}
 		})
@@ -465,6 +477,7 @@ func TestScenarioChild(t *testing.T) {
 	}
 	h := &hostile{}
 	var done atomic.Bool
+	var controls sync.Map
 	switch name {
 	case "heartbeat-error-blob-keys", "heartbeat-error-inet-keys":
 		odd := column{"odd", typeBytes(typeMap, typeBlob, 9)}
@@ -484,6 +497,8 @@ func TestScenarioChild(t *testing.T) {
 		var closed atomic.Bool
 		h.answer = func(s served) ([]byte, bool) {
 			switch {
+			case s.op == opQuery && s.q == controlRead:
+				controls.Store(s.conn, true)
 			case s.op == opOptions && s.control && s.started:
 				closed.Store(true)
 				return nil, true
@@ -522,6 +537,10 @@ func TestScenarioChild(t *testing.T) {
 	time.Sleep(2 * time.Second)
 	c.session.Close()
 	r := scenarioResult{Conns: int(h.conns.Load()), Peers: done.Load()}
+	controls.Range(func(_, _ any) bool {
+		r.Controls++
+		return true
+	})
 	if err := c.watch.refusal(); err != nil {
 		r.Refusal = err.Error()
 	}
