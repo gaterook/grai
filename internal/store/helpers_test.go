@@ -199,10 +199,13 @@ func countSetupChanges(t *testing.T, st *Store, what string) int {
 // memRecords is an outside record store in memory whose reads and writes can
 // be made to fail.
 type memRecords struct {
-	mu        sync.Mutex
-	data      []byte
-	loadErr   error
-	storeErr  error
+	mu       sync.Mutex
+	data     []byte
+	loadErr  error
+	storeErr error
+	// failNext loads fail with nextErr, then loads work again.
+	failNext  int
+	nextErr   error
 	loads     int
 	stores    int
 	whereText string
@@ -219,6 +222,10 @@ func (m *memRecords) Load() ([]byte, error) {
 	m.loads++
 	if m.loadErr != nil {
 		return nil, m.loadErr
+	}
+	if m.failNext > 0 {
+		m.failNext--
+		return nil, m.nextErr
 	}
 	if m.data == nil {
 		return nil, vault.ErrRecordNotFound
@@ -256,6 +263,13 @@ func (m *memRecords) set(b []byte) {
 func (m *memRecords) failLoads(err error) {
 	m.mu.Lock()
 	m.loadErr = err
+	m.mu.Unlock()
+}
+
+// failLoadsOnce makes the next n loads fail with err; later loads work.
+func (m *memRecords) failLoadsOnce(n int, err error) {
+	m.mu.Lock()
+	m.loadErr, m.failNext, m.nextErr = nil, n, err
 	m.mu.Unlock()
 }
 

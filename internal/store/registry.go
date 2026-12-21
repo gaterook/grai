@@ -203,6 +203,20 @@ func (st *integStage) delDraftRows(draftID string, withDraft bool) {
 	})
 }
 
+// replaceRegistry stages reg as the whole registry; the table is written
+// anew.
+func (st *integStage) replaceRegistry(reg map[string]regEntry) {
+	for k := range st.merged() {
+		if _, ok := reg[k]; !ok {
+			st.del(k)
+		}
+	}
+	for k, e := range reg {
+		st.put(k, e.Tag, e.Owner)
+	}
+	st.regRewrite = true
+}
+
 // merged returns the registry with the staged changes applied.
 func (st *integStage) merged() map[string]regEntry {
 	out := make(map[string]regEntry, len(st.in.reg)+len(st.reg))
@@ -359,6 +373,17 @@ type protectedRow struct {
 	// macOK: the row's MAC verifies (stored secrets have no MAC; their tag is
 	// the hash of the ciphertext).
 	macOK bool
+	// id is the row's id (for a secret its owner); row is the row read
+	// (Endpoint, Connection, ToolPair, ClientGrant, ConnectionDraft or
+	// storedSecret), for the review and Accept.
+	id  string
+	row any
+}
+
+// storedSecret is a row of secrets or draft_secrets as the review sees it.
+type storedSecret struct {
+	Owner, OwnerName, Field string
+	Version                 int
 }
 
 // protectedTables names the protected tables, their key prefixes and how the
@@ -417,7 +442,8 @@ func (s *Store) readProtectedRows(ctx context.Context, q queryer) ([]protectedRo
 		if err != nil {
 			return err
 		}
-		out = append(out, protectedRow{"endpoints", endpointKey(e.ID), e.RowMAC, "", e.Slug, verifyEndpointMAC(s.vault, e, purposeEndpoint)})
+		out = append(out, protectedRow{table: "endpoints", key: endpointKey(e.ID), tag: e.RowMAC, name: e.Slug,
+			macOK: verifyEndpointMAC(s.vault, e, purposeEndpoint), id: e.ID, row: e})
 		return nil
 	})
 	if err != nil {
@@ -429,7 +455,8 @@ func (s *Store) readProtectedRows(ctx context.Context, q queryer) ([]protectedRo
 			return err
 		}
 		connNames[c.ID] = c.Name
-		out = append(out, protectedRow{"connections", connectionKey(c.ID), c.RowMAC, "", c.Name, verifyConnectionMAC(s.vault, c, purposeConnection)})
+		out = append(out, protectedRow{table: "connections", key: connectionKey(c.ID), tag: c.RowMAC, name: c.Name,
+			macOK: verifyConnectionMAC(s.vault, c, purposeConnection), id: c.ID, row: c})
 		return nil
 	})
 	if err != nil {
@@ -440,8 +467,8 @@ func (s *Store) readProtectedRows(ctx context.Context, q queryer) ([]protectedRo
 		if err != nil {
 			return err
 		}
-		out = append(out, protectedRow{"tool_pairs", toolPairKey(p.ID), p.RowMAC, toolPairOwner(p.EndpointID, p.ConnectionID),
-			p.ToolName + " on " + nameOf(connNames, p.ConnectionID), verifyToolPairMAC(s.vault, p, purposeToolPair)})
+		out = append(out, protectedRow{table: "tool_pairs", key: toolPairKey(p.ID), tag: p.RowMAC, owner: toolPairOwner(p.EndpointID, p.ConnectionID),
+			name: p.ToolName + " on " + nameOf(connNames, p.ConnectionID), macOK: verifyToolPairMAC(s.vault, p, purposeToolPair), id: p.ID, row: p})
 		return nil
 	})
 	if err != nil {
@@ -452,7 +479,8 @@ func (s *Store) readProtectedRows(ctx context.Context, q queryer) ([]protectedRo
 		if err != nil {
 			return err
 		}
-		out = append(out, protectedRow{"client_grants", clientGrantKey(g.ID), g.RowMAC, clientGrantOwner(g.EndpointID, g.ClientName), g.ClientName, VerifyClientGrant(s.vault, g)})
+		out = append(out, protectedRow{table: "client_grants", key: clientGrantKey(g.ID), tag: g.RowMAC, owner: clientGrantOwner(g.EndpointID, g.ClientName),
+			name: g.ClientName, macOK: VerifyClientGrant(s.vault, g), id: g.ID, row: g})
 		return nil
 	})
 	if err != nil {
@@ -464,7 +492,8 @@ func (s *Store) readProtectedRows(ctx context.Context, q queryer) ([]protectedRo
 			return err
 		}
 		draftNames[d.ID] = d.Name
-		out = append(out, protectedRow{"connection_drafts", draftKey(d.ID), d.RowMAC, "", d.Name, VerifyConnectionDraft(s.vault, d)})
+		out = append(out, protectedRow{table: "connection_drafts", key: draftKey(d.ID), tag: d.RowMAC, name: d.Name,
+			macOK: VerifyConnectionDraft(s.vault, d), id: d.ID, row: d})
 		return nil
 	})
 	if err != nil {
@@ -486,8 +515,10 @@ func (s *Store) readProtectedRows(ctx context.Context, q queryer) ([]protectedRo
 			if err := r.Scan(&owner, &field, &version, &ct); err != nil {
 				return err
 			}
-			out = append(out, protectedRow{t.table, t.key(owner, field), secretTag(version, ct), secretOwner(owner),
-				field + " of " + t.of + nameOf(t.names, owner), true})
+			ownerName := nameOf(t.names, owner)
+			out = append(out, protectedRow{table: t.table, key: t.key(owner, field), tag: secretTag(version, ct), owner: secretOwner(owner),
+				name: field + " of " + t.of + ownerName, macOK: true, id: owner,
+				row: storedSecret{Owner: owner, OwnerName: ownerName, Field: field, Version: version}})
 			return nil
 		})
 		if err != nil {

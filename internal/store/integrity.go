@@ -68,6 +68,9 @@ const (
 	// AlarmDefaultEndpoint: the default endpoint was removed and GRAI created it
 	// again turned off and read-only (M7).
 	AlarmDefaultEndpoint = "default_endpoint_removed"
+	// AlarmVaultChanged: a head in grai.db or the outside record names
+	// another vault key. Accept refuses while it is open.
+	AlarmVaultChanged = "vault_changed"
 )
 
 // ErrReadOnly is returned by writes to a store opened read-only.
@@ -256,6 +259,8 @@ type integStage struct {
 	// headSeen: the transaction already compared the head in grai.db with
 	// GRAI's (CheckIntegrity).
 	headSeen bool
+	// resume: the recorder writes again (Accept ends the hold that paused it).
+	resume bool
 
 	// reg holds staged registry changes (nil: the row is gone); regRewrite
 	// rewrites integrity_rows from the registry.
@@ -401,6 +406,9 @@ func (s *Store) withTxLocked(ctx context.Context, fn func(tx *sql.Tx) error) err
 		in.applyLocked(st)
 	}
 	in.stateMu.Unlock()
+	if st.resume {
+		in.rec.setPaused(false)
+	}
 	if !st.changed || st.sealOnly {
 		return nil
 	}

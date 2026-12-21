@@ -200,6 +200,7 @@ func (s *Store) openIntegrity(ctx context.Context, tries int, gap time.Duration)
 		recHead, recDecodeErr = decodeHead(s.vault, recBytes)
 	}
 	nowMs := s.now().UnixMilli()
+	evidence := s.vaultEvidence(dbBytes, dbErr, recBytes, recErr, recDecodeErr)
 
 	// No head and nothing only a protected GRAI writes: a fresh install or a
 	// database of an earlier release.
@@ -223,7 +224,7 @@ func (s *Store) openIntegrity(ctx context.Context, tries int, gap time.Duration)
 			in.startupDB = &startupHead{}
 			in.rec.setPaused(true)
 		}
-		return s.upgradeIntegrity(ctx, hold)
+		return s.upgradeIntegrity(ctx, hold, evidence)
 	}
 
 	table, err := loadRegistryTable(ctx, s.db)
@@ -231,7 +232,7 @@ func (s *Store) openIntegrity(ctx context.Context, tries int, gap time.Duration)
 		return err
 	}
 	file := s.loadRegistryCopy()
-	var f startupFindings
+	f := startupFindings{alarms: evidence}
 
 	// The head in grai.db is missing or doesn't verify although GRAI protected
 	// this database: start from the outside record when it verifies.
@@ -299,6 +300,29 @@ func (s *Store) openIntegrity(ctx context.Context, tries int, gap time.Duration)
 	}
 	in.setRegistry(reg)
 	return s.startupTransaction(ctx, f)
+}
+
+// vaultEvidence reports heads in grai.db or the outside record that name
+// another vault key: they can't verify, and GRAI's records belong to another
+// vault. Accept refuses while the alarm is open, so that GRAI never signs
+// them with this key.
+func (s *Store) vaultEvidence(dbBytes []byte, dbErr error, recBytes []byte, recErr, recDecodeErr error) []startupAlarm {
+	cur := s.vault.Keyring().VaultID
+	var out []startupAlarm
+	add := func(where string, raw []byte) {
+		if id := otherVault(raw, cur); id != "" {
+			out = append(out, startupAlarm{AlarmVaultChanged, where + " " + id, fmt.Sprintf(
+				"GRAI's integrity record in %s was written with another vault key (vault %s; this home's vault is %s). GRAI won't accept records under a different key: put back the vault folder that belongs to this grai.db, or start a new GRAI home.",
+				where, id, cur)})
+		}
+	}
+	if dbBytes != nil && dbErr != nil {
+		add("grai.db", dbBytes)
+	}
+	if recErr == nil && recDecodeErr != nil {
+		add(s.integ.rec.rs.Where(), recBytes)
+	}
+	return out
 }
 
 func unavailableText(where string, err error) string {

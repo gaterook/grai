@@ -30,7 +30,7 @@ func emptyRowsDigest() rowsDigest {
 // row; the old anchor goes. The default endpoint is created with its defaults
 // in the same transaction when there is none. Then it writes the outside
 // record at once.
-func (s *Store) upgradeIntegrity(ctx context.Context, hold *IntegrityHold) error {
+func (s *Store) upgradeIntegrity(ctx context.Context, hold *IntegrityHold, alarms []startupAlarm) error {
 	in := s.integ
 	kr := s.vault.Keyring()
 	in.setTrusted(integrityHead{
@@ -74,6 +74,9 @@ func (s *Store) upgradeIntegrity(ctx context.Context, hold *IntegrityHold) error
 		}
 		if hold != nil {
 			st.setHold(hold.Kind, hold.Text, nowMs)
+		}
+		for _, a := range alarms {
+			st.addAlarm(a.kind, a.subject, a.text, nowMs)
 		}
 		if err := s.reencryptLegacySecretsTx(ctx, tx); err != nil {
 			return fmt.Errorf("store: bind stored secrets: %w", err)
