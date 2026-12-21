@@ -147,7 +147,7 @@ Core commands:
   tools         Inspect or tighten connector tools (list|find|mode)
   approvals     List or decline requests, or open one in GRAI for approval
   activity      Inspect audit activity & verify cryptographic hash chain
-  clients       Manage & connect MCP clients (list|connect <codex|claude-desktop|claude-code|cursor>|revoke)
+  clients       Manage & connect MCP clients (list|refresh|connect <codex|claude-desktop|claude-code|cursor>|revoke)
   open          Open the authenticated local Web UI (console|connect|approvals)
   update        Check for or apply verified GRAI binary updates
   uninstall     Remove GRAI, keeping local data unless --purge is specified

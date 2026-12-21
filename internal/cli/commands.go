@@ -20,7 +20,6 @@ import (
 	"github.com/gaterook/grai/internal/packages"
 	"github.com/gaterook/grai/internal/platform"
 	"github.com/gaterook/grai/internal/secretimport"
-	"github.com/gaterook/grai/internal/updater"
 	"github.com/gaterook/grai/internal/vault"
 	"github.com/gaterook/grai/internal/version"
 	"golang.org/x/term"
@@ -1042,87 +1041,5 @@ func (a *App) cmdOpen(ctx context.Context, args []string) error {
 	default:
 		fmt.Fprintf(a.Stdout, "GRAI is at %s. To sign in, run grai open %s on this computer.\n", res.URL, screen)
 	}
-	return nil
-}
-
-// ── update ──────────────────────────────────────────────────────────────────────────────────────
-
-func (a *App) cmdUpdate(ctx context.Context, args []string) error {
-	fs := a.newFlagSet("update")
-	checkOnly := fs.Bool("check", false, "Check for updates without installing")
-	apply := fs.Bool("apply", false, "Download, verify SHA-256, and atomically replace binary")
-	targetVer := fs.String("version", "", "Specific release version tag (e.g. v1.0.1)")
-	manifestURL := fs.String("url", "", "Override release manifest or GitHub Releases API URL")
-	force := fs.Bool("force", false, "Bypass cache / force install even if version is equal")
-	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := parseFlags(fs, args); err != nil {
-		return err
-	}
-
-	feedURL := strings.TrimSpace(*manifestURL)
-	if feedURL == "" && strings.TrimSpace(*targetVer) != "" {
-		tag := strings.TrimSpace(*targetVer)
-		if !strings.HasPrefix(tag, "v") {
-			tag = "v" + tag
-		}
-		feedURL = "https://api.github.com/repos/gaterook/grai/releases/tags/" + tag
-	}
-
-	upd := updater.New(updater.Options{
-		CurrentVersion: version.Version,
-		GraiHome:       a.HomeDir,
-		ManifestURL:    feedURL,
-	})
-
-	if !*apply || *checkOnly {
-		var (
-			res updater.CheckResult
-			err error
-		)
-		if *force || feedURL != "" {
-			res, err = upd.ForceCheck(ctx)
-		} else {
-			res, err = upd.Check(ctx)
-		}
-		if err != nil {
-			return err
-		}
-		if *asJSON {
-			return a.writeJSON(res)
-		}
-		if res.UpdateAvailable {
-			fmt.Fprintf(a.Stdout, "Update available: v%s -> v%s\nRun `grai update --apply` to install.\n", res.CurrentVersion, res.LatestVersion)
-		} else {
-			fmt.Fprintf(a.Stdout, "GRAI is up to date (v%s).\n", res.CurrentVersion)
-		}
-		return nil
-	}
-
-	check, err := upd.ForceCheck(ctx)
-	if err != nil {
-		return err
-	}
-	if !check.UpdateAvailable && !*force {
-		if *asJSON {
-			return a.writeJSON(check)
-		}
-		fmt.Fprintf(a.Stdout, "Already on latest version (v%s). Pass --force to reinstall.\n", check.CurrentVersion)
-		return nil
-	}
-	if check.Asset == nil {
-		return updater.ErrAssetNotFound
-	}
-	res, err := upd.ApplyAsset(ctx, check.LatestVersion, *check.Asset, a.ExePath)
-	if err != nil {
-		return err
-	}
-	// Gracefully ask any running daemon to drain & exit so next invocation starts the updated binary!
-	var dummy map[string]any
-	_ = daemon.CallCLIIfRunning(ctx, a.HomeDir, "drain_restart", nil, &dummy)
-
-	if *asJSON {
-		return a.writeJSON(res)
-	}
-	fmt.Fprintf(a.Stdout, "Updated GRAI v%s -> v%s (%s, sha256=%s).\n", res.PreviousVersion, res.NewVersion, res.TargetPath, res.SHA256[:12])
 	return nil
 }

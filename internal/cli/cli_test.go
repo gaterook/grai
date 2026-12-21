@@ -3,8 +3,6 @@ package cli
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +18,8 @@ import (
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/ops"
 	"github.com/gaterook/grai/internal/store"
+	"github.com/gaterook/grai/internal/updater"
+	"github.com/gaterook/grai/internal/updater/updatertest"
 	"github.com/gaterook/grai/internal/version"
 )
 
@@ -272,43 +272,55 @@ func TestCLIUpdateCheckAndApply(t *testing.T) {
 	targetBin := filepath.Join(t.TempDir(), "grai")
 	_ = os.WriteFile(targetBin, []byte("old-binary"), 0o755)
 
-	newPayload := []byte("new-grai-binary-v9.9.9")
-	sum := sha256.Sum256(newPayload)
-	sumHex := hex.EncodeToString(sum[:])
-
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	newPayload := []byte("#!/bin/sh\necho refreshed \"$@\"\n")
+	name := updater.AssetName("9.9.9", runtime.GOOS, runtime.GOARCH)
+	archive := updatertest.Archive(t, newPayload)
+	sums := updatertest.Checksums(map[string][]byte{name: archive})
+	key := updatertest.NewKey(t)
+	sig := updatertest.Sign(t, sums, updatertest.Signer{ID: "cli-test", Key: key})
+	keys := []updater.ReleaseKey{{ID: "cli-test", PEM: updatertest.PEM(t, key)}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/manifest.json":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"version": "9.9.9",
-				"assets": []map[string]any{{
-					"os":     runtime.GOOS,
-					"arch":   runtime.GOARCH,
-					"url":    srv.URL + "/grai-bin",
-					"sha256": sumHex,
-					"name":   "grai-bin",
-				}},
-			})
-		case "/grai-bin":
-			_, _ = w.Write(newPayload)
+			_ = json.NewEncoder(w).Encode(updater.ReleaseManifest{Version: "9.9.9", Assets: []updater.AssetInfo{{OS: runtime.GOOS, Arch: runtime.GOARCH, Name: name, URL: "http://" + r.Host + "/" + name}}})
+		case "/checksums.txt":
+			_, _ = w.Write(sums)
+		case "/checksums.txt.sig":
+			_, _ = w.Write(sig)
+		case "/" + name:
+			_, _ = w.Write(archive)
+		default:
+			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
-
-	var out, errBuf bytes.Buffer
-	code := Run(ctx, &App{HomeDir: home, ExePath: targetBin, Stdout: &out, Stderr: &errBuf},
-		[]string{"update", "--check", "--url", srv.URL + "/manifest.json", "--json"})
-	if code != 0 || !strings.Contains(out.String(), `"updateAvailable": true`) {
-		t.Fatalf("update --check failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	var out bytes.Buffer
+	a := App{HomeDir: home, ExePath: targetBin, Stdout: &out, Stderr: &out}
+	run := func(flags ...string) error {
+		out.Reset()
+		return a.update(ctx, append(flags, "--url", srv.URL+"/manifest.json", "--json"), keys)
 	}
-
-	out.Reset()
-	errBuf.Reset()
-	code = Run(ctx, &App{HomeDir: home, ExePath: targetBin, Stdout: &out, Stderr: &errBuf},
-		[]string{"update", "--apply", "--url", srv.URL + "/manifest.json"})
-	if code != 0 {
-		t.Fatalf("update --apply failed: code=%d err=%q", code, errBuf.String())
+	if err := run("--check"); err != nil || !strings.Contains(out.String(), `"updateAvailable": true`) {
+		t.Fatalf("check: %v %s", err, &out)
+	}
+	if err := run("--apply", "--allow-downgrade"); err == nil {
+		t.Fatal("downgrade without explicit version")
+	}
+	if err := run("--apply", "--version", "v9.9.8"); err == nil {
+		t.Fatal("wrong version")
+	}
+	if err := run("--apply"); err != nil {
+		t.Fatal(err)
+	}
+	var res updater.ApplyResult
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil || !res.SignatureVerified || res.RestartRequired {
+		t.Fatalf("apply: %v %s", err, &out)
+	}
+	if runtime.GOOS != "windows" && !strings.Contains(out.String(), "refreshed clients refresh") {
+		t.Fatalf("missing refresh output: %s", &out)
+	}
+	if st := updater.InspectInstallation(home); !st.InPlace || st.Record.Source != updater.SourceUpdate || st.Record.Version != "9.9.9" {
+		t.Fatalf("installation: %+v", st)
 	}
 	got, _ := os.ReadFile(targetBin)
 	if string(got) != string(newPayload) {
