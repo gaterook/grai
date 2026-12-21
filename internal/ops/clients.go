@@ -229,7 +229,7 @@ func (e *Engine) clientGrant(ctx context.Context, clientName, endpointSlug strin
 		EndpointID: ep.ID,
 		Status:     "active",
 	}
-	if err := e.store.CreateClientGrant(ctx, &g); err != nil {
+	if err := e.store.CreateClientGrant(ctx, &g); writeFailure(err) != nil {
 		return store.ClientGrant{}, store.Endpoint{}, err
 	}
 	return g, ep, nil
@@ -309,7 +309,7 @@ func (e *Engine) revokeClientGrant(ctx context.Context, grant store.ClientGrant,
 	if !store.VerifyClientGrant(e.vault, grant) {
 		return store.ErrRowChanged
 	}
-	if err := e.store.RevokeClientGrant(ctx, grant.ID); err != nil {
+	if err := e.store.RevokeClientGrant(ctx, grant.ID); writeFailure(err) != nil {
 		return err
 	}
 	if actor == "" {
@@ -323,6 +323,5 @@ func (e *Engine) revokeClientGrant(ctx context.Context, grant store.ClientGrant,
 		Reason:     reason,
 		ByActor:    actor,
 	})
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	return nil
 }

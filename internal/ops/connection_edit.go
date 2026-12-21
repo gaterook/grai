@@ -291,14 +291,14 @@ func (e *Engine) UpdateConnectionFromUI(ctx context.Context, idOrName string, re
 	}
 	conn.Env = newEnv
 	conn.ConfigJSON = cfgBytes
-	if err := e.store.UpdateConnection(ctx, &conn); err != nil {
+	if err := e.store.UpdateConnection(ctx, &conn); writeFailure(err) != nil {
 		return ConnectionEditView{}, err
 	}
 
 	updatedSecretFields := make([]string, 0, len(resolvedSecrets))
 	for ptr, pt := range resolvedSecrets {
 		learnConnectionSecret(conn.Name, conn.Type, conn.ConfigJSON, pt)
-		if _, perr := e.store.PutSecret(ctx, conn.ID, ptr, pt, secretSources[ptr], secretMetas[ptr]); perr != nil {
+		if _, perr := e.store.PutSecret(ctx, conn.ID, ptr, pt, secretSources[ptr], secretMetas[ptr]); writeFailure(perr) != nil {
 			return ConnectionEditView{}, perr
 		}
 		updatedSecretFields = append(updatedSecretFields, ptr)
@@ -346,7 +346,6 @@ func (e *Engine) UpdateConnectionFromUI(ctx context.Context, idOrName string, re
 		DetailsJSON:    json.RawMessage(detBytes),
 	}
 	_ = e.store.AppendSetupChange(ctx, scRow)
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	e.recordSetupDetail(ctx, scRow.ID, details, "")
 	e.emitToolsChanged()
 
@@ -374,7 +373,7 @@ func (e *Engine) ReplaceConnectionSecret(ctx context.Context, idOrName, field st
 
 	learnConnectionSecret(conn.Name, conn.Type, conn.ConfigJSON, rawValue)
 	meta, err := e.store.PutSecret(ctx, conn.ID, ptr, rawValue, source, nil)
-	if err != nil {
+	if writeFailure(err) != nil {
 		return SecretMetaView{}, err
 	}
 
@@ -400,7 +399,6 @@ func (e *Engine) ReplaceConnectionSecret(ctx context.Context, idOrName, field st
 		DetailsJSON:    json.RawMessage(detBytes),
 	}
 	_ = e.store.AppendSetupChange(ctx, scRow)
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	e.recordSetupDetail(ctx, scRow.ID, details, "")
 
 	return secretMetaToView(meta), nil
@@ -494,7 +492,7 @@ func (e *Engine) SetConnectionToolMode(ctx context.Context, idOrName, toolName, 
 	prev := tp.Mode
 	tp.Mode = string(wantMode)
 	tp.TempBypassUntil = nil
-	if err := e.store.UpsertToolPair(ctx, &tp); err != nil {
+	if err := e.store.UpsertToolPair(ctx, &tp); writeFailure(err) != nil {
 		return ToolPairView{}, err
 	}
 
@@ -518,7 +516,6 @@ func (e *Engine) SetConnectionToolMode(ctx context.Context, idOrName, toolName, 
 		DetailsJSON:    json.RawMessage(detBytes),
 	}
 	_ = e.store.AppendSetupChange(ctx, scRow)
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	e.recordSetupDetail(ctx, scRow.ID, details, "")
 	e.emitToolsChanged()
 
@@ -581,7 +578,7 @@ func (e *Engine) SetAllConnectionToolModes(ctx context.Context, idOrName, mode s
 		}
 		tp.Mode = string(target)
 		tp.TempBypassUntil = nil
-		if err := e.store.UpsertToolPair(ctx, &tp); err != nil {
+		if err := e.store.UpsertToolPair(ctx, &tp); writeFailure(err) != nil {
 			return nil, err
 		}
 		updated++
@@ -607,7 +604,6 @@ func (e *Engine) SetAllConnectionToolModes(ctx context.Context, idOrName, mode s
 		DetailsJSON:    json.RawMessage(detBytes),
 	}
 	_ = e.store.AppendSetupChange(ctx, scRow)
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	e.recordSetupDetail(ctx, scRow.ID, details, "")
 	e.emitToolsChanged()
 
@@ -644,7 +640,7 @@ func (e *Engine) DeleteConnection(ctx context.Context, idOrName, actor string) e
 	e.invalidateConnectionCache(conn.ID)
 	e.deleteConnectionHealth(conn.ID)
 
-	if err := e.store.DeleteConnectionAtomic(ctx, conn.ID); err != nil {
+	if err := e.store.DeleteConnectionAtomic(ctx, conn.ID); writeFailure(err) != nil {
 		return err
 	}
 
@@ -669,7 +665,6 @@ func (e *Engine) DeleteConnection(ctx context.Context, idOrName, actor string) e
 		DetailsJSON:    json.RawMessage(detBytes),
 	}
 	_ = e.store.AppendSetupChange(ctx, scRow)
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	e.recordSetupDetail(ctx, scRow.ID, details, "")
 	e.emitToolsChanged()
 	return nil
@@ -823,7 +818,7 @@ func (e *Engine) clampConnectionToolsForProd(ctx context.Context, conn store.Con
 				tp.Mode = string(prodMode)
 			}
 			tp.TempBypassUntil = nil
-			if err := e.store.UpsertToolPair(ctx, &tp); err == nil {
+			if err := e.store.UpsertToolPair(ctx, &tp); writeFailure(err) == nil {
 				clamped++
 			}
 		}

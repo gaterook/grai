@@ -89,6 +89,7 @@ type Config struct {
 
 // Engine is the single typed control-plane & execution engine behind MCP, CLI, and Web UI.
 type Engine struct {
+	auditCheck  sync.WaitGroup
 	quotas      serviceQuotas
 	homeDir     string
 	vault       *vault.Vault
@@ -299,6 +300,9 @@ func openHome(home string, cfg Config) (*Engine, error) {
 		draftHealthCache: make(map[string]ConnectionHealth),
 	}
 	eng.seedSecretFingerprints(context.Background())
+	if !cfg.ReadOnly {
+		eng.auditCheck.Go(func() { _, _ = st.CheckAuditChain(context.Background()) })
+	}
 	return eng, nil
 }
 
@@ -449,6 +453,7 @@ func (e *Engine) Close(ctx context.Context) error {
 	if e.extmcp != nil {
 		e.extmcp.ShutdownAll()
 	}
+	e.auditCheck.Wait()
 	var err error
 	if e.store != nil {
 		err = e.store.Close()
@@ -566,9 +571,9 @@ func (e *Engine) ExpirePendingApprovals(ctx context.Context) (int, error) {
 	return n, err
 }
 
-// AnchorAuditHead updates the HMAC-authenticated audit chain head anchor in SQLite meta.
+// AnchorAuditHead checks GRAI's integrity record on the daemon's maintenance tick.
 func (e *Engine) AnchorAuditHead(ctx context.Context) error {
-	_, err := e.store.UpdateAuditHeadAnchor(ctx)
+	_, err := e.store.CheckIntegrity(ctx)
 	return err
 }
 
@@ -646,6 +651,7 @@ func (e *Engine) Status(ctx context.Context) (StatusReport, error) {
 	e.mu.RUnlock()
 
 	rep := StatusReport{
+		Integrity:           e.store.IntegrityStatus(),
 		Running:             true,
 		PID:                 os.Getpid(),
 		Version:             version.Version,
@@ -698,12 +704,26 @@ func (e *Engine) Doctor(ctx context.Context) (DoctorReport, error) {
 	vaultDetail := fmt.Sprintf("%s (protection=%s, id=%s, gen=%d)", e.vault.StatusDescription(), e.vault.Protection(), kr.VaultID, kr.Generation)
 	add("vault", kr.VaultID != "", vaultDetail, "")
 
+	integrity, ierr := e.store.CheckIntegrity(ctx)
+	const reviewFix = "Open GRAI and review the problems under Integrity. Accept the reviewed records or restore grai.db from a backup."
+	if writeFailure(ierr) != nil {
+		add("integrity", false, ierr.Error(), reviewFix)
+	} else if problem := integrityProblem(integrity); problem != "" {
+		add("integrity", false, problem, reviewFix)
+	} else {
+		add("integrity", true, "Outside record in "+integrity.Record.Where, "")
+	}
+
 	// 2. Audit hash chain integrity.
 	auditRep, err := e.store.VerifyAuditChain(ctx)
 	if err != nil {
 		add("audit_chain", false, err.Error(), "")
 	} else if !auditRep.OK {
-		add("audit_chain", false, strings.Join(auditRep.Problems, "; "), "Inspect audit tables for tampering")
+		problems := append(auditRep.Problems, auditRep.Alarms...)
+		if auditRep.Hold != "" {
+			problems = append(problems, auditRep.Hold)
+		}
+		add("audit_chain", false, strings.Join(problems, ". "), reviewFix)
 	} else {
 		add("audit_chain", true, fmt.Sprintf("Verified (%d tool calls, %d setup changes)", auditRep.ToolCallsChecked, auditRep.SetupChangesChecked), "")
 	}
@@ -1372,7 +1392,7 @@ func formatWhatToConfirm(a store.Approval, preview gpp.ActionPreview, changeType
 }
 
 func (e *Engine) VerifyAuditChain(ctx context.Context) (AuditChainUI, error) {
-	// Ensure latest rows are anchored before verifying if anchor is older or missing on fresh writes.
+	// Each audit write advances the integrity head in the same transaction.
 	rep, err := e.store.VerifyAuditChain(ctx)
 	if err != nil {
 		return AuditChainUI{}, err
@@ -1643,6 +1663,13 @@ func (e *Engine) consoleSnapshot(ctx context.Context, clientName string, forPers
 			conns[i].IconDataURI = ui.IconDataURI(conns[i].Type, conns[i].Mark)
 		}
 	}
+	if !forPerson {
+		// The widget gets no alarm identifiers, paths or system errors.
+		st.Integrity = store.IntegrityStatus{OK: st.Integrity.OK, AlarmsDropped: st.Integrity.AlarmsDropped}
+		if e.store.IntegrityHold() != nil {
+			st.Integrity.Hold = &store.IntegrityHold{Text: holdMessage}
+		}
+	}
 	var appRows []store.Approval
 	var act ActivityReport
 	reader := modelReader
@@ -1755,7 +1782,7 @@ func (e *Engine) TightenToolMode(ctx context.Context, endpointSlug, connNameOrID
 	prev := tp.Mode
 	tp.Mode = string(wantMode)
 	tp.TempBypassUntil = nil
-	if err := e.store.UpsertToolPair(ctx, &tp); err != nil {
+	if err := e.store.UpsertToolPair(ctx, &tp); writeFailure(err) != nil {
 		return store.ToolPair{}, err
 	}
 	if actor == "" {
@@ -1772,7 +1799,6 @@ func (e *Engine) TightenToolMode(ctx context.Context, endpointSlug, connNameOrID
 		EndpointSlug:   ep.Slug,
 		ConnectionName: conn.Name,
 	})
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	e.emitToolsChanged()
 	return tp, nil
 }
@@ -1787,7 +1813,7 @@ func (e *Engine) DisableConnection(ctx context.Context, idOrName, actor, reason 
 		return conn, nil
 	}
 	conn.Enabled = false
-	if err := e.store.UpdateConnection(ctx, &conn); err != nil {
+	if err := e.store.UpdateConnection(ctx, &conn); writeFailure(err) != nil {
 		return store.Connection{}, err
 	}
 	e.invalidateConnectionCache(conn.ID)
@@ -1808,7 +1834,6 @@ func (e *Engine) DisableConnection(ctx context.Context, idOrName, actor, reason 
 		Env:            conn.Env,
 		ConnectionName: conn.Name,
 	})
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	e.emitToolsChanged()
 	return conn, nil
 }
@@ -1824,7 +1849,7 @@ func (e *Engine) EnableConnection(ctx context.Context, idOrName, actor, reason s
 		return conn, nil
 	}
 	conn.Enabled = true
-	if err := e.store.UpdateConnection(ctx, &conn); err != nil {
+	if err := e.store.UpdateConnection(ctx, &conn); writeFailure(err) != nil {
 		return store.Connection{}, err
 	}
 	e.invalidateConnectionCache(conn.ID)
@@ -1842,7 +1867,6 @@ func (e *Engine) EnableConnection(ctx context.Context, idOrName, actor, reason s
 		Env:            conn.Env,
 		ConnectionName: conn.Name,
 	})
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	e.emitToolsChanged()
 	return conn, nil
 }
@@ -1860,7 +1884,7 @@ func (e *Engine) DisableEndpoint(ctx context.Context, slugOrID, actor, reason st
 		return store.Endpoint{}, store.ErrRowChanged
 	}
 	ep.Enabled = false
-	if err := e.store.UpdateEndpoint(ctx, &ep); err != nil {
+	if err := e.store.UpdateEndpoint(ctx, &ep); writeFailure(err) != nil {
 		return store.Endpoint{}, err
 	}
 	if actor == "" {
@@ -1876,7 +1900,6 @@ func (e *Engine) DisableEndpoint(ctx context.Context, slugOrID, actor, reason st
 		Env:          ep.Env,
 		EndpointSlug: ep.Slug,
 	})
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	return ep, nil
 }
 

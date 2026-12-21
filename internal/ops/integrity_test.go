@@ -3,7 +3,10 @@ package ops
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gaterook/grai/internal/store"
@@ -267,5 +270,116 @@ func TestIntegrityHoldBlocksProbesAndAsksBeforeBypassAndRead(t *testing.T) {
 		if resp, err := e.CallTool(ctx, req); err != nil || resp.Status != "denied" {
 			t.Errorf("off %s: %+v err %v", tc.tool, resp, err)
 		}
+	}
+}
+
+func TestIntegrityReviewAndAccept(t *testing.T) {
+	e, ctx := newTestEngine(t), t.Context()
+	c := savedLogin(t, e)
+	if _, err := e.store.DB().Exec("UPDATE connections SET env='prod'"); err != nil {
+		t.Fatal(err)
+	}
+	rev, err := e.IntegrityReview(ctx)
+	if err != nil || rev.Token == "" || rev.Status.OK || len(rev.Rows) != 1 || rev.Rows[0].ID != c.ID {
+		t.Fatalf("review: %+v, %v", rev, err)
+	}
+	st, err := e.Status(ctx)
+	if err != nil || st.Integrity.OK || len(st.Integrity.Alarms) == 0 {
+		t.Fatalf("status: %v", err)
+	}
+	model, err := e.ModelStatus(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonStatus, _ := json.Marshal(model)
+	if strings.Contains(string(jsonStatus), st.Integrity.Alarms[0].ID) || !strings.Contains(string(jsonStatus), `"ok":false`) {
+		t.Fatal("model status leaked alarm identifiers or omitted the problem")
+	}
+	doc, err := e.Doctor(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, d := range doc.Checks {
+		if d.Name == "integrity" && !d.OK && d.Detail != "" && d.Fix != "" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("missing integrity diagnostic")
+	}
+	if _, err := e.store.DB().Exec("UPDATE connections SET env='stage'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.AcceptIntegrity(ctx, rev.Token, "loopback-user"); !errors.Is(err, store.ErrReviewChanged) {
+		t.Fatalf("stale token: %v", err)
+	}
+	next, err := e.IntegrityReview(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done, err := e.AcceptIntegrity(ctx, next.Token, "loopback-user")
+	if err != nil || done.Text == "" || !e.store.IntegrityStatus().OK {
+		t.Fatalf("accept: %+v, %v", done, err)
+	}
+	if got, err := e.savedConnection(ctx, c.ID); err != nil || got.Env != "stage" {
+		t.Fatalf("accepted row: %v", err)
+	}
+	if writeFailure(store.ErrRecordNotSaved) != nil || writeFailure(store.ErrConflict) == nil {
+		t.Fatal("failed record write is a warning only after commit")
+	}
+}
+
+func TestExternalReviewOnlyAfterCheckingToken(t *testing.T) {
+	ctx, e := t.Context(), newTestEngine(t)
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any
+			Method string
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		var result any
+		switch req.Method {
+		case "initialize":
+			result = map[string]any{"protocolVersion": "2026-07-28", "serverInfo": map[string]string{"name": "notes", "version": "1.0.0"}}
+		case "tools/list":
+			requests.Add(1)
+			result = map[string]any{"tools": []map[string]any{{"name": "read", "description": "Read notes"}}}
+		default:
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+	}))
+	defer srv.Close()
+	draft, err := e.CreateDraft(ctx, CreateDraftRequest{Name: "notes", Type: "mcp-server", Env: "dev", Config: map[string]any{"connection": map[string]any{"transport": "streamable-http", "url": srv.URL, "toolPrefix": "notes_"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.CommitDraft(ctx, CommitDraftRequest{DraftID: draft.ID, DirectHuman: true}); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 1 {
+		t.Fatal("registration failed")
+	}
+	if _, err := e.store.DB().Exec("UPDATE tool_pairs SET reviewed_definition_json='{}'"); err != nil {
+		t.Fatal(err)
+	}
+	rev, err := e.IntegrityReview(ctx)
+	if err != nil || len(rev.Rows) != 1 || rev.Rows[0].Accept != store.AcceptReviewAgain {
+		t.Fatalf("review: %+v, %v", rev, err)
+	}
+	if _, err := e.AcceptIntegrity(ctx, "stale", "loopback-user"); !errors.Is(err, store.ErrReviewChanged) || requests.Load() != 1 {
+		t.Fatal("contacted server for stale review")
+	}
+	result, err := e.AcceptIntegrity(ctx, rev.Token, "loopback-user")
+	if err != nil || len(result.TurnedOff) > 0 || requests.Load() != 2 {
+		t.Fatalf("review: %+v, %v, %d requests", result, err, requests.Load())
+	}
+	pairs, err := e.store.ListToolPairs(ctx, store.DefaultEndpointID)
+	if err != nil || len(pairs) != 1 || !store.VerifyToolPair(e.vault, pairs[0]) || !strings.Contains(pairs[0].ReviewedDefinitionJSON, "Read notes") {
+		t.Fatalf("failed to re-review: %v", err)
 	}
 }

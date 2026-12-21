@@ -98,7 +98,6 @@ func (e *Engine) holdDraft(ctx context.Context, d store.ConnectionDraft, byPerso
 		}
 		e.notifyApproval(ap.ID, ap.Handle)
 	}
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	return nil
 }
 
@@ -261,7 +260,7 @@ func (e *Engine) dropSecretsOnRetarget(ctx context.Context, d *store.ConnectionD
 		return "", nil
 	}
 	n, err := e.store.DeleteDraftSecrets(ctx, d.ID)
-	if err != nil {
+	if writeFailure(err) != nil {
 		return "", err
 	}
 	if n == 0 {
@@ -280,13 +279,13 @@ func (e *Engine) dropSecretsOnRetarget(ctx context.Context, d *store.ConnectionD
 // the draft no longer has: GRAI removes them and asks for the import again.
 func (e *Engine) recordDraftSecrets(ctx context.Context, d store.ConnectionDraft, startConfig, config, secretFields json.RawMessage) error {
 	ok, err := e.store.UpdateImportedConnectionDraft(ctx, d.ID, startConfig, config, d.Type, secretFields)
-	if err != nil {
+	if writeFailure(err) != nil {
 		return err
 	}
 	if ok {
 		return nil
 	}
-	if _, err := e.store.DeleteDraftSecrets(ctx, d.ID); err != nil {
+	if _, err := e.store.DeleteDraftSecrets(ctx, d.ID); writeFailure(err) != nil {
 		return err
 	}
 	return fmt.Errorf("%w: connection draft %s changed while the secret was imported, so GRAI kept none of its secrets; check the draft and import them again", ErrDraftAwaitingApproval, d.ID)

@@ -784,7 +784,6 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 			ErrorKind:      "POLICY_DENIED",
 			ErrorMessage:   reason,
 		})
-		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 		e.recordToolCallDetail(ctx, toolCallDetailInput{
 			CallID:         callID,
 			ConnectionType: conn.Type,
@@ -840,7 +839,6 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 					ErrorKind:      "POLICY_DENIED",
 					ErrorMessage:   resp.Reason,
 				})
-				_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 				e.recordToolCallDetail(ctx, toolCallDetailInput{
 					CallID:         callID,
 					ConnectionType: conn.Type,
@@ -908,7 +906,6 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 			ErrorKind:      "CLASSIFY_ERROR",
 			ErrorMessage:   maskedErr,
 		})
-		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 		e.recordToolCallDetail(ctx, toolCallDetailInput{
 			CallID:         callID,
 			ConnectionType: conn.Type,
@@ -945,7 +942,6 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 			ErrorKind:      "POLICY_DENIED",
 			ErrorMessage:   reason,
 		})
-		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 		e.recordToolCallDetail(ctx, toolCallDetailInput{
 			CallID:         callID,
 			ConnectionType: conn.Type,
@@ -995,7 +991,6 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 			ErrorKind:      "POLICY_DENIED",
 			ErrorMessage:   dec.Reason,
 		})
-		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 		e.recordToolCallDetail(ctx, toolCallDetailInput{
 			CallID:         callID,
 			ConnectionType: conn.Type,
@@ -1070,7 +1065,6 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 				ErrorKind:      "EXECUTION_ERROR",
 				ErrorMessage:   maskedErr,
 			})
-			_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 			e.recordToolCallDetail(ctx, toolCallDetailInput{
 				CallID:         callID,
 				ConnectionType: conn.Type,
@@ -1122,7 +1116,6 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 			ErrorKind:      errKind,
 			ErrorMessage:   errMsg,
 		})
-		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 		e.recordToolCallDetail(ctx, toolCallDetailInput{
 			CallID:         callID,
 			ConnectionType: conn.Type,
@@ -1229,7 +1222,6 @@ func (e *Engine) askApproval(ctx context.Context, req approval.NewRequest, conn 
 	if err != nil {
 		return ToolCallResponse{Status: "error", Reason: err.Error()}
 	}
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	policyReason := formatPolicyReason(dec.RuleID, dec.Reason, dec.Hint)
 	// Store masked action & args under BOTH callID (received row) and approval ID (resolved/completed rows).
 	for _, cid := range []string{req.CallID, ticket.Approval.ID} {
@@ -1379,7 +1371,6 @@ func (e *Engine) DecideApproval(ctx context.Context, req DecideApprovalRequest) 
 	if err != nil {
 		return store.Approval{}, err
 	}
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	e.notifyApproval(decided.ID, decided.Handle)
 
 	if action == approval.DecisionDeny {
@@ -1470,7 +1461,6 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 			MaskMode:       mask.SecretsOnly,
 		})
 		failed := e.failApproval(ctx, ap, err.Error())
-		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 		e.notifyApproval(ap.ID, ap.Handle)
 		return failed, nil
 	}
@@ -1489,7 +1479,6 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 			MaskMode:       mask.SecretsOnly,
 		})
 		failed := e.failApproval(ctx, ap, argErr.Error())
-		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 		e.notifyApproval(ap.ID, ap.Handle)
 		return failed, nil
 	}
@@ -1538,7 +1527,6 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 			MaskMode:       verified.Decision.Mask,
 		})
 		failed := e.failApproval(ctx, ap, execErr.Error())
-		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 		e.notifyApproval(ap.ID, ap.Handle)
 		return failed, nil
 	}
@@ -1559,7 +1547,6 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 
 	resJSON, _ := json.Marshal(res)
 	completed, err := e.approvals.Complete(ctx, ap.ID, ap.Version, json.RawMessage(resJSON), ap.ActionSHA256)
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	e.notifyApproval(ap.ID, ap.Handle)
 	if err != nil {
 		return ap, err
@@ -1574,7 +1561,6 @@ func (e *Engine) executeApprovedChangeRequest(ctx context.Context, ap store.Appr
 	}
 	if err != nil {
 		failed := e.failApproval(ctx, ap, err.Error())
-		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 		e.notifyApproval(ap.ID, ap.Handle)
 		return failed, nil
 	}
@@ -1639,14 +1625,12 @@ func (e *Engine) executeApprovedChangeRequest(ctx context.Context, ap store.Appr
 
 	if applyErr != nil {
 		failed := e.failApproval(ctx, ap, applyErr.Error())
-		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 		e.notifyApproval(ap.ID, ap.Handle)
 		return failed, nil
 	}
 
 	resBytes, _ := json.Marshal(resultObj)
 	completed, err := e.approvals.Complete(ctx, ap.ID, ap.Version, json.RawMessage(resBytes), ap.ActionSHA256)
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	e.notifyApproval(ap.ID, ap.Handle)
 	if err != nil {
 		return ap, err
@@ -1972,7 +1956,6 @@ func (e *Engine) RequestPolicyChange(ctx context.Context, req RequestPolicyChang
 	if err != nil {
 		return ApprovalCardView{}, store.Approval{}, err
 	}
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	return e.BuildApprovalCard(ctx, ticket.Approval), ticket.Approval, nil
 }
 
@@ -2054,7 +2037,7 @@ func (e *Engine) applyPolicyChange(ctx context.Context, ap store.Approval, cr ma
 		}
 		tp.LimitsJSON = merged
 	}
-	if err := e.store.UpsertToolPair(ctx, &tp); err != nil {
+	if err := e.store.UpsertToolPair(ctx, &tp); writeFailure(err) != nil {
 		return nil, err
 	}
 	details, _ := json.Marshal(map[string]any{"changes": cr["changes"], "approval": ap.ID})
@@ -2128,7 +2111,6 @@ func (e *Engine) checkExtMCPRugPull(ctx context.Context, ep store.Endpoint, conn
 		EndpointSlug:   ep.Slug,
 		ConnectionName: conn.Name,
 	})
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	e.emitToolsChanged()
 
 	return ToolCallResponse{

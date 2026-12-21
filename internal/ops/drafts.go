@@ -90,7 +90,7 @@ func (e *Engine) CreateDraft(ctx context.Context, req CreateDraftRequest) (Draft
 		UpdatedAt:        now.UnixMilli(),
 		ExpiresAt:        now.Add(draftTTL).UnixMilli(),
 	}
-	if err := e.store.CreateConnectionDraft(ctx, &d); err != nil {
+	if err := e.store.CreateConnectionDraft(ctx, &d); writeFailure(err) != nil {
 		return DraftSummary{}, err
 	}
 	return e.summarizeDraft(ctx, d), nil
@@ -151,7 +151,7 @@ func (e *Engine) PatchDraft(ctx context.Context, draftID string, configPatch map
 	if d.Status == "tested" {
 		d.Status = "draft"
 	}
-	if err := e.store.UpdateConnectionDraft(ctx, &d); err != nil {
+	if err := e.store.UpdateConnectionDraft(ctx, &d); writeFailure(err) != nil {
 		return DraftSummary{}, err
 	}
 	if !byPerson {
@@ -221,7 +221,7 @@ func (e *Engine) ImportDraftSecret(ctx context.Context, req ImportDraftSecretReq
 			if req.Field != "" && len(res.DSN.Secrets) == 1 {
 				fieldPtr = normalizePointer(req.Field)
 			}
-			if _, err := e.store.PutDraftSecret(ctx, d.ID, fieldPtr, secBytes, res.Source, metaJSON); err != nil {
+			if _, err := e.store.PutDraftSecret(ctx, d.ID, fieldPtr, secBytes, res.Source, metaJSON); writeFailure(err) != nil {
 				return ImportDraftSecretResult{}, err
 			}
 			imported = append(imported, fieldPtr)
@@ -235,7 +235,7 @@ func (e *Engine) ImportDraftSecret(ctx context.Context, req ImportDraftSecretReq
 		if fieldPtr == "" {
 			fieldPtr = defaultSecretPointer(d.Type)
 		}
-		if _, err := e.store.PutDraftSecret(ctx, d.ID, fieldPtr, res.Value, res.Source, metaJSON); err != nil {
+		if _, err := e.store.PutDraftSecret(ctx, d.ID, fieldPtr, res.Value, res.Source, metaJSON); writeFailure(err) != nil {
 			return ImportDraftSecretResult{}, err
 		}
 		imported = append(imported, fieldPtr)
@@ -285,7 +285,7 @@ func (e *Engine) SetDraftSecretDirect(ctx context.Context, draftID, field string
 	if source == "" {
 		source = "direct"
 	}
-	if _, err := e.store.PutDraftSecret(ctx, d.ID, fieldPtr, plaintext, source, nil); err != nil {
+	if _, err := e.store.PutDraftSecret(ctx, d.ID, fieldPtr, plaintext, source, nil); writeFailure(err) != nil {
 		return DraftSummary{}, err
 	}
 	metas, _ := e.store.ListDraftSecretMetas(ctx, d.ID)
@@ -385,7 +385,7 @@ func (e *Engine) TestDraftWithOptions(ctx context.Context, draftID string, opts 
 			return res, herr
 		}
 		pinned, uerr := e.store.UpdateTestedConnectionDraft(ctx, d.ID, d.ConfigJSON, cfgBytes, d.Status)
-		if uerr != nil {
+		if writeFailure(uerr) != nil {
 			return res, uerr
 		}
 		if !pinned {
@@ -482,7 +482,7 @@ func (e *Engine) TestConnectionWithOptions(ctx context.Context, idOrName string,
 		}
 		conn.ConfigJSON = json.RawMessage(cfgBytes)
 		// UpdateConnection increments ConfigVersion and re-signs RowMAC atomically!
-		if uerr := e.store.UpdateConnection(ctx, &conn); uerr != nil {
+		if uerr := e.store.UpdateConnection(ctx, &conn); writeFailure(uerr) != nil {
 			return res, uerr
 		}
 		mergedPatch = deepMergeMap(mergedPatch, patchMap)
@@ -509,7 +509,7 @@ func (e *Engine) TestConnectionWithOptions(ctx context.Context, idOrName string,
 
 	if res.OK && len(res.MetadataUpdate) > 0 {
 		if metadata := discoveryMetadata(conn, res.MetadataUpdate); metadata != nil {
-			if err := e.store.UpdateDiscovery(ctx, conn, metadata); err != nil {
+			if err := e.store.UpdateDiscovery(ctx, conn, metadata); writeFailure(err) != nil {
 				return gpp.TestResult{}, err
 			}
 		}
@@ -697,7 +697,6 @@ func (e *Engine) CommitDraft(ctx context.Context, req CommitDraftRequest) (Commi
 	if cur, gerr := e.store.GetConnectionDraft(ctx, d.ID); gerr == nil {
 		_, _ = e.store.ExtendConnectionDraft(ctx, cur, ticket.Approval.ExpiresAt+approvalDraftMargin.Milliseconds())
 	}
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	card := e.BuildApprovalCard(ctx, ticket.Approval)
 	return CommitDraftResult{
 		Status:              "pending_approval",
@@ -739,7 +738,7 @@ func (e *Engine) commitDraftDirect(ctx context.Context, d store.ConnectionDraft,
 		Enabled:      true,
 		MetadataJSON: json.RawMessage(`{}`),
 	}
-	if err := e.store.CreateConnection(ctx, &conn); err != nil {
+	if err := e.store.CreateConnection(ctx, &conn); writeFailure(err) != nil {
 		return ConnectionSummary{}, 0, err
 	}
 
@@ -757,7 +756,7 @@ func (e *Engine) commitDraftDirect(ctx context.Context, d store.ConnectionDraft,
 		learnConnectionSecret(conn.Name, conn.Type, conn.ConfigJSON, pt)
 		_, putErr := e.store.PutSecret(ctx, conn.ID, m.Field, pt, meta.Source, meta.MetadataJSON)
 		vault.ZeroBytes(pt)
-		if putErr != nil {
+		if writeFailure(putErr) != nil {
 			return ConnectionSummary{}, 0, putErr
 		}
 		secretFields = append(secretFields, m.Field)
@@ -788,7 +787,6 @@ func (e *Engine) commitDraftDirect(ctx context.Context, d store.ConnectionDraft,
 		ConnectionName: conn.Name,
 	}
 	_ = e.store.AppendSetupChange(ctx, scRow)
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	e.recordSetupDetail(ctx, scRow.ID, map[string]any{
 		"action":       what,
 		"connection":   conn.Name,
@@ -937,7 +935,7 @@ func (e *Engine) stageDirectSubmission(ctx context.Context, sub DirectConnection
 		UpdatedAt:        now.UnixMilli(),
 		ExpiresAt:        now.Add(directSubmissionTTL).UnixMilli(),
 	}
-	if err := e.store.CreateConnectionDraft(ctx, &d); err != nil {
+	if err := e.store.CreateConnectionDraft(ctx, &d); writeFailure(err) != nil {
 		return store.ConnectionDraft{}, err
 	}
 
@@ -950,7 +948,7 @@ func (e *Engine) stageDirectSubmission(ctx context.Context, sub DirectConnection
 				_ = e.store.DeleteConnectionDraft(ctx, d.ID)
 				return store.ConnectionDraft{}, fmt.Errorf("%w: missing decrypted secret for %s", ErrInvalidInput, ptr)
 			}
-			if _, err := e.store.PutDraftSecret(ctx, d.ID, ptr, pt, "widget-webcrypto", nil); err != nil {
+			if _, err := e.store.PutDraftSecret(ctx, d.ID, ptr, pt, "widget-webcrypto", nil); writeFailure(err) != nil {
 				_ = e.store.DeleteConnectionDraft(ctx, d.ID)
 				return store.ConnectionDraft{}, err
 			}
@@ -958,7 +956,7 @@ func (e *Engine) stageDirectSubmission(ctx context.Context, sub DirectConnection
 			pt := []byte(sec.Value)
 			_, err := e.store.PutDraftSecret(ctx, d.ID, ptr, pt, "loopback", nil)
 			vault.ZeroBytes(pt)
-			if err != nil {
+			if writeFailure(err) != nil {
 				_ = e.store.DeleteConnectionDraft(ctx, d.ID)
 				return store.ConnectionDraft{}, err
 			}
@@ -1046,7 +1044,7 @@ func (e *Engine) registerConnectionToolPairs(ctx context.Context, conn store.Con
 				DefinitionHash:         snap.DefinitionHash,
 				ReviewedDefinitionJSON: revJSON,
 			}
-			if err := e.store.UpsertToolPair(ctx, &tp); err == nil {
+			if err := e.store.UpsertToolPair(ctx, &tp); writeFailure(err) == nil {
 				count++
 			}
 		}
@@ -1071,7 +1069,7 @@ func (e *Engine) registerConnectionToolPairs(ctx context.Context, conn store.Con
 			LimitsJSON:     json.RawMessage(`{}`),
 			DefinitionHash: hash,
 		}
-		if err := e.store.UpsertToolPair(ctx, &tp); err == nil {
+		if err := e.store.UpsertToolPair(ctx, &tp); writeFailure(err) == nil {
 			count++
 		}
 	}

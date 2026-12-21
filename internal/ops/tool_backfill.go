@@ -78,7 +78,7 @@ func (e *Engine) testSavedMCP(ctx context.Context, cl *extmcp.Client, id string,
 		if !ok {
 			continue
 		}
-		if updated, err := e.store.BackfillReviewedDefinition(ctx, pair, conn, reviewed); err == nil && updated {
+		if updated, err := e.store.BackfillReviewedDefinition(ctx, pair, conn, reviewed); writeFailure(err) == nil && updated {
 			changed = true
 		}
 	}

@@ -265,7 +265,6 @@ func (e *Engine) recordSSHHostKeyTrustAudit(
 		DetailsJSON:    json.RawMessage(detBytes),
 	}
 	_ = e.store.AppendSetupChange(ctx, scRow)
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 	e.recordSetupDetail(ctx, scRow.ID, details, "")
 }
 

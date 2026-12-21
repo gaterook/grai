@@ -16,30 +16,31 @@ import (
 
 // StatusReport summarizes local GRAI daemon, vault, runtime, connections, and update state.
 type StatusReport struct {
-	Running             bool                 `json:"running"`
-	PID                 int                  `json:"pid"`
-	Version             string               `json:"version"`
-	ProtocolVersion     int                  `json:"protocolVersion"`
-	HomeDir             string               `json:"homeDir"`
-	SocketPath          string               `json:"socketPath"`
-	VaultStatus         string               `json:"vaultStatus"`
-	VaultProtection     string               `json:"vaultProtection"`
-	VaultFallbackReason string               `json:"vaultFallbackReason,omitempty"`
-	VaultID             string               `json:"vaultId"`
-	VaultGeneration     int64                `json:"vaultGeneration"`
-	JavaPath            string               `json:"javaPath,omitempty"`
-	JavaMajor           int                  `json:"javaMajor,omitempty"`
-	PluginHostJar       string               `json:"pluginHostJar,omitempty"`
-	ModulesDiscovered   int                  `json:"modulesDiscovered"`
-	ModuleTypesLoaded   int                  `json:"moduleTypesLoaded"`
-	RunningGoWorkers    []string             `json:"runningGoWorkers"`
-	RunningJVMHosts     []string             `json:"runningJvmHosts"`
-	JVMHostStatus       string               `json:"jvmHostStatus"`
-	ConnectionCount     int                  `json:"connectionCount"`
-	PendingApprovals    int                  `json:"pendingApprovals"`
-	ActiveClients       int                  `json:"activeClients"`
-	Update              *updater.CheckResult `json:"update,omitempty"`
-	QuickActions        []QuickAction        `json:"quickActions,omitempty"`
+	Integrity           store.IntegrityStatus `json:"integrity"`
+	Running             bool                  `json:"running"`
+	PID                 int                   `json:"pid"`
+	Version             string                `json:"version"`
+	ProtocolVersion     int                   `json:"protocolVersion"`
+	HomeDir             string                `json:"homeDir"`
+	SocketPath          string                `json:"socketPath"`
+	VaultStatus         string                `json:"vaultStatus"`
+	VaultProtection     string                `json:"vaultProtection"`
+	VaultFallbackReason string                `json:"vaultFallbackReason,omitempty"`
+	VaultID             string                `json:"vaultId"`
+	VaultGeneration     int64                 `json:"vaultGeneration"`
+	JavaPath            string                `json:"javaPath,omitempty"`
+	JavaMajor           int                   `json:"javaMajor,omitempty"`
+	PluginHostJar       string                `json:"pluginHostJar,omitempty"`
+	ModulesDiscovered   int                   `json:"modulesDiscovered"`
+	ModuleTypesLoaded   int                   `json:"moduleTypesLoaded"`
+	RunningGoWorkers    []string              `json:"runningGoWorkers"`
+	RunningJVMHosts     []string              `json:"runningJvmHosts"`
+	JVMHostStatus       string                `json:"jvmHostStatus"`
+	ConnectionCount     int                   `json:"connectionCount"`
+	PendingApprovals    int                   `json:"pendingApprovals"`
+	ActiveClients       int                   `json:"activeClients"`
+	Update              *updater.CheckResult  `json:"update,omitempty"`
+	QuickActions        []QuickAction         `json:"quickActions,omitempty"`
 }
 
 // DoctorCheck is one diagnostic check item in DoctorReport.

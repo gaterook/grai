@@ -440,7 +440,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 
 	switch name {
 	case "grai_status":
-		st, err := s.engine.Status(ctx)
+		st, err := s.engine.ModelStatus(ctx)
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
