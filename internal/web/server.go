@@ -587,6 +587,7 @@ func (s *Server) routes() http.Handler {
 
 	mux.HandleFunc("GET /api/clients", s.apiGuard(s.apiListClients))
 	mux.HandleFunc("POST /api/clients/{id}/revoke", s.apiGuard(s.apiRevokeClient))
+	mux.HandleFunc("POST /api/clients/{id}/restore", s.apiGuard(s.apiRestoreClient))
 
 	mux.HandleFunc("POST /api/drafts/test", s.apiGuard(s.apiTestDirectConnection))
 	mux.HandleFunc("POST /api/drafts/save", s.apiGuard(s.apiSaveDirectConnection))
@@ -1462,6 +1463,22 @@ func (s *Server) apiListClients(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) apiRestoreClient(w http.ResponseWriter, r *http.Request) {
+	err := s.engine.RestoreClientGrant(r.Context(), r.PathValue("id"))
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	case errors.Is(err, store.ErrRecordNotSaved):
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "warning": err.Error()})
+	case errors.Is(err, store.ErrNotFound):
+		writeJSONError(w, http.StatusNotFound, "Client grant not found.")
+	case errors.Is(err, store.ErrConflict), errors.Is(err, store.ErrRowChanged):
+		writeJSONError(w, http.StatusConflict, "The grant changed. Refresh the console and review it again.")
+	default:
+		writeJSONError(w, http.StatusInternalServerError, "Could not restore the client grant.")
+	}
 }
 
 func (s *Server) apiRevokeClient(w http.ResponseWriter, r *http.Request) {

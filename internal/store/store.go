@@ -1711,7 +1711,18 @@ func (s *Store) RestoreClientGrant(ctx context.Context, id string) error {
 		}
 		next := cur
 		next.Status, next.RevokedAt = "active", nil
-		return s.writeClientGrantTx(ctx, tx, st, cur, next)
+		if err := s.writeClientGrantTx(ctx, tx, st, cur, next); err != nil {
+			return err
+		}
+		// Restoring access and recording who restored it must commit together.
+		return s.AppendSetupChangeTx(ctx, tx, &audit.SetupChangeRow{
+			What:       "restore-client-grant",
+			Subject:    cur.ClientName + " (" + cur.ID + ")",
+			ChangeFrom: "revoked",
+			ChangeTo:   "active",
+			Reason:     "restored via loopback console",
+			ByActor:    "loopback-user",
+		})
 	})
 }
 

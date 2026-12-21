@@ -620,6 +620,27 @@ func TestRestoreClientGrant(t *testing.T) {
 	}
 }
 
+func TestRestoreRollsBackIfAuditFails(t *testing.T) {
+	ctx := t.Context()
+	st, _ := openTestStore(t)
+	g := ClientGrant{ID: "cg_1", ClientName: "cursor", EndpointID: DefaultEndpointID}
+	if err := st.CreateClientGrant(ctx, &g); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RevokeClientGrant(ctx, g.ID); err != nil {
+		t.Fatal(err)
+	}
+	rawExec(t, st, `CREATE TRIGGER fail_restore BEFORE INSERT ON audit_setup_changes
+		BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END`)
+	if err := st.RestoreClientGrant(ctx, g.ID); err == nil || !strings.Contains(err.Error(), "audit unavailable") {
+		t.Fatalf("expected an audit failure, got %v", err)
+	}
+	got, err := st.GetClientGrant(ctx, g.ID)
+	if err != nil || got.Status != "revoked" || !VerifyClientGrant(st.Vault(), got) {
+		t.Fatalf("restore did not roll back: %+v, %v", got, err)
+	}
+}
+
 // G-10 with V-04.4: a draft changed outside GRAI, or an older copy of it, is
 // never used, nor are its secrets.
 func TestChangedDraftsAreNotUsed(t *testing.T) {

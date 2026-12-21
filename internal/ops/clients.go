@@ -275,6 +275,12 @@ func (e *Engine) RevokeOwnClientGrant(ctx context.Context, clientName, endpointS
 	return n, nil
 }
 
+// RestoreClientGrant restores one verified grant by ID from the signed-in console.
+// The store records the person's action in the same transaction.
+func (e *Engine) RestoreClientGrant(ctx context.Context, id string) error {
+	return e.store.RestoreClientGrant(ctx, id)
+}
+
 // revokeClientGrant revokes one grant and audits it.
 func (e *Engine) revokeClientGrant(ctx context.Context, grant store.ClientGrant, actor, reason string) error {
 	if err := e.store.RevokeClientGrant(ctx, grant.ID); err != nil {
