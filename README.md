@@ -226,11 +226,13 @@ Prefetching from the checkout populates the local cache for an unpublished build
 
 To exercise first launch without touching the current account or opening Claude Desktop, run `go test -count=1 -run '^TestMCPBInstallCLI$' -v ./internal/e2e` on macOS or Linux. The test uses isolated homes and a loopback mirror.
 
-### Publish a signed release
+### Publish a signed and notarized release
 
 GitHub Actions builds and tests all six targets on pushes to `main`, pull requests and manual runs. The signed release uses a separate local build so the Developer ID private key stays on the Mac.
 
-Use a clean checkout on Apple silicon with Rosetta, a Developer ID Application identity, Go, JDK 25, Maven 3.9+, Node, Python 3.10+, CMake, Xcode command line tools, Docker and the Parallels CLI. If more than one signing identity is available, set `GRAI_CODESIGN_IDENTITY` to its certificate hash. Set the version in the repository and commit the notes under `docs/releases/vX.Y.Z.md`.
+Use a clean checkout on Apple silicon with Rosetta, a Developer ID Application identity, Go, JDK 25, Maven 3.9+, Node, Python 3.10+, CMake, full Xcode with `notarytool`, Docker and the Parallels CLI. If more than one signing identity is available, set `GRAI_CODESIGN_IDENTITY` to its certificate hash. Set the version in the repository and commit the notes under `docs/releases/vX.Y.Z.md`.
+
+Save Apple credentials once with `xcrun notarytool store-credentials gaterook-notary`. For a different saved profile, set `GRAI_NOTARY_PROFILE`. For a separate Keychain, set `GRAI_NOTARY_KEYCHAIN` or run `git config --local grai.notaryKeychain /path/to/keychain-db` on the signing Mac. Keep credentials and submission logs private.
 
 ```bash
 bash scripts/release.sh build 0.7.1
@@ -240,7 +242,9 @@ bash scripts/release.sh publish 0.7.1
 
 The build writes to `dist/releases/<version>-<commit>/` and refuses to overwrite a previous build. The tests use Windows 11 ARM and Ubuntu 26.04 ARM64 with Parallels Tools and the shared Mac home directory. Override their names with `GRAI_WINDOWS_VM` and `GRAI_LINUX_VM`, and the Linux account with `GRAI_LINUX_USER` (default `parallels`). Linux x64 runs in Docker. Windows x64 runs under emulation.
 
-Only `publish` writes to GitHub. It requires an authenticated `gh` CLI, checks the tested files again, pushes `main` and the version tag, uploads a draft, then verifies every remote digest before making it public. Retry the same command to resume a partial draft with the same notes and files. Existing tags and uploaded files are never overwritten. A third argument can specify the notes file.
+Every release requires Apple notarization. `publish` submits the tested macOS code automatically and checks both Apple logs before pushing a tag. Run `bash scripts/release.sh notarize 0.7.1` after `test` to perform this step separately. A retry resumes the existing submissions for identical archives. See [macOS release requirements](docs/release-verification.md#macos-release-requirements).
+
+Only `publish` writes to GitHub. It requires an authenticated `gh` CLI, pushes `main` and the version tag, uploads a draft, then verifies every remote digest before making it public. Retry the same command to resume a partial draft with the same notes and files. Existing tags and uploaded files are never overwritten. A third argument can specify the notes file.
 
 ### Check the connector release
 

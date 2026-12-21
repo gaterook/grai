@@ -4,6 +4,20 @@ The installers check the CLI archive against `checksums.txt`. The updater select
 
 **This source tree ships with an [empty release key list](../internal/updater/keys.go).** Checksums from the same source as the archive can detect corruption. A compromised source could change both files together. Only use release sources you trust. A build with extra update keys reports `extraUpdateKeys` in `grai version --json`.
 
+## macOS release requirements
+
+For every release, sign the CLI, each Go worker and the native DuckDB library on both Apple silicon and Intel with Developer ID Application, Hardened Runtime and a secure timestamp. The CLI inside the Claude Desktop extension must match the executable in the CLI archive byte for byte. GitHub Actions build artifacts are for testing. Distribute the signed files from GitHub Releases.
+
+After the local tests pass, `scripts/release.sh publish` sends Apple two ZIPs containing the exact signed code extracted from the tested assets. Each submission must have status `Accepted`, the expected archive SHA-256 and a ticket covering each code directory hash (CDHash). A failure blocks publication. The publisher checks the logs directly with Apple again before uploading to GitHub. Keep the private `notary/` directory next to `assets/` to resume after a timeout. Any change to the signed code requires a new submission.
+
+Apple issues [online tickets for standalone binaries](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow). These files cannot carry stapled tickets. Keep network access available on first verification. On a Mac, check the installed CLI or substitute a path to an extracted executable.
+
+```bash
+codesign --verify --strict --check-notarization -R=notarized "$(command -v grai)"
+```
+
+The [published release check](../.github/workflows/notarization.yml) runs on a fresh Mac after publication and can be started manually with a release tag. It downloads the release, verifies the checksums and checks the Developer ID team and notarization of every macOS binary without executing them. Apple notarization covers signed code. The update-key and checksum checks below cover the distribution archives.
+
 ## Choosing a source
 
 - For a mirror, use an HTTPS release directory in `GRAI_BASE_URL` and an HTTPS Java mirror in `GRAI_JAVA_BASE_URL`. For a GitHub repository, use `GRAI_REPO=OWNER/NAME`. For a custom update feed, pass an HTTPS manifest or GitHub Releases API URL to `grai update --url`.
