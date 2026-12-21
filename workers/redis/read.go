@@ -229,6 +229,10 @@ func (r request) cursor(ch channel, s worker.Session, typ string, next string) (
 
 func (r request) get(ch channel, s worker.Session, cell int, budget int64) (obj, error) {
 	start := time.Now()
+	return r.getWithElapsed(ch, s, cell, budget, func() int64 { return time.Since(start).Milliseconds() })
+}
+
+func (r request) getWithElapsed(ch channel, s worker.Session, cell int, budget int64, elapsed func() int64) (obj, error) {
 	k := r.key
 	v, e := ch.do("TYPE", k)
 	if e != nil {
@@ -247,7 +251,7 @@ func (r request) get(ch channel, s worker.Session, cell int, budget int64) (obj,
 		o["database"] = r.Connection.Database
 	}
 	if typ == "none" {
-		o["elapsedMs"] = time.Since(start).Milliseconds()
+		o["elapsedMs"] = elapsed()
 		return o, nil
 	}
 	ttl, e := ch.do("PTTL", k)
@@ -276,6 +280,7 @@ func (r request) get(ch channel, s worker.Session, cell int, budget int64) (obj,
 	// A cursor sealed early, while the page was read, and the position it
 	// reads on from.
 	early, earlyAt := "", ""
+	measuredMs := int64(-1)
 	cut, numbered := false, false
 	notes := []string{}
 	count := 0
@@ -436,6 +441,12 @@ func (r request) get(ch channel, s worker.Session, cell int, budget int64) (obj,
 			next = strconv.Itoa(offset + count)
 		}
 	case "stream":
+		// Return the time used to size the selected page. Sampling it again
+		// after the fit check can add a digit and push the page over budget.
+		measureElapsed := func() int64 {
+			measuredMs = elapsed()
+			return measuredMs
+		}
 		end := "+"
 		if pos != "" {
 			if !streamID.MatchString(pos) {
@@ -562,7 +573,7 @@ func (r request) get(ch channel, s worker.Session, cell int, budget int64) (obj,
 				// The cursor is sealed only for a page that carries it.
 				whole := !stopped
 				if whole && !ends {
-					whole = room.whole(nil, cut, carried, time.Since(start).Milliseconds())
+					whole = room.whole(nil, cut, carried, measureElapsed())
 				}
 				var c any
 				if len(rows) > 1 && (ends || !whole) {
@@ -572,7 +583,7 @@ func (r request) get(ch channel, s worker.Session, cell int, budget int64) (obj,
 					c, earlyAt = early, text(entry[0])
 				}
 				if whole && ends {
-					whole = room.whole(c, true, carried, time.Since(start).Milliseconds())
+					whole = room.whole(c, true, carried, measureElapsed())
 				}
 				if !whole {
 					kept = room.cut(m, c, firstTotal)
@@ -620,7 +631,7 @@ func (r request) get(ch channel, s worker.Session, cell int, budget int64) (obj,
 				earlyAt = pos
 				measured = instead(measured, nil, early)
 			}
-			measured = instead(measured, int64(0), time.Since(start).Milliseconds())
+			measured = instead(measured, int64(0), measureElapsed())
 			dropped = measured.bytes > budget || measured.framed() > frameRoom
 		}
 		if dropped {
@@ -638,7 +649,7 @@ func (r request) get(ch channel, s worker.Session, cell int, budget int64) (obj,
 			if numbered {
 				carried = append(carried, numberedNote)
 			}
-			if firstTotal > 0 && !room.whole(early, true, carried, time.Since(start).Milliseconds()) {
+			if firstTotal > 0 && !room.whole(early, true, carried, measureElapsed()) {
 				firstKept = room.cut(firstFields, early, firstTotal)
 				numbered = room.numbered >= 0 && room.numbered < firstKept
 				cut, wide = true, true
@@ -694,7 +705,10 @@ func (r request) get(ch channel, s worker.Session, cell int, budget int64) (obj,
 	if len(notes) > 0 {
 		o["notes"] = notes
 	}
-	o["elapsedMs"] = time.Since(start).Milliseconds()
+	if measuredMs < 0 {
+		measuredMs = elapsed()
+	}
+	o["elapsedMs"] = measuredMs
 	return o, nil
 }
 
