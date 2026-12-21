@@ -369,7 +369,23 @@ function Install-GraiJava([string]$RuntimeDir, [string]$Arch, [string]$TmpDir) {
             [IO.Directory]::Move($dest, $backup)
         }
         try {
-            [IO.Directory]::Move($source, $dest)
+            # Windows can keep the probed JVM mapped briefly after java -version exits.
+            # Retry access denied and sharing violations only for our original stage.
+            $created = [IO.Directory]::GetCreationTimeUtc($source)
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            while ($true) {
+                try {
+                    [IO.Directory]::Move($source, $dest)
+                    break
+                } catch {
+                    $hr = $_.Exception.GetBaseException().HResult
+                    if ($hr -notin 0x80070005, 0x80070020 -or $timer.ElapsedMilliseconds -ge 2000) { throw }
+                    Start-Sleep -Milliseconds 50
+                    if ((Test-Path -LiteralPath $dest) -or (Test-ReparsePoint $stage) -or
+                        -not (Test-GraiInstalledJava $source) -or
+                        [IO.Directory]::GetCreationTimeUtc($source) -ne $created) { throw }
+                }
+            }
         } catch {
             if (Test-Path -LiteralPath $backup) { [IO.Directory]::Move($backup, $dest) }
             throw
