@@ -23,4 +23,4 @@ cmake -S "$work/src" -B "$work/build" -DCMAKE_BUILD_TYPE=Release \
 cmake --build "$work/build" --target duckdb_java --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
 lipo -verify_arch x86_64 "$work/build/$lib"
 strip -x "$work/build/$lib"
-"${JAVA_HOME:+$JAVA_HOME/bin/}jar" uf dist/runtime/modules/duckdb-*.jar -C "$work/build" "$lib"
+"${JAVA_HOME:+$JAVA_HOME/bin/}jar" uf "${1:-dist/runtime}"/modules/duckdb-*.jar -C "$work/build" "$lib"
