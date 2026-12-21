@@ -48,7 +48,7 @@ jobs:
         run: go test -count=1 -run '^TestCLI(Install|Artifacts)$' ./scripts
       # The Linux amd64 job runs this in check-go-connectors.sh.
       - name: Exercise the packaged DuckDB JDBC connector
-        if: (matrix.os == 'linux' && matrix.arch == 'arm64') || (matrix.os == 'darwin' && matrix.arch == 'arm64') || (matrix.os == 'windows' && matrix.arch == 'amd64')
+        if: (matrix.os == 'linux' && matrix.arch == 'arm64') || matrix.os == 'darwin' || (matrix.os == 'windows' && matrix.arch == 'amd64')
         shell: bash
         env:
           CGO_ENABLED: "0"
@@ -57,6 +57,9 @@ jobs:
         run: go test -count=1 -overlay dist/packages/overlay.json -run '^TestPackagedConnectorsJDBC$/^duckdb$' ./internal/ops
       - name: Check user PATH setup, installer and uninstall on Windows
         if: matrix.os == 'windows' && matrix.arch == 'amd64'
+        # powershell.exe must resolve Windows PowerShell's own modules.
+        # Bash also stops on failure of either go test invocation.
+        shell: bash
         env:
           GRAI_TEST_DOWNLOAD_JAVA: "1"
         run: |

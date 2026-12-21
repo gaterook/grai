@@ -69,6 +69,9 @@ else
     for module in duckdb h2 msaccess; do
       cp "$ROOT/jvm/modules/$module/target/$module-"*.jar "$DIST/runtime/modules/"
     done
+    if [[ "$OS-$ARCH" == darwin-amd64 ]]; then
+      bash "$ROOT/scripts/duckdb-intel.sh"
+    fi
   fi
 
   echo "==> Preparing the CLI connector index for $OS/$ARCH..."
