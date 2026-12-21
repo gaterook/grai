@@ -2181,7 +2181,13 @@ export function mountConnectionEdit(win, options = {}) {
     byId('edit-header-meta').hidden = true;
     try {
       const data = await transport.requestHttp('GET', `/api/connections/${encodeURIComponent(requestedId)}`);
-      if (!destroyed && !detail) applyInitialData(data);
+      if (destroyed || detail) return;
+      applyInitialData(data);
+      // A CLI request opens the dialog for this connection only. The
+      // separate confirm button is the only action that sends DELETE.
+      if (detail?.id === requestedId && new URLSearchParams(win.location?.search).get('delete') === '1') {
+        openDeleteDialog();
+      }
     } catch (err) {
       if (destroyed || detail) return;
       if (err?.status === 404) {

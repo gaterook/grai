@@ -302,6 +302,8 @@ const (
 	ScreenConsole    = "console"
 	ScreenConnect    = "connect"
 	ScreenConnection = "connection"
+	// ScreenDeleteConnection opens a confirmation. Only the signed-in page can delete.
+	ScreenDeleteConnection = "delete-connection"
 )
 
 const (
@@ -468,7 +470,7 @@ func normalizeOpen(screen, id, connType string) (string, string, string) {
 // openKey names a page for deduplication; it ignores the arguments a page does not use.
 func openKey(screen, id, connType string) string {
 	switch screen {
-	case ScreenApproval, ScreenConnection:
+	case ScreenApproval, ScreenConnection, ScreenDeleteConnection:
 		return screen + "\x00" + id
 	case ScreenConnect:
 		return screen + "\x00" + strings.ToLower(connType)
@@ -511,7 +513,7 @@ func (s *Server) ScreenPath(ctx context.Context, screen, id, connType string) (s
 			return "", err
 		}
 		return "/connect?type=" + url.QueryEscape(connType), nil
-	case ScreenConnection:
+	case ScreenConnection, ScreenDeleteConnection:
 		if id == "" {
 			return "", fmt.Errorf("%w: a connection name or ID is required", ops.ErrInvalidInput)
 		}
@@ -519,7 +521,11 @@ func (s *Server) ScreenPath(ctx context.Context, screen, id, connType string) (s
 		if err != nil {
 			return "", err
 		}
-		return "/connections/" + url.PathEscape(detail.ID), nil
+		path := "/connections/" + url.PathEscape(detail.ID)
+		if screen == ScreenDeleteConnection {
+			path += "?delete=1"
+		}
+		return path, nil
 	default:
 		return "", fmt.Errorf("%w: unknown GRAI page %q (use approval, approvals, console, connect or connection)", ops.ErrInvalidInput, screen)
 	}

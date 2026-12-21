@@ -1404,6 +1404,9 @@ func (s *Session) decoratePendingCommit(ctx context.Context, res *ops.CommitDraf
 // The result says only whether it opened: the page address carries the person's
 // session and never goes back over MCP.
 func (s *Session) openInGRAI(ctx context.Context, screen, id, connType string) any {
+	if strings.ToLower(strings.TrimSpace(screen)) == web.ScreenDeleteConnection {
+		return toolErrorResult("The person manages deletions in GRAI's console.")
+	}
 	// A session opens only its own client's requests for the person.
 	if strings.EqualFold(strings.TrimSpace(screen), web.ScreenApproval) && strings.TrimSpace(id) != "" {
 		if _, err := s.engine.GetApprovalForClient(ctx, id, s.clientName); err != nil {

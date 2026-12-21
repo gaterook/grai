@@ -610,6 +610,16 @@ func TestConnectionEditAndHelperEndpoints(t *testing.T) {
 	}
 	connID := committed.Connection.ID
 
+	for screen, suffix := range map[string]string{ScreenConnection: "", ScreenDeleteConnection: "?delete=1"} {
+		path, err := srv.ScreenPath(ctx, screen, d.Name, "")
+		if err != nil || path != "/connections/"+connID+suffix {
+			t.Fatalf("target for %s: %q, %v", screen, path, err)
+		}
+	}
+	if openKey(ScreenDeleteConnection, "a", "") == openKey(ScreenDeleteConnection, "b", "") {
+		t.Fatal("different deletion requests must not share a deduplication key")
+	}
+
 	// 2. Unauthenticated GET /connections/{id} and POST /api/connections/suggest return 401.
 	if resp, err := http.Get(baseURL + "/connections/" + connID); err != nil {
 		t.Fatal(err)

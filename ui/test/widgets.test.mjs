@@ -2673,6 +2673,21 @@ test('connection-edit renders GateRook sections, in-place secret replace, Test +
     throw new Error(`unexpected fetch ${init.method} ${url}`);
   };
 
+  // A CLI link asks for confirmation once. Cancelling must not send a deletion.
+  const fromCLI = createWindow(connEditHtml, {
+    mode: 'loopback', bootstrap: { mode: 'loopback', connectionId: 'cn_orders_1' }, fetchImpl,
+  });
+  fromCLI.win.location = { search: '?delete=1' };
+  const cliPage = mountConnectionEdit(fromCLI.win);
+  await settle();
+  assert.equal(fromCLI.el('dlg-delete-connection').getAttribute('open'), '');
+  assert.ok(fromCLI.el('dlg-del-title').textContent.includes(initialDetail.name));
+  fromCLI.el('dlg-del-cancel').click();
+  assert.equal(fromCLI.el('dlg-delete-connection').getAttribute('open'), null);
+  assert.deepEqual(calls.map(c => c.method), ['GET']);
+  cliPage.destroy();
+  calls.length = 0;
+
   // GRAI's page is a shell that names its connection: the script loads it through the API.
   const h = createWindow(connEditHtml, {
     mode: 'loopback',
