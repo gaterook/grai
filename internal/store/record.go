@@ -33,6 +33,16 @@ func (e *RecordNotSavedError) Unwrap() error { return e.Err }
 // Is makes errors.Is(err, ErrRecordNotSaved) true.
 func (e *RecordNotSavedError) Is(target error) bool { return target == ErrRecordNotSaved }
 
+// startupWrite keeps GRAI starting when a startup write is committed but the
+// outside record couldn't be written: the status shows the failure and the
+// recorder tries again.
+func startupWrite(err error) error {
+	if errors.Is(err, ErrRecordNotSaved) {
+		return nil
+	}
+	return err
+}
+
 // RecordStatus describes the outside record for status and doctor.
 type RecordStatus struct {
 	Name      string `json:"name"`
@@ -46,9 +56,11 @@ type RecordStatus struct {
 
 // recorder copies GRAI's integrity head to the outside record: at most once a
 // second in the background, at once for security-relevant writes, and a last
-// time when the store closes.
+// time when the store closes. Before a record whose registry changed it writes
+// the recorded registry (regs), which the record's rows digest authenticates.
 type recorder struct {
 	rs     vault.RecordStore
+	regs   vault.RecordStore
 	minGap time.Duration
 	maxGap time.Duration
 	// onWritten runs, outside the recorder's lock, after a background write
@@ -58,6 +70,10 @@ type recorder struct {
 	mu         sync.Mutex
 	pending    []byte
 	pendingSeq int64
+	// reg is the recorded registry of the newest offered head; regWritten is
+	// the SHA-256 of the last one written.
+	reg        []byte
+	regWritten string
 	written    []byte // the bytes this process wrote last (or found at startup)
 	writtenSeq int64
 	writtenAt  time.Time
@@ -74,9 +90,10 @@ type recorder struct {
 	stopOnce  sync.Once
 }
 
-func newRecorder(rs vault.RecordStore, minGap time.Duration) *recorder {
+func newRecorder(rs, regs vault.RecordStore, minGap time.Duration) *recorder {
 	return &recorder{
 		rs:     rs,
+		regs:   regs,
 		minGap: minGap,
 		maxGap: 60 * time.Second,
 		wake:   make(chan struct{}, 1),
@@ -140,11 +157,15 @@ func (r *recorder) nextWrite() (time.Duration, bool) {
 	return d, true
 }
 
-// offer hands the recorder a newer head to write in the background.
-func (r *recorder) offer(b []byte, seq int64) {
+// offer hands the recorder a newer head to write in the background, with its
+// recorded registry when the registry changed (nil: unchanged).
+func (r *recorder) offer(b []byte, seq int64, reg []byte) {
 	r.mu.Lock()
 	if seq > r.pendingSeq {
 		r.pending, r.pendingSeq = b, seq
+		if reg != nil {
+			r.reg = reg
+		}
 	}
 	r.mu.Unlock()
 	select {
@@ -165,11 +186,14 @@ func (r *recorder) writePending() bool {
 
 // writeNow writes b (or a newer offered head) before returning: for
 // security-relevant writes and at startup. A paused recorder writes nothing.
-func (r *recorder) writeNow(b []byte, seq int64) error {
+func (r *recorder) writeNow(b []byte, seq int64, reg []byte) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if seq > r.pendingSeq {
 		r.pending, r.pendingSeq = b, seq
+		if reg != nil {
+			r.reg = reg
+		}
 	}
 	if r.paused || r.pendingSeq <= r.writtenSeq {
 		return nil
@@ -177,9 +201,21 @@ func (r *recorder) writeNow(b []byte, seq int64) error {
 	return r.storeLocked()
 }
 
+// setRegistry sets the recorded registry of the current head at startup; the
+// next record write writes it first.
+func (r *recorder) setRegistry(reg []byte) {
+	r.mu.Lock()
+	r.reg = reg
+	r.mu.Unlock()
+}
+
 func (r *recorder) storeLocked() error {
 	b, seq := r.pending, r.pendingSeq
-	if err := r.rs.Store(b); err != nil {
+	err := r.storeRegistryLocked()
+	if err == nil {
+		err = r.rs.Store(b)
+	}
+	if err != nil {
 		r.failures++
 		r.lastErr = err.Error()
 		base := r.minGap
@@ -196,6 +232,23 @@ func (r *recorder) storeLocked() error {
 	r.written, r.writtenSeq, r.writtenAt = b, seq, time.Now()
 	r.confirmed = &recordPointer{Seq: seq, SHA: recordSHA(b)}
 	r.failures, r.lastErr, r.nextTry = 0, "", time.Time{}
+	return nil
+}
+
+// storeRegistryLocked writes the recorded registry when it changed since the
+// last write, so that a record never names a registry that isn't there.
+func (r *recorder) storeRegistryLocked() error {
+	if r.regs == nil || r.reg == nil {
+		return nil
+	}
+	sum := recordSHA(r.reg)
+	if sum == r.regWritten {
+		return nil
+	}
+	if err := r.regs.Store(r.reg); err != nil {
+		return fmt.Errorf("recorded registry: %w", err)
+	}
+	r.regWritten = sum
 	return nil
 }
 

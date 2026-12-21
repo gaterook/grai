@@ -1017,7 +1017,7 @@ func (p *overlaySecretProvider) GetLogin(ctx context.Context, connID, field stri
 	if uOv, ok := p.overrides["/credentials/user"]; ok {
 		user = string(uOv)
 	} else if p.base != nil && !p.denyBaseReads {
-		if uBytes, _, uerr := p.base.store.GetSecret(ctx, p.base.connID, "/credentials/user"); uerr == nil {
+		if uBytes, _, uerr := secretOfConnection(ctx, p.base.store, p.base.connID, "/credentials/user"); uerr == nil {
 			user = string(uBytes)
 			vault.ZeroBytes(uBytes)
 		} else {

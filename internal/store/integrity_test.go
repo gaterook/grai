@@ -22,6 +22,7 @@ func memHome(t *testing.T) (*testHome, *memRecords) {
 	h := newTestHome(t)
 	m := newMemRecords()
 	h.records = m
+	h.registry = &memRecords{whereText: "the test registry"}
 	return h, m
 }
 
@@ -477,32 +478,61 @@ func TestDBHeadTamperFoundByTheNextWrite(t *testing.T) {
 	}
 }
 
-func TestRollbackAcrossRestartHolds(t *testing.T) {
-	h, _ := memHome(t)
-	st := h.open(t)
-	appendCall(t, st, "c1")
-	copyPath := snapshotDB(t, st)
-	appendSetup(t, st, "tool-mode")
-	appendCall(t, st, "c2")
-	if err := st.Close(); err != nil {
-		t.Fatal(err)
+func TestRollbackAcrossRestart(t *testing.T) {
+	// restored: grai.db is put back from a copy taken before two audit rows.
+	restored := func(t *testing.T) (*testHome, int64) {
+		h, rec := memHome(t)
+		st := h.open(t)
+		appendCall(t, st, "c1")
+		copyPath := snapshotDB(t, st)
+		appendSetup(t, st, "tool-mode")
+		appendCall(t, st, "c2")
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+		h.restoreDB(t, copyPath)
+		return h, mustDecode(t, h.vault, rec.get()).Seq
 	}
-	h.restoreDB(t, copyPath)
-	st = h.open(t)
-	if holdKind(st) != HoldRollback || !strings.Contains(headOf(st).Hold.Text, "older than GRAI's last record") {
-		t.Fatalf("hold: %+v", headOf(st).Hold)
-	}
-	if st.IntegrityStatus().OK {
-		t.Fatal("status OK under a hold")
-	}
-	// The hold stays across restarts.
-	if err := st.Close(); err != nil {
-		t.Fatal(err)
-	}
-	st = h.open(t)
-	if holdKind(st) != HoldRollback {
-		t.Fatalf("hold lost: %+v", headOf(st).Hold)
-	}
+	t.Run("without the recorded registry GRAI holds", func(t *testing.T) {
+		h, _ := restored(t)
+		h.regs().set(nil)
+		st := h.open(t)
+		if holdKind(st) != HoldRollback || !strings.Contains(headOf(st).Hold.Text, "older than GRAI's last record") {
+			t.Fatalf("hold: %+v", headOf(st).Hold)
+		}
+		if st.IntegrityStatus().OK {
+			t.Fatal("status OK under a hold")
+		}
+		// The hold stays across restarts.
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+		st = h.open(t)
+		if holdKind(st) != HoldRollback {
+			t.Fatalf("hold lost: %+v", headOf(st).Hold)
+		}
+	})
+	t.Run("the recorded registry localizes it", func(t *testing.T) {
+		h, recSeq := restored(t)
+		st := h.open(t)
+		if holdKind(st) != "" {
+			t.Fatalf("hold: %+v", headOf(st).Hold)
+		}
+		if !hasAlarm(st, HoldRollback) || !hasAlarm(st, AlarmAuditRowsRemoved) {
+			t.Fatalf("alarms: %+v", headOf(st).Alarms)
+		}
+		// GRAI continues from its last record, not from the copy.
+		if headOf(st).Seq <= recSeq {
+			t.Fatalf("head %d, record was at %d", headOf(st).Seq, recSeq)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+		st = h.open(t)
+		if holdKind(st) != "" || !hasAlarm(st, HoldRollback) {
+			t.Fatalf("after a restart: %+v", headOf(st))
+		}
+	})
 }
 
 func TestForkedDatabaseHolds(t *testing.T) {
@@ -820,6 +850,9 @@ func TestReadOnlyOpenWritesNothing(t *testing.T) {
 	ahead.Seq += 3
 	aheadBytes, _ := encodeHead(h.vault, ahead)
 	rec.set(aheadBytes)
+	// Without the recorded registry GRAI can't tell what changed.
+	h.regs().set(nil)
+	regStores := h.regs().stores
 
 	opts := h.options()
 	opts.ReadOnly = true
@@ -843,7 +876,7 @@ func TestReadOnlyOpenWritesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	after, _ := os.ReadFile(dbPath)
-	if string(before) != string(after) || string(rec.get()) != string(aheadBytes) {
+	if string(before) != string(after) || string(rec.get()) != string(aheadBytes) || h.regs().stores != regStores {
 		t.Fatal("a read-only open changed grai.db or the record")
 	}
 	if _, err := os.Stat(dbPath + "-wal"); err == nil {

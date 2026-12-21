@@ -63,11 +63,18 @@ func TestSecretDoesNotOpenInAnotherSlot(t *testing.T) {
 			if _, err := st.PutSecret(ctx, "cn_dev", "/auth/token", []byte("dev-token"), "test", nil); err != nil {
 				t.Fatal(err)
 			}
-			if pt, _, err := st.GetSecret(ctx, "cn_dev", "/auth/token"); err != nil || string(pt) != "dev-token" {
+			if pt, _, err := st.GetSecret(ctx, connOf(t, st, "cn_dev"), "/auth/token"); err != nil || string(pt) != "dev-token" {
 				t.Fatalf("before: %q %v", pt, err)
 			}
 			move(t, st, prod.ID)
-			pt, _, err := st.GetSecret(ctx, "cn_dev", "/auth/token")
+			// The registry knows the row isn't the one GRAI stored last.
+			pt, _, err := st.GetSecret(ctx, connOf(t, st, "cn_dev"), "/auth/token")
+			if !errors.Is(err, ErrSecretChanged) || pt != nil {
+				t.Fatalf("a moved secret opened: %q %v", pt, err)
+			}
+			// Behind the registry, the ciphertext doesn't open in another slot.
+			vouchForSecret(t, st, "secrets", "cn_dev", "/auth/token")
+			pt, _, err = st.GetSecret(ctx, connOf(t, st, "cn_dev"), "/auth/token")
 			if !errors.Is(err, ErrSecretMisplaced) || pt != nil {
 				t.Fatalf("a moved secret opened: %q %v", pt, err)
 			}
@@ -93,12 +100,21 @@ func TestDraftSecretDoesNotOpenInAnotherSlot(t *testing.T) {
 	if _, err := st.PutDraftSecret(ctx, other.ID, "/credentials/password", []byte("other-password"), "test", nil); err != nil {
 		t.Fatal(err)
 	}
-	// A connection's secret copied into a draft, then another draft's.
+	// A connection's secret copied into a draft, then another draft's: the
+	// registry refuses both, and behind it neither opens.
 	rawExec(t, st, `UPDATE draft_secrets SET ciphertext = (SELECT ciphertext FROM secrets WHERE connection_id = 'cn_prod') WHERE draft_id = 'dr_y'`)
+	if _, _, err := st.GetDraftSecret(ctx, d.ID, "/credentials/password"); !errors.Is(err, ErrSecretChanged) {
+		t.Fatalf("a connection's secret opened in a draft: %v", err)
+	}
+	vouchForSecret(t, st, "draft_secrets", "dr_y", "/credentials/password")
 	if _, _, err := st.GetDraftSecret(ctx, d.ID, "/credentials/password"); !errors.Is(err, ErrSecretMisplaced) {
 		t.Fatalf("a connection's secret opened in a draft: %v", err)
 	}
 	rawExec(t, st, `UPDATE draft_secrets SET ciphertext = (SELECT ciphertext FROM draft_secrets WHERE draft_id = 'dr_z') WHERE draft_id = 'dr_y'`)
+	if _, _, err := st.GetDraftSecret(ctx, d.ID, "/credentials/password"); !errors.Is(err, ErrSecretChanged) {
+		t.Fatalf("another draft's secret opened: %v", err)
+	}
+	vouchForSecret(t, st, "draft_secrets", "dr_y", "/credentials/password")
 	if _, _, err := st.GetDraftSecret(ctx, d.ID, "/credentials/password"); !errors.Is(err, ErrSecretMisplaced) {
 		t.Fatalf("another draft's secret opened: %v", err)
 	}
@@ -144,13 +160,18 @@ func TestReencryptionBindsOnlyMatchingRows(t *testing.T) {
 	h.asEarlierRelease(t, st)
 
 	st = h.open(t)
-	if pt, _, err := st.GetSecret(ctx, "cn_a", "/credentials/password"); err != nil || string(pt) != "a-password" {
+	if pt, _, err := st.GetSecret(ctx, connOf(t, st, "cn_a"), "/credentials/password"); err != nil || string(pt) != "a-password" {
 		t.Fatalf("own legacy row: %q %v", pt, err)
 	}
 	if pt, _, err := st.GetDraftSecret(ctx, d.ID, "/credentials/password"); err != nil || string(pt) != "draft-password" {
 		t.Fatalf("own legacy draft row: %q %v", pt, err)
 	}
-	if pt, _, err := st.GetSecret(ctx, "cn_b", "/auth/token"); !errors.Is(err, ErrSecretMisplaced) {
+	// The upgrade registers only secrets that open for their slot.
+	if pt, _, err := st.GetSecret(ctx, connOf(t, st, "cn_b"), "/auth/token"); !errors.Is(err, ErrSecretChanged) {
+		t.Fatalf("a copied legacy row opened: %q %v", pt, err)
+	}
+	vouchForSecret(t, st, "secrets", "cn_b", "/auth/token")
+	if pt, _, err := st.GetSecret(ctx, connOf(t, st, "cn_b"), "/auth/token"); !errors.Is(err, ErrSecretMisplaced) {
 		t.Fatalf("a copied legacy row opened: %q %v", pt, err)
 	}
 	if marker, err := st.GetMeta(ctx, secretsAADMetaKey); err != nil || marker != secretsAADv2 {
@@ -175,7 +196,11 @@ func TestReencryptionBindsOnlyMatchingRows(t *testing.T) {
 	if n := countSetupChanges(t, st, "secrets-reencrypted"); n != 1 {
 		t.Fatalf("an open of a protected database ran the binding again: %d rows", n)
 	}
-	if pt, _, err := st.GetSecret(ctx, "cn_a", "/credentials/password"); !errors.Is(err, ErrSecretMisplaced) {
+	if pt, _, err := st.GetSecret(ctx, connOf(t, st, "cn_a"), "/credentials/password"); !errors.Is(err, ErrSecretChanged) {
+		t.Fatalf("an old ciphertext put back was bound again: %q %v", pt, err)
+	}
+	vouchForSecret(t, st, "secrets", "cn_a", "/credentials/password")
+	if pt, _, err := st.GetSecret(ctx, connOf(t, st, "cn_a"), "/credentials/password"); !errors.Is(err, ErrSecretMisplaced) {
 		t.Fatalf("an old ciphertext put back was bound again: %q %v", pt, err)
 	}
 
@@ -184,7 +209,7 @@ func TestReencryptionBindsOnlyMatchingRows(t *testing.T) {
 	legacySecretFixture(t, st, "secrets", "cn_a:/credentials/password", 1, "a-password")
 	h.asEarlierRelease(t, st)
 	st = h.open(t)
-	if pt, _, err := st.GetSecret(ctx, "cn_a", "/credentials/password"); err != nil || string(pt) != "a-password" {
+	if pt, _, err := st.GetSecret(ctx, connOf(t, st, "cn_a"), "/credentials/password"); err != nil || string(pt) != "a-password" {
 		t.Fatalf("after a second run: %q %v", pt, err)
 	}
 	again, _ := lastSetupChange(t, st, "secrets-reencrypted")
@@ -201,7 +226,7 @@ func TestSecretsOfAClosedVault(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.Vault().Close()
-	if _, _, err := st.GetSecret(ctx, "cn_a", "/credentials/password"); !errors.Is(err, vault.ErrClosed) || errors.Is(err, ErrSecretMisplaced) {
+	if _, _, err := st.GetSecret(ctx, connOf(t, st, "cn_a"), "/credentials/password"); !errors.Is(err, vault.ErrClosed) || errors.Is(err, ErrSecretMisplaced) {
 		t.Fatalf("a closed vault: %v", err)
 	}
 }

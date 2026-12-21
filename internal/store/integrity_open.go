@@ -59,11 +59,21 @@ func rollbackText(v recordVerdict, dbSeq, recSeq int64) string {
 }
 
 // hasV2Data says whether grai.db holds data only a protected GRAI writes, so a
-// missing head is a problem rather than a database of an earlier release.
-func hasV2Data(ctx context.Context, q queryer) (bool, error) {
-	for _, t := range auditTables {
+// missing head is a problem rather than a database of an earlier release: a
+// registry entry, a signed audit row, grant or draft, the secret binding
+// marker, or an endpoint, connection or tool pair signed for v2. Removing all
+// of them leaves nothing to gain from the upgrade path.
+func (s *Store) hasV2Data(ctx context.Context, q queryer) (bool, error) {
+	for _, query := range []string{
+		`SELECT 1 FROM integrity_rows LIMIT 1`,
+		`SELECT 1 FROM audit_tool_calls WHERE row_mac <> '' LIMIT 1`,
+		`SELECT 1 FROM audit_setup_changes WHERE row_mac <> '' LIMIT 1`,
+		`SELECT 1 FROM client_grants WHERE row_mac <> '' LIMIT 1`,
+		`SELECT 1 FROM connection_drafts WHERE row_mac <> '' LIMIT 1`,
+		`SELECT 1 FROM meta WHERE key = '` + secretsAADMetaKey + `' LIMIT 1`,
+	} {
 		var one int
-		err := q.QueryRowContext(ctx, `SELECT 1 FROM `+t+` WHERE row_mac <> '' LIMIT 1`).Scan(&one)
+		err := q.QueryRowContext(ctx, query).Scan(&one)
 		if err == nil {
 			return true, nil
 		}
@@ -71,7 +81,89 @@ func hasV2Data(ctx context.Context, q queryer) (bool, error) {
 			return false, err
 		}
 	}
+	rows, err := s.readProtectedRows(ctx, q)
+	if err != nil {
+		return false, err
+	}
+	for _, r := range rows {
+		if r.macOK && (r.table == "endpoints" || r.table == "connections" || r.table == "tool_pairs") {
+			return true, nil
+		}
+	}
 	return false, nil
+}
+
+// registryCopy is the recorded registry as read at startup.
+type registryCopy struct {
+	reg    map[string]regEntry
+	digest rowsDigest
+	err    error
+}
+
+// matches says whether the copy is the registry of a head with rows d.
+func (c registryCopy) matches(d rowsDigest) bool {
+	return c.err == nil && c.reg != nil && c.digest == d
+}
+
+func (s *Store) loadRegistryCopy() registryCopy {
+	regs := s.integ.rec.regs
+	if regs == nil {
+		return registryCopy{err: vault.ErrRecordNotFound}
+	}
+	b, err := regs.Load()
+	if err != nil {
+		return registryCopy{err: err}
+	}
+	reg, d, err := decodeRegistryFile(s.vault, b)
+	return registryCopy{reg: reg, digest: d, err: err}
+}
+
+func (in *integrity) setRegistry(reg map[string]regEntry) {
+	in.stateMu.Lock()
+	in.reg = reg
+	in.stateMu.Unlock()
+}
+
+// startupFindings are what the startup rules found before the startup
+// transaction keeps them.
+type startupFindings struct {
+	holds      []startupAlarm
+	alarms     []startupAlarm
+	advanceOwn bool
+	// regRewrite: the registry GRAI trusts isn't the table in grai.db, or the
+	// head's digest; the transaction writes both again.
+	regRewrite bool
+}
+
+type startupAlarm struct{ kind, subject, text string }
+
+func (f *startupFindings) hold(kind, text string) {
+	if kind != "" {
+		f.holds = append(f.holds, startupAlarm{kind: kind, text: text})
+	}
+}
+
+// chooseRegistry picks the registry of head rows want (S1): the table in
+// grai.db when its digest is the head's, else the recorded registry when its
+// digest is (restored, with an alarm); otherwise GRAI can't tell which rows it
+// wrote and holds.
+func (s *Store) chooseRegistry(table map[string]regEntry, file registryCopy, want rowsDigest, f *startupFindings) (map[string]regEntry, error) {
+	d, _, err := registryDigest(table)
+	if err != nil {
+		return nil, err
+	}
+	if d == want {
+		return table, nil
+	}
+	where := s.integ.rec.regs.Where()
+	f.regRewrite = true
+	if file.matches(want) {
+		f.alarms = append(f.alarms, startupAlarm{HoldRegistryChanged, "restored " + d.SHA,
+			fmt.Sprintf("GRAI's list of the records it wrote was changed in grai.db; GRAI restored it from its own copy in %s.", where)})
+		return file.reg, nil
+	}
+	f.hold(HoldRegistryChanged, fmt.Sprintf("GRAI's list of the records it wrote was changed in grai.db, and its copy in %s doesn't match, so GRAI can't tell which records changed.", where))
+	return table, nil
 }
 
 func (in *integrity) setTrusted(h integrityHead, b []byte) {
@@ -95,7 +187,7 @@ func (s *Store) openIntegrity(ctx context.Context, tries int, gap time.Duration)
 	if dbBytes != nil {
 		dbHead, dbErr = decodeHead(s.vault, dbBytes)
 	}
-	v2, err := hasV2Data(ctx, s.db)
+	v2, err := s.hasV2Data(ctx, s.db)
 	if err != nil {
 		return err
 	}
@@ -134,10 +226,16 @@ func (s *Store) openIntegrity(ctx context.Context, tries int, gap time.Duration)
 		return s.upgradeIntegrity(ctx, hold)
 	}
 
+	table, err := loadRegistryTable(ctx, s.db)
+	if err != nil {
+		return err
+	}
+	file := s.loadRegistryCopy()
+	var f startupFindings
+
 	// The head in grai.db is missing or doesn't verify although GRAI protected
 	// this database: start from the outside record when it verifies.
 	if dbErr != nil {
-		text := "The integrity record in grai.db is missing or didn't verify."
 		var start integrityHead
 		fromRecord := recErr == nil && recDecodeErr == nil
 		if fromRecord {
@@ -149,51 +247,82 @@ func (s *Store) openIntegrity(ctx context.Context, tries int, gap time.Duration)
 			}
 		}
 		in.setTrusted(start, nil)
-		return s.startupTransaction(ctx, HoldHeadMissing, text, fromRecord)
+		reg := table
+		if fromRecord && file.matches(start.Rows) {
+			reg = file.reg
+		}
+		in.setRegistry(reg)
+		f.hold(HoldHeadMissing, "The integrity record in grai.db is missing or didn't verify.")
+		f.advanceOwn, f.regRewrite = fromRecord, true
+		return s.startupTransaction(ctx, f)
 	}
 
 	in.setTrusted(dbHead, dbBytes)
-	var holdKind, holdText string
+	var recordHold startupAlarm
 	switch {
 	case errors.Is(recErr, vault.ErrRecordNotFound):
 		if dbHead.Sealed {
-			holdKind, holdText = HoldRecordMissing, fmt.Sprintf("GRAI's outside record in %s is missing.", where)
+			recordHold = startupAlarm{kind: HoldRecordMissing, text: fmt.Sprintf("GRAI's outside record in %s is missing.", where)}
 		}
 	case recErr != nil:
-		holdKind, holdText = HoldRecordUnavailable, unavailableText(where, recErr)
+		recordHold = startupAlarm{kind: HoldRecordUnavailable, text: unavailableText(where, recErr)}
 		if !in.readOnly {
 			in.startupDB = &startupHead{head: dbHead.clone(), bytes: dbBytes}
 			in.rec.setPaused(true)
 		}
 	case recDecodeErr != nil:
-		holdKind, holdText = HoldRecordInvalid, fmt.Sprintf("GRAI's outside record in %s didn't verify: %v.", where, recDecodeErr)
+		recordHold = startupAlarm{kind: HoldRecordInvalid, text: fmt.Sprintf("GRAI's outside record in %s didn't verify: %v.", where, recDecodeErr)}
 	default:
-		switch v := compareRecord(dbHead, dbBytes, recHead, recBytes); v {
-		case recordTrusted:
+		switch v := compareRecord(dbHead, dbBytes, recHead, recBytes); {
+		case v == recordTrusted:
 			in.rec.found(recBytes, recHead.Seq)
+		case v == recordAhead && file.matches(recHead.Rows):
+			// grai.db is an older copy, but the recorded registry says which
+			// rows GRAI wrote last (S1): GRAI continues from its last record
+			// and refuses the older rows it finds, without a hold.
+			in.setTrusted(recHead.clone(), dbBytes)
+			in.rec.found(recBytes, recHead.Seq)
+			in.setRegistry(file.reg)
+			f.regRewrite = true
+			f.alarms = append(f.alarms, startupAlarm{HoldRollback, "localized " + recordSHA(recBytes), fmt.Sprintf(
+				"grai.db is older than GRAI's last record (%d < %d): it was restored from a copy. GRAI knows which records it wrote last and won't use older ones; the other alarms list them.",
+				dbHead.Seq, recHead.Seq)})
+			return s.startupTransaction(ctx, f)
 		default:
-			holdKind, holdText = HoldRollback, rollbackText(v, dbHead.Seq, recHead.Seq)
+			recordHold = startupAlarm{kind: HoldRollback, text: rollbackText(v, dbHead.Seq, recHead.Seq)}
 		}
 	}
-	return s.startupTransaction(ctx, holdKind, holdText, false)
+	f.hold(recordHold.kind, recordHold.text)
+	reg, err := s.chooseRegistry(table, file, dbHead.Rows, &f)
+	if err != nil {
+		return err
+	}
+	in.setRegistry(reg)
+	return s.startupTransaction(ctx, f)
 }
 
 func unavailableText(where string, err error) string {
 	return fmt.Sprintf("GRAI couldn't read its outside record in %s (%v), so it can't tell whether grai.db is the one it wrote last.", where, err)
 }
 
-// startupTransaction sets the startup hold, checks the audit tails against the
-// head and brings the outside record up to date. A read-only store keeps what
-// it finds in memory.
-func (s *Store) startupTransaction(ctx context.Context, holdKind, holdText string, advanceOwn bool) error {
+// startupTransaction keeps the startup findings, checks the audit tails
+// against the head and the protected rows against the registry, and brings the
+// outside record up to date. A read-only store keeps what it finds in memory.
+func (s *Store) startupTransaction(ctx context.Context, f startupFindings) error {
 	in := s.integ
 	check := func(q queryer, st *integStage) error {
 		nowMs := s.now().UnixMilli()
-		if holdKind != "" {
-			st.setHold(holdKind, holdText, nowMs)
+		for _, h := range f.holds {
+			st.setHold(h.kind, h.text, nowMs)
+		}
+		for _, a := range f.alarms {
+			st.addAlarm(a.kind, a.subject, a.text, nowMs)
+		}
+		if f.regRewrite {
+			st.regRewrite, st.changed, st.sync = true, true, true
 		}
 		for _, t := range auditTables {
-			if advanceOwn {
+			if f.advanceOwn {
 				if err := s.advanceOverOwnRows(ctx, q, st, t); err != nil {
 					return err
 				}
@@ -202,7 +331,7 @@ func (s *Store) startupTransaction(ctx context.Context, holdKind, holdText strin
 				return err
 			}
 		}
-		return nil
+		return s.checkProtectedRows(ctx, q, st, nowMs)
 	}
 	if in.readOnly {
 		st := in.begin()
@@ -214,25 +343,35 @@ func (s *Store) startupTransaction(ctx context.Context, holdKind, holdText strin
 		in.stateMu.Unlock()
 		return nil
 	}
-	if err := s.WithTx(ctx, func(tx *sql.Tx) error { return check(tx, in.cur) }); err != nil {
+	if err := startupWrite(s.WithTx(ctx, func(tx *sql.Tx) error { return check(tx, in.cur) })); err != nil {
 		return err
 	}
 	return s.syncRecordAtStartup(ctx)
 }
 
 // syncRecordAtStartup writes the head to the outside record (it may lag by up
-// to a second) and seals the head after the first write.
+// to a second), with the recorded registry before it, and seals the head after
+// the first write.
 func (s *Store) syncRecordAtStartup(ctx context.Context) error {
 	in := s.integ
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	in.stateMu.RLock()
 	b, seq := in.headBytes, in.head.Seq
+	_, tuples, err := registryDigest(in.reg)
 	in.stateMu.RUnlock()
 	if b == nil {
 		return nil
 	}
-	if err := in.rec.writeNow(b, seq); err != nil {
+	if err != nil {
+		return err
+	}
+	regFile, err := encodeRegistryFile(s.vault.Keyring().VaultID, seq, tuples)
+	if err != nil {
+		return err
+	}
+	in.rec.setRegistry(regFile)
+	if err := in.rec.writeNow(b, seq, nil); err != nil {
 		// The status shows the failure; the recorder retries in the background.
 		return nil
 	}
@@ -338,14 +477,37 @@ func (s *Store) CheckIntegrity(ctx context.Context) (IntegrityStatus, error) {
 			return err
 		}
 		if !bytes.Equal(dbBytes, in.headBytes) {
-			// flushStage rewrites GRAI's head (and raises the alarm) when the
-			// stage changed; mark it so the head is written back.
+			// GRAI's head goes back with the next head; a head of another
+			// GRAI process further on is a second writer (S3), found here
+			// before the record, which that process wrote too.
+			if in.headBytes != nil {
+				s.headDiffers(st, dbBytes, nowMs)
+				st.headSeen = true
+			}
 			st.changed = true
 		}
 		for _, t := range auditTables {
 			if _, err := s.checkAuditTail(ctx, tx, st, t); err != nil {
 				return err
 			}
+		}
+		// The registry table must be the one GRAI keeps in memory; GRAI writes
+		// it again when it isn't.
+		table, err := loadRegistryTable(ctx, tx)
+		if err != nil {
+			return err
+		}
+		d, _, err := registryDigest(table)
+		if err != nil {
+			return err
+		}
+		if d != st.head.Rows {
+			st.addAlarm(HoldRegistryChanged, "running "+d.SHA,
+				"GRAI's list of the records it wrote was changed in grai.db while GRAI ran; GRAI wrote it again.", nowMs)
+			st.regRewrite, st.changed, st.sync = true, true, true
+		}
+		if err := s.checkProtectedRows(ctx, tx, st, nowMs); err != nil {
+			return err
 		}
 		s.checkRecord(st, nowMs)
 		return nil
@@ -414,6 +576,12 @@ func (s *Store) checkRecord(st *integStage, nowMs int64) {
 		return
 	}
 	if r.written == nil && !st.head.Sealed {
+		return
+	}
+	if st.head.Hold != nil && st.head.Hold.Kind == HoldSecondWriter {
+		// The other GRAI process writes the record too: under its hold GRAI
+		// doesn't read history into it, and writes its own again.
+		r.writtenSeq = 0
 		return
 	}
 	text := "Another copy of GRAI or another program changed GRAI's outside record."

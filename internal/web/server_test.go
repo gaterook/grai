@@ -144,7 +144,11 @@ func TestLoopbackServerAuthCSRFTicketsAndWebCryptoSave(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DescribeConnection: %v", err)
 	}
-	pt, _, err := eng.Store().GetSecret(ctx, detail.ID, "/credentials/password")
+	secretConn, err := eng.Store().GetConnection(ctx, detail.ID)
+	if err != nil {
+		t.Fatalf("GetConnection: %v", err)
+	}
+	pt, _, err := eng.Store().GetSecret(ctx, secretConn, "/credentials/password")
 	if err != nil {
 		t.Fatalf("GetSecret: %v", err)
 	}

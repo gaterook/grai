@@ -48,6 +48,7 @@ const (
 	HoldRecordUnavailable = "record_unavailable"
 	HoldRollback          = "rollback"
 	HoldSecondWriter      = "second_writer"
+	HoldRegistryChanged   = "registry_changed"
 )
 
 // Alarm kinds besides the hold kinds (a hold adds an alarm of its own kind).
@@ -59,6 +60,14 @@ const (
 	AlarmRecordChanged    = "record_changed"
 	AlarmLegacyAudit      = "legacy_audit"
 	AlarmAuditChain       = "audit_chain"
+	// Protected rows: changed (stale or a MAC that fails), added (not written
+	// by GRAI) or removed outside GRAI. Each alarm covers one table.
+	AlarmRowsChanged = "rows_changed"
+	AlarmRowsAdded   = "rows_added"
+	AlarmRowsRemoved = "rows_removed"
+	// AlarmDefaultEndpoint: the default endpoint was removed and GRAI created it
+	// again turned off and read-only (M7).
+	AlarmDefaultEndpoint = "default_endpoint_removed"
 )
 
 // ErrReadOnly is returned by writes to a store opened read-only.
@@ -68,8 +77,11 @@ var ErrReadOnly = errors.New("store: grai.db is open read-only")
 type IntegrityAlarm struct {
 	ID   string `json:"id"`
 	Kind string `json:"kind"`
-	Text string `json:"text"`
-	At   int64  `json:"at"`
+	// Scope names the table of a protected-row alarm; GRAI keeps one alarm per
+	// kind and table, replaced when what it finds there changes.
+	Scope string `json:"scope,omitempty"`
+	Text  string `json:"text"`
+	At    int64  `json:"at"`
 }
 
 // IntegrityHold is set when GRAI can't tell which of its records changed.
@@ -190,7 +202,9 @@ func alarmID(kind, subject string) string {
 // droppableAlarm says whether GRAI can find the problem again later (an audit
 // row without a valid MAC keeps failing the chain check), so the alarm may give
 // way under the cap. Removed rows, a changed head or record and holds can't be
-// found again.
+// found again. Protected-row alarms are kept too: there is at most one per
+// kind and table, so they can't crowd others out, and a dropped one would be
+// found and logged again at every check.
 func droppableAlarm(kind string) bool {
 	return kind == AlarmAuditRowsAdded || kind == AlarmAuditChain
 }
@@ -209,7 +223,9 @@ type integrity struct {
 	stateMu   sync.RWMutex
 	head      integrityHead
 	headBytes []byte
-	ready     bool
+	// reg is the registry of protected rows GRAI wrote last (registry.go).
+	reg   map[string]regEntry
+	ready bool
 	// notProtected: a read-only open of a database GRAI hasn't protected yet.
 	notProtected bool
 	// startupDB is kept while the outside record couldn't be read at startup:
@@ -224,8 +240,10 @@ type startupHead struct {
 	bytes []byte // nil: grai.db had no head
 }
 
-// integStage is a transaction's working copy of the head.
+// integStage is a transaction's working copy of the head and its registry
+// changes.
 type integStage struct {
+	in      *integrity
 	head    integrityHead
 	changed bool
 	// sync: wait for the outside record before reporting success (M4.3).
@@ -235,6 +253,17 @@ type integStage struct {
 	sealOnly bool
 	alarms   []IntegrityAlarm
 	bytes    []byte
+	// headSeen: the transaction already compared the head in grai.db with
+	// GRAI's (CheckIntegrity).
+	headSeen bool
+
+	// reg holds staged registry changes (nil: the row is gone); regRewrite
+	// rewrites integrity_rows from the registry.
+	reg        map[string]*regEntry
+	regChanged bool
+	regRewrite bool
+	mergedReg  map[string]regEntry
+	regFile    []byte
 }
 
 func (in *integrity) snapshot() integrityHead {
@@ -246,20 +275,24 @@ func (in *integrity) snapshot() integrityHead {
 func (in *integrity) begin() *integStage {
 	in.stateMu.RLock()
 	defer in.stateMu.RUnlock()
-	return &integStage{head: in.head.clone()}
+	return &integStage{in: in, head: in.head.clone()}
 }
 
 // addAlarm opens an alarm unless the same one is open; it reports whether the
 // alarm is new. Every new alarm gets a setup change row, also one the cap
 // keeps out of the head.
 func (st *integStage) addAlarm(kind, subject, text string, at int64) bool {
+	return st.addScopedAlarm(kind, "", subject, text, at)
+}
+
+func (st *integStage) addScopedAlarm(kind, scope, subject, text string, at int64) bool {
 	id := alarmID(kind, subject)
 	for _, a := range st.head.Alarms {
 		if a.ID == id {
 			return false
 		}
 	}
-	a := IntegrityAlarm{ID: id, Kind: kind, Text: text, At: at}
+	a := IntegrityAlarm{ID: id, Kind: kind, Scope: scope, Text: text, At: at}
 	st.alarms = append(st.alarms, a)
 	st.changed = true
 	if len(st.head.Alarms) >= maxAlarms {
@@ -281,6 +314,26 @@ func (st *integStage) addAlarm(kind, subject, text string, at int64) bool {
 	}
 	st.head.Alarms = append(st.head.Alarms, a)
 	return true
+}
+
+// replaceAlarm opens the alarm of a kind and scope (a table) for what GRAI
+// finds now: unchanged when it is the open one, otherwise it takes the place of
+// the earlier alarm of that kind and scope.
+func (st *integStage) replaceAlarm(kind, scope, subject, text string, at int64) {
+	id := alarmID(kind, scope+"\n"+subject)
+	kept := st.head.Alarms[:0:0]
+	for _, a := range st.head.Alarms {
+		if a.ID == id {
+			return
+		}
+		if a.Kind == kind && a.Scope == scope {
+			continue
+		}
+		kept = append(kept, a)
+	}
+	st.head.Alarms = kept
+	st.changed = true
+	st.addScopedAlarm(kind, scope, scope+"\n"+subject, text, at)
 }
 
 // setHold sets the hold (a hold that is already set stays) and adds its alarm.
@@ -336,32 +389,38 @@ func (s *Store) withTxLocked(ctx context.Context, fn func(tx *sql.Tx) error) err
 		_ = tx.Rollback()
 		return err
 	}
+	// Readers of protected rows hold stateMu while they read a row and look it
+	// up in the registry, so the commit and the new registry are one step for
+	// them: they never see a new row with the old registry.
+	in.stateMu.Lock()
 	if err := tx.Commit(); err != nil {
+		in.stateMu.Unlock()
 		return err
 	}
-	if !st.changed {
-		return nil
+	if st.changed {
+		in.applyLocked(st)
 	}
-	in.apply(st)
-	if st.sealOnly {
+	in.stateMu.Unlock()
+	if !st.changed || st.sealOnly {
 		return nil
 	}
 	if !st.sync {
-		in.rec.offer(st.bytes, st.head.Seq)
+		in.rec.offer(st.bytes, st.head.Seq, st.regFile)
 		return nil
 	}
-	if err := in.rec.writeNow(st.bytes, st.head.Seq); err != nil {
+	if err := in.rec.writeNow(st.bytes, st.head.Seq, st.regFile); err != nil {
 		return err
 	}
 	return s.sealLocked(ctx)
 }
 
-// apply publishes a committed stage.
-func (in *integrity) apply(st *integStage) {
-	in.stateMu.Lock()
+// applyLocked publishes a committed stage; the caller holds stateMu.
+func (in *integrity) applyLocked(st *integStage) {
 	in.head = st.head
 	in.headBytes = st.bytes
-	in.stateMu.Unlock()
+	if st.mergedReg != nil {
+		in.reg = st.mergedReg
+	}
 }
 
 // flushStage writes the new head, after checking that the head in grai.db is
@@ -372,7 +431,7 @@ func (s *Store) flushStage(ctx context.Context, tx *sql.Tx, st *integStage) erro
 		return nil
 	}
 	nowMs := s.now().UnixMilli()
-	if in.headBytes != nil {
+	if in.headBytes != nil && !st.headSeen {
 		dbBytes, err := readMetaBytes(ctx, tx, integrityHeadMetaKey)
 		if err != nil {
 			return err
@@ -402,6 +461,26 @@ func (s *Store) flushStage(ctx context.Context, tx *sql.Tx, st *integStage) erro
 	if p := in.rec.confirmedPointer(); p != nil && (st.head.Confirmed == nil || p.Seq > st.head.Confirmed.Seq) {
 		st.head.Confirmed = p
 	}
+	if st.regChanged || st.regRewrite {
+		merged := st.merged()
+		digest, tuples, err := registryDigest(merged)
+		if err != nil {
+			return err
+		}
+		if st.regRewrite {
+			err = rewriteRegistryTable(ctx, tx, merged)
+		} else {
+			err = writeRegistryChanges(ctx, tx, st.reg)
+		}
+		if err != nil {
+			return err
+		}
+		if st.regFile, err = encodeRegistryFile(s.vault.Keyring().VaultID, st.head.Seq, tuples); err != nil {
+			return err
+		}
+		st.head.Rows = digest
+		st.mergedReg = merged
+	}
 	b, err := encodeHead(s.vault, st.head)
 	if err != nil {
 		return err
@@ -421,6 +500,8 @@ func (s *Store) flushStage(ctx context.Context, tx *sql.Tx, st *integStage) erro
 // writer, S3), anything else was changed outside GRAI. GRAI goes on from its
 // own head either way; grai.db can't steer it.
 func (s *Store) headDiffers(st *integStage, dbBytes []byte, nowMs int64) {
+	// The registry table goes back to GRAI's own with its head.
+	st.regRewrite = true
 	h, err := decodeHead(s.vault, dbBytes)
 	if err == nil && h.Seq > st.head.Seq {
 		st.setHold(HoldSecondWriter, fmt.Sprintf("Another copy of GRAI wrote to grai.db while this one ran (its record is at %d, this one's at %d).", h.Seq, st.head.Seq), nowMs)

@@ -118,6 +118,7 @@ CREATE TABLE IF NOT EXISTS client_grants (
 	created_at   INTEGER NOT NULL,
 	last_seen_at INTEGER NOT NULL,
 	revoked_at   INTEGER,
+	row_mac      TEXT NOT NULL DEFAULT '',
 	FOREIGN KEY(endpoint_id) REFERENCES endpoints(id) ON DELETE CASCADE
 );
 
@@ -243,7 +244,8 @@ CREATE TABLE IF NOT EXISTS connection_drafts (
 	status             TEXT NOT NULL DEFAULT 'draft',
 	created_at         INTEGER NOT NULL,
 	updated_at         INTEGER NOT NULL,
-	expires_at         INTEGER NOT NULL
+	expires_at         INTEGER NOT NULL,
+	row_mac            TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS draft_secrets (
@@ -291,4 +293,17 @@ CREATE TABLE IF NOT EXISTS audit_setup_details (
 var schemaV4Columns = []struct{ table, column, decl string }{
 	{"audit_tool_calls", "row_mac", "TEXT NOT NULL DEFAULT ''"},
 	{"audit_setup_changes", "row_mac", "TEXT NOT NULL DEFAULT ''"},
+	{"client_grants", "row_mac", "TEXT NOT NULL DEFAULT ''"},
+	{"connection_drafts", "row_mac", "TEXT NOT NULL DEFAULT ''"},
 }
+
+// schemaV4SQL holds the registry of the protected rows GRAI wrote last: per
+// row a key, a tag (its MAC, or a hash of a stored secret's ciphertext) and
+// the row owning it. The integrity head carries its count and digest.
+const schemaV4SQL = `
+CREATE TABLE IF NOT EXISTS integrity_rows (
+	key   TEXT PRIMARY KEY,
+	tag   TEXT NOT NULL,
+	owner TEXT NOT NULL DEFAULT ''
+) WITHOUT ROWID;
+`

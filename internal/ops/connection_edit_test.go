@@ -87,7 +87,7 @@ func TestConnectionEditLifecycleAndAuditIntegrity(t *testing.T) {
 	if newMeta.Version != 2 || newMeta.Field != "/credentials/password" || newMeta.Source != "loopback" {
 		t.Fatalf("unexpected ReplaceConnectionSecret meta: %+v", newMeta)
 	}
-	pt, _, err := eng.Store().GetSecret(ctx, connID, "/credentials/password")
+	pt, _, err := secretOfConnection(ctx, eng.Store(), connID, "/credentials/password")
 	if err != nil {
 		t.Fatalf("GetSecret after replace: %v", err)
 	}
@@ -177,7 +177,7 @@ func TestConnectionEditLifecycleAndAuditIntegrity(t *testing.T) {
 		t.Fatalf("unexpected updated connection: name=%q env=%q", updated.Name, updated.Env)
 	}
 	// Verify untouched secret survived update unchanged.
-	ptAfter, metaAfter, err := eng.Store().GetSecret(ctx, connID, "/credentials/password")
+	ptAfter, metaAfter, err := secretOfConnection(ctx, eng.Store(), connID, "/credentials/password")
 	if err != nil {
 		t.Fatalf("GetSecret after UpdateConnectionFromUI: %v", err)
 	}
@@ -235,7 +235,7 @@ func TestConnectionEditLifecycleAndAuditIntegrity(t *testing.T) {
 	if apAfter.Status != store.ApprovalStatusRejected {
 		t.Fatalf("expected pending approval automatically REJECTED on DeleteConnection, got %s", apAfter.Status)
 	}
-	if _, _, err := eng.Store().GetSecret(ctx, connID, "/credentials/password"); !errors.Is(err, store.ErrNotFound) {
+	if _, err := eng.Store().GetSecretMeta(ctx, connID, "/credentials/password"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected secret deleted atomically, got %v", err)
 	}
 

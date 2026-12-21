@@ -54,6 +54,9 @@ type Endpoint struct {
 	CreatedAt  int64           `json:"createdAt"`
 	UpdatedAt  int64           `json:"updatedAt"`
 	RowMAC     string          `json:"rowMac,omitempty"`
+	// Stale: the row isn't the one GRAI wrote last (an older copy put back, or a
+	// row GRAI never wrote). VerifyEndpoint fails for it.
+	Stale bool `json:"stale,omitempty"`
 }
 
 // Connection is one configured connector connection (non-secret config only).
@@ -69,6 +72,8 @@ type Connection struct {
 	CreatedAt     int64           `json:"createdAt"`
 	UpdatedAt     int64           `json:"updatedAt"`
 	RowMAC        string          `json:"rowMac,omitempty"`
+	// Stale: see Endpoint.Stale.
+	Stale bool `json:"stale,omitempty"`
 }
 
 // SecretMeta describes an encrypted secret stored in the secrets table (without plaintext).
@@ -96,6 +101,8 @@ type ToolPair struct {
 	TempBypassUntil        *int64          `json:"tempBypassUntil,omitempty"`
 	UpdatedAt              int64           `json:"updatedAt"`
 	RowMAC                 string          `json:"rowMac,omitempty"`
+	// Stale: see Endpoint.Stale.
+	Stale bool `json:"stale,omitempty"`
 }
 
 // Approval is a unified approval record for either a tool_call or a change_request.
@@ -135,6 +142,7 @@ type Approval struct {
 }
 
 // ClientGrant tracks an MCP client's active or revoked access grant to an endpoint.
+// Its MAC covers status and revoked_at, not last_seen_at.
 type ClientGrant struct {
 	ID         string `json:"id"`
 	ClientName string `json:"clientName"`
@@ -143,6 +151,9 @@ type ClientGrant struct {
 	CreatedAt  int64  `json:"createdAt"`
 	LastSeenAt int64  `json:"lastSeenAt"`
 	RevokedAt  *int64 `json:"revokedAt,omitempty"`
+	RowMAC     string `json:"rowMac,omitempty"`
+	// Stale: see Endpoint.Stale.
+	Stale bool `json:"stale,omitempty"`
 }
 
 // FormTicket is a one-time TTL-bound ticket for browser widget or loopback secret forms.
@@ -169,6 +180,9 @@ type ConnectionDraft struct {
 	CreatedAt        int64           `json:"createdAt"`
 	UpdatedAt        int64           `json:"updatedAt"`
 	ExpiresAt        int64           `json:"expiresAt"`
+	RowMAC           string          `json:"rowMac,omitempty"`
+	// Stale: see Endpoint.Stale.
+	Stale bool `json:"stale,omitempty"`
 }
 
 // AuditCallDetail stores bounded, masked execution details alongside append-only audit_tool_calls
@@ -197,6 +211,31 @@ type AuditSetupDetail struct {
 
 // ── Row MAC Helpers ─────────────────────────────────────────────────────────────────────────────
 
+// Row MAC purposes. The v2 purposes mark rows GRAI signed since it keeps a
+// registry of the rows it wrote; the payloads of endpoints, connections and
+// tool pairs are those of earlier releases, which signed them under the v1
+// purposes (still verified once, when GRAI first protects such a database).
+const (
+	purposeEndpoint    = "endpoint/v2"
+	purposeConnection  = "connection/v2"
+	purposeToolPair    = "tool_pair/v2"
+	purposeClientGrant = "client_grant/v2"
+	purposeDraft       = "draft/v2"
+
+	purposeEndpointV1   = "endpoint"
+	purposeConnectionV1 = "connection"
+	purposeToolPairV1   = "tool_pair"
+)
+
+// signed fails when the vault gave no MAC (it is closed), so that no row is
+// written without one.
+func signed(mac string) error {
+	if mac == "" {
+		return vault.ErrClosed
+	}
+	return nil
+}
+
 func endpointMACPayload(e Endpoint) ([]byte, error) {
 	return canonical.Marshal(map[string]any{
 		"t":  "endpoints",
@@ -217,16 +256,22 @@ func SignEndpoint(v *vault.Vault, e *Endpoint) error {
 	if err != nil {
 		return err
 	}
-	e.RowMAC = v.RowMAC("endpoint", payload)
-	return nil
+	e.RowMAC = v.RowMAC(purposeEndpoint, payload)
+	return signed(e.RowMAC)
 }
 
+// VerifyEndpoint says whether e is the endpoint row GRAI wrote last: its MAC
+// verifies and the row isn't stale.
 func VerifyEndpoint(v *vault.Vault, e Endpoint) bool {
+	return !e.Stale && verifyEndpointMAC(v, e, purposeEndpoint)
+}
+
+func verifyEndpointMAC(v *vault.Vault, e Endpoint, purpose string) bool {
 	payload, err := endpointMACPayload(e)
 	if err != nil {
 		return false
 	}
-	return v.VerifyRowMAC("endpoint", payload, e.RowMAC)
+	return v.VerifyRowMAC(purpose, payload, e.RowMAC)
 }
 
 func connectionMACPayload(c Connection) ([]byte, error) {
@@ -250,16 +295,22 @@ func SignConnection(v *vault.Vault, c *Connection) error {
 	if err != nil {
 		return err
 	}
-	c.RowMAC = v.RowMAC("connection", payload)
-	return nil
+	c.RowMAC = v.RowMAC(purposeConnection, payload)
+	return signed(c.RowMAC)
 }
 
+// VerifyConnection says whether c is the connection row GRAI wrote last: its
+// MAC verifies and the row isn't stale.
 func VerifyConnection(v *vault.Vault, c Connection) bool {
+	return !c.Stale && verifyConnectionMAC(v, c, purposeConnection)
+}
+
+func verifyConnectionMAC(v *vault.Vault, c Connection, purpose string) bool {
 	payload, err := connectionMACPayload(c)
 	if err != nil {
 		return false
 	}
-	return v.VerifyRowMAC("connection", payload, c.RowMAC)
+	return v.VerifyRowMAC(purpose, payload, c.RowMAC)
 }
 
 func toolPairMACPayload(p ToolPair) ([]byte, error) {
@@ -289,16 +340,115 @@ func SignToolPair(v *vault.Vault, p *ToolPair) error {
 	if err != nil {
 		return err
 	}
-	p.RowMAC = v.RowMAC("tool_pair", payload)
-	return nil
+	p.RowMAC = v.RowMAC(purposeToolPair, payload)
+	return signed(p.RowMAC)
 }
 
+// VerifyToolPair says whether p is the tool pair row GRAI wrote last: its MAC
+// verifies and the row isn't stale.
 func VerifyToolPair(v *vault.Vault, p ToolPair) bool {
+	return !p.Stale && verifyToolPairMAC(v, p, purposeToolPair)
+}
+
+func verifyToolPairMAC(v *vault.Vault, p ToolPair, purpose string) bool {
 	payload, err := toolPairMACPayload(p)
 	if err != nil {
 		return false
 	}
-	return v.VerifyRowMAC("tool_pair", payload, p.RowMAC)
+	return v.VerifyRowMAC(purpose, payload, p.RowMAC)
+}
+
+// clientGrantMACPayload covers what decides access: the name, the endpoint,
+// the status and when it was revoked (not when the client was last seen).
+func clientGrantMACPayload(g ClientGrant) ([]byte, error) {
+	var revoked any
+	if g.RevokedAt != nil {
+		revoked = *g.RevokedAt
+	}
+	return canonical.Marshal(map[string]any{
+		"t":  "client_grants",
+		"id": g.ID,
+		"f": map[string]any{
+			"clientName": g.ClientName,
+			"endpointId": g.EndpointID,
+			"status":     g.Status,
+			"createdAt":  g.CreatedAt,
+			"revokedAt":  revoked,
+		},
+	})
+}
+
+// SignClientGrant sets g's row MAC.
+func SignClientGrant(v *vault.Vault, g *ClientGrant) error {
+	payload, err := clientGrantMACPayload(*g)
+	if err != nil {
+		return err
+	}
+	g.RowMAC = v.RowMAC(purposeClientGrant, payload)
+	return signed(g.RowMAC)
+}
+
+// VerifyClientGrant says whether g is the grant row GRAI wrote last: its MAC
+// (over name, endpoint, status and revocation) verifies and the row isn't
+// stale. GRAI treats a client whose grant fails as revoked.
+func VerifyClientGrant(v *vault.Vault, g ClientGrant) bool {
+	if g.Stale {
+		return false
+	}
+	payload, err := clientGrantMACPayload(g)
+	if err != nil {
+		return false
+	}
+	return v.VerifyRowMAC(purposeClientGrant, payload, g.RowMAC)
+}
+
+// connectionDraftMACPayload refuses settings that aren't JSON, so that no two
+// different drafts share a MAC.
+func connectionDraftMACPayload(d ConnectionDraft) ([]byte, error) {
+	config, err := decodeStrict(d.ConfigJSON, map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	fields, err := decodeStrict(d.SecretFieldsJSON, []any{})
+	if err != nil {
+		return nil, err
+	}
+	return canonical.Marshal(map[string]any{
+		"t":  "connection_drafts",
+		"id": d.ID,
+		"f": map[string]any{
+			"name":         d.Name,
+			"type":         d.Type,
+			"env":          d.Env,
+			"config":       config,
+			"secretFields": fields,
+			"status":       d.Status,
+			"createdAt":    d.CreatedAt,
+			"expiresAt":    d.ExpiresAt,
+		},
+	})
+}
+
+// SignConnectionDraft sets d's row MAC.
+func SignConnectionDraft(v *vault.Vault, d *ConnectionDraft) error {
+	payload, err := connectionDraftMACPayload(*d)
+	if err != nil {
+		return err
+	}
+	d.RowMAC = v.RowMAC(purposeDraft, payload)
+	return signed(d.RowMAC)
+}
+
+// VerifyConnectionDraft says whether d is the draft row GRAI wrote last.
+func VerifyConnectionDraft(v *vault.Vault, d ConnectionDraft) bool {
+	if d.Stale {
+		return false
+	}
+	payload, err := connectionDraftMACPayload(d)
+	if err != nil {
+		return false
+	}
+	return v.VerifyRowMAC(purposeDraft, payload, d.RowMAC)
 }
 
 // approvalMACPayload covers immutable security fields fixed at creation (matching ApprovalRows.java).
@@ -360,4 +510,20 @@ func decodeOrEmptyObj(raw json.RawMessage) any {
 		return map[string]any{}
 	}
 	return v
+}
+
+// decodeStrict decodes raw JSON; empty means def, and anything else that isn't
+// JSON is an error.
+func decodeStrict(raw json.RawMessage, def any) (any, error) {
+	if len(raw) == 0 {
+		return def, nil
+	}
+	v, err := canonical.DecodeValue(raw)
+	if err != nil {
+		return nil, err
+	}
+	if v == nil {
+		return def, nil
+	}
+	return v, nil
 }

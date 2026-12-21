@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -46,28 +45,12 @@ func checkDraftLifetime(d ConnectionDraft) error {
 	return nil
 }
 
-// draftWriteRefusal explains why a write that names a draft changed no row: the draft
-// is gone, it expired, or it changed since the caller read it.
-func (s *Store) draftWriteRefusal(ctx context.Context, q queryer, id string, nowMs int64) error {
-	var expiresAt int64
-	err := q.QueryRowContext(ctx, `SELECT expires_at FROM connection_drafts WHERE id=?`, id).Scan(&expiresAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-	if expiresAt <= nowMs {
-		return &DraftExpiredError{ID: id, ExpiresAt: expiresAt}
-	}
-	return ErrConflict
-}
-
 // ExtendConnectionDraft keeps a draft alive until at least until, so a change request
 // that waits for the person or runs still finds it. The new expiry never passes
 // created_at + MaxDraftLifetime and never moves earlier. d is the draft as the caller
 // read it: when its expiry changed since, nothing is written and ErrConflict returns.
-// An expired draft is not extended.
+// An expired draft is not extended, nor one changed outside GRAI. It returns the draft
+// as written.
 func (s *Store) ExtendConnectionDraft(ctx context.Context, d ConnectionDraft, until int64) (ConnectionDraft, error) {
 	nowMs := s.now().UnixMilli()
 	if d.ExpiresAt <= nowMs {
@@ -83,17 +66,26 @@ func (s *Store) ExtendConnectionDraft(ctx context.Context, d ConnectionDraft, un
 	if next <= d.ExpiresAt {
 		return d, nil
 	}
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE connection_drafts SET expires_at=? WHERE id=? AND expires_at=? AND created_at=? AND expires_at > ?`,
-		next, d.ID, d.ExpiresAt, d.CreatedAt, nowMs)
+	var out ConnectionDraft
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		st := s.integ.cur
+		// Only a draft GRAI wrote last lives longer (a draft changed outside
+		// GRAI returns a DraftChangedError).
+		cur, err := s.liveDraftTx(ctx, tx, st, d.ID, nowMs)
+		if err != nil {
+			return err
+		}
+		if cur.ExpiresAt != d.ExpiresAt || cur.CreatedAt != d.CreatedAt {
+			return ErrConflict
+		}
+		out = cur
+		out.ExpiresAt = next
+		return s.writeDraftTx(ctx, tx, st, cur, &out)
+	})
 	if err != nil {
 		return ConnectionDraft{}, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ConnectionDraft{}, s.draftWriteRefusal(ctx, s.db, d.ID, nowMs)
-	}
-	d.ExpiresAt = next
-	return d, nil
+	return out, nil
 }
 
 // PurgeExpiredConnectionDrafts removes expired drafts with their secrets and returns
@@ -158,6 +150,7 @@ func (s *Store) PurgeExpiredConnectionDrafts(ctx context.Context) ([]string, err
 			if _, err := tx.ExecContext(ctx, `DELETE FROM connection_drafts WHERE id=? AND expires_at <= ?`, c.id, nowMs); err != nil {
 				return err
 			}
+			s.integ.cur.delDraftRows(c.id, true)
 			gone = append(gone, removed{ID: c.id, Name: c.name, Secrets: secrets})
 			purged = append(purged, c.id)
 		}

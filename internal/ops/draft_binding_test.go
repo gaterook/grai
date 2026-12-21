@@ -132,7 +132,7 @@ func TestApprovalCoversTheDraftAsShown(t *testing.T) {
 	if err != nil || !strings.Contains(string(conn.ConfigJSON), "db.example.com") {
 		t.Fatalf("committed connection: %v %s", err, conn.ConfigJSON)
 	}
-	pt, _, err := eng.Store().GetSecret(ctx, conn.ID, "/credentials/password")
+	pt, _, err := eng.Store().GetSecret(ctx, conn, "/credentials/password")
 	if err != nil {
 		t.Fatal(err)
 	}

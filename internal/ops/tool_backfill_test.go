@@ -117,7 +117,8 @@ func TestExternalToolBackfillDuringSavedConnectionProbes(t *testing.T) {
 	legacy.LimitsJSON = json.RawMessage(`{"rows":17}`)
 	reset := func(t *testing.T) {
 		t.Helper()
-		if err := eng.store.UpsertToolPair(ctx, &legacy); err != nil {
+		// The legacy settings go back over whatever an earlier case left.
+		if err := eng.store.ReplaceToolPair(ctx, &legacy, load(t).RowMAC); err != nil {
 			t.Fatal(err)
 		}
 		lists.Store(0)
@@ -158,7 +159,7 @@ func TestExternalToolBackfillDuringSavedConnectionProbes(t *testing.T) {
 			updated := make(chan store.ToolPair, 1)
 			switch reason {
 			case "bad MAC":
-				want.RowMAC = "tampered"
+				want.RowMAC, want.Stale = "tampered", true
 				if _, err := eng.store.DB().ExecContext(ctx, "UPDATE tool_pairs SET row_mac=? WHERE id=?", want.RowMAC, want.ID); err != nil {
 					t.Fatal(err)
 				}

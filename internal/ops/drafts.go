@@ -1265,12 +1265,23 @@ type connSecretProvider struct {
 	connID string
 }
 
+// secretOfConnection reads a stored secret for the connection row as it is
+// now; store.GetSecret refuses a row changed outside GRAI. A caller that
+// verified the connection it acts on should pass that row instead.
+func secretOfConnection(ctx context.Context, st *store.Store, connID, field string) ([]byte, store.SecretMeta, error) {
+	conn, err := st.GetConnection(ctx, connID)
+	if err != nil {
+		return nil, store.SecretMeta{}, err
+	}
+	return st.GetSecret(ctx, conn, field)
+}
+
 func (p *connSecretProvider) GetSecret(ctx context.Context, connID, field string) (gpp.ResolvedSecret, error) {
 	id := p.connID
 	if id == "" {
 		id = connID
 	}
-	pt, meta, err := p.store.GetSecret(ctx, id, field)
+	pt, meta, err := secretOfConnection(ctx, p.store, id, field)
 	if err != nil {
 		return gpp.ResolvedSecret{}, err
 	}
@@ -1285,12 +1296,12 @@ func (p *connSecretProvider) GetLogin(ctx context.Context, connID, field string)
 	if id == "" {
 		id = connID
 	}
-	pt, meta, err := p.store.GetSecret(ctx, id, field)
+	pt, meta, err := secretOfConnection(ctx, p.store, id, field)
 	if err != nil {
 		return gpp.ResolvedLogin{}, err
 	}
 	user := ""
-	if uBytes, _, uerr := p.store.GetSecret(ctx, id, "/credentials/user"); uerr == nil {
+	if uBytes, _, uerr := secretOfConnection(ctx, p.store, id, "/credentials/user"); uerr == nil {
 		user = string(uBytes)
 		vault.ZeroBytes(uBytes)
 	} else if conn, cerr := p.store.GetConnection(ctx, id); cerr == nil {
@@ -1374,15 +1385,15 @@ func (p *draftSecretProvider) GetMeta(ctx context.Context, _ string, field strin
 
 func (e *Engine) extMCPSecretResolver(connID string) extmcp.SecretResolver {
 	return extmcp.SecretResolverFunc(func(ctx context.Context, field string) ([]byte, error) {
-		pt, _, err := e.store.GetSecret(ctx, connID, normalizePointer(field))
+		conn, err := e.store.GetConnection(ctx, connID)
 		if err != nil {
 			return nil, err
 		}
-		if conn, cerr := e.store.GetConnection(ctx, connID); cerr == nil {
-			learnConnectionSecret(conn.Name, conn.Type, conn.ConfigJSON, pt)
-		} else {
-			learnConnectionSecret("", "", nil, pt)
+		pt, _, err := e.store.GetSecret(ctx, conn, normalizePointer(field))
+		if err != nil {
+			return nil, err
 		}
+		learnConnectionSecret(conn.Name, conn.Type, conn.ConfigJSON, pt)
 		return pt, nil
 	})
 }

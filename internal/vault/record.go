@@ -27,25 +27,42 @@ var ErrRecordNotFound = errors.New("vault: integrity record not found")
 // MaxRecordBytes caps the size of an integrity record.
 const MaxRecordBytes = 64 * 1024
 
-const integrityRecordFile = "integrity-record.json"
+// MaxRegistryBytes caps the size of the recorded registry of protected rows.
+const MaxRegistryBytes = 32 << 20
+
+const (
+	integrityRecordFile   = "integrity-record.json"
+	integrityRegistryFile = "integrity-registry.json"
+)
 
 // IntegrityRecord returns the store of GRAI's integrity record: the owner-only
 // file <home>/vault/integrity-record.json, written atomically and read without
 // following links.
 func (v *Vault) IntegrityRecord() RecordStore {
-	return fileRecordStore{path: filepath.Join(v.dir, integrityRecordFile)}
+	return fileRecordStore{path: filepath.Join(v.dir, integrityRecordFile), name: integrityRecordFile, limit: MaxRecordBytes}
 }
 
-type fileRecordStore struct{ path string }
+// IntegrityRegistry returns the store of the recorded registry: the list of
+// protected rows GRAI wrote, whose digest the integrity record holds. It is the
+// owner-only file <home>/vault/integrity-registry.json. With it GRAI can tell
+// which rows a grai.db restored from an older copy changed.
+func (v *Vault) IntegrityRegistry() RecordStore {
+	return fileRecordStore{path: filepath.Join(v.dir, integrityRegistryFile), name: integrityRegistryFile, limit: MaxRegistryBytes}
+}
+
+type fileRecordStore struct {
+	path, name string
+	limit      int64
+}
 
 func (f fileRecordStore) Name() string  { return ProtectionFile }
-func (f fileRecordStore) Where() string { return "vault/" + integrityRecordFile }
+func (f fileRecordStore) Where() string { return "vault/" + f.name }
 
 func (f fileRecordStore) Load() ([]byte, error) {
 	if _, err := os.Lstat(f.path); errors.Is(err, os.ErrNotExist) {
 		return nil, ErrRecordNotFound
 	}
-	b, err := readFileNoFollow(f.path, MaxRecordBytes)
+	b, err := readFileNoFollow(f.path, f.limit)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrRecordNotFound
 	}
@@ -53,8 +70,8 @@ func (f fileRecordStore) Load() ([]byte, error) {
 }
 
 func (f fileRecordStore) Store(data []byte) error {
-	if len(data) > MaxRecordBytes {
-		return fmt.Errorf("vault: integrity record of %d bytes exceeds %d", len(data), MaxRecordBytes)
+	if int64(len(data)) > f.limit {
+		return fmt.Errorf("vault: %s of %d bytes exceeds %d", f.name, len(data), f.limit)
 	}
 	return atomicWriteFile(f.path, data, 0o600)
 }

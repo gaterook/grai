@@ -184,7 +184,7 @@ func TestZeroSecretRepoOnboardingAndChangeRequestApproval(t *testing.T) {
 	if !detail.HasCredentials || len(detail.Tools) == 0 {
 		t.Fatalf("expected credentials + tools, got creds=%v tools=%d", detail.HasCredentials, len(detail.Tools))
 	}
-	pt, _, err := eng.Store().GetSecret(ctx, detail.ID, "/credentials/password")
+	pt, _, err := secretOfConnection(ctx, eng.Store(), detail.ID, "/credentials/password")
 	if err != nil {
 		t.Fatalf("GetSecret: %v", err)
 	}

@@ -202,7 +202,7 @@ func (e *Engine) seedSecretFingerprints(ctx context.Context) {
 			continue
 		}
 		for _, f := range fields {
-			if pt, _, err := e.store.GetSecret(ctx, c.ID, f); err == nil {
+			if pt, _, err := e.store.GetSecret(ctx, c, f); err == nil {
 				learnConnectionSecret(c.Name, c.Type, c.ConfigJSON, pt)
 				vault.ZeroBytes(pt)
 			}

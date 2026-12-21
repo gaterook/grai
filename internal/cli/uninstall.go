@@ -287,7 +287,7 @@ func removeInstallation(root *os.Root, purge bool) error {
 			if err := vault.DeleteMasterKey(home); err != nil {
 				return err
 			}
-			files = append(files, "vault/master.key", "vault/master.key.dpapi", "vault/keyring.json", "vault/integrity-record.json")
+			files = append(files, "vault/master.key", "vault/master.key.dpapi", "vault/keyring.json", "vault/integrity-record.json", "vault/integrity-registry.json")
 		}
 		if db, err := root.Lstat("grai.db"); err == nil && db.Mode().IsRegular() {
 			files = append(files, "grai.db", "grai.db-wal", "grai.db-shm", "grai.db-journal")

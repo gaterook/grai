@@ -43,12 +43,14 @@ func (c *testClock) set(t time.Time) {
 }
 
 // testHome is a GRAI home with a file-mode vault (never the OS keystore) and a clock.
-// Its outside record is the vault's file unless records is set.
+// Its outside record is the vault's file unless records is set, and its recorded
+// registry the vault's file unless registry is set.
 type testHome struct {
-	dir     string
-	vault   *vault.Vault
-	clock   *testClock
-	records vault.RecordStore
+	dir      string
+	vault    *vault.Vault
+	clock    *testClock
+	records  vault.RecordStore
+	registry vault.RecordStore
 }
 
 func newTestHome(t *testing.T) *testHome {
@@ -65,8 +67,11 @@ func newTestHome(t *testing.T) *testHome {
 // options are the store options of the home: its clock and record store, and
 // no waiting between record reads or writes.
 func (h *testHome) options() OpenOptions {
-	return OpenOptions{Clock: h.clock.now, Records: h.records, RecordReadTries: 1, RecordGap: time.Millisecond}
+	return OpenOptions{Clock: h.clock.now, Records: h.records, Registry: h.registry, RecordReadTries: 1, RecordGap: time.Millisecond}
 }
+
+// regs is the home's recorded registry in memory (memHome).
+func (h *testHome) regs() *memRecords { return h.registry.(*memRecords) }
 
 // open opens a store on the home; the test closes it when it ends.
 func (h *testHome) open(t *testing.T) *Store {
@@ -89,16 +94,22 @@ func (h *testHome) recordPath() string {
 }
 
 // asEarlierRelease turns the home into one of a release before GRAI protected
-// its records: no integrity head, no outside record, no audit row MACs and no
-// secret binding marker. It closes st.
+// its records: no integrity head, no outside record or recorded registry, no
+// registry, no audit, grant or draft row MACs, no secret binding marker, and
+// endpoints, connections and tool pairs signed for the purposes of that
+// release. It closes st.
 func (h *testHome) asEarlierRelease(t *testing.T, st *Store) {
 	t.Helper()
+	signAsEarlierRelease(t, st)
 	for _, q := range []string{
 		`DELETE FROM meta WHERE key IN ('integrity.head', 'secrets.aad')`,
+		`DELETE FROM integrity_rows`,
 		`DROP TRIGGER IF EXISTS trg_audit_tool_calls_no_update`,
 		`DROP TRIGGER IF EXISTS trg_audit_setup_changes_no_update`,
 		`UPDATE audit_tool_calls SET row_mac = ''`,
 		`UPDATE audit_setup_changes SET row_mac = ''`,
+		`UPDATE client_grants SET row_mac = ''`,
+		`UPDATE connection_drafts SET row_mac = ''`,
 	} {
 		rawExec(t, st, q)
 	}
@@ -108,13 +119,49 @@ func (h *testHome) asEarlierRelease(t *testing.T, st *Store) {
 	h.removeRecord(t)
 }
 
+// signAsEarlierRelease signs the endpoints, connections and tool pairs with
+// the purposes of a release before GRAI protected its records.
+func signAsEarlierRelease(t *testing.T, st *Store) {
+	t.Helper()
+	ctx := context.Background()
+	v := st.Vault()
+	eps, err := st.ListEndpoints(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range eps {
+		payload, _ := endpointMACPayload(e)
+		rawExec(t, st, `UPDATE endpoints SET row_mac=? WHERE id=?`, v.RowMAC(purposeEndpointV1, payload), e.ID)
+	}
+	conns, err := st.ListConnections(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range conns {
+		payload, _ := connectionMACPayload(c)
+		rawExec(t, st, `UPDATE connections SET row_mac=? WHERE id=?`, v.RowMAC(purposeConnectionV1, payload), c.ID)
+	}
+	pairs, err := st.queryToolPairs(ctx, `SELECT `+toolPairCols+` FROM tool_pairs`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range pairs {
+		payload, _ := toolPairMACPayload(p)
+		rawExec(t, st, `UPDATE tool_pairs SET row_mac=? WHERE id=?`, v.RowMAC(purposeToolPairV1, payload), p.ID)
+	}
+}
+
+// removeRecord removes the outside record and the recorded registry.
 func (h *testHome) removeRecord(t *testing.T) {
 	t.Helper()
 	if m, ok := h.records.(*memRecords); ok {
 		m.set(nil)
-		return
+	} else if err := os.Remove(h.recordPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
 	}
-	if err := os.Remove(h.recordPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if m, ok := h.registry.(*memRecords); ok {
+		m.set(nil)
+	} else if err := os.Remove(filepath.Join(h.dir, "vault", "integrity-registry.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
 }
@@ -222,6 +269,42 @@ func openTestStore(t *testing.T) (*Store, *testClock) {
 	t.Helper()
 	h := newTestHome(t)
 	return h.open(t), h.clock
+}
+
+// vouchForSecret makes GRAI's registry in memory name a stored secret row as
+// it is now, as if GRAI had written it, so that a test reaches the second
+// check behind the registry: the binding of the ciphertext to its slot.
+func vouchForSecret(t *testing.T, st *Store, table, ownerID, field string) {
+	t.Helper()
+	col, key := "connection_id", secretKey(ownerID, field)
+	if table == "draft_secrets" {
+		col, key = "draft_id", draftSecretKey(ownerID, field)
+	}
+	var version int
+	var ct []byte
+	if err := st.DB().QueryRowContext(context.Background(),
+		`SELECT version, ciphertext FROM `+table+` WHERE `+col+` = ? AND field = ?`, ownerID, field).Scan(&version, &ct); err != nil {
+		t.Fatal(err)
+	}
+	in := st.integ
+	in.stateMu.Lock()
+	reg := make(map[string]regEntry, len(in.reg)+1)
+	for k, e := range in.reg {
+		reg[k] = e
+	}
+	reg[key] = regEntry{Tag: secretTag(version, ct), Owner: secretOwner(ownerID)}
+	in.reg = reg
+	in.stateMu.Unlock()
+}
+
+// connOf reads a connection through the store, as callers of GetSecret do.
+func connOf(t *testing.T, st *Store, id string) Connection {
+	t.Helper()
+	c, err := st.GetConnection(context.Background(), id)
+	if err != nil {
+		t.Fatalf("GetConnection(%s): %v", id, err)
+	}
+	return c
 }
 
 // rawExec changes grai.db behind the store's back, as another program would.

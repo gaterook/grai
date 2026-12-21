@@ -902,13 +902,21 @@ func (s *Service) VerifyBeforeExecute(ctx context.Context, id string, opts Verif
 		return VerifiedApproval{}, fmt.Errorf("%w: endpoint %s is disabled", ErrVerifyRefused, ep.Slug)
 	}
 
-	// 3. Verify Client Grant is not revoked.
-	if grant, err := s.store.GetClientGrant(ctx, row.ClientID); err == nil {
-		if grant.Status != "active" || grant.RevokedAt != nil {
-			return VerifiedApproval{}, fmt.Errorf("%w: client grant %s was revoked", ErrVerifyRefused, row.ClientID)
-		}
-	} else if !errors.Is(err, store.ErrNotFound) {
+	// 3. The client's access record must exist, be the one GRAI wrote last and
+	// be active: a grant removed or changed outside GRAI counts as revoked.
+	grant, err := s.store.GetClientGrant(ctx, row.ClientID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return VerifiedApproval{}, err
+	}
+	if err != nil || !store.VerifyClientGrant(v, grant) || grant.EndpointID != row.EndpointID {
+		label := row.ClientLabel
+		if label == "" {
+			label = row.ClientID
+		}
+		return VerifiedApproval{}, fmt.Errorf("%w: the access record of client %s is missing or was changed outside GRAI", ErrVerifyRefused, label)
+	}
+	if grant.Status != "active" || grant.RevokedAt != nil {
+		return VerifiedApproval{}, fmt.Errorf("%w: client grant %s was revoked", ErrVerifyRefused, row.ClientID)
 	}
 
 	res := VerifiedApproval{
@@ -917,6 +925,30 @@ func (s *Service) VerifyBeforeExecute(ctx context.Context, id string, opts Verif
 	}
 
 	if row.Kind == store.ApprovalKindChangeRequest {
+		// The rows a change request changes must be the ones GRAI wrote last:
+		// the connection it names when it exists (a new connection's request
+		// names its draft, which the commit reads through the store, refusing
+		// a changed one) and the tool pair of a tool's change.
+		conn, err := s.store.GetConnection(ctx, row.ConnectionID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return VerifiedApproval{}, err
+		}
+		if err == nil {
+			if !store.VerifyConnection(v, conn) {
+				return VerifiedApproval{}, fmt.Errorf("%w: connection %s failed MAC verification", ErrVerifyRefused, conn.Name)
+			}
+			res.Connection = &conn
+			tp, err := s.store.GetToolPair(ctx, row.EndpointID, row.ConnectionID, row.ToolName)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return VerifiedApproval{}, err
+			}
+			if err == nil {
+				if !store.VerifyToolPair(v, tp) {
+					return VerifiedApproval{}, fmt.Errorf("%w: tool pair %s failed MAC verification", ErrVerifyRefused, row.ToolName)
+				}
+				res.ToolPair = &tp
+			}
+		}
 		return res, nil
 	}
 

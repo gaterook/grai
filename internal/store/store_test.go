@@ -194,7 +194,7 @@ func TestConnectionsSecretsPairsGrantsTicketsDrafts(t *testing.T) {
 	if err != nil || meta1.Version != 1 {
 		t.Fatalf("PutSecret v1 failed: %+v err=%v", meta1, err)
 	}
-	pt1, _, err := st.GetSecret(ctx, "cn_1", "/password")
+	pt1, _, err := st.GetSecret(ctx, connOf(t, st, "cn_1"), "/password")
 	if err != nil || string(pt1) != "pw-v1" {
 		t.Fatalf("GetSecret v1 failed: %q err=%v", pt1, err)
 	}
@@ -202,7 +202,7 @@ func TestConnectionsSecretsPairsGrantsTicketsDrafts(t *testing.T) {
 	if err != nil || meta2.Version != 2 {
 		t.Fatalf("PutSecret v2 failed: %+v err=%v", meta2, err)
 	}
-	pt2, _, _ := st.GetSecret(ctx, "cn_1", "/password")
+	pt2, _, _ := st.GetSecret(ctx, connOf(t, st, "cn_1"), "/password")
 	if string(pt2) != "pw-v2" {
 		t.Fatalf("GetSecret v2 = %q, want pw-v2", pt2)
 	}
@@ -330,8 +330,8 @@ type memKeyProtector struct {
 	keys map[string][]byte
 }
 
-func (m *memKeyProtector) Name() string               { return m.name }
-func (m *memKeyProtector) Available() (bool, string)  { return true, "in-memory test keystore" }
+func (m *memKeyProtector) Name() string                { return m.name }
+func (m *memKeyProtector) Available() (bool, string)   { return true, "in-memory test keystore" }
 func (m *memKeyProtector) Delete(_, acct string) error { delete(m.keys, acct); return nil }
 func (m *memKeyProtector) Store(_, acct string, key []byte) error {
 	cp := make([]byte, len(key))
@@ -400,7 +400,7 @@ func TestStoreOpensSeamlessKeyProtectionMigration(t *testing.T) {
 	}
 	defer st2.Close()
 
-	got, _, err := st2.GetSecret(ctx, conn.ID, "/credentials/password")
+	got, _, err := st2.GetSecret(ctx, *conn, "/credentials/password")
 	if err != nil {
 		t.Fatalf("GetSecret after migration: %v", err)
 	}

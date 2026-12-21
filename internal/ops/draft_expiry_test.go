@@ -34,12 +34,20 @@ func TestCommitKeepsTheDraftAndMaintenancePurgesExpiredOnes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.SetDraftSecretDirect(ctx, draft.ID, "", []byte("pw"), "cli-direct"); err != nil {
+	// The draft is about to expire when the AI commits it: GRAI writes it again
+	// with a minute left (an expiry changed in grai.db would be a changed draft).
+	d0, err := eng.store.GetConnectionDraft(ctx, draft.ID)
+	if err != nil {
 		t.Fatal(err)
 	}
-	// The draft is about to expire when the AI commits it.
-	soon := eng.store.Now().Add(time.Minute).UnixMilli()
-	if _, err := eng.store.DB().ExecContext(ctx, `UPDATE connection_drafts SET expires_at = ? WHERE id = ?`, soon, draft.ID); err != nil {
+	if err := eng.store.DeleteConnectionDraft(ctx, draft.ID); err != nil {
+		t.Fatal(err)
+	}
+	d0.ExpiresAt, d0.RowMAC = eng.store.Now().Add(time.Minute).UnixMilli(), ""
+	if err := eng.store.CreateConnectionDraft(ctx, &d0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.SetDraftSecretDirect(ctx, draft.ID, "", []byte("pw"), "cli-direct"); err != nil {
 		t.Fatal(err)
 	}
 	res, err := eng.CommitDraft(ctx, CommitDraftRequest{DraftID: draft.ID, ClientName: "codex"})

@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +52,9 @@ type OpenOptions struct {
 	ReadOnly bool
 	// Records overrides the outside record store (tests); nil means the vault's.
 	Records vault.RecordStore
+	// Registry overrides where the recorded registry is kept (tests); nil means
+	// the vault's file next to the record.
+	Registry vault.RecordStore
 	// Clock overrides time.Now.
 	Clock func() time.Time
 	// RecordReadTries and RecordReadGap set how often an outside record read that
@@ -137,12 +142,16 @@ func newStore(db *sql.DB, dbPath string, v *vault.Vault, opts OpenOptions, clock
 	if rs == nil {
 		rs = v.IntegrityRecord()
 	}
+	regs := opts.Registry
+	if regs == nil {
+		regs = v.IntegrityRegistry()
+	}
 	gap := opts.RecordGap
 	if gap <= 0 {
 		gap = time.Second
 	}
 	s := &Store{db: db, dbPath: dbPath, vault: v, now: clock}
-	s.integ = &integrity{v: v, readOnly: readOnly, rec: newRecorder(rs, gap), now: clock}
+	s.integ = &integrity{v: v, readOnly: readOnly, rec: newRecorder(rs, regs, gap), now: clock}
 	s.integ.rec.onWritten = s.seal
 	return s
 }
@@ -172,6 +181,17 @@ func openReadOnly(homeDir string, v *vault.Vault, opts OpenOptions, clock func()
 // initReadOnly checks what init would write, without writing.
 func (s *Store) initReadOnly(opts OpenOptions) error {
 	ctx := context.Background()
+	var one int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'integrity_rows'`).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		// A database of an earlier release: GRAI must start once to protect it.
+		s.integ.notProtected = true
+		s.integ.head = integrityHead{V: integrityHeadVersion}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("store: read schema: %w", err)
+	}
 	for _, c := range schemaV4Columns {
 		ok, err := hasColumn(ctx, s.db, c.table, c.column)
 		if err != nil {
@@ -263,9 +283,13 @@ func (s *Store) init(opts OpenOptions) error {
 		return ErrKeyringRollback
 	}
 
-	// Apply schema v3 (non-breaking companion audit detail tables).
+	// Apply schema v3 (non-breaking companion audit detail tables) and the
+	// registry of protected rows.
 	if _, err := s.db.ExecContext(ctx, schemaV3SQL); err != nil {
 		return fmt.Errorf("store: apply schema v3: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, schemaV4SQL); err != nil {
+		return fmt.Errorf("store: apply schema v4: %w", err)
 	}
 	if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, ?), (4, ?)`, nowMs, nowMs); err != nil {
 		return fmt.Errorf("store: record migration v3 and v4: %w", err)
@@ -277,55 +301,27 @@ func (s *Store) init(opts OpenOptions) error {
 		return fmt.Errorf("store: check integrity: %w", err)
 	}
 
-	// Auto-create unified default endpoint (env = "") if missing, or migrate legacy env='dev' default endpoint atomically.
+	// The default endpoint is created with its defaults with the first head
+	// (upgradeIntegrity). Missing later, it was removed outside GRAI: GRAI
+	// creates it again turned off and read-only (M7).
 	ep, err := s.GetEndpointBySlug(ctx, DefaultEndpointSlug)
-	if errors.Is(err, ErrNotFound) {
-		ep = Endpoint{
-			ID:         DefaultEndpointID,
-			Slug:       DefaultEndpointSlug,
-			Name:       "Default",
-			Env:        "",
-			ReadOnly:   false,
-			Enabled:    true,
-			LimitsJSON: json.RawMessage(`{}`),
-			CreatedAt:  nowMs,
-			UpdatedAt:  nowMs,
-		}
-		if err := s.CreateEndpoint(ctx, &ep); err != nil {
+	switch {
+	case errors.Is(err, ErrNotFound):
+		if err := startupWrite(s.recreateDefaultEndpoint(ctx)); err != nil {
 			return fmt.Errorf("store: create default endpoint: %w", err)
 		}
-		if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, ?)`, nowMs); err != nil {
-			return fmt.Errorf("store: record migration v2: %w", err)
-		}
-	} else if err != nil {
+	case err != nil:
 		return err
-	} else if ep.ID == DefaultEndpointID && strings.EqualFold(strings.TrimSpace(ep.Env), "dev") && VerifyEndpoint(s.vault, ep) {
-		// Upgrade pre-unified default endpoint ('dev' -> '') atomically, re-signing its Row MAC.
+	case ep.ID == DefaultEndpointID && strings.EqualFold(strings.TrimSpace(ep.Env), "dev") && VerifyEndpoint(s.vault, ep):
+		// Upgrade the pre-unified default endpoint ('dev' -> '').
 		ep.Env = ""
-		ep.UpdatedAt = nowMs
-		if len(ep.LimitsJSON) == 0 {
-			ep.LimitsJSON = json.RawMessage(`{}`)
-		}
-		if err := SignEndpoint(s.vault, &ep); err != nil {
-			return fmt.Errorf("store: sign migrated default endpoint: %w", err)
-		}
-		if err := s.WithTx(ctx, func(tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx,
-				`UPDATE endpoints SET env=?, updated_at=?, row_mac=? WHERE id=?`,
-				ep.Env, ep.UpdatedAt, ep.RowMAC, ep.ID); err != nil {
-				return err
-			}
-			_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, ?)`, nowMs)
-			return err
-		}); err != nil {
+		if err := startupWrite(s.UpdateEndpoint(ctx, &ep)); err != nil {
 			return fmt.Errorf("store: migrate default endpoint to unified: %w", err)
 		}
-	} else {
-		if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, ?)`, nowMs); err != nil {
-			return fmt.Errorf("store: record migration v2: %w", err)
-		}
 	}
-
+	if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, ?)`, nowMs); err != nil {
+		return fmt.Errorf("store: record migration v2: %w", err)
+	}
 	return nil
 }
 
@@ -379,9 +375,62 @@ func (s *Store) SetMeta(ctx context.Context, key, value string) error {
 	return err
 }
 
+// ── Protected rows ──────────────────────────────────────────────────────────────────────────────
+
+// view runs fn on a connection of its own while it holds the integrity state
+// for reading, so that what fn reads in grai.db and what it looks up in the
+// registry belong to the same commit (WithTx commits and publishes the new
+// registry under the write lock).
+func (s *Store) view(ctx context.Context, fn func(q queryer, v regView) error) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	s.integ.stateMu.RLock()
+	defer s.integ.stateMu.RUnlock()
+	return fn(conn, trustedView{s.integ})
+}
+
+// checkWrite decides whether a writer may write over cur, the row in grai.db
+// (M2): cur must be the row GRAI wrote last (its MAC verifies and it isn't
+// stale), and a caller that read the row (callerMAC set) must have read cur:
+// another MAC means the row changed since (ErrConflict). Callers build only on
+// rows they verified.
+func checkWrite(curOK bool, curMAC, callerMAC, what string) error {
+	if !curOK {
+		return rowChanged(what, "")
+	}
+	if callerMAC != "" && callerMAC != curMAC {
+		return ErrConflict
+	}
+	return nil
+}
+
 // ── Endpoints ───────────────────────────────────────────────────────────────────────────────────
 
+const endpointCols = `id, slug, name, env, read_only, enabled, limits_json, created_at, updated_at, row_mac`
+
+func (e *Endpoint) mark(v regView) {
+	e.Stale = stale(v, endpointKey(e.ID), e.RowMAC, "")
+}
+
+func getEndpoint(ctx context.Context, q queryer, v regView, where string, arg any) (Endpoint, error) {
+	e, err := scanEndpoint(q.QueryRowContext(ctx, `SELECT `+endpointCols+` FROM endpoints WHERE `+where, arg))
+	if err != nil {
+		return Endpoint{}, err
+	}
+	e.mark(v)
+	return e, nil
+}
+
+// CreateEndpoint inserts a new endpoint. An id GRAI remembers was removed
+// outside GRAI: it isn't created again with new settings (ErrRowChanged).
 func (s *Store) CreateEndpoint(ctx context.Context, e *Endpoint) error {
+	return s.WithTx(ctx, func(tx *sql.Tx) error { return s.createEndpointTx(ctx, tx, s.integ.cur, e) })
+}
+
+func (s *Store) createEndpointTx(ctx context.Context, tx *sql.Tx, st *integStage, e *Endpoint) error {
 	nowMs := s.now().UnixMilli()
 	if e.CreatedAt == 0 {
 		e.CreatedAt = nowMs
@@ -395,79 +444,112 @@ func (s *Store) CreateEndpoint(ctx context.Context, e *Endpoint) error {
 	if err := SignEndpoint(s.vault, e); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx,
+	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO endpoints(id, slug, name, env, read_only, enabled, limits_json, created_at, updated_at, row_mac)
 		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		e.ID, e.Slug, e.Name, e.Env, boolInt(e.ReadOnly), boolInt(e.Enabled), string(e.LimitsJSON),
-		e.CreatedAt, e.UpdatedAt, e.RowMAC)
-	return mapSQLiteErr(err)
-}
-
-func (s *Store) UpdateEndpoint(ctx context.Context, e *Endpoint) error {
-	e.UpdatedAt = s.now().UnixMilli()
-	if len(e.LimitsJSON) == 0 {
-		e.LimitsJSON = json.RawMessage(`{}`)
-	}
-	if err := SignEndpoint(s.vault, e); err != nil {
-		return err
-	}
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE endpoints SET name=?, env=?, read_only=?, enabled=?, limits_json=?, updated_at=?, row_mac=? WHERE id=?`,
-		e.Name, e.Env, boolInt(e.ReadOnly), boolInt(e.Enabled), string(e.LimitsJSON), e.UpdatedAt, e.RowMAC, e.ID)
-	if err != nil {
+		e.CreatedAt, e.UpdatedAt, e.RowMAC); err != nil {
 		return mapSQLiteErr(err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
+	if _, remembered := st.entry(endpointKey(e.ID)); remembered {
+		return rowChanged("endpoint", e.Slug)
 	}
+	st.put(endpointKey(e.ID), e.RowMAC, "")
+	e.Stale = false
 	return nil
+}
+
+// UpdateEndpoint saves e over the endpoint row GRAI wrote last (M2): the row
+// in grai.db must verify (MAC and registry), and when e was read through the
+// store it must still be that row. The slug doesn't change.
+func (s *Store) UpdateEndpoint(ctx context.Context, e *Endpoint) error {
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		st := s.integ.cur
+		cur, err := getEndpoint(ctx, tx, st, `id=?`, e.ID)
+		if err != nil {
+			return err
+		}
+		if err := checkWrite(VerifyEndpoint(s.vault, cur), cur.RowMAC, e.RowMAC, "endpoint "+cur.Slug); err != nil {
+			return err
+		}
+		e.Slug, e.CreatedAt = cur.Slug, cur.CreatedAt
+		e.UpdatedAt = s.now().UnixMilli()
+		if len(e.LimitsJSON) == 0 {
+			e.LimitsJSON = json.RawMessage(`{}`)
+		}
+		if err := SignEndpoint(s.vault, e); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx,
+			`UPDATE endpoints SET name=?, env=?, read_only=?, enabled=?, limits_json=?, updated_at=?, row_mac=? WHERE id=? AND row_mac=?`,
+			e.Name, e.Env, boolInt(e.ReadOnly), boolInt(e.Enabled), string(e.LimitsJSON), e.UpdatedAt, e.RowMAC, e.ID, cur.RowMAC)
+		if err != nil {
+			return mapSQLiteErr(err)
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return ErrConflict
+		}
+		st.put(endpointKey(e.ID), e.RowMAC, "")
+		e.Stale = false
+		return nil
+	})
 }
 
 func (s *Store) GetEndpoint(ctx context.Context, id string) (Endpoint, error) {
-	return scanEndpoint(s.db.QueryRowContext(ctx,
-		`SELECT id, slug, name, env, read_only, enabled, limits_json, created_at, updated_at, row_mac FROM endpoints WHERE id=?`, id))
+	var e Endpoint
+	err := s.view(ctx, func(q queryer, v regView) (err error) {
+		e, err = getEndpoint(ctx, q, v, `id=?`, id)
+		return err
+	})
+	return e, err
 }
 
 func (s *Store) GetEndpointBySlug(ctx context.Context, slug string) (Endpoint, error) {
-	return scanEndpoint(s.db.QueryRowContext(ctx,
-		`SELECT id, slug, name, env, read_only, enabled, limits_json, created_at, updated_at, row_mac FROM endpoints WHERE slug=?`, slug))
+	var e Endpoint
+	err := s.view(ctx, func(q queryer, v regView) (err error) {
+		e, err = getEndpoint(ctx, q, v, `slug=?`, slug)
+		return err
+	})
+	return e, err
 }
 
 func (s *Store) ListEndpoints(ctx context.Context) ([]Endpoint, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, slug, name, env, read_only, enabled, limits_json, created_at, updated_at, row_mac FROM endpoints ORDER BY created_at ASC, id ASC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	var out []Endpoint
-	for rows.Next() {
-		var e Endpoint
-		var ro, en int
-		var lim string
-		if err := rows.Scan(&e.ID, &e.Slug, &e.Name, &e.Env, &ro, &en, &lim, &e.CreatedAt, &e.UpdatedAt, &e.RowMAC); err != nil {
-			return nil, err
+	err := s.view(ctx, func(q queryer, v regView) error {
+		rows, err := q.QueryContext(ctx, `SELECT `+endpointCols+` FROM endpoints ORDER BY created_at ASC, id ASC`)
+		if err != nil {
+			return err
 		}
-		e.ReadOnly = ro != 0
-		e.Enabled = en != 0
-		e.LimitsJSON = json.RawMessage(lim)
-		out = append(out, e)
-	}
-	return out, rows.Err()
+		defer rows.Close()
+		for rows.Next() {
+			e, err := scanEndpoint(rows)
+			if err != nil {
+				return err
+			}
+			e.mark(v)
+			out = append(out, e)
+		}
+		return rows.Err()
+	})
+	return out, err
 }
 
+// DeleteEndpoint removes an endpoint with its tool pairs and client grants.
 func (s *Store) DeleteEndpoint(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM endpoints WHERE id=?`, id)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `DELETE FROM endpoints WHERE id=?`, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		s.integ.cur.delEndpointRows(id)
+		return nil
+	})
 }
 
-func scanEndpoint(row *sql.Row) (Endpoint, error) {
+func scanEndpoint(row interface{ Scan(...any) error }) (Endpoint, error) {
 	var e Endpoint
 	var ro, en int
 	var lim string
@@ -486,6 +568,23 @@ func scanEndpoint(row *sql.Row) (Endpoint, error) {
 
 // ── Connections ─────────────────────────────────────────────────────────────────────────────────
 
+const connectionCols = `id, name, type, env, config_json, config_version, enabled, metadata_json, created_at, updated_at, row_mac`
+
+func (c *Connection) mark(v regView) {
+	c.Stale = stale(v, connectionKey(c.ID), c.RowMAC, "")
+}
+
+func getConnection(ctx context.Context, q queryer, v regView, where string, arg any) (Connection, error) {
+	c, err := scanConnection(q.QueryRowContext(ctx, `SELECT `+connectionCols+` FROM connections WHERE `+where, arg))
+	if err != nil {
+		return Connection{}, err
+	}
+	c.mark(v)
+	return c, nil
+}
+
+// CreateConnection inserts a new connection (ErrRowChanged for an id GRAI
+// remembers was removed outside GRAI).
 func (s *Store) CreateConnection(ctx context.Context, c *Connection) error {
 	nowMs := s.now().UnixMilli()
 	if c.CreatedAt == 0 {
@@ -504,17 +603,28 @@ func (s *Store) CreateConnection(ctx context.Context, c *Connection) error {
 	if err := SignConnection(s.vault, c); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO connections(id, name, type, env, config_json, config_version, enabled, metadata_json, created_at, updated_at, row_mac)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		c.ID, c.Name, c.Type, c.Env, string(c.ConfigJSON), c.ConfigVersion, boolInt(c.Enabled),
-		string(c.MetadataJSON), c.CreatedAt, c.UpdatedAt, c.RowMAC)
-	return mapSQLiteErr(err)
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		st := s.integ.cur
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO connections(id, name, type, env, config_json, config_version, enabled, metadata_json, created_at, updated_at, row_mac)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			c.ID, c.Name, c.Type, c.Env, string(c.ConfigJSON), c.ConfigVersion, boolInt(c.Enabled),
+			string(c.MetadataJSON), c.CreatedAt, c.UpdatedAt, c.RowMAC); err != nil {
+			return mapSQLiteErr(err)
+		}
+		if _, remembered := st.entry(connectionKey(c.ID)); remembered {
+			return rowChanged("connection", c.Name)
+		}
+		st.put(connectionKey(c.ID), c.RowMAC, "")
+		c.Stale = false
+		return nil
+	})
 }
 
 // UpdateDiscovery publishes the result of a successful connector probe only
-// for the exact signed connection that was tested. Discovery affects resource
-// resolution, so a change must invalidate outstanding approvals too.
+// for the exact signed connection that was tested: c must verify and still be
+// the connection row GRAI wrote last. Discovery affects resource resolution,
+// so a change must invalidate outstanding approvals too.
 func (s *Store) UpdateDiscovery(ctx context.Context, c Connection, metadata json.RawMessage) error {
 	if !VerifyConnection(s.vault, c) || !json.Valid(metadata) {
 		return ErrConflict
@@ -522,91 +632,164 @@ func (s *Store) UpdateDiscovery(ctx context.Context, c Connection, metadata json
 	if string(metadata) == string(c.MetadataJSON) {
 		return nil
 	}
-	oldMAC := c.RowMAC
-	c.MetadataJSON = metadata
-	c.ConfigVersion++
-	if err := SignConnection(s.vault, &c); err != nil {
-		return err
-	}
-	result, err := s.db.ExecContext(ctx,
-		`UPDATE connections SET metadata_json=?, config_version=?, updated_at=?, row_mac=? WHERE id=? AND row_mac=? AND config_version=?`,
-		string(metadata), c.ConfigVersion, s.now().UnixMilli(), c.RowMAC, c.ID, oldMAC, c.ConfigVersion-1)
-	if err != nil {
-		return mapSQLiteErr(err)
-	}
-	if n, err := result.RowsAffected(); err != nil || n != 1 {
-		return ErrConflict
-	}
-	return nil
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		st := s.integ.cur
+		cur, err := getConnection(ctx, tx, st, `id=?`, c.ID)
+		if err != nil {
+			return ErrConflict
+		}
+		if !VerifyConnection(s.vault, cur) || cur.RowMAC != c.RowMAC || cur.ConfigVersion != c.ConfigVersion {
+			return ErrConflict
+		}
+		next := cur
+		next.MetadataJSON = metadata
+		next.ConfigVersion++
+		next.UpdatedAt = s.now().UnixMilli()
+		if err := SignConnection(s.vault, &next); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx,
+			`UPDATE connections SET metadata_json=?, config_version=?, updated_at=?, row_mac=? WHERE id=? AND row_mac=? AND config_version=?`,
+			string(metadata), next.ConfigVersion, next.UpdatedAt, next.RowMAC, c.ID, cur.RowMAC, cur.ConfigVersion)
+		if err != nil {
+			return mapSQLiteErr(err)
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return ErrConflict
+		}
+		st.put(connectionKey(c.ID), next.RowMAC, "")
+		return nil
+	})
 }
 
+// UpdateConnection saves c over the connection row GRAI wrote last (M2), with
+// the next config version: the row in grai.db must verify (MAC and registry),
+// and when c was read through the store it must still be that row.
 func (s *Store) UpdateConnection(ctx context.Context, c *Connection) error {
-	c.ConfigVersion++
-	c.UpdatedAt = s.now().UnixMilli()
-	if len(c.ConfigJSON) == 0 {
-		c.ConfigJSON = json.RawMessage(`{}`)
-	}
-	if len(c.MetadataJSON) == 0 {
-		c.MetadataJSON = json.RawMessage(`{}`)
-	}
-	if err := SignConnection(s.vault, c); err != nil {
-		return err
-	}
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE connections SET name=?, type=?, env=?, config_json=?, config_version=?, enabled=?, metadata_json=?, updated_at=?, row_mac=? WHERE id=?`,
-		c.Name, c.Type, c.Env, string(c.ConfigJSON), c.ConfigVersion, boolInt(c.Enabled),
-		string(c.MetadataJSON), c.UpdatedAt, c.RowMAC, c.ID)
-	if err != nil {
-		return mapSQLiteErr(err)
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		st := s.integ.cur
+		cur, err := getConnection(ctx, tx, st, `id=?`, c.ID)
+		if err != nil {
+			return err
+		}
+		if err := checkWrite(VerifyConnection(s.vault, cur), cur.RowMAC, c.RowMAC, "connection "+cur.Name); err != nil {
+			return err
+		}
+		c.ConfigVersion = cur.ConfigVersion + 1
+		c.CreatedAt = cur.CreatedAt
+		c.UpdatedAt = s.now().UnixMilli()
+		if len(c.ConfigJSON) == 0 {
+			c.ConfigJSON = json.RawMessage(`{}`)
+		}
+		if len(c.MetadataJSON) == 0 {
+			c.MetadataJSON = json.RawMessage(`{}`)
+		}
+		if err := SignConnection(s.vault, c); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx,
+			`UPDATE connections SET name=?, type=?, env=?, config_json=?, config_version=?, enabled=?, metadata_json=?, updated_at=?, row_mac=? WHERE id=? AND row_mac=?`,
+			c.Name, c.Type, c.Env, string(c.ConfigJSON), c.ConfigVersion, boolInt(c.Enabled),
+			string(c.MetadataJSON), c.UpdatedAt, c.RowMAC, c.ID, cur.RowMAC)
+		if err != nil {
+			return mapSQLiteErr(err)
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return ErrConflict
+		}
+		st.put(connectionKey(c.ID), c.RowMAC, "")
+		c.Stale = false
+		return nil
+	})
+}
+
+// ReplaceConnection is the person's save of a connection that may have been
+// changed outside GRAI (design 7.3): after the page warned that the connection
+// was changed and the person checked every setting, it writes c (what the form
+// shows) over the row in grai.db whatever that row's state, with the next
+// config version. Callers use it only for the person's save in the page.
+// seenMAC is the row MAC of the row the form showed: when the row changed
+// since, nothing is written (ErrConflict).
+func (s *Store) ReplaceConnection(ctx context.Context, c *Connection, seenMAC string) error {
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		st := s.integ.cur
+		cur, err := scanConnection(tx.QueryRowContext(ctx, `SELECT `+connectionCols+` FROM connections WHERE id=?`, c.ID))
+		if err != nil {
+			return err
+		}
+		if cur.RowMAC != seenMAC {
+			return ErrConflict
+		}
+		c.ConfigVersion = cur.ConfigVersion + 1
+		c.CreatedAt = cur.CreatedAt
+		c.UpdatedAt = s.now().UnixMilli()
+		if len(c.ConfigJSON) == 0 {
+			c.ConfigJSON = json.RawMessage(`{}`)
+		}
+		if len(c.MetadataJSON) == 0 {
+			c.MetadataJSON = json.RawMessage(`{}`)
+		}
+		if err := SignConnection(s.vault, c); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx,
+			`UPDATE connections SET name=?, type=?, env=?, config_json=?, config_version=?, enabled=?, metadata_json=?, updated_at=?, row_mac=? WHERE id=? AND row_mac=?`,
+			c.Name, c.Type, c.Env, string(c.ConfigJSON), c.ConfigVersion, boolInt(c.Enabled),
+			string(c.MetadataJSON), c.UpdatedAt, c.RowMAC, c.ID, cur.RowMAC)
+		if err != nil {
+			return mapSQLiteErr(err)
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return ErrConflict
+		}
+		st.put(connectionKey(c.ID), c.RowMAC, "")
+		c.Stale = false
+		return nil
+	})
 }
 
 func (s *Store) GetConnection(ctx context.Context, id string) (Connection, error) {
-	return scanConnection(s.db.QueryRowContext(ctx,
-		`SELECT id, name, type, env, config_json, config_version, enabled, metadata_json, created_at, updated_at, row_mac FROM connections WHERE id=?`, id))
+	var c Connection
+	err := s.view(ctx, func(q queryer, v regView) (err error) {
+		c, err = getConnection(ctx, q, v, `id=?`, id)
+		return err
+	})
+	return c, err
 }
 
 func (s *Store) GetConnectionByName(ctx context.Context, name string) (Connection, error) {
-	return scanConnection(s.db.QueryRowContext(ctx,
-		`SELECT id, name, type, env, config_json, config_version, enabled, metadata_json, created_at, updated_at, row_mac FROM connections WHERE name=?`, name))
+	var c Connection
+	err := s.view(ctx, func(q queryer, v regView) (err error) {
+		c, err = getConnection(ctx, q, v, `name=?`, name)
+		return err
+	})
+	return c, err
 }
 
 func (s *Store) ListConnections(ctx context.Context) ([]Connection, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name, type, env, config_json, config_version, enabled, metadata_json, created_at, updated_at, row_mac FROM connections ORDER BY name ASC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	var out []Connection
-	for rows.Next() {
-		var c Connection
-		var cfg, meta string
-		var en int
-		if err := rows.Scan(&c.ID, &c.Name, &c.Type, &c.Env, &cfg, &c.ConfigVersion, &en, &meta, &c.CreatedAt, &c.UpdatedAt, &c.RowMAC); err != nil {
-			return nil, err
+	err := s.view(ctx, func(q queryer, v regView) error {
+		rows, err := q.QueryContext(ctx, `SELECT `+connectionCols+` FROM connections ORDER BY name ASC`)
+		if err != nil {
+			return err
 		}
-		c.ConfigJSON = json.RawMessage(cfg)
-		c.MetadataJSON = json.RawMessage(meta)
-		c.Enabled = en != 0
-		out = append(out, c)
-	}
-	return out, rows.Err()
+		defer rows.Close()
+		for rows.Next() {
+			c, err := scanConnection(rows)
+			if err != nil {
+				return err
+			}
+			c.mark(v)
+			out = append(out, c)
+		}
+		return rows.Err()
+	})
+	return out, err
 }
 
+// DeleteConnection removes a connection with its secrets and tool pairs.
 func (s *Store) DeleteConnection(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM connections WHERE id=?`, id)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return s.DeleteConnectionAtomic(ctx, id)
 }
 
 // DeleteConnectionAtomic deletes all encrypted secrets, tool pairs, and the connection row
@@ -626,11 +809,12 @@ func (s *Store) DeleteConnectionAtomic(ctx context.Context, id string) error {
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrNotFound
 		}
+		s.integ.cur.delConnectionRows(id)
 		return nil
 	})
 }
 
-func scanConnection(row *sql.Row) (Connection, error) {
+func scanConnection(row interface{ Scan(...any) error }) (Connection, error) {
 	var c Connection
 	var cfg, meta string
 	var en int
@@ -659,6 +843,7 @@ func (s *Store) PutSecret(ctx context.Context, connID, field string, plaintext [
 	nowMs := s.now().UnixMilli()
 	var meta SecretMeta
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		st := s.integ.cur
 		var existingID string
 		var existingVer int
 		err := tx.QueryRowContext(ctx,
@@ -676,6 +861,7 @@ func (s *Store) PutSecret(ctx context.Context, connID, field string, plaintext [
 				id, connID, field, ver, ct, source, string(metadata), nowMs); err != nil {
 				return err
 			}
+			st.put(secretKey(connID, field), secretTag(ver, ct), secretOwner(connID))
 			meta = SecretMeta{ID: id, ConnectionID: connID, Field: field, Version: ver, Source: source, MetadataJSON: metadata, UpdatedAt: nowMs}
 			return nil
 		}
@@ -692,33 +878,66 @@ func (s *Store) PutSecret(ctx context.Context, connID, field string, plaintext [
 			newVer, ct, source, string(metadata), nowMs, existingID); err != nil {
 			return err
 		}
+		st.put(secretKey(connID, field), secretTag(newVer, ct), secretOwner(connID))
 		meta = SecretMeta{ID: existingID, ConnectionID: connID, Field: field, Version: newVer, Source: source, MetadataJSON: metadata, UpdatedAt: nowMs}
 		return nil
 	})
 	return meta, err
 }
 
-// GetSecret decrypts the secret field of a connection. The ciphertext opens only for
-// the connection and field it was written for: a row copied from another connection or
-// field fails with ErrSecretMisplaced, whatever its id column says.
-func (s *Store) GetSecret(ctx context.Context, connID, field string) ([]byte, SecretMeta, error) {
+// GetSecret decrypts a secret field of conn, the connection as the caller read
+// and verified it (M3): GRAI releases a secret only for a connection row that
+// is the one GRAI wrote last, so a host changed outside GRAI never receives
+// it. conn must verify, the row in grai.db must still be conn (ErrConflict when
+// GRAI changed it since), the secret must be the one GRAI stored last for the
+// slot (ErrSecretChanged) and its ciphertext must open for the connection and
+// field (ErrSecretMisplaced).
+func (s *Store) GetSecret(ctx context.Context, conn Connection, field string) ([]byte, SecretMeta, error) {
+	if s.vault.Closed() {
+		return nil, SecretMeta{}, vault.ErrClosed
+	}
+	if !VerifyConnection(s.vault, conn) {
+		return nil, SecretMeta{}, rowChanged("connection", conn.Name)
+	}
 	var m SecretMeta
 	var ct []byte
-	var metaStr string
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id, connection_id, field, version, ciphertext, source, metadata_json, updated_at
-		 FROM secrets WHERE connection_id=? AND field=?`, connID, field).
-		Scan(&m.ID, &m.ConnectionID, &m.Field, &m.Version, &ct, &m.Source, &metaStr, &m.UpdatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, SecretMeta{}, ErrNotFound
-	}
+	err := s.view(ctx, func(q queryer, v regView) error {
+		cur, err := getConnection(ctx, q, v, `id=?`, conn.ID)
+		if errors.Is(err, ErrNotFound) {
+			return rowChanged("connection", conn.Name)
+		}
+		if err != nil {
+			return err
+		}
+		if !VerifyConnection(s.vault, cur) {
+			return rowChanged("connection", conn.Name)
+		}
+		if cur.RowMAC != conn.RowMAC {
+			return ErrConflict
+		}
+		var metaStr string
+		err = q.QueryRowContext(ctx,
+			`SELECT id, connection_id, field, version, ciphertext, source, metadata_json, updated_at
+			 FROM secrets WHERE connection_id=? AND field=?`, conn.ID, field).
+			Scan(&m.ID, &m.ConnectionID, &m.Field, &m.Version, &ct, &m.Source, &metaStr, &m.UpdatedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		m.MetadataJSON = json.RawMessage(metaStr)
+		if stale(v, secretKey(conn.ID, field), secretTag(m.Version, ct), secretOwner(conn.ID)) {
+			return fmt.Errorf("%w (%s of %s)", ErrSecretChanged, field, conn.Name)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, SecretMeta{}, err
 	}
-	m.MetadataJSON = json.RawMessage(metaStr)
-	pt, err := s.vault.DecryptSecretFor(vault.ConnectionSecret(connID), field, m.Version, ct)
+	pt, err := s.vault.DecryptSecretFor(vault.ConnectionSecret(conn.ID), field, m.Version, ct)
 	if err != nil {
-		return nil, SecretMeta{}, secretOpenError(err, field, connID)
+		return nil, SecretMeta{}, secretOpenError(err, field, conn.ID)
 	}
 	return pt, m, nil
 }
@@ -758,46 +977,168 @@ func (s *Store) ListSecretFields(ctx context.Context, connID string) ([]string, 
 }
 
 func (s *Store) DeleteSecret(ctx context.Context, connID, field string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM secrets WHERE connection_id=? AND field=?`, connID, field)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `DELETE FROM secrets WHERE connection_id=? AND field=?`, connID, field)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		s.integ.cur.del(secretKey(connID, field))
+		return nil
+	})
 }
 
 // ── Tool Pairs ──────────────────────────────────────────────────────────────────────────────────
 
+const toolPairCols = `id, endpoint_id, connection_id, tool_name, mode, prod_mode, limits_json, definition_hash, reviewed_definition_json, temp_bypass_until, updated_at, row_mac`
+
+func (p *ToolPair) mark(v regView) {
+	p.Stale = stale(v, toolPairKey(p.ID), p.RowMAC, toolPairOwner(p.EndpointID, p.ConnectionID))
+}
+
+// UpsertToolPair saves a tool pair. Over an existing row it is a protected
+// update (M2): that row must be the one GRAI wrote last (MAC and registry), and
+// when p was read through the store it must still be that row; otherwise
+// nothing is written (ErrRowChanged, or ErrConflict when GRAI changed the row
+// since p was read). A new pair is refused when GRAI remembers one under that
+// id that was removed outside GRAI, or when its tool name has control
+// characters (S11).
 func (s *Store) UpsertToolPair(ctx context.Context, p *ToolPair) error {
+	return s.WithTx(ctx, func(tx *sql.Tx) error { return s.upsertToolPairTx(ctx, tx, s.integ.cur, p) })
+}
+
+func (s *Store) upsertToolPairTx(ctx context.Context, tx *sql.Tx, st *integStage, p *ToolPair) error {
 	p.UpdatedAt = s.now().UnixMilli()
-	if p.ID == "" {
-		p.ID = p.EndpointID + ":" + p.ConnectionID + ":" + p.ToolName
-	}
 	if len(p.LimitsJSON) == 0 {
 		p.LimitsJSON = json.RawMessage(`{}`)
 	}
-	if err := SignToolPair(s.vault, p); err != nil {
+	cur, err := scanToolPair(tx.QueryRowContext(ctx, `SELECT `+toolPairCols+` FROM tool_pairs WHERE endpoint_id=? AND connection_id=? AND tool_name=?`,
+		p.EndpointID, p.ConnectionID, p.ToolName))
+	switch {
+	case errors.Is(err, ErrNotFound):
+		if p.ID == "" {
+			p.ID = p.EndpointID + ":" + p.ConnectionID + ":" + p.ToolName
+		}
+		if hasControlChars(p.ToolName) {
+			return fmt.Errorf("store: tool name %q has control characters", p.ToolName)
+		}
+		if _, remembered := st.entry(toolPairKey(p.ID)); remembered {
+			return rowChanged("tool settings", p.ToolName)
+		}
+		if err := SignToolPair(s.vault, p); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO tool_pairs(`+toolPairCols+`) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			p.ID, p.EndpointID, p.ConnectionID, p.ToolName, p.Mode, p.ProdMode, string(p.LimitsJSON),
+			p.DefinitionHash, p.ReviewedDefinitionJSON, p.TempBypassUntil, p.UpdatedAt, p.RowMAC); err != nil {
+			return mapSQLiteErr(err)
+		}
+	case err != nil:
 		return err
+	default:
+		cur.mark(st)
+		if err := checkWrite(VerifyToolPair(s.vault, cur), cur.RowMAC, p.RowMAC, "tool settings "+cur.ToolName); err != nil {
+			return err
+		}
+		p.ID = cur.ID
+		if err := SignToolPair(s.vault, p); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx,
+			`UPDATE tool_pairs SET mode=?, prod_mode=?, limits_json=?, definition_hash=?, reviewed_definition_json=?,
+			   temp_bypass_until=?, updated_at=?, row_mac=? WHERE id=? AND row_mac=?`,
+			p.Mode, p.ProdMode, string(p.LimitsJSON), p.DefinitionHash, p.ReviewedDefinitionJSON,
+			p.TempBypassUntil, p.UpdatedAt, p.RowMAC, p.ID, cur.RowMAC)
+		if err != nil {
+			return mapSQLiteErr(err)
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return ErrConflict
+		}
 	}
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO tool_pairs(id, endpoint_id, connection_id, tool_name, mode, prod_mode, limits_json, definition_hash, reviewed_definition_json, temp_bypass_until, updated_at, row_mac)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(endpoint_id, connection_id, tool_name) DO UPDATE SET
-		   mode=excluded.mode, prod_mode=excluded.prod_mode, limits_json=excluded.limits_json,
-		   definition_hash=excluded.definition_hash, reviewed_definition_json=excluded.reviewed_definition_json,
-		   temp_bypass_until=excluded.temp_bypass_until, updated_at=excluded.updated_at, row_mac=excluded.row_mac`,
-		p.ID, p.EndpointID, p.ConnectionID, p.ToolName, p.Mode, p.ProdMode, string(p.LimitsJSON),
-		p.DefinitionHash, p.ReviewedDefinitionJSON, p.TempBypassUntil, p.UpdatedAt, p.RowMAC)
-	return err
+	st.put(toolPairKey(p.ID), p.RowMAC, toolPairOwner(p.EndpointID, p.ConnectionID))
+	p.Stale = false
+	return nil
+}
+
+// ReplaceToolPair is the person's own change of a tool pair that may have
+// been changed outside GRAI (design 7.3): it writes p over the row in grai.db
+// whatever that row's state. The caller builds p from the values registration
+// writes and the person's choice, never from the changed row, and calls it
+// only for the person's action in the page. seenMAC is the row MAC of the row
+// the person saw: when the row changed since, nothing is written
+// (ErrConflict). A pair that isn't there is created.
+func (s *Store) ReplaceToolPair(ctx context.Context, p *ToolPair, seenMAC string) error {
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		st := s.integ.cur
+		p.UpdatedAt = s.now().UnixMilli()
+		if len(p.LimitsJSON) == 0 {
+			p.LimitsJSON = json.RawMessage(`{}`)
+		}
+		cur, err := scanToolPair(tx.QueryRowContext(ctx, `SELECT `+toolPairCols+` FROM tool_pairs WHERE endpoint_id=? AND connection_id=? AND tool_name=?`,
+			p.EndpointID, p.ConnectionID, p.ToolName))
+		switch {
+		case errors.Is(err, ErrNotFound):
+			if p.ID == "" {
+				p.ID = p.EndpointID + ":" + p.ConnectionID + ":" + p.ToolName
+			}
+			if hasControlChars(p.ToolName) {
+				return fmt.Errorf("store: tool name %q has control characters", p.ToolName)
+			}
+			if err := SignToolPair(s.vault, p); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO tool_pairs(`+toolPairCols+`) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				p.ID, p.EndpointID, p.ConnectionID, p.ToolName, p.Mode, p.ProdMode, string(p.LimitsJSON),
+				p.DefinitionHash, p.ReviewedDefinitionJSON, p.TempBypassUntil, p.UpdatedAt, p.RowMAC); err != nil {
+				return mapSQLiteErr(err)
+			}
+		case err != nil:
+			return err
+		default:
+			if cur.RowMAC != seenMAC {
+				return ErrConflict
+			}
+			p.ID = cur.ID
+			if err := SignToolPair(s.vault, p); err != nil {
+				return err
+			}
+			res, err := tx.ExecContext(ctx,
+				`UPDATE tool_pairs SET mode=?, prod_mode=?, limits_json=?, definition_hash=?, reviewed_definition_json=?,
+				   temp_bypass_until=?, updated_at=?, row_mac=? WHERE id=? AND row_mac=?`,
+				p.Mode, p.ProdMode, string(p.LimitsJSON), p.DefinitionHash, p.ReviewedDefinitionJSON,
+				p.TempBypassUntil, p.UpdatedAt, p.RowMAC, p.ID, cur.RowMAC)
+			if err != nil {
+				return mapSQLiteErr(err)
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				return ErrConflict
+			}
+		}
+		st.put(toolPairKey(p.ID), p.RowMAC, toolPairOwner(p.EndpointID, p.ConnectionID))
+		p.Stale = false
+		return nil
+	})
 }
 
 func (s *Store) GetToolPair(ctx context.Context, endpointID, connectionID, toolName string) (ToolPair, error) {
-	return scanToolPair(s.db.QueryRowContext(ctx,
-		`SELECT id, endpoint_id, connection_id, tool_name, mode, prod_mode, limits_json, definition_hash, reviewed_definition_json, temp_bypass_until, updated_at, row_mac
-		 FROM tool_pairs WHERE endpoint_id=? AND connection_id=? AND tool_name=?`,
-		endpointID, connectionID, toolName))
+	var p ToolPair
+	err := s.view(ctx, func(q queryer, v regView) error {
+		var err error
+		p, err = scanToolPair(q.QueryRowContext(ctx,
+			`SELECT `+toolPairCols+` FROM tool_pairs WHERE endpoint_id=? AND connection_id=? AND tool_name=?`,
+			endpointID, connectionID, toolName))
+		if err != nil {
+			return err
+		}
+		p.mark(v)
+		return nil
+	})
+	return p, err
 }
 
 // ToolCounts avoids loading external tool definitions when listing connections.
@@ -826,8 +1167,7 @@ func (s *Store) ListToolPairs(ctx context.Context, endpointID string) ([]ToolPai
 
 // FilterToolPairs reads only the requested definitions for scoped or exact lookups.
 func (s *Store) FilterToolPairs(ctx context.Context, endpointID, connectionID string, names []string) ([]ToolPair, error) {
-	query := `SELECT id, endpoint_id, connection_id, tool_name, mode, prod_mode, limits_json, definition_hash, reviewed_definition_json, temp_bypass_until, updated_at, row_mac
-		 FROM tool_pairs WHERE endpoint_id=?`
+	query := `SELECT ` + toolPairCols + ` FROM tool_pairs WHERE endpoint_id=?`
 	args := []any{endpointID}
 	if connectionID != "" {
 		query += " AND connection_id=?"
@@ -839,33 +1179,47 @@ func (s *Store) FilterToolPairs(ctx context.Context, endpointID, connectionID st
 			args = append(args, name)
 		}
 	}
-	rows, err := s.db.QueryContext(ctx, query+" ORDER BY connection_id, tool_name", args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+	return s.queryToolPairs(ctx, query+" ORDER BY connection_id, tool_name", args...)
+}
+
+func (s *Store) queryToolPairs(ctx context.Context, query string, args ...any) ([]ToolPair, error) {
 	var out []ToolPair
-	for rows.Next() {
-		p, err := scanToolPair(rows)
+	err := s.view(ctx, func(q queryer, v regView) error {
+		rows, err := q.QueryContext(ctx, query, args...)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		out = append(out, p)
-	}
-	return out, rows.Err()
+		defer rows.Close()
+		for rows.Next() {
+			p, err := scanToolPair(rows)
+			if err != nil {
+				return err
+			}
+			p.mark(v)
+			out = append(out, p)
+		}
+		return rows.Err()
+	})
+	return out, err
 }
 
 func (s *Store) DeleteToolPair(ctx context.Context, endpointID, connectionID, toolName string) error {
-	res, err := s.db.ExecContext(ctx,
-		`DELETE FROM tool_pairs WHERE endpoint_id=? AND connection_id=? AND tool_name=?`,
-		endpointID, connectionID, toolName)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		var id string
+		err := tx.QueryRowContext(ctx, `SELECT id FROM tool_pairs WHERE endpoint_id=? AND connection_id=? AND tool_name=?`,
+			endpointID, connectionID, toolName).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tool_pairs WHERE id=?`, id); err != nil {
+			return err
+		}
+		s.integ.cur.del(toolPairKey(id))
+		return nil
+	})
 }
 
 func scanToolPair(row interface{ Scan(...any) error }) (ToolPair, error) {
@@ -1190,30 +1544,16 @@ func hydrateApproval(a Approval, kind, status, callJSON, previewJSON, preparedJS
 
 // ── Client Grants ───────────────────────────────────────────────────────────────────────────────
 
-func (s *Store) CreateClientGrant(ctx context.Context, g *ClientGrant) error {
-	nowMs := s.now().UnixMilli()
-	if g.CreatedAt == 0 {
-		g.CreatedAt = nowMs
-	}
-	if g.LastSeenAt == 0 {
-		g.LastSeenAt = nowMs
-	}
-	if g.Status == "" {
-		g.Status = "active"
-	}
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO client_grants(id, client_name, endpoint_id, status, created_at, last_seen_at, revoked_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?)`,
-		g.ID, g.ClientName, g.EndpointID, g.Status, g.CreatedAt, g.LastSeenAt, g.RevokedAt)
-	return mapSQLiteErr(err)
+const clientGrantCols = `id, client_name, endpoint_id, status, created_at, last_seen_at, revoked_at, row_mac`
+
+func (g *ClientGrant) mark(v regView) {
+	g.Stale = stale(v, clientGrantKey(g.ID), g.RowMAC, clientGrantOwner(g.EndpointID, g.ClientName))
 }
 
-func (s *Store) GetClientGrant(ctx context.Context, id string) (ClientGrant, error) {
+func scanClientGrant(row interface{ Scan(...any) error }) (ClientGrant, error) {
 	var g ClientGrant
 	var revoked sql.NullInt64
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id, client_name, endpoint_id, status, created_at, last_seen_at, revoked_at FROM client_grants WHERE id=?`, id).
-		Scan(&g.ID, &g.ClientName, &g.EndpointID, &g.Status, &g.CreatedAt, &g.LastSeenAt, &revoked)
+	err := row.Scan(&g.ID, &g.ClientName, &g.EndpointID, &g.Status, &g.CreatedAt, &g.LastSeenAt, &revoked, &g.RowMAC)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ClientGrant{}, ErrNotFound
 	}
@@ -1227,52 +1567,168 @@ func (s *Store) GetClientGrant(ctx context.Context, id string) (ClientGrant, err
 	return g, nil
 }
 
-func (s *Store) ListClientGrants(ctx context.Context, endpointID string) ([]ClientGrant, error) {
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	if endpointID != "" {
-		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, client_name, endpoint_id, status, created_at, last_seen_at, revoked_at FROM client_grants WHERE endpoint_id=? ORDER BY created_at DESC`, endpointID)
-	} else {
-		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, client_name, endpoint_id, status, created_at, last_seen_at, revoked_at FROM client_grants ORDER BY created_at DESC`)
+// CreateClientGrant records a client's first access to an endpoint. When GRAI
+// remembers a grant of that endpoint and (case-folded) name whose row is gone
+// or changed outside GRAI, it refuses (ErrRowChanged): the person's revocation
+// isn't undone by removing the row. When another request created the grant a
+// moment earlier, g becomes that grant.
+func (s *Store) CreateClientGrant(ctx context.Context, g *ClientGrant) error {
+	nowMs := s.now().UnixMilli()
+	if g.CreatedAt == 0 {
+		g.CreatedAt = nowMs
 	}
-	if err != nil {
-		return nil, err
+	if g.LastSeenAt == 0 {
+		g.LastSeenAt = nowMs
 	}
-	defer rows.Close()
-	var out []ClientGrant
-	for rows.Next() {
-		var g ClientGrant
-		var revoked sql.NullInt64
-		if err := rows.Scan(&g.ID, &g.ClientName, &g.EndpointID, &g.Status, &g.CreatedAt, &g.LastSeenAt, &revoked); err != nil {
-			return nil, err
+	if g.Status == "" {
+		g.Status = "active"
+	}
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		st := s.integ.cur
+		owner := clientGrantOwner(g.EndpointID, g.ClientName)
+		var known []string
+		for k, e := range st.merged() {
+			if strings.HasPrefix(k, keyClientGrant) && e.Owner == owner {
+				id, err := url.PathUnescape(strings.TrimPrefix(k, keyClientGrant))
+				if err != nil {
+					return rowChanged("access record of client", g.ClientName)
+				}
+				known = append(known, id)
+			}
 		}
-		if revoked.Valid {
-			v := revoked.Int64
-			g.RevokedAt = &v
+		sort.Strings(known)
+		for _, id := range known {
+			cur, err := scanClientGrant(tx.QueryRowContext(ctx, `SELECT `+clientGrantCols+` FROM client_grants WHERE id=?`, id))
+			if errors.Is(err, ErrNotFound) {
+				return rowChanged("access record of client", g.ClientName)
+			}
+			if err != nil {
+				return err
+			}
+			cur.mark(st)
+			if !VerifyClientGrant(s.vault, cur) {
+				return rowChanged("access record of client", g.ClientName)
+			}
+			if cur.Status != "active" || cur.RevokedAt != nil {
+				return ErrConflict
+			}
+			*g = cur
+			return nil
 		}
-		out = append(out, g)
-	}
-	return out, rows.Err()
+		if err := SignClientGrant(s.vault, g); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO client_grants(`+clientGrantCols+`) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+			g.ID, g.ClientName, g.EndpointID, g.Status, g.CreatedAt, g.LastSeenAt, g.RevokedAt, g.RowMAC); err != nil {
+			return mapSQLiteErr(err)
+		}
+		st.put(clientGrantKey(g.ID), g.RowMAC, owner)
+		g.Stale = false
+		return nil
+	})
 }
 
+func (s *Store) GetClientGrant(ctx context.Context, id string) (ClientGrant, error) {
+	var g ClientGrant
+	err := s.view(ctx, func(q queryer, v regView) (err error) {
+		g, err = scanClientGrant(q.QueryRowContext(ctx, `SELECT `+clientGrantCols+` FROM client_grants WHERE id=?`, id))
+		if err == nil {
+			g.mark(v)
+		}
+		return err
+	})
+	return g, err
+}
+
+func (s *Store) ListClientGrants(ctx context.Context, endpointID string) ([]ClientGrant, error) {
+	var out []ClientGrant
+	err := s.view(ctx, func(q queryer, v regView) error {
+		var (
+			rows *sql.Rows
+			err  error
+		)
+		if endpointID != "" {
+			rows, err = q.QueryContext(ctx, `SELECT `+clientGrantCols+` FROM client_grants WHERE endpoint_id=? ORDER BY created_at DESC`, endpointID)
+		} else {
+			rows, err = q.QueryContext(ctx, `SELECT `+clientGrantCols+` FROM client_grants ORDER BY created_at DESC`)
+		}
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			g, err := scanClientGrant(rows)
+			if err != nil {
+				return err
+			}
+			g.mark(v)
+			out = append(out, g)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// TouchClientGrant notes when a client was last seen; the grant's MAC doesn't
+// cover it.
 func (s *Store) TouchClientGrant(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE client_grants SET last_seen_at=? WHERE id=?`, s.now().UnixMilli(), id)
 	return err
 }
 
+// RevokeClientGrant revokes a grant. Revoking only takes access away, so GRAI
+// signs the revoked grant even when the row was changed outside GRAI.
 func (s *Store) RevokeClientGrant(ctx context.Context, id string) error {
-	nowMs := s.now().UnixMilli()
-	res, err := s.db.ExecContext(ctx, `UPDATE client_grants SET status='revoked', revoked_at=? WHERE id=?`, nowMs, id)
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		st := s.integ.cur
+		cur, err := scanClientGrant(tx.QueryRowContext(ctx, `SELECT `+clientGrantCols+` FROM client_grants WHERE id=?`, id))
+		if err != nil {
+			return err
+		}
+		nowMs := s.now().UnixMilli()
+		next := cur
+		next.Status, next.RevokedAt = "revoked", &nowMs
+		return s.writeClientGrantTx(ctx, tx, st, cur, next)
+	})
+}
+
+// RestoreClientGrant gives a revoked client its access back. It is the
+// person's step (the page): the grant must be the one GRAI wrote last.
+func (s *Store) RestoreClientGrant(ctx context.Context, id string) error {
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		st := s.integ.cur
+		cur, err := scanClientGrant(tx.QueryRowContext(ctx, `SELECT `+clientGrantCols+` FROM client_grants WHERE id=?`, id))
+		if err != nil {
+			return err
+		}
+		cur.mark(st)
+		if !VerifyClientGrant(s.vault, cur) {
+			return rowChanged("access record of client", cur.ClientName)
+		}
+		if cur.Status != "revoked" {
+			return ErrConflict
+		}
+		next := cur
+		next.Status, next.RevokedAt = "active", nil
+		return s.writeClientGrantTx(ctx, tx, st, cur, next)
+	})
+}
+
+func (s *Store) writeClientGrantTx(ctx context.Context, tx *sql.Tx, st *integStage, cur, next ClientGrant) error {
+	if err := SignClientGrant(s.vault, &next); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE client_grants SET status=?, revoked_at=?, row_mac=? WHERE id=? AND row_mac=?`,
+		next.Status, next.RevokedAt, next.RowMAC, cur.ID, cur.RowMAC)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrConflict
 	}
+	st.put(clientGrantKey(cur.ID), next.RowMAC, clientGrantOwner(next.EndpointID, next.ClientName))
 	return nil
 }
 
@@ -1853,6 +2309,82 @@ func (s *Store) PurgeExpiredFormTickets(ctx context.Context) (int64, error) {
 
 // ── Connection Drafts ───────────────────────────────────────────────────────────────────────────
 
+// ErrDraftChanged reports a connection draft that was changed outside GRAI
+// (its MAC fails or it isn't the draft row GRAI wrote last). GRAI won't use it;
+// the AI or the person creates a new draft.
+var ErrDraftChanged = errors.New("store: the connection draft was changed outside GRAI")
+
+// DraftChangedError is ErrDraftChanged for one draft; it also matches
+// ErrRowChanged.
+type DraftChangedError struct{ ID string }
+
+func (e *DraftChangedError) Error() string {
+	return fmt.Sprintf("connection draft %s was changed outside GRAI; GRAI won't use it. Create a new draft", e.ID)
+}
+
+// Is makes a DraftChangedError match ErrDraftChanged and ErrRowChanged.
+func (e *DraftChangedError) Is(target error) bool {
+	return target == ErrDraftChanged || target == ErrRowChanged
+}
+
+const draftCols = `id, name, type, env, config_json, secret_fields_json, status, created_at, updated_at, expires_at, row_mac`
+
+func (d *ConnectionDraft) mark(v regView) {
+	d.Stale = stale(v, draftKey(d.ID), d.RowMAC, "")
+}
+
+func scanDraft(row interface{ Scan(...any) error }) (ConnectionDraft, error) {
+	var d ConnectionDraft
+	var cfg, sf string
+	err := row.Scan(&d.ID, &d.Name, &d.Type, &d.Env, &cfg, &sf, &d.Status, &d.CreatedAt, &d.UpdatedAt, &d.ExpiresAt, &d.RowMAC)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ConnectionDraft{}, ErrNotFound
+	}
+	if err != nil {
+		return ConnectionDraft{}, err
+	}
+	d.ConfigJSON = json.RawMessage(cfg)
+	d.SecretFieldsJSON = json.RawMessage(sf)
+	return d, nil
+}
+
+// liveDraftTx reads a draft for a write: it must exist, not have expired and
+// be the draft row GRAI wrote last.
+func (s *Store) liveDraftTx(ctx context.Context, q queryer, v regView, id string, nowMs int64) (ConnectionDraft, error) {
+	d, err := scanDraft(q.QueryRowContext(ctx, `SELECT `+draftCols+` FROM connection_drafts WHERE id=?`, id))
+	if err != nil {
+		return ConnectionDraft{}, err
+	}
+	if d.ExpiresAt <= nowMs {
+		return ConnectionDraft{}, &DraftExpiredError{ID: d.ID, ExpiresAt: d.ExpiresAt}
+	}
+	d.mark(v)
+	if !VerifyConnectionDraft(s.vault, d) {
+		return ConnectionDraft{}, &DraftChangedError{ID: d.ID}
+	}
+	return d, nil
+}
+
+func (s *Store) writeDraftTx(ctx context.Context, tx *sql.Tx, st *integStage, cur ConnectionDraft, next *ConnectionDraft) error {
+	if err := SignConnectionDraft(s.vault, next); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE connection_drafts SET name=?, type=?, env=?, config_json=?, secret_fields_json=?, status=?, updated_at=?, expires_at=?, row_mac=?
+		 WHERE id=? AND row_mac=?`,
+		next.Name, next.Type, next.Env, string(next.ConfigJSON), string(next.SecretFieldsJSON), next.Status,
+		next.UpdatedAt, next.ExpiresAt, next.RowMAC, cur.ID, cur.RowMAC)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrConflict
+	}
+	st.put(draftKey(cur.ID), next.RowMAC, "")
+	next.Stale = false
+	return nil
+}
+
 func (s *Store) CreateConnectionDraft(ctx context.Context, d *ConnectionDraft) error {
 	nowMs := s.now().UnixMilli()
 	if d.CreatedAt == 0 {
@@ -1871,132 +2403,168 @@ func (s *Store) CreateConnectionDraft(ctx context.Context, d *ConnectionDraft) e
 	if err := checkDraftLifetime(*d); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO connection_drafts(id, name, type, env, config_json, secret_fields_json, status, created_at, updated_at, expires_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		d.ID, d.Name, d.Type, d.Env, string(d.ConfigJSON), string(d.SecretFieldsJSON),
-		d.Status, d.CreatedAt, d.UpdatedAt, d.ExpiresAt)
-	return mapSQLiteErr(err)
-}
-
-func (s *Store) GetConnectionDraft(ctx context.Context, id string) (ConnectionDraft, error) {
-	var d ConnectionDraft
-	var cfg, sf string
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id, name, type, env, config_json, secret_fields_json, status, created_at, updated_at, expires_at
-		 FROM connection_drafts WHERE id=?`, id).
-		Scan(&d.ID, &d.Name, &d.Type, &d.Env, &cfg, &sf, &d.Status, &d.CreatedAt, &d.UpdatedAt, &d.ExpiresAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ConnectionDraft{}, ErrNotFound
-	}
-	if err != nil {
-		return ConnectionDraft{}, err
-	}
-	d.ConfigJSON = json.RawMessage(cfg)
-	d.SecretFieldsJSON = json.RawMessage(sf)
-	if d.ExpiresAt <= s.now().UnixMilli() {
-		return ConnectionDraft{}, &DraftExpiredError{ID: d.ID, ExpiresAt: d.ExpiresAt}
-	}
-	return d, nil
-}
-
-// UpdateConnectionDraft saves a draft's name, type, settings, secret fields and status.
-// It never changes when the draft expires (only ExtendConnectionDraft does) and refuses
-// a draft that has expired.
-func (s *Store) UpdateConnectionDraft(ctx context.Context, d *ConnectionDraft) error {
-	nowMs := s.now().UnixMilli()
-	d.UpdatedAt = nowMs
-	if len(d.ConfigJSON) == 0 {
-		d.ConfigJSON = json.RawMessage(`{}`)
-	}
-	if len(d.SecretFieldsJSON) == 0 {
-		d.SecretFieldsJSON = json.RawMessage(`[]`)
-	}
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE connection_drafts SET name=?, type=?, env=?, config_json=?, secret_fields_json=?, status=?, updated_at=?
-		 WHERE id=? AND expires_at > ?`,
-		d.Name, d.Type, d.Env, string(d.ConfigJSON), string(d.SecretFieldsJSON), d.Status, d.UpdatedAt, d.ID, nowMs)
-	if err != nil {
+	if err := SignConnectionDraft(s.vault, d); err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return s.draftWriteRefusal(ctx, s.db, d.ID, nowMs)
-	}
-	return nil
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		st := s.integ.cur
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO connection_drafts(`+draftCols+`) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			d.ID, d.Name, d.Type, d.Env, string(d.ConfigJSON), string(d.SecretFieldsJSON),
+			d.Status, d.CreatedAt, d.UpdatedAt, d.ExpiresAt, d.RowMAC); err != nil {
+			return mapSQLiteErr(err)
+		}
+		if _, remembered := st.entry(draftKey(d.ID)); remembered {
+			return &DraftChangedError{ID: d.ID}
+		}
+		st.put(draftKey(d.ID), d.RowMAC, "")
+		d.Stale = false
+		return nil
+	})
+}
+
+// GetConnectionDraft returns a draft that has not expired and is the draft row
+// GRAI wrote last; a draft changed outside GRAI returns a DraftChangedError.
+func (s *Store) GetConnectionDraft(ctx context.Context, id string) (ConnectionDraft, error) {
+	var d ConnectionDraft
+	err := s.view(ctx, func(q queryer, v regView) (err error) {
+		d, err = s.liveDraftTx(ctx, q, v, id, s.now().UnixMilli())
+		return err
+	})
+	return d, err
+}
+
+// UpdateConnectionDraft saves a draft's name, type, settings, secret fields and status
+// over the draft row GRAI wrote last (and, when d was read through the store, the row
+// d was read from). It never changes when the draft expires (only ExtendConnectionDraft
+// does) and refuses a draft that has expired.
+func (s *Store) UpdateConnectionDraft(ctx context.Context, d *ConnectionDraft) error {
+	nowMs := s.now().UnixMilli()
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		st := s.integ.cur
+		cur, err := s.liveDraftTx(ctx, tx, st, d.ID, nowMs)
+		if err != nil {
+			return err
+		}
+		if d.RowMAC != "" && d.RowMAC != cur.RowMAC {
+			return ErrConflict
+		}
+		d.UpdatedAt = nowMs
+		d.CreatedAt, d.ExpiresAt = cur.CreatedAt, cur.ExpiresAt
+		if len(d.ConfigJSON) == 0 {
+			d.ConfigJSON = json.RawMessage(`{}`)
+		}
+		if len(d.SecretFieldsJSON) == 0 {
+			d.SecretFieldsJSON = json.RawMessage(`[]`)
+		}
+		return s.writeDraftTx(ctx, tx, st, cur, d)
+	})
 }
 
 func (s *Store) DeleteConnectionDraft(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM connection_drafts WHERE id=?`, id)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM draft_secrets WHERE draft_id=?`, id); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM connection_drafts WHERE id=?`, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		s.integ.cur.delDraftRows(id, true)
+		return nil
+	})
 }
 
 // UpdateTestedConnectionDraft sets a draft's settings and status only while its settings
 // are still the expected ones, those a test ran with, and says whether it did. A change
-// made while the test ran wins over what the test would write.
+// made while the test ran wins over what the test would write. A draft changed outside
+// GRAI is refused with a DraftChangedError.
 func (s *Store) UpdateTestedConnectionDraft(ctx context.Context, id string, expected, config json.RawMessage, status string) (bool, error) {
-	nowMs := s.now().UnixMilli()
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE connection_drafts SET config_json=?, status=?, updated_at=? WHERE id=? AND config_json=? AND expires_at > ?`,
-		string(config), status, nowMs, id, string(expected), nowMs)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	return n == 1, err
+	return s.updateDraftIf(ctx, id, expected, func(d *ConnectionDraft) {
+		d.ConfigJSON, d.Status = config, status
+	})
 }
 
 // UpdateImportedConnectionDraft records a secret import (the settings a DSN filled in,
 // the type and the list of secret fields) only while the draft still has the expected
 // settings, those the import started from, and says whether it did.
 func (s *Store) UpdateImportedConnectionDraft(ctx context.Context, id string, expected, config json.RawMessage, connType string, secretFields json.RawMessage) (bool, error) {
+	return s.updateDraftIf(ctx, id, expected, func(d *ConnectionDraft) {
+		d.ConfigJSON, d.Type, d.SecretFieldsJSON = config, connType, secretFields
+	})
+}
+
+func (s *Store) updateDraftIf(ctx context.Context, id string, expected json.RawMessage, change func(*ConnectionDraft)) (bool, error) {
 	nowMs := s.now().UnixMilli()
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE connection_drafts SET config_json=?, type=?, secret_fields_json=?, updated_at=? WHERE id=? AND config_json=? AND expires_at > ?`,
-		string(config), connType, string(secretFields), nowMs, id, string(expected), nowMs)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	return n == 1, err
+	updated := false
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		st := s.integ.cur
+		cur, err := s.liveDraftTx(ctx, tx, st, id, nowMs)
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if string(cur.ConfigJSON) != string(expected) {
+			return nil
+		}
+		next := cur
+		change(&next)
+		next.UpdatedAt = nowMs
+		if err := s.writeDraftTx(ctx, tx, st, cur, &next); err != nil {
+			return err
+		}
+		updated = true
+		return nil
+	})
+	return updated, err
 }
 
 // DeleteDraftSecrets removes every secret imported into a connection draft and says how
 // many there were.
 func (s *Store) DeleteDraftSecrets(ctx context.Context, draftID string) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM draft_secrets WHERE draft_id=?`, draftID)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
+	var n int64
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `DELETE FROM draft_secrets WHERE draft_id=?`, draftID)
+		if err != nil {
+			return err
+		}
+		if n, err = res.RowsAffected(); err != nil {
+			return err
+		}
+		s.integ.cur.delDraftRows(draftID, false)
+		return nil
+	})
+	return n, err
 }
 
-// ListConnectionDrafts lists the drafts that have not expired.
+// ListConnectionDrafts lists the drafts that have not expired; drafts changed
+// outside GRAI are listed with Stale set or a MAC that fails
+// VerifyConnectionDraft.
 func (s *Store) ListConnectionDrafts(ctx context.Context) ([]ConnectionDraft, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name, type, env, config_json, secret_fields_json, status, created_at, updated_at, expires_at
-		 FROM connection_drafts WHERE expires_at > ? ORDER BY updated_at DESC`, s.now().UnixMilli())
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	var out []ConnectionDraft
-	for rows.Next() {
-		var d ConnectionDraft
-		var cfg, sf string
-		if err := rows.Scan(&d.ID, &d.Name, &d.Type, &d.Env, &cfg, &sf, &d.Status, &d.CreatedAt, &d.UpdatedAt, &d.ExpiresAt); err != nil {
-			return nil, err
+	err := s.view(ctx, func(q queryer, v regView) error {
+		rows, err := q.QueryContext(ctx,
+			`SELECT `+draftCols+` FROM connection_drafts WHERE expires_at > ? ORDER BY updated_at DESC`, s.now().UnixMilli())
+		if err != nil {
+			return err
 		}
-		d.ConfigJSON = json.RawMessage(cfg)
-		d.SecretFieldsJSON = json.RawMessage(sf)
-		out = append(out, d)
-	}
-	return out, rows.Err()
+		defer rows.Close()
+		for rows.Next() {
+			d, err := scanDraft(rows)
+			if err != nil {
+				return err
+			}
+			d.mark(v)
+			out = append(out, d)
+		}
+		return rows.Err()
+	})
+	return out, err
 }
 
 // ── Draft Secrets (encrypted via Vault XChaCha20-Poly1305, CASCADE deleted with draft) ──────────
@@ -2011,21 +2579,14 @@ func (s *Store) PutDraftSecret(ctx context.Context, draftID, field string, plain
 	nowMs := s.now().UnixMilli()
 	var meta SecretMeta
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
-		// A secret goes only into a draft that is still alive.
-		var expiresAt int64
-		err := tx.QueryRowContext(ctx, `SELECT expires_at FROM connection_drafts WHERE id=?`, draftID).Scan(&expiresAt)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNotFound
-		}
-		if err != nil {
+		st := s.integ.cur
+		// A secret goes only into a live draft that GRAI wrote.
+		if _, err := s.liveDraftTx(ctx, tx, st, draftID, nowMs); err != nil {
 			return err
-		}
-		if expiresAt <= nowMs {
-			return &DraftExpiredError{ID: draftID, ExpiresAt: expiresAt}
 		}
 		var existingID string
 		var existingVer int
-		err = tx.QueryRowContext(ctx,
+		err := tx.QueryRowContext(ctx,
 			`SELECT id, version FROM draft_secrets WHERE draft_id=? AND field=?`, draftID, field).Scan(&existingID, &existingVer)
 		if errors.Is(err, sql.ErrNoRows) {
 			id := "draft:" + draftID + ":" + field
@@ -2040,6 +2601,7 @@ func (s *Store) PutDraftSecret(ctx context.Context, draftID, field string, plain
 				id, draftID, field, ver, ct, source, string(metadata), nowMs); err != nil {
 				return err
 			}
+			st.put(draftSecretKey(draftID, field), secretTag(ver, ct), secretOwner(draftID))
 			meta = SecretMeta{ID: id, ConnectionID: draftID, Field: field, Version: ver, Source: source, MetadataJSON: metadata, UpdatedAt: nowMs}
 			return nil
 		}
@@ -2056,34 +2618,43 @@ func (s *Store) PutDraftSecret(ctx context.Context, draftID, field string, plain
 			newVer, ct, source, string(metadata), nowMs, existingID); err != nil {
 			return err
 		}
+		st.put(draftSecretKey(draftID, field), secretTag(newVer, ct), secretOwner(draftID))
 		meta = SecretMeta{ID: existingID, ConnectionID: draftID, Field: field, Version: newVer, Source: source, MetadataJSON: metadata, UpdatedAt: nowMs}
 		return nil
 	})
 	return meta, err
 }
 
-// GetDraftSecret decrypts a secret of a draft that has not expired. The secret of an
-// expired draft is never decrypted: the draft's expiry comes from the same read.
+// GetDraftSecret decrypts a secret of a draft that has not expired and is the
+// draft row GRAI wrote last. The secret of an expired or changed draft is never
+// decrypted; neither is a secret that isn't the one GRAI stored last.
 func (s *Store) GetDraftSecret(ctx context.Context, draftID, field string) ([]byte, SecretMeta, error) {
 	var m SecretMeta
 	var ct []byte
-	var metaStr string
-	var expiresAt int64
-	err := s.db.QueryRowContext(ctx,
-		`SELECT s.id, s.draft_id, s.field, s.version, s.ciphertext, s.source, s.metadata_json, s.updated_at, d.expires_at
-		 FROM draft_secrets s JOIN connection_drafts d ON d.id = s.draft_id
-		 WHERE s.draft_id=? AND s.field=?`, draftID, field).
-		Scan(&m.ID, &m.ConnectionID, &m.Field, &m.Version, &ct, &m.Source, &metaStr, &m.UpdatedAt, &expiresAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, SecretMeta{}, ErrNotFound
-	}
+	err := s.view(ctx, func(q queryer, v regView) error {
+		if _, err := s.liveDraftTx(ctx, q, v, draftID, s.now().UnixMilli()); err != nil {
+			return err
+		}
+		var metaStr string
+		err := q.QueryRowContext(ctx,
+			`SELECT id, draft_id, field, version, ciphertext, source, metadata_json, updated_at
+			 FROM draft_secrets WHERE draft_id=? AND field=?`, draftID, field).
+			Scan(&m.ID, &m.ConnectionID, &m.Field, &m.Version, &ct, &m.Source, &metaStr, &m.UpdatedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		m.MetadataJSON = json.RawMessage(metaStr)
+		if stale(v, draftSecretKey(draftID, field), secretTag(m.Version, ct), secretOwner(draftID)) {
+			return fmt.Errorf("%w (%s of draft %s)", ErrSecretChanged, field, draftID)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, SecretMeta{}, err
 	}
-	if expiresAt <= s.now().UnixMilli() {
-		return nil, SecretMeta{}, &DraftExpiredError{ID: draftID, ExpiresAt: expiresAt}
-	}
-	m.MetadataJSON = json.RawMessage(metaStr)
 	pt, err := s.vault.DecryptSecretFor(vault.DraftSecret(draftID), field, m.Version, ct)
 	if err != nil {
 		return nil, SecretMeta{}, secretOpenError(err, field, "draft "+draftID)
