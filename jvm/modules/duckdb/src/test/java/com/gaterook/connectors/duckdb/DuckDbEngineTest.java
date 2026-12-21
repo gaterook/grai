@@ -247,6 +247,19 @@ class DuckDbEngineTest {
   }
 
   @Test
+  void aWriteReleasesItsFileBeforeReturning() throws Exception {
+    var connection = DuckDbEngine.run(readWrite(), context(), 10_000, (c, call) -> {
+      try (Statement st = c.createStatement()) {
+        call.running(st);
+        st.execute("CREATE TABLE read_back AS SELECT 42 AS id");
+      }
+      return c;
+    });
+    assertThat(connection.isClosed()).isTrue();
+    assertThat(run(readOnly(), "SELECT id FROM read_back")).isEqualTo("42");
+  }
+
+  @Test
   void aCancelledCallStopsItsStatement() throws Exception {
     TestCalls.Context ctx = context();
     CompletableFuture<Void> cancel = CompletableFuture.runAsync(() -> {

@@ -162,7 +162,7 @@ final class DuckDbEngine {
     }
   }
 
-  /** The worker: the file's lock, a fresh instance, the work, and the result handed over before the instance closes. */
+  /** The worker: the file's lock, a fresh instance, the work, and a result only after releasing the file. */
   private static <T> void work(Spec spec, long timeoutMs, Work<T> work, Call call, CompletableFuture<T> result) {
     ReentrantReadWriteLock rw = LOCKS.computeIfAbsent(spec.database(), p -> new ReentrantReadWriteLock(true));
     Lock lock = spec.writable() ? rw.writeLock() : rw.readLock();
@@ -195,15 +195,21 @@ final class DuckDbEngine {
         return;
       }
       try {
-        result.complete(work.run(c, call));
+        T value;
+        try {
+          value = work.run(c, call);
+        } finally {
+          // The core rechecks the file before the next call and does not share
+          // our Java lock. On Windows even that read can fail until close.
+          try {
+            c.close();
+          } catch (SQLException | RuntimeException ignored) {
+            // A committed change is in the log even if checkpointing failed.
+          }
+        }
+        result.complete(value);
       } catch (SQLException | ConnectorException | RuntimeException | StackOverflowError e) {
         result.completeExceptionally(e);
-      } finally {
-        try {
-          c.close();
-        } catch (SQLException | RuntimeException ignored) {
-          // A read-write instance checkpoints when it closes; what it committed is in its log either way.
-        }
       }
     } finally {
       lock.unlock();
