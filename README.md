@@ -8,7 +8,7 @@ GRAI is a local MCP gateway connecting **53 connector types** (50 downloadable G
 - **Zero-prompt OS-protected master key (no PIN, TouchID, Windows Hello, or root):** On supported platforms, GRAI stores its 256-bit vault master key automatically in the OS keystore without interactive prompts or elevation — **Windows DPAPI** (`CRYPTPROTECT_UI_FORBIDDEN` + owner-only NTFS DACL), **Developer-ID-signed macOS Keychain** (`Security.framework` with user interaction disabled), or an **unlocked Linux Freedesktop Secret Service** (`org.freedesktop.secrets` over pure-Go D-Bus, never invoking `Unlock()`). When no OS keystore is available on initial creation (for example, headless Linux, SSH, containers, or unsigned local development builds), GRAI falls back to a hardened owner-only `~/.grai/vault/master.key` (`0600`, `O_NOFOLLOW`, owner UID check on Unix; owner-only NTFS DACL on Windows). Only the person approves, in GRAI's own page (a card in the chat can decline a request or open it in GRAI), with exact action previews, `ActionInspector` hidden/confusable Unicode detection, canonical SHA-256 digest verification (`digestPrefix >= 8`), live pre-execution re-verification, and a tamper-evident hash-chained SQLite audit log.
 - **Single unified endpoint:** One `default` endpoint serves all `DEV`, `STAGE`, and `PROD` connections together — no separate endpoints to create or switch between. Policies, tool modes, row/timeout limits, secret/PII masking, and approval badges are separated cleanly per connection (`name`, connector `type`, and `env`).
 - **Single shared local daemon:** Multiple MCP hosts (Codex + Claude Desktop + Claude Code + Cursor) multiplex cleanly onto one lightweight daemon (`~/.grai/run/daemon.sock` on macOS/Linux; owner-only Named Pipe on Windows). Go workers start on demand. Only H2 and Microsoft Access start the shared JVM host. Idle workers shut down automatically.
-- **Verified self-updater:** `grai update --check` / `grai update --apply` verifies SHA-256 checksums, atomically swaps the binary (with Windows `.old` cleanup), and triggers graceful daemon drain/restart handoff.
+- **Self-updates.** Check with `grai update --check`. Applying an update checks the archive's SHA-256, replaces the executable, refreshes client setups and restarts the daemon. See [how GRAI verifies releases](docs/release-verification.md).
 
 ## Quick Install
 
@@ -28,6 +28,8 @@ grai packages prepare sqlite               # Activate SQL and its dependencies
 The installer prints the path to a background log under `$GRAI_HOME/packages`. A failed transfer can be retried at first use or with `grai packages prefetch`. The built-in MCP client requires no driver download.
 
 ### macOS & Linux
+
+Use curl or GNU wget. BusyBox wget alone requires a verified release signature, and [this build has no embedded release key yet](docs/release-verification.md).
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.sh | sh
@@ -71,6 +73,8 @@ grai clients connect claude-code
 grai clients connect cursor
 ```
 
+If Codex already has a custom `[mcp_servers.grai]` table, review it before using `grai clients connect codex --mode toml --replace`. This replaces the table and its subtables with GRAI's managed settings.
+
 With a new Claude Desktop bundle, **Install CLI** is checked by default. On the first enabled launch, GRAI copies the bundled command to `~/.local/bin/grai` on macOS and Linux or `%LOCALAPPDATA%\grai\bin\grai.exe` on Windows. If needed it adds that directory to the current user's PATH through the Zsh, Bash or sh profile or Windows user environment. Open a new terminal and run `grai version`. The connector download runs in the background.
 
 Clear **Install CLI** before launch to use only the extension. GRAI also skips installation when the setting is absent or the command already exists. It never overwrites a separate installation. Unchecking the option leaves existing files intact. To request a fresh install after removing the CLI, launch the extension once with the option off and then enable it again.
@@ -100,6 +104,20 @@ GRAI lists eligible connector tools directly until there are more than **40 dist
 - Use `call_read_tool` for immediate reads and `call_tool` for other calls with the returned `connectionName`, `toolName` and arguments. Listed tools also accept direct calls. The same connection policies and approval checks apply to both paths.
 
 Discovery uses locally reviewed definitions and never contacts upstream servers. Older external MCP connections gain searchable descriptions and schemas during their next successful connection test or health check if the live definitions still match their reviewed hashes.
+
+## Updates
+
+Run `grai update --check` to check for a newer release and `grai update --apply` to install it. Read any notices after installation. If refreshing a client or restarting the daemon fails, the new CLI is already installed. Check `grai status` and retry client setup with `grai clients refresh`.
+
+- **Codex and Claude Code** plugins use the installed CLI's absolute path. Restart the app after updating and follow any printed instructions if it still runs an older copy. To print client commands without running them, use `grai clients refresh --no-cli`. This still updates GRAI's plugin files and managed configuration entries.
+- **Claude Desktop's extension** runs its own copy. Open the rebuilt `$GRAI_HOME/clients/claude-desktop/grai.mcpb` and confirm the update in Claude Desktop. If the bundle is missing or you use a custom output path, rebuild it with `grai clients connect claude-desktop` and your original options.
+- **Custom setups** may still point to a different executable. Check custom configuration files and any hand-edited server entries separately.
+
+GRAI records the installed CLI in `$GRAI_HOME/run/installed.json`. A client with an older copy can still connect to a running newer daemon. Copies that support the record refuse to start an older daemon while the recorded installation can be verified. This guards against an accidental rollback. Any program that can write to GRAI's home can change the record.
+
+For an intentional rollback, run `grai update --apply --version vX.Y.Z --allow-downgrade` with the exact version you want. The `--force` option allows reinstalling the same version. It cannot authorize a downgrade.
+
+Use HTTPS for release and Java mirrors (`GRAI_BASE_URL`, `GRAI_JAVA_BASE_URL`) and custom update feeds (`grai update --url`). Plain HTTP is allowed only on loopback. To choose another GitHub repository, set `GRAI_REPO` to `OWNER/NAME`. See [release verification](docs/release-verification.md) for the current trust model and manual checks.
 
 ## Uninstall
 
@@ -136,11 +154,13 @@ grai secret set --draft <id> --field /credentials/password
 grai tools list|find|mode
 grai approvals list|show|approve|reject
 grai activity [--limit 50] [--verify-chain]
-grai clients list|connect <codex|claude-desktop|claude-code|cursor>|revoke <id>
-grai update [--check|--apply] [--version vX.Y.Z] [--url <manifest-or-release-url>] [--force]
+grai clients list|revoke <id>
+grai clients connect <codex|claude-desktop|claude-code|cursor>
+grai clients refresh [--no-cli] [--json]
+grai update [--check|--apply] [--version vX.Y.Z] [--url <manifest-or-release-url>] [--force] [--allow-downgrade]
 grai uninstall                  # Remove GRAI and keep local data for reinstall
 grai uninstall --purge          # Also permanently delete local data and the vault key
-grai version
+grai version [--json]
 ```
 
 ### Which actions need the signed-in page?
