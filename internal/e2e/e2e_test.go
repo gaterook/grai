@@ -546,8 +546,10 @@ func TestStage0GateMeasurements(t *testing.T) {
 	}
 	if packageMirror != nil {
 		code, out, stderr := runCLI(t, binPath, home, "", nil, "status", "--json")
-		if code != 0 || json.Unmarshal([]byte(out), &st) != nil || st.ModulesFound != 1 || len(st.RunningJVMHosts) != 0 || len(st.RunningGoWorkers) != 1 || st.RunningGoWorkers[0] != "go-sql" {
-			t.Fatalf("expected only go-sql after SQLite call: %s %s", out, stderr)
+		// Testing a draft activates the SQL package but uses a disposable
+		// worker. A worker listed here would have joined the shared pool.
+		if code != 0 || json.Unmarshal([]byte(out), &st) != nil || st.ModulesFound != 1 || len(st.RunningJVMHosts) != 0 || len(st.RunningGoWorkers) != 0 {
+			t.Fatalf("expected one activated module and no shared workers after testing the SQLite draft: %s %s", out, stderr)
 		}
 	}
 	if coldMs >= 3000 {
