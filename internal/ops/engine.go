@@ -1112,6 +1112,9 @@ func maskedParts(o mask.Outcome) int {
 	return n
 }
 
+const integrityHoldRule = "core.integrity-hold"
+const holdMessage = "GRAI asks about every action because its records changed outside GRAI. Review the problem under Integrity in GRAI."
+
 const changedRequest = "This request was changed outside GRAI. GRAI won't run it."
 
 func (e *Engine) buildApprovalCard(ctx context.Context, a store.Approval, reader cardReader) ApprovalCardView {
@@ -1263,6 +1266,9 @@ func (e *Engine) buildApprovalCard(ctx context.Context, a store.Approval, reader
 	}
 
 	whatToConfirm := formatWhatToConfirm(a, preview, changeType, toolLabel, connLabel, envStr)
+	if a.Status == store.ApprovalStatusPending && e.store.IntegrityHold() != nil {
+		whatToConfirm += ". " + holdMessage
+	}
 	userInstructions := ""
 	if a.Status == store.ApprovalStatusPending {
 		userInstructions = FormatInlineApprovalInstructions(a.ID, whatToConfirm, reviewURL, approvalsURL, pendingCount)

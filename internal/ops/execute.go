@@ -503,7 +503,7 @@ func (e *Engine) checkConnectionsHealth(ctx context.Context, automatic bool) map
 			case <-ctx.Done():
 				return
 			}
-			if automatic && conn.Enabled && e.inactivePackage(conn.Type) {
+			if automatic && conn.Enabled && e.inactivePackage(conn.Type) && e.store.IntegrityHold() == nil && store.VerifyConnection(e.vault, conn) {
 				h, ok := e.getConnectionHealth(conn.ID)
 				if !ok {
 					h = ConnectionHealth{State: "idle", Message: "Connector starts on first use", CheckedAt: e.store.Now().UTC()}
@@ -811,7 +811,15 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 
 	// OFF is denied and audited locally by the policy engine. Never refresh a
 	// disabled tool from upstream or reset its mode to APPROVAL on a drift.
-	if conn.Type == "mcp-server" && gpp.Mode(tp.Mode) != gpp.ModeOff {
+	// A live review would start the external server and use credentials.
+	// During a hold, defer that check until the person approves this call.
+	hold := e.store.IntegrityHold()
+	if conn.Type == "mcp-server" && hold != nil {
+		if snap, ok := reviewedTool(tp); !ok || !snap.UI.ModelVisible() {
+			return ToolCallResponse{Status: "denied", RuleID: "core.unknown-tool", Reason: "Tool is not available to the model."}, nil
+		}
+	}
+	if conn.Type == "mcp-server" && gpp.Mode(tp.Mode) != gpp.ModeOff && hold == nil {
 		if resp, blocked := e.checkExtMCPRugPull(ctx, ep, conn, &tp, grant.ClientName); blocked {
 			if resp.Status == "denied" {
 				callID, _ := randomPrefixedID("call_")
@@ -869,7 +877,7 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 			if err := e.recheckPackageAccess(ctx, grant, ep, conn, tp); err != nil {
 				return err
 			}
-			if current := e.policy.Decide(pv, connCfg, cls); current.Outcome != dec.Outcome {
+			if current := e.policy.Decide(pv, connCfg, cls); current.Outcome != dec.Outcome && !(dec.RuleID == integrityHoldRule && current.Outcome == policy.OutcomeAllow) {
 				return fmt.Errorf("%w: policy changed during connector startup", ErrAccessDenied)
 			}
 			return nil
@@ -958,6 +966,15 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 		}, nil
 	}
 
+	// Keep denials and normal approval rules. Even a read or a bypass
+	// needs a decision now. A read submitted through call_read_tool can
+	// return a card just as a call through call_tool can.
+	if held := e.store.IntegrityHold(); held != nil {
+		hold = held
+	}
+	if hold != nil && dec.Outcome == policy.OutcomeAllow {
+		dec.Outcome, dec.RuleID, dec.Reason = policy.OutcomeApproval, integrityHoldRule, holdMessage
+	}
 	switch dec.Outcome {
 	case policy.OutcomeUnknownTool, policy.OutcomeDeny:
 		maskedArgs, _, _ := e.masker.TreeJSON(argsRaw, nil, dec.Mask)
@@ -1019,6 +1036,9 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 				return ToolCallResponse{Status: "denied", RuleID: "core.prepare-error", Reason: "Unable to bind connector action."}, nil
 			}
 			withheld = preparedValues(action)
+		}
+		if e.store.IntegrityHold() != nil {
+			return ToolCallResponse{Status: "denied", RuleID: integrityHoldRule, Reason: "GRAI paused this call. Ask again for approval."}, nil
 		}
 		res, maskedCnt, err := e.executeConnectorTool(ctx, conn, *connCfg, mod, grant.ID, callID, toolName, argsRaw, bypass, "", preparedState, dec, recheck)
 		if withheld != nil {
@@ -1129,7 +1149,12 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 		// A description is not a prepared action. Native mutations may need a
 		// live precondition check even if they have a static preview.
 		native := e.nativeModule(mod)
-		if preview.Text == "" || native && cls.Kind == gpp.ClassificationMutation && hasCapability(mod.Capabilities, "prepare") {
+		if (hold == nil && preview.Text == "") || native && cls.Kind == gpp.ClassificationMutation && hasCapability(mod.Capabilities, "prepare") {
+			if hold != nil && mod.ModuleID != "go-sql" {
+				// SQL plans locally. Other workers may need a live precondition check.
+				// Never send saved credentials before the person reviews the records.
+				return ToolCallResponse{Status: "denied", RuleID: integrityHoldRule, Reason: "Review the changes under Integrity in GRAI before this connector can prepare the action."}, nil
+			}
 			_, p2, ps2, perr := e.classifyAndDescribe(ctx, conn, connCfg, pv, mod, grant.ID, callID, toolName, argsRaw, true, recheck)
 			var unchanged noChange
 			if errors.As(perr, &unchanged) {

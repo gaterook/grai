@@ -1276,6 +1276,9 @@ func summarizeSecretMetas(metas []store.SecretMeta) []map[string]any {
 // savedConnection checks the target before any probe, including a probe with
 // no secrets. Store.GetSecret then checks that this exact row is still current.
 func (e *Engine) savedConnection(ctx context.Context, key string) (store.Connection, error) {
+	if e.store.IntegrityHold() != nil {
+		return store.Connection{}, NeedsPersonf("GRAI paused saved connection checks. Review the changes under Integrity in GRAI before using this connection.")
+	}
 	return e.verifiedConnection(ctx, key)
 }
 

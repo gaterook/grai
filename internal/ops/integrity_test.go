@@ -211,3 +211,61 @@ func TestChangedClientGrantCannotAuthorize(t *testing.T) {
 		t.Fatalf("unverified grant: %v", err)
 	}
 }
+
+// Reopen a temporary home without the trusted database head. The engine
+// must ask for actions even if the saved row itself still verifies.
+func TestIntegrityHoldBlocksProbesAndAsksBeforeBypassAndRead(t *testing.T) {
+	home, ctx := t.TempDir(), t.Context()
+	cfg := Config{HomeDir: home, DisableSandbox: true}
+	e, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newPolicyTestConnection(t, e, "db", "dev")
+	if _, err := e.SetConnectionToolMode(ctx, c.ID, "sql_execute", "BYPASS"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.SetConnectionToolMode(ctx, c.ID, "sql_query", "READ_ONLY"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.store.DB().Exec("DELETE FROM meta WHERE key='integrity.head'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e, err = Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close(ctx)
+	if e.store.IntegrityHold() == nil {
+		t.Fatal("missing hold")
+	}
+	if _, err := e.TestConnection(ctx, c.ID); !errors.Is(err, ErrNeedsPerson) {
+		t.Fatalf("saved test: %v", err)
+	}
+	if _, err := e.CheckConnectionHealth(ctx, c.ID); !errors.Is(err, ErrNeedsPerson) {
+		t.Fatalf("health: %v", err)
+	}
+	if _, err := e.prepareHelperCall(ctx, HelperRequest{Existing: c.ID}, true); !errors.Is(err, ErrNeedsPerson) {
+		t.Fatalf("helper: %v", err)
+	}
+	for _, tc := range []struct {
+		tool, sql string
+		read      bool
+	}{{"sql_query", "SELECT 1", true}, {"sql_execute", "DELETE FROM notes", false}} {
+		args, _ := json.Marshal(map[string]string{"connection": c.Name, "sql": tc.sql})
+		req := ToolCallRequest{Connection: c.Name, ToolName: tc.tool, ClientName: "codex", Arguments: args, ReadOnlyCall: tc.read}
+		resp, err := e.CallTool(ctx, req)
+		if err != nil || resp.Status != "pending" || resp.RuleID != integrityHoldRule || resp.ApprovalCard == nil || !strings.Contains(resp.ApprovalCard.WhatToConfirm, "Integrity") {
+			t.Errorf("held %s: %+v err %v", tc.tool, resp, err)
+		}
+		if _, err := e.SetConnectionToolMode(ctx, c.ID, tc.tool, "OFF"); err != nil {
+			t.Fatal(err)
+		}
+		if resp, err := e.CallTool(ctx, req); err != nil || resp.Status != "denied" {
+			t.Errorf("off %s: %+v err %v", tc.tool, resp, err)
+		}
+	}
+}
