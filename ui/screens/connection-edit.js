@@ -1817,6 +1817,13 @@ export function mountConnectionEdit(win, options = {}) {
 
   const applyInitialData = data => {
     if (!isRecord(data)) return;
+    if (data.integrityWarning) {
+      byId('edit-ready-body').hidden = true;
+      byId('edit-connection-actions').hidden = true;
+      byId('edit-header-meta').hidden = true;
+      showError(data.integrityWarning, 'Review this connection in the GRAI console');
+      return;
+    }
     if (data.notFound) {
       byId('edit-ready-body').hidden = true;
       byId('edit-connection-actions').hidden = true;

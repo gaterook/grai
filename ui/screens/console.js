@@ -699,6 +699,12 @@ export function mountConsole(win, options = {}) {
     }
 
     const d = state.data || fallbackDetailFromEntry(entry);
+    if (entry.notByGrai || d.notByGrai) {
+      const warning = doc.createElement('p');
+      warning.className = 'gw-alert gw-alert--danger';
+      warning.textContent = 'GRAI could not verify this entry. Its contents may have changed.';
+      drawer.appendChild(warning);
+    }
     const kind = d.kind || entry.kind || 'tool_call';
     const outcome = String(d.outcome || entry.outcome || 'ok').toLowerCase();
     const isBlocked = outcome === 'denied' || outcome === 'blocked';
@@ -1134,6 +1140,12 @@ export function mountConsole(win, options = {}) {
       const badge = doc.createElement('span');
       badge.className = `gw-badge gw-badge--${tone}`;
       badge.textContent = outcome;
+      if (entry.notByGrai) {
+        const warning = doc.createElement('span');
+        warning.className = 'gw-badge gw-badge--danger';
+        warning.textContent = 'Unverified';
+        outWrap.appendChild(warning);
+      }
       outWrap.appendChild(badge);
 
       const inlineReason = String(entry.summaryReason || entry.detail || '').trim();

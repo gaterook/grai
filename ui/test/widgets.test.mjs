@@ -4084,3 +4084,25 @@ test('the widget cannot open or submit a review of local records', async t => {
   await settle();
   assert.equal(h.calls().length, 1);
 });
+
+test('unverified activity is marked and unverified settings cannot start an edit or deletion', async t => {
+  const h = createWindow(consoleHtml, { mode: 'loopback', bootstrap: { mode: 'loopback',
+    initialData: { activity: [{ kind: 'setup_change', event: 'enable', notByGrai: true }] } } });
+  const app = mountConsole(h.win);
+  t.after(() => app.destroy());
+  await settle();
+  assert.match(h.el('activity-tbody').textContent, /Unverified/);
+  const page = createWindow(connEditHtml, {
+    mode: 'loopback', bootstrap: { mode: 'loopback', connectionId: 'cn_example' },
+    fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify({
+      id: 'cn_example', integrityWarning: 'Review these settings first.',
+    }) }),
+  });
+  page.win.location = { search: '?delete=1' };
+  const edit = mountConnectionEdit(page.win);
+  t.after(() => edit.destroy());
+  await settle();
+  assert.equal(page.el('edit-ready-body').hidden, true);
+  assert.equal(page.el('edit-error-message').textContent, 'Review these settings first.');
+  assert.equal(page.el('dlg-delete-connection').getAttribute('open'), null);
+});
