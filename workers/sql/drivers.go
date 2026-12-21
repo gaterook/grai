@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"database/sql/driver"
 	_ "embed"
@@ -221,10 +222,56 @@ func (w *worker) runNative(ctx context.Context, p gpp.ExecuteParams, q query, co
 	return empty, errStatement
 }
 
-func (q query) probe(ctx context.Context, db *sql.DB, discover bool, result *gpp.TestResult) (err error) {
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
+// The server controls its error text, including account and schema names.
+// Use only typed errors and protocol codes for setup diagnostics.
+func (q query) mysqlConnectError(err error) error {
+	var issue *probeFailure
+	var confirm *hostConfirmation
+	var cert *tls.CertificateVerificationError
+	var issuer x509.UnknownAuthorityError
+	var invalid x509.CertificateInvalidError
+	var server *mysql.MySQLError
+	switch {
+	case errors.As(err, &issue), errors.As(err, &confirm):
 		return err
+	case errors.Is(err, mysql.ErrNoTLS):
+		return q.probeFailure(err, "MYSQL_NO_TLS")
+	case errors.As(err, &cert), errors.As(err, &issuer), errors.As(err, &invalid):
+		return q.probeFailure(err, "MYSQL_CERTIFICATE")
+	case errors.Is(err, mysql.ErrUnknownPlugin), errors.Is(err, mysql.ErrCleartextPassword), errors.Is(err, mysql.ErrOldPassword), errors.Is(err, mysql.ErrNativePassword):
+		return q.probeFailure(err, "MYSQL_AUTH_PLUGIN")
+	case errors.As(err, &server):
+		switch server.Number {
+		case 1044:
+			return q.probeFailure(err, "MYSQL_DATABASE_DENIED")
+		case 1045:
+			return q.probeFailure(err, "MYSQL_ACCESS_DENIED")
+		case 1049:
+			return q.probeFailure(err, "MYSQL_UNKNOWN_DATABASE")
+		case 1130:
+			return q.probeFailure(err, "MYSQL_HOST_DENIED")
+		case 3159:
+			return q.probeFailure(err, "MYSQL_TLS_REQUIRED")
+		}
+	}
+	return q.probeFailure(err, "MYSQL_CONNECT")
+}
+
+func (q query) probe(ctx context.Context, db *sql.DB, discover bool, result *gpp.TestResult) (err error) {
+	begin := db.BeginTx
+	if q.kind == "mysql" {
+		// Acquire once to distinguish sign-in from START TRANSACTION
+		// without issuing an extra ping or opening a second tunnel.
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			return q.mysqlConnectError(err)
+		}
+		defer conn.Close()
+		begin = conn.BeginTx
+	}
+	tx, err := begin(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return q.probeFailure(err, "MYSQL_TRANSACTION")
 	}
 	defer tx.Rollback()
 	defer markInTime(ctx, &err)
@@ -235,7 +282,7 @@ func (q query) probe(ctx context.Context, db *sql.DB, discover bool, result *gpp
 		list = "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY SCHEMA_NAME LIMIT 1001"
 	}
 	if err := identify(queryRow(ctx, tx, whoami), result); err != nil {
-		return err
+		return q.probeFailure(err, "MYSQL_IDENTITY")
 	}
 	if discover {
 		names, complete := []string{}, true
@@ -256,7 +303,7 @@ func (q query) probe(ctx context.Context, db *sql.DB, discover bool, result *gpp
 			return nil
 		})
 		if err != nil {
-			return err
+			return q.probeFailure(err, "MYSQL_DISCOVERY")
 		}
 		result.Details = encode(object{"databases": names, "discoveryComplete": complete})
 		return nil
@@ -269,10 +316,10 @@ func (q query) probe(ctx context.Context, db *sql.DB, discover bool, result *gpp
 		}
 	} else {
 		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema=?", q.database).Scan(&counts[0]); err != nil {
-			return err
+			return q.probeFailure(err, "MYSQL_METADATA")
 		}
 		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM information_schema.SCHEMA_PRIVILEGES WHERE table_schema=? AND PRIVILEGE_TYPE IN ('INSERT','UPDATE','DELETE')", q.database).Scan(&counts[1]); err != nil {
-			return err
+			return q.probeFailure(err, "MYSQL_METADATA")
 		}
 	}
 	readable, okReadable := asCount(counts[0])

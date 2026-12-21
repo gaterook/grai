@@ -14,7 +14,7 @@ import (
 )
 
 var (
-	errKeyRetrieval = errors.New("Enable TLS to connect to MySQL with public key retrieval disabled.")
+	errKeyRetrieval = errors.New(gpp.SQLProbeMessage("MYSQL_KEY_RETRIEVAL"))
 	errConfig       = errors.New("Invalid SQL connection settings or database selection.")
 	errStatement    = errors.New("The SQL statement is not permitted for this tool.")
 	errObject       = errors.New("Choose an accessible object in the selected database.")

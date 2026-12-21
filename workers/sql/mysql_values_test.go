@@ -221,8 +221,12 @@ func TestMySQLNumberThatFailsToParseCostsLittle(t *testing.T) {
 					}
 				}
 			})
-			if !strings.HasSuffix(message, failedMessage) || strings.Contains(message, "\x01") || strings.Contains(message, "Scan error") {
-				t.Fatalf("want the generic failure, got %.200q", message)
+			want := failedMessage
+			if tc.tool == "" {
+				want = gpp.SQLProbeMessage("MYSQL_IDENTITY")
+			}
+			if !strings.HasSuffix(message, want) || strings.Contains(message, "\x01") || strings.Contains(message, "Scan error") {
+				t.Fatalf("want a fixed diagnostic without server data, got %.200q", message)
 			}
 			if grown > 8*uint64(tc.size) {
 				t.Fatalf("a value of %d MiB that fails to parse allocated %d MiB", tc.size>>20, grown>>20)

@@ -593,8 +593,8 @@ func TestProbeRefusalKeepsItsMessageDuringSlowRollback(t *testing.T) {
 	graces(t, 100*time.Millisecond, time.Hour)
 	fake := &changeFake{rollback: never}
 	c := hostile(inProcess(t), "mysql", loopback(t, fake.serve), "disable")
-	if res := c.probeWithin(t, 300); res.OK || res.Error == nil || res.Error.Message != failedMessage {
-		t.Fatalf("want the refusal reported as a failure, got %s", js(res))
+	if res := c.probeWithin(t, 300); res.OK || res.Error == nil || res.Error.Code != "MYSQL_IDENTITY" || res.Error.Message != gpp.SQLProbeMessage("MYSQL_IDENTITY") {
+		t.Fatalf("want the identity query refusal preserved, got %s", js(res))
 	}
 	if got := fake.statements(); got[len(got)-1] != "ROLLBACK" {
 		t.Fatalf("the server got %q", got)

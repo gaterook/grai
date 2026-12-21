@@ -242,6 +242,40 @@ func identify(row rowScanner, result *gpp.TestResult) error {
 	return nil
 }
 
+// A probe failure carries a fixed diagnostic without changing how refusal
+// handles deadlines, read limits and errors that precede a slow rollback.
+type probeFailure struct {
+	cause error
+	code  string
+}
+
+func (e *probeFailure) Error() string { return gpp.SQLProbeMessage(e.code) }
+func (e *probeFailure) Unwrap() error { return e.cause }
+
+func (q query) probeFailure(err error, code string) error {
+	if !q.probing || q.kind != "mysql" {
+		return err
+	}
+	return &probeFailure{cause: err, code: code}
+}
+
+func probeTestError(err error) *gpp.TestError {
+	message := publicError(err)
+	var issue *probeFailure
+	switch {
+	case errors.Is(err, errKeyRetrieval):
+		return &gpp.TestError{Code: "MYSQL_KEY_RETRIEVAL", Message: message}
+	case errors.As(err, &issue) && gpp.IsSQLProbeCode(issue.code):
+		// Preserve specific worker refusals, including cancellation, file
+		// restrictions and size limits. SSH adds context to destination
+		// and credential errors that are otherwise ambiguous.
+		if message == failedMessage || errors.Is(err, errDestination) || errors.Is(err, errCredentials) {
+			return &gpp.TestError{Code: issue.code, Message: issue.Error()}
+		}
+	}
+	return &gpp.TestError{Code: "SQL_TEST_FAILED", Message: message}
+}
+
 func (w *worker) remoteProbe(ctx context.Context, p gpp.TestParams, discover bool) gpp.TestResult {
 	start := time.Now()
 	timeout := int64(30000)
@@ -258,7 +292,7 @@ func (w *worker) remoteProbe(ctx context.Context, p gpp.TestParams, discover boo
 		if errors.As(err, &confirmation) {
 			result.NeedsConfirmation = &confirmation.data
 		}
-		result.Error = &gpp.TestError{Code: "SQL_TEST_FAILED", Message: publicError(err)}
+		result.Error = probeTestError(err)
 		return result
 	}
 	var cfg options
