@@ -1712,7 +1712,7 @@ func (e *Engine) TightenToolMode(ctx context.Context, endpointSlug, connNameOrID
 	if err != nil {
 		return store.ToolPair{}, err
 	}
-	conn, err := e.resolveConnection(ctx, connNameOrID)
+	conn, err := e.verifiedConnection(ctx, connNameOrID)
 	if err != nil {
 		return store.ToolPair{}, err
 	}
@@ -1721,6 +1721,9 @@ func (e *Engine) TightenToolMode(ctx context.Context, endpointSlug, connNameOrID
 		return store.ToolPair{}, err
 	}
 
+	if !store.VerifyEndpoint(e.vault, ep) || !store.VerifyToolPair(e.vault, tp) {
+		return store.ToolPair{}, store.ErrRowChanged
+	}
 	curMode := gpp.Mode(strings.ToUpper(strings.TrimSpace(tp.Mode)))
 	wantMode := gpp.Mode(strings.ToUpper(strings.TrimSpace(targetMode)))
 	curRank, okCur := modeStrictnessRank(curMode)
@@ -1770,7 +1773,7 @@ func (e *Engine) TightenToolMode(ctx context.Context, endpointSlug, connNameOrID
 
 // DisableConnection immediately disables a connection and logs a setup_change audit row.
 func (e *Engine) DisableConnection(ctx context.Context, idOrName, actor, reason string) (store.Connection, error) {
-	conn, err := e.resolveConnection(ctx, idOrName)
+	conn, err := e.verifiedConnection(ctx, idOrName)
 	if err != nil {
 		return store.Connection{}, err
 	}
@@ -1807,7 +1810,7 @@ func (e *Engine) DisableConnection(ctx context.Context, idOrName, actor, reason 
 // EnableConnection turns a disabled connection back on. It loosens, so only the person
 // asks for it, in GRAI's own signed-in page.
 func (e *Engine) EnableConnection(ctx context.Context, idOrName, actor, reason string) (store.Connection, error) {
-	conn, err := e.resolveConnection(ctx, idOrName)
+	conn, err := e.verifiedConnection(ctx, idOrName)
 	if err != nil {
 		return store.Connection{}, err
 	}
@@ -1846,6 +1849,9 @@ func (e *Engine) DisableEndpoint(ctx context.Context, slugOrID, actor, reason st
 	}
 	if err != nil {
 		return store.Endpoint{}, err
+	}
+	if !store.VerifyEndpoint(e.vault, ep) {
+		return store.Endpoint{}, store.ErrRowChanged
 	}
 	ep.Enabled = false
 	if err := e.store.UpdateEndpoint(ctx, &ep); err != nil {

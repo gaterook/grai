@@ -202,6 +202,9 @@ func (e *Engine) clientGrant(ctx context.Context, clientName, endpointSlug strin
 		if !sameLabel(g.ClientName, label) {
 			continue
 		}
+		if !store.VerifyClientGrant(e.vault, *g) {
+			return store.ClientGrant{}, store.Endpoint{}, fmt.Errorf("%w: access record %w", ErrAccessDenied, store.ErrRowChanged)
+		}
 		if g.Status != "active" || g.RevokedAt != nil {
 			return store.ClientGrant{}, store.Endpoint{}, revokedClient{label: label, endpoint: ep.Slug}
 		}
@@ -245,6 +248,9 @@ func (e *Engine) RevokeOwnClientGrant(ctx context.Context, clientName, endpointS
 	ep, err := e.store.GetEndpointBySlug(ctx, endpointSlug)
 	if err != nil {
 		return 0, err
+	}
+	if !store.VerifyEndpoint(e.vault, ep) {
+		return 0, store.ErrRowChanged
 	}
 	grants, err := e.store.ListClientGrants(ctx, ep.ID)
 	if err != nil {
@@ -300,6 +306,9 @@ func (e *Engine) RestoreClientGrant(ctx context.Context, id string) error {
 
 // revokeClientGrant revokes one grant and audits it.
 func (e *Engine) revokeClientGrant(ctx context.Context, grant store.ClientGrant, actor, reason string) error {
+	if !store.VerifyClientGrant(e.vault, grant) {
+		return store.ErrRowChanged
+	}
 	if err := e.store.RevokeClientGrant(ctx, grant.ID); err != nil {
 		return err
 	}

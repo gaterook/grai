@@ -140,3 +140,74 @@ func TestChangedApprovalCannotDescribeItself(t *testing.T) {
 		t.Fatalf("decline: %v", err)
 	}
 }
+
+func TestPolicyAndEditRequireVerifiedRows(t *testing.T) {
+	for _, table := range []string{"endpoints", "connections", "tool_pairs"} {
+		t.Run(table, func(t *testing.T) {
+			ctx, e := t.Context(), newTestEngine(t)
+			c := newPolicyTestConnection(t, e, "db", "dev")
+			req := RequestPolicyChangeRequest{ClientName: "codex", Connection: c.Name, ToolName: "sql_execute", TempBypassMinutes: 30}
+			_, ap, err := e.RequestPolicyChange(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			update := map[string]string{"endpoints": "UPDATE endpoints SET name='changed'", "connections": "UPDATE connections SET env='prod'", "tool_pairs": "UPDATE tool_pairs SET mode='BYPASS' WHERE tool_name='sql_execute'"}
+			if _, err := e.store.DB().Exec(update[table]); err != nil {
+				t.Fatal(err)
+			}
+			check := func(err error) {
+				t.Helper()
+				if !errors.Is(err, store.ErrRowChanged) {
+					t.Errorf("expected integrity error, got %v", err)
+				}
+			}
+			_, _, err = e.RequestPolicyChange(ctx, req)
+			check(err)
+			_, err = e.SetConnectionToolMode(ctx, c.Name, req.ToolName, "OFF")
+			check(err)
+			_, err = e.SetAllConnectionToolModes(ctx, c.Name, "OFF")
+			check(err)
+			_, err = e.TightenToolMode(ctx, "", c.Name, req.ToolName, "OFF", "test", "")
+			check(err)
+			outcome, err := e.DecideApproval(ctx, DecideApprovalRequest{IDOrHandle: ap.ID, Decision: "approve", Via: "app", DigestPrefix: ap.Digest})
+			if err == nil && outcome.Status != store.ApprovalStatusFailed {
+				t.Fatal("approved despite changed settings")
+			}
+			switch table {
+			case "connections":
+				_, err = e.DisableConnection(ctx, c.Name, "test", "")
+				check(err)
+				_, err = e.EnableConnection(ctx, c.Name, "test", "")
+				check(err)
+				_, err = e.UpdateConnectionFromUI(ctx, c.Name, UpdateConnectionRequest{})
+				check(err)
+				if detail, err := e.GetConnectionDetail(ctx, c.ID); err != nil || detail.IntegrityWarning == "" {
+					t.Errorf("missing warning: %v", err)
+				}
+			case "endpoints":
+				_, err = e.DisableEndpoint(ctx, "default", "test", "")
+				check(err)
+				d, err := e.CreateDraft(ctx, CreateDraftRequest{Name: "other", Type: "postgres", Env: "dev", Config: map[string]any{}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = e.CommitDraft(ctx, CommitDraftRequest{DraftID: d.ID, DirectHuman: true})
+				check(err)
+			}
+		})
+	}
+}
+
+func TestChangedClientGrantCannotAuthorize(t *testing.T) {
+	ctx, e := t.Context(), newTestEngine(t)
+	g, _, err := e.EnsureClientGrant(ctx, "codex", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.store.DB().Exec("UPDATE client_grants SET row_mac='' WHERE id=?", g.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.CheckClientGrant(ctx, "codex", ""); !errors.Is(err, store.ErrRowChanged) || !errors.Is(err, ErrAccessDenied) {
+		t.Fatalf("unverified grant: %v", err)
+	}
+}

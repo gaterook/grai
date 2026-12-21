@@ -541,6 +541,9 @@ func (e *Engine) CommitDraft(ctx context.Context, req CommitDraftRequest) (Commi
 	if err != nil {
 		return CommitDraftResult{}, err
 	}
+	if !store.VerifyEndpoint(e.vault, ep) {
+		return CommitDraftResult{}, store.ErrRowChanged
+	}
 	if req.DirectHuman {
 		actor := req.Actor
 		if actor == "" {
@@ -715,6 +718,9 @@ func (e *Engine) CommitDraft(ctx context.Context, req CommitDraftRequest) (Commi
 }
 
 func (e *Engine) commitDraftDirect(ctx context.Context, d store.ConnectionDraft, ep store.Endpoint, actor string) (ConnectionSummary, int, error) {
+	if !store.VerifyEndpoint(e.vault, ep) {
+		return ConnectionSummary{}, 0, store.ErrRowChanged
+	}
 	connID, err := randomPrefixedID("cn_")
 	if err != nil {
 		return ConnectionSummary{}, 0, err
@@ -1270,6 +1276,10 @@ func summarizeSecretMetas(metas []store.SecretMeta) []map[string]any {
 // savedConnection checks the target before any probe, including a probe with
 // no secrets. Store.GetSecret then checks that this exact row is still current.
 func (e *Engine) savedConnection(ctx context.Context, key string) (store.Connection, error) {
+	return e.verifiedConnection(ctx, key)
+}
+
+func (e *Engine) verifiedConnection(ctx context.Context, key string) (store.Connection, error) {
 	conn, err := e.resolveConnection(ctx, key)
 	if err != nil {
 		return store.Connection{}, err

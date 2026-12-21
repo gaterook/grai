@@ -95,7 +95,12 @@ func (e *Engine) GetConnectionDetail(ctx context.Context, idOrName string) (Conn
 		health = *sum.Health
 	}
 
+	warning := ""
+	if !store.VerifyConnection(e.vault, conn) {
+		warning = "This connection changed outside GRAI. Review its settings under Integrity before editing it."
+	}
 	return ConnectionEditView{
+		IntegrityWarning:      warning,
 		ID:                    conn.ID,
 		Name:                  conn.Name,
 		Type:                  conn.Type,
@@ -230,7 +235,7 @@ func (e *Engine) TestConnectionEdit(ctx context.Context, idOrName string, req Te
 // authenticated loopback Connection Edit UI, preserving untouched stored secrets, invalidating
 // running connector caches, clamping tool modes when moving to PROD, and writing an audited setup_change row.
 func (e *Engine) UpdateConnectionFromUI(ctx context.Context, idOrName string, req UpdateConnectionRequest) (ConnectionEditView, error) {
-	conn, err := e.resolveConnection(ctx, idOrName)
+	conn, err := e.verifiedConnection(ctx, idOrName)
 	if err != nil {
 		return ConnectionEditView{}, err
 	}
@@ -352,7 +357,7 @@ func (e *Engine) UpdateConnectionFromUI(ctx context.Context, idOrName string, re
 // version), invalidates connection caches, audits "connection_secret_replaced", and returns metadata only.
 func (e *Engine) ReplaceConnectionSecret(ctx context.Context, idOrName, field string, rawValue []byte, source string) (SecretMetaView, error) {
 	defer vault.ZeroBytes(rawValue)
-	conn, err := e.resolveConnection(ctx, idOrName)
+	conn, err := e.verifiedConnection(ctx, idOrName)
 	if err != nil {
 		return SecretMetaView{}, err
 	}
@@ -453,7 +458,7 @@ func (e *Engine) ReplaceConnectionSecretFromSource(ctx context.Context, idOrName
 // SetConnectionToolMode directly updates a single tool pair's mode for human operators in the
 // loopback Connection Edit UI, re-signing row_mac and writing a "tool_mode_updated" audit row.
 func (e *Engine) SetConnectionToolMode(ctx context.Context, idOrName, toolName, mode string) (ToolPairView, error) {
-	conn, err := e.resolveConnection(ctx, idOrName)
+	conn, err := e.verifiedConnection(ctx, idOrName)
 	if err != nil {
 		return ToolPairView{}, err
 	}
@@ -473,6 +478,9 @@ func (e *Engine) SetConnectionToolMode(ctx context.Context, idOrName, toolName, 
 		return ToolPairView{}, err
 	}
 
+	if !store.VerifyEndpoint(e.vault, ep) || !store.VerifyToolPair(e.vault, tp) {
+		return ToolPairView{}, store.ErrRowChanged
+	}
 	wantMode, ok := parseToolMode(mode)
 	if !ok {
 		return ToolPairView{}, fmt.Errorf("%w: invalid mode %q (want OFF, READ_ONLY, APPROVAL, or BYPASS)", ErrInvalidInput, mode)
@@ -520,7 +528,7 @@ func (e *Engine) SetConnectionToolMode(ctx context.Context, idOrName, toolName, 
 // SetAllConnectionToolModes updates all eligible tools of a connection to mode
 // (OFF | READ_ONLY | APPROVAL | BYPASS | DEFAULT) and writes a "tool_mode_updated" audit row.
 func (e *Engine) SetAllConnectionToolModes(ctx context.Context, idOrName, mode string) ([]ToolPairView, error) {
-	conn, err := e.resolveConnection(ctx, idOrName)
+	conn, err := e.verifiedConnection(ctx, idOrName)
 	if err != nil {
 		return nil, err
 	}
@@ -545,6 +553,15 @@ func (e *Engine) SetAllConnectionToolModes(ctx context.Context, idOrName, mode s
 		return nil, err
 	}
 
+	if !store.VerifyEndpoint(e.vault, ep) {
+		return nil, store.ErrRowChanged
+	}
+	// Refuse a damaged selection before making even the first change.
+	for _, tp := range pairs {
+		if tp.ConnectionID == conn.ID && !store.VerifyToolPair(e.vault, tp) {
+			return nil, store.ErrRowChanged
+		}
+	}
 	updated := 0
 	skipped := 0
 	for _, tp := range pairs {
@@ -712,7 +729,7 @@ func (e *Engine) listConnectionToolPairViews(ctx context.Context, conn store.Con
 	}
 	out := make([]ToolPairView, 0)
 	for _, p := range pairs {
-		if p.ConnectionID != conn.ID {
+		if p.ConnectionID != conn.ID || !store.VerifyToolPair(e.vault, p) {
 			continue
 		}
 		out = append(out, e.buildToolPairView(conn, p))
@@ -779,7 +796,7 @@ func (e *Engine) buildToolPairView(conn store.Connection, tp store.ToolPair) Too
 
 func (e *Engine) clampConnectionToolsForProd(ctx context.Context, conn store.Connection) int {
 	ep, err := e.store.GetEndpointBySlug(ctx, store.DefaultEndpointSlug)
-	if err != nil {
+	if err != nil || !store.VerifyEndpoint(e.vault, ep) || !store.VerifyConnection(e.vault, conn) {
 		return 0
 	}
 	pairs, err := e.store.ListToolPairs(ctx, ep.ID)
@@ -788,7 +805,7 @@ func (e *Engine) clampConnectionToolsForProd(ctx context.Context, conn store.Con
 	}
 	clamped := 0
 	for _, tp := range pairs {
-		if tp.ConnectionID != conn.ID {
+		if tp.ConnectionID != conn.ID || !store.VerifyToolPair(e.vault, tp) {
 			continue
 		}
 		td := e.resolveToolDefForPair(conn, tp)

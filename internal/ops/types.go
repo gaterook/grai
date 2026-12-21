@@ -123,6 +123,7 @@ type ToolPairView struct {
 
 // ConnectionEditView is the full zero-secret payload returned by GetConnectionDetail and PUT /api/connections/{id}.
 type ConnectionEditView struct {
+	IntegrityWarning      string           `json:"integrityWarning,omitempty"`
 	ID                    string           `json:"id"`
 	Name                  string           `json:"name"`
 	Type                  string           `json:"type"`

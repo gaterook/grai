@@ -699,7 +699,7 @@ func (e *Engine) FetchLiveConnectorTools(ctx context.Context, endpointSlug, conn
 	conns, _ := e.store.ListConnections(ctx)
 	var viewConns []gpp.ConnectionConfig
 	for _, c := range conns {
-		if strings.EqualFold(c.Type, connType) {
+		if strings.EqualFold(c.Type, connType) && store.VerifyConnection(e.vault, c) {
 			fields, _ := e.store.ListSecretFields(ctx, c.ID)
 			cfg, _ := gpp.ConnectionConfig{
 				ID: c.ID, Name: c.Name, Type: c.Type, Env: gpp.ParseEnv(c.Env),
@@ -1775,7 +1775,7 @@ func (e *Engine) RequestPolicyChange(ctx context.Context, req RequestPolicyChang
 	if strings.TrimSpace(req.Connection) == "" || strings.TrimSpace(req.ToolName) == "" {
 		return ApprovalCardView{}, store.Approval{}, fmt.Errorf("%w: a policy change names a connection and a tool", ErrInvalidInput)
 	}
-	conn, err := e.resolveConnection(ctx, req.Connection)
+	conn, err := e.verifiedConnection(ctx, req.Connection)
 	if err != nil {
 		return ApprovalCardView{}, store.Approval{}, err
 	}
@@ -1785,6 +1785,9 @@ func (e *Engine) RequestPolicyChange(ctx context.Context, req RequestPolicyChang
 	}
 	if err != nil {
 		return ApprovalCardView{}, store.Approval{}, err
+	}
+	if !store.VerifyEndpoint(e.vault, ep) || !store.VerifyToolPair(e.vault, tp) {
+		return ApprovalCardView{}, store.Approval{}, store.ErrRowChanged
 	}
 	td := e.resolveToolDefForPair(conn, tp)
 	current := gpp.Mode(tp.Mode)
@@ -1976,12 +1979,18 @@ func (e *Engine) applyPolicyChange(ctx context.Context, ap store.Approval, cr ma
 	if err != nil {
 		return nil, fmt.Errorf("the connection of this change request is gone, so nothing was applied: %w", err)
 	}
+	if !store.VerifyEndpoint(e.vault, ep) || !store.VerifyConnection(e.vault, conn) {
+		return nil, store.ErrRowChanged
+	}
 	if version, ok := number("configVersion"); !ok || version != conn.ConfigVersion || text("env") != conn.Env {
 		return nil, fmt.Errorf("%s changed after this approval was requested, so nothing was applied: ask again", conn.Name)
 	}
 	tp, err := e.store.GetToolPair(ctx, ep.ID, conn.ID, text("toolName"))
 	if err != nil {
 		return nil, err
+	}
+	if !store.VerifyToolPair(e.vault, tp) {
+		return nil, store.ErrRowChanged
 	}
 	if tp.Mode != text("fromMode") {
 		return nil, fmt.Errorf("%s on %s is %s now, not %s as when this approval was requested, so nothing was applied: ask again", tp.ToolName, conn.Name, tp.Mode, text("fromMode"))
