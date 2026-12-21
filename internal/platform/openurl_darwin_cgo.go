@@ -25,6 +25,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"time"
 	"unsafe"
 )
 
@@ -35,7 +36,35 @@ func OpenerKind() OpenerInfo {
 	return OpenerInfo{Kind: "launchservices"}
 }
 
+// launchServicesWait is how long OpenBrowser waits for LaunchServices. A link
+// normally opens within a second or two, but LaunchServices first waits for
+// the person when it shows a dialog, such as on the first launch of a newly
+// installed browser. OpenBrowser then reports the link as opened: it opens
+// once the person answers, and the callers, which open pages one at a time,
+// go on meanwhile.
+var launchServicesWait = 10 * time.Second
+
+// launchServicesOpen hands a URL to LaunchServices; tests replace it so that
+// no browser starts.
+var launchServicesOpen = lsOpenURL
+
 func systemOpenURL(safeURL string) error {
+	open := launchServicesOpen
+	done := make(chan error, 1)
+	go func() { done <- open(safeURL) }()
+	wait := time.NewTimer(launchServicesWait)
+	defer wait.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-wait.C:
+		return nil
+	}
+}
+
+// lsOpenURL opens safeURL with LaunchServices and returns when LaunchServices
+// does.
+func lsOpenURL(safeURL string) error {
 	u, err := newCFURL(safeURL)
 	if err != nil {
 		return err
