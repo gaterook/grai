@@ -162,15 +162,17 @@ func TestSQLitePeer(t *testing.T) {
 		t.Fatal("accepted stale generation")
 	}
 	limits := gpp.Limits{MaxRows: 2, MaxResponseBytes: 1 << 20, MaxCellChars: 512}
+	// The core sends the connection's policy with every classify and execute.
+	policy := gpp.PolicyView{Section: json.RawMessage(`{"allowlist":[]}`)}
 	run := func(tool string, args string) gpp.ToolResult {
 		t.Helper()
 		call := gpp.ToolCall{CallID: "read", Tool: tool, Arguments: json.RawMessage(args)}
-		raw, err := peer.Call(ctx, gpp.MethodConnectorClassify, gpp.ClassifyParams{Generation: generation, Call: call, Connection: conn, Policy: gpp.PolicyView{Section: json.RawMessage(`{"allowlist":[]}`)}})
+		raw, err := peer.Call(ctx, gpp.MethodConnectorClassify, gpp.ClassifyParams{Generation: generation, Call: call, Connection: conn, Policy: policy})
 		var cls gpp.Classification
 		if err != nil || json.Unmarshal(raw, &cls) != nil || cls.Kind != gpp.ClassificationRead {
 			t.Fatalf("classify: %s %v", raw, err)
 		}
-		raw, err = peer.Call(ctx, gpp.MethodConnectorExecute, gpp.ExecuteParams{Generation: generation, Connection: conn, Tool: tool, Arguments: call.Arguments, CallID: "read", CallToken: "scope", Limits: limits})
+		raw, err = peer.Call(ctx, gpp.MethodConnectorExecute, gpp.ExecuteParams{Policy: policy, Generation: generation, Connection: conn, Tool: tool, Arguments: call.Arguments, CallID: "read", CallToken: "scope", Limits: limits})
 		var out gpp.ToolResult
 		if err != nil || json.Unmarshal(raw, &out) != nil || out.IsError {
 			t.Fatalf("read %s: %s %v", tool, raw, err)
@@ -208,10 +210,24 @@ func TestSQLitePeer(t *testing.T) {
 	if !cut.Truncated || cut.TruncatedReason != "size_limit" || len(cut.Table.Rows) != 0 {
 		t.Fatal("unexpected cell truncation")
 	}
-	for _, s := range []string{"DROP TABLE notes", "SELECT secret_value FROM notes", "SELECT * FROM notes; DELETE FROM notes"} {
-		_, err := peer.Call(ctx, gpp.MethodConnectorExecute, gpp.ExecuteParams{Generation: generation, Connection: conn, Tool: "sql_query", Arguments: js(map[string]any{"sql": s}), CallToken: "scope", Approved: true, Limits: limits})
-		if err == nil || strings.Contains(err.Error(), "secret_value") {
-			t.Fatalf("expected redacted error %v", err)
+	// Each request carries the policy, and the first one, whose statement is
+	// permitted, runs: so each refusal after it comes from its statement. DDL
+	// is never a read, the driver's error for an unknown column is never
+	// quoted, and a read never runs a second statement.
+	for _, c := range []struct{ sql, want string }{
+		{"SELECT id FROM notes", ""},
+		{"DROP TABLE notes", errPolicy.Error()},
+		{"SELECT secret_value FROM notes", failedMessage},
+		{"SELECT * FROM notes; DELETE FROM notes", errStatement.Error()},
+	} {
+		raw, err := peer.Call(ctx, gpp.MethodConnectorExecute, gpp.ExecuteParams{Policy: policy, Generation: generation, Connection: conn, Tool: "sql_query", Arguments: js(map[string]any{"sql": c.sql}), CallToken: "scope", Approved: true, Limits: limits})
+		var out gpp.ToolResult
+		var refused *gpp.RPCError
+		if c.want == "" && (err != nil || json.Unmarshal(raw, &out) != nil || out.IsError) {
+			t.Fatalf("%s: %s %v", c.sql, raw, err)
+		}
+		if c.want != "" && (!errors.As(err, &refused) || refused.Message != c.want || strings.Contains(err.Error(), "secret_value")) {
+			t.Fatalf("%s: want the redacted error %q, got %v", c.sql, c.want, err)
 		}
 	}
 	after, err := os.ReadFile(file)

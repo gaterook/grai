@@ -59,7 +59,7 @@ func (c client) probeWithin(t *testing.T, timeoutMs int64) gpp.TestResult {
 func (c client) warm(t *testing.T, sql string) {
 	t.Helper()
 	call := gpp.ToolCall{CallID: "warm", Tool: "sql_query", Arguments: js(object{"sql": sql})}
-	if _, err := c.peer.Call(t.Context(), gpp.MethodConnectorClassify, gpp.ClassifyParams{Generation: generation, Connection: c.conn, Call: call, Policy: gpp.PolicyView{Section: js(c.policy)}}); err != nil {
+	if _, err := c.peer.Call(t.Context(), gpp.MethodConnectorClassify, gpp.ClassifyParams{Generation: generation, Connection: c.conn, Call: call, Policy: c.view()}); err != nil {
 		t.Fatal(err)
 	}
 }

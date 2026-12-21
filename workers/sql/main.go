@@ -22,7 +22,6 @@ import (
 var enabledTypes string
 
 type worker struct {
-	decisions  map[string]decision
 	reads      map[string]*active
 	history    []sample
 	peer       *gpp.JsonRpcPeer

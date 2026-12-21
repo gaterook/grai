@@ -88,10 +88,19 @@ type client struct {
 	grant  gpp.EgressGrant
 }
 
+// view is the policy the core sends with every classify, prepare and execute
+// on a native worker: the connection's section, at least {}.
+func (c client) view() gpp.PolicyView {
+	if c.policy == nil {
+		return gpp.PolicyView{Section: json.RawMessage(`{}`)}
+	}
+	return gpp.PolicyView{Section: js(c.policy)}
+}
+
 func (c client) call(ctx context.Context, id, tool string, args object, approve bool) (gpp.ToolResult, error) {
 	var out gpp.ToolResult
 	call := gpp.ToolCall{CallID: id, Tool: tool, Arguments: js(args)}
-	raw, err := c.peer.Call(ctx, gpp.MethodConnectorClassify, gpp.ClassifyParams{Generation: generation, Connection: c.conn, Call: call, Policy: gpp.PolicyView{Section: js(c.policy)}})
+	raw, err := c.peer.Call(ctx, gpp.MethodConnectorClassify, gpp.ClassifyParams{Generation: generation, Connection: c.conn, Call: call, Policy: c.view()})
 	var cls gpp.Classification
 	if err != nil {
 		return out, err
@@ -99,12 +108,12 @@ func (c client) call(ctx context.Context, id, tool string, args object, approve 
 	if json.Unmarshal(raw, &cls) != nil || cls.Kind == gpp.ClassificationDeny {
 		return out, errors.New("denied: " + string(raw))
 	}
-	p := gpp.ExecuteParams{Generation: generation, Connection: c.conn, CallToken: c.token, CallID: id, Tool: tool, Arguments: call.Arguments, Egress: c.grant, Limits: gpp.Limits{MaxRows: 100, MaxResponseBytes: 1 << 20, MaxCellChars: 512}}
+	p := gpp.ExecuteParams{Policy: c.view(), Generation: generation, Connection: c.conn, CallToken: c.token, CallID: id, Tool: tool, Arguments: call.Arguments, Egress: c.grant, Limits: gpp.Limits{MaxRows: 100, MaxResponseBytes: 1 << 20, MaxCellChars: 512}}
 	if approve {
 		if cls.Kind != gpp.ClassificationMutation {
 			return out, errors.New("not classified as mutation")
 		}
-		raw, err = c.peer.Call(ctx, gpp.MethodConnectorPrepare, gpp.PrepareParams{Generation: generation, Connection: c.conn, CallToken: c.token, Call: call, Egress: c.grant, Limits: p.Limits})
+		raw, err = c.peer.Call(ctx, gpp.MethodConnectorPrepare, gpp.PrepareParams{Policy: c.view(), Generation: generation, Connection: c.conn, CallToken: c.token, Call: call, Egress: c.grant, Limits: p.Limits})
 		var prep gpp.PreparedAction
 		if err != nil {
 			return out, err

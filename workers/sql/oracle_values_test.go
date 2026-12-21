@@ -398,7 +398,7 @@ func TestOracleVectorTextStopsAtTheResponseLimit(t *testing.T) {
 func (c client) callLimited(ctx context.Context, tool string, args object, limits gpp.Limits) (gpp.ToolResult, error) {
 	var out gpp.ToolResult
 	call := gpp.ToolCall{CallID: "limited", Tool: tool, Arguments: js(args)}
-	raw, err := c.peer.Call(ctx, gpp.MethodConnectorClassify, gpp.ClassifyParams{Generation: generation, Connection: c.conn, Call: call, Policy: gpp.PolicyView{Section: js(c.policy)}})
+	raw, err := c.peer.Call(ctx, gpp.MethodConnectorClassify, gpp.ClassifyParams{Generation: generation, Connection: c.conn, Call: call, Policy: c.view()})
 	var cls gpp.Classification
 	if err != nil {
 		return out, err
@@ -406,7 +406,7 @@ func (c client) callLimited(ctx context.Context, tool string, args object, limit
 	if json.Unmarshal(raw, &cls) != nil || cls.Kind != gpp.ClassificationRead {
 		return out, errors.New("not classified as a read: " + string(raw))
 	}
-	raw, err = c.peer.Call(ctx, gpp.MethodConnectorExecute, gpp.ExecuteParams{Generation: generation, Connection: c.conn, CallToken: c.token, CallID: "limited", Tool: tool, Arguments: call.Arguments, Egress: c.grant, Limits: limits})
+	raw, err = c.peer.Call(ctx, gpp.MethodConnectorExecute, gpp.ExecuteParams{Policy: c.view(), Generation: generation, Connection: c.conn, CallToken: c.token, CallID: "limited", Tool: tool, Arguments: call.Arguments, Egress: c.grant, Limits: limits})
 	if err != nil {
 		return out, err
 	}
