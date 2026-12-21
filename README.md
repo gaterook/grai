@@ -84,7 +84,11 @@ Simply ask Codex or Claude:
 GRAI handles onboarding without ever exposing secrets to the model:
 1. The AI calls `scan_repo_connectors(path)` — the daemon safely scans `docker-compose.yml`, `.env*`, `application.yml`/`.properties`, Prisma, `go.mod`, `package.json`, `pom.xml`, `requirements.txt`, SQLite files, and `kubeconfig`, returning **zero secret values** plus ready-to-run `grai secret import` commands.
 2. The AI stages non-secret config via `create_connection_draft`, runs `grai secret import --draft <id> --from-file <abs-path> --dotenv DATABASE_URL --parse-dsn` (or opens `open_connection_import` for encrypted WebCrypto entry), verifies connectivity via `test_connection_draft`, and calls `commit_connection_draft`.
-3. You review the exact target & secret source metadata in the approval card and approve it in GRAI: the card's **Approve in GRAI** button opens the request in your browser. A local key file, environment variable or secret store is chosen in GRAI's own page, never from the chat.
+3. Choose **Approve in GRAI** on the chat card. In the signed-in page, check the exact target, action and secret sources before approving. You can also decline from the card. For local credentials, choose the source in GRAI or use `grai secret import` without sending secret values to the chat.
+
+For **SQLite, DuckDB and Microsoft Access**, the app can suggest an existing local database file for your approval. Use `connection.file` for SQLite and `file` for DuckDB or Access. Only you can add or remove DuckDB data folders (`dataFolders`) in GRAI's page. Choose a separate folder containing just the data the queries should read.
+
+GRAI checks paths again when using saved connections. Keep databases and data folders outside GRAI's home, credential stores, key directories, browser profiles and startup folders. Use a full local path. If GRAI refuses a network path, protected location or hard link, put a copy of the database in a dedicated local folder and select the copy.
 
 ### 3. Find and call connector tools
 
@@ -123,9 +127,9 @@ grai status [--json]            # Daemon, vault, Go workers, JVM host, connectio
 grai doctor [--json]            # Permissions, vault, audit chain, Java 25+, module checks
 grai stop                       # Gracefully stop the shared local daemon
 grai scan [path] [--json]       # Zero-disclosure repository connector scanner
-grai open [console|connect|approvals]  # Sign this computer's browser in to GRAI's 127.0.0.1 page and open it
+grai open [console|connect|approvals] [--no-browser]
 
-grai connections list|show|draft|test|enable|disable|delete
+grai connections list|show|draft|test|health|enable|disable|delete
 grai secret import --draft <id> [--field /credentials/password] --from-file <abs-path> [--dotenv KEY|--properties KEY|--yaml PATH|--json PTR|--pgpass SPEC|--whole] [--parse-dsn] [--apply]
 grai secret set --draft <id> --field /credentials/password
 
@@ -139,8 +143,27 @@ grai uninstall --purge          # Also permanently delete local data and the vau
 grai version
 ```
 
+### Which actions need the signed-in page?
+
+| Command | What happens |
+| --- | --- |
+| `grai approvals list`, `show`, `grai activity` | You see the same view as the AI app. For a preview containing private backend data, open the page for the full action and its digest. |
+| `grai approvals approve <id>` | Opens the request and exits 1. Only you can approve in GRAI. Neither `--yes` nor `--digest` approves it. |
+| `grai approvals reject <id>` | Declines the request immediately. |
+| `grai secret import … --apply` | Imports into the draft, requests approval to save it and opens the request. Exit 0 means the import succeeded. Saving still needs your approval. |
+| `grai tools mode …` | Restrictions take effect immediately. A request for more access opens for review. |
+| `grai connections test <id>` | Tests a connection or draft, including a draft that uses local credentials. GRAI can pin an SSH host key on first use. With `--trust`, GRAI refuses to confirm a key, opens the editor for a saved connection and exits 1. Check the fingerprint with the server owner before confirming in GRAI. |
+| `grai connections enable <name>` | Opens the connection and exits 1. Turn it back on in the page. |
+| `grai connections disable <name>` | Disables the connection immediately. |
+| `grai connections delete <name>` | Disables the connection and opens the delete dialog. Exit 0 means the connection is disabled. It stays saved until you confirm deletion in GRAI. |
+
+If the page did not open, run `grai open approvals` or `grai open console` in your own terminal. On Linux, including WSL, if the daemon cannot launch a browser, GRAI prints a one-time sign-in link valid for two minutes. For a remote host, first use the printed `ssh -L <port>:127.0.0.1:<port> <host>` command on the computer with the browser. Keep both port numbers identical, then open the link there. **Keep it out of chat, logs and shared terminals.** On Linux even `--no-browser` tries the browser before offering the link. On macOS and Windows it prints only a plain page address for a browser already signed in.
+
 ## Security Model
 
+- **Approval boundary.** Terminal agents can ask for review and decline requests. Only GRAI's signed-in page accepts approval. This prevents an agent from approving through CLI or MCP commands. It cannot stop programs running under your OS account, including agents with browser control or access to a sign-in link.
+- **App names are labels.** An app supplies its own name. Check the action and target even when you recognize the label. Revoking a label blocks its grants on the affected endpoint. A program can use another name. Over MCP an app can revoke only its own label on its own endpoint. Restore access in GRAI's console.
+- **Browser access.** GRAI listens on loopback and checks the host and exact port. Requests for page data need a session and a CSRF token. On macOS and Linux GRAI checks the local user where possible. If the system cannot identify the peer, GRAI allows the connection and warns in `grai status` and `grai doctor`.
 - **Vault & storage:** XChaCha20-Poly1305 encrypted secrets with AAD `secret:<id>:v<version>`, HMAC-SHA256 Row MACs on endpoints/connections/tool pairs/approvals, and keyring generation rollback protection in SQLite WAL (`0600`).
 - **Response protection:** 6-stage `Masker` (per-call `Taint` + process-wide `SecretFingerprints` + secret rules + entropy + PII + `‹masked›`) and `ResultLimiter`.
 - **External MCP rug-pull protection:** Canonical definition hash and `_meta.ui` pinning verified before every external MCP call; drift automatically resets the tool to `APPROVAL` and logs an audited setup change.
