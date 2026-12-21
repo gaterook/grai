@@ -70,6 +70,7 @@ func TestMain(m *testing.M) {
 
 func TestInstallerJava(t *testing.T) {
 	exe, ext := "", ".tar.gz"
+	tar := "tar"
 	installer := []string{"sh", "install.sh"}
 	skip, homeFlag := "--no-runtime", "--home"
 	switch runtime.GOOS {
@@ -78,6 +79,9 @@ func TestInstallerJava(t *testing.T) {
 		installer = append([]string{"sandbox-exec", "-p", `(version 1)(allow default)(deny process-exec (literal "/usr/libexec/java_home")(literal "/usr/bin/java"))`}, installer...)
 	case "windows":
 		exe, ext = ".exe", ".zip"
+		// Git Bash puts GNU tar first on PATH. It treats drive letters as
+		// remote hosts and cannot write ZIPs. Windows ships bsdtar.
+		tar = filepath.Join(os.Getenv("SystemRoot"), "System32", "tar.exe")
 		installer = []string{"powershell.exe", "-NoProfile", "-NonInteractive", "-File", "install.ps1", "-NoPathUpdate"}
 		skip, homeFlag = "-NoRuntime", "-GraiHome"
 	case "linux":
@@ -121,8 +125,7 @@ func TestInstallerJava(t *testing.T) {
 		"grai-runtime-1.0.0" + ext:                                "runtime",
 	} {
 		archive := filepath.Join(assets, name)
-		// Windows ships bsdtar, which selects ZIP based on the extension.
-		if out, err := exec.Command("tar", "-a", "-cf", archive, "-C", root, entry).CombinedOutput(); err != nil {
+		if out, err := exec.Command(tar, "-a", "-cf", archive, "-C", root, entry).CombinedOutput(); err != nil {
 			t.Fatalf("package %s: %v\n%s", name, err, out)
 		}
 		data, err := os.ReadFile(archive)
