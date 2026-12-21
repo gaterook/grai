@@ -78,7 +78,9 @@ const (
 //
 // A browser gets a session only through a one-time sign-in link that GRAI itself opens
 // in the person's browser (OpenInBrowser, or `grai open` on the command line). Links
-// that GRAI returns anywhere else, including over MCP, carry no credentials.
+// that GRAI returns anywhere else, including over MCP, carry no credentials. Before
+// anything else, a connection that another user of this computer made is refused
+// (peer.go).
 type Server struct {
 	engine    *ops.Engine
 	downloads *packageDownloads
@@ -94,6 +96,10 @@ type Server struct {
 	srv     *http.Server
 	baseURL string
 	port    int
+	// peerHooks are the system parts of the peer check (tests replace them), and peer
+	// is the check of the page's current run (G-11).
+	peerHooks peerHooks
+	peer      *peerGuard
 
 	openMu      sync.Mutex
 	openBrowser func(string) error
@@ -109,7 +115,7 @@ func New(engine *ops.Engine) (*Server, error) {
 	if engine == nil {
 		return nil, errors.New("web: ops.Engine is required")
 	}
-	return &Server{engine: engine}, nil
+	return &Server{engine: engine, peerHooks: systemPeerHooks()}, nil
 }
 
 // EnsureStarted binds 127.0.0.1:0 if not already listening and returns http://127.0.0.1:<port>.
@@ -125,12 +131,18 @@ func (s *Server) EnsureStarted() (string, error) {
 		return "", fmt.Errorf("web: listen 127.0.0.1:0: %w", err)
 	}
 	tcpAddr := ln.Addr().(*net.TCPAddr)
+	// The peer check tests itself before the page serves anything (G-11).
+	peer := startPeerGuard(s.peerSystem(), tcpAddr)
 	s.ln = ln
 	s.port = tcpAddr.Port
+	s.peer = peer
 	s.baseURL = fmt.Sprintf("http://127.0.0.1:%d", s.port)
 	s.downloads = newPackageDownloads(s.engine)
 	s.srv = &http.Server{
-		Handler:           s.routes(),
+		Handler: s.routes(),
+		// Every connection goes into the context of its requests, so that routes()
+		// decides once per connection who made it.
+		ConnContext:       peer.connContext,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
@@ -160,6 +172,7 @@ func (s *Server) Close(ctx context.Context) error {
 	s.ln = nil
 	s.baseURL = ""
 	s.port = 0
+	s.peer = nil
 	s.mu.Unlock()
 	// Links for this address die with it.
 	s.linkMu.Lock()
@@ -579,6 +592,13 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/drafts/save", s.apiGuard(s.apiSaveDirectConnection))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Who made the connection comes first: a connection that another user of this
+		// computer made gets the refusal and nothing else, whatever it asks for and
+		// whatever its Host header says (G-11 peer check).
+		if !peerAllowed(r) {
+			refusePeer(w)
+			return
+		}
 		// GRAI listens on 127.0.0.1 only. A request for another name came from a page on
 		// another site through DNS rebinding, and one for another port through a relay,
 		// such as a development server that forwards requests to GRAI. This is hygiene:
