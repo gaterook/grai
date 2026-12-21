@@ -163,9 +163,9 @@ func TestCLIVersionScanClientsAndDaemonLifecycle(t *testing.T) {
 	}
 }
 
-// K-06: grai approvals list prints the digest the person approves by, also for a write
-// whose connector wrote a version of it for the model.
-func TestCLIApprovalsListShowsTheDigest(t *testing.T) {
+// The CLI can be run by a model. Only the signed-in page may reveal
+// backend text or the digest of a write that includes that text.
+func TestCLIApprovalsOnlyShowTheModelView(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	home := shortHomeDir(t)
@@ -222,13 +222,30 @@ func TestCLIApprovalsListShowsTheDigest(t *testing.T) {
 	}
 
 	code, out, stderr := run("approvals", "list")
-	if code != 0 || len(ap.Digest) < 12 || !strings.Contains(out, ap.ID) || !strings.Contains(out, "digest="+ap.Digest[:12]+"\n") {
+	if code != 0 || len(ap.Digest) < 12 || !strings.Contains(out, ap.ID) || strings.Contains(out, "digest=") {
 		t.Fatalf("approvals list: code=%d out=%q err=%q", code, out, stderr)
 	}
 	code, out, stderr = run("approvals", "list", "--json")
 	var cards []ops.ApprovalCardView
-	if code != 0 || json.Unmarshal([]byte(out), &cards) != nil || len(cards) != 1 || cards[0].Digest != ap.Digest || !strings.Contains(cards[0].Request.Text, "-server_name billing-7f2.internal.example;") {
+	if code != 0 || json.Unmarshal([]byte(out), &cards) != nil || len(cards) != 1 || cards[0].Digest != "" || !strings.Contains(cards[0].Request.Text, "shown to the person only") || strings.Contains(out, "billing-7f2") {
 		t.Fatalf("approvals list --json: code=%d out=%q err=%q", code, out, stderr)
+	}
+
+	for _, sub := range []string{"show", "reject"} {
+		code, out, stderr := run("approvals", sub, ap.ID, "--json")
+		if code != 0 || strings.Contains(out, "billing-7f2") || strings.Contains(out, ap.Digest[:12]) || !strings.Contains(out, "shown to the person only") {
+			t.Fatalf("approvals %s: code=%d out=%q err=%q", sub, code, out, stderr)
+		}
+	}
+	code, out, stderr = run("activity", "--verify-chain", "--json")
+	var report ops.ActivityReport
+	if code != 0 || json.Unmarshal([]byte(out), &report) != nil || report.Chain == nil || !report.Chain.Valid || report.Chain.HeadHash != "" || strings.Contains(out, "billing-7f2") {
+		t.Fatalf("CLI activity: code=%d out=%q err=%q", code, out, stderr)
+	}
+	for _, row := range report.Items {
+		if row.Hash != "" {
+			t.Error("CLI returned an audit hash")
+		}
 	}
 
 	if code, _, stderr = run("stop"); code != 0 {

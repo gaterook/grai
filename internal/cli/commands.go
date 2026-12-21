@@ -786,12 +786,19 @@ func (a *App) cmdApprovals(ctx context.Context, args []string) error {
 			if len(dig) > 12 {
 				dig = dig[:12]
 			}
-			fmt.Fprintf(a.Stdout, "%-28s %-10s %-16s %-18s digest=%s\n", c.Handle, c.Status, c.Connection, c.Tool, dig)
+			if dig != "" {
+				dig = " digest=" + dig
+			}
+			fmt.Fprintf(a.Stdout, "%-28s %-10s %-16s %-18s%s\n", c.Handle, c.Status, c.Connection, c.Tool, dig)
 		}
 		return nil
 
 	case "show":
 		fs := a.newFlagSet("approvals show")
+		fs.Usage = func() {
+			fmt.Fprintln(a.Stdout, "Usage: grai approvals show <id> [--json]")
+			fmt.Fprintln(a.Stdout, "Shows the model's version. Run grai open approvals to review the full request in GRAI.")
+		}
 		asJSON := fs.Bool("json", false, "Output JSON")
 		if err := parseFlags(fs, rest); err != nil {
 			return err
@@ -872,11 +879,7 @@ func (a *App) cmdActivity(ctx context.Context, args []string) error {
 		if label == "" {
 			label = e.Event
 		}
-		shortHash := e.Hash
-		if len(shortHash) > 12 {
-			shortHash = shortHash[:12]
-		}
-		fmt.Fprintf(a.Stdout, "%s  %-12s %-22s %-14s %-10s %s\n", e.Timestamp, e.Kind, label, e.Connection, e.Outcome, shortHash)
+		fmt.Fprintf(a.Stdout, "%s  %-12s %-22s %-14s %s\n", e.Timestamp, e.Kind, label, e.Connection, e.Outcome)
 	}
 	if rep.Chain != nil {
 		status := "VALID"

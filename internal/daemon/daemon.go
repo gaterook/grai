@@ -650,7 +650,7 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 		}
 		cards := make([]ops.ApprovalCardView, 0, len(rows))
 		for _, a := range rows {
-			cards = append(cards, d.engine.BuildApprovalCardForPerson(ctx, a))
+			cards = append(cards, d.engine.BuildApprovalCard(ctx, a))
 		}
 		return cards, nil
 
@@ -663,7 +663,7 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 		if err != nil {
 			return nil, err
 		}
-		return d.engine.BuildApprovalCardInFull(ctx, ap), nil
+		return d.engine.BuildApprovalCard(ctx, ap), nil
 
 	case "approvals/approve", "approvals/reject":
 		var p struct {
@@ -687,7 +687,7 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 		if err != nil {
 			return nil, err
 		}
-		return d.engine.BuildApprovalCardInFull(ctx, ap), nil
+		return d.engine.BuildApprovalCard(ctx, ap), nil
 
 	case "activity/list":
 		var p struct {
@@ -695,10 +695,10 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 			VerifyChain bool `json:"verifyChain"`
 		}
 		_ = json.Unmarshal(params, &p)
-		return d.engine.ListActivity(ctx, p.Limit, p.VerifyChain)
+		return d.engine.ListActivityModelView(ctx, p.Limit, p.VerifyChain)
 
 	case "activity/verify":
-		return d.engine.VerifyAuditChain(ctx)
+		return d.engine.VerifyAuditChainForModel(ctx)
 
 	case "clients/list":
 		return d.engine.ListClients(ctx)
