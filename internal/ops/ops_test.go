@@ -2101,3 +2101,11 @@ func TestCancelledCallIsStillAudited(t *testing.T) {
 		t.Fatalf("%d completed rows for a call the client cancelled while it ran", completed)
 	}
 }
+
+func secretOfConnection(ctx context.Context, st *store.Store, connID, field string) ([]byte, store.SecretMeta, error) {
+	conn, err := st.GetConnection(ctx, connID)
+	if err != nil {
+		return nil, store.SecretMeta{}, err
+	}
+	return st.GetSecret(ctx, conn, field)
+}

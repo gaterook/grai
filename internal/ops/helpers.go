@@ -138,12 +138,12 @@ func (e *Engine) prepareHelperCall(ctx context.Context, req HelperRequest, maySt
 	)
 
 	if existingKey := strings.TrimSpace(req.Existing); existingKey != "" {
-		c, err := e.resolveConnection(ctx, existingKey)
+		c, err := e.savedConnection(ctx, existingKey)
 		if err != nil {
 			return nil, err
 		}
 		existingConn = &c
-		baseProvider = &connSecretProvider{store: e.store, connID: c.ID}
+		baseProvider = &connSecretProvider{store: e.store, conn: c}
 		storedFields, _ = e.store.ListSecretFields(ctx, c.ID)
 	}
 

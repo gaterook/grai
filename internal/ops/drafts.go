@@ -432,12 +432,11 @@ func (e *Engine) TestConnection(ctx context.Context, idOrName string) (gpp.TestR
 
 // TestConnectionWithOptions tests a committed connection, optionally forcing explicit trust of a host-key confirmation patch.
 func (e *Engine) TestConnectionWithOptions(ctx context.Context, idOrName string, forceTrust bool) (gpp.TestResult, error) {
-	conn, err := e.resolveConnection(ctx, idOrName)
+	conn, err := e.savedConnection(ctx, idOrName)
 	if err != nil {
 		return gpp.TestResult{}, err
 	}
 	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
-	provider := &connSecretProvider{store: e.store, connID: conn.ID}
 
 	var trustedKeys []gpp.AutoTrustedHostKey
 	var mergedPatch map[string]any
@@ -454,6 +453,7 @@ func (e *Engine) TestConnectionWithOptions(ctx context.Context, idOrName string,
 			Metadata:     conn.MetadataJSON,
 			SecretFields: fields,
 		}
+		provider := &connSecretProvider{store: e.store, conn: conn}
 		res, err = e.runConnectorTest(ctx, connCfg, provider, savedConnection)
 		if err != nil {
 			return res, err
@@ -1001,7 +1001,7 @@ func (e *Engine) registerConnectionToolPairs(ctx context.Context, conn store.Con
 		if err != nil {
 			return 0, err
 		}
-		secResolver := e.extMCPSecretResolver(conn.ID)
+		secResolver := e.extMCPSecretResolver(conn)
 		cl, err := e.extmcp.GetOrConnect(ctx, conn.ID, fmt.Sprintf("v%d", conn.ConfigVersion), cfg, secResolver)
 		if err != nil {
 			return 0, err
@@ -1267,28 +1267,26 @@ func summarizeSecretMetas(metas []store.SecretMeta) []map[string]any {
 
 // ── Secret Providers for GPP & ExtMCP ───────────────────────────────────────────────────────────
 
-type connSecretProvider struct {
-	store  *store.Store
-	connID string
+// savedConnection checks the target before any probe, including a probe with
+// no secrets. Store.GetSecret then checks that this exact row is still current.
+func (e *Engine) savedConnection(ctx context.Context, key string) (store.Connection, error) {
+	conn, err := e.resolveConnection(ctx, key)
+	if err != nil {
+		return store.Connection{}, err
+	}
+	if !store.VerifyConnection(e.vault, conn) {
+		return store.Connection{}, fmt.Errorf("%w: review the connection in GRAI before using it", store.ErrRowChanged)
+	}
+	return conn, nil
 }
 
-// secretOfConnection reads a stored secret for the connection row as it is
-// now; store.GetSecret refuses a row changed outside GRAI. A caller that
-// verified the connection it acts on should pass that row instead.
-func secretOfConnection(ctx context.Context, st *store.Store, connID, field string) ([]byte, store.SecretMeta, error) {
-	conn, err := st.GetConnection(ctx, connID)
-	if err != nil {
-		return nil, store.SecretMeta{}, err
-	}
-	return st.GetSecret(ctx, conn, field)
+type connSecretProvider struct {
+	store *store.Store
+	conn  store.Connection
 }
 
 func (p *connSecretProvider) GetSecret(ctx context.Context, connID, field string) (gpp.ResolvedSecret, error) {
-	id := p.connID
-	if id == "" {
-		id = connID
-	}
-	pt, meta, err := secretOfConnection(ctx, p.store, id, field)
+	pt, meta, err := p.store.GetSecret(ctx, p.conn, field)
 	if err != nil {
 		return gpp.ResolvedSecret{}, err
 	}
@@ -1299,20 +1297,19 @@ func (p *connSecretProvider) GetSecret(ctx context.Context, connID, field string
 }
 
 func (p *connSecretProvider) GetLogin(ctx context.Context, connID, field string) (gpp.ResolvedLogin, error) {
-	id := p.connID
-	if id == "" {
-		id = connID
-	}
-	pt, meta, err := secretOfConnection(ctx, p.store, id, field)
+	pt, meta, err := p.store.GetSecret(ctx, p.conn, field)
 	if err != nil {
 		return gpp.ResolvedLogin{}, err
 	}
 	user := ""
-	if uBytes, _, uerr := secretOfConnection(ctx, p.store, id, "/credentials/user"); uerr == nil {
+	if uBytes, _, uerr := p.store.GetSecret(ctx, p.conn, "/credentials/user"); uerr == nil {
 		user = string(uBytes)
 		vault.ZeroBytes(uBytes)
-	} else if conn, cerr := p.store.GetConnection(ctx, id); cerr == nil {
-		user = extractConfigUsername(conn.ConfigJSON)
+	} else if errors.Is(uerr, store.ErrNotFound) {
+		user = extractConfigUsername(p.conn.ConfigJSON)
+	} else {
+		vault.ZeroBytes(pt)
+		return gpp.ResolvedLogin{}, uerr
 	}
 	return gpp.ResolvedLogin{
 		Username: user,
@@ -1322,11 +1319,7 @@ func (p *connSecretProvider) GetLogin(ctx context.Context, connID, field string)
 }
 
 func (p *connSecretProvider) GetMeta(ctx context.Context, connID, field string) (gpp.SecretMetaResult, error) {
-	id := p.connID
-	if id == "" {
-		id = connID
-	}
-	meta, err := p.store.GetSecretMeta(ctx, id, field)
+	meta, err := p.store.GetSecretMeta(ctx, p.conn.ID, field)
 	if errors.Is(err, store.ErrNotFound) {
 		return gpp.SecretMetaResult{Set: false}, nil
 	}
@@ -1365,7 +1358,16 @@ func (p *draftSecretProvider) GetLogin(ctx context.Context, _ string, field stri
 	if uBytes, _, uerr := p.store.GetDraftSecret(ctx, p.draftID, "/credentials/user"); uerr == nil {
 		user = string(uBytes)
 		vault.ZeroBytes(uBytes)
-	} else if d, derr := p.store.GetConnectionDraft(ctx, p.draftID); derr == nil {
+	} else {
+		if !errors.Is(uerr, store.ErrNotFound) {
+			vault.ZeroBytes(pt)
+			return gpp.ResolvedLogin{}, uerr
+		}
+		d, err := p.store.GetConnectionDraft(ctx, p.draftID)
+		if err != nil {
+			vault.ZeroBytes(pt)
+			return gpp.ResolvedLogin{}, err
+		}
 		user = extractConfigUsername(d.ConfigJSON)
 	}
 	return gpp.ResolvedLogin{
@@ -1390,12 +1392,8 @@ func (p *draftSecretProvider) GetMeta(ctx context.Context, _ string, field strin
 	}, nil
 }
 
-func (e *Engine) extMCPSecretResolver(connID string) extmcp.SecretResolver {
+func (e *Engine) extMCPSecretResolver(conn store.Connection) extmcp.SecretResolver {
 	return extmcp.SecretResolverFunc(func(ctx context.Context, field string) ([]byte, error) {
-		conn, err := e.store.GetConnection(ctx, connID)
-		if err != nil {
-			return nil, err
-		}
 		pt, _, err := e.store.GetSecret(ctx, conn, normalizePointer(field))
 		if err != nil {
 			return nil, err

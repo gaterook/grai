@@ -124,7 +124,7 @@ func (e *Engine) GetConnectionDetail(ctx context.Context, idOrName string) (Conn
 // SQLite or the vault. Unoverridden secret fields are resolved from the connection's stored
 // encrypted secrets; overridden secrets use per-call Taint only and are always zeroed.
 func (e *Engine) TestConnectionEdit(ctx context.Context, idOrName string, req TestConnectionEditRequest) (gpp.TestResult, error) {
-	conn, err := e.resolveConnection(ctx, idOrName)
+	conn, err := e.savedConnection(ctx, idOrName)
 	if err != nil {
 		return gpp.TestResult{}, err
 	}
@@ -175,7 +175,7 @@ func (e *Engine) TestConnectionEdit(ctx context.Context, idOrName string, req Te
 			return gpp.TestResult{}, fmt.Errorf("%w: invalid config JSON: %v", ErrInvalidInput, merr)
 		}
 		provider := &overlaySecretProvider{
-			base:            &connSecretProvider{store: e.store, connID: conn.ID},
+			base:            &connSecretProvider{store: e.store, conn: conn},
 			overrides:       overrides,
 			overrideSources: overrideSources,
 			configJSON:      json.RawMessage(cfgBytes),
@@ -1017,11 +1017,14 @@ func (p *overlaySecretProvider) GetLogin(ctx context.Context, connID, field stri
 	if uOv, ok := p.overrides["/credentials/user"]; ok {
 		user = string(uOv)
 	} else if p.base != nil && !p.denyBaseReads {
-		if uBytes, _, uerr := secretOfConnection(ctx, p.base.store, p.base.connID, "/credentials/user"); uerr == nil {
+		if uBytes, _, uerr := p.base.store.GetSecret(ctx, p.base.conn, "/credentials/user"); uerr == nil {
 			user = string(uBytes)
 			vault.ZeroBytes(uBytes)
-		} else {
+		} else if errors.Is(uerr, store.ErrNotFound) {
 			user = extractConfigUsername(p.configJSON)
+		} else {
+			vault.ZeroBytes(sec.Text)
+			return gpp.ResolvedLogin{}, uerr
 		}
 	} else {
 		user = extractConfigUsername(p.configJSON)

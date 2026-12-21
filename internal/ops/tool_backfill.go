@@ -46,12 +46,12 @@ func safeToolReview(snap extmcp.ReviewedToolSnapshot) (string, bool) {
 // A normal probe already fetches the upstream tool list. Use that response to
 // fill old reviews without contacting servers during catalog discovery.
 func (e *Engine) testSavedMCP(ctx context.Context, cl *extmcp.Client, id string, version int64) gpp.TestResult {
-	pairs, err := e.store.LegacyToolPairs(ctx, id)
-	if err != nil || len(pairs) == 0 {
-		return cl.TestConnection(ctx)
-	}
 	conn, err := e.store.GetConnection(ctx, id)
-	if err != nil || conn.ConfigVersion != version || !conn.Enabled || !store.VerifyConnection(e.vault, conn) {
+	if err != nil || conn.ConfigVersion != version || !store.VerifyConnection(e.vault, conn) {
+		return gpp.TestResult{Error: &gpp.TestError{Code: "INTEGRITY", Message: "The saved connection changed. Review it in GRAI before testing it again."}}
+	}
+	pairs, err := e.store.LegacyToolPairs(ctx, id)
+	if err != nil || len(pairs) == 0 || !conn.Enabled {
 		return cl.TestConnection(ctx)
 	}
 

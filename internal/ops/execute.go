@@ -286,7 +286,7 @@ func (e *Engine) healthFromTestResult(res gpp.TestResult, taint *mask.Taint) Con
 // CheckConnectionHealth probes a single connection (disabled, mcp-server, or JVM GPP connector/health
 // with transparent fallback to connector/test), masks all messages/errors, caches the result, and returns it.
 func (e *Engine) CheckConnectionHealth(ctx context.Context, idOrName string) (ConnectionHealth, error) {
-	conn, err := e.resolveConnection(ctx, idOrName)
+	conn, err := e.savedConnection(ctx, idOrName)
 	if err != nil {
 		return ConnectionHealth{}, err
 	}
@@ -324,7 +324,7 @@ func (e *Engine) CheckConnectionHealth(ctx context.Context, idOrName string) (Co
 			e.setConnectionHealth(conn.ID, h)
 			return h, nil
 		}
-		provider := &connSecretProvider{store: e.store, connID: conn.ID}
+		provider := &connSecretProvider{store: e.store, conn: conn}
 		secRes := extmcp.SecretResolverFunc(func(ctx context.Context, field string) ([]byte, error) {
 			s, err := provider.GetSecret(ctx, conn.ID, normalizePointer(field))
 			if err != nil {
@@ -395,7 +395,7 @@ func (e *Engine) CheckConnectionHealth(ctx context.Context, idOrName string) (Co
 	callID, _ := randomPrefixedID("hlth_")
 	permit, err := e.hosts.Registry().Open(
 		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
-		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "health", connCfg.Config), true,
+		&connSecretProvider{store: e.store, conn: conn}, e.vault, callTaint, e.callServices(callTaint, "health", connCfg.Config), true,
 	)
 	if err != nil {
 		h := ConnectionHealth{
@@ -566,7 +566,7 @@ func (e *Engine) BrowseFiles(ctx context.Context, idOrName, remotePath string) (
 
 // ListConnectorResources invokes connector/resources on a JVM connection (or resources/list on mcp-server).
 func (e *Engine) ListConnectorResources(ctx context.Context, idOrName string) (json.RawMessage, error) {
-	conn, err := e.resolveConnection(ctx, idOrName)
+	conn, err := e.savedConnection(ctx, idOrName)
 	if err != nil {
 		return nil, err
 	}
@@ -576,7 +576,7 @@ func (e *Engine) ListConnectorResources(ctx context.Context, idOrName string) (j
 		if err != nil {
 			return nil, err
 		}
-		cl, err := e.extmcp.GetOrConnect(ctx, conn.ID, fmt.Sprintf("v%d", conn.ConfigVersion), cfg, e.extMCPSecretResolver(conn.ID))
+		cl, err := e.extmcp.GetOrConnect(ctx, conn.ID, fmt.Sprintf("v%d", conn.ConfigVersion), cfg, e.extMCPSecretResolver(conn))
 		if err != nil {
 			return nil, err
 		}
@@ -597,7 +597,7 @@ func (e *Engine) ListConnectorResources(ctx context.Context, idOrName string) (j
 	callID, _ := randomPrefixedID("res_")
 	permit, err := e.hosts.Registry().Open(
 		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
-		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "resources", conn.ConfigJSON), true,
+		&connSecretProvider{store: e.store, conn: conn}, e.vault, callTaint, e.callServices(callTaint, "resources", conn.ConfigJSON), true,
 	)
 	if err != nil {
 		return nil, err
@@ -623,7 +623,7 @@ func (e *Engine) ListConnectorResources(ctx context.Context, idOrName string) (j
 
 // ReadConnectorResource invokes connector/readResource on a JVM connection (or resources/read on mcp-server).
 func (e *Engine) ReadConnectorResource(ctx context.Context, idOrName, uri string) (json.RawMessage, error) {
-	conn, err := e.resolveConnection(ctx, idOrName)
+	conn, err := e.savedConnection(ctx, idOrName)
 	if err != nil {
 		return nil, err
 	}
@@ -633,7 +633,7 @@ func (e *Engine) ReadConnectorResource(ctx context.Context, idOrName, uri string
 		if err != nil {
 			return nil, err
 		}
-		cl, err := e.extmcp.GetOrConnect(ctx, conn.ID, fmt.Sprintf("v%d", conn.ConfigVersion), cfg, e.extMCPSecretResolver(conn.ID))
+		cl, err := e.extmcp.GetOrConnect(ctx, conn.ID, fmt.Sprintf("v%d", conn.ConfigVersion), cfg, e.extMCPSecretResolver(conn))
 		if err != nil {
 			return nil, err
 		}
@@ -658,7 +658,7 @@ func (e *Engine) ReadConnectorResource(ctx context.Context, idOrName, uri string
 	callID, _ := randomPrefixedID("rres_")
 	permit, err := e.hosts.Registry().Open(
 		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
-		&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, "readResource", conn.ConfigJSON), true,
+		&connSecretProvider{store: e.store, conn: conn}, e.vault, callTaint, e.callServices(callTaint, "readResource", conn.ConfigJSON), true,
 	)
 	if err != nil {
 		return nil, err
@@ -2060,7 +2060,7 @@ func (e *Engine) checkExtMCPRugPull(ctx context.Context, ep store.Endpoint, conn
 	if err != nil {
 		return ToolCallResponse{Status: "error", Reason: e.maskedErrorText(err.Error())}, true
 	}
-	cl, err := e.extmcp.GetOrConnect(ctx, conn.ID, fmt.Sprintf("v%d", conn.ConfigVersion), cfg, e.extMCPSecretResolver(conn.ID))
+	cl, err := e.extmcp.GetOrConnect(ctx, conn.ID, fmt.Sprintf("v%d", conn.ConfigVersion), cfg, e.extMCPSecretResolver(conn))
 	if err != nil {
 		return ToolCallResponse{Status: "error", Reason: e.maskedErrorText(err.Error())}, true
 	}
@@ -2224,7 +2224,7 @@ func (e *Engine) classifyAndDescribe(
 			defer callTaint.Clear()
 			permit, perr := e.hosts.Registry().Open(
 				hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(connCfg.SecretFields, mod.SecretPointers),
-				&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, callerScope, conn.ConfigJSON), true,
+				&connSecretProvider{store: e.store, conn: conn}, e.vault, callTaint, e.callServices(callTaint, callerScope, conn.ConfigJSON), true,
 			)
 			if perr != nil && hp.Spec.Native {
 				return nil, preview, nil, perr
@@ -2301,7 +2301,7 @@ func (e *Engine) executeConnectorTool(
 		if err != nil {
 			return gpp.ToolResult{}, 0, err
 		}
-		cl, err := e.extmcp.GetOrConnect(ctx, conn.ID, fmt.Sprintf("v%d", conn.ConfigVersion), cfg, e.extMCPSecretResolver(conn.ID))
+		cl, err := e.extmcp.GetOrConnect(ctx, conn.ID, fmt.Sprintf("v%d", conn.ConfigVersion), cfg, e.extMCPSecretResolver(conn))
 		if err != nil {
 			return gpp.ToolResult{}, 0, err
 		}
@@ -2332,7 +2332,7 @@ func (e *Engine) executeConnectorTool(
 		}
 		permit, err := e.hosts.Registry().Open(
 			hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(connCfg.SecretFields, mod.SecretPointers),
-			&connSecretProvider{store: e.store, connID: conn.ID}, e.vault, callTaint, e.callServices(callTaint, callerScope, connCfg.Config), true,
+			&connSecretProvider{store: e.store, conn: conn}, e.vault, callTaint, e.callServices(callTaint, callerScope, connCfg.Config), true,
 		)
 		if err != nil {
 			return gpp.ToolResult{}, 0, err
