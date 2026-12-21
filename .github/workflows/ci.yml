@@ -89,7 +89,7 @@ jobs:
       - name: Fetch disposable database fixtures
         if: matrix.os == 'linux' && matrix.arch == 'amd64'
         run: |
-          for image in postgres:16.13 mysql:8.4.10 mariadb:11.4.5 redis:8.10.3-alpine \
+          for image in postgres:16.13 mysql:8.4.10 mariadb:11.4.5 cockroachdb/cockroach:v26.3.5 redis:8.10.3-alpine \
               clickhouse/clickhouse-server:25.8 influxdb:1.8.10-alpine influxdb:2.9.1 influxdb:3.12.1-core; do
             docker pull "$image"
           done
