@@ -52,6 +52,10 @@ var (
 	connNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 )
 
+// ErrNoEngineLock is returned by CheckEngineLock for an engine that holds no
+// engine lock: a read-only engine that opened while another process held it.
+var ErrNoEngineLock = errors.New("ops: this engine does not hold the home's engine lock")
+
 // Config configures ops.Engine initialization.
 type Config struct {
 	HomeDir        string
@@ -61,6 +65,26 @@ type Config struct {
 	DisableSandbox bool
 	CorePorts      func() []int
 	OnHostLog      func(specID string, lp gpp.LogParams)
+
+	// HomeLockWait is how long Open waits while another process holds the
+	// home's engine lock (<home>/run/engine.lock). Zero tries once.
+	HomeLockWait time.Duration
+	// Instance and Role go into the lock's holder record: an instance id of 8
+	// to 64 lowercase hex digits and a lowercase word such as "daemon" or
+	// "doctor". Both may be empty.
+	Instance string
+	Role     string
+	// OnHomeBusy, when set, is called once with the current holder when the
+	// lock is busy and Open starts to wait for it (HomeLockWait > 0).
+	OnHomeBusy func(platform.LockHolder)
+	// ReadOnly opens the home without writing to it, for the offline doctor.
+	// It checks the home instead of creating or repairing it, tries the
+	// engine lock once whatever HomeLockWait says, opens the vault and
+	// grai.db read-only (an earlier home is reported, never re-sealed) and
+	// reconciles no approvals. When another process holds the lock, the
+	// engine opens without it and HomeInUse names that process; otherwise it
+	// holds the lock until Close.
+	ReadOnly bool
 }
 
 // Engine is the single typed control-plane & execution engine behind MCP, CLI, and Web UI.
@@ -84,6 +108,15 @@ type Engine struct {
 	approvalTimer func(time.Duration) *time.Timer
 	// tickets are the connection form's one-time tickets, kept only in memory.
 	tickets formTickets
+	// lock is the home's engine lock: Open takes it before the vault opens
+	// and Close releases it after the store and the vault are closed. A
+	// read-only engine that opened while another process held the lock has
+	// none; homeInUse then names that process.
+	lock      *platform.EngineLock
+	homeInUse *platform.HomeInUseError
+	// beforeUnlock, when a test sets it, runs in Close right before the
+	// engine lock is released.
+	beforeUnlock func()
 
 	mu             sync.RWMutex
 	approvalsURLFn func() (string, error)
@@ -96,9 +129,25 @@ type Engine struct {
 	draftHealthCache map[string]ConnectionHealth
 }
 
-// Open initializes the Vault, SQLite store, ApprovalService, PolicyEngine, runtime module
-// discovery, lazy JVM HostManager, external MCP manager, and self-updater.
+// Open opens the engine of cfg.HomeDir, or of GRAI's home when it is empty;
+// see OpenContext.
 func Open(cfg Config) (*Engine, error) {
+	return OpenContext(context.Background(), cfg)
+}
+
+// OpenContext initializes the Vault, SQLite store, ApprovalService, PolicyEngine, runtime
+// module discovery, lazy JVM HostManager, external MCP manager, and self-updater.
+//
+// It takes the home's engine lock before it opens the vault and holds it until
+// Close, so only one engine at a time has a home open: the one-time re-seal of
+// an earlier home inside the store's open, and every later write, run under the
+// lock. A busy lock gives the *platform.HomeInUseError that names the holder,
+// once cfg.HomeLockWait has passed or ctx has ended. A read-only open of a busy
+// home opens without the lock instead (see Config.ReadOnly).
+func OpenContext(ctx context.Context, cfg Config) (*Engine, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	home := strings.TrimSpace(cfg.HomeDir)
 	if home == "" {
 		var err error
@@ -107,16 +156,73 @@ func Open(cfg Config) (*Engine, error) {
 			return nil, err
 		}
 	}
-	if err := platform.EnsureOwnerDir(home); err != nil {
+	if cfg.ReadOnly {
+		if err := platform.CheckOwnerOnly(home, true); err != nil {
+			return nil, fmt.Errorf("ops: check home dir: %w", err)
+		}
+	} else if err := platform.EnsureOwnerDir(home); err != nil {
 		return nil, fmt.Errorf("ops: ensure home dir: %w", err)
 	}
+	lock, inUse, err := lockHome(ctx, home, cfg)
+	if err != nil {
+		return nil, err
+	}
+	eng, err := openHome(home, cfg)
+	if err != nil {
+		// openHome has closed the store and the vault it opened.
+		if lock != nil {
+			_ = lock.Close()
+		}
+		return nil, err
+	}
+	eng.lock = lock
+	eng.homeInUse = inUse
+	return eng, nil
+}
 
-	v, err := vault.Open(home)
+// lockHome takes the home's engine lock. A read-only open tries once and, when
+// another process holds the lock, goes on without it: inUse names that process.
+func lockHome(ctx context.Context, home string, cfg Config) (lock *platform.EngineLock, inUse *platform.HomeInUseError, err error) {
+	opts := platform.EngineLockOptions{
+		Wait:     cfg.HomeLockWait,
+		Instance: cfg.Instance,
+		Role:     cfg.Role,
+		OnBusy:   cfg.OnHomeBusy,
+	}
+	if cfg.ReadOnly {
+		opts.Wait = 0
+	}
+	lock, err = platform.AcquireEngineLock(ctx, home, opts)
+	switch {
+	case err == nil:
+		return lock, nil, nil
+	case cfg.ReadOnly && ctx.Err() == nil && errors.As(err, &inUse):
+		return nil, inUse, nil
+	case errors.Is(err, platform.ErrHomeInUse):
+		// Its text is the person's message and names the holder.
+		return nil, nil, err
+	default:
+		return nil, nil, fmt.Errorf("ops: lock home: %w", err)
+	}
+}
+
+// openHome opens the engine's parts once the engine lock is settled. On an
+// error it closes what it opened.
+func openHome(home string, cfg Config) (*Engine, error) {
+	var (
+		v   *vault.Vault
+		err error
+	)
+	if cfg.ReadOnly {
+		v, err = vault.OpenWithOptions(home, vault.OpenOptions{ReadOnly: true})
+	} else {
+		v, err = vault.Open(home)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("ops: open vault: %w", err)
 	}
 
-	st, err := store.Open(home, v)
+	st, err := store.OpenWithOptions(home, v, store.OpenOptions{ReadOnly: cfg.ReadOnly})
 	if err != nil {
 		v.Close()
 		return nil, fmt.Errorf("ops: open store: %w", err)
@@ -149,8 +255,11 @@ func Open(cfg Config) (*Engine, error) {
 	pol := policy.NewEngine(source)
 	appSvc := approval.NewService(st, pol)
 
-	// Reconcile any orphaned RUNNING approvals from a prior crash/stop.
-	_, _ = appSvc.ReconcileOnStartup(context.Background())
+	// Reconcile any orphaned RUNNING approvals from a prior crash/stop. A
+	// read-only engine leaves them to the engine that writes.
+	if !cfg.ReadOnly {
+		_, _ = appSvc.ReconcileOnStartup(context.Background())
+	}
 
 	reg := gpp.NewSecretCallbackRegistry()
 	hm := gpp.NewHostManager(gpp.HostManagerConfig{
@@ -347,7 +456,40 @@ func (e *Engine) Close(ctx context.Context) error {
 	if e.vault != nil {
 		e.vault.Close()
 	}
+	// The engine lock goes last: no other engine may open the home before
+	// this one has closed its store and its vault.
+	if e.lock != nil {
+		if e.beforeUnlock != nil {
+			e.beforeUnlock()
+		}
+		if lerr := e.lock.Close(); lerr != nil && err == nil {
+			err = fmt.Errorf("ops: release home lock: %w", lerr)
+		}
+	}
 	return err
+}
+
+// CheckEngineLock reports whether this engine still holds the home's engine
+// lock on the file that run/engine.lock names. When that file was removed or
+// replaced it returns platform.ErrEngineLockMoved: another process could then
+// lock the new file and open a second engine, so a long-running holder such as
+// the daemon must stop. A read-only engine that opened without the lock gets
+// ErrNoEngineLock, and a closed engine an error.
+func (e *Engine) CheckEngineLock() error {
+	if e == nil || e.lock == nil {
+		return ErrNoEngineLock
+	}
+	return e.lock.CheckPath()
+}
+
+// HomeInUse names the process that held the home's engine lock when this
+// read-only engine opened without it. It is nil when the engine holds the lock.
+func (e *Engine) HomeInUse() *platform.HomeInUseError {
+	if e == nil || e.homeInUse == nil {
+		return nil
+	}
+	inUse := *e.homeInUse
+	return &inUse
 }
 
 func (e *Engine) HomeDir() string              { return e.homeDir }

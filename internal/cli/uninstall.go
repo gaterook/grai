@@ -309,7 +309,7 @@ func removeInstallation(root *os.Root, purge bool) error {
 // Windows requires us to close lock handles before deleting them.
 // os.ErrExist matches non-empty directories on all three platforms.
 func finishCleanup(root *os.Root, purge bool) error {
-	for _, lock := range []string{"run/daemon.lock", "run/daemon-bind.lock", "run/uninstalling"} {
+	for _, lock := range []string{"run/daemon.lock", "run/daemon-bind.lock", "run/engine.lock", "run/uninstalling"} {
 		if err := root.Remove(lock); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
