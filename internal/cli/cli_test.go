@@ -107,6 +107,14 @@ func TestCLIVersionScanClientsAndDaemonLifecycle(t *testing.T) {
 		t.Fatalf("status failed: code=%d out=%q err=%q", code, out, stderr)
 	}
 
+	if !strings.Contains(out, `"peerCheck"`) || !strings.Contains(out, `"browserOpener"`) || !strings.Contains(out, `"integrity"`) {
+		t.Fatalf("missing diagnostics: %s", out)
+	}
+	code, out, stderr = run("", "doctor", "--json")
+	if code != 0 || !strings.Contains(out, `"page_peer_check"`) || !strings.Contains(out, `"browser_opener"`) {
+		t.Fatalf("doctor: %s %s", out, stderr)
+	}
+
 	// connections draft -> secret import --parse-dsn --apply -> connections list -> activity --verify-chain
 	code, out, stderr = run("", "connections", "draft", "--name", "cli-pg", "--type", "postgres", "--json")
 	if code != 0 {

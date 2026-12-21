@@ -440,13 +440,11 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 	switch method {
 	case "status":
 		report, err := d.engine.Status(ctx)
-		return struct {
-			ops.StatusReport
-			Instance string `json:"instance"`
-		}{report, d.meta.Instance}, err
+		return Status{StatusReport: report, Instance: d.meta.Instance, PageStatus: d.pageStatus()}, err
 
 	case "doctor":
-		return d.engine.Doctor(ctx)
+		report, err := d.engine.Doctor(ctx)
+		return Doctor{DoctorReport: report, PageStatus: d.pageStatus()}, err
 
 	case "scan":
 		var p struct {

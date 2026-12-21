@@ -95,9 +95,10 @@ func (a *App) cmdStatus(ctx context.Context, args []string) error {
 		return err
 	}
 	var st struct {
-		ops.StatusReport
-		Instance string `json:"instance,omitempty"`
+		daemon.Status
+		installationInfo
 	}
+	st.installationInfo = inspectCLI(a.HomeDir)
 	err := daemon.CallCLIIfRunning(ctx, a.HomeDir, "status", nil, &st)
 	if err != nil {
 		if daemon.ConnectionRefused(err) {
@@ -113,7 +114,7 @@ func (a *App) cmdStatus(ctx context.Context, args []string) error {
 			}
 			return fmt.Errorf("GRAI daemon (PID %d) is running but not answering; run grai stop.", holder.PID)
 		}
-		stopped := ops.StatusReport{
+		st.StatusReport = ops.StatusReport{
 			Running:         false,
 			Version:         version.Version,
 			ProtocolVersion: version.ProtocolVersion,
@@ -121,10 +122,11 @@ func (a *App) cmdStatus(ctx context.Context, args []string) error {
 			SocketPath:      platform.DaemonAddress(a.HomeDir),
 		}
 		if *asJSON {
-			return a.writeJSON(stopped)
+			return a.writeJSON(st)
 		}
 		fmt.Fprintf(a.Stdout, "GRAI daemon: stopped (v%s, home %s)\n", version.Version, a.HomeDir)
 		fmt.Fprintf(a.Stdout, "Start it automatically via any command or `grai daemon`.\n")
+		a.printDiagnostics(st.installationInfo.checks())
 		return nil
 	}
 	if *asJSON {
@@ -138,6 +140,11 @@ func (a *App) cmdStatus(ctx context.Context, args []string) error {
 	fmt.Fprintf(a.Stdout, "Go workers:  %d running\n", len(st.RunningGoWorkers))
 	fmt.Fprintf(a.Stdout, "JVM host:    %s\n", st.JVMHostStatus)
 	fmt.Fprintf(a.Stdout, "Connections: %d  |  Pending approvals: %d  |  Active clients: %d\n", st.ConnectionCount, st.PendingApprovals, st.ActiveClients)
+	fmt.Fprintln(a.Stdout, "Integrity:   "+terminalText(integrityLine(st.Status)))
+	if len(st.EnvironmentSettings) > 0 {
+		fmt.Fprintln(a.Stdout, "Environment: "+strings.Join(st.EnvironmentSettings, ", "))
+	}
+	a.printDiagnostics(append(pageChecks(st.PageStatus), st.installationInfo.checks()...))
 	if st.Update != nil && st.Update.UpdateAvailable {
 		fmt.Fprintf(a.Stdout, "Update:      v%s available — run `grai update --apply`\n", st.Update.LatestVersion)
 	}
@@ -166,11 +173,13 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) error {
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
-	var rep ops.DoctorReport
+	var rep daemon.Doctor
+	online := true
 	if err := daemon.CallCLIIfRunning(ctx, a.HomeDir, "doctor", nil, &rep); err != nil {
 		if daemon.ConnectionRefused(err) {
 			return err
 		}
+		online = false
 		eng, oerr := ops.OpenContext(ctx, ops.Config{HomeDir: a.HomeDir, ReadOnly: true, Role: "doctor"})
 		if oerr != nil {
 			switch {
@@ -182,7 +191,7 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) error {
 			return oerr
 		}
 		defer eng.Close(context.Background())
-		rep, err = eng.Doctor(ctx)
+		rep.DoctorReport, err = eng.Doctor(ctx)
 		if err != nil {
 			return err
 		}
@@ -195,6 +204,14 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) error {
 			rep.Checks = append(rep.Checks, ops.DoctorCheck{Name: "daemon", Detail: detail})
 		}
 	}
+	extras := inspectCLI(a.HomeDir).checks()
+	if online {
+		extras = append(extras, pageChecks(rep.PageStatus)...)
+	}
+	for _, check := range extras {
+		rep.Checks = append(rep.Checks, check)
+		rep.OK = rep.OK && check.OK
+	}
 	if *asJSON {
 		return a.writeJSON(rep)
 	}
@@ -203,7 +220,7 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) error {
 		if !c.OK {
 			mark = "FAIL"
 		}
-		fmt.Fprintf(a.Stdout, "[%s] %-18s %s\n", mark, c.Name, c.Detail)
+		fmt.Fprintf(a.Stdout, "[%s] %-18s %s\n", mark, c.Name, terminalText(c.Detail))
 		if c.Fix != "" && !c.OK {
 			fmt.Fprintf(a.Stdout, "       Fix: %s\n", c.Fix)
 		}
