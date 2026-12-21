@@ -28,6 +28,16 @@ const probeChild = "GRAI_DUCKDB_TEST_PROBE_FILE"
 // real one. The checks of the sensitive roots then never depend on the real
 // home.
 func TestMain(m *testing.M) {
+	// The native-host test runs a copy as a worker in the real sandbox.
+	if filepath.Base(os.Args[0]) == "grai-duckdb-test-worker" {
+		drivers := Drivers()
+		var tools []gpp.ToolDefinition
+		for _, name := range drivers["duckdb"].Tools {
+			tools = append(tools, gpp.ToolDefinition{Name: name})
+		}
+		worker.Serve(string(raw([]obj{{"id": "duckdb", "tools": tools}})), drivers)
+		return
+	}
 	if os.Getenv(probeChild) != "" {
 		os.Exit(m.Run())
 	}

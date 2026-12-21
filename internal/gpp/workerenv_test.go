@@ -99,7 +99,8 @@ func TestNativeWorkersGetTheUserHome(t *testing.T) {
 				t.Errorf("%s: %s=%q, want %q", id, k, env[k], v)
 			}
 		}
-		if !strings.Contains(env[localpath.ProtectedPathsEnv], filepath.Join(user, ".ssh")) {
+		var paths []string
+		if json.Unmarshal([]byte(env[localpath.ProtectedPathsEnv]), &paths) != nil || !slices.Contains(paths, filepath.Join(user, ".ssh")) {
 			t.Errorf("%s: the roots miss the user's .ssh: %s", id, env[localpath.ProtectedPathsEnv])
 		}
 	}

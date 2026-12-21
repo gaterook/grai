@@ -765,9 +765,10 @@ func (r HelloResult) MarshalJSON() ([]byte, error) {
 }
 
 type SandboxSpec struct {
-	Enabled   bool     `json:"enabled"`
-	ReadOnly  []string `json:"readOnly"`
-	ReadWrite []string `json:"readWrite"`
+	Enabled        bool     `json:"enabled"`
+	ReadOnly       []string `json:"readOnly"`
+	ReadWrite      []string `json:"readWrite"`
+	ReadWriteFiles []string `json:"readWriteFiles,omitempty"`
 }
 
 func (s SandboxSpec) MarshalJSON() ([]byte, error) {

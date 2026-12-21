@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -75,8 +76,15 @@ type HostSpec struct {
 	SandboxMode    SandboxProfileMode
 	ReadOnlyPaths  []string
 	ReadWritePaths []string
-	ExpectedHashes map[string]string            // optional tool -> definitionHash check
-	TypeToolHashes map[string]map[string]string // optional type -> tool -> published definition hash
+	// ReadWriteFiles grants only these exact file names, never their folders.
+	ReadWriteFiles []string
+	// CommittedFiles supplies the complete current set of writable files
+	// for this module. GetOrStart checks it before reuse and again after a
+	// download. It replaces both write lists. Disposable hosts ignore all
+	// three settings.
+	CommittedFiles func(context.Context) ([]string, error) `json:"-"`
+	ExpectedHashes map[string]string                       // optional tool -> definitionHash check
+	TypeToolHashes map[string]map[string]string            // optional type -> tool -> published definition hash
 }
 
 func (s HostSpec) Generation() string {
@@ -620,7 +628,7 @@ var macStandardDeniedRel = []string{
 
 // BuildMacSandboxProfile builds a macOS sandbox-exec SBPL profile.
 // Both standard and trusted-first-party profiles ALWAYS deny <graiHome>/vault,
-// writes outside dataDir+/dev, pasteboard, Launch Services, Apple events,
+// writes outside dataDir, /dev and explicit grants, pasteboard, Launch Services, Apple events,
 // preference writes, signals to outside processes, and GRAI core TCP ports.
 func BuildMacSandboxProfile(graiHome, userHome, dataDir string, spec HostSpec, corePorts []int) string {
 	var b strings.Builder
@@ -654,6 +662,8 @@ func BuildMacSandboxProfile(graiHome, userHome, dataDir string, spec HostSpec, c
 		}
 	}
 
+	dbDenied := databaseDeniedRoots(spec.ID, userHome)
+	denied = append(denied, dbDenied...)
 	b.WriteString("(deny file-read* file-write*\n")
 	for _, p := range denied {
 		for _, form := range pathForms(p) {
@@ -693,15 +703,31 @@ func BuildMacSandboxProfile(graiHome, userHome, dataDir string, spec HostSpec, c
 		}
 	}
 
+	// Resolve the folder (e.g. /var on macOS), never a link that has
+	// replaced a validated file or a missing journal since the check.
+	for _, file := range spec.ReadWriteFiles {
+		for _, dir := range pathForms(filepath.Dir(file)) {
+			b.WriteString("(allow file-read* file-write* (literal ")
+			b.WriteString(sbplQuote(filepath.Join(dir, filepath.Base(file))))
+			b.WriteString("))\n")
+		}
+	}
+	if len(spec.ReadWriteFiles) > 0 {
+		// A journal may be created, but a link or FIFO left in its place
+		// could redirect or block the next unsandboxed database writer.
+		b.WriteString("(deny file-write-create (vnode-type SYMLINK))\n")
+		b.WriteString("(deny file-write-create (vnode-type FIFO))\n")
+	}
+
 	// Re-assert vault and core SQLite DB denial AFTER all allows so later-wins SBPL rules ALWAYS keep GRAI internals closed!
 	b.WriteString("(deny file-read* file-write*\n")
-	for _, protected := range []string{
+	for _, protected := range append([]string{
 		vaultDir,
 		filepath.Join(graiHome, "grai.db"),
 		filepath.Join(graiHome, "grai.db-wal"),
 		filepath.Join(graiHome, "grai.db-shm"),
 		filepath.Join(graiHome, "grai.db-journal"),
-	} {
+	}, dbDenied...) {
 		for _, form := range pathForms(protected) {
 			b.WriteString("  (subpath ")
 			b.WriteString(sbplQuote(form))
@@ -738,6 +764,25 @@ func BuildMacSandboxProfile(graiHome, userHome, dataDir string, spec HostSpec, c
 	}
 
 	return b.String()
+}
+
+// databaseDeniedRoots reuses the worker's sensitive roots. SQL tunnels and
+// cloud drivers still need their credential folders. DuckDB needs none.
+func databaseDeniedRoots(id, userHome string) []string {
+	if id != "go-duckdb" && id != "go-sql" {
+		return nil
+	}
+	roots := localpath.SensitiveRoots(localpath.Env{GOOS: "darwin", UserHome: userHome}).Paths()
+	if id == "go-sql" {
+		roots = slices.DeleteFunc(roots, func(root string) bool {
+			switch strings.TrimPrefix(root, strings.TrimRight(userHome, "/")+"/") {
+			case ".ssh", ".aws", ".azure", ".config/gcloud", ".oci", ".pgpass":
+				return true
+			}
+			return false
+		})
+	}
+	return roots
 }
 
 func pathForms(p string) []string {
@@ -917,13 +962,6 @@ func (m *HostManager) GetOrStart(ctx context.Context, spec HostSpec) (*HostProce
 			m.mu.Unlock()
 			return nil, errors.New("gpp: host manager stopped")
 		}
-		if existing, ok := m.hosts[spec.ID]; ok && existing.Alive() && existing.Spec.Generation() == spec.Generation() && coversPaths(existing.Spec.ReadWritePaths, spec.ReadWritePaths) {
-			existing.mu.Lock()
-			existing.lastUsedAt = time.Now()
-			existing.mu.Unlock()
-			m.mu.Unlock()
-			return existing, nil
-		}
 		if waitCh, busy := m.starting[spec.ID]; busy {
 			m.mu.Unlock()
 			select {
@@ -933,14 +971,13 @@ func (m *HostManager) GetOrStart(ctx context.Context, spec HostSpec) (*HostProce
 				return nil, ctx.Err()
 			}
 		}
-		if existing, ok := m.hosts[spec.ID]; ok && len(existing.Spec.ReadWritePaths) > 0 {
-			spec.ReadWritePaths = unionPaths(existing.Spec.ReadWritePaths, spec.ReadWritePaths)
-		}
 		waitCh := make(chan struct{})
 		m.starting[spec.ID] = waitCh
 		m.mu.Unlock()
 
-		host, err := m.startHost(ctx, spec, false)
+		// Serialize the snapshot and start for this ID. A waiter reads a
+		// fresh set after the previous caller finishes, outside m.mu.
+		host, err := m.sharedHost(ctx, spec)
 
 		m.mu.Lock()
 		delete(m.starting, spec.ID)
@@ -963,10 +1000,63 @@ func (m *HostManager) GetOrStart(ctx context.Context, spec HostSpec) (*HostProce
 	}
 }
 
+// sharedHost returns the current host only for the exact same grants. A
+// revoked grant matters as much as a new one, including after a crash.
+func (m *HostManager) sharedHost(ctx context.Context, spec HostSpec) (*HostProcess, error) {
+	if err := spec.refreshFiles(ctx); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return nil, errManagerStopped
+	}
+	existing := m.hosts[spec.ID]
+	if existing != nil && existing.Alive() && sameHostGrants(existing.Spec, spec) {
+		existing.mu.Lock()
+		existing.lastUsedAt = time.Now()
+		existing.mu.Unlock()
+		m.mu.Unlock()
+		return existing, nil
+	}
+	m.mu.Unlock()
+	return m.startHost(ctx, spec, false)
+}
+
+func sameHostGrants(old, next HostSpec) bool {
+	return old.Generation() == next.Generation() &&
+		slices.Equal(old.ReadWriteFiles, next.ReadWriteFiles) &&
+		slices.Equal(old.ReadWritePaths, next.ReadWritePaths)
+}
+
+func (spec *HostSpec) refreshFiles(ctx context.Context) error {
+	files := spec.ReadWriteFiles
+	if spec.CommittedFiles != nil {
+		var err error
+		files, err = spec.CommittedFiles(ctx)
+		if err != nil {
+			return err
+		}
+		spec.ReadWritePaths = nil
+	}
+	// Own the snapshot, keep whitespace in names, and compare sets rather
+	// than the order in which the store returned its rows.
+	files = slices.Clone(files)
+	for i, file := range files {
+		if err := localpath.CheckLocal(file); err != nil {
+			return err
+		}
+		files[i] = filepath.Clean(file)
+	}
+	slices.Sort(files)
+	spec.ReadWriteFiles = slices.Compact(files)
+	return nil
+}
+
 // StartDisposable starts a host process for one caller, such as a test of a
 // configuration nobody has saved yet. It is started and verified as
 // GetOrStart starts a shared host, but it is never shared, reused, reaped or
-// listed by RunningHostIDs, and only its own ReadWritePaths are writable.
+// listed by RunningHostIDs. It gets no file or folder grants from the caller.
 //
 // At most MaxDisposable run at once, and at most MaxModelDisposable of them
 // for calls a model started (byModel). A caller waits for a slot until ctx
@@ -1152,6 +1242,16 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec, disposable b
 			return nil, fmt.Errorf("prepare %s: %w", spec.ID, err)
 		}
 		spec.Prepare = nil
+		if !disposable {
+			// Preparation may have waited for a download.
+			if err := spec.refreshFiles(ctx); err != nil {
+				return nil, err
+			}
+		}
+	}
+	spec.CommittedFiles = nil
+	if disposable {
+		spec.ReadWritePaths, spec.ReadWriteFiles = nil, nil
 	}
 	if !spec.Native {
 		if m.cfg.PluginHostJar == "" {
@@ -1396,6 +1496,12 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec, disposable b
 	defer cancelLoad()
 	var loaded LoadedResult
 	roPaths := append([]string(nil), spec.ReadOnlyPaths...)
+	rwPaths := unionPaths([]string{dataDir}, spec.ReadWritePaths)
+	if !spec.Native {
+		// Older JVM hosts read only readWrite when applying the Windows
+		// integrity level. Include the files there as well.
+		rwPaths = append(rwPaths, spec.ReadWriteFiles...)
+	}
 	err = hp.callJSON(loadCtx, MethodPluginLoad, LoadParams{
 		Generation: spec.Generation(),
 		Instance:   int(instance),
@@ -1403,9 +1509,10 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec, disposable b
 		SHA256:     spec.SHA256,
 		DataDir:    dataDir,
 		Sandbox: SandboxSpec{
-			Enabled:   sandboxKind != "",
-			ReadOnly:  roPaths,
-			ReadWrite: unionPaths([]string{dataDir}, spec.ReadWritePaths),
+			Enabled:        sandboxKind != "",
+			ReadOnly:       roPaths,
+			ReadWrite:      rwPaths,
+			ReadWriteFiles: spec.ReadWriteFiles,
 		},
 	}, &loaded)
 	if err != nil {
@@ -1628,22 +1735,6 @@ func nativePathEnv(id, userHome string, roots localpath.Roots) []string {
 		}
 	}
 	return append(env, localpath.ProtectedPathsEnv+"="+roots.Encode())
-}
-
-func coversPaths(existing, needed []string) bool {
-	if len(needed) == 0 {
-		return true
-	}
-	set := make(map[string]struct{}, len(existing))
-	for _, p := range existing {
-		set[filepath.Clean(p)] = struct{}{}
-	}
-	for _, p := range needed {
-		if _, ok := set[filepath.Clean(p)]; !ok {
-			return false
-		}
-	}
-	return true
 }
 
 func unionPaths(a, b []string) []string {

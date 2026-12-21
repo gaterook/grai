@@ -234,12 +234,17 @@ func (r Roots) Encode() string {
 	if r.unknownHome {
 		return "[]"
 	}
+	b, _ := json.Marshal(r.Paths())
+	return string(b)
+}
+
+// Paths returns a copy of the absolute paths, for the core's sandbox rules.
+func (r Roots) Paths() []string {
 	paths := make([]string, len(r.roots))
 	for i, rt := range r.roots {
 		paths[i] = rt.abs
 	}
-	b, _ := json.Marshal(paths)
-	return string(b)
+	return paths
 }
 
 func (r *Roots) join(base, rel string) string {

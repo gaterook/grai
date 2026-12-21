@@ -342,21 +342,17 @@ func TestRemoteRestrictions(t *testing.T) {
 
 // Exercise the core launcher, native handshake, tool hashes, and platform
 // sandbox from the same working tree that builds this worker.
-func TestNativeHost(t *testing.T) {
+func nativeHostSpec(t *testing.T, ctx context.Context, home string) gpp.HostSpec {
+	t.Helper()
 	if testing.Short() {
 		t.Skip("requires a worker build")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
-	defer cancel()
-	home := t.TempDir()
 	workerPath := filepath.Join(home, "sql-worker.exe")
 	build := exec.CommandContext(ctx, "go", "build", "-trimpath", "-ldflags=-s -w", "-o", workerPath, ".")
 	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOWORK=off")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v %s", err, out)
 	}
-	mgr := gpp.NewHostManager(gpp.HostManagerConfig{GraiHome: home, JavaPath: filepath.Join(home, "absent-java")}, nil)
-	defer mgr.ShutdownAll(ctx)
 	spec := gpp.HostSpec{ID: "go-sql", Version: "0.1.0", JarPath: workerPath, Native: true, SandboxMode: gpp.SandboxTrustedFirstParty, TypeToolHashes: map[string]map[string]string{}}
 	var defs []gpp.TypeTools
 	if err := json.Unmarshal(manifest, &defs); err != nil {
@@ -373,6 +369,16 @@ func TestNativeHost(t *testing.T) {
 		}
 		spec.TypeToolHashes[typ.Type] = hashes
 	}
+	return spec
+}
+
+func TestNativeHost(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	home := t.TempDir()
+	spec := nativeHostSpec(t, ctx, home)
+	mgr := gpp.NewHostManager(gpp.HostManagerConfig{GraiHome: home, JavaPath: filepath.Join(home, "absent-java")}, nil)
+	defer mgr.ShutdownAll(ctx)
 	host, err := mgr.GetOrStart(ctx, spec)
 	if err != nil {
 		t.Fatal(err)

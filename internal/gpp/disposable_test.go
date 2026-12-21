@@ -112,6 +112,7 @@ type fakeDetails struct {
 	Cap       string            `json:"cap"`
 	HardLimit string            `json:"hardLimit"`
 	ReadWrite []string          `json:"readWrite"`
+	Files     []string          `json:"files"`
 	Args      []string          `json:"args"`
 	Env       map[string]string `json:"env"`
 }
@@ -159,9 +160,9 @@ func serveFakeWorker() {
 		}
 		switch cfg.Mode {
 		case "ok":
-			var rw []string
+			var rw, files []string
 			if l := loaded.Load(); l != nil {
-				rw = l.Sandbox.ReadWrite
+				rw, files = l.Sandbox.ReadWrite, l.Sandbox.ReadWriteFiles
 			}
 			env := map[string]string{}
 			for _, k := range fakeHomeEnv {
@@ -169,7 +170,7 @@ func serveFakeWorker() {
 					env[k] = v
 				}
 			}
-			details, _ := json.Marshal(fakeDetails{PID: os.Getpid(), Cap: os.Getenv(EnvWorkerMemoryCap), HardLimit: os.Getenv(EnvWorkerHardMemoryLimit), ReadWrite: rw, Args: os.Args[1:], Env: env})
+			details, _ := json.Marshal(fakeDetails{PID: os.Getpid(), Cap: os.Getenv(EnvWorkerMemoryCap), HardLimit: os.Getenv(EnvWorkerHardMemoryLimit), ReadWrite: rw, Files: files, Args: os.Args[1:], Env: env})
 			return TestResult{OK: true, Details: details}, nil
 		case "secret":
 			raw, err := peer.Call(ctx, MethodSecretsGet, SecretFieldParams{CallToken: p.CallToken, Field: "password"})
@@ -286,13 +287,18 @@ func TestDisposableHostsAreNeverShared(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	shared := spec
-	shared.ReadWritePaths = []string{filepath.Join(t.TempDir(), "saved.db")}
+	shared.ReadWriteFiles = []string{filepath.Join(t.TempDir(), "saved.db")}
 	sh, err := m.GetOrStart(ctx, shared)
 	if err != nil {
 		t.Fatal(err)
 	}
 	draft := spec
-	draft.ReadWritePaths = []string{filepath.Join(t.TempDir(), "draft.db")}
+	draft.ReadWritePaths = []string{t.TempDir()}
+	draft.ReadWriteFiles = []string{filepath.Join(t.TempDir(), "draft.db")}
+	draft.CommittedFiles = func(context.Context) ([]string, error) {
+		t.Fatal("read committed grants for a draft")
+		return nil, nil
+	}
 	d1, release1 := startDisposable(t, m, draft, false)
 	d2, _ := startDisposable(t, m, spec, true)
 
@@ -306,21 +312,21 @@ func TestDisposableHostsAreNeverShared(t *testing.T) {
 	if got := m.RunningHostIDs(); len(got) != 1 || got[0] != spec.ID {
 		t.Fatalf("running hosts %v", got)
 	}
-	again, err := m.GetOrStart(ctx, spec)
+	again, err := m.GetOrStart(ctx, shared)
 	if err != nil || again != sh {
 		t.Fatalf("GetOrStart did not reuse the shared host: %v", err)
 	}
 	sameSet := func(got []string, want ...string) bool {
 		return strings.Join(unionPaths(got, nil), "\n") == strings.Join(unionPaths(want, nil), "\n") && len(got) == len(want)
 	}
-	if rw := fakeOK(t, d1).ReadWrite; !sameSet(rw, spec.DataDir, draft.ReadWritePaths[0]) {
-		t.Fatalf("the draft's host may write %v", rw)
+	if info := fakeOK(t, d1); !sameSet(info.ReadWrite, spec.DataDir) || len(info.Files) != 0 {
+		t.Fatalf("the draft's host may write %v, %v", info.ReadWrite, info.Files)
 	}
 	if rw := fakeOK(t, d2).ReadWrite; !sameSet(rw, spec.DataDir) {
 		t.Fatalf("a disposable host may write %v", rw)
 	}
-	if rw := fakeOK(t, sh).ReadWrite; !sameSet(rw, spec.DataDir, shared.ReadWritePaths[0]) {
-		t.Fatalf("the shared host may write %v", rw)
+	if info := fakeOK(t, sh); !sameSet(info.ReadWrite, spec.DataDir) || !sameSet(info.Files, shared.ReadWriteFiles[0]) {
+		t.Fatalf("the shared host may write %v, %v", info.ReadWrite, info.Files)
 	}
 
 	exit := release1()
