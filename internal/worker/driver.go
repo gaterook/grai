@@ -8,6 +8,7 @@ import (
 	"net/http"
 
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/localpath"
 )
 
 // PublicError contains a diagnostic safe to return to the caller. Driver
@@ -34,6 +35,11 @@ type Session struct {
 	Do    func(*http.Request) (*http.Response, error)
 	Home  string
 	Taint func(string) error
+	// Protected holds the sensitive roots that database files and data
+	// folders must stay out of: the core's list and the roots inside
+	// UserHome, with GRAI's home among them. Its zero value refuses every
+	// check.
+	Protected localpath.Roots
 }
 
 type Driver struct {

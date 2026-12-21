@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/localpath"
 )
 
 type host struct {
@@ -23,6 +24,9 @@ type host struct {
 	mu               sync.Mutex
 	hello            bool
 	generation, home string
+	// userHome and protected are set with home when the plugin loads.
+	userHome  string
+	protected localpath.Roots
 }
 
 // Serve accepts only the types compiled into this particular archive. A library
@@ -113,6 +117,8 @@ func (h *host) handshake(method string, raw json.RawMessage) (any, error) {
 	}
 	h.generation = p.Generation
 	h.home = filepath.Dir(filepath.Dir(p.DataDir))
+	h.userHome = UserHome()
+	h.protected = localpath.FromEnv(h.userHome, h.home)
 	return gpp.LoadedResult{Generation: p.Generation, Type: h.types[0].Type, Tools: h.types[0].Tools, Types: h.types, ConnectorAPI: gpp.ConnectorAPIVersion}, nil
 }
 
@@ -216,7 +222,7 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(p.TimeoutMs)*time.Millisecond)
 		defer cancel()
 	}
-	s := Session{Home: h.home, Secret: func(ctx context.Context, field string) (string, error) {
+	s := Session{Home: h.home, UserHome: h.userHome, Protected: h.protected, Secret: func(ctx context.Context, field string) (string, error) {
 		data, err := h.peer.Call(ctx, gpp.MethodSecretsGet, gpp.SecretFieldParams{CallToken: p.CallToken, Field: field})
 		var v gpp.SecretResult
 		if err != nil || json.Unmarshal(data, &v) != nil || v.Encoding != "utf8" {
@@ -302,7 +308,6 @@ func (h *host) HandleRequest(ctx context.Context, method string, raw json.RawMes
 			}
 		}
 	}
-	s.UserHome = os.Getenv("GRAI_WORKER_USER_HOME")
 	s.Do = transport(ctx, p.Connection, p.Egress, s)
 	s.Dial = databaseDial(p.Connection, p.Egress, s)
 	switch p.Connection.Type {

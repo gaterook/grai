@@ -55,6 +55,13 @@ const (
 	EnvWorkerHardMemoryLimit = "GRAI_WORKER_HARD_MEMORY_LIMIT_MB"
 )
 
+// EnvWorkerUserHome names the environment variable in which the core gives
+// every native worker the user's home folder: "~" in a local path means it,
+// and the sensitive roots inside it are refused. It is a path, not a
+// credential. The core's list of sensitive roots travels beside it in
+// localpath.ProtectedPathsEnv.
+const EnvWorkerUserHome = "GRAI_WORKER_USER_HOME"
+
 // ErrDisposableBusy reports that every slot for disposable hosts stayed
 // taken until the caller's context ended.
 var ErrDisposableBusy = errors.New("gpp: too many disposable hosts are running")

@@ -21,6 +21,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/gaterook/grai/internal/localpath"
 )
 
 const (
@@ -1256,22 +1258,11 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec, disposable b
 	cmd.Dir = dataDir
 	// Minimal cleared environment (preserving required Windows system vars so JVM/Winsock work).
 	cmd.Env = minimalHostEnv(tmpDir, sandboxKind)
-	if spec.Native && spec.ID == "go-duckdb" {
-		if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
-			key := "HOME"
-			if runtime.GOOS == "windows" {
-				key = "USERPROFILE"
-			}
-			cmd.Env = append(cmd.Env, key+"="+home)
-		}
+	if spec.Native {
+		userHome, _ := os.UserHomeDir()
+		cmd.Env = append(cmd.Env, nativePathEnv(spec.ID, userHome, localpath.SensitiveRoots(localpath.EnvFromOS(m.cfg.GraiHome)))...)
 	}
 	google := spec.ID == "go-gcp" || spec.ID == "go-logs"
-	aws := spec.ID == "go-aws" || spec.ID == "go-aws-data" || spec.ID == "go-warehouses"
-	if spec.Native && (google || aws || spec.ID == "go-kubernetes" || spec.ID == "go-azure" || spec.ID == "go-cassandra" || spec.ID == "go-ssh" || spec.ID == "go-search") {
-		if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
-			cmd.Env = append(cmd.Env, "GRAI_WORKER_USER_HOME="+home)
-		}
-	}
 	if spec.Native && (google || spec.ID == "go-firebase-rtdb") {
 		// Pass only the ADC filename to verified Google workers. Do not
 		// forward the parent environment or any credential contents.
@@ -1615,6 +1606,28 @@ func minimalHostEnv(tmpDir, sandboxKind string) []string {
 		env = append(env, "MCP_GATEWAY_SANDBOX="+sandboxKind)
 	}
 	return env
+}
+
+// nativePathEnv returns what every native worker needs to check the local
+// paths in its connections' settings (package localpath): the user's home
+// folder, for "~" and for the sensitive roots inside it, and the core's list
+// of sensitive roots. A worker that cannot learn the home refuses every file
+// that needs those checks. Only go-duckdb also gets HOME (USERPROFILE on
+// Windows), as before: drivers in other workers that look in HOME for
+// settings files of their own find none.
+func nativePathEnv(id, userHome string, roots localpath.Roots) []string {
+	var env []string
+	if filepath.IsAbs(userHome) {
+		env = append(env, EnvWorkerUserHome+"="+userHome)
+		if id == "go-duckdb" {
+			key := "HOME"
+			if runtime.GOOS == "windows" {
+				key = "USERPROFILE"
+			}
+			env = append(env, key+"="+userHome)
+		}
+	}
+	return append(env, localpath.ProtectedPathsEnv+"="+roots.Encode())
 }
 
 func coversPaths(existing, needed []string) bool {

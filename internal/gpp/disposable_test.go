@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/gaterook/grai/internal/localpath"
 )
 
 // fakeWorkerName names the copy of this test binary that runs as a native
@@ -103,14 +105,19 @@ func copyExecutable(from, to string) error {
 // fakeDumpEnd is the last line of the "oom" mode's goroutine dump.
 const fakeDumpEnd = "end of the goroutine dump"
 
-// fakeDetails is what the fake worker answers a test in the "ok" mode.
+// fakeDetails is what the fake worker answers a test in the "ok" mode. Env
+// holds the variables of its environment that name the user's home.
 type fakeDetails struct {
-	PID       int      `json:"pid"`
-	Cap       string   `json:"cap"`
-	HardLimit string   `json:"hardLimit"`
-	ReadWrite []string `json:"readWrite"`
-	Args      []string `json:"args"`
+	PID       int               `json:"pid"`
+	Cap       string            `json:"cap"`
+	HardLimit string            `json:"hardLimit"`
+	ReadWrite []string          `json:"readWrite"`
+	Args      []string          `json:"args"`
+	Env       map[string]string `json:"env"`
 }
+
+// fakeHomeEnv are the variables fakeDetails.Env reports when they are set.
+var fakeHomeEnv = []string{EnvWorkerUserHome, localpath.ProtectedPathsEnv, "HOME", "USERPROFILE"}
 
 // serveFakeWorker speaks GPP/1 as a native worker. A test's configuration
 // {"mode": ...} picks what the call does: "ok" answers with fakeDetails,
@@ -156,7 +163,13 @@ func serveFakeWorker() {
 			if l := loaded.Load(); l != nil {
 				rw = l.Sandbox.ReadWrite
 			}
-			details, _ := json.Marshal(fakeDetails{PID: os.Getpid(), Cap: os.Getenv(EnvWorkerMemoryCap), HardLimit: os.Getenv(EnvWorkerHardMemoryLimit), ReadWrite: rw, Args: os.Args[1:]})
+			env := map[string]string{}
+			for _, k := range fakeHomeEnv {
+				if v, ok := os.LookupEnv(k); ok {
+					env[k] = v
+				}
+			}
+			details, _ := json.Marshal(fakeDetails{PID: os.Getpid(), Cap: os.Getenv(EnvWorkerMemoryCap), HardLimit: os.Getenv(EnvWorkerHardMemoryLimit), ReadWrite: rw, Args: os.Args[1:], Env: env})
 			return TestResult{OK: true, Details: details}, nil
 		case "secret":
 			raw, err := peer.Call(ctx, MethodSecretsGet, SecretFieldParams{CallToken: p.CallToken, Field: "password"})

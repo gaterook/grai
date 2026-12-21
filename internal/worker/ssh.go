@@ -12,13 +12,13 @@ import (
 	"io"
 	"net"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/localpath"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 )
@@ -108,6 +108,18 @@ func (h SSHHost) credential(ctx context.Context, s Session, ptr string, forward 
 	case "password":
 		return ssh.PasswordCallback(func() (string, error) { return secret("password") }), nil
 	case "privateKey", "privateKeyFile", "vaultSshCa":
+		// A key file's path is checked before any file-system call on it,
+		// and before the host is asked anything: a refused path is the
+		// person's to fix, whatever the host says. The key is read only
+		// after the host key is verified, as any other credential.
+		var keyFile string
+		var keyErr error
+		if v.Method == "privateKeyFile" {
+			keyFile, keyErr = LocalPath(v.PrivateKeyPath, s.UserHome)
+			if errors.Is(keyErr, localpath.ErrRefused) {
+				return nil, keyErr
+			}
+		}
 		return ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
 			var signer ssh.Signer
 			var e error
@@ -147,18 +159,14 @@ func (h SSHHost) credential(ctx context.Context, s Session, ptr string, forward 
 			} else {
 				var material []byte
 				if v.Method == "privateKeyFile" {
-					path := v.PrivateKeyPath
-					if strings.HasPrefix(path, "~/") && filepath.IsAbs(s.UserHome) {
-						path = filepath.Join(s.UserHome, path[2:])
-					}
-					if !filepath.IsAbs(path) {
+					if keyErr != nil {
 						return nil, sshLogin
 					}
-					info, e := os.Stat(path)
+					info, e := os.Lstat(keyFile)
 					if e != nil || !info.Mode().IsRegular() || info.Size() > 20000 {
 						return nil, sshLogin
 					}
-					f, e := os.Open(path)
+					f, e := os.Open(keyFile)
 					if e != nil {
 						return nil, sshLogin
 					}
@@ -227,6 +235,9 @@ func (h SSHHost) SSHClient(ctx context.Context, s Session, conn net.Conn, pointe
 	auth, e := h.credential(ctx, s, pointer, forward)
 	if e != nil || h.Username == "" {
 		conn.Close()
+		if errors.Is(e, localpath.ErrRefused) {
+			return nil, e
+		}
 		return nil, sshLogin
 	}
 	deadline := time.Now().Add(30 * time.Second)
