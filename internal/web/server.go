@@ -598,15 +598,15 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/connections/{id}/delete", s.apiGuard(s.apiDeleteConnection))
 	mux.HandleFunc("POST /api/connections/{id}/health", s.apiGuard(s.apiCheckConnectionHealth))
 	mux.HandleFunc("POST /api/connections/{id}/test", s.apiGuard(s.apiTestConnectionByID))
-	mux.HandleFunc("POST /api/connections/{id}/disable", s.apiGuard(s.apiDisableConnection))
-	mux.HandleFunc("POST /api/connections/{id}/enable", s.apiGuard(s.apiEnableConnection))
+	mux.HandleFunc("POST /api/connections/{id}/disable", s.apiGuard(s.apiSetConnectionEnabled(false)))
+	mux.HandleFunc("POST /api/connections/{id}/enable", s.apiGuard(s.apiSetConnectionEnabled(true)))
 
 	mux.HandleFunc("GET /api/approvals", s.apiGuard(s.apiListApprovals))
 	mux.HandleFunc("GET /api/approvals/{id}", s.apiGuard(s.apiGetApproval))
 	mux.HandleFunc("POST /api/approvals/{id}/decide", s.apiGuard(s.apiDecideApproval))
 
 	mux.HandleFunc("GET /api/insights", s.apiGuard(s.apiInsights))
-	mux.HandleFunc("GET /api/activity", s.apiGuard(s.apiActivity))
+	mux.HandleFunc("GET /api/activity", s.apiGuard(s.apiActivityPage))
 	mux.HandleFunc("GET /api/activity/{id}", s.apiGuard(s.apiActivityDetail))
 	mux.HandleFunc("GET /api/audit", s.apiGuard(s.apiActivity))
 	mux.HandleFunc("GET /api/audit/verify", s.apiGuard(s.apiVerifyAudit))
@@ -992,7 +992,16 @@ func (s *Server) apiStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, st)
+	activity, clients, err := s.engine.Store().BrowserCounts(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "Could not read navigation counts.")
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		ops.StatusReport
+		ActivityCount int `json:"activityCount"`
+		ClientCount   int `json:"clientCount"`
+	}{st, activity, clients})
 }
 
 func (s *Server) apiCatalog(w http.ResponseWriter, r *http.Request) {
@@ -1140,22 +1149,15 @@ func (s *Server) apiTestConnectionByID(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (s *Server) apiDisableConnection(w http.ResponseWriter, r *http.Request) {
-	conn, err := s.engine.DisableConnection(r.Context(), r.PathValue("id"), "loopback-user", "disabled via loopback console")
-	if err != nil {
-		writeOpsError(w, err)
-		return
+func (s *Server) apiSetConnectionEnabled(enabled bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		conn, err := s.engine.SetConnectionEnabledByID(r.Context(), r.PathValue("id"), enabled)
+		if err != nil {
+			writeOpsError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"id": conn.ID, "name": conn.Name, "enabled": conn.Enabled})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": conn.ID, "name": conn.Name, "enabled": conn.Enabled})
-}
-
-func (s *Server) apiEnableConnection(w http.ResponseWriter, r *http.Request) {
-	conn, err := s.engine.EnableConnection(r.Context(), r.PathValue("id"), "loopback-user", "enabled via loopback console")
-	if err != nil {
-		writeOpsError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": conn.ID, "name": conn.Name, "enabled": conn.Enabled})
 }
 
 func (s *Server) apiGetConnectionDetail(w http.ResponseWriter, r *http.Request) {

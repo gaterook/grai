@@ -10,6 +10,7 @@ import {
   requestTextNotice,
 } from './transport.js';
 
+import { mountActivity } from './activity.js';
 import { mountOverview } from './overview.js';
 import { renderInsights } from './insights.js';
 
@@ -77,6 +78,7 @@ export function mountConsole(win, options = {}) {
   let statusInfo = null;
   let checkingAll = false;
   const checkingIds = new Set();
+  const changingConnections = new Set();
   const expandedActivity = new Set();
   const activityDetails = new Map();
   let autoHealthTriggered = false;
@@ -93,6 +95,16 @@ export function mountConsole(win, options = {}) {
     byId('console-error').hidden = !msg;
   };
 
+  const revealTab = () => {
+    const list = byId('console-tabs');
+    const tab = byId('tab-' + activeTab);
+    if (list.scrollWidth > list.clientWidth) {
+      const box = list.getBoundingClientRect();
+      const item = tab.getBoundingClientRect();
+      list.scrollLeft += Math.min(0, item.left - box.left) + Math.max(0, item.right - box.right);
+    }
+  };
+
   const selectTab = (name, navigate = true) => {
     if (!TABS.includes(name)) return;
     if (navigate && name !== activeTab && transport.mode === 'loopback') {
@@ -100,8 +112,8 @@ export function mountConsole(win, options = {}) {
       win.scrollTo?.(0, 0);
     }
     activeTab = name;
+    explorer.activate(name === 'activity');
     if (name === 'overview') overview.redraw();
-    if (navigate) byId('tab-' + name).scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     for (const t of TABS) {
       const tabBtn = byId(`tab-${t}`);
       const panel = byId(`panel-${t}`);
@@ -110,6 +122,7 @@ export function mountConsole(win, options = {}) {
       tabBtn?.setAttribute('tabindex', selected ? '0' : '-1');
       if (panel) panel.hidden = !selected;
     }
+    revealTab();
   };
 
   const syncThemeButtons = () => {
@@ -247,7 +260,7 @@ export function mountConsole(win, options = {}) {
       }
     }
 
-    renderPromptChips(byId('connections-prompt-chips'));
+    byId('connections-quick-actions').hidden = !connections.length;
     renderPromptChips(byId('setup-prompt-chips'));
   };
 
@@ -263,6 +276,7 @@ export function mountConsole(win, options = {}) {
     const empty = byId('connections-empty');
     const tbody = byId('connections-tbody');
     clearNode(tbody);
+    byId('add-connection-button').hidden = byId('check-health-button').hidden = !connections.length;
     wrap.hidden = connections.length === 0;
     empty.hidden = connections.length > 0;
 
@@ -305,6 +319,9 @@ export function mountConsole(win, options = {}) {
       }
       nameTd.appendChild(nameStack);
       tr.appendChild(nameTd);
+      const access = makeCell(doc, '', 'grai-col-access');
+      access.appendChild(accessSwitch(conn, 'list'));
+      tr.appendChild(access);
 
       tr.appendChild(makeCell(doc, conn.typeName || conn.type || '—', 'grai-col-type'));
 
@@ -399,14 +416,6 @@ export function mountConsole(win, options = {}) {
       checkBtn.addEventListener('click', () => void checkSingleHealth(conn));
       actRow.appendChild(checkBtn);
 
-      const toggleBtn = doc.createElement('button');
-      toggleBtn.type = 'button';
-      toggleBtn.className = 'gw-btn gw-btn--ghost gw-btn--sm';
-      toggleBtn.setAttribute('data-action', 'toggle-enabled');
-      toggleBtn.textContent = enabled ? 'Disable' : 'Enable';
-      toggleBtn.addEventListener('click', () => void toggleConnection(conn.name, !enabled));
-      actRow.appendChild(toggleBtn);
-
       actTd.appendChild(actRow);
       tr.appendChild(actTd);
 
@@ -417,7 +426,7 @@ export function mountConsole(win, options = {}) {
 
   const renderApprovals = () => {
     const pendingList = approvals.filter(a => a.status === 'pending');
-    byId('count-approvals').textContent = String(pendingList.length);
+    byId('count-approvals').textContent = String(statusInfo?.pendingApprovals ?? pendingList.length);
     const listEl = byId('approvals-list');
     const empty = byId('approvals-empty');
     clearNode(listEl);
@@ -661,7 +670,8 @@ export function mountConsole(win, options = {}) {
       return;
     }
     expandedActivity.add(rowKey);
-    void loadActivityDetail(entry, rowKey);
+    if (activityDetails.get(rowKey)?.data || activityDetails.get(rowKey)?.loading) renderActivity();
+    else void loadActivityDetail(entry, rowKey);
   };
 
   const buildActivityDetailDrawer = (entry, rowKey) => {
@@ -1058,131 +1068,7 @@ export function mountConsole(win, options = {}) {
 
   const renderActivity = () => {
     renderAuditChainBadge();
-    const q = (byId('audit-filter').value || '').trim().toLowerCase();
-    const visible = !q
-      ? activity
-      : activity.filter(e =>
-        [e.tool, e.event, e.connection, e.client, e.outcome, e.hash, e.summaryReason, e.detail, e.ruleId]
-          .filter(Boolean)
-          .some(v => String(v).toLowerCase().includes(q)));
-
-    byId('count-activity').textContent = String(activity.length);
-    const wrap = byId('activity-table-wrap');
-    const empty = byId('activity-empty');
-    const tbody = byId('activity-tbody');
-    clearNode(tbody);
-    byId('activity-empty-title').textContent = q ? 'No matching activity' : 'No activity recorded yet';
-    wrap.hidden = visible.length === 0;
-    empty.hidden = visible.length > 0;
-
-    for (let idx = 0; idx < visible.length; idx++) {
-      const entry = visible[idx];
-      const rowKey = activityKeyFor(entry, idx);
-      const isExpanded = expandedActivity.has(rowKey);
-
-      const tr = doc.createElement('tr');
-      tr.className = isExpanded ? 'grai-activity-row grai-activity-row--expanded' : 'grai-activity-row';
-      tr.setAttribute('tabindex', '0');
-      tr.setAttribute('role', 'button');
-      tr.setAttribute('aria-expanded', String(isExpanded));
-      tr.setAttribute('data-activity-key', rowKey);
-      if (entry.id !== undefined && entry.id !== null) tr.setAttribute('data-activity-id', String(entry.id));
-      tr.setAttribute('data-activity-kind', entry.kind || 'tool_call');
-      tr.addEventListener('click', () => toggleActivityRow(entry, rowKey));
-      tr.addEventListener('keydown', ev => {
-        if (ev.key === 'Enter' || ev.key === ' ') {
-          ev.preventDefault?.();
-          toggleActivityRow(entry, rowKey);
-        }
-      });
-
-      const timeTd = doc.createElement('td');
-      timeTd.className = 'gw-table__cell--mono';
-      const timeWrap = doc.createElement('span');
-      timeWrap.className = 'grai-conn-name';
-      const chev = doc.createElement('span');
-      chev.className = 'grai-chevron';
-      chev.setAttribute('aria-hidden', 'true');
-      chev.textContent = isExpanded ? '▾' : '▸';
-      const timeSpan = doc.createElement('span');
-      timeSpan.textContent = entry.timestamp || '—';
-      timeWrap.appendChild(chev);
-      timeWrap.appendChild(timeSpan);
-      timeTd.appendChild(timeWrap);
-      tr.appendChild(timeTd);
-
-      tr.appendChild(makeCell(doc, entry.tool || entry.event || '—', 'gw-table__cell--mono'));
-
-      const connTd = doc.createElement('td');
-      if (entry.connection) {
-        const connWrap = doc.createElement('span');
-        connWrap.className = 'grai-conn-name';
-        const iconSrc = pickIconSrc(
-          transport.mode,
-          entry.iconUrl || fallbackIconUrlForType(entry.connectionType),
-          entry.iconDataUri,
-        );
-        const logo = createLogoBadge(doc, iconSrc, 'grai-logo-badge--sm');
-        if (logo) connWrap.appendChild(logo);
-        const cSpan = doc.createElement('span');
-        cSpan.textContent = entry.connection;
-        connWrap.appendChild(cSpan);
-        const envVal = String(entry.connectionEnv || entry.env || '').toLowerCase();
-        if (['dev', 'stage', 'prod'].includes(envVal)) {
-          const envBadge = doc.createElement('span');
-          envBadge.className = `gw-env gw-env--${envVal}`;
-          envBadge.textContent = envVal.toUpperCase();
-          connWrap.appendChild(envBadge);
-        }
-        connTd.appendChild(connWrap);
-      } else {
-        connTd.textContent = '—';
-      }
-      tr.appendChild(connTd);
-
-      tr.appendChild(makeCell(doc, entry.client || '—'));
-
-      const outTd = doc.createElement('td');
-      const outWrap = doc.createElement('div');
-      outWrap.className = 'grai-outcome-cell';
-      const outcome = String(entry.outcome || 'ok').toLowerCase();
-      const tone = ['ok', 'approved', 'allowed', 'completed'].includes(outcome) ? 'success'
-        : ['pending', 'masked'].includes(outcome) ? 'warning'
-          : ['denied', 'rejected', 'error', 'failed', 'blocked'].includes(outcome) ? 'danger'
-            : 'neutral';
-      const badge = doc.createElement('span');
-      badge.className = `gw-badge gw-badge--${tone}`;
-      badge.textContent = outcome;
-      if (entry.notByGrai) {
-        const warning = doc.createElement('span');
-        warning.className = 'gw-badge gw-badge--danger';
-        warning.textContent = 'Unverified';
-        outWrap.appendChild(warning);
-      }
-      outWrap.appendChild(badge);
-
-      const inlineReason = String(entry.summaryReason || entry.detail || '').trim();
-      if (inlineReason) {
-        const reasonEl = doc.createElement('span');
-        const reasonTone = ['denied', 'rejected', 'error', 'failed', 'blocked'].includes(outcome)
-          ? ' grai-activity-reason--danger'
-          : (outcome === 'pending' ? ' grai-activity-reason--warning' : '');
-        reasonEl.className = `grai-activity-reason${reasonTone}`;
-        reasonEl.textContent = inlineReason;
-        reasonEl.setAttribute('title', inlineReason);
-        outWrap.appendChild(reasonEl);
-      }
-      outTd.appendChild(outWrap);
-      tr.appendChild(outTd);
-
-      const hashShort = entry.hash ? String(entry.hash).slice(0, 14) : '—';
-      tr.appendChild(makeCell(doc, hashShort, 'gw-table__cell--mono'));
-      tbody.appendChild(tr);
-
-      if (isExpanded) {
-        tbody.appendChild(buildActivityDetailDrawer(entry, rowKey));
-      }
-    }
+    explorer.render();
   };
 
   const renderClients = () => {
@@ -1385,6 +1271,7 @@ export function mountConsole(win, options = {}) {
   const checkAllHealth = async (automatic = false) => {
     if (destroyed || checkingAll || !transport.hasServerTools() || !canFetchLoopback()) return;
     if (connections.length === 0) return;
+    const started = generation;
     checkingAll = true;
     showError('');
     renderConnections();
@@ -1392,7 +1279,7 @@ export function mountConsole(win, options = {}) {
       const res = transport.mode === 'loopback'
         ? await transport.requestHttp('POST', '/api/connections/health', automatic ? { automatic: true } : {}, {}, HEALTH_CHECK_ALL_TIMEOUT_MS)
         : unwrap(await transport.callTool('check_connections_health', {}));
-      if (destroyed) return;
+      if (destroyed || started !== generation) return;
       if (Array.isArray(res?.connections)) {
         connections = res.connections;
       } else if (isRecord(res?.health)) {
@@ -1413,6 +1300,7 @@ export function mountConsole(win, options = {}) {
     const key = conn?.id || conn?.name;
     if (!key || destroyed || !transport.hasServerTools() || !canFetchLoopback()) return;
     if (checkingAll || checkingIds.has(key)) return;
+    const started = generation;
     checkingIds.add(key);
     showError('');
     renderConnections();
@@ -1420,7 +1308,7 @@ export function mountConsole(win, options = {}) {
       const res = transport.mode === 'loopback'
         ? await transport.requestHttp('POST', `/api/connections/${encodeURIComponent(key)}/health`, {}, {}, HEALTH_CHECK_ONE_TIMEOUT_MS)
         : unwrap(await transport.callTool('check_connections_health', { connection: key }));
-      if (destroyed) return;
+      if (destroyed || started !== generation) return;
       if (isRecord(res?.connection)) {
         connections = connections.map(c => ((c.id && c.id === res.connection.id) || c.name === res.connection.name ? res.connection : c));
       } else if (isRecord(res?.health)) {
@@ -1459,9 +1347,12 @@ export function mountConsole(win, options = {}) {
     if (isRecord(data.status)) statusInfo = data.status;
     renderConnections();
     renderApprovals();
-    renderActivity();
+    byId('count-activity').textContent = String(statusInfo?.activityCount ?? activity.length);
+    renderAuditChainBadge();
+    explorer.seed(activity);
     renderClients();
     renderStatus();
+    revealTab();
     overview.update({ connections, clients, endpoint: data.endpoint || null });
     byId('insights').hidden = transport.mode !== 'loopback';
     if (transport.mode === 'loopback') renderInsights(doc, data.insights);
@@ -1474,12 +1365,13 @@ export function mountConsole(win, options = {}) {
     if (destroyed || !transport.hasServerTools()) return;
     const current = ++generation;
     activityDetails.clear();
+    expandedActivity.clear();
     showError('');
     try {
       if (transport.mode === 'loopback') {
         const failures = [];
         const [st, conns, apps, act, cls, endpoint, insights] = await Promise.all(
-          ['status', 'connections', 'approvals', 'audit', 'clients', 'endpoint', 'insights'].map(resource =>
+          ['status', 'connections', 'approvals', 'activity', 'clients', 'endpoint', 'insights'].map(resource =>
             transport.requestHttp('GET', '/api/' + resource).catch(error => {
               if (resource !== 'insights') failures.push({ resource, error });
               return null;
@@ -1507,24 +1399,76 @@ export function mountConsole(win, options = {}) {
     }
   };
 
-  const toggleConnection = async (name, enable) => {
-    if (!name || destroyed) return;
+  // Both surfaces share one pending state per connection. A slow write must
+  // not block other services or allow a second write from the other tab.
+  const accessSwitch = (conn, surface) => {
+    const key = conn.id || conn.name;
+    const enabled = conn.enabled !== false;
+    const label = doc.createElement('label');
+    label.className = surface === 'map' ? 'gw-setup-map__network-toggle' : 'grai-row';
+    const track = doc.createElement('span');
+    track.className = 'gw-switch';
+    const input = doc.createElement('input');
+    input.type = 'checkbox';
+    input.className = 'gw-switch__input';
+    input.setAttribute('role', 'switch');
+    input.setAttribute('aria-label', 'Enable ' + conn.name);
+    input.dataset.service = key;
+    if (surface === 'list') input.dataset.action = 'toggle-enabled';
+    input.checked = enabled;
+    input.disabled = changingConnections.has(key);
+    const control = doc.createElement('span');
+    control.className = 'gw-switch__control';
+    track.appendChild(input);
+    track.appendChild(control);
+    label.appendChild(track);
+    const state = doc.createElement('span');
+    state.className = 'gw-text-caption gw-fg-muted';
+    state.textContent = enabled ? 'On' : 'Off';
+    label.appendChild(state);
+    input.addEventListener('change', () => {
+      input.checked = enabled;
+      if (!changingConnections.has(key)) void toggleConnection(conn, !enabled, surface);
+    });
+    return label;
+  };
+
+  const toggleConnection = async (conn, enable, surface) => {
+    const { name } = conn;
+    const key = conn.id || name;
+    if (!key || destroyed) return;
+    const switches = () => [...byId('grai-console').querySelectorAll('[data-service]')].filter(el => el.dataset.service === key);
+    changingConnections.add(key);
+    for (const input of switches()) input.disabled = true;
     showError('');
     try {
       if (transport.mode === 'loopback') {
-        await transport.requestHttp('POST', `/api/connections/${encodeURIComponent(name)}/${enable ? 'enable' : 'disable'}`, {});
-      } else if (enable) {
-        // Turning a connection back on is the person's decision: GRAI opens it in their browser.
-        const res = await transport.callTool('enable_connection', { name });
-        if (res?.isError === true) throw new Error(toolErrorText(res) || 'GRAI could not open this connection.');
-        showNotice(`GRAI opened "${name}" in your browser. Turn it on there.`);
-        return;
+        const result = await transport.requestHttp('POST', `/api/connections/${encodeURIComponent(key)}/${enable ? 'enable' : 'disable'}`, {});
+        if (destroyed) return;
+        if (result?.id !== key || result.enabled !== enable) throw new Error('Could not confirm the change. Refresh connections.');
+        connections = connections.map(c => (c.id || c.name) === key
+          ? { ...c, enabled: enable, health: { state: enable ? 'unknown' : 'disabled' } } : c);
+        renderConnections();
+        overview.update({ connections });
       } else {
-        await transport.callTool('disable_connection', { name });
+        const res = await transport.callTool(enable ? 'enable_connection' : 'disable_connection', { name });
+        if (res?.isError) throw new Error(toolErrorText(res) || 'Could not change connection access.');
+        if (enable) {
+          showNotice(`GRAI opened "${name}" in your browser. Turn it on there.`);
+          return;
+        }
       }
       await loadAll();
     } catch (err) {
       showError(err?.message || 'Could not update connection state.');
+    } finally {
+      changingConnections.delete(key);
+      if (!destroyed) {
+        for (const input of switches()) input.disabled = false;
+        if (activeTab === (surface === 'map' ? 'overview' : 'connections') && doc.activeElement === doc.body) {
+          switches().find(el => (el.dataset.action === 'toggle-enabled') === (surface === 'list'))?.focus({ preventScroll: true });
+        }
+      }
     }
   };
 
@@ -1646,11 +1590,13 @@ export function mountConsole(win, options = {}) {
     transport.theme.set({ contrast: resolved.contrast === 'more' ? 'normal' : 'more' });
     syncThemeButtons();
   };
-  const onRefresh = () => void loadAll();
+  const onRefresh = () => {
+    void loadAll();
+    if (activeTab === 'activity' && browser) void explorer.refresh();
+  };
   const onPageShow = event => { if (event.persisted) onRefresh(); };
   const onCheckHealth = () => void checkAllHealth();
   const onVerify = () => void verifyAuditChain();
-  const onFilter = () => renderActivity();
   const onAddConnection = () => {
     if (transport.mode === 'loopback' && win.location) {
       win.location.assign('/connect');
@@ -1659,9 +1605,23 @@ export function mountConsole(win, options = {}) {
     }
   };
 
+  const browser = transport.mode === 'loopback';
+  const explorer = mountActivity(win, {
+    key: activityKeyFor, expanded: key => expandedActivity.has(key),
+    toggle: toggleActivityRow, detail: buildActivityDetailDrawer,
+    refresh: loadAll, download: browser,
+    insights: browser ? () => {
+      selectTab('overview');
+      byId('insights').scrollIntoView?.({ block: 'start' });
+    } : null,
+    fetchPage: browser && !transport.getBootstrap()?.initialData
+      ? (from, to, cursor) => transport.requestHttp('GET', '/api/activity?limit=1000&from=' + from +
+        '&to=' + to + (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''))
+      : null,
+  });
   const overview = mountOverview(win, {
     transport, showNotice, showError, selectTab, reload: loadAll, add: onAddConnection,
-    grant: changeGrant, health: normalizeUiHealthState, toggle: toggleConnection, filterActivity: renderActivity,
+    grant: changeGrant, health: normalizeUiHealthState, accessSwitch, filterActivity: explorer.filter,
   });
   const onTabKey = event => {
     const i = TABS.indexOf(activeTab);
@@ -1694,11 +1654,12 @@ export function mountConsole(win, options = {}) {
   byId('refresh-all-button').addEventListener('click', onRefresh);
   byId('check-health-button')?.addEventListener('click', onCheckHealth);
   byId('verify-chain-button').addEventListener('click', onVerify);
-  byId('audit-filter').addEventListener('input', onFilter);
+  byId('empty-connection-add').addEventListener('click', onAddConnection);
   byId('add-connection-button').addEventListener('click', onAddConnection);
   byId('console-tabs').addEventListener('keydown', onTabKey);
   byId('theme-choice').addEventListener('change', onAppearance);
   byId('contrast-choice').addEventListener('change', onAppearance);
+  win.addEventListener?.('resize', revealTab);
   win.addEventListener?.('hashchange', onHashChange);
   win.addEventListener?.('pageshow', onPageShow);
 
@@ -1726,8 +1687,10 @@ export function mountConsole(win, options = {}) {
     byId('refresh-all-button').removeEventListener('click', onRefresh);
     byId('check-health-button')?.removeEventListener('click', onCheckHealth);
     byId('verify-chain-button').removeEventListener('click', onVerify);
-    byId('audit-filter').removeEventListener('input', onFilter);
+    explorer.destroy();
+    byId('empty-connection-add').removeEventListener('click', onAddConnection);
     byId('add-connection-button').removeEventListener('click', onAddConnection);
+    win.removeEventListener?.('resize', revealTab);
     win.removeEventListener?.('hashchange', onHashChange);
     win.removeEventListener?.('pageshow', onPageShow);
   }

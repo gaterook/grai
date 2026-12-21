@@ -8,157 +8,240 @@
   <style>{{KIT_CSS}}</style>
 </head>
 <body>
-  <div class="grai-shell">
-    <main class="gw-card gw-connection-form" aria-labelledby="form-title" id="connection-form">
-      <header class="gw-card__header">
-        <div class="gw-card__heading">
-          <div class="grai-row">
-            <h1 class="gw-card__title" id="form-title">Connect a service</h1>
-            <span class="gw-badge gw-badge--neutral" id="catalog-count-badge">124 cards</span>
-          </div>
-          <p class="gw-card__description" id="form-status" role="status">Choose any of 53 connector types or 71 compatible services. Credentials never enter chat.</p>
+  <main class="gw-page gw-page--narrow grai-connection-form" aria-labelledby="form-title" id="connection-form">
+    <header class="gw-page-header">
+      <nav class="gw-breadcrumb gw-page-header__breadcrumb" aria-label="Breadcrumb" id="form-breadcrumb" hidden>
+        <ol>
+          <li><a id="form-connections">Connections</a></li>
+          <li><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"></path></svg><span aria-current="page">Add connection</span></li>
+        </ol>
+      </nav>
+      <div class="gw-page-header__row">
+        <div class="gw-page-header__heading">
+          <h1 class="gw-page-header__title" id="form-title">Add connection</h1>
+          <p class="gw-page-header__description" id="form-status">Choose a resource or MCP server, configure it and test the connection. The last step saves it to the <span class="gw-mono">default</span> endpoint. Credentials stay out of chat.</p>
         </div>
-        <span class="gw-badge gw-badge--brand" id="security-badge">End-to-end encrypted</span>
-      </header>
-
-      <div class="gw-card__body gw-stack">
-        <div class="gw-alert gw-alert--danger gw-alert--compact" id="form-error" role="alert" hidden>
-          <div class="gw-alert__content">
-            <p class="gw-alert__title" id="form-error-title" hidden></p>
-            <p class="gw-alert__body" id="form-error-message"></p>
-          </div>
+        <div class="gw-page-header__actions">
+          <a class="gw-btn gw-btn--ghost" id="cancel-connection" hidden>Cancel</a>
         </div>
+      </div>
+    </header>
 
-        <div class="gw-alert gw-alert--success" id="form-success" role="status" hidden>
-          <div class="gw-alert__content">
-            <p class="gw-alert__body" id="form-success-message"></p>
-          </div>
+    <div class="gw-stage gw-stage--compact">
+      <ol class="gw-stepper gw-stepper--raised" id="add-steps" aria-label="Add connection">
+        <li class="gw-stepper__step" id="wizard-step-1" data-state="current" aria-current="step">
+          <span class="gw-stepper__marker" aria-hidden="true" id="wizard-marker-1">1</span>
+          <span class="gw-stepper__label">Choose</span>
+        </li>
+        <li class="gw-stepper__step" id="wizard-step-2" data-state="upcoming">
+          <span class="gw-stepper__marker" aria-hidden="true" id="wizard-marker-2">2</span>
+          <span class="gw-stepper__label">Configure</span>
+        </li>
+        <li class="gw-stepper__step" id="wizard-step-3" data-state="upcoming">
+          <span class="gw-stepper__marker" aria-hidden="true" id="wizard-marker-3">3</span>
+          <span class="gw-stepper__label">Test</span>
+        </li>
+        <li class="gw-stepper__step" id="wizard-step-4" data-state="upcoming">
+          <span class="gw-stepper__marker" aria-hidden="true" id="wizard-marker-4">4</span>
+          <span class="gw-stepper__label">Add to endpoint</span>
+        </li>
+      </ol>
+    </div>
+
+    <div class="gw-form gw-form--sticky-actions">
+      <div class="gw-alert gw-alert--danger gw-alert--compact" id="form-error" role="alert" hidden>
+        <div class="gw-alert__content">
+          <p class="gw-alert__title" id="form-error-title" hidden></p>
+          <p class="gw-alert__body" id="form-error-message"></p>
         </div>
+      </div>
 
-        <!-- Step 1: Searchable 124-card Connector Picker -->
-        <section class="gw-stack" id="picker-step" aria-labelledby="picker-heading">
-          <div class="grai-row grai-row--between">
-            <h2 class="grai-section-title" id="picker-heading">Select connector or compatible service</h2>
-            <span class="grai-muted" id="picker-match-count"></span>
-          </div>
+      <div class="gw-alert gw-alert--success" id="form-success" role="status" hidden>
+        <div class="gw-alert__content">
+          <p class="gw-alert__body" id="form-success-message"></p>
+        </div>
+      </div>
 
-          <div class="gw-field">
-            <label class="gw-field__label" for="connector-search">Search services or paste a connection URL</label>
-            <input class="gw-input" id="connector-search" type="search" autocomplete="off" placeholder="Search PostgreSQL, Supabase, Redis… or paste postgres://, mysql://, mongodb+srv://, redis://">
-          </div>
-
-          <div class="grai-paste-card" id="paste-detect-card" hidden>
-            <div class="grai-row grai-row--between">
-              <div class="gw-stack gw-stack--sm">
-                <div class="grai-row">
-                  <strong class="grai-section-title">From your paste</strong>
-                  <span class="gw-badge gw-badge--brand gw-badge--sm" id="paste-detect-type"></span>
-                </div>
-                <p class="grai-muted" id="paste-detect-summary"></p>
+      <section class="gw-section" id="picker-step" aria-labelledby="picker-heading">
+        <header class="gw-section__header">
+          <h2 class="gw-section__title" id="picker-heading" tabindex="-1">Choose what to connect</h2>
+          <p class="gw-section__description">Connect a database, cloud service, API or your own MCP server. Search by name or paste a connection string to fill in the settings.</p>
+        </header>
+        <search class="gw-connector-card__search gw-connector-card__search--sticky">
+          <div class="gw-toolbar">
+            <div class="gw-toolbar__start">
+              <div class="gw-search">
+                <svg class="gw-icon gw-search__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 21-4.34-4.34M19 11a8 8 0 1 1-16 0 8 8 0 1 1 16 0"></path></svg>
+                <input class="gw-search__input" type="search" id="connector-search" placeholder="Search connectors and MCP servers, or paste a configuration" aria-label="Search connectors and MCP servers, or paste a configuration" aria-keyshortcuts="/" aria-controls="connector-groups" aria-describedby="picker-hint" autocomplete="off" spellcheck="false">
+                <button class="gw-search__clear" id="clear-connector-search" type="button" aria-label="Clear search"><svg class="gw-icon gw-icon--sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 6-12 12M6 6l12 12"></path></svg></button>
+                <kbd class="gw-search__kbd" aria-hidden="true">/</kbd>
               </div>
-              <button class="gw-btn gw-btn--primary gw-btn--sm" id="paste-detect-use-btn" type="button">Use settings →</button>
+            </div>
+            <div class="gw-toolbar__end">
+              <fieldset class="gw-segmented" aria-controls="connector-groups">
+                <legend class="gw-sr-only">Show</legend>
+                <label class="gw-segmented__option"><input class="gw-segmented__input" type="radio" id="show-all" name="show" value="all" checked><span class="gw-segmented__label">All</span></label>
+                <label class="gw-segmented__option"><input class="gw-segmented__input" type="radio" id="show-connectors" name="show" value="connectors"><span class="gw-segmented__label"><svg class="gw-icon gw-icon--sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 5A9 3 0 1 1 3 5 9 3 0 1 1 21 5M3 5V19A9 3 0 0 0 21 19V5M3 12A9 3 0 0 0 21 12"></path></svg>Connectors</span></label>
+                <label class="gw-segmented__option"><input class="gw-segmented__input" type="radio" id="show-mcp" name="show" value="mcp"><span class="gw-segmented__label"><svg class="gw-icon gw-icon--sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2v6m6-6v6M5 8h14v3a7 7 0 0 1-14 0zM12 18v4"></path></svg>MCP servers</span></label>
+              </fieldset>
+              <label class="gw-btn grai-sort" title="Sort connections">
+                <svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h5"></path></svg>
+                <svg class="gw-icon gw-icon--sm gw-btn__chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
+                <select id="connector-sort" aria-label="Sort connections">
+                  <option value="category">By category</option>
+                  <option value="az">Name A–Z</option>
+                  <option value="za">Name Z–A</option>
+                </select>
+              </label>
             </div>
           </div>
+          <p class="gw-text-small gw-fg-muted" id="picker-hint">Paste a PostgreSQL, MySQL, MongoDB or Redis URL, or an HTTP MCP server configuration. Review the details before testing.</p>
+          <span class="gw-sr-only" id="picker-match-count" role="status"></span>
+        </search>
 
-          <div class="grai-chips" id="category-chips" role="group" aria-label="Filter by category"></div>
-
-          <div class="gw-stack grai-scroll-list" id="connector-groups"></div>
-
-          <div class="gw-empty gw-empty--compact" id="picker-empty" hidden>
-            <p class="gw-empty__title">No matching connectors</p>
-            <p class="gw-empty__text">Try searching by protocol (sql, nosql, cql, rest) or vendor name.</p>
-          </div>
-        </section>
-
-        <!-- Step 2: Dynamic JSON Schema Configuration Form -->
-        <section class="gw-stack" id="config-step" hidden aria-labelledby="selected-connector-title">
+        <div class="grai-paste-card" id="paste-detect-card" hidden>
           <div class="grai-row grai-row--between">
             <div class="gw-stack gw-stack--sm">
               <div class="grai-row">
-                <span id="selected-connector-logo" hidden></span>
-                <h2 class="grai-section-title" id="selected-connector-title"></h2>
-                <span class="gw-badge gw-badge--neutral" id="selected-connector-base" hidden></span>
+                <strong class="grai-section-title">From your paste</strong>
+                <span class="gw-badge gw-badge--brand gw-badge--sm" id="paste-detect-type"></span>
               </div>
-              <p class="grai-muted" id="selected-connector-desc"></p>
-              <div class="grai-row" id="package-panel" hidden>
-                <span class="grai-muted" id="package-status" role="status" aria-live="polite"></span>
-                <button class="gw-btn gw-btn--secondary gw-btn--sm" id="package-retry" type="button" hidden>Retry download</button>
-              </div>
+              <p class="grai-muted" id="paste-detect-summary"></p>
             </div>
-            <button class="gw-btn gw-btn--ghost gw-btn--sm" id="change-connector-button" type="button">Change connector</button>
-          </div>
-
-          <div class="grai-quick-paste" id="quick-paste-bar">
-            <label class="gw-field__label" for="quick-paste-input">
-              Paste connection URL / DSN <span class="gw-field__optional">Optional</span>
-            </label>
             <div class="grai-row">
-              <input class="gw-input gw-input--sm gw-input--mono grai-grow" id="quick-paste-input" type="text" autocomplete="off" spellcheck="false" placeholder="Paste URL to fill host, port, database, or credentials…">
-              <button class="gw-btn gw-btn--secondary gw-btn--sm" id="quick-paste-apply-btn" type="button">Apply</button>
-            </div>
-            <p class="gw-field__hint" id="quick-paste-status" hidden></p>
-          </div>
-
-          <div class="grai-field-grid">
-            <div class="gw-field">
-              <label class="gw-field__label" for="conn-name">
-                Connection name <span class="gw-field__required">Required</span>
-              </label>
-              <input class="gw-input gw-input--mono" id="conn-name" type="text" required maxlength="64" placeholder="e.g. orders-dev">
-              <p class="gw-field__error" id="conn-name-error" role="alert" hidden></p>
-              <p class="gw-field__hint" id="conn-name-hint">Lowercase letters, digits, and dashes.</p>
-            </div>
-
-            <div class="gw-field">
-              <label class="gw-field__label" for="conn-env">Environment</label>
-              <select class="gw-select" id="conn-env">
-                <option value="dev">DEV — Development</option>
-                <option value="stage">STAGE — Staging</option>
-                <option value="prod">PROD — Production (stricter defaults)</option>
-              </select>
+              <button class="gw-btn gw-btn--ghost gw-btn--sm" id="discard-paste" type="button">Discard</button>
+              <button class="gw-btn gw-btn--primary gw-btn--sm" id="paste-detect-use-btn" type="button">Use settings →</button>
             </div>
           </div>
+        </div>
 
-          <div id="helper-notes-slot"></div>
+        <div class="gw-connector-card__picker" id="connector-groups"></div>
 
-          <div class="gw-stack" id="dynamic-fields"></div>
+        <div class="gw-empty gw-empty--compact" id="picker-empty" hidden>
+          <p class="gw-empty__title">No matching connectors</p>
+          <p class="gw-empty__text">Try searching by protocol (sql, nosql, cql, rest) or vendor name.</p>
+        </div>
+      </section>
 
-          <div class="gw-stack" id="discovery-fields" hidden></div>
-
-          <details class="grai-details" id="advanced-section" hidden>
-            <summary>Advanced settings</summary>
-            <div class="gw-stack" id="advanced-fields"></div>
-          </details>
-
-          <section class="gw-stack gw-stack--sm" id="test-result-box" hidden aria-live="polite">
-            <div class="gw-alert" id="test-result-alert">
-              <div class="gw-alert__content">
-                <p class="gw-alert__body" id="test-result-summary"></p>
-              </div>
+      <section class="gw-section" id="config-step" hidden aria-labelledby="selected-connector-title">
+        <div class="grai-row grai-row--between">
+          <div class="gw-stack gw-stack--sm" id="config-heading">
+            <div class="grai-row">
+              <span id="selected-connector-logo" hidden></span>
+              <h2 class="gw-section__title" id="selected-connector-title" tabindex="-1"></h2>
+              <span class="gw-badge gw-badge--neutral" id="security-badge"></span>
+              <span class="gw-badge gw-badge--neutral" id="selected-connector-base" hidden></span>
             </div>
-            <div class="grai-hostkey-confirm gw-stack gw-stack--sm" id="host-key-confirm-box" hidden>
-              <div class="grai-row grai-row--between">
-                <strong class="grai-section-title" id="host-key-confirm-title">SSH host key verification required</strong>
-                <span class="gw-badge gw-badge--warning" id="host-key-confirm-badge">Host key</span>
-              </div>
-              <p class="grai-muted" id="host-key-confirm-text"></p>
-              <dl class="gw-kv gw-kv--dense" id="host-key-confirm-kv"></dl>
-              <div class="grai-row">
-                <button class="gw-btn gw-btn--primary gw-btn--sm" id="trust-host-key-button" type="button">Trust host key &amp; re-test</button>
-              </div>
+            <p class="grai-muted" id="selected-connector-desc"></p>
+            <div class="grai-row" id="package-panel" hidden>
+              <span class="grai-muted" id="package-status" role="status" aria-live="polite"></span>
+              <button class="gw-btn gw-btn--secondary gw-btn--sm" id="package-retry" type="button" hidden>Retry download</button>
             </div>
-            <dl class="gw-kv gw-kv--dense" id="test-result-details" hidden></dl>
-          </section>
-        </section>
-      </div>
+          </div>
+          <button class="gw-btn gw-btn--ghost gw-btn--sm" id="change-connector-button" type="button">Change connector</button>
+        </div>
 
-      <footer class="gw-card__footer gw-card__actions" id="form-footer" hidden>
-        <button class="gw-btn gw-btn--ghost" id="back-button" type="button">Back</button>
-        <button class="gw-btn gw-btn--secondary" id="test-connection-button" type="button">Test connection</button>
-        <button class="gw-btn gw-btn--primary" id="save-connection-button" type="button">Save &amp; Connect</button>
+        <div class="grai-quick-paste" id="quick-paste-bar">
+          <label class="gw-field__label" for="quick-paste-input">
+            Paste connection URL / DSN <span class="gw-field__optional">Optional</span>
+          </label>
+          <div class="grai-row">
+            <input class="gw-input gw-input--sm gw-input--mono grai-grow" id="quick-paste-input" type="text" autocomplete="off" spellcheck="false" placeholder="Paste URL to fill host, port, database, or credentials…">
+            <button class="gw-btn gw-btn--secondary gw-btn--sm" id="quick-paste-apply-btn" type="button">Apply</button>
+          </div>
+          <p class="gw-field__hint" id="quick-paste-status" hidden></p>
+        </div>
+
+        <div class="grai-field-grid">
+          <div class="gw-field">
+            <label class="gw-field__label" for="conn-name">
+              Connection name <span class="gw-field__required">Required</span>
+            </label>
+            <input class="gw-input gw-input--mono" id="conn-name" type="text" required maxlength="64" placeholder="e.g. orders-dev">
+            <p class="gw-field__error" id="conn-name-error" role="alert" hidden></p>
+            <p class="gw-field__hint" id="conn-name-hint">Lowercase letters, digits, and dashes.</p>
+          </div>
+
+          <div class="gw-field">
+            <label class="gw-field__label" for="conn-env">Environment</label>
+            <select class="gw-select" id="conn-env">
+              <option value="dev">DEV — Development</option>
+              <option value="stage">STAGE — Staging</option>
+              <option value="prod">PROD — Production (stricter defaults)</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="helper-notes-slot"></div>
+
+        <div class="gw-stack" id="dynamic-fields"></div>
+
+        <div class="gw-stack" id="discovery-fields" hidden></div>
+
+        <details class="grai-details" id="advanced-section" hidden>
+          <summary>Advanced settings</summary>
+          <div class="gw-stack" id="advanced-fields"></div>
+        </details>
+      </section>
+
+      <section class="gw-section" id="test-step" hidden aria-labelledby="test-heading">
+        <header class="gw-section__header">
+          <h2 class="gw-section__title" id="test-heading" tabindex="-1">Test connection</h2>
+          <p class="gw-section__description" id="test-description"></p>
+        </header>
+      </section>
+
+      <section class="gw-stack gw-stack--sm" id="test-result-box" hidden aria-live="polite">
+        <div class="gw-alert" id="test-result-alert">
+          <div class="gw-alert__content">
+            <p class="gw-alert__body" id="test-result-summary"></p>
+          </div>
+        </div>
+        <div class="grai-hostkey-confirm gw-stack gw-stack--sm" id="host-key-confirm-box" hidden>
+          <div class="grai-row grai-row--between">
+            <strong class="grai-section-title" id="host-key-confirm-title">SSH host key verification required</strong>
+            <span class="gw-badge gw-badge--warning" id="host-key-confirm-badge">Host key</span>
+          </div>
+          <p class="grai-muted" id="host-key-confirm-text"></p>
+          <dl class="gw-kv gw-kv--dense" id="host-key-confirm-kv"></dl>
+          <div class="grai-row">
+            <button class="gw-btn gw-btn--primary gw-btn--sm" id="trust-host-key-button" type="button">Trust host key &amp; re-test</button>
+          </div>
+        </div>
+        <dl class="gw-kv gw-kv--dense" id="test-result-details" hidden></dl>
+      </section>
+
+      <section class="gw-section" id="endpoint-step" hidden aria-labelledby="endpoint-heading">
+        <header class="gw-section__header">
+          <h2 class="gw-section__title" id="endpoint-heading" tabindex="-1">Add to endpoint</h2>
+          <p class="gw-section__description">GRAI uses one endpoint. Its access switch and tool rules apply to all connected AI apps.</p>
+        </header>
+        <div class="gw-card">
+          <div class="gw-card__header">
+            <div class="gw-card__heading">
+              <h3 class="gw-card__title gw-mono">default</h3>
+              <p class="gw-card__description" id="review-description"></p>
+            </div>
+            <span class="gw-badge gw-badge--neutral" id="review-status"></span>
+          </div>
+        </div>
+      </section>
+
+      <footer class="gw-form__actions" id="form-footer">
+        <p class="gw-connector-card__chosen" aria-live="polite" id="chosen-connector">
+          <span class="gw-text-caption gw-fg-muted">Chosen</span>
+          <span id="chosen-logo" aria-hidden="true"></span>
+          <strong class="gw-text-ui" id="chosen-name"></strong>
+        </p>
+        <button class="gw-btn gw-btn--ghost" id="back-button" type="button" hidden>Back</button>
+        <button class="gw-btn gw-btn--ghost" id="skip-test-button" type="button" hidden>Skip test</button>
+        <button class="gw-btn gw-btn--primary" id="test-connection-button" type="button" hidden>Test connection</button>
+        <button class="gw-btn gw-btn--primary" id="continue-button" type="button">Continue <svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14m-7-7 7 7-7 7"></path></svg></button>
+        <button class="gw-btn gw-btn--primary" id="save-connection-button" type="button" hidden>Add to endpoint</button>
+        <a id="view-connections" class="gw-btn gw-btn--primary" hidden>View connections</a>
       </footer>
-    </main>
-  </div>
+    </div>
+  </main>
   {{BOOTSTRAP_TAG}}
   <script type="module">{{APP_JS}}</script>
 </body>

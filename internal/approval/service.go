@@ -726,19 +726,20 @@ func (s *Service) Complete(ctx context.Context, id string, expectedVersion int64
 }
 
 type toolCompletion struct {
-	bytes   *int64
-	isError bool
+	bytes      *int64
+	durationMs *int64
+	isError    bool
 }
 
 // CompleteTool records the same masked result size and connector errors as
 // calls that ran without an approval. Measure before acquiring the write lock.
-func (s *Service) CompleteTool(ctx context.Context, id string, expectedVersion int64, result gpp.ToolResult, executedSHA256 string) (store.Approval, error) {
+func (s *Service) CompleteTool(ctx context.Context, id string, expectedVersion int64, result gpp.ToolResult, executedSHA256 string, durationMs int64) (store.Approval, error) {
 	raw, err := json.Marshal(result)
 	if err != nil {
 		return store.Approval{}, err
 	}
 	size := limit.Size(result)
-	return s.complete(ctx, id, expectedVersion, raw, executedSHA256, toolCompletion{bytes: &size, isError: result.IsError})
+	return s.complete(ctx, id, expectedVersion, raw, executedSHA256, toolCompletion{bytes: &size, durationMs: &durationMs, isError: result.IsError})
 }
 
 func (s *Service) complete(ctx context.Context, id string, expectedVersion int64, resultJSON json.RawMessage, executedSHA256 string, result toolCompletion) (store.Approval, error) {
@@ -774,6 +775,15 @@ func (s *Service) complete(ctx context.Context, id string, expectedVersion int64
 
 // Fail marks a RUNNING approval FAILED (with optional outcomeUnknown flag) and writes its audit row.
 func (s *Service) Fail(ctx context.Context, id string, expectedVersion int64, errText string, outcomeUnknown bool) (store.Approval, error) {
+	return s.fail(ctx, id, expectedVersion, errText, outcomeUnknown, nil)
+}
+
+// FailTool records execution time only when the connector was actually called.
+func (s *Service) FailTool(ctx context.Context, id string, expectedVersion int64, errText string, durationMs int64) (store.Approval, error) {
+	return s.fail(ctx, id, expectedVersion, errText, false, &durationMs)
+}
+
+func (s *Service) fail(ctx context.Context, id string, expectedVersion int64, errText string, outcomeUnknown bool, durationMs *int64) (store.Approval, error) {
 	cur, err := s.store.GetApproval(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
 		return store.Approval{}, ErrNotFound
@@ -790,7 +800,7 @@ func (s *Service) Fail(ctx context.Context, id string, expectedVersion int64, er
 			}
 			return err
 		}
-		return s.writeCompletedAuditTx(ctx, tx, cur, "error", errText, outcomeUnknown, "", nowMs, toolCompletion{})
+		return s.writeCompletedAuditTx(ctx, tx, cur, "error", errText, outcomeUnknown, "", nowMs, toolCompletion{durationMs: durationMs})
 	})
 	if err != nil {
 		return store.Approval{}, err
@@ -844,6 +854,7 @@ func (s *Service) writeCompletedAuditTx(ctx context.Context, tx *sql.Tx, row sto
 		ApprovalID:     row.ID,
 		ErrorKind:      errKind,
 		ResultBytes:    result.bytes,
+		DurationMs:     result.durationMs,
 		ErrorMessage:   errText,
 		ActionSHA256:   row.ActionSHA256,
 		ExecutedSHA256: executedSHA,

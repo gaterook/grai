@@ -269,7 +269,7 @@ export function buildConnectorCatalog(daemonBaseCards = null, daemonCards = null
       mark: baseMark || (baseIconUrl ? baseIconUrl.split('/').pop() : ''),
       iconUrl: baseIconUrl,
       presetConfig: raw.presetConfig ?? null,
-      tools: raw.tools ?? null,
+      tools: raw.toolCount ?? raw.tools ?? null,
       available: raw.available !== false,
     };
     addCard(category, baseCard);
@@ -320,6 +320,58 @@ export function filterCatalog(groups, query, category = 'ALL') {
     if (cards.length) out.push({ name: g.name, cards });
   }
   return out;
+}
+
+// Keep the catalog order consistent across packaged and live connector metadata.
+const SQL_ORDER = ['postgres', 'mysql', 'oracle', 'sqlserver', 'sqlite', 'spanner', 'duckdb', 'h2', 'msaccess'];
+
+function pickerGroups(catalog, query, kind, sort) {
+  const groups = filterCatalog(catalog, query).map(({ name, cards }) => {
+    const filtered = cards.filter(card => kind === 'all' || (card.type === 'mcp-server') === (kind === 'mcp'));
+    if (name === 'SQL databases') {
+      const rank = card => SQL_ORDER.includes(card.type) ? SQL_ORDER.indexOf(card.type) : SQL_ORDER.length;
+      filtered.sort((a, b) => rank(a) - rank(b));
+    }
+    return { name: kind === 'mcp' ? 'MCP servers' : name, cards: filtered };
+  }).filter(group => group.cards.length);
+  if (!groups.length || (sort !== 'az' && sort !== 'za')) return groups;
+  const sorted = groups.flatMap(group => group.cards);
+  sorted.sort((a, b) => a.name.localeCompare(b.name, 'en') * (sort === 'za' ? -1 : 1));
+  return [{ name: sort === 'az' ? 'Name A–Z' : 'Name Z–A', cards: sorted }];
+}
+
+// Import just the remote address. Never interpret shell commands or copy headers or
+// environment variables into non-secret fields. Testing always requires its own click.
+export function parsePickerPaste(raw, kind = 'all') {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!text || text.length > 8192) return { matched: false };
+  const mcp = kind === 'mcp';
+  if (kind !== 'connectors') {
+    let address;
+    if (text.startsWith('{')) {
+      try {
+        const config = JSON.parse(text);
+        const servers = isRecord(config.mcpServers) ? Object.values(config.mcpServers) : [config];
+        if (servers.length !== 1 || !isRecord(servers[0]) || servers[0].command) return { matched: false };
+        address = servers[0].url;
+      } catch { return { matched: false }; }
+    } else {
+      const command = text.match(/^claude\s+mcp\s+add\s+--transport\s+http\s+[\w.-]+\s+(https?:\/\/\S+)$/i);
+      address = command?.[1];
+      if (!address && (mcp || /^https?:\/\/[^?#\s]+\/mcp\/?(?:[?#]|$)/i.test(text))) address = text;
+    }
+    if (typeof address === 'string' && /^https?:\/\//i.test(address)) {
+      let url;
+      try { url = new URL(address); } catch { return { matched: false }; }
+      if (url.username || url.password || url.search || url.hash || /\s/.test(address)) return { matched: false };
+      return {
+        matched: true, type: 'mcp-server', label: 'MCP server',
+        configPatch: { '/connection/transport': 'streamable-http', '/connection/url': address },
+        summary: `${url.host} · Only the server URL is copied. Enter credentials separately.`,
+      };
+    }
+  }
+  return mcp ? { matched: false } : parseConnectionString(text);
 }
 
 // ── Built-in Fallback JSON Schemas (used before/without daemon schema fetch) ──
@@ -682,7 +734,11 @@ export function mountConnectionForm(win, options = {}) {
 
   let catalog = buildConnectorCatalog();
   let iconDataUris = {};
-  let selectedCategory = 'ALL';
+  let step = 1;
+  let choice = null;
+  let kind = 'all';
+  let testPassed = false;
+  let testAttempted = false;
   let searchQuery = '';
   let selectedCard = null;
   let currentSpec = null;
@@ -1236,27 +1292,6 @@ export function mountConnectionForm(win, options = {}) {
     transport.reportSize?.(byId('connection-form'));
   };
 
-  const totalCardCount = () => catalog.reduce((acc, g) => acc + g.cards.length, 0);
-
-  const renderCategoryChips = () => {
-    const container = byId('category-chips');
-    const items = ['ALL', ...catalog.map(g => g.name)];
-    const buttons = items.map(cat => {
-      const btn = doc.createElement('button');
-      btn.type = 'button';
-      btn.className = 'grai-chip';
-      btn.setAttribute('aria-pressed', String(cat === selectedCategory));
-      btn.textContent = cat === 'ALL' ? `All (${totalCardCount()})` : cat;
-      btn.addEventListener('click', () => {
-        selectedCategory = cat;
-        renderPicker();
-      });
-      return btn;
-    });
-    if (typeof container.replaceChildren === 'function') container.replaceChildren(...buttons);
-    else { container.textContent = ''; for (const b of buttons) container.appendChild(b); }
-  };
-
   const cardIconSrc = card => {
     const fileKey = card?.mark || (typeof card?.iconUrl === 'string' ? card.iconUrl.split('/').pop() : '');
     const dataUri = (fileKey && iconDataUris[fileKey]) || card?.iconDataUri || null;
@@ -1264,66 +1299,69 @@ export function mountConnectionForm(win, options = {}) {
     return pickIconSrc(transport.mode, url, dataUri);
   };
 
+  const setChoice = card => {
+    choice = card;
+    const logo = card && createLogoBadge(doc, cardIconSrc(card), 'grai-logo-badge--sm');
+    byId('chosen-logo').replaceChildren(...(logo ? [logo] : []));
+    byId('chosen-logo').hidden = !logo;
+    byId('chosen-name').textContent = card?.name || 'None';
+    byId('chosen-connector').hidden = !card;
+    byId('continue-button').disabled = !card;
+  };
+
+  const renderOption = card => {
+    const tile = doc.createElement('label');
+    tile.className = 'gw-choice-card gw-connector-card__option';
+    tile.setAttribute('data-connector-type', card.type);
+    if (card.variant) tile.setAttribute('data-connector-variant', card.variant);
+    const radio = doc.createElement('input');
+    radio.className = 'gw-choice-card__input';
+    radio.type = 'radio';
+    radio.name = 'connector-type';
+    radio.value = card.variant ? `${card.type}:${card.variant}` : card.type;
+    radio.checked = card === choice;
+    radio.addEventListener('change', () => { if (radio.checked) setChoice(card); });
+    tile.appendChild(radio);
+    const logo = createLogoBadge(doc, cardIconSrc(card), 'gw-choice-card__mark');
+    if (logo) tile.appendChild(logo);
+    const addText = (kind, text) => {
+      const el = doc.createElement('span');
+      el.className = `gw-choice-card__${kind}`;
+      el.textContent = text;
+      tile.appendChild(el);
+    };
+    addText('title', card.name);
+    if (card.description) addText('description', card.description);
+    const source = card.compatibleWith ? `Via ${card.compatibleWith}`
+      : card.type === 'mcp-server' ? 'MCP server' : 'Built-in';
+    const count = Array.isArray(card.tools) ? card.tools.length : card.tools;
+    addText('meta', count > 0 ? `${source} · ${count} ${count === 1 ? 'tool' : 'tools'}` : source);
+    return tile;
+  };
+
   const renderPicker = () => {
-    byId('catalog-count-badge').textContent = `${totalCardCount()} cards`;
-    renderCategoryChips();
-    const filtered = filterCatalog(catalog, searchQuery, selectedCategory);
-    const matchTotal = filtered.reduce((acc, g) => acc + g.cards.length, 0);
-    byId('picker-match-count').textContent = `${matchTotal} shown`;
-    byId('picker-empty').hidden = matchTotal > 0 || Boolean(detectedPaste);
-
-    const groupsEl = byId('connector-groups');
-    const sections = filtered.map(group => {
+    const filtered = detectedPaste ? [] : pickerGroups(catalog, searchQuery, kind, byId('connector-sort').value);
+    const cards = filtered.flatMap(group => group.cards);
+    const previous = cards.find(card => card.type === choice?.type && card.variant === choice.variant);
+    if (step === 1) {
+      setChoice(previous || cards[0] || null);
+      byId('form-footer').hidden = Boolean(detectedPaste);
+    }
+    byId('picker-match-count').textContent = `${cards.length} shown`;
+    byId('picker-empty').hidden = cards.length > 0 || Boolean(detectedPaste);
+    byId('connector-groups').replaceChildren(...filtered.map(group => {
       const section = doc.createElement('div');
-      section.className = 'gw-stack gw-stack--sm';
+      section.className = 'gw-connector-card__group';
       const title = doc.createElement('h3');
-      title.className = 'grai-section-title';
-      title.textContent = `${group.name} (${group.cards.length})`;
-      section.appendChild(title);
-
+      title.className = 'gw-connector-card__group-title gw-text-overline';
+      title.textContent = group.name;
       const grid = doc.createElement('div');
-      grid.className = 'grai-picker-grid';
-      for (const card of group.cards) {
-        const tile = doc.createElement('button');
-        tile.type = 'button';
-        tile.className = 'grai-connector-tile';
-        tile.setAttribute('data-connector-type', card.type);
-        if (card.variant) tile.setAttribute('data-connector-variant', card.variant);
-        tile.setAttribute('aria-selected', String(Boolean(selectedCard && selectedCard.type === card.type && selectedCard.variant === card.variant)));
-
-        const headerRow = doc.createElement('div');
-        headerRow.className = 'grai-connector-tile__header';
-        const logo = createLogoBadge(doc, cardIconSrc(card), 'grai-logo-badge--md');
-        if (logo) headerRow.appendChild(logo);
-        const nameEl = doc.createElement('span');
-        nameEl.className = 'grai-connector-tile__name';
-        nameEl.textContent = card.name;
-        headerRow.appendChild(nameEl);
-        tile.appendChild(headerRow);
-
-        if (card.description) {
-          const descEl = doc.createElement('span');
-          descEl.className = 'grai-connector-tile__desc';
-          descEl.textContent = card.description;
-          tile.appendChild(descEl);
-        }
-
-        const meta = doc.createElement('div');
-        meta.className = 'grai-connector-tile__meta';
-        const typeBadge = doc.createElement('span');
-        typeBadge.className = 'gw-badge gw-badge--neutral gw-badge--sm';
-        typeBadge.textContent = card.compatibleWith ? `${card.compatibleWith} protocol` : card.type;
-        meta.appendChild(typeBadge);
-        tile.appendChild(meta);
-
-        tile.addEventListener('click', () => void selectConnector(card));
-        grid.appendChild(tile);
-      }
+      grid.className = 'gw-grid gw-grid--auto';
+      grid.replaceChildren(...group.cards.map(renderOption));
+      section.appendChild(title);
       section.appendChild(grid);
       return section;
-    });
-    if (typeof groupsEl.replaceChildren === 'function') groupsEl.replaceChildren(...sections);
-    else { groupsEl.textContent = ''; for (const s of sections) groupsEl.appendChild(s); }
+    }));
   };
 
   const renderSecretField = field => {
@@ -1948,6 +1986,51 @@ export function mountConnectionForm(win, options = {}) {
   };
   const retryPackage = () => void watchPackage(selection, true);
 
+  const showStep = next => {
+    step = next;
+    const panels = ['picker-step', 'config-step', 'test-step', 'endpoint-step'];
+    panels.forEach((panel, index) => {
+      const n = index + 1;
+      byId(panel).hidden = n !== step;
+      const item = byId(`wizard-step-${n}`);
+      item.setAttribute('data-state', n === step ? 'current' : n < step ? 'complete' : 'upcoming');
+      if (n === step) item.setAttribute('aria-current', 'step');
+      else item.removeAttribute('aria-current');
+      byId(`wizard-marker-${n}`).textContent = n < step ? '✓' : String(n);
+    });
+    byId('back-button').hidden = step === 1 || step === 5;
+    byId('continue-button').hidden = step >= 4 || (step === 3 && !testPassed);
+    byId('skip-test-button').hidden = step !== 3 || testPassed;
+    byId('skip-test-button').textContent = testAttempted ? 'Continue anyway' : 'Skip test';
+    byId('save-connection-button').hidden = step !== 4;
+    const test = byId('test-connection-button');
+    test.hidden = step !== 3;
+    test.textContent = testPassed ? 'Test again' : 'Test connection';
+    test.className = testPassed ? 'gw-btn' : 'gw-btn gw-btn--primary';
+    byId('test-result-box').hidden = step !== 3 || !testAttempted;
+    if (step === 2 || step === 3) {
+      byId(step === 2 ? 'config-heading' : 'test-step').appendChild(byId('package-panel'));
+    }
+    if (step === 3) {
+      byId('test-description').textContent = `Check whether GRAI can connect to ${byId('conn-name').value} before saving. The test uses the settings you just entered.`;
+    }
+    if (step === 4) {
+      byId('review-description').textContent = `${byId('conn-name').value} · ${selectedCard.name} · ${byId('conn-env').value.toUpperCase()}`;
+      byId('review-status').textContent = testPassed ? 'Test passed' : testAttempted ? 'Test failed' : 'Not tested';
+      byId('review-status').className = testPassed ? 'gw-badge gw-badge--success' : 'gw-badge gw-badge--warning';
+    }
+    if (step === 5) {
+      byId('view-connections').hidden = transport.mode !== 'loopback';
+      byId('cancel-connection').hidden = true;
+      byId('form-footer').hidden = transport.mode !== 'loopback';
+    }
+    setBusy(busy);
+    const heading = ['picker-heading', 'selected-connector-title', 'test-heading', 'endpoint-heading'][step - 1];
+    if (heading) byId(heading).focus?.({ preventScroll: true });
+    win.scrollTo?.(0, 0);
+    transport.reportSize?.(byId('connection-form'));
+  };
+
   const selectConnector = async (card, parsedPasteToApply = null, explicit = true) => {
     clearSelection();
     const id = selection;
@@ -1966,9 +2049,11 @@ export function mountConnectionForm(win, options = {}) {
     if (qpSt) { qpSt.textContent = ''; qpSt.hidden = true; }
     syncQuickPastePlaceholder();
 
-    byId('picker-step').hidden = true;
-    byId('config-step').hidden = false;
+    testPassed = testAttempted = false;
     byId('form-footer').hidden = false;
+    setChoice(card);
+    byId('selected-connector-title').textContent = card.name;
+    showStep(2);
     const selLogoSlot = byId('selected-connector-logo');
     if (selLogoSlot) {
       const logo = createLogoBadge(doc, cardIconSrc(card), 'grai-logo-badge--lg');
@@ -1976,7 +2061,6 @@ export function mountConnectionForm(win, options = {}) {
       else { selLogoSlot.textContent = ''; if (logo) selLogoSlot.appendChild(logo); }
       selLogoSlot.hidden = !logo;
     }
-    byId('selected-connector-title').textContent = card.name;
     const baseBadge = byId('selected-connector-base');
     baseBadge.hidden = !card.compatibleWith;
     if (card.compatibleWith) baseBadge.textContent = `Uses ${card.compatibleWith} connector`;
@@ -2030,6 +2114,11 @@ export function mountConnectionForm(win, options = {}) {
 
   const setBusy = nextBusy => {
     busy = nextBusy;
+    byId('continue-button').disabled = busy || (step === 1 ? !choice : !currentSpec);
+    byId('skip-test-button').disabled = busy;
+    byId('back-button').disabled = busy;
+    byId('change-connector-button').disabled = busy;
+    byId('trust-host-key-button').disabled = busy;
     byId('test-connection-button').disabled = busy || !currentSpec || packagePending;
     byId('save-connection-button').disabled = busy || !currentSpec;
     byId('test-connection-button').setAttribute('aria-busy', String(busy));
@@ -2053,6 +2142,9 @@ export function mountConnectionForm(win, options = {}) {
     }
 
     const ok = outcome?.ok === true;
+    testPassed = ok;
+    testAttempted = true;
+    showStep(3);
     const needsConfirm = !ok && isRecord(outcome?.needsConfirmation);
     // Inside an AI app GRAI leaves out what only the person may confirm, and does not test
     // a connection that uses this computer: the person finishes those in GRAI's page.
@@ -2184,6 +2276,7 @@ export function mountConnectionForm(win, options = {}) {
       env,
     });
     if (nameErr || !valRes.valid) {
+      if (step !== 2) showStep(2);
       applyValidationFeedback(valRes, nameErr);
       return;
     }
@@ -2191,6 +2284,11 @@ export function mountConnectionForm(win, options = {}) {
     setNameError(null);
     syncInlineErrorsDom();
 
+    if (action === 'configure') {
+      testPassed = testAttempted = false;
+      showStep(3);
+      return;
+    }
     setBusy(true);
     try {
       await ensureTicket();
@@ -2247,6 +2345,8 @@ export function mountConnectionForm(win, options = {}) {
         updateSecurityBadge();
         clearDirectSecretsFromDom();
         takenNames.add(name.toLowerCase());
+        clearSelection();
+        showStep(5);
         const crHandle = isRecord(saved) && typeof saved.changeRequestHandle === 'string' ? saved.changeRequestHandle : null;
         if (crHandle && transport.mode !== 'loopback') {
           // Saving from an AI host waits for the person's approval in GRAI: open it there.
@@ -2267,7 +2367,9 @@ export function mountConnectionForm(win, options = {}) {
         }
       }
     } catch (failure) {
-      showError(failure?.message || 'Could not complete connection request.');
+      const message = failure?.message || 'Could not complete connection request.';
+      if (action === 'test' && step === 3) renderTestResult({ ok: false, message });
+      else showError(message);
     } finally {
       setBusy(false);
     }
@@ -2343,6 +2445,13 @@ export function mountConnectionForm(win, options = {}) {
     displayModes: ['inline', 'fullscreen'],
     onReady({ mode, bootstrap }) {
       updateSecurityBadge();
+      if (mode === 'loopback') {
+        for (const id of ['form-connections', 'cancel-connection', 'view-connections']) {
+          byId(id).setAttribute('href', '/console#connections');
+        }
+      }
+      byId('form-breadcrumb').hidden = mode !== 'loopback';
+      byId('cancel-connection').hidden = mode !== 'loopback';
       transport.observeSize(byId('connection-form'));
       if (mode === 'loopback' && bootstrap?.initialData === undefined) {
         void loadFromApi(bootstrap?.preselectType);
@@ -2358,8 +2467,7 @@ export function mountConnectionForm(win, options = {}) {
     },
   });
 
-  const updatePasteDetectCard = raw => {
-    const parsed = parseConnectionString(raw);
+  const updatePasteDetectCard = parsed => {
     const card = byId('paste-detect-card');
     if (parsed.matched && card) {
       detectedPaste = parsed;
@@ -2376,20 +2484,46 @@ export function mountConnectionForm(win, options = {}) {
     }
   };
 
-  const onSearch = () => {
-    searchQuery = byId('connector-search').value;
-    updatePasteDetectCard(searchQuery);
+  const updateSearch = parsed => {
+    const search = byId('connector-search');
+    updatePasteDetectCard(parsed);
+    // Keep the raw credentials out of the visible search field and catalog filters.
+    if (detectedPaste) search.value = '';
+    searchQuery = search.value;
     renderPicker();
   };
 
+  const onSearch = ev => {
+    // Wait for Enter when typing a URL, so the first valid hostname doesn't clear the field.
+    const query = byId('connector-search').value;
+    updateSearch(ev?.inputType === 'insertText' && ev.data?.length === 1
+      ? { matched: false } : parsePickerPaste(query, kind));
+  };
   const onSearchPaste = ev => {
-    const pasted = ev?.clipboardData?.getData?.('text') || '';
-    if (pasted) {
-      const parsed = parseConnectionString(pasted);
-      if (parsed.matched) {
-        updatePasteDetectCard(pasted);
-      }
+    const parsed = parsePickerPaste(ev.clipboardData?.getData?.('text'), kind);
+    if (!parsed.matched) return;
+    ev.preventDefault?.();
+    updateSearch(parsed);
+  };
+
+  const onFilter = ev => {
+    kind = ev.target.value;
+    onSearch();
+  };
+  const onClearSearch = () => {
+    byId('connector-search').value = '';
+    onSearch();
+    byId('connector-search').focus();
+  };
+  const onShortcut = ev => {
+    if (step === 1 && ev.key === 'Enter' && ev.target === byId('connector-search')) {
+      onSearch();
+      return;
     }
+    if (step !== 1 || ev.key !== '/' || ev.altKey || ev.ctrlKey || ev.metaKey || ev.target?.isContentEditable) return;
+    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(ev.target?.tagName)) return;
+    ev.preventDefault();
+    byId('connector-search').focus();
   };
 
   const onUseDetectedPaste = () => {
@@ -2456,14 +2590,32 @@ export function mountConnectionForm(win, options = {}) {
     setNameError(validateConnectionName(byId('conn-name').value));
   };
 
+  const onContinue = () => {
+    if (busy) return;
+    if (step === 1 && choice) void selectConnector(choice);
+    else if (step === 2) void submit('configure');
+    else if (step === 3 && testPassed) showStep(4);
+  };
+
+  const onSkipTest = () => {
+    if (step !== 3 || busy) return;
+    showError('');
+    showStep(4);
+  };
+
   const onBack = () => {
-    clearSelection();
-    selectedCard = null;
-    byId('picker-step').hidden = false;
-    byId('config-step').hidden = true;
-    byId('form-footer').hidden = true;
+    if (busy || step === 5) return;
     showError('');
     showSuccess('');
+    if (step > 2) {
+      showStep(step - 1);
+      return;
+    }
+    clearSelection();
+    clearDirectSecretsFromDom();
+    selectedCard = null;
+    currentSpec = null;
+    showStep(1);
     renderPicker();
   };
 
@@ -2481,8 +2633,12 @@ export function mountConnectionForm(win, options = {}) {
     suggestionCtrl?.schedule('both');
   };
 
-  const onTest = () => void submit('test');
-  const onSave = () => void submit('save');
+  const onTest = () => {
+    if (step === 3) void submit('test');
+  };
+  const onSave = () => {
+    if (step === 4) void submit('save');
+  };
   const onTrustHostKey = () => {
     if (!pendingConfirmation) return;
     if (!isRecord(pendingConfirmation.configPatch)) {
@@ -2501,6 +2657,19 @@ export function mountConnectionForm(win, options = {}) {
     else void submit('test');
   };
 
+  const narrow = win.matchMedia?.('(max-width: 959px)');
+  const adapt = () => byId('add-steps').classList?.toggle('gw-stepper--inline', narrow.matches);
+  if (narrow) {
+    adapt();
+    narrow.addEventListener?.('change', adapt);
+  }
+  doc.addEventListener('keydown', onShortcut);
+  for (const id of ['show-all', 'show-connectors', 'show-mcp']) byId(id).addEventListener('change', onFilter);
+  byId('connector-sort').addEventListener('change', renderPicker);
+  byId('clear-connector-search').addEventListener('click', onClearSearch);
+  byId('discard-paste').addEventListener('click', onClearSearch);
+  byId('continue-button').addEventListener('click', onContinue);
+  byId('skip-test-button').addEventListener('click', onSkipTest);
   byId('connector-search').addEventListener('input', onSearch);
   byId('connector-search').addEventListener('paste', onSearchPaste);
   byId('paste-detect-use-btn')?.addEventListener('click', onUseDetectedPaste);
@@ -2524,6 +2693,14 @@ export function mountConnectionForm(win, options = {}) {
     destroyed = true;
     clearSelection();
     transport.destroy();
+    narrow?.removeEventListener?.('change', adapt);
+    doc.removeEventListener('keydown', onShortcut);
+    for (const id of ['show-all', 'show-connectors', 'show-mcp']) byId(id).removeEventListener('change', onFilter);
+    byId('connector-sort').removeEventListener('change', renderPicker);
+    byId('clear-connector-search').removeEventListener('click', onClearSearch);
+    byId('discard-paste').removeEventListener('click', onClearSearch);
+    byId('continue-button').removeEventListener('click', onContinue);
+    byId('skip-test-button').removeEventListener('click', onSkipTest);
     byId('connector-search').removeEventListener('input', onSearch);
     byId('connector-search').removeEventListener('paste', onSearchPaste);
     byId('paste-detect-use-btn')?.removeEventListener('click', onUseDetectedPaste);

@@ -1538,8 +1538,10 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 			return nil
 		}
 	}
+	started := time.Now()
 	res, _, execErr := e.executeConnectorTool(ctx, conn, connCfg, mod, ap.ClientID, ap.ID, ap.ToolName, args, true, ap.ID, ap.PreparedStateJSON, *verified.Decision, recheck)
 	res, execErr = e.withholdPrepared(res, execErr, preparedValues(preview))
+	durationMs := time.Since(started).Milliseconds()
 	if execErr != nil {
 		e.recordToolCallDetail(ctx, toolCallDetailInput{
 			CallID:         ap.ID,
@@ -1553,9 +1555,9 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 			ApprovalID:     ap.ID,
 			MaskMode:       verified.Decision.Mask,
 		})
-		failed := e.failApproval(ctx, ap, execErr.Error())
+		failed, err := e.approvals.FailTool(ctx, ap.ID, ap.Version, e.maskedErrorText(execErr.Error()), durationMs)
 		e.notifyApproval(ap.ID, ap.Handle)
-		return failed, nil
+		return failed, err
 	}
 
 	e.recordToolCallDetail(ctx, toolCallDetailInput{
@@ -1572,7 +1574,7 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 		MaskMode:       verified.Decision.Mask,
 	})
 
-	completed, err := e.approvals.CompleteTool(ctx, ap.ID, ap.Version, res, ap.ActionSHA256)
+	completed, err := e.approvals.CompleteTool(ctx, ap.ID, ap.Version, res, ap.ActionSHA256, durationMs)
 	e.notifyApproval(ap.ID, ap.Handle)
 	if err != nil {
 		return ap, err

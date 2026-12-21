@@ -19,7 +19,7 @@ var AssetsFS embed.FS
 
 // ScreensFS holds the single-file GRAI screen templates, shared dual-transport helper, and layout CSS.
 //
-//go:embed screens/grai-screens.css screens/transport.js screens/form-helpers.js screens/approval-card.html screens/approval-card.js screens/connection-form.html screens/connection-form.js screens/connection-edit.html screens/connection-edit.js screens/console.html screens/console.js screens/overview.js screens/insights.js screens/subnav.html
+//go:embed screens/grai-screens.css screens/transport.js screens/form-helpers.js screens/approval-card.html screens/approval-card.js screens/connection-form.html screens/connection-form.js screens/connection-edit.html screens/connection-edit.js screens/console.html screens/console.js screens/overview.js screens/insights.js screens/activity-data.js screens/activity.js screens/subnav.html
 var ScreensFS embed.FS
 
 var (
@@ -27,7 +27,8 @@ var (
 	reCharset        = regexp.MustCompile(`@charset\s+"[^"]+";`)
 	reTransportImp   = regexp.MustCompile(`(?ms)^import\s+\{[^}]*\}\s+from\s+['"]\.\/transport\.js['"];?\s*\n?`)
 	reFormHelpersImp = regexp.MustCompile(`(?ms)^import\s+\{[^}]*\}\s+from\s+['"]\.\/form-helpers\.js['"];?\s*\n?`)
-	reConsoleImp     = regexp.MustCompile(`(?ms)^import\s+\{[^}]*\}\s+from\s+['"]\./(overview|insights)\.js['"];?\s*\n?`)
+	reConsoleImp     = regexp.MustCompile(`(?ms)^import\s+\{[^}]*\}\s+from\s+['"]\./(overview|insights|activity|activity-data)\.js['"];?\s*\n?`)
+	reNavTab         = regexp.MustCompile(`<button class="gw-tabs__tab" id="tab-([a-z]+)" [^>]+>(.*?)</button>`)
 	reExportPrefix   = regexp.MustCompile(`(?m)^export\s+`)
 	reCloseStyleTag  = regexp.MustCompile(`(?i)</style`)
 	reCloseScriptTag = regexp.MustCompile(`(?i)</script`)
@@ -170,12 +171,13 @@ func assembleAssets(name string, browser bool) (templateHTML string, css string,
 	}
 	if name == "console" {
 		screenInline = reConsoleImp.ReplaceAllString(screenInline, "")
-		for _, file := range []string{"screens/overview.js", "screens/insights.js"} {
+		for _, file := range []string{"screens/overview.js", "screens/insights.js", "screens/activity-data.js", "screens/activity.js"} {
 			module, err := ScreensFS.ReadFile(file)
 			if err != nil {
 				return "", "", "", "", "", fmt.Errorf("ui: read %s: %w", file, err)
 			}
 			inline := reTransportImp.ReplaceAllString(string(module), "")
+			inline = reConsoleImp.ReplaceAllString(inline, "")
 			parts = append(parts, strings.TrimSpace(reExportPrefix.ReplaceAllString(inline, "")))
 		}
 	}
@@ -187,7 +189,30 @@ func assembleAssets(name string, browser bool) (templateHTML string, css string,
 
 	hashStyle = sha256CSP(css)
 	hashScript = sha256CSP(script)
-	return string(htmlBytes), css, script, hashScript, hashStyle, nil
+	templateHTML = string(htmlBytes)
+	if browser || name == "console" {
+		nav, err := ScreensFS.ReadFile("screens/subnav.html")
+		if err != nil {
+			return "", "", "", "", "", fmt.Errorf("ui: read navigation: %w", err)
+		}
+		if name == "console" {
+			templateHTML = strings.Replace(templateHTML, "{{NAVIGATION}}", strings.TrimSpace(string(nav)), 1)
+		} else {
+			// Standalone pages link to the very same tabs, with full keyboard
+			// navigation for links instead of the console's roving tab index.
+			current := "connections"
+			if name == "approval-card" {
+				current = "approvals"
+			}
+			header := reNavTab.ReplaceAllString(string(nav), `<a class="gw-tabs__tab" href="/console#$1">$2</a>`)
+			header = strings.Replace(header, `id="console-tabs" role="tablist"`, `id="page-links"`, 1)
+			header = strings.ReplaceAll(header, "-toggle-button", "-toggle-nav")
+			link := `href="/console#` + current + `"`
+			header = strings.Replace(header, link, link+` aria-current="page"`, 1)
+			templateHTML = strings.Replace(templateHTML, "<body>", "<body>\n"+header, 1)
+		}
+	}
+	return templateHTML, css, script, hashScript, hashStyle, nil
 }
 
 // RenderMcpApp renders a static, self-contained single-file MCP Apps widget HTML
@@ -276,19 +301,6 @@ func RenderLoopbackPage(name string, page LoopbackPage) (html string, err error)
 	)
 	bootstrapTag := `<script id="grai-bootstrap" type="application/json">` + escapeJSONForScriptTag(trimmed) + `</script>`
 
-	if name != "console" {
-		nav, err := ScreensFS.ReadFile("screens/subnav.html")
-		if err != nil {
-			return "", err
-		}
-		current := "connections"
-		if name == "approval-card" {
-			current = "approvals"
-		}
-		link := `href="/console#` + current + `"`
-		header := strings.Replace(string(nav), link, link+` aria-current="page"`, 1)
-		tpl = strings.Replace(tpl, "<body>", "<body>\n"+header, 1)
-	}
 	out := strings.Replace(tpl, "{{CSP}}", csp, 1)
 	out = strings.Replace(out, "{{KIT_CSS}}", css, 1)
 	out = strings.Replace(out, "{{BOOTSTRAP_TAG}}", bootstrapTag, 1)

@@ -12,6 +12,141 @@ html, body {
   margin-inline: auto;
 }
 
+/* GRAI Activity uses the kit's compact log explorer and interactive tables. */
+#panel-activity {
+  gap: var(--gw-space-5);
+}
+#panel-activity .gw-page-header__actions {
+  flex-wrap: wrap;
+}
+#panel-activity .gw-page-header__row {
+  flex-wrap: wrap;
+}
+#panel-activity .gw-page-header__heading {
+  flex: 1 1 24rem;
+}
+#panel-activity .gw-tabs__list {
+  max-inline-size: 100%;
+}
+#panel-activity .gw-tabs--contained {
+  align-self: start;
+}
+.grai-picker {
+  position: relative;
+  display: inline-flex;
+}
+.grai-picker > .gw-icon {
+  position: absolute;
+  pointer-events: none;
+  inset-inline-start: var(--gw-space-3);
+  inset-block-start: 50%;
+  transform: translateY(-50%);
+  z-index: 1;
+}
+.grai-picker .gw-select {
+  padding-inline-start: calc(var(--gw-space-8) + var(--gw-space-1));
+  font-weight: var(--gw-font-weight-medium);
+}
+#ac-export {
+  width: calc(var(--gw-space-16) + var(--gw-space-12));
+}
+#ac-live[aria-pressed=true], #panel-activity [aria-expanded=true].gw-btn {
+  background: var(--gw-color-brand-subtle);
+  color: var(--gw-color-brand-fg);
+}
+#ac-privacy > .gw-icon {
+  color: var(--gw-color-info-fg);
+  flex-shrink: 0;
+}
+#ac-privacy .gw-alert__body {
+  flex: 1;
+}
+#ac-privacy strong {
+  color: var(--gw-color-text-primary);
+  margin-inline-end: var(--gw-space-1);
+}
+#ac-mask {
+  white-space: nowrap;
+  cursor: pointer;
+}
+#ac-total {
+  margin-inline-start: auto;
+}
+.grai-log-search {
+  flex: 1 1 24rem;
+  min-width: 0;
+}
+#ac-name {
+  max-inline-size: 16rem;
+}
+#ac-facets .gw-select {
+  max-inline-size: min(100%, 14rem);
+  width: auto;
+}
+#ac-summary, #ac-view-list, .grai-log-value {
+  overflow-wrap: anywhere;
+}
+#activity-table-wrap {
+  border-radius: inherit;
+}
+#activity-table-wrap table {
+  min-inline-size: 50rem;
+}
+#activity-table-wrap .gw-icon {
+  width: var(--gw-space-3);
+  height: var(--gw-space-3);
+}
+.grai-log-value {
+  display: block;
+  max-inline-size: clamp(12rem, 21vw, 28rem);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+td.grai-log-value {
+  display: table-cell;
+}
+.grai-log-app {
+  display: flex;
+  gap: var(--gw-space-1);
+  align-items: center;
+}
+.grai-log-time {
+  color: var(--gw-color-text-primary);
+  font-weight: var(--gw-font-weight-medium);
+  white-space: nowrap;
+}
+.grai-activity-row .gw-env {
+  margin-inline-start: var(--gw-space-1);
+}
+#insights {
+  scroll-margin-top: calc(var(--gw-space-16) * 2);
+}
+@media (max-width: 720px) {
+  #panel-activity .gw-page-header__actions {
+    justify-content: flex-start;
+    gap: var(--gw-space-2);
+  }
+  .grai-log-search {
+    flex-basis: calc(100% - var(--gw-space-12));
+  }
+  #ac-privacy {
+    flex-wrap: wrap;
+  }
+  #ac-privacy .gw-alert__body {
+    flex-basis: calc(100% - var(--gw-space-8));
+  }
+  #ac-plot .gw-chart__axis > :nth-child(even) {
+    display: none;
+  }
+  #panel-activity .gw-tabs__tab {
+    padding-inline: var(--gw-space-2);
+  }
+  #panel-activity > .gw-tabs__list .gw-icon {
+    display: none;
+  }
+}
+
 /* Header navigation stays above the map. At small widths its tabs scroll on a second row. */
 .grai-top {
   position: sticky;
@@ -49,8 +184,20 @@ html, body {
 
 .grai-top a[aria-current] {
   font-weight: var(--gw-font-weight-semibold);
+  color: var(--gw-color-text-primary);
+}
+
+.grai-top a[aria-current]::after {
+  border-bottom: var(--gw-border-width-strong) solid var(--gw-color-brand-fg);
+}
+
+.grai-top a[aria-current] > .gw-tabs__count {
   color: var(--gw-color-brand-fg);
-  box-shadow: inset 0 calc(-1 * var(--gw-border-width-strong)) var(--gw-color-brand-fg);
+  background: var(--gw-color-brand-subtle);
+}
+
+.grai-top ~ main :is(#theme-toggle-button, #contrast-toggle-button) {
+  display: none;
 }
 
 .grai-local-label {
@@ -68,8 +215,8 @@ html, body {
   margin-inline-end: var(--gw-space-2);
 }
 
-#theme-toggle-button[aria-pressed=false] svg:last-child,
-#theme-toggle-button[aria-pressed=true] svg:first-child {
+:is(#theme-toggle-button, #theme-toggle-nav)[aria-pressed=false] svg:last-child,
+:is(#theme-toggle-button, #theme-toggle-nav)[aria-pressed=true] svg:first-child {
   display: none;
 }
 
@@ -102,14 +249,14 @@ html, body {
   cursor: default;
 }
 
-#map-services button.gw-card > svg {
-  margin-inline-start: auto;
-  color: var(--gw-color-text-muted);
+#service-start {
+  justify-content: center;
+  min-block-size: calc(4 * var(--gw-space-12));
+  border-style: dashed;
 }
 
-#map-services button.gw-card:hover {
-  border-color: var(--gw-color-brand-fg);
-  box-shadow: var(--gw-shadow-sm);
+.grai-col-access .grai-row {
+  flex-wrap: nowrap;
 }
 
 #endpoint-controls {
@@ -140,12 +287,12 @@ html, body {
 }
 
 @media (max-width: 1199px) {
-  #grai-console .grai-top__row {
+  .grai-top__row {
     flex-wrap: wrap;
     gap: 0;
     padding-block-start: var(--gw-space-2);
   }
-  #grai-console .grai-top nav {
+  .grai-top nav {
     order: 1;
     flex-basis: 100%;
   }
@@ -1311,4 +1458,66 @@ html, body {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-size: 0.875rem;
+}
+
+/* Add connection. Keep the library controls inside the page's sticky header and footer. */
+.grai-top + .grai-connection-form .gw-connector-card__search--sticky {
+  top: calc(var(--gw-space-12) + var(--gw-space-2) + var(--gw-border-width-default));
+}
+
+.grai-connection-form .grai-sort {
+  position: relative;
+}
+
+.grai-connection-form .grai-sort > select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.grai-connection-form .grai-sort:focus-within {
+  outline: var(--gw-focus-width) solid var(--gw-color-border-focus);
+  outline-offset: var(--gw-focus-offset);
+}
+
+.grai-connection-form .gw-connector-card__option {
+  scroll-margin-block: calc(3 * var(--gw-space-16)) var(--gw-space-16);
+}
+
+.grai-connection-form .gw-connector-card__chosen strong {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 720px) {
+  .grai-connection-form .gw-connector-card__search--sticky {
+    position: static;
+  }
+  .grai-connection-form .gw-toolbar__start {
+    flex-basis: 100%;
+  }
+  .grai-connection-form .gw-toolbar__end {
+    flex-wrap: wrap;
+  }
+  .grai-connection-form .gw-segmented__label {
+    padding-inline: var(--gw-space-2);
+  }
+  .grai-connection-form .gw-form__actions:has(#back-button:not([hidden])) .gw-connector-card__chosen {
+    flex-basis: 100%;
+  }
+}
+
+@media (max-width: 400px) {
+  .grai-connection-form .gw-segmented__label > .gw-icon {
+    display: none;
+  }
+}
+
+.grai-connection-form .gw-choice-card__mark {
+  inline-size: var(--gw-size-control-md);
+  block-size: var(--gw-size-control-md);
+  padding: var(--gw-space-1);
+  border-radius: var(--gw-radius-sm);
 }

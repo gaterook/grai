@@ -9,34 +9,7 @@
 </head>
 <body>
   <div id="grai-console">
-    <!-- Local Lucide icons. See assets/lucide-LICENSE. -->
-    <header class="grai-top">
-      <div class="grai-top__row">
-        <span class="gw-logo" aria-label="GRAI">
-          <svg class="gw-logo__mark" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
-            <rect width="64" height="64" rx="16" fill="#6C56EE"></rect>
-            <path fill="#FFFFFF" d="M13.5 12H18.5Q20 12 20 13.5V20H28V13.5Q28 12 29.5 12H34.5Q36 12 36 13.5V20H44V13.5Q44 12 45.5 12H50.5Q52 12 52 13.5V26Q52 28 50 28H48L44 44H50Q52 44 52 46V50.5Q52 52 50.5 52H40V38A8 8 0 0 0 24 38V52H13.5Q12 52 12 50.5V46Q12 44 14 44H20L16 28H14Q12 28 12 26V13.5Q12 12 13.5 12Z"></path>
-          </svg>
-          <span class="gw-logo__name">GRAI</span>
-        </span>
-        <nav aria-label="GRAI settings">
-          <div class="gw-tabs__list" id="console-tabs" role="tablist" aria-label="GRAI settings">
-            <button class="gw-tabs__tab" id="tab-overview" role="tab" type="button" aria-selected="true" aria-controls="panel-overview" tabindex="0"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="7" height="9" x="3" y="3" rx="1"></rect><rect width="7" height="5" x="14" y="3" rx="1"></rect><rect width="7" height="9" x="14" y="12" rx="1"></rect><rect width="7" height="5" x="3" y="16" rx="1"></rect></svg> Overview</button>
-            <button class="gw-tabs__tab" id="tab-connections" role="tab" type="button" aria-selected="false" aria-controls="panel-connections" tabindex="-1"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"></ellipse><path d="M3 5V19A9 3 0 0 0 21 19V5"></path><path d="M3 12A9 3 0 0 0 21 12"></path></svg> Connections <span class="gw-tabs__count" id="count-connections">0</span></button>
-            <button class="gw-tabs__tab" id="tab-clients" role="tab" type="button" aria-selected="false" aria-controls="panel-clients" tabindex="-1"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"></rect><path d="M10 4v4"></path><path d="M2 8h20"></path><path d="M6 4v4"></path></svg> AI apps <span class="gw-tabs__count" id="count-clients">0</span></button>
-            <button class="gw-tabs__tab" id="tab-approvals" role="tab" type="button" aria-selected="false" aria-controls="panel-approvals" tabindex="-1"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m16 11 2 2 4-4"></path><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle></svg> Approvals <span class="gw-tabs__count" id="count-approvals">0</span></button>
-            <button class="gw-tabs__tab" id="tab-activity" role="tab" type="button" aria-selected="false" aria-controls="panel-activity" tabindex="-1"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"></path></svg> Activity <span class="gw-tabs__count" id="count-activity">0</span></button>
-            <button class="gw-tabs__tab" id="tab-setup" role="tab" type="button" aria-selected="false" aria-controls="panel-setup" tabindex="-1"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"></path><circle cx="12" cy="12" r="3"></circle></svg> Settings</button>
-          </div>
-        </nav>
-        <div class="grai-top__tools">
-          <span class="gw-badge gw-badge--neutral" id="daemon-status-badge">Connecting…</span>
-          <button class="gw-btn gw-btn--ghost gw-btn--icon" id="refresh-all-button" type="button" aria-label="Refresh" title="Refresh"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path><path d="M8 16H3v5"></path></svg></button>
-          <button class="gw-btn gw-btn--ghost gw-btn--icon" id="contrast-toggle-button" type="button" aria-label="High contrast" title="High contrast" aria-pressed="false"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M12 18a6 6 0 0 0 0-12v12z"></path></svg></button>
-          <button class="gw-btn gw-btn--ghost gw-btn--icon" id="theme-toggle-button" type="button" aria-label="Dark mode" title="Dark mode" aria-pressed="false"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"></path></svg> <svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2"></path><path d="M12 20v2"></path><path d="m4.93 4.93 1.41 1.41"></path><path d="m17.66 17.66 1.41 1.41"></path><path d="M2 12h2"></path><path d="M20 12h2"></path><path d="m6.34 17.66-1.41 1.41"></path><path d="m19.07 4.93-1.41 1.41"></path></svg></button>
-        </div>
-      </div>
-    </header>
+{{NAVIGATION}}
     <main class="gw-page">
       <div class="gw-alert gw-alert--danger" id="console-error" role="alert" hidden>
         <div class="gw-alert__content">
@@ -108,9 +81,9 @@
                   <p class="gw-text-caption gw-fg-muted" id="service-count" role="status"></p>
                   <button class="gw-btn gw-btn--ghost gw-btn--sm" type="button" id="map-expand" aria-controls="map-services" hidden>Show all</button>
                 </div>
-                <div class="gw-stack gw-stack--sm" id="service-start" hidden>
-                  <h4 class="gw-text-h3">Add your first service</h4>
-                  <p class="gw-text-small gw-fg-secondary">Choose a starting point or browse the full catalog.</p>
+                <div class="gw-card gw-empty" id="service-start" hidden>
+                  <h4 class="gw-empty__title">No connections yet</h4>
+                  <button class="gw-btn gw-btn--primary" type="button" id="empty-add"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="M12 5v14"></path></svg> Add connection</button>
                 </div>
                 <ul class="gw-setup-map__network-grid" id="map-services" aria-label="Services"><li class="gw-setup-map__network-empty">Loading services…</li></ul>
               </div>
@@ -231,6 +204,7 @@
                 <thead>
                   <tr>
                     <th class="grai-col-name">Name</th>
+                    <th class="grai-col-access">Access</th>
                     <th class="grai-col-type">Type</th>
                     <th class="grai-col-env">Env</th>
                     <th class="grai-col-target">Target</th>
@@ -244,8 +218,7 @@
             </div>
             <div class="gw-empty gw-empty--compact" id="connections-empty">
               <p class="gw-empty__title">No connections yet</p>
-              <p class="gw-empty__text">Add any of 53 connector types or 71 compatible services (with built-in SSH tunnels &amp; TOFU auto-trust) without putting credentials into chat.</p>
-              <div class="grai-prompt-chips" id="connections-prompt-chips" aria-label="Copyable AI prompts"></div>
+              <button class="gw-btn gw-btn--primary" type="button" id="empty-connection-add"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="M12 5v14"></path></svg> Add connection</button>
             </div>
           </div>
         </div>
@@ -264,39 +237,118 @@
       </section>
 
       <section class="gw-tabs__panel gw-stack" id="panel-activity" role="tabpanel" aria-labelledby="tab-activity" hidden>
-        <div class="grai-row grai-row--between">
-          <div class="grai-row">
-            <h2 class="gw-page-header__title">Activity</h2>
-            <span class="gw-badge gw-badge--neutral" id="audit-chain-badge">Chain not verified</span>
+        <header class="gw-page-header">
+          <div class="gw-page-header__row">
+            <div class="gw-page-header__heading">
+              <h2 class="gw-page-header__title">Activity</h2>
+              <p class="gw-page-header__description">Tool calls through GRAI and changes to your local setup.</p>
+            </div>
+            <div class="gw-page-header__actions">
+              <button type="button" class="gw-btn" id="ac-refresh"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path><path d="M8 16H3v5"></path></svg> Refresh</button>
+              <label class="grai-picker" id="ac-interval-wrap"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="10" x2="14" y1="2" y2="2"></line><line x1="12" x2="15" y1="14" y2="11"></line><circle cx="12" cy="14" r="8"></circle></svg>
+                <select class="gw-select" id="ac-interval" aria-label="Auto-refresh">
+                  <option value="0">Auto-refresh off</option><option value="5">Auto-refresh 5 s</option>
+                  <option value="10">Auto-refresh 10 s</option><option value="30" selected>Auto-refresh 30 s</option>
+                  <option value="60">Auto-refresh 1 min</option><option value="300">Auto-refresh 5 min</option>
+                </select>
+              </label>
+              <button type="button" class="gw-btn gw-btn--ghost" id="ac-insights"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v16a2 2 0 0 0 2 2h16"></path><path d="M18 17V9"></path><path d="M13 17V5"></path><path d="M8 17v-3"></path></svg> View in Insights</button>
+              <label class="grai-picker" id="ac-export-wrap"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3"></path><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><path d="m7 10 5 5 5-5"></path></svg>
+                <select class="gw-select" id="ac-export" aria-label="Export filtered metadata">
+                  <option value="" disabled selected>Export</option><option value="csv">CSV</option><option value="json">JSON</option>
+                </select>
+              </label>
+            </div>
           </div>
-          <div class="grai-row">
-            <input class="gw-input gw-input--sm" id="audit-filter" type="search" aria-label="Filter activity" placeholder="Filter tool, connection, client…">
-            <button class="gw-btn gw-btn--secondary gw-btn--sm" id="verify-chain-button" type="button">Verify hash chain</button>
-          </div>
+        </header>
+        <div class="gw-tabs__list" role="tablist" aria-label="Activity type">
+          <button class="gw-tabs__tab" type="button" role="tab" aria-selected="true" id="ac-calls" aria-controls="ac-results"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"></path></svg> Agent calls <span class="gw-tabs__count" id="ac-calls-count">0</span></button>
+          <button class="gw-tabs__tab" type="button" role="tab" aria-selected="false" id="ac-changes" aria-controls="ac-results" tabindex="-1"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 22h2a2 2 0 0 0 2-2V8a2.4 2.4 0 0 0-.706-1.706l-3.588-3.588A2.4 2.4 0 0 0 14 2H6a2 2 0 0 0-2 2v2.85"></path><path d="M14 2v5a1 1 0 0 0 1 1h5"></path><path d="M8 14v2.2l1.6 1"></path><circle cx="8" cy="16" r="6"></circle></svg> Setup changes <span class="gw-tabs__count" id="ac-changes-count">0</span></button>
         </div>
-        <p class="grai-muted" id="activity-hint">Click any row to inspect the executed request, masked result, or exact block/error reason.</p>
-        <div class="gw-card gw-card--flush">
-          <div class="gw-card__body">
+        <div class="gw-log-explorer" id="ac-results" role="tabpanel" aria-labelledby="ac-calls">
+          <div class="gw-alert gw-alert--info gw-alert--compact" id="ac-privacy">
+            <svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"></path></svg>
+            <div class="gw-alert__body"><strong>Masked before storage</strong> GRAI applies masking rules to request and result previews before writing them to the local audit log.</div>
+            <button type="button" class="gw-link" id="ac-mask" aria-controls="ac-mask-info" aria-expanded="false">Masking rules</button>
+          </div>
+          <p class="gw-card gw-card__body gw-text-small" id="ac-mask-info" hidden>GRAI redacts recognized secrets and sensitive fields. A preview may also be truncated or omitted. Exports include event metadata only. Review previews before sharing them.</p>
+          <div class="grai-row">
+            <div class="gw-search grai-log-search">
+              <svg class="gw-icon gw-search__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 21-4.34-4.34"></path><circle cx="11" cy="11" r="8"></circle></svg>
+              <input class="gw-search__input" type="search" id="audit-filter" aria-label="Filter activity" placeholder="Filter: decision:denied tool:sql_* env:prod client:codex" aria-keyshortcuts="/" spellcheck="false" autocomplete="off">
+              <kbd class="gw-search__kbd" aria-hidden="true">/</kbd>
+            </div>
+            <button class="gw-btn gw-btn--ghost gw-btn--icon" type="button" id="ac-help" aria-label="Query syntax" aria-expanded="false" aria-controls="ac-syntax"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><path d="M12 17h.01"></path></svg></button>
+            <label class="grai-picker"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 14v2.2l1.6 1"></path><path d="M16 2v3"></path><path d="M21 7.338V5a2 2 0 00-2-2H5a2 2 0 00-2 2v14a2 2 0 002 2h2.338"></path><path d="M3 9h5.859"></path><path d="M8 2v3"></path><circle cx="16" cy="16" r="6"></circle></svg>
+              <select class="gw-select" id="ac-range" aria-label="Time range">
+                <option value="1">Last hour</option><option value="24">Last 24 hours</option>
+                <option value="168" selected>Last 7 days</option><option value="720">Last 30 days</option><option value="0">All time</option>
+              </select>
+            </label>
+            <button class="gw-btn gw-btn--ghost" type="button" id="ac-live" aria-pressed="false" title="Refresh every 3 seconds"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.247 7.761a6 6 0 0 1 0 8.478"></path><path d="M19.075 4.933a10 10 0 0 1 0 14.134"></path><path d="M4.925 19.067a10 10 0 0 1 0-14.134"></path><path d="M7.753 16.239a6 6 0 0 1 0-8.478"></path><circle cx="12" cy="12" r="2"></circle></svg> Live</button>
+            <button class="gw-btn gw-btn--ghost" type="button" id="ac-views" aria-expanded="false" aria-controls="ac-saved"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2 2 0 0 1 2 2v15a1 1 0 0 1-1.496.868l-4.512-2.578a2 2 0 0 0-1.984 0l-4.512 2.578A1 1 0 0 1 5 20V5a2 2 0 0 1 2-2z"></path></svg> Saved views <svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></button>
+          </div>
+          <div class="gw-card gw-card__body gw-text-small" id="ac-syntax" hidden>
+            Search for text, or combine filters such as <code>tool:sql_* env:prod -decision:allowed duration:&gt;1s</code>. Repeat a field to include either value. Use <code>trace:</code> with an ID prefix or <code>event:</code> for setup changes.
+          </div>
+          <div class="gw-card gw-card__body gw-stack gw-stack--sm" id="ac-saved" hidden>
+            <div class="grai-row">
+              <input class="gw-input" id="ac-name" aria-label="View name" placeholder="View name" maxlength="60" autocomplete="off">
+              <button class="gw-btn" type="button" id="ac-save"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="M12 5v14"></path></svg> Save current view</button>
+              <span class="gw-text-small gw-fg-muted" id="ac-save-note" role="status">Saves filters and time range in this browser.</span>
+            </div>
+            <div id="ac-view-list" class="grai-row"></div>
+          </div>
+          <div class="grai-row gw-fg-muted">
+            <button type="button" class="gw-btn gw-btn--sm" id="ac-filters" aria-expanded="false" aria-controls="ac-facets"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 5H3"></path><path d="M12 19H3"></path><path d="M14 3v4"></path><path d="M16 17v4"></path><path d="M21 12h-9"></path><path d="M21 19h-5"></path><path d="M21 5h-7"></path><path d="M8 10v4"></path><path d="M8 12H3"></path></svg> Filters</button>
+            <span id="ac-summary"></span>
+            <button class="gw-btn gw-btn--ghost gw-btn--sm" type="button" id="ac-clear" hidden>Clear filters <svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></svg></button>
+            <button class="gw-btn gw-btn--sm" type="button" id="ac-reset" hidden><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" x2="16.65" y1="21" y2="16.65"></line><line x1="8" x2="14" y1="11" y2="11"></line></svg> Reset zoom</button>
+            <span id="ac-total" role="status"></span>
+          </div>
+          <div class="grai-row" id="ac-facets" hidden></div>
+          <div class="gw-alert gw-alert--warning gw-alert--compact" id="ac-error" role="alert" hidden></div>
+          <div class="grai-row" id="ac-partial" hidden>Showing the most recent events. Counts and exports cover loaded events.
+            <button class="gw-btn gw-btn--sm" type="button" id="ac-fetch">Load older events</button>
+          </div>
+          <figure class="gw-log-explorer__histogram" id="ac-histogram">
+            <div class="gw-chart" id="ac-plot" role="group" aria-label="Calls over time"></div>
+            <figcaption class="gw-log-explorer__histogram-caption">
+              <ul class="gw-legend" id="ac-legend" aria-label="Decisions"></ul>
+              <p class="gw-text-caption gw-fg-muted" id="ac-zoom-hint">Click a bar to zoom into that span</p>
+            </figcaption>
+          </figure>
+          <div class="gw-tabs gw-tabs--contained" id="ac-modes">
+            <div class="gw-tabs__list" role="tablist" aria-label="Activity view">
+              <button type="button" class="gw-tabs__tab" id="ac-events" role="tab" aria-selected="true" aria-controls="ac-log"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h.01"></path><path d="M3 12h.01"></path><path d="M3 19h.01"></path><path d="M8 5h13"></path><path d="M8 12h13"></path><path d="M8 19h13"></path></svg> Events <span class="gw-tabs__count" id="ac-events-count">0</span></button>
+              <button type="button" class="gw-tabs__tab" id="ac-traces" role="tab" aria-selected="false" aria-controls="ac-log" tabindex="-1"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 5h13"></path><path d="M13 12h8"></path><path d="M13 19h8"></path><path d="M3 10a2 2 0 0 0 2 2h3"></path><path d="M3 5v12a2 2 0 0 0 2 2h3"></path></svg> Traces <span class="gw-tabs__count" id="ac-traces-count">0</span></button>
+            </div>
+          </div>
+          <div class="gw-card gw-card--flush" id="ac-log">
             <div class="gw-table-wrap" id="activity-table-wrap" hidden>
-              <table class="gw-table">
-                <thead>
-                  <tr>
-                    <th>Time</th>
-                    <th>Tool / Event</th>
-                    <th>Connection</th>
-                    <th>Client</th>
-                    <th>Outcome</th>
-                    <th>Chain Hash</th>
-                  </tr>
-                </thead>
+              <table class="gw-table gw-table--interactive" aria-label="Activity">
+                <thead><tr id="ac-head"></tr></thead>
                 <tbody id="activity-tbody"></tbody>
               </table>
             </div>
-            <div class="gw-empty gw-empty--compact" id="activity-empty">
+            <div class="gw-empty" id="activity-empty">
+              <div class="gw-empty__icon"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"></path></svg></div>
               <p class="gw-empty__title" id="activity-empty-title">No activity recorded yet</p>
-              <p class="gw-empty__text">Every tool call, approval decision, and policy change is appended to the tamper-evident hash chain.</p>
+              <p class="gw-empty__text" id="ac-hint"></p>
             </div>
           </div>
+          <div class="grai-row grai-row--between">
+            <button type="button" id="ac-more" class="gw-btn" hidden>Show more</button>
+            <div class="grai-row" id="ac-integrity">
+              <span class="gw-badge gw-badge--neutral" id="audit-chain-badge">Chain not verified</span>
+              <button class="gw-btn gw-btn--ghost gw-btn--sm" id="verify-chain-button" type="button"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"></path><path d="m9 12 2 2 4-4"></path></svg> Verify hash chain</button>
+            </div>
+          </div>
+        </div>
+        <div hidden>
+          <span id="ac-success"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"></path></svg></span><span id="ac-danger"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="12" x2="12" y1="8" y2="12"></line><line x1="12" x2="12.01" y1="16" y2="16"></line></svg></span>
+          <span id="ac-warning"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 22h14"></path><path d="M5 2h14"></path><path d="M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22"></path><path d="M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2"></path></svg></span><span id="ac-neutral"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M12 6v6l4 2"></path></svg></span><span id="ac-route"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="19" r="3"></circle><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"></path><circle cx="18" cy="5" r="3"></circle></svg></span>
+          <span id="ac-asc"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 15-6-6-6 6"></path></svg></span><span id="ac-desc"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></span><span id="ac-sort"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 15 5 5 5-5"></path><path d="m7 9 5-5 5 5"></path></svg></span>
         </div>
       </section>
 

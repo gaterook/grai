@@ -6,12 +6,6 @@ const GRAI_APPS = [
   { id: 'cursor', name: 'Cursor', mark: 'Cu', tone: 'cursor', review: 'Add the GRAI MCP server to your Cursor configuration.' },
   { id: 'claude-code', name: 'Claude Code', mark: 'CC', tone: 'claude', review: 'Stage the local GRAI plugin and register it using the Claude CLI.' },
 ];
-const STARTERS = [
-  ['postgres', 'PostgreSQL', 'SQL database'], ['redis', 'Redis', 'Key-value store'],
-  ['mongodb', 'MongoDB', 'Document database'], ['ssh', 'SSH', 'Remote host'],
-  ['http', 'HTTP API', 'Web service'], ['mcp-server', 'MCP server', 'External tools'],
-];
-
 function mapElement(doc, tag, className, text) {
   const el = doc.createElement(tag);
   if (className) el.className = className;
@@ -327,29 +321,7 @@ export function mountOverview(win, actions) {
     label.appendChild(status(state, state === 'Unreachable' ? 'danger' : state === 'Degraded' ? 'warning' : state === 'Healthy' ? 'success' : 'neutral'));
     const row = el('div', network('actions'));
     row.appendChild(iconButton('Edit ' + conn.name, 'tab-setup', () => edit(conn)));
-    const toggle = el('label', network('toggle'));
-    const track = el('span', 'gw-switch');
-    const input = el('input', 'gw-switch__input');
-    input.type = 'checkbox';
-    input.setAttribute('role', 'switch');
-    input.setAttribute('aria-label', 'Enable ' + conn.name);
-    input.checked = enabled;
-    input.dataset.service = keyOf(conn);
-    input.addEventListener('change', async () => {
-      input.disabled = true;
-      input.checked = enabled;
-      await actions.toggle(browser ? keyOf(conn) : conn.name, !enabled);
-      input.disabled = false;
-      if (!destroyed) {
-        const replacement = [...get('map-services').querySelectorAll('[data-service]')].find(b => b.dataset.service === keyOf(conn));
-        replacement?.focus({ preventScroll: true });
-      }
-    });
-    track.appendChild(input);
-    track.appendChild(el('span', 'gw-switch__control'));
-    toggle.appendChild(track);
-    toggle.appendChild(el('span', 'gw-text-caption gw-fg-muted', enabled ? 'On' : 'Off'));
-    row.appendChild(toggle);
+    row.appendChild(actions.accessSwitch(conn, 'map'));
     card.appendChild(row);
     return card;
   }
@@ -359,21 +331,10 @@ export function mountOverview(win, actions) {
     list.replaceChildren();
     get('service-scope').hidden = !connections.length;
     get('service-start').hidden = !!connections.length;
-    if (!connections.length) {
-      for (const [type, name, hint] of STARTERS) {
-        const li = el('li');
-        const b = button('', () => browser ? win.location.assign('/connect?type=' + type) : actions.add(), 'gw-card ' + network('node'));
-        b.appendChild(mark({ type }));
-        const text = el('span', network('label'));
-        text.appendChild(el('strong', '', name));
-        text.appendChild(el('span', 'gw-text-small gw-fg-muted', hint));
-        b.appendChild(text);
-        const plus = get('map-add').querySelector('svg')?.cloneNode?.(true);
-        if (plus) b.appendChild(plus);
-        li.appendChild(b);
-        list.appendChild(li);
-      }
-    } else {
+    get('map-add').hidden = !connections.length;
+    get('map-list').hidden = !connections.length;
+    list.hidden = !connections.length;
+    if (connections.length) {
       const q = search.value.trim().toLowerCase();
       const f = filter.value;
       const matches = connections.filter(c => {
@@ -462,6 +423,7 @@ export function mountOverview(win, actions) {
   }
   on(get('overview-add'), 'click', actions.add);
   on(get('map-add'), 'click', actions.add);
+  on(get('empty-add'), 'click', actions.add);
   on(get('map-list'), 'click', () => selectTab('connections'));
   on(get('map-connect'), 'click', () => setupApp());
   on(get('clients-connect'), 'click', () => setupApp());
