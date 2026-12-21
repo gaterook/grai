@@ -363,7 +363,7 @@ func TestUnsignedTransition(t *testing.T) {
 }
 
 // A key that does not parse refuses every release instead of turning
-// verification off, and the legacy ApplyAsset refuses once keys exist.
+// verification off. The check and installation both require signatures.
 func TestBrokenOrPresentKeysFailClosed(t *testing.T) {
 	rs := newReleaseServer(t)
 	exact := AssetName("9.9.9", runtime.GOOS, runtime.GOARCH)
@@ -375,12 +375,11 @@ func TestBrokenOrPresentKeysFailClosed(t *testing.T) {
 		t.Fatalf("broken key list: %v", err)
 	}
 	u = New(Options{CurrentVersion: "1.0.0", ManifestURL: rs.URL + "/rel/manifest.json", ExtraKeys: []ReleaseKey{{ID: "k1", PEM: updatertest.PEM(t, updatertest.NewKey(t))}}})
-	asset := AssetInfo{Name: exact, URL: rs.URL + "/rel/" + exact, SHA256: sha256Hex(archive)}
-	if _, err := u.ApplyAsset(t.Context(), "9.9.9", asset, target); !errors.Is(err, ErrSignatureMissing) {
-		t.Fatalf("ApplyAsset: %v", err)
+	if _, err := u.ForceCheck(t.Context()); !errors.Is(err, ErrSignatureMissing) {
+		t.Fatalf("unsigned check: %v", err)
 	}
-	if _, err := u.Apply(t.Context(), target); err == nil {
-		t.Fatal("Apply installed an unsigned release")
+	if _, err := u.ApplyRelease(t.Context(), ReleaseRequest{Target: target}); !errors.Is(err, ErrSignatureMissing) {
+		t.Fatalf("unsigned installation: %v", err)
 	}
 	if targetBody(t, target) != "old" || rs.fetched("/rel/"+exact) {
 		t.Fatal("the archive was downloaded or the binary replaced")
@@ -390,6 +389,7 @@ func TestBrokenOrPresentKeysFailClosed(t *testing.T) {
 // A check verifies the signature when keys exist, so it never offers a
 // release that ApplyRelease would refuse.
 func TestCheckVerifiesSignature(t *testing.T) {
+	t.Setenv("GRAI_NO_AUTO_UPDATE", "")
 	key := updatertest.NewKey(t)
 	trusted := []ReleaseKey{{ID: "k1", PEM: updatertest.PEM(t, key)}}
 	exact := AssetName("9.9.9", runtime.GOOS, runtime.GOARCH)

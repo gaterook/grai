@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -62,7 +61,7 @@ func directManifest(t *testing.T, assetURL string, archive []byte) []byte {
 		Version: "9.9.9",
 		Assets: []AssetInfo{{
 			OS: runtime.GOOS, Arch: runtime.GOARCH, URL: assetURL,
-			SHA256: sha256Hex(archive), Name: "grai-9.9.9.tar.gz",
+			SHA256: sha256Hex(archive), Name: AssetName("9.9.9", runtime.GOOS, runtime.GOARCH),
 		}},
 	})
 	if err != nil {
@@ -108,12 +107,15 @@ func TestUpdateRefusesPlainHTTPFeed(t *testing.T) {
 
 	// Loopback plain http is accepted; an asset on another host over plain
 	// http is refused before any connection is opened to it.
-	archive := buildTarGz(t, map[string][]byte{binaryName(): []byte("new")})
+	archive := platformArchive(t, "new")
+	release := signTestRelease(t, AssetName("9.9.9", runtime.GOOS, runtime.GOARCH), archive)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write(directManifest(t, "http://example.com/grai.tar.gz", archive))
+		if !release.serve(w, r) {
+			w.Write(directManifest(t, "http://example.com/grai.tar.gz", archive))
+		}
 	}))
 	defer srv.Close()
-	u = New(Options{CurrentVersion: "1.0.0", ManifestURL: srv.URL + "/m.json", HTTPClient: client})
+	u = New(Options{CurrentVersion: "1.0.0", ExtraKeys: release.keys, ManifestURL: srv.URL + "/m.json", HTTPClient: client})
 	check, err := u.ForceCheck(t.Context())
 	if err != nil || !check.UpdateAvailable {
 		t.Fatalf("loopback feed: %+v %v", check, err)
@@ -123,7 +125,7 @@ func TestUpdateRefusesPlainHTTPFeed(t *testing.T) {
 	if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := u.ApplyAsset(t.Context(), check.LatestVersion, *check.Asset, target); !errors.Is(err, ErrRefusedURL) {
+	if _, err := u.ApplyRelease(t.Context(), ReleaseRequest{Target: target}); !errors.Is(err, ErrRefusedURL) {
 		t.Fatalf("plain http asset: %v", err)
 	}
 	if dials.count() != before {
@@ -135,7 +137,8 @@ func TestUpdateRefusesPlainHTTPFeed(t *testing.T) {
 }
 
 func TestUpdateRefusesRedirectDowngrade(t *testing.T) {
-	archive := buildTarGz(t, map[string][]byte{binaryName(): []byte("new")})
+	archive := platformArchive(t, "new")
+	release := signTestRelease(t, AssetName("9.9.9", runtime.GOOS, runtime.GOARCH), archive)
 	var plainHits atomic.Int32
 	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		plainHits.Add(1)
@@ -144,6 +147,9 @@ func TestUpdateRefusesRedirectDowngrade(t *testing.T) {
 	defer plain.Close()
 	var tlsURL string
 	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if release.serve(w, r) {
+			return
+		}
 		switch r.URL.Path {
 		case "/downgrade.json":
 			http.Redirect(w, r, plain.URL+"/m.json?token=do-not-print", http.StatusFound)
@@ -173,7 +179,7 @@ func TestUpdateRefusesRedirectDowngrade(t *testing.T) {
 		t.Fatalf("manifest redirect downgrade: %v", err)
 	}
 
-	u = New(Options{CurrentVersion: "1.0.0", ManifestURL: tlsURL + "/m.json", HTTPClient: client})
+	u = New(Options{CurrentVersion: "1.0.0", ExtraKeys: release.keys, ManifestURL: tlsURL + "/m.json", HTTPClient: client})
 	check, err := u.ForceCheck(t.Context())
 	if err != nil || check.Asset == nil {
 		t.Fatalf("https manifest: %v", err)
@@ -182,7 +188,7 @@ func TestUpdateRefusesRedirectDowngrade(t *testing.T) {
 	if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_, err = u.ApplyAsset(t.Context(), check.LatestVersion, *check.Asset, target)
+	_, err = u.ApplyRelease(t.Context(), ReleaseRequest{Target: target})
 	if !errors.Is(err, netsafe.ErrUnsafeRedirect) || strings.Contains(err.Error(), "do-not-print") {
 		t.Fatalf("archive redirect downgrade: %v", err)
 	}
@@ -242,28 +248,29 @@ func redirect(to string) func() *http.Response {
 
 // githubRelease builds a fake default-feed release whose archive and
 // checksums live at the given URLs.
-func fakeGitHub(t *testing.T, feed, archiveURL, checksumsURL string, archive []byte) *fakeNet {
+func fakeGitHub(t *testing.T, feed, archiveURL, checksumsURL string, archive []byte, release testRelease) *fakeNet {
 	t.Helper()
-	name := fmt.Sprintf("grai-9.9.9-%s-%s.tar.gz", runtime.GOOS, runtime.GOARCH)
+	name := AssetName("9.9.9", runtime.GOOS, runtime.GOARCH)
 	rel, err := json.Marshal(map[string]any{
 		"tag_name": "v9.9.9",
 		"assets": []map[string]any{
 			{"name": name, "browser_download_url": archiveURL},
 			{"name": "checksums.txt", "browser_download_url": checksumsURL},
+			{"name": "checksums.txt.sig", "browser_download_url": checksumsURL + ".sig"},
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	sums := []byte(sha256Hex(archive) + "  " + name + "\n")
 	return &fakeNet{routes: map[string]func() *http.Response{
-		feed: ok(rel),
+		feed:                  ok(rel),
+		checksumsURL + ".sig": ok(release.sig),
 		"https://github.com/gaterook/grai/releases/download/v9.9.9/" + name:       redirect("https://release-assets.githubusercontent.com/a/" + name + "?sig=1"),
 		"https://release-assets.githubusercontent.com/a/" + name:                  ok(archive),
 		"https://github.com/gaterook/grai/releases/download/v9.9.9/checksums.txt": redirect("https://objects.githubusercontent.com/c/checksums.txt"),
-		"https://objects.githubusercontent.com/c/checksums.txt":                   ok(sums),
+		"https://objects.githubusercontent.com/c/checksums.txt":                   ok(release.sums),
 		"https://evil.example/" + name:                                            ok(archive),
-		"https://evil.example/checksums.txt":                                      ok(sums),
+		"https://evil.example/checksums.txt":                                      ok(release.sums),
 		"https://github.com/gaterook/grai/releases/download/v9.9.9/off-host":      redirect("https://evil.example/" + name),
 		"https://mirror.example/feed.json":                                        ok(rel),
 	}}
@@ -287,13 +294,14 @@ func TestDefaultFeedHostRule(t *testing.T) {
 		t.Fatalf("TagFeedURL: %s", TagFeedURL("9.9.9"))
 	}
 
-	archive := buildTarGz(t, map[string][]byte{binaryName(): []byte("new")})
-	name := fmt.Sprintf("grai-9.9.9-%s-%s.tar.gz", runtime.GOOS, runtime.GOARCH)
+	archive := platformArchive(t, "new")
+	release := signTestRelease(t, AssetName("9.9.9", runtime.GOOS, runtime.GOARCH), archive)
+	name := AssetName("9.9.9", runtime.GOOS, runtime.GOARCH)
 	github := "https://github.com/gaterook/grai/releases/download/v9.9.9/"
 	apply := func(t *testing.T, feed, archiveURL, checksumsURL string) (*fakeNet, error) {
 		t.Helper()
-		fake := fakeGitHub(t, feed, archiveURL, checksumsURL, archive)
-		u := New(Options{CurrentVersion: "1.0.0", ManifestURL: feed, HTTPClient: &http.Client{Transport: fake}})
+		fake := fakeGitHub(t, feed, archiveURL, checksumsURL, archive, release)
+		u := New(Options{CurrentVersion: "1.0.0", ManifestURL: feed, ExtraKeys: release.keys, HTTPClient: &http.Client{Transport: fake}})
 		target := filepath.Join(t.TempDir(), binaryName())
 		if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
 			t.Fatal(err)
@@ -303,7 +311,7 @@ func TestDefaultFeedHostRule(t *testing.T) {
 			if check.Asset == nil {
 				t.Fatal("no asset")
 			}
-			_, err = u.ApplyAsset(t.Context(), check.LatestVersion, *check.Asset, target)
+			_, err = u.ApplyRelease(t.Context(), ReleaseRequest{Target: target})
 		}
 		b, _ := os.ReadFile(target)
 		if (err == nil) != (string(b) == "new") {
@@ -341,7 +349,8 @@ func TestDefaultFeedHostRule(t *testing.T) {
 }
 
 func TestTransportSendsIdentityEncoding(t *testing.T) {
-	archive := buildTarGz(t, map[string][]byte{binaryName(): []byte("new")})
+	archive := platformArchive(t, "new")
+	release := signTestRelease(t, AssetName("9.9.9", runtime.GOOS, runtime.GOARCH), archive)
 	var srvURL string
 	var mu sync.Mutex
 	var bad []string
@@ -350,6 +359,9 @@ func TestTransportSendsIdentityEncoding(t *testing.T) {
 			mu.Lock()
 			bad = append(bad, r.URL.Path+"="+got)
 			mu.Unlock()
+		}
+		if release.serve(w, r) {
+			return
 		}
 		if r.URL.Path == "/m.json" {
 			w.Write(directManifest(t, srvURL+"/grai.tar.gz", archive))
@@ -362,13 +374,13 @@ func TestTransportSendsIdentityEncoding(t *testing.T) {
 	}))
 	defer srv.Close()
 	srvURL = srv.URL
-	u := New(Options{CurrentVersion: "1.0.0", ManifestURL: srv.URL + "/m.json"})
+	u := New(Options{CurrentVersion: "1.0.0", ExtraKeys: release.keys, ManifestURL: srv.URL + "/m.json"})
 	check, err := u.ForceCheck(t.Context())
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || !check.UpdateAvailable {
+		t.Fatalf("check: %+v %v", check, err)
 	}
 	target := filepath.Join(t.TempDir(), binaryName())
-	if _, err := u.ApplyAsset(t.Context(), check.LatestVersion, *check.Asset, target); err != nil {
+	if _, err := u.ApplyRelease(t.Context(), ReleaseRequest{Target: target}); err != nil {
 		t.Fatalf("labelled archive: %v", err)
 	}
 	if len(bad) != 0 {

@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,7 +17,39 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gaterook/grai/internal/updater/updatertest"
 )
+
+// A fresh key signs the checksums for each test release. The same fixture
+// serves both direct manifests and GitHub releases.
+type testRelease struct {
+	keys      []ReleaseKey
+	sums, sig []byte
+}
+
+func signTestRelease(t *testing.T, name string, archive []byte) testRelease {
+	t.Helper()
+	key := updatertest.NewKey(t)
+	sums := updatertest.Checksums(map[string][]byte{name: archive})
+	return testRelease{
+		keys: []ReleaseKey{{ID: "fixture", PEM: updatertest.PEM(t, key)}},
+		sums: sums,
+		sig:  updatertest.Sign(t, sums, updatertest.Signer{ID: "fixture", Key: key}),
+	}
+}
+
+func (r testRelease) serve(w http.ResponseWriter, req *http.Request) bool {
+	switch req.URL.Path {
+	case "/checksums.txt", "/assets/checksums.txt":
+		_, _ = w.Write(r.sums)
+	case "/checksums.txt.sig", "/assets/checksums.txt.sig":
+		_, _ = w.Write(r.sig)
+	default:
+		return false
+	}
+	return true
+}
 
 func buildTarGz(t *testing.T, entries map[string][]byte) []byte {
 	t.Helper()
@@ -106,10 +137,16 @@ func TestDirectManifestCheckCacheOptOutAndApplyTarGz(t *testing.T) {
 	newBin := []byte("#!/bin/sh\necho grai v1.2.0\n")
 	archive := buildTarGz(t, map[string][]byte{"grai": newBin})
 	archiveSHA := sha256Hex(archive)
+	name := AssetName("1.2.0", "darwin", "arm64")
+	release := signTestRelease(t, name, archive)
+	var tampered atomic.Bool
 
 	var manifestHits atomic.Int32
 	var srvURL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if release.serve(w, r) {
+			return
+		}
 		switch r.URL.Path {
 		case "/manifest.json":
 			manifestHits.Add(1)
@@ -122,14 +159,18 @@ func TestDirectManifestCheckCacheOptOutAndApplyTarGz(t *testing.T) {
 					{
 						OS:     "darwin",
 						Arch:   "arm64",
-						Name:   "grai_1.2.0_darwin_arm64.tar.gz",
-						URL:    srvURL + "/downloads/grai_1.2.0_darwin_arm64.tar.gz",
+						Name:   name,
+						URL:    srvURL + "/downloads/" + name,
 						SHA256: archiveSHA,
 						Size:   int64(len(archive)),
 					},
 				},
 			})
-		case "/downloads/grai_1.2.0_darwin_arm64.tar.gz":
+		case "/downloads/" + name:
+			if tampered.Load() {
+				_, _ = w.Write([]byte("tampered archive"))
+				return
+			}
 			w.Header().Set("Content-Type", "application/gzip")
 			_, _ = w.Write(archive)
 		default:
@@ -143,6 +184,7 @@ func TestDirectManifestCheckCacheOptOutAndApplyTarGz(t *testing.T) {
 	now := time.Date(2026, 12, 17, 16, 0, 0, 0, time.UTC)
 
 	up := New(Options{
+		ExtraKeys:      release.keys,
 		CurrentVersion: "1.0.0",
 		GraiHome:       home,
 		ManifestURL:    srv.URL + "/manifest.json",
@@ -187,16 +229,16 @@ func TestDirectManifestCheckCacheOptOutAndApplyTarGz(t *testing.T) {
 		t.Fatalf("expected fresh Check 3 after TTL, got res=%+v hits=%d err=%v", res3, manifestHits.Load(), err)
 	}
 
-	// 5. Apply atomically replaces target binary and verifies SHA-256.
+	// 5. ApplyRelease atomically replaces target binary and verifies SHA-256.
 	targetPath := filepath.Join(t.TempDir(), "grai")
 	if err := os.WriteFile(targetPath, []byte("old-binary"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	applied, err := up.Apply(ctx, targetPath)
+	applied, err := up.ApplyRelease(ctx, ReleaseRequest{Target: targetPath})
 	if err != nil {
-		t.Fatalf("Apply: %v", err)
+		t.Fatalf("ApplyRelease: %v", err)
 	}
-	if applied.NewVersion != "1.2.0" || applied.SignatureVerified || applied.SHA256 != archiveSHA {
+	if applied.NewVersion != "1.2.0" || !applied.SignatureVerified || applied.SHA256 != archiveSHA {
 		t.Fatalf("unexpected ApplyResult: %+v", applied)
 	}
 	installed, err := os.ReadFile(targetPath)
@@ -204,10 +246,9 @@ func TestDirectManifestCheckCacheOptOutAndApplyTarGz(t *testing.T) {
 		t.Fatalf("installed binary mismatch: got %q err=%v", string(installed), err)
 	}
 
-	// 6. Tampered SHA-256 rejected!
-	tamperedAsset := *res1.Asset
-	tamperedAsset.SHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
-	if _, err := up.ApplyAsset(ctx, "1.2.0", tamperedAsset, targetPath); !errors.Is(err, ErrChecksumMismatch) {
+	// 6. A new download must still match the signed digest.
+	tampered.Store(true)
+	if _, err := up.ApplyRelease(ctx, ReleaseRequest{Target: targetPath}); !errors.Is(err, ErrChecksumMismatch) {
 		t.Fatalf("expected ErrChecksumMismatch, got %v", err)
 	}
 }
@@ -218,9 +259,13 @@ func TestGitHubReleasesFormatZipAndZipSlipRejection(t *testing.T) {
 	winBin := []byte("MZ-mock-windows-grai-binary")
 	zipBytes := buildZip(t, map[string][]byte{"grai.exe": winBin})
 	zipSHA := sha256Hex(zipBytes)
+	release := signTestRelease(t, AssetName("2.1.0", "windows", "amd64"), zipBytes)
 
 	var srvURL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if release.serve(w, r) {
+			return
+		}
 		switch r.URL.Path {
 		case "/repos/gaterook/grai/releases/latest":
 			w.Header().Set("Content-Type", "application/json")
@@ -247,12 +292,15 @@ func TestGitHubReleasesFormatZipAndZipSlipRejection(t *testing.T) {
 					{
 						"name":                 "checksums.txt",
 						"browser_download_url": srvURL + "/assets/checksums.txt",
-						"size":                 128,
+						"size":                 len(release.sums),
+					},
+					{
+						"name":                 "checksums.txt.sig",
+						"browser_download_url": srvURL + "/assets/checksums.txt.sig",
+						"size":                 len(release.sig),
 					},
 				},
 			})
-		case "/assets/checksums.txt":
-			fmt.Fprintf(w, "%s  grai-2.1.0-windows-amd64.zip\n", zipSHA)
 		case "/assets/grai-2.1.0-windows-amd64.zip":
 			w.Header().Set("Content-Type", "application/zip")
 			_, _ = w.Write(zipBytes)
@@ -264,6 +312,7 @@ func TestGitHubReleasesFormatZipAndZipSlipRejection(t *testing.T) {
 	srvURL = srv.URL
 
 	up := New(Options{
+		ExtraKeys:      release.keys,
 		CurrentVersion: "2.0.0",
 		GraiHome:       t.TempDir(),
 		ManifestURL:    srv.URL + "/repos/gaterook/grai/releases/latest",
@@ -275,11 +324,11 @@ func TestGitHubReleasesFormatZipAndZipSlipRejection(t *testing.T) {
 	targetPath := filepath.Join(t.TempDir(), "grai.exe")
 	_ = os.WriteFile(targetPath, []byte("old-win-bin"), 0o755)
 
-	applied, err := up.Apply(ctx, targetPath)
+	applied, err := up.ApplyRelease(ctx, ReleaseRequest{Target: targetPath})
 	if err != nil {
-		t.Fatalf("GitHub Releases zip Apply: %v", err)
+		t.Fatalf("GitHub Releases zip ApplyRelease: %v", err)
 	}
-	if applied.NewVersion != "2.1.0" || applied.SHA256 != zipSHA {
+	if applied.NewVersion != "2.1.0" || !applied.SignatureVerified || applied.SHA256 != zipSHA {
 		t.Fatalf("unexpected ApplyResult: %+v", applied)
 	}
 	got, err := os.ReadFile(targetPath)
@@ -287,11 +336,11 @@ func TestGitHubReleasesFormatZipAndZipSlipRejection(t *testing.T) {
 		t.Fatalf("zip-extracted binary mismatch: got %q err=%v", string(got), err)
 	}
 
-	// Verify CleanupOldBinary cleans up <execPath>.old cleanly.
+	// Verify CleanupOldBinaries cleans up <execPath>.old cleanly.
 	oldBackup := targetPath + ".old"
 	_ = os.WriteFile(oldBackup, []byte("stale"), 0o600)
-	if err := CleanupOldBinary(targetPath); err != nil {
-		t.Fatalf("CleanupOldBinary: %v", err)
+	if err := CleanupOldBinaries(targetPath); err != nil {
+		t.Fatalf("CleanupOldBinaries: %v", err)
 	}
 	if _, err := os.Stat(oldBackup); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected .old file removed, got err=%v", err)

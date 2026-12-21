@@ -14,9 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -33,7 +31,7 @@ const (
 	// DefaultCheckInterval is the default background check cache TTL (6 hours).
 	DefaultCheckInterval = 6 * time.Hour
 
-	// MaxDownloadBytes caps downloaded update archives/binaries (256 MiB).
+	// MaxDownloadBytes caps downloaded update archives (256 MiB).
 	MaxDownloadBytes = 256 * 1024 * 1024
 
 	// MaxManifestBytes caps manifest & checksums HTTP responses (4 MiB).
@@ -80,11 +78,12 @@ type AssetInfo struct {
 
 // UpdateState is persisted at <home>/run/update-state.json to cache update checks.
 type UpdateState struct {
-	LastCheckedAt   time.Time  `json:"lastCheckedAt"`
-	CurrentVersion  string     `json:"currentVersion"`
-	LatestVersion   string     `json:"latestVersion"`
-	UpdateAvailable bool       `json:"updateAvailable"`
-	Asset           *AssetInfo `json:"asset,omitempty"`
+	LastCheckedAt     time.Time  `json:"lastCheckedAt"`
+	CurrentVersion    string     `json:"currentVersion"`
+	LatestVersion     string     `json:"latestVersion"`
+	UpdateAvailable   bool       `json:"updateAvailable"`
+	Asset             *AssetInfo `json:"asset,omitempty"`
+	SignatureVerified bool       `json:"signatureVerified,omitempty"`
 }
 
 // CheckResult reports the result of an update check.
@@ -220,7 +219,7 @@ func (u *Updater) Check(ctx context.Context) (CheckResult, error) {
 	}
 
 	if st, err := u.loadState(); err == nil && st != nil {
-		if !st.LastCheckedAt.IsZero() && u.opts.Now().Sub(st.LastCheckedAt) < u.opts.CheckInterval && st.CurrentVersion == u.opts.CurrentVersion {
+		if !st.LastCheckedAt.IsZero() && u.opts.Now().Sub(st.LastCheckedAt) < u.opts.CheckInterval && st.CurrentVersion == u.opts.CurrentVersion && u.usableCache(st) {
 			return CheckResult{
 				CurrentVersion:  u.opts.CurrentVersion,
 				LatestVersion:   st.LatestVersion,
@@ -233,6 +232,18 @@ func (u *Updater) Check(ctx context.Context) (CheckResult, error) {
 	return u.ForceCheck(ctx)
 }
 
+// Caches written by older builds could advertise a raw executable or a
+// different archive just because the platform fields matched. Recheck
+// those entries, and unsigned offers when this build requires signatures.
+func (u *Updater) usableCache(st *UpdateState) bool {
+	if st.Asset == nil {
+		return !st.UpdateAvailable
+	}
+	v, err := releaseVersion(st.LatestVersion)
+	return err == nil && st.Asset.Name == AssetName(v, u.opts.OS, u.opts.Arch) && strings.TrimSpace(st.Asset.URL) != "" &&
+		(!u.requiresSignature() || st.SignatureVerified)
+}
+
 // ForceCheck fetches the latest release manifest immediately, bypassing both
 // GRAI_NO_AUTO_UPDATE and the cached state TTL. When this build trusts
 // release keys, a newer release is reported only if its signature verifies,
@@ -243,14 +254,22 @@ func (u *Updater) ForceCheck(ctx context.Context) (CheckResult, error) {
 	if err != nil {
 		return CheckResult{}, err
 	}
-	asset := findMatchingAsset(manifest, u.opts.OS, u.opts.Arch)
-	available := CompareSemver(manifest.Version, u.opts.CurrentVersion) > 0 && asset != nil
-	if available && u.requiresSignature() {
-		v, err := releaseVersion(manifest.Version)
-		if err == nil {
-			_, err = u.resolveRelease(ctx, manifest, v)
-		}
-		if err != nil {
+	v, err := releaseVersion(manifest.Version)
+	if err != nil {
+		return CheckResult{}, err
+	}
+	var asset *AssetInfo
+	var signed bool
+	if CompareSemver(v, u.opts.CurrentVersion) > 0 {
+		// Use exactly the selection and metadata checks installation uses.
+		// The archive itself is fetched only by ApplyRelease.
+		rel, err := u.resolveRelease(ctx, manifest, v)
+		switch {
+		case err == nil:
+			asset, signed = &rel.asset, rel.signed
+		case errors.Is(err, ErrAssetNotFound) && !u.requiresSignature():
+			// A release with no build for this platform offers no update.
+		default:
 			var r *refusal
 			if errors.As(err, &r) {
 				_ = u.saveState(UpdateState{
@@ -262,6 +281,7 @@ func (u *Updater) ForceCheck(ctx context.Context) (CheckResult, error) {
 			return CheckResult{}, asCheck(err)
 		}
 	}
+	available := asset != nil
 
 	res := CheckResult{
 		CurrentVersion:  u.opts.CurrentVersion,
@@ -272,78 +292,14 @@ func (u *Updater) ForceCheck(ctx context.Context) (CheckResult, error) {
 	}
 
 	_ = u.saveState(UpdateState{
-		LastCheckedAt:   u.opts.Now().UTC(),
-		CurrentVersion:  u.opts.CurrentVersion,
-		LatestVersion:   manifest.Version,
-		UpdateAvailable: available,
-		Asset:           asset,
+		LastCheckedAt:     u.opts.Now().UTC(),
+		CurrentVersion:    u.opts.CurrentVersion,
+		LatestVersion:     manifest.Version,
+		UpdateAvailable:   available,
+		Asset:             asset,
+		SignatureVerified: signed,
 	})
 	return res, nil
-}
-
-// Apply checks for an available update, downloads the matching asset, strictly verifies
-// its SHA-256, safely extracts the binary, and atomically replaces targetBinaryPath.
-//
-// Deprecated: Apply goes through ApplyAsset; use ApplyRelease.
-func (u *Updater) Apply(ctx context.Context, targetBinaryPath string) (ApplyResult, error) {
-	check, err := u.ForceCheck(ctx)
-	if err != nil {
-		return ApplyResult{}, err
-	}
-	if !check.UpdateAvailable {
-		return ApplyResult{}, ErrNoUpdateAvailable
-	}
-	if check.Asset == nil {
-		return ApplyResult{}, fmt.Errorf("%w: %s/%s", ErrAssetNotFound, u.opts.OS, u.opts.Arch)
-	}
-	return u.ApplyAsset(ctx, check.LatestVersion, *check.Asset, targetBinaryPath)
-}
-
-// ApplyAsset downloads, verifies, extracts, and atomically installs a specific AssetInfo.
-//
-// Deprecated: ApplyAsset trusts the hash and file name the caller passes,
-// and for a direct manifest it still installs a non-archive asset as the
-// binary itself. Use ApplyRelease, which installs only the exact AssetName
-// archive checked against checksums.txt. ApplyAsset stays until the CLI and
-// its tests call ApplyRelease. It cannot check release signatures, so it
-// refuses to install anything once this build trusts a release key.
-func (u *Updater) ApplyAsset(ctx context.Context, newVersion string, asset AssetInfo, targetBinaryPath string) (ApplyResult, error) {
-	if strings.TrimSpace(targetBinaryPath) == "" {
-		return ApplyResult{}, errors.New("updater: targetBinaryPath is required")
-	}
-	if u.requiresSignature() {
-		return ApplyResult{}, refuseRelease(ErrSignatureMissing, strings.TrimPrefix(newVersion, "v"), "this GRAI build checks release signatures, and only ApplyRelease can")
-	}
-	expectedSHA := strings.ToLower(strings.TrimSpace(asset.SHA256))
-	if len(expectedSHA) != 64 || !isHexString(expectedSHA) {
-		return ApplyResult{}, fmt.Errorf("%w: got %q", ErrMissingChecksum, asset.SHA256)
-	}
-
-	archiveBytes, actualSHA, err := u.downloadAndHash(ctx, asset.URL)
-	if err != nil {
-		return ApplyResult{}, err
-	}
-	if actualSHA != expectedSHA {
-		return ApplyResult{}, fmt.Errorf("%w: got %s, want %s", ErrChecksumMismatch, actualSHA, expectedSHA)
-	}
-
-	binaryBytes, err := extractBinaryFromArtifact(asset, archiveBytes, u.opts.BinaryName, u.opts.OS == "windows")
-	if err != nil {
-		return ApplyResult{}, err
-	}
-	targetAbs, err := installBinary(binaryBytes, targetBinaryPath)
-	if err != nil {
-		return ApplyResult{}, err
-	}
-	return ApplyResult{
-		PreviousVersion:   u.opts.CurrentVersion,
-		NewVersion:        newVersion,
-		TargetPath:        targetAbs,
-		AssetURL:          asset.URL,
-		SHA256:            actualSHA,
-		SignatureVerified: false,
-		RestartRequired:   true,
-	}, nil
 }
 
 // FetchManifest fetches and normalizes either a direct GRAI manifest.json
@@ -462,32 +418,6 @@ func (u *Updater) parseGitHubRelease(ctx context.Context, raw []byte) (*ReleaseM
 	return m, nil
 }
 
-// findMatchingAsset returns the asset for a platform: the one named exactly
-// AssetName(version, os, arch). A direct manifest may still describe its
-// asset by os and arch fields under another name; that older form is kept
-// for ApplyAsset only, and ApplyRelease never uses it.
-func findMatchingAsset(m *ReleaseManifest, targetOS, targetArch string) *AssetInfo {
-	if v, err := releaseVersion(m.Version); err == nil {
-		name := AssetName(v, targetOS, targetArch)
-		for i := range m.Assets {
-			if m.Assets[i].Name == name {
-				cp := m.Assets[i]
-				return &cp
-			}
-		}
-	}
-	if m.github {
-		return nil
-	}
-	for i := range m.Assets {
-		if strings.EqualFold(m.Assets[i].OS, targetOS) && strings.EqualFold(m.Assets[i].Arch, targetArch) {
-			cp := m.Assets[i]
-			return &cp
-		}
-	}
-	return nil
-}
-
 func (u *Updater) downloadAndHash(ctx context.Context, assetURL string) ([]byte, string, error) {
 	h := sha256.New()
 	data, err := u.f.download(ctx, assetURL, "the update archive", MaxDownloadBytes, h)
@@ -495,24 +425,6 @@ func (u *Updater) downloadAndHash(ctx context.Context, assetURL string) ([]byte,
 		return nil, "", err
 	}
 	return data, hex.EncodeToString(h.Sum(nil)), nil
-}
-
-// extractBinaryFromArtifact takes the binary from an archive by the rules of
-// extractRootBinary. A direct manifest's asset that is no archive is still
-// installed as the binary itself; ApplyRelease never does this.
-func extractBinaryFromArtifact(asset AssetInfo, data []byte, binaryName string, foldCase bool) ([]byte, error) {
-	hint := strings.ToLower(asset.Name)
-	if hint == "" {
-		if u, err := url.Parse(asset.URL); err == nil {
-			hint = strings.ToLower(path.Base(u.Path))
-		}
-	}
-	switch {
-	case strings.HasSuffix(hint, ".tar.gz"), strings.HasSuffix(hint, ".tgz"), strings.HasSuffix(hint, ".zip"):
-		return extractRootBinary(data, hint, binaryName, foldCase)
-	default:
-		return data, nil
-	}
 }
 
 func validateArchiveEntryPath(name string) error {

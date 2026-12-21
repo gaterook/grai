@@ -170,12 +170,9 @@ type ReleaseRequest struct {
 
 // resolved is a release after its metadata passed every check.
 type resolved struct {
-	version   string
-	assetName string
-	assetURL  string
-	sha256    string
-	notices   []string
-	signed    bool
+	asset   AssetInfo
+	notices []string
+	signed  bool
 }
 
 // ApplyRelease installs one release strictly: the exact archive
@@ -203,14 +200,14 @@ func (u *Updater) ApplyRelease(ctx context.Context, req ReleaseRequest) (ApplyRe
 	if err != nil {
 		return ApplyResult{}, err
 	}
-	data, sum, err := u.downloadAndHash(ctx, rel.assetURL)
+	data, sum, err := u.downloadAndHash(ctx, rel.asset.URL)
 	if err != nil {
 		return ApplyResult{}, err
 	}
-	if sum != rel.sha256 {
-		return ApplyResult{}, refuseRelease(ErrChecksumMismatch, v, "%s does not match its SHA-256 (got %s, want %s)", rel.assetName, sum, rel.sha256)
+	if sum != rel.asset.SHA256 {
+		return ApplyResult{}, refuseRelease(ErrChecksumMismatch, v, "%s does not match its SHA-256 (got %s, want %s)", rel.asset.Name, sum, rel.asset.SHA256)
 	}
-	bin, err := extractRootBinary(data, rel.assetName, u.opts.BinaryName, u.opts.OS == "windows")
+	bin, err := extractRootBinary(data, rel.asset.Name, u.opts.BinaryName, u.opts.OS == "windows")
 	if err != nil {
 		return ApplyResult{}, fmt.Errorf("GRAI did not install v%s: %w", v, err)
 	}
@@ -222,7 +219,7 @@ func (u *Updater) ApplyRelease(ctx context.Context, req ReleaseRequest) (ApplyRe
 		PreviousVersion:   u.opts.CurrentVersion,
 		NewVersion:        v,
 		TargetPath:        target,
-		AssetURL:          rel.assetURL,
+		AssetURL:          rel.asset.URL,
 		SHA256:            sum,
 		SignatureVerified: rel.signed,
 		RestartRequired:   true,
@@ -276,7 +273,7 @@ func (u *Updater) resolveRelease(ctx context.Context, m *ReleaseManifest, v stri
 			checkMsg: fmt.Sprintf("GRAI will not install v%s: the release has no %s.", v, name),
 		}
 	}
-	rel := resolved{version: v, assetName: name, assetURL: asset.URL}
+	rel := resolved{asset: *asset}
 
 	sums, err := u.releaseChecksums(ctx, m)
 	if err != nil {
@@ -310,13 +307,13 @@ func (u *Updater) resolveRelease(ctx context.Context, m *ReleaseManifest, v stri
 	case listed != "" && stated != "" && listed != stated:
 		return resolved{}, refuseRelease(ErrChecksumConflict, v, "the release manifest disagrees with checksums.txt about %s", name)
 	case rel.signed:
-		rel.sha256 = listed
+		rel.asset.SHA256 = listed
 		rel.notices = append(rel.notices, fmt.Sprintf("checksums.txt of v%s is signed by GRAI release key %s.", v, signedBy))
 	case listed != "":
-		rel.sha256 = listed
+		rel.asset.SHA256 = listed
 		rel.notices = append(rel.notices, "This GRAI build has no release signing key; the update was checked against checksums.txt from the same source only.")
 	case stated != "":
-		rel.sha256 = stated
+		rel.asset.SHA256 = stated
 		rel.notices = append(rel.notices, "This GRAI build has no release signing key, and the release publishes no checksums.txt; the update was checked against the SHA-256 in the release manifest only.")
 	default:
 		return resolved{}, refuseRelease(ErrMissingChecksum, v, "the release states no SHA-256 for %s", name)

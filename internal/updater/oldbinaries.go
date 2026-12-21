@@ -70,10 +70,3 @@ func CleanupOldBinaries(exe string) error {
 	}
 	return first
 }
-
-// CleanupOldBinary is the earlier name of CleanupOldBinaries.
-//
-// Deprecated: use CleanupOldBinaries.
-func CleanupOldBinary(exe string) error {
-	return CleanupOldBinaries(exe)
-}

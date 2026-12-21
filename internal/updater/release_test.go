@@ -213,22 +213,21 @@ func TestExtractRequiresSingleRootBinary(t *testing.T) {
 	}
 }
 
-// A GitHub release is matched by its exact archive name only, even when an
-// asset carries a matching platform.
-func TestGitHubManifestHasNoPlatformFallback(t *testing.T) {
+// A release is matched only by exact name, even when a different asset
+// carries the matching platform. A name listed twice is ambiguous.
+func TestManifestHasNoPlatformFallback(t *testing.T) {
 	other := AssetInfo{Name: "grai_9.9.9_darwin_arm64.tar.gz", OS: "darwin", Arch: "arm64", URL: "https://github.com/x/other"}
-	m := &ReleaseManifest{Version: "9.9.9", github: true, Assets: []AssetInfo{other}}
-	if a := findMatchingAsset(m, "darwin", "arm64"); a != nil {
-		t.Fatalf("matched %s", a.Name)
-	}
-	m.github = false
-	if a := findMatchingAsset(m, "darwin", "arm64"); a == nil || a.Name != other.Name {
-		t.Fatalf("direct manifest: %v", a)
-	}
 	exact := AssetInfo{Name: AssetName("9.9.9", "darwin", "arm64"), URL: "https://github.com/x/exact"}
-	m = &ReleaseManifest{Version: "v9.9.9", github: true, Assets: []AssetInfo{other, exact}}
-	if a := findMatchingAsset(m, "darwin", "arm64"); a == nil || a.Name != exact.Name {
-		t.Fatalf("exact: %v", a)
+	u := New(Options{OS: "darwin", Arch: "arm64"})
+	for _, github := range []bool{false, true} {
+		m := &ReleaseManifest{Version: "9.9.9", github: github, Assets: []AssetInfo{other}}
+		if _, err := u.resolveRelease(t.Context(), m, m.Version); !errors.Is(err, ErrAssetNotFound) {
+			t.Fatalf("github=%v: matched the wrong name: %v", github, err)
+		}
+		m.Assets = append(m.Assets, exact, exact)
+		if _, err := u.resolveRelease(t.Context(), m, m.Version); !errors.Is(err, ErrInvalidManifest) {
+			t.Fatalf("github=%v: duplicate: %v", github, err)
+		}
 	}
 }
 
@@ -361,6 +360,12 @@ func TestExactAssetOnly(t *testing.T) {
 	}
 	if targetBody(t, target) != "old" {
 		t.Fatal("binary changed")
+	}
+
+	// Even without a signing key a direct feed cannot promote a decoy
+	// through its OS and architecture fields.
+	if check, err := u.ForceCheck(t.Context()); !errors.Is(err, ErrAssetNotFound) && err != nil || check.UpdateAvailable || check.Asset != nil {
+		t.Fatalf("direct decoys: %+v %v", check, err)
 	}
 
 	// With the exact archive present, only it is downloaded.
@@ -668,5 +673,52 @@ func TestOldBinaryNameMatcher(t *testing.T) {
 	}
 	if _, err := os.Stat(outside); err != nil {
 		t.Error("link target removed")
+	}
+}
+
+func TestCheckRechecksLegacyOffers(t *testing.T) {
+	t.Setenv("GRAI_NO_AUTO_UPDATE", "")
+	rs := newReleaseServer(t)
+	exact := AssetName("9.9.9", runtime.GOOS, runtime.GOARCH)
+	archive := platformArchive(t, "new")
+	release := signTestRelease(t, exact, archive)
+	signedRelease(t, rs, archive, release.sums, release.sig, "")
+	u := New(Options{CurrentVersion: "1.0.0", GraiHome: t.TempDir(), ManifestURL: rs.URL + "/rel/manifest.json", ExtraKeys: release.keys})
+	for _, tc := range []struct {
+		name   string
+		signed bool
+	}{
+		{"grai-bin", true},
+		{AssetName("9.9.8", runtime.GOOS, runtime.GOARCH), true},
+		{exact, false},
+	} {
+		st := UpdateState{
+			LastCheckedAt: u.opts.Now(), CurrentVersion: "1.0.0", LatestVersion: "9.9.9",
+			UpdateAvailable: true, SignatureVerified: tc.signed,
+			Asset: &AssetInfo{OS: runtime.GOOS, Arch: runtime.GOARCH, Name: tc.name, URL: rs.URL + "/rel/" + tc.name, SHA256: sha256Hex(archive)},
+		}
+		if err := u.saveState(st); err != nil {
+			t.Fatal(err)
+		}
+		got, err := u.Check(t.Context())
+		if err != nil || got.Cached || !got.UpdateAvailable || got.Asset == nil || got.Asset.Name != exact || got.Asset.SHA256 != sha256Hex(archive) {
+			t.Fatalf("cached %q, signed=%t: %+v %v", tc.name, tc.signed, got, err)
+		}
+	}
+	if rs.fetched("/rel/" + exact) {
+		t.Fatal("a check fetched the archive")
+	}
+}
+
+func TestApplyRefusesRawBinaryInSignedRelease(t *testing.T) {
+	rs := newReleaseServer(t)
+	exact := AssetName("9.9.9", runtime.GOOS, runtime.GOARCH)
+	raw := []byte("a raw executable instead of an archive")
+	release := signTestRelease(t, exact, raw)
+	signedRelease(t, rs, raw, release.sums, release.sig, "")
+	u := New(Options{CurrentVersion: "1.0.0", ManifestURL: rs.URL + "/rel/manifest.json", ExtraKeys: release.keys})
+	target := writeTarget(t)
+	if _, err := u.ApplyRelease(t.Context(), ReleaseRequest{Target: target}); err == nil || !rs.fetched("/rel/"+exact) || targetBody(t, target) != "old" {
+		t.Fatalf("signed raw binary: %v", err)
 	}
 }
