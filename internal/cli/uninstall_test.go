@@ -5,7 +5,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/gaterook/grai/internal/platform"
 )
 
 func uninstallFixture(t *testing.T) *App {
@@ -115,5 +118,60 @@ func TestUninstallPreservesUnrelatedFiles(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(home, name)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%s: expected file to be gone, got %v", name, err)
 		}
+	}
+}
+
+func TestUninstallStopsOrphan(t *testing.T) {
+	app := uninstallFixture(t)
+	home := os.Getenv("GRAI_HOME")
+	if err := os.MkdirAll(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "grai.db"), []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := platform.AcquireEngineLock(t.Context(), home, platform.EngineLockOptions{Role: "daemon", Instance: "deadcafe"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	// A holder without an endpoint must not be mistaken for a stopped
+	// daemon. This one is the test itself, so no signal may be sent.
+	if err := stopForUninstall(t.Context(), home); err == nil || !strings.Contains(err.Error(), "cannot identify") {
+		t.Fatalf("uninstall skipped orphan verification: %v", err)
+	}
+	if code := Run(t.Context(), app, []string{"status"}); code == 0 || !strings.Contains(app.Stderr.(*bytes.Buffer).String(), "not answering") {
+		t.Fatalf("status: %d %s", code, app.Stderr)
+	}
+	if code := Run(t.Context(), app, []string{"uninstall", "--purge"}); code == 0 {
+		t.Fatal("removed live installation")
+	}
+	if _, err := os.Stat(app.ExePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// An explicit file-backed vault, never an OS keychain.
+	t.Setenv("GRAI_KEYSTORE", "file")
+	if err := platform.EnsureOwnerDir(filepath.Join(home, "vault")); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"keyring.json", "integrity-record.json", "integrity-registry.json"} {
+		data := []byte(`{"formatVersion":1,"vaultId":"test","mode":"file","keyProtection":"file","generation":1}`)
+		if err := os.WriteFile(filepath.Join(home, "vault", file), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{"daemon-start.log", "installed.json"} {
+		if err := os.WriteFile(filepath.Join(home, "run", file), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code := Run(t.Context(), app, []string{"uninstall", "--purge"}); code != 0 {
+		t.Fatal(app.Stderr)
+	}
+	if _, err := os.Lstat(home); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("purge left runtime files: %v", err)
 	}
 }

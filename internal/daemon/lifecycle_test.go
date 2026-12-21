@@ -67,6 +67,7 @@ func testHome(t *testing.T) string {
 	t.Helper()
 	home := shortTempDir(t)
 	t.Setenv("GRAI_HOME", home)
+	t.Setenv("GRAI_KEYSTORE", "file")
 	return home
 }
 

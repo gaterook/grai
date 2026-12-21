@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -70,6 +71,11 @@ func (a *App) cmdDaemon(ctx context.Context, args []string) error {
 		return errors.New("--runtime-dir is only available in unpackaged development builds")
 	}
 	if *foreground {
+		if output := daemon.StartLogWriter(a.HomeDir, os.Stderr); output != nil {
+			defer log.SetOutput(log.Writer())
+			log.SetOutput(output)
+			a.Stderr = output
+		}
 		return daemon.Run(ctx, daemon.RunConfig{
 			HomeDir:    a.HomeDir,
 			RuntimeDir: *runtimeDir,
@@ -89,9 +95,25 @@ func (a *App) cmdStatus(ctx context.Context, args []string) error {
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
-	var st ops.StatusReport
+	var st struct {
+		ops.StatusReport
+		Instance string `json:"instance,omitempty"`
+	}
 	err := daemon.CallCLIIfRunning(ctx, a.HomeDir, "status", nil, &st)
 	if err != nil {
+		if daemon.ConnectionRefused(err) {
+			return err
+		}
+		holder, held, lockErr := platform.EngineLockHolder(a.HomeDir)
+		if lockErr != nil {
+			return lockErr
+		}
+		if held {
+			if holder.Role != "daemon" {
+				return &platform.HomeInUseError{Home: a.HomeDir, PID: holder.PID, Role: holder.Role}
+			}
+			return fmt.Errorf("GRAI daemon (PID %d) is running but not answering; run grai stop.", holder.PID)
+		}
 		stopped := ops.StatusReport{
 			Running:         false,
 			Version:         version.Version,
@@ -124,12 +146,18 @@ func (a *App) cmdStatus(ctx context.Context, args []string) error {
 }
 
 func (a *App) cmdStop(ctx context.Context) error {
-	var res map[string]any
-	if err := daemon.CallCLIIfRunning(ctx, a.HomeDir, "shutdown", nil, &res); err != nil {
-		fmt.Fprintf(a.Stdout, "GRAI daemon is not running.\n")
-		return nil
+	result, err := daemon.Stop(ctx, a.HomeDir, false)
+	if err != nil {
+		return err
 	}
-	fmt.Fprintf(a.Stdout, "GRAI daemon stopped.\n")
+	switch {
+	case result.PID == 0:
+		fmt.Fprintln(a.Stdout, "GRAI daemon is not running.")
+	case result.Unreachable:
+		fmt.Fprintf(a.Stdout, "Stopped an unreachable GRAI daemon (PID %d).\n", result.PID)
+	default:
+		fmt.Fprintln(a.Stdout, "GRAI daemon stopped.")
+	}
 	return nil
 }
 
@@ -141,14 +169,31 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) error {
 	}
 	var rep ops.DoctorReport
 	if err := daemon.CallCLIIfRunning(ctx, a.HomeDir, "doctor", nil, &rep); err != nil {
-		eng, oerr := ops.Open(ops.Config{HomeDir: a.HomeDir})
+		if daemon.ConnectionRefused(err) {
+			return err
+		}
+		eng, oerr := ops.OpenContext(ctx, ops.Config{HomeDir: a.HomeDir, ReadOnly: true, Role: "doctor"})
 		if oerr != nil {
+			switch {
+			case errors.Is(oerr, vault.ErrNoVault), errors.Is(oerr, os.ErrNotExist):
+				return fmt.Errorf("GRAI must start once before an offline check: %w", oerr)
+			case errors.Is(oerr, platform.ErrBadPermissions):
+				return fmt.Errorf("GRAI needs owner-only permissions for an offline check: %w", oerr)
+			}
 			return oerr
 		}
 		defer eng.Close(context.Background())
 		rep, err = eng.Doctor(ctx)
 		if err != nil {
 			return err
+		}
+		if busy := eng.HomeInUse(); busy != nil {
+			detail := busy.Error()
+			if busy.Role == "daemon" {
+				detail = fmt.Sprintf("GRAI is in use by daemon %d, which is not answering. Run grai stop, then try again.", busy.PID)
+			}
+			rep.OK = false
+			rep.Checks = append(rep.Checks, ops.DoctorCheck{Name: "daemon", Detail: detail})
 		}
 	}
 	if *asJSON {

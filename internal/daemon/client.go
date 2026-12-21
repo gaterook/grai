@@ -10,7 +10,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"os/exec"
 	"slices"
 	"strings"
 	"sync"
@@ -24,7 +23,7 @@ import (
 
 // EnsureDaemon ensures a shared GRAI daemon of at least the current version & protocol
 // is running for homeDir. If an older daemon is running, it triggers drain_restart and
-// launches exePath detached. Concurrent callers synchronize via platform.AcquireStartLock.
+// launches exePath detached. Concurrent callers synchronize via platform.AcquireStartLockContext.
 func EnsureDaemon(ctx context.Context, homeDir, exePath string) (Meta, error) {
 	if strings.TrimSpace(homeDir) == "" {
 		var err error
@@ -41,68 +40,36 @@ func EnsureDaemon(ctx context.Context, homeDir, exePath string) (Meta, error) {
 		}
 	}
 
-	// Fast path: check if an up-to-date daemon is already listening.
-	if meta, alive := probeDaemon(homeDir); alive && !needsRestart(meta) {
+	if meta, alive, err := probeAfterRepair(ctx, homeDir); err != nil {
+		return Meta{}, err
+	} else if alive && !needsRestart(meta) {
 		return meta, nil
 	}
-
-	// Synchronized startup / upgrade handoff across concurrent MCP hosts (Codex + Claude Desktop).
-	lock, err := platform.AcquireStartLock(homeDir)
+	lock, err := platform.AcquireStartLockContext(ctx, homeDir)
 	if err != nil {
 		return Meta{}, fmt.Errorf("daemon: acquire start lock: %w", err)
 	}
 	defer lock.Close()
-
-	if meta, alive := probeDaemon(homeDir); alive {
+	if meta, alive, err := probeAfterRepair(ctx, homeDir); err != nil {
+		return Meta{}, err
+	} else if alive {
 		if !needsRestart(meta) {
 			return meta, nil
 		}
-		// Graceful daemon handoff: ask older daemon to drain active calls and exit!
-		var dummy map[string]any
-		_ = CallCLIIfRunning(ctx, homeDir, "drain_restart", nil, &dummy)
-		waitUntilStopped(homeDir, 5*time.Second)
-	}
-
-	cmd := exec.Command(exePath, "daemon", "--foreground")
-	platform.ConfigureDetached(cmd)
-	cmd.Stdin = nil
-	cmd.Stdout = nil
-	cmd.Stderr = nil
-	cmd.Env = setEnvVar(os.Environ(), "GRAI_HOME", homeDir)
-
-	if err := cmd.Start(); err != nil {
-		return Meta{}, fmt.Errorf("daemon: spawn detached daemon (%s): %w", exePath, err)
-	}
-	_ = cmd.Process.Release()
-
-	// Hold daemon.lock until the spawned daemon is listening AND daemon.json is written,
-	// so concurrent MCP hosts (Codex + Claude Desktop) serialize cleanly and attach to the
-	// exact same single daemon PID without spawning duplicate daemons.
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if meta, alive := probeDaemon(homeDir); alive && !needsRestart(meta) {
-			return meta, nil
+		var old Meta
+		rpc, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := CallCLIIfRunning(rpc, homeDir, "drain_restart", nil, &old); err != nil {
+			return Meta{}, err
 		}
-		select {
-		case <-ctx.Done():
-			return Meta{}, ctx.Err()
-		case <-time.After(20 * time.Millisecond):
+		if old.PID == 0 {
+			old = meta
+		}
+		if err := waitUntilStopped(ctx, homeDir, old, engineWait, systemControl()); err != nil {
+			return Meta{}, err
 		}
 	}
-	return Meta{}, fmt.Errorf("daemon: timed out waiting for GRAI daemon at %s", platform.DaemonAddress(homeDir))
-}
-
-func probeDaemon(homeDir string) (Meta, bool) {
-	conn, err := platform.DialDaemon(homeDir, 250*time.Millisecond)
-	if err != nil {
-		return Meta{}, false
-	}
-	_ = conn.Close()
-	meta, err := ReadMeta(homeDir)
-	if err != nil || meta.PID <= 0 {
-		return Meta{}, false
-	}
-	return meta, true
+	return spawnDaemon(ctx, homeDir, exePath)
 }
 
 func needsRestart(meta Meta) bool {
@@ -125,16 +92,15 @@ func needsRestartFor(meta Meta, current version.Info, index packages.Index) bool
 	return !meta.GoWorkers && hasGoWorkers(index)
 }
 
-func waitUntilStopped(homeDir string, timeout time.Duration) {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		conn, err := platform.DialDaemon(homeDir, 100*time.Millisecond)
-		if err != nil {
-			return
-		}
-		_ = conn.Close()
-		time.Sleep(30 * time.Millisecond)
+func bridgeError(err error) error {
+	if ConnectionRefused(err) {
+		return errors.New("GRAI is unavailable: its local connection point is held by a process GRAI does not trust. The person can see the details with grai status.")
 	}
+	var failed *StartError
+	if errors.As(err, &failed) {
+		return errors.New(failed.Error())
+	}
+	return err
 }
 
 func uninstalling(home string) bool {
@@ -150,8 +116,12 @@ func ProxyMCPStdio(ctx context.Context, homeDir, exePath, clientName, endpointSl
 	if uninstalling(homeDir) {
 		return nil
 	}
-	if _, err := EnsureDaemon(ctx, homeDir, exePath); err != nil {
-		return err
+	// Leave time for attachment and initialize within Codex's 60 s startup budget.
+	start, cancel := context.WithTimeout(ctx, 50*time.Second)
+	_, err := EnsureDaemon(start, homeDir, exePath)
+	cancel()
+	if err != nil {
+		return bridgeError(err)
 	}
 	return proxyMCPStdio(ctx, mcpProxyOptions{
 		homeDir:         homeDir,
@@ -486,6 +456,9 @@ func proxyMCPStdio(ctx context.Context, opts mcpProxyOptions, stdin io.Reader, s
 	dialAndAttach := func(dialTimeout time.Duration, replayInit bool) error {
 		conn, derr := platform.DialDaemon(opts.homeDir, dialTimeout)
 		if derr != nil {
+			if refusal := endpointError(opts.homeDir, derr); refusal != nil {
+				return refusal
+			}
 			return derr
 		}
 		if _, werr := conn.Write(hsLine); werr != nil {
@@ -558,11 +531,16 @@ func proxyMCPStdio(ctx context.Context, opts mcpProxyOptions, stdin io.Reader, s
 					remaining = 500 * time.Millisecond
 				}
 				stepCtx, cancelStep := context.WithTimeout(reconnectCtx, remaining)
-				_, _ = EnsureDaemon(stepCtx, opts.homeDir, opts.exePath)
+				_, startErr := EnsureDaemon(stepCtx, opts.homeDir, opts.exePath)
 				cancelStep()
+				if ConnectionRefused(startErr) {
+					return startErr
+				}
 			}
 			if err := dialAndAttach(500*time.Millisecond, true); err == nil {
 				return nil
+			} else if ConnectionRefused(err) {
+				return err
 			}
 			if time.Now().After(deadline) {
 				return fmt.Errorf("daemon: reconnect timed out after %s", opts.reconnectBudget)
@@ -594,6 +572,9 @@ func proxyMCPStdio(ctx context.Context, opts mcpProxyOptions, stdin io.Reader, s
 			return nil
 		}
 		if rerr := reconnectAndReplay(); rerr != nil {
+			if ConnectionRefused(rerr) {
+				return failAllInflight(bridgeError(rerr).Error())
+			}
 			if errors.Is(rerr, io.ErrClosedPipe) {
 				return rerr
 			}
@@ -618,7 +599,7 @@ func proxyMCPStdio(ctx context.Context, opts mcpProxyOptions, stdin io.Reader, s
 
 	// Initial connection to the daemon.
 	if err := dialAndAttach(5*time.Second, false); err != nil {
-		return err
+		return bridgeError(err)
 	}
 
 	for {
@@ -659,7 +640,11 @@ func proxyMCPStdio(ctx context.Context, opts mcpProxyOptions, stdin io.Reader, s
 						return nil
 					}
 					if idKey != "" && env.Method != "" {
-						if err := writeHostRPCError(env.ID, "GRAI daemon unavailable; please retry"); err != nil {
+						message := "GRAI daemon unavailable; please retry"
+						if ConnectionRefused(rerr) {
+							message = bridgeError(rerr).Error()
+						}
+						if err := writeHostRPCError(env.ID, message); err != nil {
 							return err
 						}
 					}
@@ -760,11 +745,19 @@ func CallCLI(ctx context.Context, homeDir, exePath, method string, params any, o
 
 // CallCLIIfRunning executes one CLI RPC method against an already-running daemon without spawning one.
 func CallCLIIfRunning(ctx context.Context, homeDir, method string, params any, out any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	conn, err := platform.DialDaemon(homeDir, 2*time.Second)
 	if err != nil {
+		if refusal := endpointError(homeDir, err); refusal != nil {
+			return refusal
+		}
 		return err
 	}
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)

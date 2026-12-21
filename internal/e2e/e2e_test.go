@@ -145,32 +145,13 @@ func stopDaemonCleanup(binPath, graiHome string) {
 	if binPath == "" || graiHome == "" {
 		return
 	}
-	var pid int
-	if meta, err := daemon.ReadMeta(graiHome); err == nil {
-		pid = meta.PID
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// stop waits for the engine lock and verifies any unreachable daemon.
+	// Never signal a PID read from a file after the process may have exited.
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binPath, "stop")
 	cmd.Env = isolatedEnv(graiHome, "")
 	_ = cmd.Run()
-
-	// Wait briefly for daemon exit; force kill if lingering.
-	if pid > 0 {
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			if _, err := os.Stat(filepath.Join(graiHome, "run", "daemon.json")); os.IsNotExist(err) {
-				break
-			}
-			time.Sleep(30 * time.Millisecond)
-		}
-		if proc, err := os.FindProcess(pid); err == nil {
-			// Check if still alive on Unix before killing.
-			if err := exec.Command("kill", "-0", strconv.Itoa(pid)).Run(); err == nil {
-				_ = proc.Kill()
-			}
-		}
-	}
 }
 
 func isolatedEnv(graiHome, fakeUserHome string) []string {

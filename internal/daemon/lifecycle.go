@@ -45,9 +45,15 @@ func waitForLegacy(ctx context.Context, home string) error {
 	return nil
 }
 
+// ConnectionRefused identifies an unsafe endpoint. Callers must report this
+// refusal instead of treating it as a stopped daemon.
+func ConnectionRefused(err error) bool {
+	return errors.Is(err, platform.ErrForeignDaemon) || errors.Is(err, platform.ErrUnverifiedDaemon) ||
+		errors.Is(err, platform.ErrPipeNameHeld) || errors.Is(err, platform.ErrSymlink)
+}
+
 func endpointError(home string, err error) error {
-	if errors.Is(err, platform.ErrForeignDaemon) || errors.Is(err, platform.ErrUnverifiedDaemon) ||
-		errors.Is(err, platform.ErrPipeNameHeld) || errors.Is(err, platform.ErrSymlink) {
+	if ConnectionRefused(err) {
 		return err
 	}
 	if errors.Is(err, platform.ErrPipeBusy) {

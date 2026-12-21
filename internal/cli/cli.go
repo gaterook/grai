@@ -15,6 +15,7 @@ import (
 	"github.com/gaterook/grai/internal/daemon"
 	"github.com/gaterook/grai/internal/platform"
 	"github.com/gaterook/grai/internal/version"
+	"golang.org/x/term"
 )
 
 // App holds injectable IO and paths for testable CLI execution.
@@ -116,6 +117,12 @@ func Run(ctx context.Context, app *App, args []string) int {
 			return 0
 		}
 		fmt.Fprintf(app.Stderr, "Error: %v\n", err)
+		var startErr *daemon.StartError
+		if cmd != "mcp" && errors.As(err, &startErr) && startErr.LastLine != "" {
+			if stderr, ok := app.Stderr.(*os.File); ok && term.IsTerminal(int(stderr.Fd())) {
+				fmt.Fprintf(stderr, "Last daemon log line: %q\n", startErr.LastLine)
+			}
+		}
 		return 1
 	}
 	return 0

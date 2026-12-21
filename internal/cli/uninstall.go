@@ -9,8 +9,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
-	"time"
 
 	"github.com/gaterook/grai/internal/clients"
 	"github.com/gaterook/grai/internal/daemon"
@@ -86,47 +84,49 @@ func (a *App) cmdUninstall(ctx context.Context, args []string) error {
 func (a *App) uninstall(ctx context.Context, root *os.Root, purge bool, info os.FileInfo) (result error) {
 	home := a.HomeDir
 	if root != nil {
-		// A fresh installation can have a detached prefetch but no daemon yet.
-		if _, err := root.Lstat("run"); errors.Is(err, os.ErrNotExist) && packages.Installed(root) {
+		// Take all three locks even for an offline installation. An engine
+		// must not open the database or vault while they are being removed.
+		if _, err := root.Lstat("run"); errors.Is(err, os.ErrNotExist) {
 			if err := platform.EnsureOwnerDir(platform.RunDir(home)); err != nil {
 				return err
 			}
 		}
-		if _, err := root.Lstat("run"); err == nil {
-			if err := platform.CheckOwnerOnly(platform.RunDir(home), true); err != nil {
-				return err
-			}
-			start, err := platform.AcquireStartLock(home)
-			if err != nil {
-				return err
-			}
-			defer start.Close()
-			bind, err := platform.AcquireBindLock(home)
-			if err != nil {
-				return err
-			}
-			defer bind.Close()
-			// Tell the stdio bridges to exit on disconnect instead of respawning
-			// the daemon. Keep both startup locks until all launchers are gone.
-			marker := platform.UninstallMarker(home)
-			if err := os.Mkdir(marker, 0700); err != nil {
-				// Recover a marker left by an interrupted uninstall. The
-				// startup locks exclude any other live uninstaller.
-				if !errors.Is(err, os.ErrExist) || platform.CheckOwnerOnly(marker, true) != nil {
-					return err
-				}
-			}
-			defer func() {
-				if result != nil {
-					_ = os.Remove(marker)
-				}
-			}()
-			if err := stopForUninstall(ctx, home); err != nil {
-				return err
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
+		if err := platform.CheckOwnerOnly(platform.RunDir(home), true); err != nil {
 			return err
 		}
+		start, err := platform.AcquireStartLockContext(ctx, home)
+		if err != nil {
+			return err
+		}
+		defer start.Close()
+		bind, err := platform.AcquireBindLock(home)
+		if err != nil {
+			return err
+		}
+		defer bind.Close()
+		// Tell the stdio bridges to exit on disconnect instead of respawning
+		// the daemon. Keep both startup locks until all launchers are gone.
+		marker := platform.UninstallMarker(home)
+		if err := os.Mkdir(marker, 0700); err != nil {
+			// Recover a marker left by an interrupted uninstall. The
+			// startup locks exclude any other live uninstaller.
+			if !errors.Is(err, os.ErrExist) || platform.CheckOwnerOnly(marker, true) != nil {
+				return err
+			}
+		}
+		defer func() {
+			if result != nil {
+				_ = os.Remove(marker)
+			}
+		}()
+		if err := stopForUninstall(ctx, home); err != nil {
+			return err
+		}
+		engine, err := platform.AcquireEngineLock(ctx, home, platform.EngineLockOptions{Role: "uninstall"})
+		if err != nil {
+			return err
+		}
+		defer engine.Close()
 	}
 	notes, err := clients.Disconnect(ctx, clients.Options{HomeDir: home, BinaryPath: a.ExePath})
 	for _, note := range notes {
@@ -209,44 +209,26 @@ func uninstallHome(home string) (*os.Root, error) {
 	return nil, fmt.Errorf("no GRAI installation recognized in %q, check GRAI_HOME", home)
 }
 
-// The shutdown acknowledgement precedes the final database flush. daemon.json
-// disappears only after the service has closed its engine and local web server.
-func stopForUninstall(parent context.Context, home string) error {
-	// A package-only install has no daemon. In particular the custom home
-	// can be longer than the platform's Unix socket path limit.
+// A package-only installation may have a home path longer than the Unix
+// socket limit. Skip the dial only if there is no evidence of a live engine.
+func stopForUninstall(ctx context.Context, home string) error {
 	_, metaErr := os.Lstat(platform.DaemonMetaPath(home))
 	_, socketErr := os.Lstat(platform.SocketPath(home))
 	if runtime.GOOS != "windows" && errors.Is(metaErr, os.ErrNotExist) && errors.Is(socketErr, os.ErrNotExist) {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
-	defer cancel()
-	// Older daemons understand shutdown and ignore the optional parameter.
-	var reply struct{ BridgesStopped bool }
-	err := daemon.CallCLIIfRunning(ctx, home, "shutdown", map[string]bool{"uninstall": true}, &reply)
-	legacy := err == nil && !reply.BridgesStopped
-	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ECONNREFUSED) {
-		return fmt.Errorf("stop GRAI daemon: %w", err)
-	}
-	for {
-		_, err := os.Lstat(platform.DaemonMetaPath(home))
-		if errors.Is(err, os.ErrNotExist) {
-			// Keep the start lock through one legacy reconnect window only
-			// when the old daemon could not confirm that its bridges exited.
-			if legacy {
-				return daemon.WaitForLegacyBridges(parent)
-			}
-			return nil
-		}
-		if err != nil {
+		if _, held, err := platform.EngineLockHolder(home); err != nil || !held {
 			return err
 		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("could not verify daemon shutdown: %w", ctx.Err())
-		case <-time.After(25 * time.Millisecond):
-		}
 	}
+	result, err := daemon.Stop(ctx, home, true)
+	if err != nil {
+		return fmt.Errorf("stop GRAI daemon: %w", err)
+	}
+	// Keep both startup locks through a reconnect window if the stopped
+	// daemon could not confirm its legacy bridges exited.
+	if result.PID != 0 && !result.BridgesStopped {
+		return daemon.WaitForLegacyBridges(ctx)
+	}
+	return nil
 }
 
 func removeInstallation(root *os.Root, purge bool) error {
@@ -309,7 +291,7 @@ func removeInstallation(root *os.Root, purge bool) error {
 // Windows requires us to close lock handles before deleting them.
 // os.ErrExist matches non-empty directories on all three platforms.
 func finishCleanup(root *os.Root, purge bool) error {
-	for _, lock := range []string{"run/daemon.lock", "run/daemon-bind.lock", "run/engine.lock", "run/uninstalling"} {
+	for _, lock := range []string{"run/daemon.lock", "run/daemon-bind.lock", "run/engine.lock", "run/daemon-start.log", "run/installed.json", "run/daemon.json", "run/uninstalling"} {
 		if err := root.Remove(lock); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
