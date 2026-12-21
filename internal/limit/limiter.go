@@ -172,15 +172,21 @@ func limitTable(r gpp.ToolResult, limits gpp.Limits, maxBytes, elapsedMs int64) 
 		keep = maxRows
 	}
 	reason := ""
-	if r.Truncated {
-		reason = r.TruncatedReason
-	} else if keep < total {
+	if keep < total {
 		reason = "row_limit"
+		r = withoutTableCursor(r)
+	} else if r.Truncated {
+		reason = r.TruncatedReason
 	}
 
 	shaped := buildTableResult(r, keep, reason, elapsedMs)
 	if Size(shaped) > maxBytes {
-		lo, hi := 0, keep
+		if keep == total && keep > 0 {
+			r = withoutTableCursor(r)
+		}
+		// The full candidate already failed with its cursor. Only a
+		// strictly shorter prefix may use the cursor-free representation.
+		lo, hi := 0, max(0, keep-1)
 		for lo < hi {
 			mid := (lo + hi + 1) / 2
 			if Size(buildTableResult(r, mid, "size_limit", elapsedMs)) <= maxBytes {
@@ -200,6 +206,97 @@ func limitTable(r gpp.ToolResult, limits gpp.Limits, maxBytes, elapsedMs int64) 
 		}
 	}
 	return shaped
+}
+
+// A worker cursor points past every row it returned. If GRAI shows only
+// a prefix it cannot safely advance that cursor. Remove the copies once,
+// before sizing any prefixes, without modifying the worker result or cells.
+func withoutTableCursor(r gpp.ToolResult) gpp.ToolResult {
+	table := *r.Table
+	cursor := table.NextCursor
+	table.NextCursor = ""
+	r.Table = &table
+	r.StructuredContent = withoutTableCursorMeta(r.StructuredContent)
+	r.Meta = withoutTableCursorMeta(r.Meta)
+	content := make([]gpp.Content, 0, len(r.Content))
+	for _, block := range r.Content {
+		block.Meta = withoutTableCursorMeta(block.Meta)
+		// Snowflake includes a separate instruction to pass nextCursor.
+		// A worker may also repeat the token alongside other warnings.
+		if block.Text != nil && (cursor != "" || strings.Contains(*block.Text, "nextCursor") || strings.Contains(*block.Text, "More rows: call again with cursor ")) {
+			var kept strings.Builder
+			for line := range strings.SplitAfterSeq(*block.Text, "\n") {
+				if !tableCursorNote(strings.TrimSpace(line), cursor) {
+					kept.WriteString(line)
+				}
+			}
+			if kept.Len() == 0 {
+				continue
+			}
+			text := kept.String()
+			block.Text = &text
+		}
+		content = append(content, block)
+	}
+	r.Content = content
+	return r
+}
+
+// Opaque cursor values can be as short as "1". Match an explicit paging
+// instruction or a token on a line of its own, never an arbitrary substring.
+func tableCursorNote(line, cursor string) bool {
+	if cursor != "" && line == cursor {
+		return true
+	}
+	lower := strings.ToLower(line)
+	if strings.Contains(lower, "pass nextcursor") || strings.Contains(lower, "use nextcursor") ||
+		strings.Contains(lower, "more rows: call again with cursor ") {
+		return true
+	}
+	if cursor == "" {
+		return false
+	}
+	i := strings.LastIndex(line, cursor)
+	return i >= 0 && strings.HasSuffix(strings.TrimRight(strings.ToLower(line[:i]), " :=\t"), "cursor") &&
+		strings.Trim(line[i+len(cursor):], " .\t") == ""
+}
+
+func withoutTableCursorMeta(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	v, err := canonical.DecodeValue(raw)
+	if err != nil {
+		return nil
+	}
+	if !removeTableCursors(v) {
+		return raw
+	}
+	clean, _ := json.Marshal(v)
+	return clean
+}
+
+// Only visit metadata. In particular, a column named nextCursor is data.
+func removeTableCursors(v any) bool {
+	changed := false
+	switch node := v.(type) {
+	case map[string]any:
+		for k, value := range node {
+			if strings.EqualFold(k, "nextCursor") {
+				delete(node, k)
+				changed = true
+			} else if removeTableCursors(value) {
+				changed = true
+			}
+		}
+	case []any:
+		for _, value := range node {
+			if removeTableCursors(value) {
+				changed = true
+			}
+		}
+	}
+	return changed
 }
 
 func buildTableResult(r gpp.ToolResult, rows int, reason string, elapsedMs int64) gpp.ToolResult {
