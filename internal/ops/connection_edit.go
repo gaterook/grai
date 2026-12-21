@@ -157,6 +157,9 @@ func (e *Engine) TestConnectionEdit(ctx context.Context, idOrName string, req Te
 		}
 	}
 
+	if err := e.checkLocalPathSettings(conn.Type, cfgMap); err != nil {
+		return gpp.TestResult{Error: &gpp.TestError{Code: "LOCAL_FILE", Message: err.Error()}}, nil
+	}
 	overrides, overrideSources, _, cleanup, err := e.resolveEditSecrets(ctx, req.Secrets, req.SecretSources)
 	if err != nil {
 		return gpp.TestResult{}, err
@@ -279,6 +282,9 @@ func (e *Engine) UpdateConnectionFromUI(ctx context.Context, idOrName string, re
 		cfgBytes = json.RawMessage(b)
 	}
 
+	if err := e.checkLocalPathJSON(conn.Type, cfgBytes); err != nil {
+		return ConnectionEditView{}, err
+	}
 	resolvedSecrets, secretSources, secretMetas, cleanup, err := e.resolveEditSecrets(ctx, req.Secrets, req.SecretSources)
 	if err != nil {
 		return ConnectionEditView{}, err

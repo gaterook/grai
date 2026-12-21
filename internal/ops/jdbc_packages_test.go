@@ -221,7 +221,8 @@ func TestAccessWritePaths(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return localDBWriteDirs(gpp.ConnectionConfig{Type: "msaccess", Config: raw}, home)
+		files, _ := (&Engine{homeDir: home}).localDBFiles(gpp.ConnectionConfig{Type: "msaccess", Config: raw})
+		return files
 	}
 	seed := func(path, signature string) string {
 		t.Helper()

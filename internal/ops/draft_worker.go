@@ -47,7 +47,7 @@ const draftExitWait = 2 * time.Second
 const draftBusyMessage = "Too many draft tests and form lookups are running at once. Try again in a moment."
 
 // hostSpecFor returns the module and the host spec for a connector type.
-func (e *Engine) hostSpecFor(connType string, rwPaths []string) (ModuleInfo, gpp.HostSpec, error) {
+func (e *Engine) hostSpecFor(connType string) (ModuleInfo, gpp.HostSpec, error) {
 	mod, ok := e.runtime.ByType[strings.ToLower(strings.TrimSpace(connType))]
 	if !ok {
 		return ModuleInfo{}, gpp.HostSpec{}, fmt.Errorf("no JVM module JAR discovered for connector type %q", connType)
@@ -56,18 +56,14 @@ func (e *Engine) hostSpecFor(connType string, rwPaths []string) (ModuleInfo, gpp
 	if err := e.configurePackagedHost(&spec, mod); err != nil {
 		return ModuleInfo{}, gpp.HostSpec{}, err
 	}
-	if len(rwPaths) > 0 {
-		spec.ReadWritePaths = append(spec.ReadWritePaths, rwPaths...)
-	}
 	return mod, spec, nil
 }
 
 // draftHost starts a disposable worker for one call on unsaved settings.
-// Only rwPaths, the paths of the call's own configuration, are writable. The
-// caller must call release once the call is over and its failure, if any,
-// was read with draftWorkerFailure.
-func (e *Engine) draftHost(ctx context.Context, connType string, byModel bool, rwPaths ...string) (mod ModuleInfo, hp *gpp.HostProcess, release func() gpp.HostExit, err error) {
-	mod, spec, err := e.hostSpecFor(connType, rwPaths)
+// It gets no database write grants. Call release once the call is over
+// and its failure, if any, was read with draftWorkerFailure.
+func (e *Engine) draftHost(ctx context.Context, connType string, byModel bool) (mod ModuleInfo, hp *gpp.HostProcess, release func() gpp.HostExit, err error) {
+	mod, spec, err := e.hostSpecFor(connType)
 	if err != nil {
 		return ModuleInfo{}, nil, nil, err
 	}

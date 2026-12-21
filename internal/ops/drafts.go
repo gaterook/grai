@@ -68,6 +68,9 @@ func (e *Engine) CreateDraft(ctx context.Context, req CreateDraftRequest) (Draft
 		}
 	}
 
+	if err := e.checkLocalPathSettings(connType, cfgMap); err != nil {
+		return DraftSummary{}, err
+	}
 	cfgBytes, err := json.Marshal(cfgMap)
 	if err != nil {
 		return DraftSummary{}, fmt.Errorf("%w: invalid config JSON: %v", ErrInvalidInput, err)
@@ -133,6 +136,9 @@ func (e *Engine) PatchDraft(ctx context.Context, draftID string, configPatch map
 		if err := refusePersonOnlyChanges(cfgMap, merged); err != nil {
 			return DraftSummary{}, err
 		}
+	}
+	if err := e.checkLocalPathSettings(d.Type, merged); err != nil {
+		return DraftSummary{}, err
 	}
 	cfgBytes, err := json.Marshal(merged)
 	if err != nil {
@@ -215,6 +221,9 @@ func (e *Engine) ImportDraftSecret(ctx context.Context, req ImportDraftSecretReq
 		mergeConfigMaps(cfgMap, res.DSN.NonSecretConfig)
 		if d.Type == "" && res.DSN.Type != "" {
 			d.Type = res.DSN.Type
+		}
+		if err := e.checkLocalPathSettings(d.Type, cfgMap); err != nil {
+			return ImportDraftSecretResult{}, err
 		}
 		for ptr, secBytes := range res.DSN.Secrets {
 			fieldPtr := ptr
@@ -377,6 +386,9 @@ func (e *Engine) TestDraftWithOptions(ctx context.Context, draftID string, opts 
 		}
 
 		updatedCfg := deepMergeMap(cfgMap, patchMap)
+		if err := e.checkLocalPathSettings(d.Type, updatedCfg); err != nil {
+			return res, err
+		}
 		cfgBytes, merr := json.Marshal(updatedCfg)
 		if merr != nil {
 			break
@@ -476,6 +488,9 @@ func (e *Engine) TestConnectionWithOptions(ctx context.Context, idOrName string,
 		}
 
 		updatedCfg := deepMergeMap(cfgMap, patchMap)
+		if err := e.checkLocalPathSettings(conn.Type, updatedCfg); err != nil {
+			return res, err
+		}
 		cfgBytes, merr := json.Marshal(updatedCfg)
 		if merr != nil {
 			break
@@ -558,6 +573,10 @@ func (e *Engine) CommitDraft(ctx context.Context, req CommitDraftRequest) (Commi
 			Connection: &sum,
 			ToolCount:  toolCount,
 		}, nil
+	}
+
+	if err := e.checkLocalPathJSON(d.Type, d.ConfigJSON); err != nil {
+		return CommitDraftResult{}, err
 	}
 
 	// AI channel: create 1-click change_request approval.
@@ -719,6 +738,9 @@ func (e *Engine) CommitDraft(ctx context.Context, req CommitDraftRequest) (Commi
 func (e *Engine) commitDraftDirect(ctx context.Context, d store.ConnectionDraft, ep store.Endpoint, actor string) (ConnectionSummary, int, error) {
 	if !store.VerifyEndpoint(e.vault, ep) {
 		return ConnectionSummary{}, 0, store.ErrRowChanged
+	}
+	if err := e.checkLocalPathJSON(d.Type, d.ConfigJSON); err != nil {
+		return ConnectionSummary{}, 0, err
 	}
 	connID, err := randomPrefixedID("cn_")
 	if err != nil {
@@ -890,6 +912,10 @@ func (e *Engine) stageDirectSubmission(ctx context.Context, sub DirectConnection
 		if err := refusePersonOnlyChanges(nil, sub.Config); err != nil {
 			return store.ConnectionDraft{}, err
 		}
+	}
+
+	if err := e.checkLocalPathSettings(connType, sub.Config); err != nil {
+		return store.ConnectionDraft{}, err
 	}
 
 	// Collect any WebCrypto encrypted envelopes so they share one atomic ticket consumption.

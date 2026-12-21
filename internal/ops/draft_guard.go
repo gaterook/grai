@@ -75,10 +75,11 @@ type DraftTestOptions struct {
 // isPersonOnlyField reports whether the setting at path is a trust anchor or a grant:
 // pinned SSH host keys and known_hosts lines, a pinned Kubernetes cluster and the proxy
 // GRAI reaches a cluster through, HTTP CA certificates and certificate pins,
-// permission to run a kubeconfig credential command or an Azure CLI command, and the
-// services SSH may restart. GRAI's page fills most of them in when the person accepts
-// a test's confirmation. Names match whatever their letter case, the way Go's JSON
-// decoder matches them to a worker's settings.
+// permission to run a kubeconfig credential command or an Azure CLI command,
+// the services SSH may restart and data folders DuckDB queries may read.
+// GRAI's page fills most of them in when the person accepts a test's confirmation.
+// Names match whatever their letter case, the way Go's JSON decoder matches them
+// to a worker's settings.
 func isPersonOnlyField(path []string) bool {
 	n := len(path)
 	if n == 0 {
@@ -86,7 +87,7 @@ func isPersonOnlyField(path []string) bool {
 	}
 	switch foldKey(path[n-1]) {
 	case foldKey("hostKeys"), foldKey("pinnedCluster"), foldKey("trustedExec"), foldKey("allowExecPlugin"),
-		foldKey("trustedCli"), foldKey("restartableUnits"):
+		foldKey("trustedCli"), foldKey("restartableUnits"), foldKey("dataFolders"):
 		return true
 	case foldKey("proxy"):
 		// The Kubernetes connector's proxy, a top-level setting; a header or variable

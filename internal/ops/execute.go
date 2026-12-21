@@ -9,8 +9,6 @@ import (
 	"io"
 	"math"
 	"net/url"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -89,6 +87,9 @@ func (t *taintWithFingerprints) Clear() {
 // runConnectorTest tests a connection. A saved connection is tested on its
 // module's shared worker, unsaved settings on a disposable worker of their own.
 func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionConfig, provider gpp.SecretProvider, caller testCaller) (gpp.TestResult, error) {
+	if err := e.checkDispatchPaths(connCfg.Type, connCfg.Config); err != nil {
+		return gpp.TestResult{Error: &gpp.TestError{Code: "LOCAL_FILE", Message: err.Error()}}, nil
+	}
 	isDraft := caller != savedConnection
 	if connCfg.Type == "mcp-server" {
 		var callTaint *taintWithFingerprints
@@ -139,14 +140,14 @@ func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionCon
 	)
 	if isDraft {
 		var release func() gpp.HostExit
-		mod, hp, release, err = e.draftHost(ctx, connCfg.Type, caller == draftByModel, localDBWriteDirs(connCfg, e.homeDir)...)
+		mod, hp, release, err = e.draftHost(ctx, connCfg.Type, caller == draftByModel)
 		if err != nil {
 			return gpp.TestResult{OK: false, Error: draftStartFailure(err)}, nil
 		}
 		// Deferred first, so it runs last: after the call token is closed.
 		defer release()
 	} else {
-		mod, hp, err = e.getConnectorHost(ctx, connCfg.Type, localDBWriteDirs(connCfg, e.homeDir)...)
+		mod, hp, err = e.getConnectorHost(ctx, connCfg.Type)
 		if err != nil {
 			return gpp.TestResult{OK: false, Error: &gpp.TestError{Code: "RUNTIME_UNAVAILABLE", Message: err.Error()}}, nil
 		}
@@ -299,6 +300,11 @@ func (e *Engine) CheckConnectionHealth(ctx context.Context, idOrName string) (Co
 		return h, nil
 	}
 
+	if err := e.checkDispatchPaths(conn.Type, conn.ConfigJSON); err != nil {
+		h := ConnectionHealth{State: "unhealthy", Message: err.Error(), CheckedAt: e.store.Now().UTC()}
+		e.setConnectionHealth(conn.ID, h)
+		return h, nil
+	}
 	fields, _ := e.store.ListSecretFields(ctx, conn.ID)
 	callTaint := newConnectionCallTaint(conn.Name, conn.Type, conn.ConfigJSON)
 	defer callTaint.Clear()
@@ -380,7 +386,7 @@ func (e *Engine) CheckConnectionHealth(ctx context.Context, idOrName string) (Co
 	}.WithComputedHash()
 
 	startCtx, startCancel := context.WithTimeout(ctx, healthHostStartTimeout)
-	mod, hp, err := e.getConnectorHost(startCtx, conn.Type, localDBWriteDirs(connCfg, e.homeDir)...)
+	mod, hp, err := e.getConnectorHost(startCtx, conn.Type)
 	startCancel()
 	if err != nil {
 		h := ConnectionHealth{
@@ -587,6 +593,9 @@ func (e *Engine) ListConnectorResources(ctx context.Context, idOrName string) (j
 		b, _ := json.Marshal(res)
 		return json.RawMessage(b), nil
 	}
+	if err := e.checkDispatchPaths(conn.Type, conn.ConfigJSON); err != nil {
+		return nil, err
+	}
 	mod, hp, err := e.getConnectorHost(ctx, conn.Type)
 	if err != nil {
 		return nil, err
@@ -648,6 +657,9 @@ func (e *Engine) ReadConnectorResource(ctx context.Context, idOrName, uri string
 		}
 		return masked, nil
 	}
+	if err := e.checkDispatchPaths(conn.Type, conn.ConfigJSON); err != nil {
+		return nil, err
+	}
 	mod, hp, err := e.getConnectorHost(ctx, conn.Type)
 	if err != nil {
 		return nil, err
@@ -699,7 +711,7 @@ func (e *Engine) FetchLiveConnectorTools(ctx context.Context, endpointSlug, conn
 	conns, _ := e.store.ListConnections(ctx)
 	var viewConns []gpp.ConnectionConfig
 	for _, c := range conns {
-		if strings.EqualFold(c.Type, connType) && store.VerifyConnection(e.vault, c) {
+		if strings.EqualFold(c.Type, connType) && store.VerifyConnection(e.vault, c) && e.checkDispatchPaths(c.Type, c.ConfigJSON) == nil {
 			fields, _ := e.store.ListSecretFields(ctx, c.ID)
 			cfg, _ := gpp.ConnectionConfig{
 				ID: c.ID, Name: c.Name, Type: c.Type, Env: gpp.ParseEnv(c.Env),
@@ -806,6 +818,10 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 	}
 	if !store.VerifyToolPair(e.vault, tp) {
 		return ToolCallResponse{Status: "denied", RuleID: "core.integrity", Reason: "Tool configuration failed integrity verification."}, nil
+	}
+
+	if err := e.checkDispatchPaths(conn.Type, conn.ConfigJSON); err != nil {
+		return ToolCallResponse{Status: "denied", RuleID: "core.local-file", Reason: err.Error()}, nil
 	}
 
 	// OFF is denied and audited locally by the policy engine. Never refresh a
@@ -2213,7 +2229,13 @@ func (e *Engine) classifyAndDescribe(
 		return cls, preview, nil, nil
 	}
 
-	_, hp, err := e.getConnectorHost(ctx, conn.Type, localDBWriteDirs(*connCfg, e.homeDir)...)
+	// Preparation is a second dispatch after classification.
+	if prepare {
+		if err := e.checkDispatchPaths(connCfg.Type, connCfg.Config); err != nil {
+			return nil, gpp.ActionPreview{}, nil, err
+		}
+	}
+	_, hp, err := e.getConnectorHost(ctx, conn.Type)
 	if err != nil {
 		return nil, gpp.ActionPreview{}, nil, err
 	}
@@ -2343,7 +2365,11 @@ func (e *Engine) executeConnectorTool(
 				return gpp.ToolResult{}, 0, err
 			}
 		}
-		m, hp, err := e.getConnectorHost(ctx, conn.Type, localDBWriteDirs(connCfg, e.homeDir)...)
+		// Approval may have waited while a file or link changed.
+		if err := e.checkDispatchPaths(connCfg.Type, connCfg.Config); err != nil {
+			return gpp.ToolResult{}, 0, err
+		}
+		m, hp, err := e.getConnectorHost(ctx, conn.Type)
 		if err != nil {
 			return gpp.ToolResult{}, 0, err
 		}
@@ -2406,116 +2432,18 @@ func (e *Engine) executeConnectorTool(
 
 // getConnectorHost returns the module's shared worker, which serves the saved
 // connections. Calls on unsaved settings use draftHost instead.
-func (e *Engine) getConnectorHost(ctx context.Context, connType string, rwPaths ...string) (ModuleInfo, *gpp.HostProcess, error) {
-	mod, spec, err := e.hostSpecFor(connType, rwPaths)
+func (e *Engine) getConnectorHost(ctx context.Context, connType string) (ModuleInfo, *gpp.HostProcess, error) {
+	mod, spec, err := e.hostSpecFor(connType)
 	if err != nil {
 		return ModuleInfo{}, nil, err
 	}
 	spec.MemoryCapMB = gpp.SharedMemoryCapMB
+	spec.CommittedFiles = e.committedFilesFor(mod.ModuleID)
 	hp, err := e.hosts.GetOrStart(ctx, spec)
 	if err != nil {
 		return ModuleInfo{}, nil, err
 	}
 	return mod, hp, nil
-}
-
-// localDBWriteDirs allows approved writes outside GRAI's private directory.
-// SQLite and DuckDB need sibling journal files. Access only needs the
-// selected file, so never grant its entire parent directory.
-func localDBWriteDirs(connCfg gpp.ConnectionConfig, graiHome string) []string {
-	t := strings.ToLower(strings.TrimSpace(connCfg.Type))
-	if t == "msaccess" {
-		return accessWritePaths(connCfg.Config, graiHome)
-	}
-	if t != "sqlite" && t != "duckdb" {
-		return nil
-	}
-	var m map[string]any
-	if err := json.Unmarshal(connCfg.Config, &m); err != nil {
-		return nil
-	}
-	connObj, _ := m["connection"].(map[string]any)
-	rawFile := ""
-	for _, src := range []map[string]any{connObj, m} {
-		if src == nil {
-			continue
-		}
-		for _, k := range []string{"file", "path"} {
-			if s, ok := src[k].(string); ok && strings.TrimSpace(s) != "" {
-				rawFile = strings.TrimSpace(s)
-				break
-			}
-		}
-		if rawFile != "" {
-			break
-		}
-	}
-	if rawFile == "" {
-		return nil
-	}
-	abs, err := filepath.Abs(rawFile)
-	if err != nil {
-		return nil
-	}
-	dir := filepath.Dir(abs)
-	if graiHome != "" {
-		if absHome, herr := filepath.Abs(graiHome); herr == nil {
-			rel, rerr := filepath.Rel(absHome, abs)
-			if rerr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return nil
-			}
-		}
-	}
-	return []string{dir}
-}
-
-func accessWritePaths(config json.RawMessage, graiHome string) []string {
-	var cfg struct{ File string }
-	if json.Unmarshal(config, &cfg) != nil {
-		return nil
-	}
-	path := strings.TrimSpace(cfg.File)
-	if strings.HasPrefix(path, "~/") {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil
-		}
-		path = filepath.Join(home, path[2:])
-	}
-	if !filepath.IsAbs(path) || strings.HasPrefix(path, "//") || strings.HasPrefix(path, "\\\\") {
-		return nil
-	}
-	real, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return nil
-	}
-	info, err := os.Stat(real)
-	if err != nil || !info.Mode().IsRegular() {
-		return nil
-	}
-	home, err := filepath.EvalSymlinks(graiHome)
-	if err != nil {
-		return nil
-	}
-	rel, err := filepath.Rel(home, real)
-	if err != nil || filepath.IsLocal(rel) {
-		return nil
-	}
-	// Match the module's Jet/ACE file signature before allowing a write.
-	db, err := os.Open(real)
-	if err != nil {
-		return nil
-	}
-	defer db.Close()
-	var signature [len("Standard Jet DB")]byte
-	if _, err = db.ReadAt(signature[:], 4); err != nil {
-		return nil
-	}
-	switch string(signature[:]) {
-	case "Standard Jet DB", "Standard ACE DB":
-		return []string{real}
-	}
-	return nil
 }
 
 func (e *Engine) callServices(callTaint *taintWithFingerprints, callerScope string, configJSON json.RawMessage) *gpp.CallServices {

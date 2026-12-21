@@ -178,6 +178,10 @@ func (e *Engine) prepareHelperCall(ctx context.Context, req HelperRequest, maySt
 		cfgMap = map[string]any{}
 	}
 
+	if err := e.checkLocalPathSettings(rawType, cfgMap); err != nil {
+		return nil, err
+	}
+
 	// Keep local scheme detection available, but don't resolve file, environment
 	// or vault references for a helper that cannot use its connector yet.
 	if !mayStartConnector && e.inactivePackage(rawType) {
@@ -313,7 +317,12 @@ func (e *Engine) SuggestConnection(ctx context.Context, req HelperRequest) (*Sug
 			SecretFields: prep.allSecretFields,
 		}.WithComputedHash()
 
-		mod, hp, release, herr := e.draftHost(ctx, prep.connType, false, localDBWriteDirs(connCfg, e.homeDir)...)
+		if isService {
+			if _, err := e.localDBFiles(connCfg); err != nil {
+				return nil, err
+			}
+		}
+		mod, hp, release, herr := e.draftHost(ctx, prep.connType, false)
 		if errors.Is(herr, gpp.ErrDisposableBusy) {
 			rawSuggestions.Notes = append(rawSuggestions.Notes, draftBusyMessage)
 		} else if herr != nil && start {
@@ -874,7 +883,12 @@ func (e *Engine) DiscoverDatabases(ctx context.Context, req HelperRequest) (*Dis
 			SecretFields: prep.allSecretFields,
 		}.WithComputedHash()
 
-		mod, hp, release, herr := e.draftHost(ctx, prep.connType, false, localDBWriteDirs(connCfg, e.homeDir)...)
+		if hop > 0 {
+			if err := e.checkLocalPathSettings(prep.connType, cfgMap); err != nil {
+				return nil, err
+			}
+		}
+		mod, hp, release, herr := e.draftHost(ctx, prep.connType, false)
 		if herr != nil {
 			out.Error = draftStartFailure(herr)
 			out.Error.Message = e.masker.Text(out.Error.Message, callTaint.taint, mask.SecretsOnly).Text
@@ -1037,7 +1051,7 @@ func (e *Engine) DiscoverProjects(ctx context.Context, req HelperRequest) (*Disc
 		SecretFields: prep.allSecretFields,
 	}.WithComputedHash()
 
-	mod, hp, release, herr := e.draftHost(ctx, prep.connType, false, localDBWriteDirs(connCfg, e.homeDir)...)
+	mod, hp, release, herr := e.draftHost(ctx, prep.connType, false)
 	if herr != nil {
 		out.Error = draftStartFailure(herr)
 		out.Error.Message = e.masker.Text(out.Error.Message, callTaint.taint, mask.SecretsOnly).Text
@@ -1201,7 +1215,12 @@ func (e *Engine) BrowseRemoteFiles(ctx context.Context, req HelperRequest) (*Bro
 			SecretFields: prep.allSecretFields,
 		}.WithComputedHash()
 
-		mod, hp, release, herr := e.draftHost(ctx, prep.connType, false, localDBWriteDirs(connCfg, e.homeDir)...)
+		if hop > 0 {
+			if err := e.checkLocalPathSettings(prep.connType, cfgMap); err != nil {
+				return nil, err
+			}
+		}
+		mod, hp, release, herr := e.draftHost(ctx, prep.connType, false)
 		if herr != nil {
 			out.Error = draftStartFailure(herr)
 			out.Error.Message = e.masker.Text(out.Error.Message, callTaint.taint, mask.SecretsOnly).Text
