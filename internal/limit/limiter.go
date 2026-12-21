@@ -60,18 +60,27 @@ func Limit(masked gpp.ToolResult, limits gpp.Limits, elapsedMs int64) gpp.ToolRe
 
 // Size returns the UTF-8 byte count of all content blocks plus canonical structuredContent.
 func Size(r gpp.ToolResult) int64 {
+	_, n := measureJSON(r.StructuredContent)
+	return contentSize(r.Content) + n
+}
+
+func contentSize(content []gpp.Content) int64 {
 	var n int64
-	for _, c := range r.Content {
+	for _, c := range content {
 		n += contentCost(c)
 	}
-	if len(r.StructuredContent) > 0 {
-		if canon, err := canonical.MarshalJSONRaw(r.StructuredContent); err == nil {
-			n += int64(len(canon))
-		} else {
-			n += int64(len(r.StructuredContent))
-		}
-	}
 	return n
+}
+
+func measureJSON(raw json.RawMessage) (any, int64) {
+	if len(raw) == 0 {
+		return nil, 0
+	}
+	value, err := canonical.DecodeValue(raw)
+	if err != nil {
+		return nil, int64(len(raw))
+	}
+	return value, canonical.DecodedSize(value)
 }
 
 // SHA256 returns the canonical SHA-256 hex digest of what the agent receives,
@@ -545,14 +554,8 @@ func contentCost(c gpp.Content) int64 {
 	if c.Data != nil {
 		n += int64(len(*c.Data))
 	}
-	if len(c.Meta) > 0 {
-		if canon, err := canonical.MarshalJSONRaw(c.Meta); err == nil {
-			n += int64(len(canon))
-		} else {
-			n += int64(len(c.Meta))
-		}
-	}
-	return n
+	_, metaBytes := measureJSON(c.Meta)
+	return n + metaBytes
 }
 
 func ptrOrNil(s *string) any {
