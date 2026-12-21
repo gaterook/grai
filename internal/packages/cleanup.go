@@ -126,7 +126,7 @@ func Cleanup(ctx context.Context, root *os.Root) error {
 			f.Close()
 			return fmt.Errorf("stop package downloads: %w", err)
 		}
-		err = removeCache(root)
+		err = removeCache(wait, root)
 		f.Close() // Windows requires closing the lock before removing it.
 		if err != nil {
 			return err
@@ -179,7 +179,7 @@ func generatedSource(root *os.Root, path string) bool {
 	return err == nil && bytes.Equal(bytes.TrimSpace(data), encoded)
 }
 
-func removeCache(root *os.Root) error {
+func removeCache(ctx context.Context, root *os.Root) error {
 	var dirs []string
 	err := fs.WalkDir(root.FS(), "packages", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -216,6 +216,9 @@ func removeCache(root *os.Root) error {
 				(strings.HasSuffix(name, ".jar") || name == "grai-sql" || name == "grai-sql.exe" || name == "grai-worker" || name == "grai-worker.exe")
 		}
 		if generated {
+			if d.Name() == "grai-worker.exe" || d.Name() == "grai-sql.exe" {
+				return removeWorker(ctx, root, path)
+			}
 			return root.Remove(path)
 		}
 		return nil
