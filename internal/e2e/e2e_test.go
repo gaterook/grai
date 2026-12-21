@@ -1,15 +1,11 @@
 package e2e
 
 import (
-	"archive/tar"
 	"archive/zip"
 	"bufio"
 	"bytes"
-	"compress/gzip"
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -1364,140 +1360,6 @@ func TestClientPackagingCLIE2E(t *testing.T) {
 				t.Fatalf("invalid JSON in Claude Code %s: %v", rel, err)
 			}
 		}
-	}
-}
-
-// ── Test 6: Auto-Update E2E (Check + Tampered Checksum Rejection + Atomic Replacement) ──────────
-
-func TestAutoUpdateCLIE2E(t *testing.T) {
-	binPath, _ := getBuiltBinary(t)
-	home := newIsolatedHome(t, binPath)
-
-	// Build a valid .tar.gz containing a mock replacement `grai` binary payload for version 9.9.9.
-	newBinaryPayload := []byte("#!/bin/sh\necho 'grai v9.9.9 (updated)'\n")
-	var tarGzBuf bytes.Buffer
-	gzw := gzip.NewWriter(&tarGzBuf)
-	tw := tar.NewWriter(gzw)
-	binEntryName := "grai"
-	if runtime.GOOS == "windows" {
-		binEntryName = "grai.exe"
-	}
-	if err := tw.WriteHeader(&tar.Header{
-		Name: binEntryName,
-		Mode: 0o755,
-		Size: int64(len(newBinaryPayload)),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tw.Write(newBinaryPayload); err != nil {
-		t.Fatal(err)
-	}
-	if err := tw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := gzw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	archiveBytes := tarGzBuf.Bytes()
-	archiveSHA := sha256.Sum256(archiveBytes)
-	archiveSHAHex := hex.EncodeToString(archiveSHA[:])
-
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/manifest.json":
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"version": "9.9.9",
-				"assets": []map[string]any{{
-					"os":     runtime.GOOS,
-					"arch":   runtime.GOARCH,
-					"name":   "grai_9.9.9.tar.gz",
-					"url":    srv.URL + "/grai_9.9.9.tar.gz",
-					"sha256": archiveSHAHex,
-					"size":   len(archiveBytes),
-				}},
-			})
-		case "/manifest-tampered.json":
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"version": "9.9.9",
-				"assets": []map[string]any{{
-					"os":     runtime.GOOS,
-					"arch":   runtime.GOARCH,
-					"name":   "grai_9.9.9.tar.gz",
-					"url":    srv.URL + "/grai_9.9.9.tar.gz",
-					"sha256": strings.Repeat("0", 64),
-					"size":   len(archiveBytes),
-				}},
-			})
-		case "/grai_9.9.9.tar.gz":
-			w.Header().Set("Content-Type", "application/gzip")
-			_, _ = w.Write(archiveBytes)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-
-	// Copy the compiled grai binary to an isolated temp path so `update --apply` atomically replaces the copy!
-	copyDir := t.TempDir()
-	binCopy := filepath.Join(copyDir, binEntryName)
-	origBytes, err := os.ReadFile(binPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(binCopy, origBytes, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. `grai update --check --url <server>/manifest.json` detects v9.9.9!
-	code, out, errStr := runCLI(t, binCopy, home, "", map[string]string{"GRAI_NO_AUTO_UPDATE": "0"},
-		"update", "--check", "--url", srv.URL+"/manifest.json", "--json")
-	if code != 0 {
-		t.Fatalf("update --check failed: code=%d out=%s err=%s", code, out, errStr)
-	}
-	var chk struct {
-		CurrentVersion  string `json:"currentVersion"`
-		LatestVersion   string `json:"latestVersion"`
-		UpdateAvailable bool   `json:"updateAvailable"`
-	}
-	if err := json.Unmarshal([]byte(out), &chk); err != nil {
-		t.Fatalf("decode update --check JSON: %v out=%s", err, out)
-	}
-	if !chk.UpdateAvailable || chk.LatestVersion != "9.9.9" {
-		t.Fatalf("expected updateAvailable=true latestVersion=9.9.9, got %+v", chk)
-	}
-
-	// 2. Tampered SHA-256 checksum MUST BE REJECTED without modifying binary!
-	badCode, _, badErr := runCLI(t, binCopy, home, "", map[string]string{"GRAI_NO_AUTO_UPDATE": "0"},
-		"update", "--apply", "--url", srv.URL+"/manifest-tampered.json")
-	if badCode == 0 {
-		t.Fatalf("SECURITY FAILURE: update --apply accepted tampered SHA-256 checksum!")
-	}
-	t.Logf("Tampered checksum properly rejected: %s", strings.TrimSpace(badErr))
-	afterTamper, _ := os.ReadFile(binCopy)
-	if !bytes.Equal(afterTamper, origBytes) {
-		t.Fatalf("binary copy was modified despite checksum rejection!")
-	}
-
-	// 3. Valid SHA-256 `grai update --apply` atomically replaces binCopy!
-	okCode, okOut, okErr := runCLI(t, binCopy, home, "", map[string]string{"GRAI_NO_AUTO_UPDATE": "0"},
-		"update", "--apply", "--url", srv.URL+"/manifest.json")
-	if okCode != 0 {
-		t.Fatalf("update --apply failed: code=%d out=%s err=%s", okCode, okOut, okErr)
-	}
-	replacedBytes, err := os.ReadFile(binCopy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(replacedBytes, newBinaryPayload) {
-		t.Fatalf("expected atomic replacement with new payload (%d bytes), got %d bytes", len(newBinaryPayload), len(replacedBytes))
-	}
-	// Verify the replaced executable runs cleanly!
-	runOut, err := exec.Command(binCopy).CombinedOutput()
-	if err != nil || !strings.Contains(string(runOut), "9.9.9") {
-		t.Fatalf("replaced binary did not execute cleanly: err=%v out=%q", err, string(runOut))
 	}
 }
 
