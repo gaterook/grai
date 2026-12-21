@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/gaterook/grai/internal/platform"
 )
 
 // A copy of this test executable stands in for an old bridge. It connects
@@ -29,18 +31,19 @@ func TestMain(m *testing.M) {
 
 func TestLegacyBridgeIdentification(t *testing.T) {
 	for _, tc := range []struct {
-		exe, args string
-		want      bool
+		exe  string
+		args []string
+		want bool
 	}{
-		{"/bin/grai", "./server/grai\x00mcp\x00--client\x00codex\x00", true},
-		{"/bin/grai", "grai\x00mcp\x00", true},
-		{"/bin/other", "grai\x00mcp\x00", false},
-		{"/bin/grai", "other\x00mcp\x00", false},
-		{"/bin/grai", "grai\x00daemon\x00mcp\x00", false},
-		{"/bin/grai", "grai\x00mcp-server\x00", false},
-		{"/bin/grai", "grai\x00mcp", false},
+		{"/bin/grai", []string{"./server/grai", "mcp", "--client", "codex"}, true},
+		{"/bin/grai", []string{"grai", "mcp"}, true},
+		{"/bin/other", []string{"grai", "mcp"}, false},
+		{"/bin/grai", []string{"other", "mcp"}, false},
+		{"/bin/grai", []string{"grai", "daemon", "mcp"}, false},
+		{"/bin/grai", []string{"grai", "mcp-server"}, false},
+		{"/bin/grai", []string{"grai"}, false},
 	} {
-		if isBridgeCommand(tc.exe, []byte(tc.args)) != tc.want {
+		if platform.IsGRAICommand(tc.exe, tc.args, "mcp") != tc.want {
 			t.Errorf("unexpected match for %q %q", tc.exe, tc.args)
 		}
 	}

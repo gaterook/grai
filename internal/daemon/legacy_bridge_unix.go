@@ -3,10 +3,8 @@
 package daemon
 
 import (
-	"bytes"
 	"net"
 	"os"
-	"path/filepath"
 
 	"golang.org/x/sys/unix"
 )
@@ -47,10 +45,4 @@ func withLegacyBridge(conn net.Conn, action func(*os.Process) bool) bool {
 		}
 	})
 	return err == nil && result
-}
-
-func isBridgeCommand(exe string, args []byte) bool {
-	argv0, rest, ok := bytes.Cut(args, []byte{0})
-	return ok && filepath.Base(exe) == "grai" && filepath.Base(string(argv0)) == "grai" &&
-		bytes.HasPrefix(rest, []byte("mcp\x00"))
 }
