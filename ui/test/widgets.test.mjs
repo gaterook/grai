@@ -4003,3 +4003,69 @@ test('the console offers only Decline for a changed request', async t => {
   assert.match(list.textContent, /changed outside GRAI/);
   assert.deepEqual([...list.querySelectorAll('button')].map(b => b.textContent), ['Decline']);
 });
+
+test('integrity review shows changed settings, binds acceptance to the displayed review and requires a fresh review on conflict', async t => {
+  const status = { ok: false, hold: { text: 'Database restored' }, alarms: [{ text: 'Review all records' }] };
+  const posts = [];
+  let reads = 0;
+  const h = createWindow(consoleHtml, {
+    mode: 'loopback',
+    bootstrap: { mode: 'loopback', csrfToken: 'test', initialData: { status: { integrity: status } } },
+    fetchImpl: async (url, init) => {
+      const respond = (data, code = 200) => ({ ok: code === 200, status: code, text: async () => JSON.stringify(data) });
+      if (url === '/api/integrity') return respond({
+        status, localized: false, token: 'token-' + (++reads), rows: [
+          { table: 'connections', id: 'cn_1', name: 'DB', state: 'changed', accept: 'sign', values: { host: 'server-' + reads } },
+          { table: 'endpoints', id: 'ep_default', name: 'default', state: 'listed', accept: 'keep' },
+          { table: 'tool_pairs', id: 'tp_1', name: 'Write', state: 'listed', accept: 'ask_first' },
+        ],
+      });
+      if (url === '/api/integrity/accept') {
+        assert.equal(init.headers['X-GRAI-CSRF'], 'test');
+        posts.push(JSON.parse(init.body));
+        return posts.length === 1 ? respond({ error: 'Changed' }, 409) : respond({ text: 'Records accepted.' });
+      }
+      if (url === '/api/status') return respond({ integrity: { ok: true } });
+      return respond({});
+    },
+  });
+  const app = mountConsole(h.win);
+  t.after(() => app.destroy());
+  await settle();
+  assert.equal(h.el('integrity-banner').hidden, false);
+  h.el('integrity-review').click();
+  await settle();
+  assert.match(h.el('integrity-rows').textContent, /server-1/);
+  assert.match(h.el('integrity-rows').textContent, /ep_default/);
+  assert.match(h.el('integrity-rows').textContent, /Remove bypasses/);
+  h.el('integrity-accept').click();
+  h.el('integrity-accept').click();
+  await settle();
+  assert.deepEqual(posts, [{ token: 'token-1' }]);
+  assert.match(h.el('integrity-error').textContent, /Review them again/);
+  assert.equal(h.el('integrity-accept').disabled, true);
+  h.el('integrity-reload').click();
+  await settle();
+  assert.match(h.el('integrity-rows').textContent, /server-2/);
+  h.el('integrity-accept').click();
+  await settle();
+  assert.deepEqual(posts, [{ token: 'token-1' }, { token: 'token-2' }]);
+  assert.equal(h.el('integrity-banner').hidden, true);
+  assert.match(h.el('console-notice').textContent, /Records accepted/);
+});
+
+test('the widget cannot open or submit a review of local records', async t => {
+  const h = createWindow(consoleHtml);
+  const app = mountConsole(h.win);
+  t.after(() => app.destroy());
+  await h.initialize();
+  await settle();
+  await h.reply(h.calls()[0], { structuredContent: { status: { integrity: { ok: false } } } });
+  assert.equal(h.el('integrity-banner').hidden, true);
+  assert.equal(h.el('integrity-check').hidden, true);
+  h.el('integrity-check').click();
+  h.el('integrity-accept').disabled = false;
+  h.el('integrity-accept').click();
+  await settle();
+  assert.equal(h.calls().length, 1);
+});

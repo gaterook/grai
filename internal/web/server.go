@@ -585,6 +585,9 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/audit/verify", s.apiGuard(s.apiVerifyAudit))
 	mux.HandleFunc("GET /api/audit/{id}", s.apiGuard(s.apiActivityDetail))
 
+	mux.HandleFunc("GET /api/integrity", s.apiGuard(s.apiIntegrity))
+	mux.HandleFunc("POST /api/integrity/accept", s.apiGuard(s.apiAcceptIntegrity))
+
 	mux.HandleFunc("GET /api/clients", s.apiGuard(s.apiListClients))
 	mux.HandleFunc("POST /api/clients/{id}/revoke", s.apiGuard(s.apiRevokeClient))
 	mux.HandleFunc("POST /api/clients/{id}/restore", s.apiGuard(s.apiRestoreClient))

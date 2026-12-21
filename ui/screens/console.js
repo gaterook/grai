@@ -1202,7 +1202,141 @@ export function mountConsole(win, options = {}) {
     }
   };
 
+  const reviewDialog = byId('integrity-dialog');
+  const acceptReview = byId('integrity-accept');
+  const reloadReview = byId('integrity-reload');
+  const cancelReview = byId('integrity-cancel');
+  let reviewGeneration = 0;
+  let reviewToken = '';
+  let accepting = false;
+
+  const integrityBanner = status => {
+    const visible = transport.mode === 'loopback' && status && (!status.ok || status.recordProblem);
+    byId('integrity-banner').hidden = !visible;
+    byId('integrity-check').hidden = transport.mode !== 'loopback';
+    if (!visible) return;
+    const issue = status.hold?.text || status.alarms?.[0]?.text || status.recordProblem || 'Check the local records.';
+    const effect = status.hold ? 'Automatic calls need approval and saved connection tests are paused.' : '';
+    renderInspectedText(doc, byId('integrity-summary'), [issue, effect].filter(Boolean).join(' '));
+  };
+
+  const reviewError = message => {
+    reviewToken = '';
+    acceptReview.disabled = true;
+    byId('integrity-effect').hidden = true;
+    byId('integrity-error').textContent = message;
+    byId('integrity-error').hidden = false;
+    reloadReview.hidden = false;
+  };
+
+  const renderReview = review => {
+    const { status, rows, token, localized } = review;
+    const list = byId('integrity-rows');
+    const append = (tag, text, className = '') => {
+      const element = doc.createElement(tag);
+      element.className = className;
+      renderInspectedText(doc, element, text);
+      list.appendChild(element);
+    };
+    const effects = {
+      sign: 'Trust the settings shown below.',
+      keep: 'Keep these settings.',
+      ask_first: 'Remove bypasses and require approval. Disabled tools stay off.',
+      review_again: 'Check the definition with the external server. Require approval or turn the tool off if the check fails.',
+      delete: 'Delete this record. Recreate the draft or enter the secret again if needed.',
+      forget: 'Keep this record removed.',
+      recreate_off: 'Recreate the default endpoint disabled and read-only.',
+    };
+    const alarms = status.alarms || [];
+    const problems = new Set([status.hold?.text, ...alarms.map(a => a.text), status.recordProblem].filter(Boolean));
+    for (const problem of problems) append('p', problem);
+    if (status.alarmsDropped) append('p', `${status.alarmsDropped} earlier alerts were not retained.`);
+    if (localized === false) {
+      append('p', 'GRAI cannot tell which records changed. Check every endpoint and connection. Bypasses and automatic external reads will require approval.', 'gw-alert gw-alert--warning');
+    }
+    for (const row of rows) {
+      if (!Object.hasOwn(effects, row.accept)) throw new Error('Update GRAI to review this change.');
+      append('h3', `${row.table} · ${row.state}`, 'grai-section-title');
+      append('p', effects[row.accept]);
+      append('pre', JSON.stringify({ id: row.id, name: row.name, ...row.values }, null, 2), 'grai-integrity-values');
+    }
+    const pending = !status.ok || rows.length > 0;
+    byId('integrity-progress').textContent = pending
+      ? `${rows.length} record${rows.length === 1 ? '' : 's'} to review` : 'No changes to accept.';
+    if (!pending) return;
+    if (alarms.some(a => a.kind === 'vault_changed')) return reviewError('These records belong to a different vault. Restore the matching vault and database.');
+    if (status.hold?.kind === 'record_unavailable') return reviewError('GRAI cannot read the outside record. Try again when it is available.');
+    if (!token || typeof token !== 'string' || status.notProtected) return reviewError('GRAI cannot verify the records yet.');
+    reviewToken = token;
+    byId('integrity-effect').hidden = false;
+    acceptReview.disabled = false;
+  };
+
+  const openReview = async () => {
+    if (transport.mode !== 'loopback' || destroyed || accepting) return;
+    const generation = ++reviewGeneration;
+    reviewToken = '';
+    acceptReview.disabled = true;
+    reloadReview.hidden = true;
+    byId('integrity-effect').hidden = true;
+    byId('integrity-error').hidden = true;
+    clearNode(byId('integrity-rows'));
+    byId('integrity-progress').textContent = 'Checking records…';
+    if (!reviewDialog.open) {
+      if (reviewDialog.showModal) reviewDialog.showModal();
+      else reviewDialog.setAttribute('open', '');
+    }
+    byId('integrity-body').scrollTop = 0;
+    try {
+      const review = await transport.requestHttp('GET', '/api/integrity');
+      if (destroyed || generation !== reviewGeneration) return;
+      integrityBanner(review.status);
+      renderReview(review);
+    } catch (err) {
+      if (destroyed || generation !== reviewGeneration) return;
+      byId('integrity-progress').textContent = '';
+      reviewError(err?.message || 'GRAI could not check the records.');
+    }
+  };
+
+  const closeReview = () => {
+    if (accepting) return;
+    reviewGeneration++;
+    reviewToken = '';
+    if (reviewDialog.close) reviewDialog.close();
+    else reviewDialog.removeAttribute('open');
+    clearNode(byId('integrity-rows'));
+  };
+
+  const cancelDialog = event => {
+    event.preventDefault();
+    closeReview();
+  };
+
+  const submitReview = async () => {
+    if (!reviewToken || transport.mode !== 'loopback' || destroyed || accepting) return;
+    accepting = true;
+    acceptReview.disabled = cancelReview.disabled = true;
+    const token = reviewToken;
+    reviewToken = '';
+    try {
+      const result = await transport.requestHttp('POST', '/api/integrity/accept', { token }, {}, 60000);
+      if (destroyed) return;
+      accepting = false;
+      closeReview();
+      showNotice([result.text, result.warning].filter(Boolean).join(' '));
+      await loadAll();
+    } catch (err) {
+      // Never retry against a new token without showing the person the new review.
+      reviewError(err?.status === 409 ? 'Records changed. Review them again before accepting.' : err?.message || 'Could not confirm the changes. Review the records again.');
+    } finally {
+      accepting = false;
+      cancelReview.disabled = false;
+    }
+  };
+
   const renderStatus = () => {
+    integrityBanner(statusInfo?.integrity);
     const badge = byId('daemon-status-badge');
     if (!statusInfo) {
       badge.textContent = 'Connected';
@@ -1491,6 +1625,12 @@ export function mountConsole(win, options = {}) {
     if (nextTab) selectTab(nextTab);
   };
 
+  byId('integrity-check').addEventListener('click', openReview);
+  byId('integrity-review').addEventListener('click', openReview);
+  byId('integrity-cancel').addEventListener('click', closeReview);
+  byId('integrity-reload').addEventListener('click', openReview);
+  byId('integrity-accept').addEventListener('click', submitReview);
+  byId('integrity-dialog').addEventListener('cancel', cancelDialog);
   byId('theme-toggle-button').addEventListener('click', onThemeToggle);
   byId('contrast-toggle-button').addEventListener('click', onContrastToggle);
   byId('refresh-all-button').addEventListener('click', onRefresh);
@@ -1509,6 +1649,12 @@ export function mountConsole(win, options = {}) {
     destroyed = true;
     transport.destroy();
     for (const [btn, fn] of tabHandlers) btn?.removeEventListener('click', fn);
+    byId('integrity-check').removeEventListener('click', openReview);
+    byId('integrity-review').removeEventListener('click', openReview);
+    byId('integrity-cancel').removeEventListener('click', closeReview);
+    byId('integrity-reload').removeEventListener('click', openReview);
+    byId('integrity-accept').removeEventListener('click', submitReview);
+    byId('integrity-dialog').removeEventListener('cancel', cancelDialog);
     byId('theme-toggle-button').removeEventListener('click', onThemeToggle);
     byId('contrast-toggle-button').removeEventListener('click', onContrastToggle);
     byId('refresh-all-button').removeEventListener('click', onRefresh);

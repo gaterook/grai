@@ -1133,3 +1133,15 @@ html, body {
   color: var(--gw-color-info-fg, var(--gw-color-text-secondary));
 }
 
+
+#integrity-body {
+  max-height: 55vh;
+  overflow-y: auto;
+}
+
+.grai-integrity-values {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 0.875rem;
+}

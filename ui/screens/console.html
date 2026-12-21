@@ -41,6 +41,14 @@
 
       <p class="gw-alert gw-alert--info" id="console-notice" role="status" hidden></p>
 
+      <div class="gw-alert gw-alert--danger" role="alert" id="integrity-banner" hidden>
+        <div class="gw-alert__content">
+          <h2 class="gw-alert__title">Check the integrity of GRAI’s records</h2>
+          <p class="gw-alert__body" id="integrity-summary"></p>
+        </div>
+        <button type="button" class="gw-btn gw-btn--secondary gw-btn--sm" id="integrity-review">Review</button>
+      </div>
+
       <nav class="gw-tabs" aria-label="Console sections">
         <div class="gw-tabs__list" role="tablist">
           <button class="gw-tabs__tab" id="tab-connections" role="tab" type="button" aria-selected="true" aria-controls="panel-connections">
@@ -194,6 +202,7 @@
           <div class="gw-card">
             <header class="gw-card__header">
               <h2 class="gw-card__title">Daemon status</h2>
+              <button type="button" class="gw-btn gw-btn--secondary gw-btn--sm" id="integrity-check" hidden>Check integrity</button>
             </header>
             <div class="gw-card__body">
               <dl class="gw-kv gw-kv--dense" id="status-kv">
@@ -246,6 +255,23 @@
       </section>
     </main>
   </div>
+  <dialog class="gw-dialog gw-dialog--lg gw-dialog--warning" id="integrity-dialog" aria-labelledby="integrity-title">
+    <header class="gw-dialog__header">
+      <h2 class="gw-dialog__title" id="integrity-title">Review record integrity</h2>
+      <p class="gw-dialog__description">Accept only changes you recognize. If anything is unexpected, cancel and restore a trusted backup.</p>
+    </header>
+    <div class="gw-dialog__body gw-stack" id="integrity-body">
+      <p id="integrity-progress" role="status"></p>
+      <div class="gw-stack gw-stack--sm" id="integrity-rows"></div>
+      <p id="integrity-effect" hidden>Accepting applies every change listed above, clears these alerts and starts a new audit baseline. Earlier history stays in the log.</p>
+      <p class="gw-alert gw-alert--danger" id="integrity-error" role="alert" hidden></p>
+    </div>
+    <footer class="gw-dialog__footer">
+      <button type="button" class="gw-btn" id="integrity-cancel" autofocus>Cancel</button>
+      <button type="button" class="gw-btn gw-btn--secondary" id="integrity-reload" hidden>Review again</button>
+      <button type="button" class="gw-btn gw-btn--primary" id="integrity-accept" disabled>Accept reviewed records</button>
+    </footer>
+  </dialog>
   {{BOOTSTRAP_TAG}}
   <script type="module">{{APP_JS}}</script>
 </body>
