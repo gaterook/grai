@@ -14,6 +14,9 @@ import (
 // V-01: a suggested command is one the shell reads as GRAI meant it, whatever names
 // the repository holds; when it cannot be, GRAI suggests none.
 func TestFormatSecretImportCLIQuotesRepositoryText(t *testing.T) {
+	saved := hostOS
+	defer func() { hostOS = saved }()
+	hostOS = "linux"
 	const prefix = "grai secret import --draft <draft_id> --from-file "
 	for _, c := range []struct {
 		file     string
@@ -49,9 +52,7 @@ func TestFormatSecretImportCLIQuotesRepositoryText(t *testing.T) {
 	}
 
 	// On Windows paths are written with forward slashes, and cmd.exe's characters are refused.
-	saved := hostOS
 	hostOS = "windows"
-	defer func() { hostOS = saved }()
 	for file, want := range map[string]string{
 		`C:\Users\me\repo\.env`:    prefix + "C:/Users/me/repo/.env --dotenv DB_PASSWORD",
 		`C:\Users\me\my repo\.env`: prefix + "'C:/Users/me/my repo/.env' --dotenv DB_PASSWORD",

@@ -330,6 +330,7 @@ func TestReadSecretFileSecurityChecks(t *testing.T) {
 	// 7. Leading ~/ expands to user home BEFORE abs/symlink/graiHome checks!
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
 	sshDir := filepath.Join(fakeHome, ".ssh")
 	_ = os.MkdirAll(sshDir, 0o700)
 	keyPath := filepath.Join(sshDir, "id_ed25519_test")
