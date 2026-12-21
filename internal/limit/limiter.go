@@ -190,6 +190,14 @@ func limitTable(r gpp.ToolResult, limits gpp.Limits, maxBytes, elapsedMs int64) 
 			}
 		}
 		shaped = buildTableResult(r, lo, "size_limit", elapsedMs)
+		// Header names, metadata and worker notices can exceed the limit
+		// even when the last row has been removed.
+		if lo == 0 {
+			_, n := measureJSON(shaped.StructuredContent)
+			if n+contentSize(shaped.Content) > maxBytes {
+				return cutText(shaped, maxBytes, n)
+			}
+		}
 	}
 	return shaped
 }
@@ -484,14 +492,17 @@ func cutText(r gpp.ToolResult, maxBytes, structuredBytes int64) gpp.ToolResult {
 		}
 		budget = 0
 	}
-	if len(outContent) == 0 {
-		outContent = []gpp.Content{gpp.TextContent(leftOutNote)}
-	}
 	out := r
-	out.Content = outContent
-	if structuredBytes > maxBytes {
+	if len(outContent) == 0 {
+		// The explanation is part of the response budget too.
+		outContent = []gpp.Content{gpp.TextContent(leftOutNote)}
+		if structuredBytes+int64(len(leftOutNote)) > maxBytes {
+			out.StructuredContent = nil
+		}
+	} else if structuredBytes > maxBytes {
 		out.StructuredContent = nil
 	}
+	out.Content = outContent
 	out.Table = nil
 	out.Truncated = true
 	out.TruncatedReason = "size_limit"

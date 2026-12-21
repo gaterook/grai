@@ -58,3 +58,18 @@ func TestLargestArrayKeepsExactFittingPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestSizeLimitIncludesOmissionNotesAndTableHeaders(t *testing.T) {
+	// The content block will not fit alongside this structured value.
+	r := gpp.ToolResult{StructuredContent: []byte(`"` + strings.Repeat("x", 1000) + `"`), Content: []gpp.Content{gpp.TextContent(strings.Repeat("y", 200))}}
+	table := makeTable(1, 5)
+	table.Table.Columns[0].Name = strings.Repeat("z", 2050)
+	for name, result := range map[string]gpp.ToolResult{"note": r, "columns": table} {
+		t.Run(name, func(t *testing.T) {
+			got := Limit(result, makeLimits(1, 1024), 0)
+			if !got.Truncated || got.TruncatedReason != "size_limit" || Size(got) > 1024 || len(got.Content) == 0 {
+				t.Fatalf("result: truncated=%v bytes=%d blocks=%d", got.Truncated, Size(got), len(got.Content))
+			}
+		})
+	}
+}
