@@ -1160,6 +1160,21 @@ test('compileSchemaFields detects x-secret, x-gateway-secret, x-gateway-credenti
   assert.equal(fields.find(f => f.key === 'b').multiline, true);
 });
 
+test('credentials follow the username in flat and conditional connector schemas', async () => {
+  for (const [name, values, expected] of [
+    ['clickhouse', {}, ['/port', '/user', '/password']],
+    ['http', { '/auth/type': 'basic' }, ['/auth/type', '/auth/username', '/auth/password']],
+    ['elasticsearch', { '/auth/mode': 'basic' }, ['/auth/mode', '/auth/username', '/auth/secret']],
+    ['elasticsearch', { '/auth/mode': 'bearer' }, ['/auth/mode', '/auth/secret']],
+  ]) {
+    const file = new URL('../../workers/descriptors/' + name + '.json', import.meta.url);
+    const { configSchema } = JSON.parse(await readFile(file, 'utf8'));
+    const fields = compileSchemaFields(configSchema, 'dev', [], new Map(Object.entries(values)));
+    const pointers = fields.map(f => f.pointer).filter(p => p.startsWith('/auth/') || expected.includes(p));
+    assert.deepEqual(pointers, expected, name);
+  }
+});
+
 // ── 6. Console Screen Tests ──
 
 test('console renders all 6 tabs, hash-chain verification badge, inspected approval segments, and 4 themes', async t => {
@@ -2288,8 +2303,8 @@ const REAL_TUNNEL_POSTGRES_SCHEMA = {
       title: 'Credentials',
       'x-gateway-secret': 'login',
       properties: {
-        user: { type: 'string', title: 'User', default: 'postgres' },
         password: { type: 'string', title: 'Password', format: 'password', writeOnly: true },
+        user: { type: 'string', title: 'User', default: 'postgres' },
       },
     },
     sshTunnel: {
@@ -2497,8 +2512,9 @@ test('connection-form descends into x-gateway-secret:login, omits empty sshTunne
   await settle();
 
   // 1. Container x-gateway-secret: "login" MUST descend into /credentials/user and /credentials/password (NOT /credentials)!
-  assert.ok(h.document.querySelector('[data-field-pointer="/credentials/user"]'), 'must render /credentials/user');
-  assert.ok(h.document.querySelector('[data-field-pointer="/credentials/password"]'), 'must render /credentials/password');
+  const login = h.document.querySelector('[data-section-key="credentials"]');
+  assert.deepEqual(login.querySelectorAll('[data-field-pointer]').map(el => el.getAttribute('data-field-pointer')),
+    ['/credentials/user', '/credentials/password']);
   assert.equal(h.document.querySelector('[data-secret-pointer="/credentials"]'), null, 'must NOT treat container /credentials as leaf secret');
 
   // 2. sshTunnel renders as collapsible <details> and leaves conditional fields hidden while sshTunnel.host is empty.
@@ -2858,6 +2874,9 @@ test('connection-edit renders GateRook sections, in-place secret replace, Test +
   assert.equal(h.el('edit-connector-logo').querySelector('img')?.getAttribute('src'), '/assets/integrations/postgresql.svg');
   assert.equal(h.el('stat-tools-value').textContent, '2');
   assert.equal(h.el('stat-creds-value').textContent, '1 encrypted');
+  const credentials = h.el('credentials-fields');
+  assert.ok(credentials.children[0].querySelector('[data-field-pointer="/credentials/user"]'));
+  assert.ok(credentials.children[1].querySelector('[data-secret-pointer="/credentials/password"]'));
   assert.equal(h.el('ssh-tunnel-body').hidden, false, 'SSH tunnel must auto-expand when sshTunnel.host is configured');
 
   // 2. Stored secret renders as data-state="stored", Replace -> editing -> Save calls /secrets without losing unsaved edits!
