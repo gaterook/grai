@@ -577,7 +577,12 @@ func testRedisSSHTunnel(t *testing.T, eng *Engine) {
 	if strictRes.OK || strictRes.NeedsConfirmation == nil || strictRes.NeedsConfirmation.Kind != "host-key" || len(strictRes.AutoTrustedHostKeys) != 0 {
 		t.Fatalf("expected strict mode to require host-key confirmation without auto-trusting, got %+v", strictRes)
 	}
-	// Explicit --trust (forceTrust=true) pins and succeeds even in strict mode!
+	// The CLI has this computer but decides nothing for the person: its trust request is ignored.
+	cliRes, err := eng.TestDraftWithOptions(ctx, strictDraft.ID, DraftTestOptions{UsesThisComputer: true, ForceTrust: true})
+	if err != nil || cliRes.OK || cliRes.NeedsConfirmation == nil || len(cliRes.AutoTrustedHostKeys) != 0 {
+		t.Fatalf("SECURITY FAILURE: a caller that does not decide for the person trusted a host key: err=%v res=%+v", err, cliRes)
+	}
+	// The person's explicit trust (forceTrust=true) pins and succeeds even in strict mode!
 	trustedRes, err := eng.TestDraftWithOptions(ctx, strictDraft.ID, DraftTestOptions{ByPerson: true, ForceTrust: true})
 	if err != nil || !trustedRes.OK || len(trustedRes.AutoTrustedHostKeys) != 1 {
 		t.Fatalf("expected explicit forceTrust to pin host key and succeed, got err=%v res=%+v", err, trustedRes)
@@ -590,7 +595,7 @@ func testRedisSSHTunnel(t *testing.T, eng *Engine) {
 	wrongPinnedLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(otherSSHPub)))
 
 	conflictDraft, err := eng.CreateDraft(ctx, CreateDraftRequest{
-		// The person pinned a key with the CLI earlier.
+		// The person pinned a key in GRAI's page earlier.
 		ByPerson: true,
 		Name:     "conflict-redis-dev",
 		Type:     "redis",

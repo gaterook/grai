@@ -1453,7 +1453,7 @@ func testResultForMCP(res gpp.TestResult, draftID string) map[string]any {
 	case draftID == "":
 		out["nextStep"] = "Only the person can confirm this, in GRAI: call open_in_grai with screen \"connect\" and they finish the connection there."
 	case conf["kind"] == "host-key":
-		out["nextStep"] = fmt.Sprintf("Only the person can trust this SSH host key, after comparing its fingerprint with the server: ask them to run `grai connections test %s --trust` in a terminal. Do not change the draft to get around it.", draftID)
+		out["nextStep"] = "Only the person can trust this SSH host key, after comparing its fingerprint with the server. Commit the draft with commit_connection_draft; after approving it, the person trusts the key on the connection's page in GRAI. Do not change the draft to get around it."
 	default:
 		out["nextStep"] = "Only the person can confirm this, in GRAI. Commit the draft with commit_connection_draft; after approving it, the person confirms it on the connection's page in GRAI."
 	}
@@ -1468,8 +1468,8 @@ func draftLocalAccessResult(local *ops.LocalAccessError, draftID string) map[str
 		"needsPerson": true,
 		"localAccess": local.Access,
 		"message":     local.Error() + ".",
-		"nextStep": fmt.Sprintf("Call commit_connection_draft(draft_id: %q): the person's approval in GRAI lists these settings. "+
-			"The person can also test the draft first with `grai connections test %s` in a terminal.", draftID, draftID),
+		"nextStep": fmt.Sprintf("You cannot test this draft. Call commit_connection_draft(draft_id: %q): the person's approval in GRAI lists these settings. "+
+			"Someone at this computer can test the draft first with `grai connections test %s` in a terminal; that test decides nothing, the approval does.", draftID, draftID),
 	}
 }
 

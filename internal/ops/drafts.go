@@ -106,10 +106,11 @@ func (e *Engine) GetDraft(ctx context.Context, draftID string) (DraftSummary, er
 }
 
 // PatchDraft deep-merges a non-secret config patch (e.g. adding sshTunnel) into an existing
-// connection draft. It refuses any plaintext secret values in configPatch. byPerson is true for
-// the grai CLI; a patch over MCP may not set, change or remove person-only settings such as
-// pinned host keys (see draft_guard.go), may not change a draft whose change request is open,
-// and removes the secrets the person imported when it changes where the connection goes (see
+// connection draft. It refuses any plaintext secret values in configPatch. byPerson is true
+// only for a caller that proves the person (GRAI's own signed-in page), never for MCP or the
+// CLI. Any other patch may not set, change or remove person-only settings such as pinned host
+// keys (see draft_guard.go), may not change a draft whose change request is open, and removes
+// the secrets the person imported when it changes where the connection goes (see
 // draft_binding.go). A change by the person keeps the secrets and declines an open request.
 func (e *Engine) PatchDraft(ctx context.Context, draftID string, configPatch map[string]any, byPerson bool) (DraftSummary, error) {
 	d, err := e.store.GetConnectionDraft(ctx, strings.TrimSpace(draftID))
@@ -307,8 +308,10 @@ func (e *Engine) TestDraft(ctx context.Context, draftID string) (gpp.TestResult,
 	return e.TestDraftWithOptions(ctx, draftID, DraftTestOptions{ByPerson: true})
 }
 
-// TestDraftWithOptions tests a staged draft. For a caller over MCP (opts.ByPerson false) it refuses
-// a draft that uses this computer with a *LocalAccessError and never forces trust in a host key.
+// TestDraftWithOptions tests a staged draft. For a caller that does not decide for the person
+// (opts.ByPerson false: MCP and the CLI) it never forces trust in a host key and does not test
+// past an open approval. It refuses a draft that uses this computer with a *LocalAccessError,
+// unless the caller already has this computer (opts.UsesThisComputer, the CLI).
 func (e *Engine) TestDraftWithOptions(ctx context.Context, draftID string, opts DraftTestOptions) (gpp.TestResult, error) {
 	d, err := e.store.GetConnectionDraft(ctx, strings.TrimSpace(draftID))
 	if err != nil {
@@ -319,6 +322,8 @@ func (e *Engine) TestDraftWithOptions(ctx context.Context, draftID string, opts 
 		if err := e.holdDraft(ctx, d, false, "test the draft"); err != nil {
 			return gpp.TestResult{}, err
 		}
+	}
+	if !opts.ByPerson && !opts.UsesThisComputer {
 		var cfgMap map[string]any
 		_ = json.Unmarshal(d.ConfigJSON, &cfgMap)
 		if access := e.localAccessOf(d.Type, cfgMap); len(access) > 0 {
@@ -514,10 +519,12 @@ func (e *Engine) TestConnectionWithOptions(ctx context.Context, idOrName string,
 }
 
 // CommitDraft commits a connection draft:
-//   - directHuman=true (loopback UI, WebCrypto widget, CLI --apply): immediately creates the
-//     connection, migrates encrypted secrets into vault-backed secrets table, registers tool pairs, and audits.
-//   - directHuman=false (AI MCP tool): queues a 1-click change_request approval showing target host,
-//     non-secret config, and secret source metadata (NEVER secret values!).
+//   - directHuman=true (the person, in GRAI's own signed-in page; never read from JSON):
+//     immediately creates the connection, migrates encrypted secrets into vault-backed
+//     secrets table, registers tool pairs, and audits.
+//   - directHuman=false (MCP, the CLI, the form inside an AI app): queues a 1-click
+//     change_request approval showing target host, non-secret config, and secret source
+//     metadata (NEVER secret values!).
 func (e *Engine) CommitDraft(ctx context.Context, req CommitDraftRequest) (CommitDraftResult, error) {
 	d, err := e.store.GetConnectionDraft(ctx, strings.TrimSpace(req.DraftID))
 	if err != nil {

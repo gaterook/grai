@@ -366,9 +366,24 @@ func (e *Engine) ListActivity(ctx context.Context, limitN int, includeVerify boo
 // summarized from that version. Rows and the chain check come without audit hashes (see
 // modelChain).
 func (e *Engine) ListActivityForClient(ctx context.Context, clientName string, limitN int, includeVerify bool) (ActivityReport, error) {
-	rep, err := e.listActivity(ctx, limitN, includeVerify, func(it ActivityEntry) bool {
+	return e.listModelActivity(ctx, limitN, includeVerify, func(it ActivityEntry) bool {
 		return it.Kind != "tool_call" || sameClient(it.Client, clientName)
 	})
+}
+
+// ListActivityModelView lists the activity of every client as a model reads it, for the
+// CLI: a program in a terminal can run it, so it proves no person and reads what a model
+// reads. An action whose connector wrote a version for the model is summarized from that
+// version, and rows and the chain check come without audit hashes. The person reads
+// ListActivity in GRAI's page.
+func (e *Engine) ListActivityModelView(ctx context.Context, limitN int, includeVerify bool) (ActivityReport, error) {
+	return e.listModelActivity(ctx, limitN, includeVerify, nil)
+}
+
+// listModelActivity lists the activity rows keep allows (all for nil) as a model reads
+// them.
+func (e *Engine) listModelActivity(ctx context.Context, limitN int, includeVerify bool, keep func(ActivityEntry) bool) (ActivityReport, error) {
+	rep, err := e.listActivity(ctx, limitN, includeVerify, keep)
 	if err != nil {
 		return rep, err
 	}

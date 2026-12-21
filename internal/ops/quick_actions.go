@@ -185,12 +185,11 @@ func BuildConnectionQuickActions(conns []ConnectionSummary, pendingCount int, ap
 		msgLower := strings.ToLower(c.Health.Message)
 		if strings.Contains(msgLower, "host key") || strings.Contains(msgLower, "host-key") || strings.Contains(msgLower, "confirmation") {
 			actions = append(actions, QuickAction{
-				Label:   fmt.Sprintf("Trust SSH host key for %s", c.Name),
-				Action:  "trust_host_key",
-				Tool:    "update_connection_draft",
-				Command: fmt.Sprintf("grai connections test %s --trust", c.Name),
-				Prompt:  fmt.Sprintf("Verify and trust the SSH host key for %s, then re-test", c.Name),
-				Reason:  c.Health.Message,
+				Label:  fmt.Sprintf("Trust SSH host key for %s", c.Name),
+				Action: "trust_host_key",
+				Tool:   "open_in_grai",
+				Prompt: fmt.Sprintf("Only the person trusts a host key: ask them to compare the SSH host key of %s with the server and trust it on the connection's page in GRAI (open_in_grai with screen \"connection\", id %q)", c.Name, c.Name),
+				Reason: c.Health.Message,
 			})
 			continue
 		}

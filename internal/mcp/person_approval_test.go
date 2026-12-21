@@ -318,7 +318,8 @@ func TestTestResultsForTheModelLeaveOutWhatOnlyThePersonConfirms(t *testing.T) {
 	if conf["configPatch"] != nil || conf["data"] != nil || out["autoTrustedConfigPatch"] != nil || conf["onlyThePerson"] != true || len(conf) != 3 {
 		t.Fatalf("expected the trust patches and data to be left out, got %+v", out)
 	}
-	if !strings.Contains(fmt.Sprint(out["nextStep"]), "grai connections test dr_x --trust") || out["autoTrustedHostKeys"] == nil {
+	if next := fmt.Sprint(out["nextStep"]); !strings.Contains(next, "the person trusts the key on the connection's page in GRAI") ||
+		!strings.Contains(next, "commit_connection_draft") || strings.Contains(next, "--trust") || out["autoTrustedHostKeys"] == nil {
 		t.Fatalf("expected the person's next step and the keys GRAI pinned, got %+v", out)
 	}
 	other := testResultForMCP(gpp.TestResult{NeedsConfirmation: &gpp.TestConfirmation{Kind: "exec-plugin", ConfigPatch: json.RawMessage(`{"allowExecPlugin":true}`)}}, "dr_x")

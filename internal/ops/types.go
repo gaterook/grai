@@ -256,8 +256,9 @@ type CreateDraftRequest struct {
 	Type   string         `json:"type"`
 	Env    string         `json:"env,omitempty"`
 	Config map[string]any `json:"config,omitempty"`
-	// ByPerson is true when the person asks, with the grai CLI. Over MCP it stays
-	// false, and the draft may not carry person-only settings (see draft_guard.go).
+	// ByPerson is true only when a caller that proves the person asks (GRAI's own
+	// signed-in page). Over MCP and from the CLI it stays false, and the draft may not
+	// carry person-only settings (see draft_guard.go).
 	ByPerson bool `json:"-"`
 }
 
@@ -300,13 +301,16 @@ type ImportDraftSecretResult struct {
 	SecretFieldsSet []string       `json:"secretFieldsSet"`
 }
 
-// CommitDraftRequest commits a tested draft either directly (human channel) or via 1-click change_request (AI channel).
+// CommitDraftRequest commits a tested draft either directly (the person) or via 1-click
+// change_request (every other channel).
 type CommitDraftRequest struct {
 	DraftID      string `json:"draftId"`
 	EndpointSlug string `json:"endpointSlug,omitempty"`
 	ClientName   string `json:"clientName,omitempty"`
-	DirectHuman  bool   `json:"directHuman"`
-	Actor        string `json:"actor,omitempty"`
+	// DirectHuman commits at once, as the person. Only GRAI's own signed-in page sets
+	// it; it is never read from JSON, so no caller of the daemon's socket can set it.
+	DirectHuman bool   `json:"-"`
+	Actor       string `json:"actor,omitempty"`
 }
 
 // CommitDraftResult describes the committed connection or queued change request.

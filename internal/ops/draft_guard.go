@@ -14,17 +14,19 @@ import (
 	"github.com/gaterook/grai/internal/mask"
 )
 
-// Requests that reach GRAI over MCP may come from the model. The person works in
-// GRAI's own page or with the grai CLI. This file holds the two rules that keep a
-// connection draft written over MCP from acting for the person before they see it:
+// Requests that reach GRAI over MCP may come from the model, and so may those of the grai
+// CLI: a program in a terminal can run it. Only GRAI's own signed-in page proves the
+// person, so only the page decides for them. The CLI decides nothing, but it already has
+// this computer. This file holds the two rules that keep a connection draft from acting for
+// the person before they see it:
 //
-//   - Trust anchors and grants are person-only settings (isPersonOnlyField). A
-//     request over MCP cannot set, change or remove them.
+//   - Trust anchors and grants are person-only settings (isPersonOnlyField). A request
+//     over MCP or from the CLI cannot set, change or remove them.
 //   - GRAI does not test, for an MCP caller, a draft that would use this computer:
 //     start a program, read a file with the person's credentials or sign in with an
 //     identity the person is signed in with (localAccessOf). Committing such a draft
-//     asks the person's approval, which lists what it uses, and the person can test it
-//     in GRAI's page or with `grai connections test`.
+//     asks the person's approval, which lists what it uses. A caller that already has
+//     this computer, the CLI, may test it first (DraftTestOptions.UsesThisComputer).
 
 // LocalAccess is something a connection makes GRAI use on this computer besides the
 // connection's own encrypted secrets.
@@ -55,8 +57,15 @@ func (e *LocalAccessError) Unwrap() error { return ErrAccessDenied }
 
 // DraftTestOptions says who asks for a draft test.
 type DraftTestOptions struct {
-	// ByPerson is true for GRAI's own page and the grai CLI, false for MCP.
+	// ByPerson says the person decides: only a caller that proves the person, GRAI's
+	// own signed-in page, sets it. It allows ForceTrust, tests a draft whose approval
+	// is open (pinning a host key then declines that approval), and uses the person's
+	// share of the draft workers. MCP and the CLI leave it false.
 	ByPerson bool
+	// UsesThisComputer says the caller already has this computer, as the CLI does: GRAI
+	// then tests a draft that would use it (localAccessOf) instead of refusing. It
+	// decides nothing for the person. ByPerson implies it.
+	UsesThisComputer bool
 	// ForceTrust pins an SSH host key that GRAI would not trust on its own, for
 	// example one that differs from a pinned key. Only the person may ask for it: it
 	// is ignored unless ByPerson is set.
@@ -408,14 +417,14 @@ func jsonPointer(path []string) string {
 	return b.String()
 }
 
-// refusePersonOnlyChanges returns an error naming the person-only settings that a
-// request over MCP tried to set, change or remove.
+// refusePersonOnlyChanges returns an ErrNeedsPerson refusal naming the person-only
+// settings that a request over MCP or from the CLI tried to set, change or remove.
 func refusePersonOnlyChanges(before, after map[string]any) error {
 	changed := personOnlyChanges(before, after)
 	if len(changed) == 0 {
 		return nil
 	}
-	return fmt.Errorf("%w: only the person can set, change or remove %s, in GRAI's page or with the grai CLI. "+
+	return NeedsPersonf("%v: only the person can set, change or remove %s, in GRAI's page. "+
 		"These settings decide whom GRAI trusts and what it may run; GRAI's page fills them in when the person accepts a test's confirmation",
 		ErrAccessDenied, strings.Join(changed, ", "))
 }

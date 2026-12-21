@@ -858,11 +858,12 @@ func (e *Engine) GetApproval(ctx context.Context, idOrHandle string) (store.Appr
 	return store.Approval{}, ErrNotFound
 }
 
-// Approval texts. The card the model and AI hosts receive carries the first
+// Approval texts. The card the model, AI hosts and the CLI receive carries the first
 // approvalCardTextBytes of the action, or of the version a connector wrote for the model
-// (ActionPreview.ModelText); the person's lists carry the first approvalCardTextBytes of
-// the action; GRAI's page and the CLI show the person all of the action, up to
-// approvalReviewBytes, and only what they show in full can be approved.
+// (ActionPreview.ModelText); the person's lists in GRAI's page carry the first
+// approvalCardTextBytes of the action; GRAI's page shows the person all of the action, up
+// to approvalReviewBytes, and only what it shows in full can be approved. The CLI proves
+// no person, so it reads what the model reads.
 const (
 	approvalCardTextBytes = 20000
 	approvalReviewBytes   = 1 << 20
@@ -881,11 +882,11 @@ type cardReader int
 
 const (
 	// modelReader is the model: every MCP tool, the answers of call_tool and
-	// call_read_tool, and a client's console.
+	// call_read_tool, and a client's console. The CLI reads this card too.
 	modelReader cardReader = iota
-	// personListReader is the person's lists: GRAI's queue and console, and the CLI's list.
+	// personListReader is the person's lists: GRAI's queue and console.
 	personListReader
-	// personReviewReader is the person reviewing one request in GRAI or the CLI.
+	// personReviewReader is the person reviewing one request in GRAI's page.
 	personReviewReader
 )
 
@@ -900,17 +901,18 @@ func (e *Engine) BuildApprovalCard(ctx context.Context, a store.Approval) Approv
 	return e.buildApprovalCard(ctx, a, modelReader)
 }
 
-// BuildApprovalCardForPerson returns the card the person's lists show: GRAI's queue and
-// console, and the CLI's list. Like the model's card it masks what looks like a secret
-// and is cut to approvalCardTextBytes, but it shows the action itself, never the model's
-// version, with the digest the person approves by.
+// BuildApprovalCardForPerson returns the card the person's lists in GRAI's page show: the
+// queue and the console. Like the model's card it masks what looks like a secret and is
+// cut to approvalCardTextBytes, but it shows the action itself, never the model's version,
+// with the digest the person approves by. Only GRAI's own signed-in page reads it: the
+// CLI reads BuildApprovalCard.
 func (e *Engine) BuildApprovalCardForPerson(ctx context.Context, a store.Approval) ApprovalCardView {
 	return e.buildApprovalCard(ctx, a, personListReader)
 }
 
-// BuildApprovalCardInFull returns the card the person reviews in GRAI or the CLI: all of
-// the action up to approvalReviewBytes, with only the secrets GRAI holds masked, so
-// nothing the model wrote can hide behind ‹masked›.
+// BuildApprovalCardInFull returns the card the person reviews in GRAI's page: all of the
+// action up to approvalReviewBytes, with only the secrets GRAI holds masked, so nothing
+// the model wrote can hide behind ‹masked›. Only GRAI's own signed-in page reads it.
 func (e *Engine) BuildApprovalCardInFull(ctx context.Context, a store.Approval) ApprovalCardView {
 	return e.buildApprovalCard(ctx, a, personReviewReader)
 }
@@ -1641,7 +1643,8 @@ func (e *Engine) DisableConnection(ctx context.Context, idOrName, actor, reason 
 	return conn, nil
 }
 
-// EnableConnection enables a previously disabled connection (human-only loopback/CLI channel).
+// EnableConnection turns a disabled connection back on. It loosens, so only the person
+// asks for it, in GRAI's own signed-in page.
 func (e *Engine) EnableConnection(ctx context.Context, idOrName, actor, reason string) (store.Connection, error) {
 	conn, err := e.resolveConnection(ctx, idOrName)
 	if err != nil {
