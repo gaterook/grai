@@ -343,7 +343,7 @@ func (w *worker) probeDatabase(ctx context.Context, p gpp.TestParams, q query, d
 	// A draft's test runs without approval. It reads within a budget sized
 	// for the largest answer a real server gives the probe.
 	q.budget, q.probing = shared.NewReadBudget(maxProbeRead), true
-	db, err := w.open(ctx, gpp.ExecuteParams{Connection: p.Connection, CallToken: p.CallToken, Egress: p.Egress}, q)
+	db, err := w.open(ctx, gpp.ExecuteParams{Connection: p.Connection, CallToken: p.CallToken, Egress: p.Egress}, &q)
 	if err != nil {
 		return err
 	}

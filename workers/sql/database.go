@@ -342,13 +342,16 @@ func (q query) target(ctx context.Context, grant gpp.EgressGrant) (string, int, 
 	}
 	for _, ip := range ips {
 		if !permitted(ip, grant, c.SSLMode == "disable") {
+			if c.SSLMode == "disable" && permitted(ip, grant, false) {
+				return "", 0, q.probeFailure(errDestination, "MYSQL_REMOTE_TLS")
+			}
 			return "", 0, errDestination
 		}
 	}
 	return ips[0].Unmap().String(), port, nil
 }
 
-func (w *worker) open(ctx context.Context, p gpp.ExecuteParams, q query) (*sql.DB, error) {
+func (w *worker) open(ctx context.Context, p gpp.ExecuteParams, q *query) (*sql.DB, error) {
 	if q.kind == "sqlite" {
 		return q.sqlite(w.files)
 	}
@@ -367,6 +370,7 @@ func (w *worker) open(ctx context.Context, p gpp.ExecuteParams, q query) (*sql.D
 	if err != nil {
 		return nil, err
 	}
+	q.passwordMissing = q.probing && pw == ""
 	timeout := time.Duration(q.cfg.Advanced.ConnectTimeoutMs) * time.Millisecond
 	if timeout == 0 {
 		timeout = 5 * time.Second
@@ -386,7 +390,7 @@ func (w *worker) open(ctx context.Context, p gpp.ExecuteParams, q query) (*sql.D
 		var conn net.Conn
 		var err error
 		if q.cfg.SSHTunnel.Host != "" {
-			conn, err = w.tunnel(ctx, p, q, timeout)
+			conn, err = w.tunnel(ctx, p, *q, timeout)
 		} else {
 			conn, err = (&net.Dialer{Timeout: timeout}).DialContext(ctx, network, addr)
 		}
@@ -508,7 +512,7 @@ func (w *worker) perform(parent context.Context, p gpp.ExecuteParams, q query) (
 	if q.tool == "sql_execute" && !p.Approved {
 		return empty, errApproval
 	}
-	db, err := w.open(ctx, p, q)
+	db, err := w.open(ctx, p, &q)
 	if err != nil {
 		return empty, err
 	}

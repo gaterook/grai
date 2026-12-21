@@ -49,6 +49,7 @@ type arguments struct {
 
 type query struct {
 	cockroach                                    bool
+	env                                          gpp.Env
 	kind, tool, database, schema, table, pattern string
 	cfg                                          options
 	limit                                        int
@@ -65,10 +66,11 @@ type query struct {
 	serverInfo                                   struct{ BuiltinFunctions []string }
 	budget                                       *shared.ReadBudget // bytes this call reads from the server
 	probing                                      bool               // a connection test, which reads less than a tool call
+	passwordMissing                              bool               // distinguish a rejected passwordless probe from other login refusals
 }
 
 func newQuery(c gpp.ConnectionConfig, database string) (query, error) {
-	q := query{kind: c.Type}
+	q := query{kind: c.Type, env: c.Env}
 	if len(c.Metadata) > 0 {
 		_ = json.Unmarshal(c.Metadata, &q.serverInfo)
 	}

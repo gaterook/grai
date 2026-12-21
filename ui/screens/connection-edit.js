@@ -9,6 +9,7 @@ import {
 import {
   applyEnvDefaultsToMap,
   appendPathInput,
+  passwordControl,
   renderSshFields,
   revealSshErrors,
   clearMysqlConflict,
@@ -292,7 +293,7 @@ export function mountConnectionEdit(win, options = {}) {
   const fieldValues = new Map();
   const dirtyFields = new Set();
   const storedSecrets = new Map(); // pointer -> { field, version, source, updatedAt }
-  const secretUiState = new Map(); // pointer -> { state: 'stored'|'editing'|'empty', value, source, path, selector, key, ref, revealed, saving }
+  const secretUiState = new Map(); // pointer -> { state: 'stored'|'editing'|'empty', value, source, path, selector, key, ref, saving }
   let validationErrors = {};
   let suggestionCtrl = null;
   let activePickers = [];
@@ -1018,7 +1019,6 @@ export function mountConnectionEdit(win, options = {}) {
           selector: 'raw',
           key: '',
           ref: '',
-          revealed: false,
           saving: false,
         };
         prev.state = storedSecrets.has(ptr) ? 'editing' : 'empty';
@@ -1128,7 +1128,6 @@ export function mountConnectionEdit(win, options = {}) {
         selector: 'raw',
         key: '',
         ref: '',
-        revealed: false,
         saving: false,
       };
       secretUiState.set(field.pointer, st);
@@ -1191,13 +1190,12 @@ export function mountConnectionEdit(win, options = {}) {
         const input = doc.createElement('input');
         input.className = 'gw-input gw-input--mono';
         input.id = inputId;
-        input.type = 'password';
         input.setAttribute('autocomplete', 'new-password');
         input.placeholder = field.placeholder || `Enter new ${field.title.toLowerCase()}…`;
         input.value = st.value;
         input.setAttribute('data-field-pointer', field.pointer);
         input.addEventListener('input', () => { st.value = input.value; resetDatabaseDiscovery(); });
-        return input;
+        return passwordControl(input, field.title);
       };
 
       if (st.source === 'direct') {
@@ -1312,14 +1310,10 @@ export function mountConnectionEdit(win, options = {}) {
         });
         secretEl.appendChild(area);
       } else {
-        const group = doc.createElement('div');
-        group.className = 'gw-input-group';
         const input = doc.createElement('input');
         input.className = 'gw-input gw-input--mono';
         input.id = inputId;
-        input.type = st.revealed ? 'text' : 'password';
         input.setAttribute('autocomplete', 'new-password');
-        input.setAttribute('spellcheck', 'false');
         input.placeholder = field.placeholder || `Enter ${field.title.toLowerCase()}…`;
         input.value = st.value;
         input.setAttribute('data-field-pointer', field.pointer);
@@ -1328,25 +1322,7 @@ export function mountConnectionEdit(win, options = {}) {
           notifyEditFieldMutated(field.pointer);
         });
 
-        const revealBtn = doc.createElement('button');
-        revealBtn.type = 'button';
-        revealBtn.className = 'gw-input-group__addon grai-reveal-btn';
-        revealBtn.setAttribute('data-secret-action', 'reveal');
-        revealBtn.setAttribute('aria-controls', inputId);
-        revealBtn.setAttribute('aria-pressed', String(Boolean(st.revealed)));
-        revealBtn.setAttribute('aria-label', `${st.revealed ? 'Hide' : 'Show'} ${field.title.toLowerCase()}`);
-        revealBtn.textContent = st.revealed ? 'Hide' : 'Show';
-        revealBtn.addEventListener('click', () => {
-          st.revealed = !st.revealed;
-          input.type = st.revealed ? 'text' : 'password';
-          revealBtn.setAttribute('aria-pressed', String(st.revealed));
-          revealBtn.setAttribute('aria-label', `${st.revealed ? 'Hide' : 'Show'} ${field.title.toLowerCase()}`);
-          revealBtn.textContent = st.revealed ? 'Hide' : 'Show';
-        });
-
-        group.appendChild(input);
-        group.appendChild(revealBtn);
-        secretEl.appendChild(group);
+        secretEl.appendChild(passwordControl(input, field.title));
       }
       wrap.appendChild(secretEl);
     }

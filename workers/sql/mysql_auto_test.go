@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -14,6 +15,7 @@ import (
 	"errors"
 	"math/big"
 	"net"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -111,6 +113,76 @@ func (s *mysqlAutoServer) serve(_ *ssh.ServerConn, conn net.Conn) {
 		default:
 			return
 		}
+	}
+}
+
+func TestMySQLDirectRemoteTLS(t *testing.T) {
+	cert, _ := mysqlAutoCertificate(t, "self-signed.example")
+	_, otherCA := mysqlAutoCertificate(t, "unrelated.example")
+	for _, tc := range []struct {
+		name               string
+		env                gpp.Env
+		server             *tls.Config
+		ca, mode, wantCode string
+	}{
+		{"dev self signed", gpp.EnvDev, cert, "", "auto", ""},
+		{"dev missing TLS", gpp.EnvDev, nil, "", "auto", "MYSQL_NO_TLS"},
+		{"dev custom CA", gpp.EnvDev, cert, otherCA, "auto", "MYSQL_CERTIFICATE"},
+		{"dev strict", gpp.EnvDev, cert, "", "verify-full", "MYSQL_CERTIFICATE"},
+		{"stage", gpp.EnvStage, cert, "", "auto", "MYSQL_CERTIFICATE"},
+		{"prod", gpp.EnvProd, cert, "", "auto", "MYSQL_CERTIFICATE"},
+		{"legacy", gpp.EnvDev, cert, "", "", "MYSQL_CERTIFICATE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, err := newQuery(gpp.ConnectionConfig{Type: "mysql", Env: tc.env, Config: js(object{
+				"connection": object{"database": "app", "host": "db.example", "sslMode": tc.mode},
+			})}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			q.probing = true
+			q.cfg.Connection.CACertificate = tc.ca
+			enc, err := q.tlsConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := &mysqlAutoServer{config: tc.server}
+			port := loopback(t, func(c net.Conn) { s.serve(nil, c) })
+			// Exercise the remote policy while keeping all traffic on the test machine.
+			db, err := q.connect("192.0.2.10", 3306, "reader", "test", 0, enc, func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			err = q.probe(ctx, db, true, &gpp.TestResult{})
+			if tc.wantCode == "" {
+				if err != nil || !s.encryptedLogin.Load() {
+					t.Fatalf("expected TLS login, got %v", err)
+				}
+			} else if err == nil || probeTestError(err).Code != tc.wantCode {
+				t.Fatalf("want %s, got %v", tc.wantCode, err)
+			}
+			if s.plainLogin.Load() || s.channels.Load() != 1 {
+				t.Error("unexpected plaintext login or retry")
+			}
+		})
+	}
+}
+
+func TestMySQLRemoteOffDiagnosticRequiresNetworkGrant(t *testing.T) {
+	q := query{kind: "mysql", probing: true}
+	q.cfg.Connection.Host = "192.0.2.10"
+	q.cfg.Connection.SSLMode = "disable"
+	grant := gpp.EgressGrant{Hosts: []string{"192.0.2.10"}, TCP: []string{"192.0.2.10:3306"}}
+	if _, _, err := q.target(t.Context(), grant); err == nil || probeTestError(err).Code != "MYSQL_REMOTE_TLS" {
+		t.Fatalf("expected remote TLS diagnostic, got %v", err)
+	}
+	if _, _, err := q.target(t.Context(), gpp.EgressGrant{}); err != errDestination {
+		t.Fatalf("expected grant refusal, got %v", err)
 	}
 }
 

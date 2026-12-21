@@ -222,6 +222,54 @@ function fhMakeSvg(doc, cls, paths) {
   return svg;
 }
 
+// Only wrap a value typed in this form. A stored secret has no editable input.
+export function passwordControl(input, title) {
+  const doc = input.ownerDocument;
+  const group = doc.createElement('div');
+  group.className = 'gw-input-group';
+  input.setAttribute('spellcheck', 'false');
+  input.setAttribute('autocapitalize', 'none');
+  input.setAttribute('autocorrect', 'off');
+  const button = doc.createElement('button');
+  button.type = 'button';
+  button.className = 'gw-input-group__addon';
+  button.setAttribute('data-secret-action', 'reveal');
+  button.setAttribute('aria-controls', input.id);
+  button.appendChild(fhMakeSvg(doc, 'gw-icon', [
+    ['path', { d: 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z' }],
+    ['circle', { cx: 12, cy: 12, r: 3 }],
+  ]));
+  button.appendChild(fhMakeSvg(doc, 'gw-icon', [
+    ['path', { d: 'm3 3 18 18M9.5 5.3A11 11 0 0 1 12 5c6.5 0 10 7 10 7a18 18 0 0 1-3 4M6.5 6.5A17 17 0 0 0 2 12s3.5 7 10 7c2 0 3.8-.6 5.5-1.5M10 10a3 3 0 0 0 4 4' }],
+  ]));
+  const hide = () => setVisible(false);
+  const setVisible = visible => {
+    input.type = visible ? 'text' : 'password';
+    button.title = `${visible ? 'Hide' : 'Show'} ${title.toLowerCase()}`;
+    button.setAttribute('aria-label', button.title);
+    button.setAttribute('aria-pressed', String(visible));
+    for (const event of ['blur', 'pagehide']) {
+      if (visible) doc.defaultView?.addEventListener(event, hide);
+      else doc.defaultView?.removeEventListener(event, hide);
+    }
+  };
+  hide();
+  button.addEventListener('mousedown', ev => ev.preventDefault());
+  button.addEventListener('click', () => {
+    button.focus({ preventScroll: true });
+    setVisible(input.type === 'password');
+  });
+  group.addEventListener('focusout', ev => {
+    if (ev.relatedTarget !== input && ev.relatedTarget !== button) hide();
+  });
+  group.addEventListener('keydown', ev => {
+    if (ev.key === 'Escape') hide();
+  });
+  group.appendChild(input);
+  group.appendChild(button);
+  return group;
+}
+
 // ── Shared Schema Resolution & Compiler ─────────────────────────────────────────────────────────
 
 function fhResolveLocalRef(root, ref) {
@@ -721,9 +769,13 @@ export function compileFormSchemaFields(schema, env = 'dev', secretFields = [], 
   if (ssl) {
     for (const field of fields) if (field.sectionKey === 'advanced') field.advanced = true;
     const auto = ssl.options.find(o => o.value === 'auto');
-    if (auto) auto.label = 'Auto (TLS when offered)';
-    ssl.description = 'Auto uses TLS when offered. Locally or over SSH, Auto skips certificate checks unless you supply a custom CA. Direct remote connections require TLS.';
-    key.description = 'On by default. If MySQL offers no TLS, Auto can connect only locally or over SSH with this enabled and no custom CA. Use only with trusted servers to protect your password.';
+    if (auto) auto.label = 'Auto (default)';
+    const off = ssl.options.find(o => o.value === 'disable');
+    if (off) off.label = 'Off (localhost or SSH only)';
+    ssl.description = normEnv === 'dev'
+      ? 'Direct remote connections require TLS. In DEV, Auto skips certificate checks unless you supply a custom CA.'
+      : 'Auto requires verified TLS for direct remote connections. Locally or over SSH, it verifies certificates only with a custom CA.';
+    key.description = 'If MySQL offers no TLS, Auto can connect only locally or over SSH with this enabled and no custom CA. Use only with trusted servers.';
     key.pairWithPrevious = true;
     return [ssl, key, ...fields.filter(f => f !== ssl && f !== key)];
   }
@@ -2144,6 +2196,10 @@ export function createSuggestionController(opts = {}) {
   const runService = async () => {
     if (!canSuggest()) return;
     if (mode === 'edit' && !opts.isDirty?.()) return;
+    // MySQL service suggestions would sign in and list databases as the
+    // person types. Only Load databases should trigger that probe.
+    const type = opts.getType?.() || '';
+    if (!type || type === 'mysql') return;
     // Never send form secrets to an idle connector. Retry after local
     // suggestions establish that a worker is available for this form.
     if (localResult.skipped || inFlightLocalFp) {
@@ -2151,8 +2207,6 @@ export function createSuggestionController(opts = {}) {
       lastServiceFp = '';
       return;
     }
-    const type = opts.getType?.() || '';
-    if (!type) return;
     const fp = buildServiceFingerprint();
     if (fp === lastServiceFp || fp === inFlightServiceFp) return;
     inFlightServiceFp = fp;
@@ -3858,6 +3912,7 @@ export const GraiFormHelpers = Object.freeze({
   renderSshFields,
   revealSshErrors,
   appendPathInput,
+  passwordControl,
   compileFormSchemaFields,
   parseConnectionString,
   connectionUrlPlaceholder,
