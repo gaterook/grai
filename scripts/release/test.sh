@@ -9,6 +9,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/grai-release.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 export GRAI_HOME="$work/home" GRAI_KEYSTORE=file GRAI_NO_AUTO_UPDATE=1
 mkdir -m 700 "$GRAI_HOME"
+python3 -B -m unittest discover -b -s scripts/release
 
 # Keep each guest's startup, checks and shutdown together. Always wait for
 # restoration of both guests, even when a host test fails.

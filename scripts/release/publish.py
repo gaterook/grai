@@ -121,6 +121,19 @@ def lookup(tag):
     return matches[0] if matches else None
 
 
+def wait_for_visibility(read, message):
+    # Successful writes can precede their appearance in GitHub's read APIs.
+    # Only a missing result is transient. Never repeat the write or swallow
+    # a failed identity, target, notes or digest check.
+    for delay in (0, 1, 2, 4, 8, 16):
+        if delay:
+            time.sleep(delay)
+        result = read()
+        if result is not None:
+            return result
+    raise ValueError(message)
+
+
 def check_release(item, tag, commit, release_id, draft, notes):
     require(item and item["id"] == release_id and item["tag_name"] == tag
             and item["draft"] is draft and item["prerelease"] is False
@@ -156,7 +169,7 @@ def publish(args):
     if release is None:
         gh("release", "create", tag, "--repo", REPO, "--verify-tag", "--draft",
            "--target", commit, "--title", tag, "--notes-file", args.notes.absolute(), timeout=120)
-        release = lookup(tag)
+        release = wait_for_visibility(lambda: lookup(tag), f"created {tag} but the draft is not visible")
     require(release and release["draft"] is True, f"missing draft or already published: {tag}")
     release_id = release["id"]
     require(type(release_id) is int and release_id > 0, "invalid release ID")
@@ -187,10 +200,20 @@ def publish(args):
     check_release(lookup(tag), tag, commit, release_id, True, notes)
     gh("release", "edit", tag, "--repo", REPO, "--draft=false", "--latest", timeout=120)
 
-    check_tag(tag, commit)
-    check_release(api(f"releases/tags/{tag}"), tag, commit, release_id, False, notes)
-    require(not missing(release_id, files), "published release is incomplete")
-    require(api("releases/latest")["id"] == release_id, f"{tag} is not the latest release")
+    def published():
+        check_tag(tag, commit)
+        if api("releases/latest")["id"] != release_id:
+            return None
+        item = api(f"releases/tags/{tag}")
+        if item["draft"] is True:
+            check_release(item, tag, commit, release_id, True, notes)
+            return None
+        check_release(item, tag, commit, release_id, False, notes)
+        if missing(release_id, files):
+            return None
+        return item
+
+    wait_for_visibility(published, f"published {tag} but could not verify the complete latest release")
     print(f"Published and verified https://github.com/{REPO}/releases/tag/{tag}")
 
 
