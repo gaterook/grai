@@ -27,6 +27,7 @@ const STATES = Object.freeze({
 
 const CHANGE_TYPE_LABELS = Object.freeze({
   new_connection: 'New connection',
+  shared_tool_call: 'Shared tool call',
   mode_weakening: 'Mode weakening',
   bypass: 'Temporary bypass',
   policy_change: 'Policy change',
@@ -303,6 +304,11 @@ function defaultWhatToConfirm(c) {
 }
 
 function ctaHintForCard(c, approveInGrai = false) {
+  if (c.requestKind === 'change_request' && c.changeType === 'shared_tool_call') {
+    return approveInGrai
+      ? 'Open the request in GRAI to review the host and arguments before sending this call.'
+      : 'Approving sends these arguments to the host for one tool call. The host may also need to approve it.';
+  }
   if (approveInGrai) {
     if (c.requestKind === 'change_request' && c.changeType === 'new_connection') {
       return 'Press Approve in GRAI to activate this connection: GRAI opens the request in your browser, where you approve it.';
@@ -334,7 +340,8 @@ function bannerMetaForCard(c) {
   if (c.status === 'completed' || c.status === 'approved') {
     return {
       toneClass: 'grai-action-banner--success',
-      title: c.requestKind === 'change_request' ? 'Approved and applied' : 'Approved & executed',
+      title: c.changeType === 'shared_tool_call' ? 'Shared tool call approved' :
+        c.requestKind === 'change_request' ? 'Approved and applied' : 'Approved & executed',
     };
   }
   if (c.status === 'running') {
@@ -879,7 +886,9 @@ export function mountApprovalCard(win, options = {}) {
     setLogoSlot('card-connector-logo', cardLogoSrc, 'grai-logo-badge--md');
     setLogoSlot('action-banner-logo', cardLogoSrc, '');
 
-    byId('card-title').textContent = card.tampered ? 'Changed request' : isChangeRequest ? 'Approve change request' : 'Approve tool action';
+    const sharedCall = isChangeRequest && card.changeType === 'shared_tool_call';
+    byId('card-title').textContent = card.tampered ? 'Changed request' : sharedCall ? 'Approve shared tool call' :
+      isChangeRequest ? 'Approve change request' : 'Approve tool action';
     const kindBadge = byId('request-kind-badge');
     kindBadge.hidden = !isChangeRequest;
     if (isChangeRequest) {
@@ -911,7 +920,7 @@ export function mountApprovalCard(win, options = {}) {
     if (!changeTypeRow.hidden) {
       byId('request-change-type').textContent = CHANGE_TYPE_LABELS[card.changeType] ?? card.changeType;
     }
-    byId('tool-key-label').textContent = isChangeRequest ? 'Operation' : 'Tool';
+    byId('tool-key-label').textContent = isChangeRequest && !sharedCall ? 'Operation' : 'Tool';
     byId('request-tool').textContent = card.tool;
     byId('request-connection').textContent = card.connection;
     byId('request-environment').textContent = card.environment.toUpperCase();
@@ -1010,7 +1019,10 @@ export function mountApprovalCard(win, options = {}) {
         } else {
           const payload = { decision: action, comment };
           if (action === 'approve' && card.digest) payload.digest = card.digest;
-          response = await transport.requestHttp('POST', `/api/approvals/${encodeURIComponent(own.handle)}/decide`, payload);
+          // A second person at the host may need to approve before this call returns.
+          const waitForHost = action === 'approve' && card.changeType === 'shared_tool_call';
+          response = await transport.requestHttp('POST', `/api/approvals/${encodeURIComponent(own.handle)}/decide`,
+            payload, {}, waitForHost ? 240_000 : undefined);
         }
       } else if (openInGrai) {
         response = await transport.callTool('approval_card_action', { handle: own.handle, action: 'open' });

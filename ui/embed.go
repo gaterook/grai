@@ -20,6 +20,7 @@ var AssetsFS embed.FS
 // ScreensFS holds the single-file GRAI screen templates, shared dual-transport helper, and layout CSS.
 //
 //go:embed screens/grai-screens.css screens/transport.js screens/form-helpers.js screens/approval-card.html screens/approval-card.js screens/connection-form.html screens/connection-form.js screens/connection-edit.html screens/connection-edit.js screens/console.html screens/console.js screens/overview.js screens/insights.js screens/activity-data.js screens/activity.js screens/subnav.html
+//go:embed screens/sharing.html screens/sharing.js screens/sharing-*.js
 var ScreensFS embed.FS
 
 var (
@@ -27,7 +28,7 @@ var (
 	reCharset        = regexp.MustCompile(`@charset\s+"[^"]+";`)
 	reTransportImp   = regexp.MustCompile(`(?ms)^import\s+\{[^}]*\}\s+from\s+['"]\.\/transport\.js['"];?\s*\n?`)
 	reFormHelpersImp = regexp.MustCompile(`(?ms)^import\s+\{[^}]*\}\s+from\s+['"]\.\/form-helpers\.js['"];?\s*\n?`)
-	reConsoleImp     = regexp.MustCompile(`(?ms)^import\s+\{[^}]*\}\s+from\s+['"]\./(overview|insights|activity|activity-data)\.js['"];?\s*\n?`)
+	rePageImp        = regexp.MustCompile(`(?ms)^import\s+\{[^}]*\}\s+from\s+['"]\./(overview|insights|activity|activity-data|sharing-[a-z]+)\.js['"];?\s*\n?`)
 	reNavTab         = regexp.MustCompile(`<button class="gw-tabs__tab" id="tab-([a-z]+)" [^>]+>(.*?)</button>`)
 	reExportPrefix   = regexp.MustCompile(`(?m)^export\s+`)
 	reCloseStyleTag  = regexp.MustCompile(`(?i)</style`)
@@ -54,7 +55,7 @@ type mcpRendered struct {
 	hashStyle  string
 }
 
-// ScreenNames returns the supported single-file GRAI screen identifiers.
+// ScreenNames returns the screens available as MCP Apps.
 func ScreenNames() []string {
 	return []string{"approval-card", "connection-form", "connection-edit", "console"}
 }
@@ -128,7 +129,8 @@ func sha256CSP(content string) string {
 }
 
 func assembleAssets(name string, browser bool) (templateHTML string, css string, script string, hashScript string, hashStyle string, err error) {
-	if _, ok := validScreens[name]; !ok {
+	// Only GRAI's signed-in browser may render the sharing controls.
+	if _, ok := validScreens[name]; !ok && !(browser && name == "sharing") {
 		return "", "", "", "", "", fmt.Errorf("ui: unknown screen %q", name)
 	}
 	htmlBytes, err := ScreensFS.ReadFile("screens/" + name + ".html")
@@ -169,15 +171,19 @@ func assembleAssets(name string, browser bool) (templateHTML string, css string,
 		fhInline = reExportPrefix.ReplaceAllString(fhInline, "")
 		parts = append(parts, strings.TrimSpace(fhInline))
 	}
-	if name == "console" {
-		screenInline = reConsoleImp.ReplaceAllString(screenInline, "")
-		for _, file := range []string{"screens/overview.js", "screens/insights.js", "screens/activity-data.js", "screens/activity.js"} {
+	if name == "console" || name == "sharing" {
+		files := []string{"screens/overview.js", "screens/insights.js", "screens/activity-data.js", "screens/activity.js"}
+		if name == "sharing" {
+			files = []string{"screens/sharing-orgs.js", "screens/sharing-access.js"}
+		}
+		screenInline = rePageImp.ReplaceAllString(screenInline, "")
+		for _, file := range files {
 			module, err := ScreensFS.ReadFile(file)
 			if err != nil {
 				return "", "", "", "", "", fmt.Errorf("ui: read %s: %w", file, err)
 			}
 			inline := reTransportImp.ReplaceAllString(string(module), "")
-			inline = reConsoleImp.ReplaceAllString(inline, "")
+			inline = rePageImp.ReplaceAllString(inline, "")
 			parts = append(parts, strings.TrimSpace(reExportPrefix.ReplaceAllString(inline, "")))
 		}
 	}
@@ -204,6 +210,8 @@ func assembleAssets(name string, browser bool) (templateHTML string, css string,
 			current := "connections"
 			if name == "approval-card" {
 				current = "approvals"
+			} else if name == "sharing" {
+				current = "setup"
 			}
 			header := reNavTab.ReplaceAllString(string(nav), `<a class="gw-tabs__tab" href="/console#$1">$2</a>`)
 			header = strings.Replace(header, `id="grai-home"`, `id="grai-home" href="/console#overview"`, 1)

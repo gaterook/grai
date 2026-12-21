@@ -55,6 +55,27 @@ func TestCLIApprovalOnlyOpensThePage(t *testing.T) {
 	}
 }
 
+func TestCLISharingOnlyOpensSettings(t *testing.T) {
+	home := testHome(t)
+	opened := make(chan string, 1)
+	launchTestDaemon(t, home, RunConfig{BrowserOpener: func(u string) error { opened <- u; return nil }}).daemon(t)
+	var reply OpenPageResult
+	if err := CallCLIIfRunning(t.Context(), home, "open", map[string]string{"screen": "sharing"}, &reply); err != nil {
+		t.Fatal(err)
+	}
+	if !reply.Opened || !strings.HasSuffix(reply.URL, "/sharing") || strings.Contains(reply.URL, "/t/") || reply.TerminalMessage != "" {
+		t.Fatal("CLI should only receive the public page address")
+	}
+	select {
+	case link := <-opened:
+		if !strings.Contains(link, "/t/") {
+			t.Fatal("expected sign-in link in browser")
+		}
+	default:
+		t.Fatal("no browser opened")
+	}
+}
+
 func TestCLIOpenNeverEchoesLauncherErrors(t *testing.T) {
 	home := testHome(t)
 	launch := func(link string) error { return fmt.Errorf("launcher failed on %s", link) }

@@ -28,6 +28,7 @@ import {
   parsePickerPaste,
 } from '../screens/connection-form.js';
 import { mountConsole } from '../screens/console.js';
+import { mountSharing } from '../screens/sharing.js';
 import { mountConnectionEdit } from '../screens/connection-edit.js';
 import {
   GraiFormHelpers,
@@ -63,6 +64,9 @@ const activitySrc = await readFile(new URL('activity.js', screensDir), 'utf8');
 const activityDataSrc = await readFile(new URL('activity-data.js', screensDir), 'utf8');
 const insightsSrc = await readFile(new URL('insights.js', screensDir), 'utf8');
 const consoleJs = await readFile(new URL('console.js', screensDir), 'utf8');
+const sharingHtml = await readFile(new URL('sharing.html', screensDir), 'utf8');
+const sharingJs = (await Promise.all(['sharing-orgs', 'sharing-access', 'sharing'].map(
+  file => readFile(new URL(file + '.js', screensDir), 'utf8')))).join('\n');
 
 const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
 
@@ -465,6 +469,7 @@ test('all single-file templates obey strict CSP placeholders, zero inline handle
     ['connection-form', connHtml, connJs],
     ['connection-edit', connEditHtml, connEditJs],
     ['console', consoleHtml, consoleJs],
+    ['sharing', sharingHtml, sharingJs],
   ]) {
     assert.match(html, /<meta http-equiv="Content-Security-Policy" content="\{\{CSP\}\}">/, name);
     assert.match(html, /<style>\{\{KIT_CSS\}\}<\/style>/, name);
@@ -476,7 +481,7 @@ test('all single-file templates obey strict CSP placeholders, zero inline handle
 
     // Simulate Go ui/embed.go inline bundling (prepending form-helpers.js for connection-form & connection-edit) and verify valid JS syntax.
     const screenInline = js
-      .replace(/^import\s+\{[^}]*\}\s+from\s+['"]\.\/(overview|insights|activity|activity-data)\.js['"];?\s*\n?/gm, '')
+      .replace(/^import\s+\{[^}]*\}\s+from\s+['"]\.\/(overview|insights|activity|activity-data|sharing-[a-z]+)\.js['"];?\s*\n?/gm, '')
       .replace(/^import\s+\{[^}]*\}\s+from\s+['"]\.\/transport\.js['"];?\s*\n?/ms, '')
       .replace(/^import\s+\{[^}]*\}\s+from\s+['"]\.\/form-helpers\.js['"];?\s*\n?/ms, '')
       .replace(/^export\s+/gm, '');
@@ -4899,4 +4904,280 @@ test('Connection logs are browser-only, fetched on demand and isolated from Acti
   h.el('ac-logs-close').click();
   assert.equal(dialog.open, false);
   assert.equal(requests, 3);
+});
+
+// Endpoint sharing uses the same signed-in browser session as the other local
+// settings, and never exchanges messages with a widget host.
+async function sharingPage(status = {}, options = {}) {
+  const requests = [];
+  const h = createWindow(sharingHtml, {
+    mode: 'loopback', bootstrap: { mode: 'loopback', csrfToken: 'sharing-csrf' },
+    fetchImpl: async (path, init) => {
+      assert.equal(init.credentials, 'same-origin');
+      assert.equal(init.headers['X-GRAI-CSRF'], 'sharing-csrf');
+      assert.match(path, /^\/api\/sharing\//);
+      const name = path.split('/').at(-1);
+      const body = init.body && JSON.parse(init.body);
+      if (init.method === 'POST') requests.push({ name, body });
+      if (name === 'status' && options.offline) {
+        return { ok: false, status: 503, text: async () => JSON.stringify({ error: 'Company server offline' }) };
+      }
+      const data = name === 'status' ? status : options[name] || {};
+      return { ok: true, text: async () => JSON.stringify(data) };
+    },
+  });
+  const modal = h.el('sharing-dialog');
+  modal.showModal = () => { modal.open = true; };
+  modal.close = () => { modal.open = false; };
+  const done = async () => {
+    await settle();
+    await settle();
+    await settle();
+  };
+  const click = async label => {
+    const btn = h.document.querySelectorAll('button').find(el => el.textContent === label);
+    assert.ok(btn, 'missing sharing button ' + label);
+    btn.click();
+    await done();
+    assert.ok(h.el('sharing-error').hidden, h.el('sharing-error').textContent);
+  };
+  mountSharing(h.win);
+  await done();
+  return { ...h, modal, requests, click, done };
+}
+
+const sharingHost = 'a'.repeat(64);
+const sharingPeer = 'b'.repeat(64);
+const sharingCompany = { id: 'co', name: 'Studio', role: 'admin', members: [
+  { email: 'host@example.com', role: 'admin' }, { email: 'client@example.com', role: 'client' },
+  { email: 'invited@example.com', role: 'host', pending: true },
+] };
+const sharingStatus = { email: 'host@example.com', device: sharingHost, companies: [sharingCompany] };
+const exampleShare = { id: 'share', company: 'co', title: 'Logs', env: 'dev', endpoint: 'grai-dev',
+  host: 'host@example.com', recipient: 'client@example.com', device: sharingHost,
+  tools: [{ connection: 'db', tool: 'query', ceiling: 'READ_ONLY' }], expiresAt: '2030-01-01T00:00:00Z' };
+
+test('sharing cannot mount in an app frame, even with forged loopback bootstrap', async () => {
+  const h = createWindow(sharingHtml, { bootstrap: { mode: 'loopback' } });
+  mountSharing(h.win);
+  await settle();
+  assert.equal(h.sent.length, 0);
+  assert.equal(h.el('sharing-account').childElementCount, 0);
+});
+
+test('sharing defaults to GRAI Teams and preserves its path through code, resend, and login', async () => {
+  const hosted = 'https://teams.gaterook.com/grai';
+  for (const address of [hosted, hosted + '/']) {
+    const h = await sharingPage({ server: '' });
+    const [server, email] = h.document.querySelectorAll('input');
+    assert.equal(server.value, hosted);
+    assert.equal(h.requests.length, 0);
+    server.value = address;
+    email.value = sharingStatus.email;
+    await h.click('Send code');
+    await h.click('Resend code');
+    h.document.querySelector('input').value = '01234567';
+    await h.click('Verify code');
+    const credentials = { server: hosted, email: sharingStatus.email };
+    assert.deepEqual(h.requests, [
+      { name: 'code', body: credentials },
+      { name: 'code', body: credentials },
+      { name: 'login', body: { ...credentials, code: '01234567' } },
+    ]);
+  }
+});
+
+test('sharing allows a custom HTTPS origin or loopback and remembers it on cancel', async () => {
+  const h = await sharingPage();
+  for (const origin of ['https://company.example.com:8443', 'http://127.0.0.1:8090', 'http://[::1]:8090']) {
+    const [server, email] = h.document.querySelectorAll('input');
+    server.value = origin + '/';
+    email.value = sharingStatus.email;
+    await h.click('Send code');
+    assert.equal(h.requests.at(-1).body.server, origin);
+    await h.click('Cancel');
+    assert.equal(h.document.querySelector('input').value, origin);
+  }
+});
+
+test('sharing rejects other paths and URLs with credentials, query strings or fragments before requesting a code', async () => {
+  const h = await sharingPage();
+  const [server, email] = h.document.querySelectorAll('input');
+  email.value = sharingStatus.email;
+  for (const address of [
+    'https://teams.gaterook.com/grai//', 'https://teams.gaterook.com/grai/v1', 'https://teams.gaterook.com/grai/..',
+    'https://teams.gaterook.com/grai?', 'https://teams.gaterook.com/grai/#', 'https://user@teams.gaterook.com/grai',
+    'https://teams.gaterook.com:444/grai', 'https://company.example.com/grai', 'https://company.example.com/path/../',
+    'https://user:password@company.example.com', 'https://@company.example.com', 'https://company.example.com/?key=1',
+    'https://company.example.com#section', 'http://company.example.com', 'http://127.0.0.1:8090/grai',
+  ]) {
+    server.value = address;
+    h.document.querySelectorAll('button').find(btn => btn.textContent === 'Send code').click();
+    await h.done();
+    assert.equal(h.requests.length, 0, address);
+    assert.equal(h.el('sharing-error').hidden, false, address);
+  }
+});
+
+test('sharing asks for an origin and one-time code, then supports company creation and a reviewed invitation', async () => {
+  const status = {};
+  const h = await sharingPage(status);
+  const [server, email] = h.document.querySelectorAll('input');
+  server.value = 'https://company.example.com/path';
+  email.value = sharingStatus.email;
+  h.document.querySelectorAll('button').find(btn => btn.textContent === 'Send code').click();
+  await h.done();
+  assert.equal(h.requests.length, 0);
+  assert.match(h.el('sharing-error').textContent, /without a path/);
+  server.value = 'https://company.example.com/';
+  await h.click('Send code');
+  assert.deepEqual(h.requests[0], { name: 'code', body: { email: sharingStatus.email, server: 'https://company.example.com' } });
+  const code = h.document.querySelector('input');
+  code.value = '01234567';
+  Object.assign(status, { ...sharingStatus, companies: [] });
+  await h.click('Verify code');
+  assert.equal(h.requests[1].body.code, '01234567');
+  assert.equal(code.value, '');
+  h.document.querySelector('input').value = sharingCompany.name;
+  Object.assign(status, sharingStatus);
+  await h.click('Create company');
+  assert.deepEqual(h.requests.at(-1).body, { kind: 'create-company', name: 'Studio' });
+  assert.match(h.el('sharing-content').textContent, /Invited · Host/);
+  h.document.querySelector('input').value = 'new@example.com';
+  await h.click('Invite member');
+  assert.equal(h.modal.open, true);
+  assert.match(h.el('sharing-description').textContent, /new@example.com/);
+  assert.equal(h.requests.length, 3);
+  await h.click('Confirm');
+  assert.deepEqual(h.requests.at(-1).body, { kind: 'invite', email: 'new@example.com', company: 'co', role: 'client' });
+  await h.click('Sign out');
+  assert.match(h.el('sharing-description').textContent, /revokes this device/);
+  await h.click('Cancel');
+  assert.equal(h.requests.length, 4);
+});
+
+test('sharing limits production tools, excludes invited members, and sends only reviewed non-Off references', async () => {
+  const h = await sharingPage(sharingStatus, { endpoints: { items: [
+    { slug: 'grai-prod', env: 'prod', tools: [
+      { connection: 'db', tool: 'query', mode: 'BYPASS', readOnlyAllowed: true, description: '<script>malicious()</script>' },
+      { connection: 'db', tool: 'delete', mode: 'BYPASS', mutating: true },
+      { connection: 'db', tool: 'scan', mode: 'APPROVAL', readOnlyAllowed: true },
+      { connection: 'db', tool: 'off', mode: 'OFF' },
+    ] },
+  ] } });
+  h.el('sharing-tab-create').click();
+  await h.done();
+  const content = h.el('sharing-content');
+  assert.equal(content.querySelector('script'), null);
+  assert.doesNotMatch(content.textContent, /invited@example.com/);
+  const modes = tool => content.querySelector('[aria-label="db / ' + tool + '"]');
+  assert.deepEqual(modes('query').children.map(o => o.value), ['OFF', 'APPROVAL', 'READ_ONLY']);
+  assert.deepEqual(modes('delete').children.map(o => o.value), ['OFF', 'APPROVAL']);
+  assert.deepEqual(modes('scan').children.map(o => o.value), ['OFF', 'APPROVAL']);
+  assert.equal(modes('off'), null);
+  content.querySelector('[aria-label="Recipient"]').value = exampleShare.recipient;
+  await h.click('Select read-only tools');
+  await h.click('Review share');
+  assert.equal(h.requests.length, 0);
+  assert.match(h.el('sharing-description').textContent, /db \/ query/);
+  await h.click('Cancel');
+  assert.equal(h.requests.length, 0);
+  await h.click('Review share');
+  await h.click('Confirm');
+  const { expiresAt, ...offer } = h.requests[0].body;
+  assert.ok(Date.parse(expiresAt) > Date.now());
+  assert.deepEqual(offer, { kind: 'offer', endpoint: 'grai-prod', recipient: exampleShare.recipient, title: 'grai-prod',
+    company: 'co', tools: [{ connection: 'db', tool: 'query', ceiling: 'READ_ONLY' }] });
+});
+
+test('sharing binds the exact device shown in the approval to the request and offers pause, resume and revoke', async () => {
+  const share = { ...exampleShare, state: 'requested', peer: sharingPeer };
+  const h = await sharingPage({ ...sharingStatus, shares: [share] });
+  await h.click('Approve access');
+  assert.match(h.el('sharing-description').textContent, new RegExp(sharingPeer));
+  assert.equal(h.requests.length, 0);
+  share.state = 'active';
+  await h.click('Confirm');
+  assert.deepEqual(h.requests[0].body, { kind: 'approve', share: share.id, peer: sharingPeer });
+  for (const [label, next] of [['Pause', 'paused'], ['Resume', 'active'], ['Revoke', 'revoked']]) {
+    await h.click(label);
+    share.state = next;
+    await h.click('Confirm');
+    assert.deepEqual(h.requests.at(-1).body, { kind: label.toLowerCase(), share: share.id });
+  }
+  assert.doesNotMatch(h.el('sharing-content').textContent, /Approve access|Revoke|Resume|Pause/);
+});
+
+test('a client can request a verified host device and change only their own local tool permissions', async () => {
+  const share = { ...exampleShare, state: 'offered' };
+  const h = await sharingPage({ email: share.recipient, device: sharingPeer, shares: [share],
+    companies: [{ ...sharingCompany, role: 'client' }] }, { 'received-tools': { items: [
+      { endpoint: share.id, connection: 'db', tool: 'query', mode: 'OFF' },
+    ] } });
+  await h.click('Request access');
+  assert.match(h.el('sharing-description').textContent, new RegExp(sharingHost));
+  share.state = 'active';
+  share.peer = sharingPeer;
+  await h.click('Confirm');
+  assert.deepEqual(h.requests[0].body, { kind: 'request', share: share.id, device: sharingHost });
+  assert.doesNotMatch(h.el('sharing-content').textContent, /Approve access|Revoke|Resume|Pause/);
+  const mode = h.document.querySelector('[aria-label="db / query"]');
+  mode.value = 'FORWARD';
+  await h.click('Save');
+  await h.click('Confirm');
+  assert.deepEqual(h.requests[1], { name: 'received-tools', body: {
+    endpoint: share.id, connection: 'db', tool: 'query', mode: 'FORWARD',
+  } });
+  h.el('sharing-tab-companies').click();
+  await h.done();
+  assert.doesNotMatch(h.el('sharing-content').textContent, /Invite member|Save role|Remove/);
+  h.el('sharing-tab-create').click();
+  await h.done();
+  assert.match(h.el('sharing-content').textContent, /Company access needed/);
+});
+
+test('disconnecting an offline device requires a separate local warning and confirmation', async () => {
+  const options = { offline: true };
+  const h = await sharingPage({}, options);
+  assert.match(h.el('sharing-error').textContent, /offline/);
+  await h.click('Disconnect this device');
+  assert.match(h.el('sharing-description').textContent, /local keys.*records may remain/);
+  await h.click('Cancel');
+  assert.equal(h.requests.length, 0);
+  await h.click('Disconnect this device');
+  options.offline = false;
+  await h.click('Disconnect');
+  assert.deepEqual(h.requests, [{ name: 'forget', body: {} }]);
+  assert.match(h.el('sharing-account').textContent, /Sign in/);
+});
+
+test('a local shared tool approval explains forwarding and can wait for the host to approve', async t => {
+  const card = sampleApproval({
+    requestKind: 'change_request', changeType: 'shared_tool_call', handle: 'cr_forward01',
+    request: { language: 'text', text: 'Host account: host@example.com', truncated: false },
+  }).structuredContent;
+  let signal, finish;
+  const h = createWindow(approvalHtml, {
+    mode: 'loopback', bootstrap: { mode: 'loopback', csrfToken: 'csrf', initialData: card },
+    fetchImpl: async (url, init) => {
+      signal = init.signal;
+      return new Promise(resolve => {
+        finish = () => resolve({ ok: true, text: async () => JSON.stringify({
+          ...card, status: 'completed', serverTime: new Date(BASE_TIME + 90_000).toISOString(),
+        }) });
+      });
+    },
+  });
+  const app = mountApprovalCard(h.win);
+  t.after(() => app.destroy());
+  await settle();
+  assert.equal(h.el('card-title').textContent, 'Approve shared tool call');
+  assert.equal(h.el('request-kind-badge').textContent, 'Shared tool call');
+  assert.match(h.el('action-cta-hint').textContent, /sends these arguments to the host/);
+  h.el('approve-button').click();
+  await h.advance(90_000);
+  assert.equal(signal.aborted, false);
+  finish();
+  await settle();
+  assert.equal(h.el('action-banner-title').textContent, 'Shared tool call approved');
 });

@@ -1614,6 +1614,11 @@ export function mountConsole(win, options = {}) {
 
   const browser = transport.mode === 'loopback';
   const liveBrowser = browser && !transport.getBootstrap()?.initialData;
+  if (browser) {
+    byId('overview-sharing').setAttribute('href', '/sharing');
+    byId('setup-sharing-link').setAttribute('href', '/sharing');
+    byId('overview-sharing').hidden = byId('setup-sharing').hidden = false;
+  }
   const explorer = mountActivity(win, {
     key: activityKeyFor, expanded: key => expandedActivity.has(key),
     toggle: toggleActivityRow, detail: buildActivityDetailDrawer,

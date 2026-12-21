@@ -35,6 +35,7 @@
               <p class="gw-page-header__description">Manage the services and tools your AI apps can use through GRAI.</p>
             </div>
             <div class="gw-page-header__actions">
+              <a class="gw-btn" id="overview-sharing" hidden><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="3"></circle><circle cx="6" cy="12" r="3"></circle><circle cx="18" cy="19" r="3"></circle><path d="m8.59 13.51 6.83 3.98M15.41 6.51l-6.82 3.98"></path></svg> Endpoint sharing</a>
               <button class="gw-btn gw-btn--ghost" id="overview-help" type="button"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><path d="M12 17h.01"></path></svg> How it works</button>
               <button class="gw-btn gw-btn--primary" id="overview-add" type="button"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="M12 5v14"></path></svg> Add connection</button>
             </div>
@@ -396,6 +397,15 @@
 
       <section class="gw-tabs__panel gw-stack" id="panel-setup" role="tabpanel" aria-labelledby="tab-setup" hidden>
         <h2 class="gw-page-header__title">Settings</h2>
+        <div class="gw-card" id="setup-sharing" hidden>
+          <div class="gw-card__body grai-row grai-row--between">
+            <div class="gw-card__heading">
+              <h3 class="gw-card__title">Endpoint sharing</h3>
+              <p class="gw-card__description">Share selected tools with company members and review access requests.</p>
+            </div>
+            <a class="gw-btn" id="setup-sharing-link">Open sharing</a>
+          </div>
+        </div>
         <div class="gw-card">
           <div class="gw-card__body grai-row grai-row--between">
             <div class="gw-card__heading">

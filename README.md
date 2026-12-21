@@ -125,6 +125,18 @@ GRAI lists eligible connector tools directly until there are more than **40 dist
 
 Discovery uses locally reviewed definitions and never contacts upstream servers. Older external MCP connections gain searchable descriptions and schemas during their next successful connection test or health check if the live definitions still match their reviewed hashes.
 
+## Online endpoint sharing
+
+Open **Settings → Endpoint sharing**, run `grai open sharing` or ask your assistant to open sharing settings. The assistant calls `open_in_grai({"screen":"sharing"})`. Only the signed-in page can manage companies, invitations, grants and received tool permissions.
+
+1. Use the default GRAI server at `https://teams.gaterook.com/grai` or enter your company's [self-hosted server](docs/company-server.md). Both devices must use the same server. Sign in with the code sent to your email.
+2. Under **Companies**, create a company or accept an invitation. Admins manage members and roles. Admins and hosts can offer access to a member.
+3. Under **Share endpoint**, select a recipient, environment, tools, permission limits and expiry. GRAI groups the local `default` endpoint by environment. Production shares cannot use Bypass.
+4. The recipient requests access under **Shared with you**. Compare the device fingerprints through a trusted channel. The host approves the recipient's device under **Shared by you**.
+5. Received tools start **Off**. Select **Approval** to review each outgoing call or **Forward** to send calls directly. An assistant can then use `list_shared_tools` and `call_shared_tool`. The host's own approval rules still apply.
+
+Keep the host daemon online. Calls and replies are encrypted between devices. Connection settings and credentials stay with the host. The server sees the company directory, offer metadata and selected tool schemas. The host can pause, resume or revoke access. Changing the connection target or tool definition requires a new offer. Signing out revokes that device's shares.
+
 ## Updates
 
 Run `grai update --check` to check for a newer release and `grai update --apply` to install it. Read any notices after installation. If refreshing a client or restarting the daemon fails, the new CLI is already installed. Check `grai status` and retry client setup with `grai clients refresh`.
@@ -168,7 +180,7 @@ grai doctor [--json]            # Permissions, vault, audit chain, Java 25+, mod
 grai stop                       # Gracefully stop the shared local daemon
 grai scan [path] [--json]       # Zero-disclosure repository connector scanner
 grai ui [--no-browser]          # Open the local settings overview
-grai open [console|connect|approvals] [--no-browser]
+grai open [console|connect|approvals|sharing] [--no-browser]
 
 grai connections list|show|draft|test|health|enable|disable|delete
 grai secret import --draft <id> [--field /credentials/password] --from-file <abs-path> [--dotenv KEY|--properties KEY|--yaml PATH|--json PTR|--pgpass SPEC|--whole] [--parse-dsn] [--apply]

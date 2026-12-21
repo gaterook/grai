@@ -67,6 +67,10 @@
       "description": "Open the encrypted WebCrypto connection setup widget covering 53 connector types and 71 compatible services."
     },
     {
+      "name": "open_in_grai",
+      "description": "Open local GRAI settings in the person's browser. For online endpoint sharing with a company or teammate, use screen=sharing alone. Only the person manages sharing in GRAI."
+    },
+    {
       "name": "list_connections",
       "description": "List configured connections, environments, health status, and non-secret credential metadata."
     },
@@ -77,6 +81,14 @@
     {
       "name": "find_tools",
       "description": "Search connector tools across connections, including tools omitted from large lists. Use names for full schemas."
+    },
+    {
+      "name": "list_shared_tools",
+      "description": "When signed in, browse tools already shared with this person by teammates."
+    },
+    {
+      "name": "call_shared_tool",
+      "description": "Call an accepted shared tool under the permissions set in GRAI. For pending requests show approval_card and poll approval_status."
     },
     {
       "name": "call_read_tool",

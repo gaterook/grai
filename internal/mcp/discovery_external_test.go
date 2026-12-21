@@ -75,6 +75,10 @@ func TestDiscoveryExternalMCP(t *testing.T) {
 	if list["mock_lookup"] == nil || list["mock_private"] != nil {
 		t.Fatal("only the model-visible upstream tool should be listed")
 	}
+	endpoints, err := s.engine.SharingEndpoints(t.Context())
+	if err != nil || len(endpoints) != 1 || len(endpoints[0].Tools) != 1 || endpoints[0].Tools[0].Tool != "mock_lookup" {
+		t.Fatalf("only the model-visible upstream tool can be shared: %+v, %v", endpoints, err)
+	}
 	for _, query := range []string{"shipments", "tracking"} {
 		sc := discoveryRPC(t, s, "find_tools", map[string]any{"query": query})["structuredContent"].(map[string]any)
 		if sc["count"] != float64(1) || sc["tools"].([]any)[0].(map[string]any)["toolName"] != "mock_lookup" {

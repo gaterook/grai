@@ -89,6 +89,7 @@ type Config struct {
 
 // Engine is the single typed control-plane & execution engine behind MCP, CLI, and Web UI.
 type Engine struct {
+	sharing             sharingRuntime
 	environmentSettings []string
 
 	auditCheck  sync.WaitGroup
@@ -322,6 +323,9 @@ func openHome(home string, cfg Config) (*Engine, error) {
 		eng.environmentSettings = append(eng.environmentSettings, "GRAI_SSH_EXEC_ENVS")
 	}
 	eng.seedSecretFingerprints(context.Background())
+	if !cfg.ReadOnly && cfg.Role == "daemon" {
+		eng.restoreSharing()
+	}
 	if !cfg.ReadOnly {
 		eng.auditCheck.Go(func() { _, _ = st.CheckAuditChain(context.Background()) })
 	}
@@ -469,6 +473,7 @@ func (e *Engine) Close(ctx context.Context) error {
 		ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 	}
+	e.sharing.stop()
 	if e.hosts != nil {
 		e.hosts.ShutdownAll(ctx)
 	}
