@@ -397,7 +397,7 @@ func runningApproval(t *testing.T, eng *Engine) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.Approvals().Decide(ctx, approval.DecideRequest{ID: row.ID, Action: approval.DecisionApprove, Via: "cli", DigestPrefix: row.Digest[:8]}); err != nil {
+	if _, err := eng.Approvals().Decide(ctx, approval.DecideRequest{ID: row.ID, Action: approval.DecisionApprove, Via: "app", DigestPrefix: row.Digest[:8]}); err != nil {
 		t.Fatal(err)
 	}
 	if row, err = eng.Store().GetApproval(ctx, row.ID); err != nil || row.Status != store.ApprovalStatusRunning {

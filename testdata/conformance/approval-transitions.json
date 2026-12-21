@@ -18,6 +18,11 @@
         {"op": "decide", "action": "APPROVE", "via": "app", "digestPrefixLen": 0, "expectError": "digest_required"},
         {"op": "decide", "action": "APPROVE", "via": "app", "digestPrefixLen": 7, "expectError": "digest_mismatch"},
         {"op": "decide", "action": "APPROVE", "via": "desktop-notification", "digestPrefixLen": 8, "expectError": "invalid_channel"},
+        {"op": "decide", "action": "APPROVE", "via": "cli", "digestPrefixLen": 8, "expectError": "invalid_channel"},
+        {"op": "decide", "action": "APPROVE", "via": "slack", "digestPrefixLen": 8, "expectError": "invalid_channel"},
+        {"op": "decide", "action": "APPROVE", "via": "telegram", "digestPrefixLen": 8, "expectError": "invalid_channel"},
+        {"op": "decide", "action": "APPROVE", "via": "", "digestPrefixLen": 8, "expectError": "invalid_channel"},
+        {"op": "decide", "action": "APPROVE", "via": "APP", "digestPrefixLen": 8, "expectError": "invalid_channel"},
         {"op": "decide", "action": "APPROVE", "via": "app", "digestPrefixLen": 8, "expectStatus": "RUNNING"},
         {"op": "decide", "action": "DENY", "via": "app", "digestPrefixLen": 0, "expectError": "conflict"}
       ]
@@ -37,7 +42,7 @@
       "kind": "change_request",
       "steps": [
         {"op": "request", "sql": "{\"op\":\"update_mode\",\"mode\":\"BYPASS\"}", "expectReused": false, "expectStatus": "PENDING"},
-        {"op": "decide", "action": "APPROVE", "via": "cli", "digestPrefixLen": 12, "expectStatus": "RUNNING"},
+        {"op": "decide", "action": "APPROVE", "via": "app", "digestPrefixLen": 12, "expectStatus": "RUNNING"},
         {"op": "reconcileStartup", "expectReconciledCount": 1, "expectStatusAfter": "FAILED", "expectOutcomeUnknown": true}
       ]
     }

@@ -252,7 +252,7 @@ func TestMax10PendingExpiryForgetAndReconcile(t *testing.T) {
 
 	// Approve first one so it stays RUNNING (simulating crash before completion).
 	a0, _ := st.GetApproval(ctx, ids[0])
-	if _, err := svc.Decide(ctx, DecideRequest{ID: a0.ID, Action: DecisionApprove, Via: "cli", DigestPrefix: a0.Digest[:8]}); err != nil {
+	if _, err := svc.Decide(ctx, DecideRequest{ID: a0.ID, Action: DecisionApprove, Via: "app", DigestPrefix: a0.Digest[:8]}); err != nil {
 		t.Fatal(err)
 	}
 

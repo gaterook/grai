@@ -53,7 +53,8 @@ const (
 	DecisionDeny    DecisionAction = "DENY"
 )
 
-var allowedChannels = map[string]bool{
+// Only the signed-in page may approve. These other channels may decline.
+var decisionChannels = map[string]bool{
 	"app":                  true,
 	"cli":                  true,
 	"desktop-notification": true,
@@ -70,7 +71,7 @@ var (
 	ErrDigestMismatch  = errors.New("approval: digest prefix does not match request")
 	ErrCommentRequired = errors.New("approval: comment is required to approve on this environment")
 	ErrInvalidChannel  = errors.New("approval: invalid decision channel")
-	ErrProdChannel     = errors.New("approval: production approvals must be decided in the app or CLI")
+	ErrProdChannel     = errors.New("approval: production requests can only be approved on the signed-in GRAI page")
 	ErrVerifyRefused   = errors.New("approval: pre-execution verification failed")
 
 	// ErrTampered reports a request whose row MAC, digest or action hash no longer
@@ -568,14 +569,11 @@ func (s *Service) writeReceivedAuditTx(ctx context.Context, tx *sql.Tx, req NewR
 // enforcing digestPrefix >= 8 on Approve, expiry, channel rules, and atomic resolved audit logging.
 func (s *Service) Decide(ctx context.Context, req DecideRequest) (store.Approval, error) {
 	via := strings.ToLower(strings.TrimSpace(req.Via))
-	if via == "" {
+	if via == "" && req.Action == DecisionDeny {
 		via = "app"
 	}
-	if !allowedChannels[via] {
+	if !decisionChannels[via] {
 		return store.Approval{}, fmt.Errorf("%w: %q", ErrInvalidChannel, via)
-	}
-	if req.Action == DecisionApprove && via == "desktop-notification" {
-		return store.Approval{}, fmt.Errorf("%w: desktop-notification can only deny", ErrInvalidChannel)
 	}
 
 	comment := strings.TrimSpace(req.Comment)
@@ -593,8 +591,11 @@ func (s *Service) Decide(ctx context.Context, req DecideRequest) (store.Approval
 	if cur.Status != store.ApprovalStatusPending {
 		return store.Approval{}, fmt.Errorf("%w: current status is %s", ErrConflict, cur.Status)
 	}
-	if req.Action == DecisionApprove && (via == "slack" || via == "telegram") && cur.Env == string(gpp.EnvProd) {
-		return store.Approval{}, ErrProdChannel
+	if req.Action == DecisionApprove && req.Via != "app" {
+		if cur.Env == string(gpp.EnvProd) {
+			return store.Approval{}, ErrProdChannel
+		}
+		return store.Approval{}, fmt.Errorf("%w: only the signed-in GRAI page can approve requests", ErrInvalidChannel)
 	}
 
 	nowMs := s.now().UnixMilli()
