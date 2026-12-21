@@ -60,8 +60,9 @@ public final class DuckDbConnector implements Connector {
   static final int DEFAULT_QUERY_LIMIT = 100;
   static final int MAX_QUERY_LIMIT = 1_000;
   static final int DEFAULT_LIST_LIMIT = 200;
-  /** Test connection gives up after 5 s. */
-  static final long TEST_BUDGET_MS = 5_000;
+  /** The first open also extracts and loads the JNI library. Use the core's
+   * connection-test budget, including when the JVM runs under translation. */
+  static final long TEST_BUDGET_MS = 15_000;
 
   private static final JsonNodeFactory NODES = JsonNodeFactory.instance;
   private static final Pattern STORAGE = Pattern.compile("storage_version=([^,}\\s]+)");
@@ -217,7 +218,7 @@ public final class DuckDbConnector implements Connector {
     try {
       target = target(cfg, ctx);
     } catch (ConnectorException e) {
-      String code = e.getMessage() != null && e.getMessage().startsWith("This build of the DuckDB connector")
+      String code = e.kind() == ConnectorException.Kind.RESOURCE_UNAVAILABLE
           ? "duckdb.platform" : e.getMessage() != null && e.getMessage().contains("data folder") ? "duckdb.folder"
           : "duckdb.file";
       return TestResult.failure(code, e.getMessage(), null);
