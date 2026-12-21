@@ -153,6 +153,7 @@ func isolatedEnv(graiHome, fakeUserHome string) []string {
 	env := os.Environ()
 	overrides := map[string]string{
 		"GRAI_HOME":            graiHome,
+		"GRAI_KEYSTORE":        "file",
 		"GRAI_E2E_BROWSER_LOG": browserLog(graiHome),
 		"GRAI_NO_AUTO_UPDATE":  "1",
 	}
