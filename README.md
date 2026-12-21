@@ -115,7 +115,9 @@ Run `grai update --check` to check for a newer release and `grai update --apply`
 
 GRAI records the installed CLI in `$GRAI_HOME/run/installed.json`. A client with an older copy can still connect to a running newer daemon. Copies that support the record refuse to start an older daemon while the recorded installation can be verified. This guards against an accidental rollback. Any program that can write to GRAI's home can change the record.
 
-For an intentional rollback, run `grai update --apply --version vX.Y.Z --allow-downgrade` with the exact version you want. The `--force` option allows reinstalling the same version. It cannot authorize a downgrade.
+For an intentional rollback, run `grai update --apply --version vX.Y.Z --allow-downgrade` with the exact version you want. The `--force` option allows reinstalling the same version. It cannot authorize a downgrade. **Check vault compatibility first.** A binary rollback leaves the upgraded database and keyring in place. Older releases that only understand vault format 1 cannot open format 2.
+
+The first writable start upgrades the vault. Keep the same OS account and GRAI home path. On macOS Keychain and Linux Secret Service the new key is tied to the resolved home path. If the upgrade stops partway through, unlock the original keystore and restart the updated GRAI at the original path. See [Vault upgrade and recovery](internal/vault/UPGRADE.md).
 
 Use HTTPS for release and Java mirrors (`GRAI_BASE_URL`, `GRAI_JAVA_BASE_URL`) and custom update feeds (`grai update --url`). Plain HTTP is allowed only on loopback. To choose another GitHub repository, set `GRAI_REPO` to `OWNER/NAME`. See [release verification](docs/release-verification.md) for the current trust model and manual checks.
 
@@ -184,10 +186,11 @@ If the page did not open, run `grai open approvals` or `grai open console` in yo
 - **Approval boundary.** Terminal agents can ask for review and decline requests. Only GRAI's signed-in page accepts approval. This prevents an agent from approving through CLI or MCP commands. It cannot stop programs running under your OS account, including agents with browser control or access to a sign-in link.
 - **App names are labels.** An app supplies its own name. Check the action and target even when you recognize the label. Revoking a label blocks its grants on the affected endpoint. A program can use another name. Over MCP an app can revoke only its own label on its own endpoint. Restore access in GRAI's console.
 - **Browser access.** GRAI listens on loopback and checks the host and exact port. Requests for page data need a session and a CSRF token. On macOS and Linux GRAI checks the local user where possible. If the system cannot identify the peer, GRAI allows the connection and warns in `grai status` and `grai doctor`.
-- **Vault & storage:** XChaCha20-Poly1305 encrypted secrets with AAD `secret:<id>:v<version>`, HMAC-SHA256 Row MACs on endpoints/connections/tool pairs/approvals, and keyring generation rollback protection in SQLite WAL (`0600`).
+- **Vault and storage.** GRAI binds each encrypted secret to its connection or draft, field and version. It checks saved connections, endpoint settings, tool policies, grants and draft contents against authenticated records before using them.
 - **Response protection:** 6-stage `Masker` (per-call `Taint` + process-wide `SecretFingerprints` + secret rules + entropy + PII + `‹masked›`) and `ResultLimiter`.
 - **External MCP rug-pull protection:** Canonical definition hash and `_meta.ui` pinning verified before every external MCP call; drift automatically resets the tool to `APPROVAL` and logs an audited setup change.
-- **Audit integrity:** Append-only SQLite triggers + SHA-256 hash chain + vault HMAC head anchor verified via `grai activity --verify-chain` or `verify_audit_chain`.
+- **Audit integrity.** Run `grai activity --verify-chain` to check the audit history. GRAI authenticates new entries and tracks the latest database state in a separate record. On Windows and in file mode that record stays in the GRAI home, so restoring both files together can go undetected.
+- **Reviewing changes.** If `grai status` reports an integrity problem, open the console with `grai open`. Under **Integrity**, compare the affected records with a trusted copy before accepting any changes. GRAI asks for another review if the records change in the meantime. A vault identity mismatch requires recovery of the original vault.
 
 ## Building from Source
 
