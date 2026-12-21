@@ -84,27 +84,34 @@ def output(*command, **kwargs):
                                    stdin=subprocess.DEVNULL, timeout=45, **kwargs)
 
 
-def inspect_exe(path, system, arch, teams, cli=False):
+def inspect_exe(path, system, arch, teams, cli=False, jni=False):
     fmt, cpu = {"darwin": ("Mach-O", ["arm64", "x86_64"]),
                 "linux": ("ELF", ["aarch64", "x86-64"]),
                 "windows": ("PE32+", ["Aarch64", "x86-64"])}[system]
     description = output("/usr/bin/file", "-b", path)
     require(fmt in description and cpu[1 if arch == "amd64" else 0] in description, description)
+    if jni:
+        check_signature(path, teams)
+        return
     info = output("go", "version", "-m", path)
     settings = dict(re.findall(r"^\s*build\t([^=]+)=(.*)$", info, re.M))
     cgo = "1" if cli and system == "darwin" else "0"
     require(settings["GOOS"] == system and settings["GOARCH"] == arch
             and settings["CGO_ENABLED"] == cgo, f"incorrect Go target or cgo mode in {path}")
     if system == "darwin":
-        output("/usr/bin/codesign", "--verify", "--strict",
-               "-R=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists", path)
-        details = output("/usr/bin/codesign", "-dvvv", path)
-        team = re.search(r"^TeamIdentifier=([A-Z0-9]{10})$", details, re.M)
-        require(team and "Authority=Developer ID Application:" in details
-                and "Timestamp=" in details and "(runtime)" in details, f"invalid signing identity: {path}")
-        teams.add(team.group(1))
-        require(len(teams) == 1, f"Developer ID team mismatch: {path}")
+        check_signature(path, teams)
     return settings
+
+
+def check_signature(path, teams):
+    output("/usr/bin/codesign", "--verify", "--strict",
+           "-R=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists", path)
+    details = output("/usr/bin/codesign", "-dvvv", path)
+    team = re.search(r"^TeamIdentifier=([A-Z0-9]{10})$", details, re.M)
+    require(team and "Authority=Developer ID Application:" in details
+            and "Timestamp=" in details and "(runtime)" in details, f"invalid signing identity: {path}")
+    teams.add(team.group(1))
+    require(len(teams) == 1, f"Developer ID team mismatch: {path}")
 
 
 def unzip(data, expected):
@@ -177,6 +184,13 @@ def packages(folder, index, system, arch, version, teams, tmp, put):
                 require(len(members) == len(set(members))
                         and all(not n.startswith("/") and ".." not in n.split("/") and "\\" not in n
                                 for n in members), f"unsafe or duplicate JAR entry: {key}")
+                if key == "duckdb" and system == "darwin":
+                    lib = "libduckdb_java.so_macos_" + arch
+                    require(lib in members and jar.getinfo(lib).file_size <= LIMIT, lib)
+                    path = tmp / lib
+                    path.write_bytes(jar.read(lib))
+                    inspect_exe(path, system, arch, teams, jni=True)
+                    path.unlink()
                 if key == "plugin-host":
                     require(asset["Name"] == "plugin-host.jar" and not asset.get("Manifest"), key)
                 else:
@@ -254,6 +268,7 @@ def verify(args, stage, tmp):
         require(tools is None or tools == current, "tool sets differ across platforms")
         tools = current
         print(f"Verified {platform}: {sha(binary)}", flush=True)
+    require(len(hashes) == 154, "expected 142 runtime archives and twelve CLI and MCPB files")
     put("manifest.json", (json.dumps(manifest, indent=2) + "\n").encode())
     checksums = "".join(f"{hashes[key]}  {key}\n" for key in sorted(hashes))
     put("checksums.txt", checksums.encode())
