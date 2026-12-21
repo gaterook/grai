@@ -10,8 +10,8 @@
 //     NTFS DACL on Windows) when no OS keystore is available.
 //   - Metadata lives in <home>/vault/keyring.json (formatVersion, vaultId,
 //     generation, mode="file", keyProtection, keyAccount) so SQLite can MAC-track
-//     keyring generation to detect rollback while preserving full backward
-//     compatibility across key-protection upgrades.
+//     keyring generation to detect rollback across key-protection upgrades.
+//     Format 2 also authenticates the metadata and excludes older releases.
 //   - Purpose-scoped 256-bit subkeys are derived via HKDF-SHA256 for secrets
 //     (XChaCha20-Poly1305 whose AAD binds the owner, field and version), row MACs
 //     (HMAC-SHA256), the audit head (HMAC-SHA256) and handles (XChaCha20-Poly1305
@@ -54,7 +54,7 @@ const (
 	// MasterKeyBytes is the master key length (256 bits).
 	MasterKeyBytes = 32
 	// FormatVersion is the current keyring.json format version.
-	FormatVersion = 1
+	FormatVersion = 2
 	// MaxHandlePayloadBytes caps the plaintext payload of sealed handles.
 	MaxHandlePayloadBytes = 8192
 	// MaxHandleStringLen caps the encoded handle length accepted by OpenHandle.
@@ -92,6 +92,9 @@ type KeyringMeta struct {
 	KeyProtection string    `json:"keyProtection,omitempty"`
 	KeyAccount    string    `json:"keyAccount,omitempty"`
 	CreatedAt     time.Time `json:"createdAt"`
+	RecordSalt    string    `json:"recordSalt,omitempty"`
+	LegacyService bool      `json:"legacyService,omitempty"`
+	IdentityMAC   string    `json:"identityMAC,omitempty"`
 }
 
 // WidgetEnvelope carries a browser/client-encrypted secret submission for a one-time form ticket.
@@ -122,6 +125,8 @@ type WidgetEnvelope struct {
 type Vault struct {
 	mu             sync.RWMutex
 	dir            string
+	items          ItemProtector
+	readOnly       bool
 	meta           KeyringMeta
 	fallbackReason string
 	masterKey      []byte
@@ -193,166 +198,11 @@ func OpenWithOptions(homeDir string, opts OpenOptions) (*Vault, error) {
 	if osProtector == nil {
 		osProtector = NewDefaultOSKeyProtector(vaultDir)
 	}
-	fileProtector := NewFileKeyProtector(vaultDir)
-	envOptOut := envDisablesOSKeystore()
-	disableOS := opts.DisableOSKeystore || envOptOut
-
-	var (
-		masterKey      []byte
-		meta           KeyringMeta
-		fallbackReason string
-	)
-
-	if !keyExists && !metaExists && opts.ReadOnly {
-		return nil, ErrNoVault
+	key, err := openKey(vaultDir, keyExists, metaExists, opts, clock, osProtector)
+	if err != nil {
+		return nil, err
 	}
-	if !keyExists && !metaExists {
-		masterKey = make([]byte, MasterKeyBytes)
-		if _, err := io.ReadFull(rand.Reader, masterKey); err != nil {
-			return nil, fmt.Errorf("vault: generate master key: %w", err)
-		}
-		vaultID, err := randomHex(16)
-		if err != nil {
-			ZeroBytes(masterKey)
-			return nil, fmt.Errorf("vault: generate vault id: %w", err)
-		}
-		createdAt := clock().UTC().Truncate(time.Millisecond)
-
-		storedInOS := false
-		if !disableOS && osProtector != nil {
-			avail, reason := osProtector.Available()
-			if avail {
-				account := DefaultKeyAccount(vaultID)
-				if err := storeAndVerifyKey(osProtector, vaultID, account, masterKey); err == nil {
-					meta = KeyringMeta{
-						FormatVersion: FormatVersion,
-						VaultID:       vaultID,
-						Generation:    1,
-						Mode:          ProtectionFile,
-						KeyProtection: osProtector.Name(),
-						KeyAccount:    account,
-						CreatedAt:     createdAt,
-					}
-					if werr := writeKeyringMeta(metaPath, meta); werr != nil {
-						_ = osProtector.Delete(vaultID, account)
-						ZeroBytes(masterKey)
-						return nil, fmt.Errorf("vault: write keyring.json: %w", werr)
-					}
-					storedInOS = true
-				} else {
-					_ = osProtector.Delete(vaultID, account)
-					if isInitialFallbackEligible(err) {
-						fallbackReason = err.Error()
-					} else {
-						ZeroBytes(masterKey)
-						return nil, fmt.Errorf("vault: store master key in %s: %w", osProtector.Name(), err)
-					}
-				}
-			} else {
-				fallbackReason = reason
-			}
-		} else if envOptOut {
-			fallbackReason = "disabled via " + KeystoreEnvVar + "=file"
-		}
-
-		if !storedInOS {
-			meta = KeyringMeta{
-				FormatVersion: FormatVersion,
-				VaultID:       vaultID,
-				Generation:    1,
-				Mode:          ProtectionFile,
-				KeyProtection: ProtectionFile,
-				CreatedAt:     createdAt,
-			}
-			if err := fileProtector.Store(vaultID, "", masterKey); err != nil {
-				ZeroBytes(masterKey)
-				return nil, fmt.Errorf("vault: write master.key: %w", err)
-			}
-			if err := writeKeyringMeta(metaPath, meta); err != nil {
-				ZeroBytes(masterKey)
-				return nil, fmt.Errorf("vault: write keyring.json: %w", err)
-			}
-		}
-	} else if metaExists {
-		meta, err = readKeyringMeta(metaPath)
-		if err != nil {
-			return nil, err
-		}
-
-		prot := strings.TrimSpace(meta.KeyProtection)
-		if prot == "" {
-			prot = ProtectionFile
-		}
-
-		if prot == ProtectionFile {
-			if !keyExists {
-				return nil, errors.New("vault: inconsistent state (only one of master.key or keyring.json exists)")
-			}
-			masterKey, err = fileProtector.Load(meta.VaultID, "")
-			if err != nil {
-				return nil, err
-			}
-			meta.KeyProtection = ProtectionFile
-
-			// Seamlessly upgrade legacy/file vault to OS keystore when available.
-			if opts.ReadOnly {
-				// A read-only open moves nothing.
-			} else if !disableOS && osProtector != nil {
-				avail, reason := osProtector.Available()
-				if avail {
-					account := DefaultKeyAccount(meta.VaultID)
-					if err := storeAndVerifyKey(osProtector, meta.VaultID, account, masterKey); err == nil {
-						upgraded := meta
-						upgraded.KeyProtection = osProtector.Name()
-						upgraded.KeyAccount = account
-						if werr := writeKeyringMeta(metaPath, upgraded); werr == nil {
-							meta = upgraded
-							_ = fileProtector.Delete(meta.VaultID, "")
-						} else {
-							_ = osProtector.Delete(meta.VaultID, account)
-							fallbackReason = "failed to persist upgraded keyring.json"
-						}
-					} else {
-						_ = osProtector.Delete(meta.VaultID, account)
-						fallbackReason = err.Error()
-					}
-				} else {
-					fallbackReason = reason
-				}
-			} else if envOptOut {
-				fallbackReason = "disabled via " + KeystoreEnvVar + "=file"
-			}
-		} else {
-			// Existing OS-protected vault: strictly fail closed, never downgrade.
-			if !isValidKeyAccount(meta.KeyAccount) {
-				return nil, errors.New("vault: invalid keyring.json keyAccount metadata")
-			}
-			if osProtector == nil || osProtector.Name() != prot {
-				return nil, fmt.Errorf("%w: vault requires %q protection, which is not available on this platform/build", ErrKeystoreUnavailable, prot)
-			}
-			masterKey, err = osProtector.Load(meta.VaultID, meta.KeyAccount)
-			if err != nil {
-				return nil, fmt.Errorf("vault: load master key from %s: %w", prot, err)
-			}
-			if len(masterKey) != MasterKeyBytes {
-				ZeroBytes(masterKey)
-				return nil, fmt.Errorf("%w: got %d bytes from %s, want %d", ErrInvalidKey, len(masterKey), prot, MasterKeyBytes)
-			}
-			// Complete cleanup if a previous migration crashed after writing keyring.json
-			// but before wiping the old plaintext master.key.
-			if keyExists && !opts.ReadOnly {
-				if stale, serr := fileProtector.Load(meta.VaultID, ""); serr == nil {
-					if subtle.ConstantTimeCompare(stale, masterKey) == 1 {
-						_ = fileProtector.Delete(meta.VaultID, "")
-					}
-					ZeroBytes(stale)
-				}
-			}
-		}
-	} else {
-		return nil, errors.New("vault: inconsistent state (only one of master.key or keyring.json exists)")
-	}
-
+	masterKey := key.master
 	ecdhPriv, err := ecdh.P256().GenerateKey(rand.Reader)
 	if err != nil {
 		ZeroBytes(masterKey)
@@ -361,8 +211,10 @@ func OpenWithOptions(homeDir string, opts OpenOptions) (*Vault, error) {
 
 	v := &Vault{
 		dir:            vaultDir,
-		meta:           meta,
-		fallbackReason: fallbackReason,
+		meta:           key.meta,
+		items:          key.items,
+		readOnly:       opts.ReadOnly,
+		fallbackReason: key.fallback,
 		masterKey:      masterKey,
 		ecdhPriv:       ecdhPriv,
 		now:            clock,
@@ -404,7 +256,7 @@ func readKeyringMeta(metaPath string) (KeyringMeta, error) {
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		return meta, fmt.Errorf("vault: parse keyring.json: %w", err)
 	}
-	if meta.FormatVersion != FormatVersion || meta.VaultID == "" || meta.Generation < 1 || meta.Mode != ProtectionFile {
+	if (meta.FormatVersion != 1 && meta.FormatVersion != FormatVersion) || !vaultIDPattern.MatchString(meta.VaultID) || meta.Generation < 1 || meta.Mode != ProtectionFile {
 		return meta, errors.New("vault: invalid keyring.json metadata")
 	}
 	return meta, nil
@@ -416,7 +268,19 @@ func writeKeyringMeta(metaPath string, meta KeyringMeta) error {
 		return err
 	}
 	metaBytes = append(metaBytes, '\n')
-	return atomicWriteFile(metaPath, metaBytes, 0o600)
+	if err := atomicWriteFile(metaPath, metaBytes, 0o600); err != nil {
+		return err
+	}
+	// Persist the rename before removing the previous service's only key.
+	if runtime.GOOS != "windows" {
+		dir, err := os.Open(filepath.Dir(metaPath))
+		if err != nil {
+			return err
+		}
+		defer dir.Close()
+		return dir.Sync()
+	}
+	return nil
 }
 
 func (v *Vault) deriveSubkeys() error {

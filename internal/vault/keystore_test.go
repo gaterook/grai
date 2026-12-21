@@ -102,19 +102,19 @@ func TestDeleteMasterKeyScopesExternalCleanupToVault(t *testing.T) {
 			if err := writeKeyringMeta(path, wrong); err != nil {
 				t.Fatal(err)
 			}
-			if err := deleteMasterKey(home, p); err == nil || len(p.keys) != 2 {
+			if err := deleteMasterKey(home, p); err == nil || len(p.keys) != 3 {
 				t.Fatalf("unrelated account was accepted: %v", err)
 			}
 			if err := writeKeyringMeta(path, meta); err != nil {
 				t.Fatal(err)
 			}
 			p.avail = false
-			if err := deleteMasterKey(home, p); !errors.Is(err, ErrKeystoreUnavailable) || len(p.keys) != 2 {
+			if err := deleteMasterKey(home, p); !errors.Is(err, ErrKeystoreUnavailable) || len(p.keys) != 3 {
 				t.Fatalf("expected unavailable store to be preserved: %v", err)
 			}
 			p.avail = true
 			p.deleteErr = ErrKeystoreLocked
-			if err := deleteMasterKey(home, p); !errors.Is(err, ErrKeystoreLocked) || len(p.keys) != 2 {
+			if err := deleteMasterKey(home, p); !errors.Is(err, ErrKeystoreLocked) || len(p.keys) != 3 {
 				t.Fatalf("expected locked key to be preserved: %v", err)
 			}
 			p.deleteErr = nil
@@ -193,7 +193,11 @@ func TestOSKeystoreCreateAndReopenWithoutPlaintextFile(t *testing.T) {
 	if kr.Mode != ProtectionFile {
 		t.Fatalf("keyring Mode must stay %q for GenerationMAC compatibility, got %q", ProtectionFile, kr.Mode)
 	}
-	if kr.KeyProtection != ProtectionMacOSKeychain || kr.KeyAccount != DefaultKeyAccount(kr.VaultID) {
+	account, err := homeAccount(filepath.Join(home, "vault"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kr.KeyProtection != ProtectionMacOSKeychain || kr.KeyAccount != account {
 		t.Fatalf("unexpected keyring protection metadata: %+v", kr)
 	}
 
@@ -259,7 +263,7 @@ func TestLegacyPlaintextVaultSeamlessMigrationPreservesGenerationMAC(t *testing.
 		t.Fatal(err)
 	}
 	legacyMeta := map[string]any{
-		"formatVersion": FormatVersion,
+		"formatVersion": 1,
 		"vaultId":       "0123456789abcdef0123456789abcdef",
 		"generation":    1,
 		"mode":          "file",
@@ -366,11 +370,7 @@ func TestStalePlaintextMasterKeyCleanedUpAfterCrashRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	account := v.Keyring().KeyAccount
-	rawKey, err := fake.Load(v.Keyring().VaultID, account)
-	if err != nil {
-		t.Fatal(err)
-	}
+	rawKey := bytes.Clone(v.masterKey)
 	v.Close()
 
 	// Simulate crash right after writing upgraded keyring.json before deleting master.key.
@@ -408,3 +408,31 @@ func TestEnvOptOutAppliesToNewVaultOnly(t *testing.T) {
 		t.Fatalf("expected env opt-out reason, got %q", v.FallbackReason())
 	}
 }
+
+func (f *fakeKeyProtector) AddItem(account, label string, data []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.storeErr != nil {
+		return f.storeErr
+	}
+	if _, ok := f.keys[account]; ok {
+		return ErrDuplicateItem
+	}
+	f.keys[account] = bytes.Clone(data)
+	return nil
+}
+
+func (f *fakeKeyProtector) UpdateItem(account string, data []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.storeErr != nil {
+		return f.storeErr
+	}
+	if _, ok := f.keys[account]; !ok {
+		return ErrKeystoreNotFound
+	}
+	f.keys[account] = bytes.Clone(data)
+	return nil
+}
+func (f *fakeKeyProtector) LoadItem(account string) ([]byte, error) { return f.Load("", account) }
+func (f *fakeKeyProtector) DeleteItem(account string) error         { return f.Delete("", account) }

@@ -140,7 +140,7 @@ static OSStatus grai_keychain_load_unlocked(const char *service, const char *acc
 
     CFDataRef data = (CFDataRef)result;
     CFIndex len = CFDataGetLength(data);
-    if (len <= 0 || len > 4096) {
+    if (len <= 0 || len > 131072) {
         CFRelease(result);
         return errSecDecode;
     }
@@ -167,7 +167,7 @@ static OSStatus grai_keychain_load(const char *service, const char *account, uns
     return st;
 }
 
-static OSStatus grai_keychain_store(const char *service, const char *account, const char *label, const unsigned char *key, size_t key_len) {
+static OSStatus grai_keychain_store(const char *service, const char *account, const char *label, const unsigned char *key, size_t key_len, int update) {
     Boolean was_allowed = true;
     OSStatus ui_st = grai_disable_ui(&was_allowed);
     if (ui_st != errSecSuccess) {
@@ -188,34 +188,22 @@ static OSStatus grai_keychain_store(const char *service, const char *account, co
         grai_restore_ui(was_allowed);
         return errSecAllocate;
     }
-    CFDictionarySetValue(item, kSecAttrLabel, lbl);
-    CFDictionarySetValue(item, kSecValueData, val);
-
-    OSStatus st = SecItemAdd(item, NULL);
+    OSStatus st;
+    if (update) {
+        const void *keys[] = {kSecValueData};
+        const void *values[] = {val};
+        CFDictionaryRef patch = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        st = patch == NULL ? errSecAllocate : SecItemUpdate(item, patch);
+        if (patch != NULL) CFRelease(patch);
+    } else {
+        CFDictionarySetValue(item, kSecAttrLabel, lbl);
+        CFDictionarySetValue(item, kSecValueData, val);
+        st = SecItemAdd(item, NULL);
+    }
     CFRelease(lbl);
     CFRelease(val);
     CFRelease(item);
-
-    if (st == errSecDuplicateItem) {
-        // Idempotent retry: accept only if the existing entry holds the exact same bytes.
-        unsigned char *existing = NULL;
-        size_t existing_len = 0;
-        OSStatus lst = grai_keychain_load_unlocked(service, account, &existing, &existing_len);
-        if (lst == errSecSuccess && existing != NULL) {
-            unsigned char diff = (existing_len == key_len) ? 0 : 1;
-            if (existing_len == key_len) {
-                for (size_t i = 0; i < key_len; i++) {
-                    diff |= (unsigned char)(existing[i] ^ key[i]);
-                }
-            }
-            grai_zero(existing, existing_len);
-            free(existing);
-            if (diff == 0) {
-                st = errSecSuccess;
-            }
-        }
-    }
-
     grai_restore_ui(was_allowed);
     return st;
 }
@@ -259,6 +247,9 @@ var (
 
 type macOSKeychainProtector struct {
 	service string
+	check   sync.Once
+	enabled bool
+	reason  string
 }
 
 // NewDefaultOSKeyProtector returns the macOS Security.framework KeyProtector.
@@ -304,29 +295,38 @@ func (p *macOSKeychainProtector) Name() string {
 }
 
 func (p *macOSKeychainProtector) Available() (bool, string) {
-	_, _, ok, reason := MacOSSigningInfo()
-	if !ok {
-		return false, reason
-	}
-	return true, reason
+	p.check.Do(func() { _, _, p.enabled, p.reason = MacOSSigningInfo() })
+	return p.enabled, p.reason
 }
 
 func (p *macOSKeychainProtector) Store(_, account string, key []byte) error {
 	if len(key) != MasterKeyBytes {
 		return fmt.Errorf("%w: got %d bytes, want %d", ErrInvalidKey, len(key), MasterKeyBytes)
 	}
-	if !isValidKeyAccount(account) {
-		return fmt.Errorf("vault: invalid keychain account %q", account)
+	return p.write(p.service, account, macOSKeychainLabel, key, 0)
+}
+
+func (p *macOSKeychainProtector) AddItem(account, label string, data []byte) error {
+	return p.write(itemService, account, label, data, 0)
+}
+
+func (p *macOSKeychainProtector) UpdateItem(account string, data []byte) error {
+	return p.write(itemService, account, "", data, 1)
+}
+
+func (p *macOSKeychainProtector) write(service, account, label string, key []byte, update C.int) error {
+	if !isValidKeyAccount(account) || len(key) == 0 || len(key) > maxItemBytes {
+		return ErrInvalidKey
 	}
-	if _, _, ok, reason := MacOSSigningInfo(); !ok {
+	if ok, reason := p.Available(); !ok {
 		return fmt.Errorf("%w: %s", ErrKeystoreUnavailable, reason)
 	}
 
-	cService := C.CString(p.service)
+	cService := C.CString(service)
 	defer C.free(unsafe.Pointer(cService))
 	cAccount := C.CString(account)
 	defer C.free(unsafe.Pointer(cAccount))
-	cLabel := C.CString(macOSKeychainLabel)
+	cLabel := C.CString(label)
 	defer C.free(unsafe.Pointer(cLabel))
 
 	darwinKeychainMu.Lock()
@@ -335,7 +335,7 @@ func (p *macOSKeychainProtector) Store(_, account string, key []byte) error {
 		cAccount,
 		cLabel,
 		(*C.uchar)(unsafe.Pointer(&key[0])),
-		C.size_t(len(key)),
+		C.size_t(len(key)), update,
 	)
 	darwinKeychainMu.Unlock()
 
@@ -343,14 +343,22 @@ func (p *macOSKeychainProtector) Store(_, account string, key []byte) error {
 }
 
 func (p *macOSKeychainProtector) Load(_, account string) ([]byte, error) {
+	return p.load(p.service, account)
+}
+
+func (p *macOSKeychainProtector) LoadItem(account string) ([]byte, error) {
+	return p.load(itemService, account)
+}
+
+func (p *macOSKeychainProtector) load(service, account string) ([]byte, error) {
 	if !isValidKeyAccount(account) {
-		return nil, fmt.Errorf("vault: invalid keychain account %q", account)
+		return nil, ErrInvalidKey
 	}
-	if _, _, ok, reason := MacOSSigningInfo(); !ok {
+	if ok, reason := p.Available(); !ok {
 		return nil, fmt.Errorf("%w: %s", ErrKeystoreAccessDenied, reason)
 	}
 
-	cService := C.CString(p.service)
+	cService := C.CString(service)
 	defer C.free(unsafe.Pointer(cService))
 	cAccount := C.CString(account)
 	defer C.free(unsafe.Pointer(cAccount))
@@ -372,19 +380,30 @@ func (p *macOSKeychainProtector) Load(_, account string) ([]byte, error) {
 		}
 	}()
 
-	if int(outLen) != MasterKeyBytes {
+	if service == p.service && int(outLen) != MasterKeyBytes {
 		return nil, fmt.Errorf("%w: macOS Keychain returned %d bytes, want %d", ErrInvalidKey, int(outLen), MasterKeyBytes)
 	}
-	out := make([]byte, MasterKeyBytes)
+	out := make([]byte, int(outLen))
 	copy(out, unsafe.Slice((*byte)(unsafe.Pointer(outPtr)), int(outLen)))
 	return out, nil
 }
 
 func (p *macOSKeychainProtector) Delete(_, account string) error {
+	return p.remove(p.service, account)
+}
+
+func (p *macOSKeychainProtector) DeleteItem(account string) error {
+	return p.remove(itemService, account)
+}
+
+func (p *macOSKeychainProtector) remove(service, account string) error {
+	if ok, _ := p.Available(); !ok {
+		return ErrKeystoreUnavailable
+	}
 	if !isValidKeyAccount(account) {
 		return nil
 	}
-	cService := C.CString(p.service)
+	cService := C.CString(service)
 	defer C.free(unsafe.Pointer(cService))
 	cAccount := C.CString(account)
 	defer C.free(unsafe.Pointer(cAccount))
@@ -400,6 +419,8 @@ func mapMacOSStatus(op string, st C.OSStatus) error {
 	switch st {
 	case C.errSecSuccess:
 		return nil
+	case C.errSecDuplicateItem:
+		return ErrDuplicateItem
 	case C.errSecItemNotFound:
 		return fmt.Errorf("%w: macOS Keychain %s (OSStatus %d)", ErrKeystoreNotFound, op, int(st))
 	case C.errSecInteractionNotAllowed:

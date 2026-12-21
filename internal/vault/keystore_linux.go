@@ -12,16 +12,16 @@ import (
 )
 
 const (
-	secretServiceBusName      = "org.freedesktop.secrets"
-	secretServicePath         = dbus.ObjectPath("/org/freedesktop/secrets")
-	secretServiceIface        = "org.freedesktop.Secret.Service"
-	secretCollectionIface     = "org.freedesktop.Secret.Collection"
-	secretItemIface           = "org.freedesktop.Secret.Item"
-	secretSessionIface        = "org.freedesktop.Secret.Session"
-	secretPromptIface         = "org.freedesktop.Secret.Prompt"
-	dbusRootPath              = dbus.ObjectPath("/")
-	secretServiceItemLabel    = "GRAI Vault Master Key"
-	secretServiceContentType  = "text/plain; charset=utf8"
+	secretServiceBusName     = "org.freedesktop.secrets"
+	secretServicePath        = dbus.ObjectPath("/org/freedesktop/secrets")
+	secretServiceIface       = "org.freedesktop.Secret.Service"
+	secretCollectionIface    = "org.freedesktop.Secret.Collection"
+	secretItemIface          = "org.freedesktop.Secret.Item"
+	secretSessionIface       = "org.freedesktop.Secret.Session"
+	secretPromptIface        = "org.freedesktop.Secret.Prompt"
+	dbusRootPath             = dbus.ObjectPath("/")
+	secretServiceItemLabel   = "GRAI Vault Master Key"
+	secretServiceContentType = "text/plain; charset=utf8"
 )
 
 type secretServiceSecret struct {
@@ -66,8 +66,28 @@ func (p *linuxSecretServiceProtector) Store(_, account string, key []byte) error
 	if len(key) != MasterKeyBytes {
 		return fmt.Errorf("%w: got %d bytes, want %d", ErrInvalidKey, len(key), MasterKeyBytes)
 	}
-	if !isValidKeyAccount(account) {
-		return fmt.Errorf("vault: invalid secret service account %q", account)
+	return p.write(account, secretServiceItemLabel, key, false)
+}
+
+func (p *linuxSecretServiceProtector) AddItem(account, label string, data []byte) error {
+	return (&linuxSecretServiceProtector{itemService}).write(account, label, data, false)
+}
+
+func (p *linuxSecretServiceProtector) UpdateItem(account string, data []byte) error {
+	return (&linuxSecretServiceProtector{itemService}).write(account, "", data, true)
+}
+
+func (p *linuxSecretServiceProtector) LoadItem(account string) ([]byte, error) {
+	return (&linuxSecretServiceProtector{itemService}).Load("", account)
+}
+
+func (p *linuxSecretServiceProtector) DeleteItem(account string) error {
+	return (&linuxSecretServiceProtector{itemService}).Delete("", account)
+}
+
+func (p *linuxSecretServiceProtector) write(account, label string, key []byte, update bool) error {
+	if !isValidKeyAccount(account) || len(key) == 0 || len(key) > maxItemBytes {
+		return ErrInvalidKey
 	}
 
 	conn, collPath, err := connectUnlockedSecretService()
@@ -86,7 +106,7 @@ func (p *linuxSecretServiceProtector) Store(_, account string, key []byte) error
 	defer ZeroBytes(encoded)
 
 	props := map[string]dbus.Variant{
-		secretItemIface + ".Label":      dbus.MakeVariant(secretServiceItemLabel),
+		secretItemIface + ".Label":      dbus.MakeVariant(label),
 		secretItemIface + ".Attributes": dbus.MakeVariant(p.itemAttributes(account)),
 	}
 	secret := secretServiceSecret{
@@ -98,7 +118,29 @@ func (p *linuxSecretServiceProtector) Store(_, account string, key []byte) error
 
 	var itemPath, promptPath dbus.ObjectPath
 	collObj := conn.Object(secretServiceBusName, collPath)
-	if err := collObj.Call(secretCollectionIface+".CreateItem", 0, props, secret, true).Store(&itemPath, &promptPath); err != nil {
+	// CreateItem(replace=false) permits duplicates. Check uniqueness on
+	// both sides of the call. Never issue a replacing CreateItem.
+	var items []dbus.ObjectPath
+	search := func() error {
+		items = nil
+		return collObj.Call(secretCollectionIface+".SearchItems", 0, p.itemAttributes(account)).Store(&items)
+	}
+	if err := search(); err != nil {
+		return fmt.Errorf("%w: Secret Service search: %v", ErrKeystoreAccessDenied, err)
+	}
+	if len(items) > 1 || !update && len(items) != 0 {
+		return ErrDuplicateItem
+	}
+	if update {
+		if len(items) == 0 {
+			return ErrKeystoreNotFound
+		}
+		if err := conn.Object(secretServiceBusName, items[0]).Call(secretItemIface+".SetSecret", 0, secret).Err; err != nil {
+			return fmt.Errorf("%w: Secret Service update: %v", ErrKeystoreAccessDenied, err)
+		}
+		return nil
+	}
+	if err := collObj.Call(secretCollectionIface+".CreateItem", 0, props, secret, false).Store(&itemPath, &promptPath); err != nil {
 		return fmt.Errorf("%w: Secret Service CreateItem failed: %v", ErrKeystoreAccessDenied, err)
 	}
 	if promptPath != "" && promptPath != dbusRootPath {
@@ -107,6 +149,12 @@ func (p *linuxSecretServiceProtector) Store(_, account string, key []byte) error
 	}
 	if itemPath == "" || itemPath == dbusRootPath {
 		return fmt.Errorf("%w: Secret Service CreateItem returned empty item path", ErrKeystoreUnavailable)
+	}
+	if err := search(); err != nil {
+		return fmt.Errorf("%w: Secret Service readback: %v", ErrKeystoreAccessDenied, err)
+	}
+	if len(items) != 1 || items[0] != itemPath {
+		return ErrDuplicateItem
 	}
 	return nil
 }
@@ -128,16 +176,19 @@ func (p *linuxSecretServiceProtector) Load(_, account string) ([]byte, error) {
 		return nil, fmt.Errorf("%w: Secret Service SearchItems failed: %v", ErrKeystoreAccessDenied, err)
 	}
 	if len(items) == 0 {
-		return nil, fmt.Errorf("%w: Secret Service item %q not found", ErrKeystoreNotFound, account)
+		return nil, ErrKeystoreNotFound
 	}
 
+	if len(items) != 1 {
+		return nil, ErrDuplicateItem
+	}
 	itemObj := conn.Object(secretServiceBusName, items[0])
 	locked, err := readBoolProperty(itemObj, secretItemIface, "Locked")
 	if err != nil {
 		return nil, fmt.Errorf("%w: read Secret Service item lock state: %v", ErrKeystoreUnavailable, err)
 	}
 	if locked {
-		return nil, fmt.Errorf("%w: Secret Service item %q is locked", ErrKeystoreLocked, account)
+		return nil, ErrKeystoreLocked
 	}
 
 	sessionPath, err := openPlainSession(conn)
@@ -152,11 +203,14 @@ func (p *linuxSecretServiceProtector) Load(_, account string) ([]byte, error) {
 	}
 	defer ZeroBytes(secret.Value)
 
+	if len(secret.Value) > base64.StdEncoding.EncodedLen(maxItemBytes) {
+		return nil, ErrInvalidKey
+	}
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(secret.Value)))
 	if err != nil {
 		return nil, fmt.Errorf("%w: decode Secret Service key: %v", ErrInvalidKey, err)
 	}
-	if len(raw) != MasterKeyBytes {
+	if p.service != itemService && len(raw) != MasterKeyBytes {
 		ZeroBytes(raw)
 		return nil, fmt.Errorf("%w: Secret Service key has %d bytes, want %d", ErrInvalidKey, len(raw), MasterKeyBytes)
 	}
@@ -178,6 +232,9 @@ func (p *linuxSecretServiceProtector) Delete(_, account string) error {
 	collObj := conn.Object(secretServiceBusName, collPath)
 	if err := collObj.Call(secretCollectionIface+".SearchItems", 0, p.itemAttributes(account)).Store(&items); err != nil {
 		return fmt.Errorf("vault: Secret Service SearchItems for delete: %w", err)
+	}
+	if len(items) > 1 {
+		return ErrDuplicateItem
 	}
 	for _, itemPath := range items {
 		itemObj := conn.Object(secretServiceBusName, itemPath)

@@ -11,7 +11,7 @@ import (
 // integrity head, so that a grai.db restored from an older copy, or replaced,
 // is noticed when GRAI starts.
 type RecordStore interface {
-	// Name is the backend, for status lines: "file".
+	// Name is the backend for status lines.
 	Name() string
 	// Where names the place for messages, for example "vault/integrity-record.json".
 	Where() string
@@ -35,11 +35,17 @@ const (
 	integrityRegistryFile = "integrity-registry.json"
 )
 
-// IntegrityRecord returns the store of GRAI's integrity record: the owner-only
-// file <home>/vault/integrity-record.json, written atomically and read without
-// following links.
+// IntegrityRecord returns the outside record in the same keystore as the
+// master key. Windows and file vaults use an owner-only file.
 func (v *Vault) IntegrityRecord() RecordStore {
-	return fileRecordStore{path: filepath.Join(v.dir, integrityRecordFile), name: integrityRecordFile, limit: MaxRecordBytes}
+	if v.items != nil {
+		return &itemRecordStore{v}
+	}
+	return fileRecord(v.dir)
+}
+
+func fileRecord(dir string) fileRecordStore {
+	return fileRecordStore{path: filepath.Join(dir, integrityRecordFile), name: integrityRecordFile, limit: MaxRecordBytes}
 }
 
 // IntegrityRegistry returns the store of the recorded registry: the list of
@@ -59,7 +65,9 @@ func (f fileRecordStore) Name() string  { return ProtectionFile }
 func (f fileRecordStore) Where() string { return "vault/" + f.name }
 
 func (f fileRecordStore) Load() ([]byte, error) {
-	if _, err := os.Lstat(f.path); errors.Is(err, os.ErrNotExist) {
+	if exists, err := checkNoSymlinkFile(f.path); err != nil {
+		return nil, err
+	} else if !exists {
 		return nil, ErrRecordNotFound
 	}
 	b, err := readFileNoFollow(f.path, f.limit)

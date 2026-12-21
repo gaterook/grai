@@ -81,8 +81,8 @@ type OpenOptions struct {
 	ReadOnly bool
 }
 
-// DefaultKeyAccount returns the per-vault OS keystore account identifier so multiple
-// GRAI_HOME directories never collide in a shared user keychain.
+// DefaultKeyAccount returns the per-vault account for DPAPI and the legacy
+// OS service. The v2 service uses an independent per-home account.
 func DefaultKeyAccount(vaultID string) string {
 	return "vault-" + vaultID
 }
@@ -101,8 +101,16 @@ func deleteMasterKey(home string, protector KeyProtector) error {
 	dir := filepath.Join(home, "vault")
 	path := filepath.Join(dir, "keyring.json")
 	exists, err := checkNoSymlinkFile(path)
-	if err != nil || !exists {
+	if err != nil {
 		return err
+	}
+	pendingPath := filepath.Join(dir, pendingKeyring)
+	pending, err := checkNoSymlinkFile(pendingPath)
+	if err != nil || !exists && !pending {
+		return err
+	}
+	if !exists {
+		path = pendingPath
 	}
 	for _, parent := range []string{home, dir} {
 		if err := platform.CheckOwnerOnly(parent, true); err != nil {
@@ -113,13 +121,23 @@ func deleteMasterKey(home string, protector KeyProtector) error {
 	if err != nil {
 		return err
 	}
-	meta.KeyProtection = strings.TrimSpace(meta.KeyProtection)
+	if pending {
+		if meta.FormatVersion != FormatVersion || !external(meta.KeyProtection) {
+			return errors.New("vault: finish the interrupted vault upgrade at the original home before purging")
+		}
+		if exists {
+			next, err := readKeyringMeta(pendingPath)
+			if err != nil || next.IdentityMAC != meta.IdentityMAC {
+				return ErrVaultIdentity
+			}
+		}
+	}
 	switch meta.KeyProtection {
 	case "", ProtectionFile, ProtectionWindowsDPAPI:
 		return nil
 	case ProtectionMacOSKeychain, ProtectionLinuxSecretService:
 		// Only an account generated for this vault may be deleted.
-		if !vaultIDPattern.MatchString(meta.VaultID) || meta.KeyAccount != DefaultKeyAccount(meta.VaultID) {
+		if meta.FormatVersion == 1 && meta.KeyAccount != DefaultKeyAccount(meta.VaultID) {
 			return errors.New("vault: refusing to delete an invalid keyring.json account")
 		}
 	default:
@@ -130,6 +148,48 @@ func deleteMasterKey(home string, protector KeyProtector) error {
 	}
 	if ok, reason := protector.Available(); !ok {
 		return fmt.Errorf("%w: cannot delete %s key: %s", ErrKeystoreUnavailable, meta.KeyProtection, reason)
+	}
+	if meta.FormatVersion == FormatVersion {
+		items, ok := protector.(ItemProtector)
+		if !ok {
+			return ErrKeystoreUnavailable
+		}
+		account, err := homeAccount(dir)
+		if err != nil {
+			return err
+		}
+		if account != meta.KeyAccount {
+			return ErrVaultIdentity
+		}
+		key, err := loadKeyItem(items, account)
+		if errors.Is(err, ErrKeystoreNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		defer ZeroBytes(key.master)
+		if key.meta.IdentityMAC != meta.IdentityMAC {
+			return ErrVaultIdentity
+		}
+		key.meta = meta
+		if err := key.verify(); err != nil {
+			return err
+		}
+		if err := key.removeLegacyKey(); err != nil {
+			return err
+		}
+		record, err := recordAccount(meta, key.master)
+		if err != nil {
+			return err
+		}
+		if err := items.DeleteItem(record); err != nil && !errors.Is(err, ErrKeystoreNotFound) {
+			return err
+		}
+		if err := items.DeleteItem(account); err != nil && !errors.Is(err, ErrKeystoreNotFound) {
+			return err
+		}
+		return nil
 	}
 	if err := protector.Delete(meta.VaultID, meta.KeyAccount); err != nil && !errors.Is(err, ErrKeystoreNotFound) {
 		return fmt.Errorf("vault: delete %s key: %w", meta.KeyProtection, err)

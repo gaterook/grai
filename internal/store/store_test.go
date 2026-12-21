@@ -346,12 +346,29 @@ func (m *memKeyProtector) Load(_, acct string) ([]byte, error) {
 	return cp, nil
 }
 
+func (m *memKeyProtector) AddItem(account, label string, data []byte) error {
+	if _, ok := m.keys[account]; ok {
+		return vault.ErrDuplicateItem
+	}
+	return m.Store("", account, data)
+}
+func (m *memKeyProtector) UpdateItem(account string, data []byte) error {
+	if _, ok := m.keys[account]; !ok {
+		return vault.ErrKeystoreNotFound
+	}
+	return m.Store("", account, data)
+}
+func (m *memKeyProtector) LoadItem(account string) ([]byte, error) { return m.Load("", account) }
+func (m *memKeyProtector) DeleteItem(account string) error         { return m.Delete("", account) }
+
 func TestStoreOpensSeamlessKeyProtectionMigration(t *testing.T) {
+	t.Setenv(vault.KeystoreEnvVar, "")
 	ctx := context.Background()
 	home := t.TempDir()
 
 	// 1. Initialize vault + store in file mode and persist an encrypted secret.
-	v1, err := vault.OpenWithOptions(home, vault.OpenOptions{DisableOSKeystore: true})
+	fakeOS := &memKeyProtector{name: vault.ProtectionMacOSKeychain, keys: map[string][]byte{}}
+	v1, err := vault.OpenWithOptions(home, vault.OpenOptions{DisableOSKeystore: true, Protector: fakeOS})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,11 +394,14 @@ func TestStoreOpensSeamlessKeyProtectionMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	st1.Close()
+	original, err := v1.IntegrityRecord().Load()
 	v1.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// 2. Reopen with an OS keystore available: vault migrates master.key -> OS keystore,
 	//    and store.Open must accept the existing keyring_generation_mac and decrypt secrets.
-	fakeOS := &memKeyProtector{name: vault.ProtectionMacOSKeychain, keys: map[string][]byte{}}
 	v2, err := vault.OpenWithOptions(home, vault.OpenOptions{Protector: fakeOS})
 	if err != nil {
 		t.Fatalf("OpenWithOptions migration: %v", err)
@@ -389,6 +409,16 @@ func TestStoreOpensSeamlessKeyProtectionMigration(t *testing.T) {
 	defer v2.Close()
 	if v2.Protection() != vault.ProtectionMacOSKeychain {
 		t.Fatalf("expected migrated protection %q, got %q", vault.ProtectionMacOSKeychain, v2.Protection())
+	}
+
+	record := v2.IntegrityRecord()
+	if got, err := record.Load(); err != nil || record.Name() != fakeOS.Name() || string(got) != string(original) {
+		t.Fatalf("record was not moved intact to the OS store: %v", err)
+	}
+	for _, name := range []string{"master.key", "integrity-record.json"} {
+		if _, err := os.Stat(filepath.Join(home, "vault", name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("left %s behind: %v", name, err)
+		}
 	}
 
 	st2, err := Open(home, v2)
@@ -403,5 +433,37 @@ func TestStoreOpensSeamlessKeyProtectionMigration(t *testing.T) {
 	}
 	if string(got) != "s3cr3t-before-migration" {
 		t.Fatalf("decrypted secret = %q, want %q", got, "s3cr3t-before-migration")
+	}
+}
+
+func TestDeletedOSRecordPausesStore(t *testing.T) {
+	t.Setenv(vault.KeystoreEnvVar, "")
+	home := t.TempDir()
+	fake := &memKeyProtector{name: vault.ProtectionLinuxSecretService, keys: map[string][]byte{}}
+	v, err := vault.OpenWithOptions(home, vault.OpenOptions{Protector: fake})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	st, err := Open(home, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	for key := range fake.keys {
+		if key != v.Keyring().KeyAccount {
+			delete(fake.keys, key)
+		}
+	}
+	st, err = Open(home, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if holdKind(st) != HoldRecordUnavailable || !st.IntegrityStatus().Record.Paused {
+		t.Fatalf("missing OS record: %+v", st.IntegrityStatus())
+	}
+	if len(fake.keys) != 1 {
+		t.Fatal("store silently recreated the deleted OS record")
 	}
 }
