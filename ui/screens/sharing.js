@@ -18,6 +18,7 @@ export function mountSharing(win) {
   const state = { group: null, status: null };
   const get = path => transport.requestHttp('GET', '/api/sharing/' + path);
   const post = (path, body = {}) => transport.requestHttp('POST', '/api/sharing/' + path, body);
+  let resendTimer;
   let busy = false;
   let closed = false;
   const cancelled = Symbol('cancelled');
@@ -103,12 +104,16 @@ export function mountSharing(win) {
     return node;
   };
   function notify(message) {
-    progress.hidden = !message;
-    progress.textContent = message || '';
+    const status = byId('sharing-login-status') || progress;
+    status.hidden = !message;
+    status.textContent = message || '';
   }
-  async function work(task) {
+  async function work(task, validationField) {
     if (busy || closed) return;
     const previous = doc.activeElement;
+    const login = byId('sharing-login');
+    const feedback = byId('sharing-feedback');
+    if (feedback) feedback.hidden = true;
     busy = true;
     controls.disabled = true;
     controls.setAttribute('aria-busy', 'true');
@@ -121,15 +126,18 @@ export function mountSharing(win) {
     } catch (failure) {
       notify('');
       if (failure === cancelled) return;
-      error.textContent = failure?.message || 'Unable to update sharing. Refresh to check the current status.';
-      error.hidden = false;
-      error.focus();
+      const message = byId('sharing-feedback') || error;
+      message.textContent = failure?.message || 'Unable to update sharing. Refresh to check the current status.';
+      message.hidden = false;
+      if (message === error) error.focus();
+      else if (validationField) validationField.setAttribute('aria-invalid', 'true');
     } finally {
       win.clearTimeout(timer);
       busy = false;
       controls.disabled = false;
       controls.removeAttribute('aria-busy');
-      if (doc.activeElement === doc.body && previous?.isConnected) previous.focus();
+      if (login && byId('sharing-login')) account.querySelector('input').focus();
+      else if (doc.activeElement === doc.body && previous?.isConnected) previous.focus();
     }
   }
 
@@ -216,44 +224,118 @@ export function mountSharing(win) {
     return request.kind === 'invite' ? 'Invitation ready. Ask them to sign in to Connection sharing with that email.' : '';
   }
 
+  // One native form per step. Only the JSON requests below carry the credentials.
+  function loginForm(control, address, submit, footer) {
+    const verify = address != null;
+    const mark = verify
+      ? el('span', 'gw-icon-tile gw-icon-tile--lg gw-icon-tile--brand', icon('mail-check'))
+      : el('span', 'gw-logo gw-logo--xl', byId('grai-home')?.querySelector('.gw-logo__mark')?.cloneNode(true));
+    const artwork = el('div', '', el('span', 'gw-stage gw-stage--flush'), icon('wires'), mark);
+    artwork.id = 'sharing-mark';
+    artwork.setAttribute('aria-hidden', 'true');
+    const title = el('h2', 'gw-text-stat', verify ? 'Check your email' : 'Sign in to GRAI');
+    title.id = 'sharing-title';
+    const instructions = el('p', 'gw-text-body-read', verify
+      ? ['We sent an 8-digit code to', el('br'), el('strong', 'gw-fg-primary', address)]
+      : 'Share connections and join groups.');
+    instructions.id = 'sharing-instructions';
+    const label = el('label', 'gw-field__label', verify ? 'One-time code' : 'Email address');
+    label.setAttribute('for', control.id);
+    const expiry = el('span', 'gw-toolbar__end gw-text-caption gw-fg-muted', 'Valid for 10 minutes');
+    expiry.id = 'sharing-expiry';
+    const feedback = el('p', 'gw-field__error');
+    feedback.id = 'sharing-feedback';
+    feedback.setAttribute('role', 'alert');
+    feedback.hidden = true;
+    control.required = true;
+    control.setAttribute('aria-describedby', verify
+      ? 'sharing-instructions sharing-expiry sharing-feedback' : 'sharing-hint sharing-feedback');
+    control.addEventListener('input', () => {
+      feedback.hidden = true;
+      control.removeAttribute('aria-invalid');
+    });
+    const action = el('button', 'gw-btn gw-btn--primary gw-btn--lg gw-btn--block',
+      verify ? 'Sign in' : 'Send code', icon('arrow-right'));
+    action.type = 'submit';
+    const status = el('p', 'gw-status-screen__meta gw-text-small gw-fg-muted');
+    status.id = 'sharing-login-status';
+    status.setAttribute('role', 'status');
+    status.hidden = true;
+    const form = el('form', 'gw-status-screen__body',
+      el('header', 'gw-status-screen__meta gw-stack', artwork, stack(title, instructions)),
+      el('div', 'gw-stack', el('div', 'gw-field',
+        verify ? el('div', 'gw-toolbar', label, expiry) : label,
+        verify ? control : el('div', 'gw-input-group', icon('mail'), control), feedback), action),
+      footer, status);
+    form.id = 'sharing-login';
+    form.noValidate = true;
+    form.setAttribute('aria-labelledby', title.id);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      void work(submit, control);
+    });
+    const screen = el('div', 'gw-status-screen gw-status-screen--contained',
+      el('div', 'gw-status-screen__column', form));
+    screen.id = 'sharing-auth';
+    account.replaceChildren(screen);
+  }
+
   function signIn(defaults = {}) {
-    const email = input('you@example.com', 'email', 320);
+    win.clearTimeout(resendTimer);
+    const email = input('you@example.com', 'email', 254);
+    email.id = 'sharing-address';
     email.value = defaults.email || '';
     email.autocomplete = 'email';
-    const send = async () => {
+    const hint = el('p', 'gw-toolbar gw-text-small gw-fg-muted', icon('lock-keyhole'), 'We’ll send a one-time code.');
+    hint.id = 'sharing-hint';
+    loginForm(email, null, async () => {
       const credentials = { email: email.value.trim() };
       if (!credentials.email || email.validity?.typeMismatch) throw new Error('Enter a valid email address.');
       await post('code', credentials);
       verifyCode(credentials);
-      controls.disabled = false;
-      account.querySelector('input')?.focus();
-    };
-    email.addEventListener('keydown', e => { if (e.key === 'Enter') void work(send); });
-    account.replaceChildren(card('Sign in to share connections',
-      note('Use your email to create a group or see your invitations. We’ll send you a one-time code.'),
-      el('div', 'grai-row grai-sharing-form', field('Email address', email), button('Send code', send, 'primary'))));
+    }, hint);
   }
 
   function verifyCode(credentials) {
-    const code = input('8-digit code', 'text', 8);
+    const code = input('00000000', 'text', 16);
+    code.id = 'sharing-code';
     code.autocomplete = 'one-time-code';
     code.inputMode = 'numeric';
-    const submit = async () => {
+    code.addEventListener('input', () => {
+      const digits = code.value.replace(/[\s-]/g, '');
+      if (code.value !== digits) code.value = digits;
+    });
+    const resend = button('Resend code', async () => {
+      await post('code', credentials);
+      code.value = '';
+      code.removeAttribute('aria-invalid');
+      startCountdown();
+      return 'A new code has been sent.';
+    }, 'link');
+    resend.id = 'sharing-resend';
+    resend.className += ' gw-tabular';
+    function startCountdown() {
+      const until = win.performance.now() + 60_000;
+      function tick() {
+        if (closed) return;
+        const seconds = Math.max(0, Math.ceil((until - win.performance.now()) / 1000));
+        resend.disabled = seconds > 0;
+        resend.textContent = seconds ? 'Resend in ' + seconds + 's' : 'Resend code';
+        if (seconds) resendTimer = win.setTimeout(tick, 1000);
+      }
+      tick();
+    }
+    const footer = el('div', 'gw-toolbar', button('Change email', () => signIn(credentials), 'link'),
+      el('div', 'gw-toolbar__end', resend));
+    loginForm(code, credentials.email, async () => {
       const value = code.value.trim();
       if (!/^\d{8}$/.test(value)) throw new Error('Enter the 8-digit code from your email.');
       code.value = '';
       await post('login', { ...credentials, code: value });
+      win.clearTimeout(resendTimer);
       await navigate();
-    };
-    code.addEventListener('keydown', e => { if (e.key === 'Enter') void work(submit); });
-    account.replaceChildren(card('Check your email',
-      note('Enter the code sent to ' + credentials.email + ' within 10 minutes.'),
-      field('Sign-in code', code, 'Wait at least one minute before requesting another code.'),
-      row(button('Verify code', submit, 'primary'), button('Resend code', async () => {
-        code.value = '';
-        await post('code', credentials);
-        return 'A new code has been sent.';
-      }), button('Change email', () => signIn(credentials), 'ghost'))));
+    }, footer);
+    startCountdown();
   }
 
   async function signOut() {
@@ -355,6 +437,7 @@ export function mountSharing(win) {
   win.addEventListener('pagehide', () => {
     closed = true;
     win.clearInterval(refresh);
+    win.clearTimeout(resendTimer);
     byId('sharing-description').replaceChildren();
     transport.destroy();
   });

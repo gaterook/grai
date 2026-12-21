@@ -4919,6 +4919,9 @@ async function sharingPage(status = {}, options = {}) {
       const name = path.split('/').at(-1);
       const body = init.body && JSON.parse(init.body);
       if (init.method === 'POST') requests.push({ name, body });
+      if (name === 'code' && options.rateLimited) {
+        return { ok: false, status: 429, text: async () => JSON.stringify({ error: 'Try again in a minute.' }) };
+      }
       if (name === 'status' && options.offline) {
         return { ok: false, status: 503, text: async () => JSON.stringify({ error: 'Company server offline' }) };
       }
@@ -4945,7 +4948,12 @@ async function sharingPage(status = {}, options = {}) {
       return true;
     });
     assert.ok(btn, 'missing sharing button ' + label);
-    btn.click();
+    if (btn.type === 'submit') {
+      // The DOM shim does not implement the native submit button default action.
+      let prevented = false;
+      h.el('sharing-login').dispatchEvent(new FakeEvent('submit', { preventDefault() { prevented = true; } }));
+      assert.ok(prevented, 'login stays in the current page');
+    } else btn.click();
     await done();
     assert.ok(h.el('sharing-error').hidden, h.el('sharing-error').textContent);
   };
@@ -4979,19 +4987,77 @@ test('sharing only asks for email and code and never accepts a server address', 
   assert.doesNotMatch(h.el('sharing-account').textContent, /server|https?:|company/i);
   const email = h.document.querySelector('input');
   assert.equal(email.type, 'email');
+  assert.equal(email.autocomplete, 'email');
+  assert.equal(h.el('sharing-title').textContent, 'Sign in to GRAI');
+  assert.equal(h.el('sharing-auth').querySelector('.gw-card'), null);
+  await h.click('Send code');
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.el('sharing-feedback').hidden, false);
+  assert.equal(h.document.activeElement, email);
   email.value = sharingStatus.email;
   await h.click('Send code');
+  assert.equal(h.document.activeElement, h.el('sharing-code'));
+  assert.match(h.el('sharing-instructions').textContent, /host@example.com/);
   await h.click('Change email');
-  assert.equal(h.document.querySelector('input').value, sharingStatus.email);
+  assert.equal(h.document.activeElement.value, sharingStatus.email);
   await h.click('Send code');
+  const code = h.el('sharing-code');
+  assert.equal(code.type, 'text');
+  assert.equal(code.autocomplete, 'one-time-code');
+  assert.equal(code.inputMode, 'numeric');
+  const resend = h.el('sharing-resend');
+  assert.equal(resend.disabled, true);
+  await h.advance(59_000);
+  assert.equal(resend.disabled, true);
+  assert.equal(resend.textContent, 'Resend in 1s');
+  await h.advance(1000);
+  code.value = '1234';
   await h.click('Resend code');
-  h.document.querySelector('input').value = '01234567';
-  await h.click('Verify code');
+  assert.equal(resend.disabled, true);
+  assert.equal(code.value, '');
+  assert.equal(h.document.activeElement, code);
+  assert.equal(h.el('sharing-login-status').hidden, false);
+  code.value = '1234567x';
+  await h.click('Sign in');
+  assert.equal(code.getAttribute('aria-invalid'), 'true');
+  assert.equal(h.el('sharing-feedback').hidden, false);
+  assert.match(h.el('sharing-feedback').textContent, /8-digit/);
+  code.value = '0123 4567';
+  code.dispatchEvent(new FakeEvent('input'));
+  assert.equal(code.getAttribute('aria-invalid'), null);
+  assert.equal(h.el('sharing-feedback').hidden, true);
+  assert.equal(code.value, '01234567');
+  await h.click('Sign in');
+  assert.equal(code.value, '');
   const body = { email: sharingStatus.email };
   assert.deepEqual(h.requests, [
     { name: 'code', body }, { name: 'code', body }, { name: 'code', body },
     { name: 'login', body: { ...body, code: '01234567' } },
   ]);
+});
+
+test('sharing keeps the entered code if resend fails and stops the countdown on pagehide', async () => {
+  const options = {};
+  const h = await sharingPage({}, options);
+  h.el('sharing-address').value = sharingStatus.email;
+  await h.click('Send code');
+  const code = h.el('sharing-code');
+  code.value = '00001234';
+  await h.advance(60_000);
+  options.rateLimited = true;
+  await h.click('Resend code');
+  assert.equal(code.value, '00001234');
+  assert.equal(h.el('sharing-feedback').hidden, false);
+  assert.equal(h.document.activeElement, code);
+  assert.equal(code.getAttribute('aria-invalid'), null);
+  options.rateLimited = false;
+  await h.click('Resend code');
+  assert.equal(h.el('sharing-feedback').hidden, true);
+  const resend = h.el('sharing-resend');
+  h.win.dispatchEvent(new FakeEvent('pagehide'));
+  await h.advance(60_000);
+  assert.equal(resend.textContent, 'Resend in 60s');
+  assert.equal(h.timers.size, 0);
 });
 
 test('sharing creates a group and offers all three invitation roles to admins', async () => {
