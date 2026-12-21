@@ -236,16 +236,16 @@ func hasOutOfMemoryLine(stderr string) bool {
 
 // checkHeapStoppedByHardLimit runs workers with a hard limit of 128 MiB and
 // no cap. One allocation larger than the limit ends the worker with the Go
-// runtime's out-of-memory message, which the core reads as such. Test growth
-// in steps without concurrent collection. Exhausting the OS memory budget
-// inside the collector can hang the runtime itself on Windows and leaves
-// the parent unable to tell whether a heap allocation was refused.
+// runtime's out-of-memory message, which the core reads as such. Run this
+// probe on one P so parallel collector workers cannot race the allocator
+// for the last pages. Exhausting memory in the collector itself can crash
+// or hang the test child before the allocator reports the refusal.
 func checkHeapStoppedByHardLimit(t *testing.T) {
 	t.Helper()
 	if raceDetector {
 		t.Skip("the race detector allocates its own memory beside the heap and may end the process its own way first")
 	}
-	stdout, stderr, code := runWatchdog(t, "block", "", hardLimit(128))
+	stdout, stderr, code := runWatchdog(t, "block", "", hardLimit(128), "GOMAXPROCS=1")
 	if code != 2 || stdout != "" || !hasOutOfMemoryLine(stderr) {
 		t.Fatalf("one large allocation: exit code %d, stdout %q, stderr starts %.300q", code, stdout, stderr)
 	}
