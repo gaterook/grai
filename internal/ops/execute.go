@@ -1336,6 +1336,9 @@ func (e *Engine) DecideApproval(ctx context.Context, req DecideApprovalRequest) 
 	}
 
 	if action == approval.DecisionApprove {
+		if req.Via != "app" {
+			return store.Approval{}, NeedsPersonf("Only the person can approve this request on the signed-in GRAI page.")
+		}
 		if err := approval.VerifyContent(e.vault, ap); err != nil {
 			return store.Approval{}, err
 		}

@@ -161,7 +161,15 @@ func TestZeroSecretRepoOnboardingAndChangeRequestApproval(t *testing.T) {
 		t.Fatalf("ApprovalCard leaked secret password!")
 	}
 
-	// 6. Human approves with 1-click + digestPrefix >= 8 (NO PIN/password!).
+	// Even a complete digest does not let the CLI approve a request.
+	for _, via := range []string{"", "cli", " app ", "slack"} {
+		_, err := eng.DecideApproval(ctx, DecideApprovalRequest{IDOrHandle: commitRes.Approval.ID, Decision: "allow", Via: via, DigestPrefix: commitRes.Approval.Digest})
+		if !errors.Is(err, ErrNeedsPerson) {
+			t.Fatalf("approval via %q: %v", via, err)
+		}
+	}
+
+	// The request is still pending for the signed-in page.
 	decided, err := eng.DecideApproval(ctx, DecideApprovalRequest{
 		IDOrHandle:   commitRes.Approval.ID,
 		Decision:     "approve",
@@ -318,6 +326,7 @@ func TestSQLiteEndToEndJVMExecutionAndApproval(t *testing.T) {
 	if _, err := eng.DecideApproval(ctx, DecideApprovalRequest{
 		IDOrHandle: mutResp.Approval.ID,
 		Decision:   "approve",
+		Via:        "app",
 	}); !errors.Is(err, approval.ErrDigestRequired) {
 		t.Fatalf("expected ErrDigestRequired, got %v", err)
 	}
