@@ -185,6 +185,7 @@ func TestAlertmanagerChanges(t *testing.T) {
 			if h == nil {
 				return
 			}
+			beforeParity := writes.Load()
 			cl, e := h.Classify(t.Context(), cp)
 			if e != nil || cl.Kind != classification.Kind || !reflect.DeepEqual(decode(cl.Facts), decode(classification.Facts)) {
 				t.Fatal(cl, e)
@@ -204,8 +205,8 @@ func TestAlertmanagerChanges(t *testing.T) {
 			if _, e = d.Execute(t.Context(), session, x); e != nil {
 				t.Fatal("Go refused Java approval", e)
 			}
-			if writes.Load() != 4 {
-				t.Fatalf("writes %d", writes.Load())
+			if got := writes.Load() - beforeParity; got != 2 {
+				t.Fatalf("approval exchange made %d writes, want 2", got)
 			}
 		})
 	}
