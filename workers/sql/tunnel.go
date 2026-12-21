@@ -9,7 +9,6 @@ import (
 	"errors"
 	"net"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -96,16 +95,15 @@ func (w *worker) tunnelAuth(ctx context.Context, p gpp.ExecuteParams, t tunnelOp
 	case "privateKey", "privateKeyFile":
 		var key []byte
 		if t.Credentials.Method == "privateKeyFile" {
-			path := t.Credentials.PrivateKeyPath
-			if strings.HasPrefix(path, "~/") {
-				home, e := os.UserHomeDir()
-				if e != nil {
-					return nil, errCredentials
-				}
-				path = filepath.Join(home, path[2:])
+			// The path is checked before any file-system call on it. Keys
+			// belong in credential folders, so the sensitive roots do not
+			// apply to them.
+			path, e := shared.LocalPath(t.Credentials.PrivateKeyPath, w.files.userHome)
+			if e != nil {
+				return nil, refusedOr(e, errCredentials)
 			}
-			info, e := os.Stat(path)
-			if !filepath.IsAbs(path) || e != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+			info, e := os.Lstat(path)
+			if e != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
 				return nil, errCredentials
 			}
 			key, err = os.ReadFile(path)

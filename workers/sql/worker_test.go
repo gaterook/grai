@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/localpath"
 	shared "github.com/gaterook/grai/internal/worker"
 )
 
@@ -251,8 +252,15 @@ func TestSQLiteIsolation(t *testing.T) {
 	if err := os.Link(private, alias); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{private, alias, "relative.db", ":memory:", filepath.Join(public, "missing.db"), private + "?mode=rwc"} {
-		if _, err := sqliteFile(name, home); !errors.Is(err, errFile) {
+	for _, name := range []string{private, alias, filepath.Join(public, "missing.db"), private + "?mode=rwc"} {
+		if _, err := sqliteFile(name, testFiles(t, home)); !errors.Is(err, errFile) {
+			t.Fatalf("unexpected path success: %s", name)
+		}
+	}
+	// A name that is not a full path is refused before any file-system
+	// call, with a message that says which paths to use.
+	for _, name := range []string{"relative.db", ":memory:"} {
+		if _, err := sqliteFile(name, testFiles(t, home)); !errors.Is(err, localpath.ErrPathForm) {
 			t.Fatalf("unexpected path success: %s", name)
 		}
 	}
@@ -264,7 +272,7 @@ func TestSQLiteIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := q.sqlite(home)
+	db, err := q.sqlite(testFiles(t, home))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +282,7 @@ func TestSQLiteIsolation(t *testing.T) {
 	}
 	if e := os.Remove(own); e == nil {
 		if e = os.Symlink(private, own); e == nil {
-			if _, err := q.sqlite(home); !errors.Is(err, errFile) {
+			if _, err := q.sqlite(testFiles(t, home)); !errors.Is(err, errFile) {
 				t.Fatal("accepted changed symlink")
 			}
 		}
@@ -381,7 +389,7 @@ func TestEmptySQLiteDatabase(t *testing.T) {
 	if err := os.WriteFile(file, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	w := worker{home: t.TempDir()}
+	w := worker{files: testFiles(t, t.TempDir())}
 	res := w.test(t.Context(), gpp.TestParams{Connection: fileConnection(file)})
 	if !res.OK {
 		t.Fatal(res.Error)

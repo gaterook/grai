@@ -31,6 +31,9 @@ func serverLimit(error) bool { return false }
 // sqliteConnector: these builds have no SQLite driver and no SQLite type.
 func sqliteConnector(string) (driver.Connector, error) { return nil, errConfig }
 
+// cantOpen: these builds open no SQLite file.
+func cantOpen(error) bool { return false }
+
 func boundedTokens(sql string, tokens *antlr.CommonTokenStream) bool {
 	if len(sql) > 150000 || strings.ContainsRune(sql, 0) {
 		return false

@@ -28,8 +28,9 @@ type worker struct {
 	mu         sync.Mutex
 	hello      bool
 	generation string
-	home       string
-	types      []gpp.TypeTools
+	// files is set when the plugin loads.
+	files files
+	types []gpp.TypeTools
 }
 
 func main() {
@@ -80,7 +81,7 @@ func (w *worker) handshake(method string, raw json.RawMessage) (any, error) {
 		}
 	}
 	w.generation = p.Generation
-	w.home = filepath.Dir(filepath.Dir(p.DataDir))
+	w.files = newFiles(shared.UserHome(), filepath.Dir(filepath.Dir(p.DataDir)))
 	return gpp.LoadedResult{Type: w.types[0].Type, Tools: w.types[0].Tools, ConnectorAPI: gpp.ConnectorAPIVersion, Generation: p.Generation, Types: w.types}, nil
 }
 
@@ -192,11 +193,15 @@ func (w *worker) HandleRequest(ctx context.Context, method string, raw json.RawM
 const failedMessage = "SQL operation failed. Check the connection, permissions and query."
 
 func publicError(err error) string {
+	var refused *shared.PathError
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return "SQL operation timed out."
 	case errors.Is(err, context.Canceled):
 		return "SQL operation was cancelled."
+	case errors.As(err, &refused):
+		// A refused local path says why and what to choose instead.
+		return refused.Error()
 	case errors.Is(err, errFile):
 		return errFile.Error()
 	case errors.Is(err, errDestination):

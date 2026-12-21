@@ -36,6 +36,13 @@ var mysqlConnector = mysql.NewConnector
 
 func sqliteConnector(dsn string) (driver.Connector, error) { return sqlite.NewConnector(dsn) }
 
+// cantOpen reports a SQLite failure with the result code SQLITE_CANTOPEN,
+// extended codes included.
+func cantOpen(err error) bool {
+	var e *sqlite.Error
+	return errors.As(err, &e) && e.Code()&0xff == sqlite3.SQLITE_CANTOPEN
+}
+
 // driverCell returns the cell of a value that pgx returns in a wider type
 // than its column holds, and false for any other value: pgx returns a real
 // (FLOAT4) as float64. SQLite's REAL holds 64 bits whatever type a column

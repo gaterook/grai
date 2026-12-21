@@ -380,7 +380,7 @@ func TestNativeDriversRunBehindTheGuard(t *testing.T) {
 		if err := os.WriteFile(q.cfg.Connection.File, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		db, err := q.sqlite(t.TempDir())
+		db, err := q.sqlite(testFiles(t, t.TempDir()))
 		if err != nil {
 			t.Fatal(err)
 		}

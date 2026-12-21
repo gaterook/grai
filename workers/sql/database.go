@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net"
 	"net/netip"
 	"net/url"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/localpath"
 	shared "github.com/gaterook/grai/internal/worker"
 )
 
@@ -127,30 +129,54 @@ func markInTime(ctx context.Context, err *error) {
 	}
 }
 
-// Resolve links for every open, including aliases of the core's own database.
-func sqliteFile(file, home string) (string, error) {
-	if strings.HasPrefix(file, "~/") {
-		dir, err := os.UserHomeDir()
-		if err != nil {
-			return "", errFile
-		}
-		file = filepath.Join(dir, file[2:])
+// files says where the worker may open local files: "~" means the user's
+// home, GRAI's own home is never opened, and files in the sensitive roots are
+// refused.
+type files struct {
+	userHome, home string
+	roots          localpath.Roots
+}
+
+func newFiles(userHome, home string) files {
+	return files{userHome: userHome, home: home, roots: localpath.FromEnv(userHome, home)}
+}
+
+// refusedOr keeps a refused local path, whose message says what to choose
+// instead, and replaces any other error with fallback.
+func refusedOr(err, fallback error) error {
+	if errors.Is(err, localpath.ErrRefused) {
+		return shared.PathRefusal(err)
 	}
-	if !filepath.IsAbs(file) || len(file) > 4096 || strings.HasPrefix(file, "//") || strings.HasPrefix(file, `\\`) || strings.ContainsAny(file, "?#") || strings.IndexFunc(file, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
+	return fallback
+}
+
+// sqliteSiblings are the files SQLite writes beside a database.
+var sqliteSiblings = []string{"-journal", "-wal", "-shm"}
+
+// sqliteFile checks a SQLite file setting and returns the file's real path.
+// The path is checked before any other file-system call on it (package
+// localpath), and links are resolved for every open, so an alias of the
+// core's own database is found. A file in a sensitive root, or with a name
+// that credential stores use, is refused. Each file SQLite writes beside the
+// database must be absent or a regular file of its own: a link, folder or
+// FIFO there, or a second name of another file, would take SQLite's reads
+// and writes elsewhere.
+func sqliteFile(file string, at files) (string, error) {
+	if strings.ContainsAny(file, "?#") {
 		return "", errFile
 	}
-	if runtime.GOOS == "windows" && strings.Contains(strings.TrimPrefix(file, filepath.VolumeName(file)), ":") {
+	path, err := shared.LocalPath(file, at.userHome)
+	if err != nil {
+		return "", refusedOr(err, errFile)
+	}
+	if strings.HasPrefix(path, `\\`) || runtime.GOOS == "windows" && strings.Contains(strings.TrimPrefix(path, filepath.VolumeName(path)), ":") {
 		return "", errFile
 	}
-	path, err := filepath.EvalSymlinks(file)
-	if err != nil || strings.HasPrefix(path, `\\`) {
-		return "", errFile
-	}
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() {
 		return "", errFile
 	}
-	private, err := os.Stat(home)
+	private, err := os.Stat(at.home)
 	if err != nil || !private.IsDir() {
 		return "", errFile
 	}
@@ -164,8 +190,21 @@ func sqliteFile(file, home string) (string, error) {
 		}
 	}
 	for _, base := range []string{"grai.db", "gateway.db"} {
-		db, err := os.Stat(filepath.Join(home, base))
+		db, err := os.Stat(filepath.Join(at.home, base))
 		if err == nil && os.SameFile(db, info) {
+			return "", errFile
+		}
+	}
+	// Before the file is read: nothing of a protected file is told.
+	if err := at.roots.CheckFile(path); err != nil {
+		return "", refusedOr(err, errFile)
+	}
+	for _, suffix := range sqliteSiblings {
+		sibling, err := os.Lstat(path + suffix)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil || !sibling.Mode().IsRegular() || at.roots.CheckFile(path+suffix) != nil {
 			return "", errFile
 		}
 	}
@@ -186,11 +225,19 @@ func sqliteFile(file, home string) (string, error) {
 	return path, nil
 }
 
-func (q query) sqlite(home string) (*sql.DB, error) {
-	path, err := sqliteFile(q.cfg.Connection.File, home)
+func (q query) sqlite(at files) (*sql.DB, error) {
+	path, err := sqliteFile(q.cfg.Connection.File, at)
 	if err != nil {
 		return nil, err
 	}
+	return q.sqliteDB(path, false)
+}
+
+// sqliteDB opens the database at path, which sqliteFile returned. immutable
+// tells SQLite that nothing changes the file while it is open, so a read
+// needs no -shm file beside it; only a read-only probe asks for it (see
+// readImmutable).
+func (q query) sqliteDB(path string, immutable bool) (*sql.DB, error) {
 	path = filepath.ToSlash(path)
 	if runtime.GOOS == "windows" {
 		path = "/" + path
@@ -211,11 +258,17 @@ func (q query) sqlite(home string) (*sql.DB, error) {
 		"_pragma":     {"trusted_schema(0)", "temp_store(memory)", "busy_timeout(" + strconv.Itoa(busy) + ")"},
 	}
 	if q.tool == "sql_execute" {
+		if immutable {
+			return nil, errConfig
+		}
 		opts.Set("mode", "rw")
 		opts.Del("_query_only")
 		if fk := q.cfg.Advanced.ForeignKeys; fk == nil || *fk {
 			opts.Add("_pragma", "foreign_keys(1)")
 		}
+	}
+	if immutable {
+		opts.Set("immutable", "1")
 	}
 	u.RawQuery = opts.Encode()
 	connector, err := sqliteConnector(u.String())
@@ -297,7 +350,7 @@ func (q query) target(ctx context.Context, grant gpp.EgressGrant) (string, int, 
 
 func (w *worker) open(ctx context.Context, p gpp.ExecuteParams, q query) (*sql.DB, error) {
 	if q.kind == "sqlite" {
-		return q.sqlite(w.home)
+		return q.sqlite(w.files)
 	}
 	if !q.granted(p.Egress) {
 		return nil, errDestination
