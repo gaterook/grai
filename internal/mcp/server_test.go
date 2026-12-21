@@ -542,6 +542,9 @@ func TestMCPInlineApprovalCardPrimaryInstructionsAndActivityDetail(t *testing.T)
 		},
 	})
 	instr, _ := initRes["instructions"].(string)
+	if !strings.Contains(instr, "Private backend text and its digest appear only on the signed-in page") {
+		t.Errorf("instructions omit the private preview boundary")
+	}
 	if !strings.Contains(instr, "ONLY THE PERSON APPROVES, IN GRAI") || !strings.Contains(instr, "open_in_grai") || !strings.Contains(instr, "NEVER shell out to 'grai mcp'") {
 		t.Fatalf("expected person-approves-in-GRAI & no-shell-out instructions, got %q", instr)
 	}

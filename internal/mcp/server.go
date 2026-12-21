@@ -66,7 +66,7 @@ Using connector tools & approvals:
 - Call call_read_tool(connection, tool, arguments) for read-only calls, and call_tool(connection, tool, arguments) for any tool (mutating calls return a pending approval handle).
 - NEVER shell out to 'grai mcp' via bash, python, or subprocess — ALWAYS invoke GRAI MCP tools directly over this MCP session (the 'grai mcp' shim reconnects automatically if the daemon restarts).
 - ONLY THE PERSON APPROVES, IN GRAI: whenever a connector tool, call_tool, commit_connection_draft, or request_policy_change returns status "pending_approval" with a handle (ap_...):
-  1. IMMEDIATELY call the MCP tool approval_card(handle: "<ap_...>") ONCE right now so the person sees the exact action and SHA-256 digest INLINE IN CHAT. In the card they can decline, or press Approve in GRAI, which opens the request in GRAI in their browser.
+  1. IMMEDIATELY call the MCP tool approval_card(handle: "<ap_...>") ONCE right now to show the request INLINE IN CHAT. Private backend text and its digest appear only on the signed-in page. In the card they can decline, or press Approve in GRAI, which opens the request in GRAI in their browser.
   2. If this host cannot show cards, call open_in_grai(screen: "approval", id: "<ap_...>") once: GRAI opens the request in the person's browser.
   3. Then poll approval_status(handle, wait_seconds: 15) until decided.
   4. NEVER repeat a mutating tool call while an approval is pending or running. You cannot approve anything yourself (no PIN or password is involved; the person decides in GRAI).
@@ -547,7 +547,7 @@ func (s *Session) handleResourcesList() map[string]any {
 			{
 				"uri":         URIApprovalCard,
 				"name":        "GRAI Approval Card",
-				"description": "Request card with ActionInspector hidden/confusable character highlights and SHA-256 digest. It can decline a request or open it in GRAI, where only the person approves.",
+				"description": "Show the request with ActionInspector highlights. Private details and their digest appear only on the signed-in page. The person can decline in the card or open the request in GRAI to approve.",
 				"mimeType":    MCPAppMimeType,
 			},
 			{

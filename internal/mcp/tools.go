@@ -201,7 +201,7 @@ func coreTools() []mcpToolDef {
 		},
 		{
 			Name:        "approval_card",
-			Description: "Show the request card INLINE IN CHAT for a pending tool approval or change request: the exact SQL/action preview, ActionInspector highlights and SHA-256 digest. The person can decline in the card or press Approve in GRAI, which opens the request in GRAI in their browser; only the person approves, in GRAI. ALWAYS call this ONCE immediately when call_tool, commit_connection_draft, or request_policy_change returns status pending_approval.",
+			Description: "Show the request card INLINE IN CHAT for a pending tool approval or change request. The preview includes ActionInspector highlights. Private backend text and its digest appear only on the signed-in page. The person can decline in the card or press Approve in GRAI, which opens the request in GRAI in their browser; only the person approves, in GRAI. ALWAYS call this ONCE immediately when call_tool, commit_connection_draft, or request_policy_change returns status pending_approval.",
 			InputSchema: objSchema(map[string]any{"handle": strProp("Approval ID (ap_..., preferred) or handle (ah_...)")}, "handle"),
 			Annotations: roAnn(),
 			Meta:        widgetMeta(URIApprovalCard),
