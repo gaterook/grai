@@ -3967,3 +3967,39 @@ test('the widget only revokes its own grant and opens the console for other gran
   assert.equal(h.calls().at(-1), revoke);
   assert.match(h.el('console-notice').textContent, /Access revoked/);
 });
+
+test('a changed request replaces its preview and can only be declined', async t => {
+  const h = createWindow(approvalHtml);
+  const app = mountApprovalCard(h.win);
+  t.after(() => app.destroy());
+  await h.initialize();
+  h.notify('ui/notifications/tool-result', sampleApproval());
+  const changed = { kind: 'grai.approval-card', version: 1, tampered: true,
+    handle: 'ap_0123456789ab', status: 'pending', canDecline: true };
+  h.notify('ui/notifications/tool-result', { structuredContent: changed });
+  h.notify('ui/notifications/tool-result', sampleApproval());
+  assert.equal(h.el('request-text').textContent, '');
+  assert.match(h.el('action-banner-summary').textContent, /changed outside GRAI/);
+  assert.equal(h.el('digest-row').hidden, true);
+  assert.equal(h.el('approve-button').hidden, true);
+  assert.equal(h.el('approve-button').disabled, true);
+  h.el('approve-button').disabled = false;
+  h.el('approve-button').click();
+  assert.equal(h.calls().length, 0);
+  assert.equal(h.el('decline-button').disabled, false);
+  h.el('decline-button').click();
+  assert.deepEqual(h.calls()[0].params.arguments, { handle: changed.handle, action: 'decline' });
+  await h.reply(h.calls()[0], { structuredContent: { ...changed, status: 'rejected', canDecline: false } });
+  assert.equal(h.el('decline-button').hidden, true);
+});
+
+test('the console offers only Decline for a changed request', async t => {
+  const h = createWindow(consoleHtml, { mode: 'loopback', bootstrap: { mode: 'loopback',
+    initialData: { approvals: [{ handle: 'ap_0123456789ab', status: 'pending', tampered: true, canDecline: true }] } } });
+  const app = mountConsole(h.win);
+  t.after(() => app.destroy());
+  await settle();
+  const list = h.el('approvals-list');
+  assert.match(list.textContent, /changed outside GRAI/);
+  assert.deepEqual([...list.querySelectorAll('button')].map(b => b.textContent), ['Decline']);
+});

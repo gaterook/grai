@@ -411,7 +411,11 @@ export function mountConsole(win, options = {}) {
     clearNode(listEl);
     empty.hidden = approvals.length > 0;
 
-    for (const item of approvals) {
+    for (const entry of approvals) {
+      const item = entry.tampered === true ? {
+        handle: entry.handle, status: entry.status, canDecline: entry.canDecline === true,
+        tampered: true, actionText: "This request changed outside GRAI. GRAI won't run it.",
+      } : entry;
       const card = doc.createElement('article');
       card.className = 'gw-card';
       card.setAttribute('data-approval-handle', item.handle || '');
@@ -431,7 +435,7 @@ export function mountConsole(win, options = {}) {
       if (itemLogo) titleRow.appendChild(itemLogo);
       const title = doc.createElement('h3');
       title.className = 'gw-card__title';
-      title.textContent = `${item.tool || 'Action'} · ${item.connection || ''}`;
+      title.textContent = item.tampered ? 'Request blocked' : `${item.tool || 'Action'} · ${item.connection || ''}`;
       titleRow.appendChild(title);
       const desc = doc.createElement('p');
       desc.className = 'gw-card__description gw-mono';
@@ -452,7 +456,7 @@ export function mountConsole(win, options = {}) {
             : 'neutral';
       statusBadge.className = `gw-badge gw-badge--${tone}`;
       statusBadge.textContent = item.status || 'pending';
-      badges.appendChild(envBadge);
+      if (!item.tampered) badges.appendChild(envBadge);
       badges.appendChild(statusBadge);
       header.appendChild(heading);
       header.appendChild(badges);
@@ -538,8 +542,8 @@ export function mountConsole(win, options = {}) {
           approveBtn.addEventListener('click', () => void decideApproval(item, 'approve', commentInput.value.trim()));
         }
 
-        footer.appendChild(declineBtn);
-        footer.appendChild(approveBtn);
+        if (item.canDecline !== false) footer.appendChild(declineBtn);
+        if (!item.tampered) footer.appendChild(approveBtn);
         card.appendChild(body);
         card.appendChild(footer);
       } else {

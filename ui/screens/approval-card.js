@@ -142,10 +142,23 @@ export function readApprovalCard(result) {
       || !VALID_KINDS.has(value.kind)
       || value.version !== 1
       || !HANDLE_RE.test(value.handle ?? '')
-      || !isNonEmptyString(value.tool, 512)
+      || !Object.hasOwn(STATES, value.status)) {
+    throw new Error('This approval card is unavailable. Refresh or open GRAI.');
+  }
+  // An unverified request contains no trusted action, target, result or deadline.
+  // Keep the handle so the person can clear it from the queue.
+  if (value.tampered === true) {
+    return {
+      kind: value.kind, version: 1, tampered: true, handle: value.handle, status: value.status,
+      canApprove: false, canDecline: value.status === 'pending' && value.canDecline === true,
+      whatToConfirm: "This request changed outside GRAI. GRAI won't run it.",
+      tool: 'Changed request', connection: '', environment: '', changes: [],
+      request: { language: 'text', text: '' },
+    };
+  }
+  if (!isNonEmptyString(value.tool, 512)
       || !isNonEmptyString(value.connection, 512)
       || !VALID_ENVS.has(value.environment)
-      || !Object.hasOwn(STATES, value.status)
       || !isNonEmptyString(value.expiresAt, 64) || !Number.isFinite(Date.parse(value.expiresAt))
       || !isNonEmptyString(value.serverTime, 64) || !Number.isFinite(Date.parse(value.serverTime))
       || !isRecord(value.request)
@@ -403,7 +416,7 @@ export function mountApprovalCard(win, options = {}) {
   const remainingMs = () => (card
     ? Date.parse(card.expiresAt) - Date.parse(card.serverTime) - (win.performance.now() - receivedAt)
     : 0);
-  const expiredLocally = () => card?.status === 'pending' && remainingMs() <= 0;
+  const expiredLocally = () => !card?.tampered && card?.status === 'pending' && remainingMs() <= 0;
 
   const pendingQueueItems = () => queueOrder
     .map(h => queueByHandle.get(h))
@@ -480,7 +493,7 @@ export function mountApprovalCard(win, options = {}) {
       btn.appendChild(icon);
       if (pillLogo) btn.appendChild(pillLogo);
       btn.appendChild(labelSpan);
-      btn.appendChild(envSpan);
+      if (!item.tampered) btn.appendChild(envSpan);
       btn.addEventListener('click', () => void selectQueueItem(item.handle));
       pillsEl.appendChild(btn);
     }
@@ -642,7 +655,7 @@ export function mountApprovalCard(win, options = {}) {
     // A card inside an AI host shares the model's MCP connection, so it cannot approve:
     // it opens the request in GRAI, where only the person approves, on the whole action.
     const approveInGrai = transport.mode !== 'loopback';
-    approveBtn.disabled = !canAct || !pendingLive || (!approveInGrai && !card?.canApprove);
+    approveBtn.disabled = !canAct || !pendingLive || card.tampered || (!approveInGrai && !card?.canApprove);
     if (operation?.button === 'approve-button') {
       approveBtn.textContent = approveInGrai ? 'Opening GRAI…' : 'Approving…';
     } else {
@@ -651,13 +664,13 @@ export function mountApprovalCard(win, options = {}) {
     declineBtn.textContent = operation?.button === 'decline-button' ? 'Declining…' : 'Decline';
     const hideDecision = !card || card.status !== 'pending';
     declineBtn.hidden = hideDecision;
-    approveBtn.hidden = hideDecision;
+    approveBtn.hidden = hideDecision || card.tampered === true;
     byId('comment-field').hidden = hideDecision;
     commentInput.disabled = !canAct || hideDecision;
 
     const ctaHint = byId('action-cta-hint');
     if (ctaHint) {
-      ctaHint.hidden = hideDecision;
+      ctaHint.hidden = hideDecision || card.tampered === true;
       if (!hideDecision && card) {
         ctaHint.textContent = ctaHintForCard(card, approveInGrai);
       }
@@ -684,7 +697,7 @@ export function mountApprovalCard(win, options = {}) {
 
   const updateClock = () => {
     if (!card) return;
-    const isPending = card.status === 'pending';
+    const isPending = !card.tampered && card.status === 'pending';
     byId('expiry-row').hidden = !isPending;
     const countdownPill = byId('action-banner-countdown');
     const ms = remainingMs();
@@ -823,6 +836,7 @@ export function mountApprovalCard(win, options = {}) {
       throw new Error('GRAI returned a different request. Refresh to verify.');
     }
     if (card?.handle === next.handle) {
+      if (card.tampered && !next.tampered) return;
       if (Date.parse(next.serverTime) < Date.parse(card.serverTime)) return;
       if (!isLive(card.status) && isLive(next.status)) return;
       if (card.status === 'running' && next.status === 'pending') return;
@@ -851,7 +865,11 @@ export function mountApprovalCard(win, options = {}) {
     if (emptyEl) emptyEl.hidden = true;
 
     const isChangeRequest = card.requestKind === 'change_request';
-    const [label, description, tone] = STATES[card.status];
+    const [label, description, tone] = card.tampered
+      ? ['Unverified', card.canDecline ? 'Decline this request to remove it from the queue.' : 'This request is blocked.', 'danger']
+      : STATES[card.status];
+    byId('exact-action').hidden = Boolean(card.tampered);
+    byId('request-details').hidden = Boolean(card.tampered);
 
     const cardLogoSrc = pickIconSrc(
       transport.mode,
@@ -861,7 +879,7 @@ export function mountApprovalCard(win, options = {}) {
     setLogoSlot('card-connector-logo', cardLogoSrc, 'grai-logo-badge--md');
     setLogoSlot('action-banner-logo', cardLogoSrc, '');
 
-    byId('card-title').textContent = isChangeRequest ? 'Approve change request' : 'Approve tool action';
+    byId('card-title').textContent = card.tampered ? 'Changed request' : isChangeRequest ? 'Approve change request' : 'Approve tool action';
     const kindBadge = byId('request-kind-badge');
     kindBadge.hidden = !isChangeRequest;
     if (isChangeRequest) {
@@ -877,7 +895,10 @@ export function mountApprovalCard(win, options = {}) {
     const bannerSummary = byId('action-banner-summary');
     const bannerEnv = byId('action-banner-env');
     if (banner && bannerTitle && bannerSummary && bannerEnv) {
-      const meta = bannerMetaForCard(card);
+      const meta = card.tampered
+        ? { toneClass: 'grai-action-banner--danger', title: 'Request blocked' }
+        : bannerMetaForCard(card);
+      bannerEnv.hidden = Boolean(card.tampered);
       banner.className = `grai-action-banner${meta.toneClass ? ` ${meta.toneClass}` : ''}`;
       bannerTitle.textContent = meta.title;
       renderInspectedText(doc, bannerSummary, defaultWhatToConfirm(card));
@@ -950,7 +971,8 @@ export function mountApprovalCard(win, options = {}) {
 
     byId('request-content').hidden = false;
     showError(transport.hasServerTools() ? '' : 'This host cannot run card actions. Open the GRAI loopback page to decide.');
-    if (card.status !== 'pending') showNotice('');
+    if (card.tampered) commentInput.placeholder = 'Optional reason for declining.';
+    if (card.tampered || card.status !== 'pending') showNotice('');
     clearTimers();
     if (isLive(card.status) && !doc.hidden) clockTimer = win.setInterval(updateClock, 1000);
     updateClock();
@@ -962,7 +984,7 @@ export function mountApprovalCard(win, options = {}) {
     if (!transport.hasServerTools() || operation || destroyed) return;
     const targetHandle = card?.handle || (action === 'status' ? invocationHandle : undefined);
     if (!targetHandle) return;
-    if (action === 'approve' && (!card || card.status !== 'pending' || expiredLocally()
+    if (action === 'approve' && (!card || card.tampered || card.status !== 'pending' || expiredLocally()
         || (transport.mode === 'loopback' && !card.canApprove))) return;
     if (action === 'decline' && (!card || !card.canDecline || card.status !== 'pending' || expiredLocally())) return;
 
