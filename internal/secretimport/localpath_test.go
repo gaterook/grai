@@ -52,12 +52,15 @@ func TestReadSecretFileLinkRefusalNamesTheFile(t *testing.T) {
 	if !errors.Is(err, ErrSymlink) || !errors.Is(err, localpath.ErrLink) {
 		t.Fatalf("err = %v, want a refused symlink", err)
 	}
-	message, target := err.Error(), want
+	named := strings.Contains(err.Error(), want)
 	if runtime.GOOS == "windows" {
-		// Windows may report the same directory as Windows or WINDOWS.
-		message, target = strings.ToLower(message), strings.ToLower(target)
+		// The link may retain a short TEMP directory (RUNNER~1), while
+		// EvalSymlinks expands it. Require the actual target in either form.
+		message := strings.ToLower(err.Error())
+		named = strings.Contains(message, strings.ToLower(want)) ||
+			strings.Contains(message, strings.ToLower(filepath.Join(realDir, "s.txt")))
 	}
-	if !strings.Contains(message, target) {
+	if !named {
 		t.Fatalf("err = %v, want ErrSymlink naming %s", err, want)
 	}
 	if got, err := ReadSecretFile(want, filepath.Join(dir, ".grai")); err != nil || string(got) != "secret" {

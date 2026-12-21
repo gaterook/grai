@@ -86,8 +86,14 @@ func TestResolveRealJunction(t *testing.T) {
 	}
 	for _, rule := range []LinkRule{FollowLocalLinks, RefuseLinks} {
 		got, err := Resolve(filepath.Join(junction, "x.db"), rule)
-		if err != nil || !strings.EqualFold(got, want) {
-			t.Errorf("rule %d: Resolve through a junction = %q, %v; want %q", rule, got, err, want)
+		if err != nil {
+			t.Fatalf("rule %d: Resolve through a junction: %v", rule, err)
+		}
+		// EvalSymlinks expands 8.3 names in TEMP. Expand those in the
+		// result too, without following a junction that Resolve missed.
+		long, err := longPathName(got)
+		if err != nil || !strings.EqualFold(long, want) {
+			t.Errorf("rule %d: Resolve through a junction = %q (long %q, %v); want %q", rule, got, long, err, want)
 		}
 	}
 	link := filepath.Join(base, "symlink")
