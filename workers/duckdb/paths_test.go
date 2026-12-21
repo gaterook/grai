@@ -379,7 +379,7 @@ func TestDuckDBDataFolderChokePoint(t *testing.T) {
 	cases := []openCase{
 		{"a folder", app, []string{data}, nil, app},
 		{"a folder in the user's home", app, []string{"~/data"}, nil, app},
-		{"the root", app, []string{"/"}, fileDenied, ""},
+		{"the root", app, []string{filepath.VolumeName(base) + string(filepath.Separator)}, fileDenied, ""},
 		{"a relative path", app, []string{"data"}, localpath.ErrPathForm, ""},
 		{"another user's home", app, []string{"~nobody/data"}, localpath.ErrPathForm, ""},
 		{"a network path", app, []string{"//server/share"}, localpath.ErrRefused, ""},
