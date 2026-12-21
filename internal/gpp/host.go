@@ -96,8 +96,11 @@ func (s HostSpec) Generation() string {
 
 // HostManagerConfig configures JVM runtime discovery and host process spawning.
 type HostManagerConfig struct {
-	GraiHome       string        // e.g. ~/.grai
-	JavaPath       string        // optional explicit path to java executable
+	GraiHome string // e.g. ~/.grai
+	JavaPath string // optional explicit path for Java discovery
+	// JavaResolver selects a compatible Java executable before each JVM
+	// launch. When nil, LocateJavaFor uses JavaPath and GraiHome.
+	JavaResolver   func(ctx context.Context, module string) (string, int, error)
 	PluginHostJar  string        // path to plugin-host.jar
 	CoreVersion    string        // reported in host/hello (e.g. "0.1.0")
 	LogLevel       string        // default "info"
@@ -493,6 +496,43 @@ func LocateJava(explicitPath, graiHome string) (string, int, error) {
 	return LocateJavaFor("", explicitPath, graiHome)
 }
 
+func javaHomeBinaries(dir string) []string {
+	bin := "java"
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	return []string{filepath.Join(dir, "bin", bin), filepath.Join(dir, "Contents", "Home", "bin", bin)}
+}
+
+// LocatePrivateJava probes only the supplied JRE so an installed Java cannot
+// mask a failed package installation.
+func LocatePrivateJava(dir string, needX64 bool) (string, int, error) {
+	if dir == "" {
+		return "", 0, errors.New("gpp: private Java directory is empty")
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", 0, err
+	}
+	if fi, err := os.Lstat(abs); err != nil || !fi.IsDir() {
+		return "", 0, fmt.Errorf("gpp: missing or invalid private Java directory %s", abs)
+	}
+	root, err := os.OpenRoot(abs)
+	if err != nil {
+		return "", 0, fmt.Errorf("gpp: open private Java directory: %w", err)
+	}
+	defer root.Close()
+	// Stat inside the root so neither the launcher nor a parent directory
+	// can be a link to an unrelated Java installation.
+	var candidates []string
+	for _, rel := range javaHomeBinaries(".") {
+		if fi, err := root.Stat(rel); err == nil && fi.Mode().IsRegular() {
+			candidates = append(candidates, filepath.Join(abs, rel))
+		}
+	}
+	return locateJavaCandidates(candidates, needX64)
+}
+
 // LocateJavaFor checks the JVM architecture when a JDBC driver needs it.
 // Windows on Arm can run the x64 JVM supplied for DuckDB alongside an
 // existing Arm JVM used by the other modules.
@@ -501,19 +541,10 @@ func LocateJavaFor(module, explicitPath, graiHome string) (string, int, error) {
 	userHome, _ := os.UserHomeDir()
 	var candidates []string
 
-	javaBin := "java"
-	if runtime.GOOS == "windows" {
-		javaBin = "java.exe"
-	}
-
 	addHome := func(dir string) {
-		if dir == "" {
-			return
+		if dir != "" {
+			candidates = append(candidates, javaHomeBinaries(dir)...)
 		}
-		candidates = append(candidates,
-			filepath.Join(dir, "bin", javaBin),
-			filepath.Join(dir, "Contents", "Home", "bin", javaBin),
-		)
 	}
 
 	if explicitPath != "" {
@@ -556,6 +587,10 @@ func LocateJavaFor(module, explicitPath, graiHome string) (string, int, error) {
 		candidates = append(candidates, p)
 	}
 
+	return locateJavaCandidates(candidates, needX64)
+}
+
+func locateJavaCandidates(candidates []string, needX64 bool) (string, int, error) {
 	seen := make(map[string]struct{})
 	var lastErr error
 	for _, cand := range candidates {
@@ -608,12 +643,16 @@ func probeJavaMajor(javaExe string, needX64 bool) (int, error) {
 	if needX64 {
 		args = []string{"-XshowSettings:properties", "-version"}
 	}
-	out, err := exec.CommandContext(ctx, javaExe, args...).CombinedOutput()
+	// A version probe runs the JVM too. Never inherit options such as
+	// JAVA_TOOL_OPTIONS or JDK_JAVA_OPTIONS that could load an agent.
+	cmd := exec.CommandContext(ctx, javaExe, args...)
+	cmd.Env = minimalHostEnv(os.TempDir(), "")
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return 0, err
 	}
 	if needX64 && !x64JavaArch.Match(out) {
-		return 0, fmt.Errorf("DuckDB requires a Windows x64 JVM, cannot use %s", javaExe)
+		return 0, fmt.Errorf("a Windows x64 JVM is required, cannot use %s", javaExe)
 	}
 	m := javaVersionRe.FindSubmatch(out)
 	if m == nil {
@@ -871,11 +910,13 @@ type HostManager struct {
 	disposableSlots chan struct{}
 	modelSlots      chan struct{}
 
-	mu       sync.Mutex
-	hosts    map[string]*HostProcess
-	starting map[string]chan struct{}
-	stopCh   chan struct{}
-	stopped  bool
+	mu            sync.Mutex
+	hosts         map[string]*HostProcess
+	starting      map[string]chan struct{}
+	stopCh        chan struct{}
+	stopped       bool
+	lastJavaExe   string
+	lastJavaMajor int
 	// disposables are the disposable hosts not released yet, and
 	// disposableUsed when a disposable host of each module last ran.
 	disposables    map[*HostProcess]struct{}
@@ -921,6 +962,14 @@ func NewHostManager(cfg HostManagerConfig, registry *SecretCallbackRegistry) *Ho
 		go m.reapLoop()
 	}
 	return m
+}
+
+// LastJava reports the JVM used by the last successfully loaded Java
+// host. It returns an empty path and zero before the first such launch.
+func (m *HostManager) LastJava() (string, int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastJavaExe, m.lastJavaMajor
 }
 
 // Registry returns the SecretCallbackRegistry shared by all managed hosts.
@@ -1293,10 +1342,18 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec, disposable b
 	}
 
 	executable := spec.JarPath
+	var javaMajor int
 	if !spec.Native {
-		executable, _, err = LocateJavaFor(spec.ID, m.cfg.JavaPath, m.cfg.GraiHome)
+		if m.cfg.JavaResolver != nil {
+			executable, javaMajor, err = m.cfg.JavaResolver(ctx, spec.ID)
+		} else {
+			executable, javaMajor, err = LocateJavaFor(spec.ID, m.cfg.JavaPath, m.cfg.GraiHome)
+		}
 		if err != nil {
 			return nil, err
+		}
+		if !filepath.IsAbs(executable) || javaMajor < MinJavaMajor {
+			return nil, errors.New("gpp: expected an absolute path to a compatible Java executable")
 		}
 	}
 
@@ -1547,6 +1604,11 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec, disposable b
 		return nil, err
 	}
 	hp.Loaded = loaded
+	if !spec.Native {
+		m.mu.Lock()
+		m.lastJavaExe, m.lastJavaMajor = executable, javaMajor
+		m.mu.Unlock()
+	}
 	return hp, nil
 }
 

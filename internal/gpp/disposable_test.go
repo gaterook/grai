@@ -34,6 +34,10 @@ var fakeWorker struct {
 }
 
 func TestMain(m *testing.M) {
+	if strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == "java" {
+		serveFakeJava()
+		syscall.Exit(0)
+	}
 	if strings.HasPrefix(filepath.Base(os.Args[0]), fakeWorkerName) {
 		if len(os.Args) > 1 && os.Args[1] == "sleep" {
 			time.Sleep(6 * time.Second)
@@ -624,6 +628,9 @@ func TestJVMHostHeapFollowsMemoryCap(t *testing.T) {
 	} {
 		spec := HostSpec{ID: "jvm-fake", JarPath: moduleJar, MaxHeapMB: tc.heap, MemoryCapMB: tc.cap}
 		h, release := startDisposable(t, m, spec, false)
+		if path, major := m.LastJava(); path != bin || major != 25 {
+			t.Fatalf("LastJava = %q, %d after JavaPath launch", path, major)
+		}
 		d := fakeOK(t, h)
 		args := strings.Join(d.Args, " ")
 		if !strings.Contains(args, fmt.Sprintf(" -Xmx%dm ", tc.want)) || !strings.Contains(args, " -XX:+DisplayVMOutputToStderr ") || d.Cap != "" {
