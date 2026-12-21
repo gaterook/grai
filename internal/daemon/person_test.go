@@ -67,3 +67,40 @@ func TestCLIOpenNeverEchoesLauncherErrors(t *testing.T) {
 		t.Fatalf("browser error leaked a sign-in link: %v", err)
 	}
 }
+
+func TestCLIDraftsCannotSetPersonFieldsOrCommitDirectly(t *testing.T) {
+	home := testHome(t)
+	opened := make(chan string, 4)
+	d := launchTestDaemon(t, home, RunConfig{BrowserOpener: func(u string) error { opened <- u; return nil }}).daemon(t)
+	ctx := t.Context()
+	call := func(method string, p any, out any) error { return CallCLIIfRunning(ctx, home, method, p, out) }
+	pinned := map[string]any{"hostKeys": map[string]any{"knownHosts": "h.example.com ssh-ed25519 AAAA"}}
+	err := call("connections/draft", map[string]any{"name": "x", "type": "ssh", "config": pinned, "byPerson": true}, nil)
+	if !errors.Is(err, ops.ErrNeedsPerson) {
+		t.Fatalf("CLI forged a person-only setting: %v", err)
+	}
+	var draft ops.DraftSummary
+	if err := call("connections/draft", map[string]string{"name": "pending", "type": "ssh"}, &draft); err != nil {
+		t.Fatal(err)
+	}
+	err = call("drafts/patch", map[string]any{"draftId": draft.ID, "configPatch": pinned, "byPerson": true}, nil)
+	if !errors.Is(err, ops.ErrNeedsPerson) {
+		t.Fatalf("CLI patched a person-only setting: %v", err)
+	}
+	var result struct {
+		ChangeRequestHandle string
+		Opened              bool
+		Approval            any
+	}
+	err = call("drafts/commit", map[string]any{"draftId": draft.ID, "directHuman": true, "actor": "loopback-user", "clientName": "codex"}, &result)
+	if err != nil || result.ChangeRequestHandle == "" || !result.Opened || result.Approval != nil || len(opened) != 1 {
+		t.Fatalf("CLI draft result: %+v %v", result, err)
+	}
+	a, err := d.engine.GetApproval(ctx, result.ChangeRequestHandle)
+	if err != nil || a.Status != store.ApprovalStatusPending || a.ClientLabel != "cli" {
+		t.Fatalf("request status=%q label=%q error=%v", a.Status, a.ClientLabel, err)
+	}
+	if rows, err := d.engine.ListConnections(ctx); err != nil || len(rows) != 0 {
+		t.Fatalf("draft committed: %v %v", rows, err)
+	}
+}

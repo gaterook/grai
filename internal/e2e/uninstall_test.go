@@ -62,7 +62,17 @@ func TestUninstallAndReinstall(t *testing.T) {
 	}
 	source := filepath.Join(user, ".env")
 	write(source, []byte("TEST_URL=postgres://test:fake-password@localhost/test\n"))
-	run("secret", "import", "--draft", draft.ID, "--from-file", source, "--dotenv", "TEST_URL", "--parse-dsn", "--apply")
+	raw = run("secret", "import", "--draft", draft.ID, "--from-file", source, "--dotenv", "TEST_URL", "--parse-dsn", "--apply", "--format", "json")
+	var pending struct {
+		Commit struct {
+			Status, ChangeRequestHandle string
+			Opened                      bool
+		}
+	}
+	if json.Unmarshal([]byte(raw), &pending) != nil || pending.Commit.Status != "pending" || !pending.Commit.Opened || pending.Commit.ChangeRequestHandle == "" || strings.Contains(raw, "fake-password") {
+		t.Fatal("secret import did not request approval safely")
+	}
+	approveInPage(t, exe, home, pending.Commit.ChangeRequestHandle)
 
 	// Leave both host pipes open. Uninstall must stop the bridges itself,
 	// without letting either of them relaunch the daemon.

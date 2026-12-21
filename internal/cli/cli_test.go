@@ -120,12 +120,12 @@ func TestCLIVersionScanClientsAndDaemonLifecycle(t *testing.T) {
 	}
 
 	code, out, stderr = run("", "secret", "import", "--draft", draft.ID, "--from-file", envPath, "--dotenv", "DATABASE_URL", "--parse-dsn", "--apply")
-	if code != 0 || strings.Contains(out, secretPW) {
+	if code != 0 || strings.Contains(out+stderr, secretPW) || !strings.Contains(out, "needs your approval") || !strings.Contains(out, "opened request") {
 		t.Fatalf("secret import failed or leaked: code=%d out=%q err=%q", code, out, stderr)
 	}
 
 	code, out, stderr = run("", "connections", "list", "--json")
-	if code != 0 || !strings.Contains(out, `"cli-pg"`) {
+	if code != 0 || strings.Contains(out, `"cli-pg"`) {
 		t.Fatalf("connections list failed: code=%d out=%q err=%q", code, out, stderr)
 	}
 

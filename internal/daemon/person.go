@@ -91,3 +91,21 @@ func (d *Daemon) openPage(ctx context.Context, screen string, noBrowser bool) (O
 	// A launcher error can quote its argument, which is the sign-in link.
 	return res, errors.New("GRAI could not open a browser from its background service. Restart it from this terminal with grai stop and then grai open")
 }
+
+// CLI callers may choose a draft and endpoint. The actor, client label
+// and permission to commit directly never come from their JSON.
+func (d *Daemon) requestDraft(ctx context.Context, draftID, endpoint string) (map[string]any, error) {
+	result, err := d.engine.CommitDraft(ctx, ops.CommitDraftRequest{DraftID: draftID, EndpointSlug: endpoint, ClientName: "cli"})
+	if err != nil {
+		return nil, err
+	}
+	id := result.ChangeRequestHandle
+	_, openErr := d.webSrv.OpenInBrowser(ctx, web.ScreenApproval, id, "")
+	// Return the model's card and identifiers only. The underlying
+	// approval record can hold the full preview and an action digest.
+	return map[string]any{
+		"status": result.Status, "handle": id, "changeRequestHandle": id,
+		"approvalHandle": result.ApprovalHandle, "approvalCard": result.ApprovalCard,
+		"actionRequired": true, "opened": openErr == nil,
+	}, nil
+}

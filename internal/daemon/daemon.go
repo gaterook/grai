@@ -470,8 +470,6 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, err
 		}
-		// The CLI acts for the person.
-		p.ByPerson = true
 		return d.engine.CreateDraft(ctx, p)
 
 	case "drafts/show":
@@ -489,7 +487,7 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, err
 		}
-		return d.engine.PatchDraft(ctx, p.DraftID, p.ConfigPatch, true)
+		return d.engine.PatchDraft(ctx, p.DraftID, p.ConfigPatch, false)
 
 	case "drafts/test":
 		var p struct {
@@ -500,11 +498,14 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 		return d.engine.TestDraftWithOptions(ctx, p.DraftID, ops.DraftTestOptions{ByPerson: true, ForceTrust: p.Trust})
 
 	case "drafts/commit":
-		var p ops.CommitDraftRequest
+		var p struct {
+			DraftID      string `json:"draftId"`
+			EndpointSlug string `json:"endpointSlug"`
+		}
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, err
 		}
-		return d.engine.CommitDraft(ctx, p)
+		return d.requestDraft(ctx, p.DraftID, p.EndpointSlug)
 
 	case "connections/test":
 		var p struct {
@@ -581,15 +582,11 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 		}
 		out := map[string]any{"import": impRes}
 		if p.Apply {
-			commitRes, err := d.engine.CommitDraft(ctx, ops.CommitDraftRequest{
-				DraftID:      p.DraftID,
-				EndpointSlug: p.EndpointSlug,
-				DirectHuman:  true,
-				Actor:        "cli-user",
-			})
+			commitRes, err := d.requestDraft(ctx, p.DraftID, p.EndpointSlug)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("secrets imported into draft %s, but GRAI could not request approval: %w", p.DraftID, err)
 			}
+			commitRes["status"] = "pending"
 			out["commit"] = commitRes
 		}
 		return out, nil

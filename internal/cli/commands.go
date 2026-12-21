@@ -532,6 +532,15 @@ func (a *App) cmdConnections(ctx context.Context, args []string) error {
 	}
 }
 
+func (a *App) printReview(result map[string]any) {
+	handle, _ := result["changeRequestHandle"].(string)
+	if result["opened"] == true {
+		fmt.Fprintf(a.Stdout, "GRAI opened request %s in your browser.\n", handle)
+	} else {
+		fmt.Fprintf(a.Stdout, "Run grai open approvals to review request %s.\n", handle)
+	}
+}
+
 // ── secret import / set ─────────────────────────────────────────────────────────────────────────
 
 func (a *App) cmdSecret(ctx context.Context, args []string) error {
@@ -557,7 +566,7 @@ func (a *App) cmdSecret(ctx context.Context, args []string) error {
 		fromEnv := fs.String("from-env", "", "Import from environment variable name")
 		fromRef := fs.String("from-ref", "", "Import from external store URI (vault://, aws-sm://, gcp-sm://, azure-kv://)")
 		parseDSN := fs.Bool("parse-dsn", false, "Parse DSN URL (DATABASE_URL/REDIS_URL/MONGODB_URI), merging non-secret config and storing password")
-		apply := fs.Bool("apply", false, "Commit the draft immediately after importing (human CLI confirmation)")
+		apply := fs.Bool("apply", false, "Request approval to save the draft after importing")
 		endpoint := fs.String("endpoint", "default", "Endpoint slug when --apply is used")
 		format := fs.String("format", "text", "Output format: text|json")
 		if err := parseFlags(fs, rest); err != nil {
@@ -607,9 +616,11 @@ func (a *App) cmdSecret(ctx context.Context, args []string) error {
 		if strings.EqualFold(*format, "json") {
 			return a.writeJSON(resp)
 		}
-		fmt.Fprintf(a.Stdout, "Secret imported into draft %s (encrypted in vault; zero plaintext emitted).\n", *draftID)
+		fmt.Fprintf(a.Stdout, "Secret imported into draft %s and encrypted in the vault.\n", *draftID)
 		if *apply {
-			fmt.Fprintf(a.Stdout, "Draft committed to endpoint %q.\n", *endpoint)
+			commit, _ := resp["commit"].(map[string]any)
+			fmt.Fprintf(a.Stdout, "Saving the connection needs your approval. ")
+			a.printReview(commit)
 		}
 		return nil
 
