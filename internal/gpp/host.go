@@ -1290,6 +1290,9 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec, disposable b
 
 	if spec.Native && spec.MemoryCapMB > 0 {
 		cmd.Env = append(cmd.Env, EnvWorkerMemoryCap+"="+strconv.Itoa(spec.MemoryCapMB))
+		if disposable {
+			cmd.Env = append(cmd.Env, EnvWorkerHardMemoryLimit+"="+strconv.Itoa(hardMemoryLimitMB(spec.MemoryCapMB)))
+		}
 	}
 
 	// The core owns the read ends of standard output and error, so that
@@ -1486,12 +1489,22 @@ const maxStderrLine = 64 << 10
 
 const stderrCutMark = " [cut]"
 
+// hardMemoryLimitMB is how much more memory than at its start a disposable Go
+// worker may hold before the operating system refuses it more: twice its cap,
+// so that the watchdog normally stops the worker first with its own line, and
+// 512 MiB for the stacks of threads, which Linux counts as data too.
+func hardMemoryLimitMB(capMB int) int {
+	return 2*capMB + 512
+}
+
 // outOfMemoryLines start the lines with which a process says it ends for lack
-// of memory: a Go worker's memory cap, the Go runtime on Unix and on Windows,
-// and the JVM run with -XX:+ExitOnOutOfMemoryError.
+// of memory: a Go worker's memory cap, the Go runtime on Unix and on Windows
+// (also when the operating system's hard limit refuses it memory), and the
+// JVM run with -XX:+ExitOnOutOfMemoryError.
 var outOfMemoryLines = [][]byte{
 	[]byte(WorkerMemoryCapLine),
 	[]byte("fatal error: runtime: out of memory"),
+	[]byte("fatal error: runtime: cannot allocate memory"),
 	[]byte("fatal error: out of memory"),
 	[]byte("runtime: out of memory: cannot allocate"),
 	[]byte("runtime: VirtualAlloc of"),

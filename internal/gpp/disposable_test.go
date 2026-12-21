@@ -107,6 +107,7 @@ const fakeDumpEnd = "end of the goroutine dump"
 type fakeDetails struct {
 	PID       int      `json:"pid"`
 	Cap       string   `json:"cap"`
+	HardLimit string   `json:"hardLimit"`
 	ReadWrite []string `json:"readWrite"`
 	Args      []string `json:"args"`
 }
@@ -155,7 +156,7 @@ func serveFakeWorker() {
 			if l := loaded.Load(); l != nil {
 				rw = l.Sandbox.ReadWrite
 			}
-			details, _ := json.Marshal(fakeDetails{PID: os.Getpid(), Cap: os.Getenv(EnvWorkerMemoryCap), ReadWrite: rw, Args: os.Args[1:]})
+			details, _ := json.Marshal(fakeDetails{PID: os.Getpid(), Cap: os.Getenv(EnvWorkerMemoryCap), HardLimit: os.Getenv(EnvWorkerHardMemoryLimit), ReadWrite: rw, Args: os.Args[1:]})
 			return TestResult{OK: true, Details: details}, nil
 		case "secret":
 			raw, err := peer.Call(ctx, MethodSecretsGet, SecretFieldParams{CallToken: p.CallToken, Field: "password"})
@@ -425,6 +426,7 @@ func TestPumpStderrFindsOutOfMemoryLines(t *testing.T) {
 		{"fatal error: out of memory\n\n" + dump.String(), true},
 		{"runtime: out of memory: cannot allocate 1048576-byte block (3 in use)\nfatal error: out of memory\n", true},
 		{"fatal error: runtime: out of memory\r\n" + dump.String(), true},
+		{"fatal error: runtime: cannot allocate memory\n\n" + dump.String(), true},
 		{"runtime: VirtualAlloc of 1048576 bytes failed with errno=1455\n", true},
 		{"Terminating due to java.lang.OutOfMemoryError: Java heap space\n", true},
 		{"  " + WorkerMemoryCapLine + " the worker held more than 64 MiB and stopped.", true},
@@ -740,7 +742,10 @@ func TestDisposableTokenRefusedBySharedHost(t *testing.T) {
 }
 
 // TestDisposableMemoryCapReachesOnlyCappedWorkers checks the environment of
-// native workers: the cap variable is there only when the spec has a cap.
+// native workers: the cap variable is there only when the spec has a cap, and
+// the hard limit of the operating system only for a capped disposable worker,
+// at twice its cap and 512 MiB. A shared worker gets none: the C code of a
+// saved connection may need more memory than its cap.
 func TestDisposableMemoryCapReachesOnlyCappedWorkers(t *testing.T) {
 	m, spec := newFakeManager(t, HostManagerConfig{})
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -749,17 +754,17 @@ func TestDisposableMemoryCapReachesOnlyCappedWorkers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := fakeOK(t, sh).Cap; got != "" {
-		t.Fatalf("an uncapped worker got cap %q", got)
+	if got := fakeOK(t, sh); got.Cap != "" || got.HardLimit != "" {
+		t.Fatalf("an uncapped worker got cap %q and hard limit %q", got.Cap, got.HardLimit)
 	}
 	d, _ := startDisposable(t, m, spec, false)
-	if got := fakeOK(t, d).Cap; got != "" {
-		t.Fatalf("an uncapped disposable worker got cap %q", got)
+	if got := fakeOK(t, d); got.Cap != "" || got.HardLimit != "" {
+		t.Fatalf("an uncapped disposable worker got cap %q and hard limit %q", got.Cap, got.HardLimit)
 	}
 	spec.MemoryCapMB = DisposableMemoryCapMB
 	d, _ = startDisposable(t, m, spec, false)
-	if got := fakeOK(t, d).Cap; got != "512" {
-		t.Fatalf("a disposable worker got cap %q", got)
+	if got := fakeOK(t, d); got.Cap != "512" || got.HardLimit != "1536" {
+		t.Fatalf("a disposable worker got cap %q and hard limit %q", got.Cap, got.HardLimit)
 	}
 	spec.ID = "go-fake-capped"
 	spec.MemoryCapMB = SharedMemoryCapMB
@@ -767,8 +772,8 @@ func TestDisposableMemoryCapReachesOnlyCappedWorkers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := fakeOK(t, sh).Cap; got != "4096" {
-		t.Fatalf("a shared worker got cap %q", got)
+	if got := fakeOK(t, sh); got.Cap != "4096" || got.HardLimit != "" {
+		t.Fatalf("a shared worker got cap %q and hard limit %q", got.Cap, got.HardLimit)
 	}
 }
 

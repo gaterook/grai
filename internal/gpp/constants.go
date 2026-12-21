@@ -43,6 +43,16 @@ const (
 	// SharedMemoryCapMB caps a module's shared worker, which serves the
 	// saved connections. It only turns a memory storm into a restart.
 	SharedMemoryCapMB = 4096
+
+	// EnvWorkerHardMemoryLimit names the environment variable that asks a
+	// Go worker for a hard memory limit from the operating system: the
+	// worker may hold this many MiB more than it held when it started.
+	// Linux enforces it with RLIMIT_DATA and Windows with a job object;
+	// elsewhere the watchdog is the only stop. Unlike the watchdog, the
+	// limit also counts memory that C code allocates. The core asks for it
+	// only for disposable workers: the C code of a saved connection, such
+	// as DuckDB's, may need more memory than the shared worker's cap.
+	EnvWorkerHardMemoryLimit = "GRAI_WORKER_HARD_MEMORY_LIMIT_MB"
 )
 
 // ErrDisposableBusy reports that every slot for disposable hosts stayed

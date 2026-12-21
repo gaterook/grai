@@ -31,6 +31,12 @@ const memoryCheckInterval = 10 * time.Millisecond
 // soft limit drops to three quarters of the cap if that is lower, and a
 // watchdog stops the worker with gpp.WorkerMemoryCapExitCode once it holds
 // more memory than the cap. A worker started without the variable has no cap.
+//
+// When the core asks for a hard limit in gpp.EnvWorkerHardMemoryLimit, the
+// operating system refuses the worker memory beyond it where it can (Linux
+// and Windows). The watchdog sees only memory the Go runtime manages, every
+// 10 ms; the hard limit also counts what C code, such as go-duckdb,
+// allocates, and refuses a large allocation at once.
 func LimitMemory() int64 {
 	limit := int64(MemoryLimit)
 	capBytes := memoryCap()
@@ -42,11 +48,12 @@ func LimitMemory() int64 {
 	} else {
 		debug.SetMemoryLimit(limit)
 	}
+	if extra := hardMemoryLimit(); extra > 0 {
+		if err := setHardMemoryLimit(uint64(extra)); err != nil {
+			_, _ = os.Stderr.WriteString("grai worker: no hard memory limit from the operating system: " + err.Error() + "\n")
+		}
+	}
 	if capBytes > 0 {
-		// A hard limit of the operating system, such as RLIMIT_DATA on Linux
-		// or a Job object on Windows, would be set here. Until one is, the
-		// watchdog is the only cap, and it only sees memory the Go runtime
-		// manages: C code such as go-duckdb allocates outside it.
 		go watchMemory(uint64(capBytes), memoryCheckInterval, stopAtMemoryCap)
 	}
 	return limit
@@ -54,7 +61,19 @@ func LimitMemory() int64 {
 
 // memoryCap returns the cap in bytes the core gave the worker, or zero.
 func memoryCap() int64 {
-	mib, err := strconv.ParseInt(os.Getenv(gpp.EnvWorkerMemoryCap), 10, 64)
+	return mebibytesFromEnv(gpp.EnvWorkerMemoryCap)
+}
+
+// hardMemoryLimit returns how many bytes more than now the core lets the
+// worker hold before the operating system refuses it memory, or zero.
+func hardMemoryLimit() int64 {
+	return mebibytesFromEnv(gpp.EnvWorkerHardMemoryLimit)
+}
+
+// mebibytesFromEnv returns the positive number of MiB the variable holds, in
+// bytes, or zero.
+func mebibytesFromEnv(name string) int64 {
+	mib, err := strconv.ParseInt(os.Getenv(name), 10, 64)
 	if err != nil || mib <= 0 || mib > 1<<40 {
 		return 0
 	}

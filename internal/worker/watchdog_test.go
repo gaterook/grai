@@ -23,15 +23,41 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// hardLimitChildren are the modes of runWatchdogChild that the tests of one
+// operating system's hard memory limit add.
+var hardLimitChildren = map[string]func(){}
+
 // runWatchdogChild applies the cap from the environment as a worker does and
 // then holds memory: "limit" prints the soft limit, "over" keeps allocating
-// 16 MiB steps up to 256 MiB, "under" holds 32 MiB for a while, and
-// "released" maps 100 MiB, gives it back to the operating system and then
-// holds 120 MiB elsewhere, so that the runtime maps more than it holds.
+// 16 MiB steps up to 256 MiB, "under" holds 32 MiB for a while, "released"
+// maps 100 MiB, gives it back to the operating system and then holds 120 MiB
+// elsewhere, so that the runtime maps more than it holds, "heap" keeps
+// allocating 16 MiB steps up to 1 GiB at once, and "block" allocates 512 MiB
+// in one piece. The last two print "done" if they get all of it.
 func runWatchdogChild(mode string) {
 	limit := LimitMemory()
+	if run := hardLimitChildren[mode]; run != nil {
+		run()
+		os.Exit(0)
+	}
 	var held [][]byte
 	switch mode {
+	case "heap":
+		for range 64 {
+			step := make([]byte, 16<<20)
+			for i := 0; i < len(step); i += 4096 {
+				step[i] = 1
+			}
+			held = append(held, step)
+		}
+		_, _ = os.Stdout.WriteString("done")
+	case "block":
+		block := make([]byte, 512<<20)
+		for i := 0; i < len(block); i += 4096 {
+			block[i] = 1
+		}
+		held = append(held, block)
+		_, _ = os.Stdout.WriteString("done")
 	case "limit":
 		_, _ = os.Stdout.WriteString(strconv.FormatInt(limit, 10))
 	case "over":
@@ -71,14 +97,17 @@ func runWatchdogChild(mode string) {
 	os.Exit(0)
 }
 
-func runWatchdog(t *testing.T, mode, capMB string) (stdout, stderr string, code int) {
+// runWatchdog runs this binary as a worker in the given mode, with the cap
+// capMB (none when empty) and the extra environment entries env.
+func runWatchdog(t *testing.T, mode, capMB string, env ...string) (stdout, stderr string, code int) {
 	t.Helper()
 	cmd := exec.Command(os.Args[0])
 	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "GOMEMLIMIT=") && !strings.HasPrefix(kv, gpp.EnvWorkerMemoryCap+"=") {
+		if !strings.HasPrefix(kv, "GOMEMLIMIT=") && !strings.HasPrefix(kv, gpp.EnvWorkerMemoryCap+"=") && !strings.HasPrefix(kv, gpp.EnvWorkerHardMemoryLimit+"=") {
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}
+	cmd.Env = append(cmd.Env, env...)
 	cmd.Env = append(cmd.Env, "GRAI_TEST_WATCHDOG="+mode)
 	if capMB != "" {
 		cmd.Env = append(cmd.Env, gpp.EnvWorkerMemoryCap+"="+capMB)
@@ -151,5 +180,72 @@ func TestWatchdogLetsWorkerUnderItsCapFinish(t *testing.T) {
 	// Without a cap the same worker holding far more is not stopped.
 	if _, stderr, code := runWatchdog(t, "over", ""); code != 0 || stderr != "" {
 		t.Fatalf("without a cap: exit code %d, stderr %q", code, stderr)
+	}
+}
+
+// hardLimit is the environment entry that asks a worker for a hard memory
+// limit of mib MiB above what it holds at start.
+func hardLimit(mib int) string {
+	return gpp.EnvWorkerHardMemoryLimit + "=" + strconv.Itoa(mib)
+}
+
+// TestWorkerMemoryCapHardLimitLetsSmallWorkerFinish runs workers with a cap
+// and a hard limit, as the core starts a disposable worker, on every system:
+// one that holds little ends on its own and writes nothing, and the watchdog
+// still stops one that keeps allocating, with its own line, before the hard
+// limit does.
+func TestWorkerMemoryCapHardLimitLetsSmallWorkerFinish(t *testing.T) {
+	if _, stderr, code := runWatchdog(t, "under", "128", hardLimit(768)); code != 0 || stderr != "" {
+		t.Fatalf("exit code %d, stderr %q", code, stderr)
+	}
+	_, stderr, code := runWatchdog(t, "over", "64", hardLimit(640))
+	want := gpp.WorkerMemoryCapLine + " the worker held more than 64 MiB and stopped.\n"
+	if code != gpp.WorkerMemoryCapExitCode || stderr != want {
+		t.Fatalf("exit code %d, stderr %q, want %d and %q", code, stderr, gpp.WorkerMemoryCapExitCode, want)
+	}
+}
+
+// outOfMemoryLines start the lines with which the Go runtime ends a process
+// that the operating system refused memory, as the core recognizes them.
+var outOfMemoryLines = []string{
+	"fatal error: runtime: out of memory",
+	"fatal error: runtime: cannot allocate memory",
+	"fatal error: out of memory",
+	"runtime: out of memory: cannot allocate",
+	"runtime: VirtualAlloc of",
+}
+
+// hasOutOfMemoryLine reports whether a line of stderr starts with one of
+// outOfMemoryLines.
+func hasOutOfMemoryLine(stderr string) bool {
+	for line := range strings.SplitSeq(stderr, "\n") {
+		for _, start := range outOfMemoryLines {
+			if strings.HasPrefix(strings.TrimLeft(line, " \t"), start) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// checkHeapStoppedByHardLimit runs workers with a hard limit of 128 MiB and
+// no cap. One allocation larger than the limit ends the worker with the Go
+// runtime's out-of-memory message, which the core reads as such. A heap that
+// grows past the limit in steps ends the worker too, but the runtime may then
+// crash in its own code instead: Go 1.27's garbage collector does not check
+// one of its own allocations (newSpanSPMC), and the core reads that end as a
+// stopped worker. With a cap, the watchdog stops such a heap long before.
+func checkHeapStoppedByHardLimit(t *testing.T) {
+	t.Helper()
+	if raceDetector {
+		t.Skip("the race detector allocates its own memory beside the heap and may end the process its own way first")
+	}
+	stdout, stderr, code := runWatchdog(t, "block", "", hardLimit(128))
+	if code != 2 || stdout != "" || !hasOutOfMemoryLine(stderr) {
+		t.Fatalf("one large allocation: exit code %d, stdout %q, stderr starts %.300q", code, stdout, stderr)
+	}
+	stdout, stderr, code = runWatchdog(t, "heap", "", hardLimit(128))
+	if code == 0 || stdout != "" {
+		t.Fatalf("a heap growing in steps: exit code %d, stdout %q, stderr starts %.300q", code, stdout, stderr)
 	}
 }
