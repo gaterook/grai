@@ -1604,14 +1604,24 @@ func (e *Engine) executeApprovedChangeRequest(ctx context.Context, ap store.Appr
 			epSlug = ap.EndpointSlug
 		}
 		d, err := e.store.GetConnectionDraft(ctx, draftID)
-		if err != nil {
-			applyErr = fmt.Errorf("connection draft %s expired or not found: %w", draftID, err)
-			break
+		if err == nil {
+			// External discovery can take a while. Keep the draft and its
+			// secrets alive before creating anything from them.
+			d, err = e.store.ExtendConnectionDraft(ctx, d, e.store.Now().Add(approvalDraftMargin).UnixMilli())
+			if errors.Is(err, store.ErrRecordNotSaved) {
+				// The extension committed, but the outside record did not.
+				d, err = e.store.GetConnectionDraft(ctx, draftID)
+			}
 		}
-		// The commit may take a while (an external server is asked for its tools):
-		// the draft and its secrets stay for it.
-		if extended, xerr := e.store.ExtendConnectionDraft(ctx, d, e.store.Now().Add(approvalDraftMargin).UnixMilli()); xerr == nil {
-			d = extended
+		if err != nil {
+			applyErr = err
+			var expired *store.DraftExpiredError
+			if errors.As(err, &expired) {
+				applyErr = fmt.Errorf("Connection draft %s expired before it was committed. Nothing was created. Ask the AI to create the draft again.", draftID)
+			} else if errors.Is(err, store.ErrNotFound) {
+				applyErr = fmt.Errorf("Connection draft %s is no longer available. Nothing was created. Ask the AI to create the draft again.", draftID)
+			}
+			break
 		}
 		approved, _ := cr["draftDigest"].(string)
 		current, err := e.draftDigest(ctx, d)

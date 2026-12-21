@@ -532,7 +532,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		}
 		draft, err := s.engine.PatchDraft(ctx, firstNonEmpty(a.DraftID, a.ID), patch, false)
 		if err != nil {
-			return toolErrorResult(err.Error()), nil
+			return toolErrorResult(draftErrorText(err)), nil
 		}
 		return jsonToolResult(draft), nil
 
@@ -550,7 +550,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			if errors.As(err, &local) {
 				return jsonToolResult(draftLocalAccessResult(local, draftID)), nil
 			}
-			return toolErrorResult(err.Error()), nil
+			return toolErrorResult(draftErrorText(err)), nil
 		}
 		return jsonToolResult(testResultForMCP(res, draftID)), nil
 
@@ -568,7 +568,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			DirectHuman:  false,
 		})
 		if err != nil {
-			return toolErrorResult(err.Error()), nil
+			return toolErrorResult(draftErrorText(err)), nil
 		}
 		s.decoratePendingCommit(ctx, &res)
 		return jsonToolResult(res), nil
@@ -1496,4 +1496,15 @@ func formLocalAccessResult(local *ops.LocalAccessError) map[string]any {
 			"message": local.Error() + ". Open this form in GRAI to test and save it there.",
 		},
 	}
+}
+
+// A draft can expire before maintenance deletes it. Give the model a next
+// step without claiming that deletion has already happened.
+func draftErrorText(err error) string {
+	var expired *store.DraftExpiredError
+	if errors.As(err, &expired) {
+		return fmt.Sprintf("Connection draft %s expired at %s. Drafts normally last 2 hours. GRAI can no longer use this draft or its secrets. Create a new draft with create_connection_draft.",
+			expired.ID, time.UnixMilli(expired.ExpiresAt).UTC().Format(time.RFC3339))
+	}
+	return err.Error()
 }

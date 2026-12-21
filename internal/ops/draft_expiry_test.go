@@ -3,6 +3,7 @@ package ops
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -82,5 +83,27 @@ func TestCommitKeepsTheDraftAndMaintenancePurgesExpiredOnes(t *testing.T) {
 	}
 	if _, err := eng.GetDraft(ctx, draft.ID); err != nil {
 		t.Fatalf("the maintenance removed a draft its request holds: %v", err)
+	}
+}
+
+func TestApprovalOfExpiredDraftDoesNotCreateAConnection(t *testing.T) {
+	ctx, e := t.Context(), newTestEngine(t)
+	draft, err := e.CreateDraft(ctx, CreateDraftRequest{Name: "expired", Type: "postgres", Env: "dev", Config: pgDraftConfig("db.example.com")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := e.CommitDraft(ctx, CommitDraftRequest{DraftID: draft.ID, ClientName: "codex"})
+	if err != nil || res.Approval == nil {
+		t.Fatalf("commit: %+v %v", res, err)
+	}
+	if _, err := e.store.DB().ExecContext(ctx, "UPDATE connection_drafts SET expires_at=? WHERE id=?", e.store.Now().Add(-time.Minute).UnixMilli(), draft.ID); err != nil {
+		t.Fatal(err)
+	}
+	ap, err := e.DecideApproval(ctx, DecideApprovalRequest{IDOrHandle: res.Approval.ID, Decision: "approve", Via: "app", DigestPrefix: res.Approval.Digest[:12]})
+	if err != nil || ap.Status != store.ApprovalStatusFailed || !strings.Contains(ap.ErrorText, "Nothing was created") {
+		t.Fatalf("failed approval: %+v %v", ap, err)
+	}
+	if _, err := e.store.GetConnectionByName(ctx, "expired"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("connection created: %v", err)
 	}
 }

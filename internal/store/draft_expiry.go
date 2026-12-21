@@ -26,8 +26,8 @@ type DraftExpiredError struct {
 }
 
 func (e *DraftExpiredError) Error() string {
-	return fmt.Sprintf("connection draft %s expired at %s: GRAI no longer uses it or its secrets; create a new draft",
-		e.ID, time.UnixMilli(e.ExpiresAt).UTC().Format(time.RFC3339))
+	return fmt.Sprintf("Connection draft %s expired at %s. GRAI can no longer use it or its secrets. Start again from Add connection.",
+		e.ID, time.UnixMilli(e.ExpiresAt).Local().Format("2006-01-02 15:04:05 MST"))
 }
 
 // Is makes a DraftExpiredError match ErrNotFound.
