@@ -394,23 +394,32 @@ func coreTools() []mcpToolDef {
 	}
 }
 
-func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (any, *rpcError) {
+// parseToolCall reads the name and the arguments of a tools/call.
+func parseToolCall(params json.RawMessage) (string, json.RawMessage, error) {
 	var p struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.Name) == "" {
-		return nil, &rpcError{Code: -32602, Message: "tools/call requires name and arguments"}
+		return "", nil, errors.New("tools/call requires name and arguments")
 	}
 	args := p.Arguments
 	if len(args) == 0 || string(args) == "null" {
 		args = json.RawMessage(`{}`)
 	}
-	if appOnlyTools[p.Name] && !s.supportsUI {
+	return p.Name, args, nil
+}
+
+func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (any, *rpcError) {
+	name, args, err := parseToolCall(params)
+	if err != nil {
+		return nil, &rpcError{Code: -32602, Message: err.Error()}
+	}
+	if appOnlyTools[name] && !s.supportsUI {
 		return toolErrorResult("This tool belongs to GRAI's cards and needs a host that shows them. Use approval_card or open_in_grai instead."), nil
 	}
 
-	switch p.Name {
+	switch name {
 	case "grai_status":
 		st, err := s.engine.Status(ctx)
 		if err != nil {
@@ -593,7 +602,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		if err := json.Unmarshal(args, &a); err != nil {
 			return toolErrorResult("invalid arguments: " + err.Error()), nil
 		}
-		return s.callConnector(ctx, a.Connection, a.Tool, a.Arguments, p.Name == "call_read_tool")
+		return s.callConnector(ctx, a.Connection, a.Tool, a.Arguments, name == "call_read_tool")
 
 	case "approval_card":
 		var a struct {
@@ -631,57 +640,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		return structuredToolResult(summary, card), nil
 
 	case "approval_status":
-		var a struct {
-			Handle      string `json:"handle"`
-			ID          string `json:"id"`
-			WaitSeconds int    `json:"wait_seconds"`
-			WaitSecCam  int    `json:"waitSeconds"`
-		}
-		_ = json.Unmarshal(args, &a)
-		wait := a.WaitSeconds
-		if wait == 0 {
-			wait = a.WaitSecCam
-		}
-		if _, err := s.engine.GetApprovalForClient(ctx, firstNonEmpty(a.Handle, a.ID), s.clientName); err != nil {
-			return toolErrorResult(err.Error()), nil
-		}
-		ap, err := s.engine.WaitApproval(ctx, firstNonEmpty(a.Handle, a.ID), wait)
-		if err != nil {
-			return toolErrorResult(err.Error()), nil
-		}
-		card := s.engine.BuildApprovalCard(ctx, ap)
-		approvalsURL := firstNonEmpty(card.ApprovalsURL, s.approvalsURL())
-		isPending := ap.Status == store.ApprovalStatusPending
-		out := map[string]any{
-			"handle":            ap.ID,
-			"approvalHandle":    ap.Handle,
-			"status":            strings.ToLower(string(ap.Status)),
-			"actionRequired":    isPending,
-			"digest":            card.Digest,
-			"whatToConfirm":     card.WhatToConfirm,
-			"reviewUrl":         card.ReviewURL,
-			"fallbackReviewUrl": card.ReviewURL,
-			"approvalsUrl":      approvalsURL,
-			"pendingCount":      card.PendingCount,
-			"errorText":         card.ErrorText,
-			"decidedVia":        ap.DecidedVia,
-		}
-		if isPending {
-			instr := ops.FormatInlineApprovalInstructions(ap.ID, card.WhatToConfirm, card.ReviewURL, approvalsURL, card.PendingCount)
-			out["userInstructions"] = instr
-			out["nextStep"] = instr
-		}
-		if len(card.WhatYouCanDoNow) > 0 {
-			out["whatYouCanDoNow"] = card.WhatYouCanDoNow
-			out["quickActions"] = card.WhatYouCanDoNow
-		}
-		if len(ap.ResultJSON) > 0 {
-			var resObj any
-			if err := json.Unmarshal(ap.ResultJSON, &resObj); err == nil {
-				out["result"] = resObj
-			}
-		}
-		return jsonToolResult(out), nil
+		return s.approvalStatus(ctx, s.clientName, args), nil
 
 	case "list_approvals":
 		var a struct {
@@ -1049,7 +1008,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		return structuredToolResult("Activity detail loaded", det), nil
 
 	default:
-		return s.callDirect(ctx, p.Name, args)
+		return s.callDirect(ctx, name, args)
 	}
 }
 
@@ -1293,6 +1252,68 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+// approvalStatusArgs reads the handle and the wait of an approval_status call.
+func approvalStatusArgs(args json.RawMessage) (string, int) {
+	var a struct {
+		Handle      string `json:"handle"`
+		ID          string `json:"id"`
+		WaitSeconds int    `json:"wait_seconds"`
+		WaitSecCam  int    `json:"waitSeconds"`
+	}
+	_ = json.Unmarshal(args, &a)
+	wait := a.WaitSeconds
+	if wait == 0 {
+		wait = a.WaitSecCam
+	}
+	return firstNonEmpty(a.Handle, a.ID), wait
+}
+
+// approvalStatus answers approval_status for clientName's approval, after a wait for a
+// decision of at most ops.MaxApprovalWait when the call asks for one.
+func (s *Session) approvalStatus(ctx context.Context, clientName string, args json.RawMessage) any {
+	handle, wait := approvalStatusArgs(args)
+	if _, err := s.engine.GetApprovalForClient(ctx, handle, clientName); err != nil {
+		return toolErrorResult(err.Error())
+	}
+	ap, err := s.engine.WaitApproval(ctx, handle, wait)
+	if err != nil {
+		return toolErrorResult(err.Error())
+	}
+	card := s.engine.BuildApprovalCard(ctx, ap)
+	approvalsURL := firstNonEmpty(card.ApprovalsURL, s.approvalsURL())
+	isPending := ap.Status == store.ApprovalStatusPending
+	out := map[string]any{
+		"handle":            ap.ID,
+		"approvalHandle":    ap.Handle,
+		"status":            strings.ToLower(string(ap.Status)),
+		"actionRequired":    isPending,
+		"digest":            card.Digest,
+		"whatToConfirm":     card.WhatToConfirm,
+		"reviewUrl":         card.ReviewURL,
+		"fallbackReviewUrl": card.ReviewURL,
+		"approvalsUrl":      approvalsURL,
+		"pendingCount":      card.PendingCount,
+		"errorText":         card.ErrorText,
+		"decidedVia":        ap.DecidedVia,
+	}
+	if isPending {
+		instr := ops.FormatInlineApprovalInstructions(ap.ID, card.WhatToConfirm, card.ReviewURL, approvalsURL, card.PendingCount)
+		out["userInstructions"] = instr
+		out["nextStep"] = instr
+	}
+	if len(card.WhatYouCanDoNow) > 0 {
+		out["whatYouCanDoNow"] = card.WhatYouCanDoNow
+		out["quickActions"] = card.WhatYouCanDoNow
+	}
+	if len(ap.ResultJSON) > 0 {
+		var resObj any
+		if err := json.Unmarshal(ap.ResultJSON, &resObj); err == nil {
+			out["result"] = resObj
+		}
+	}
+	return jsonToolResult(out)
 }
 
 func (s *Session) approvalsURL() string {

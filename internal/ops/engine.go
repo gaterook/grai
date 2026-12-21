@@ -79,6 +79,9 @@ type Engine struct {
 	javaPath    string
 	javaMajor   int
 	corePortsFn func() []int
+	// approvalTimer makes the timer of a WaitApproval. Tests set it before any wait;
+	// nil is time.NewTimer.
+	approvalTimer func(time.Duration) *time.Timer
 
 	mu             sync.RWMutex
 	approvalsURLFn func() (string, error)
@@ -1895,18 +1898,32 @@ func (e *Engine) notifyApproval(keys ...string) {
 	}
 }
 
+// MaxApprovalWait is the longest WaitApproval waits, as approval_status documents.
+const MaxApprovalWait = 30 * time.Second
+
+// approvalWait is how long WaitApproval waits for waitSeconds: nothing for zero or less,
+// and at most MaxApprovalWait.
+func approvalWait(waitSeconds int) time.Duration {
+	if waitSeconds <= 0 {
+		return 0
+	}
+	if waitSeconds >= int(MaxApprovalWait/time.Second) {
+		return MaxApprovalWait
+	}
+	return time.Duration(waitSeconds) * time.Second
+}
+
 // WaitApproval returns the current approval state immediately if terminal or waitSeconds <= 0,
-// otherwise blocks cleanly until the approval changes state, waitSeconds elapses, or ctx is cancelled.
+// otherwise blocks cleanly until the approval changes state, the wait ends (waitSeconds, at
+// most MaxApprovalWait), or ctx is cancelled.
 func (e *Engine) WaitApproval(ctx context.Context, idOrHandle string, waitSeconds int) (store.Approval, error) {
 	ap, err := e.GetApproval(ctx, idOrHandle)
 	if err != nil {
 		return store.Approval{}, err
 	}
-	if ap.Status.IsTerminal() || waitSeconds <= 0 {
+	wait := approvalWait(waitSeconds)
+	if ap.Status.IsTerminal() || wait <= 0 {
 		return ap, nil
-	}
-	if waitSeconds > 60 {
-		waitSeconds = 60
 	}
 
 	ch := make(chan struct{})
@@ -1932,7 +1949,11 @@ func (e *Engine) WaitApproval(ctx context.Context, idOrHandle string, waitSecond
 		return cur, nil
 	}
 
-	timer := time.NewTimer(time.Duration(waitSeconds) * time.Second)
+	newTimer := e.approvalTimer
+	if newTimer == nil {
+		newTimer = time.NewTimer
+	}
+	timer := newTimer(wait)
 	defer timer.Stop()
 
 	select {

@@ -14,6 +14,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/gaterook/grai/internal/ops"
 	"github.com/gaterook/grai/internal/store"
@@ -91,17 +92,19 @@ type Session struct {
 	endpointSlug string
 	opts         SessionOptions
 
-	wMu          sync.Mutex
-	w            io.Writer
-	protocolVer  string
-	supportsUI   bool
-	initialized  bool
-	closed       bool
+	wMu         sync.Mutex
+	w           io.Writer
+	protocolVer string
+	supportsUI  bool
+	initialized bool
+	closed      bool
 
 	// Only the sequential request loop accesses the last tools/list names.
 	advertised map[string]bool
 
 	cancels requestCancels
+	// waitsBeside counts the approval waits that run beside the request loop.
+	waitsBeside atomic.Int32
 }
 
 // sessionFrame is one message from the client, or the error that ended reading.
@@ -113,7 +116,8 @@ type sessionFrame struct {
 
 // readFrames reads the client's messages for the request loop. It handles
 // notifications/cancelled itself, at once, since the loop is busy with the request it
-// cancels.
+// cancels, and answers ping at once, so a ping neither waits behind a request nor ends
+// one.
 func (s *Session) readFrames(ctx context.Context, br *bufio.Reader, out chan<- sessionFrame) {
 	for {
 		var f sessionFrame
@@ -134,6 +138,9 @@ func (s *Session) readFrames(ctx context.Context, br *bufio.Reader, out chan<- s
 				if json.Unmarshal(f.req.Params, &p) == nil && isRequest(p.RequestID) {
 					s.cancels.cancel(requestKey(p.RequestID))
 				}
+				continue
+			} else if isRequest(f.req.ID) && f.req.Method == "ping" {
+				_ = s.send(rpcResponse{JSONRPC: "2.0", ID: f.req.ID, Result: map[string]any{}})
 				continue
 			} else if isRequest(f.req.ID) {
 				s.cancels.wait(requestKey(f.req.ID))
@@ -159,14 +166,18 @@ func requestKey(id json.RawMessage) string {
 	return string(bytes.TrimSpace(id))
 }
 
-// requestCancels tracks the request that runs and those waiting behind it, for
-// notifications/cancelled.
+// requestCancels tracks the requests that run, the one in the request loop and the
+// approval waits beside it, and those waiting in the loop, for notifications/cancelled.
 type requestCancels struct {
-	mu        sync.Mutex
-	running   string
+	mu      sync.Mutex
+	running map[string]*runningRequest
+	waiting map[string]bool // id → cancelled before it ran
+}
+
+// runningRequest is one request that runs.
+type runningRequest struct {
 	stop      context.CancelFunc
 	cancelled bool
-	waiting   map[string]bool // id → cancelled before it ran
 }
 
 func (c *requestCancels) wait(id string) {
@@ -183,9 +194,9 @@ func (c *requestCancels) wait(id string) {
 func (c *requestCancels) cancel(id string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.stop != nil && id == c.running {
-		c.stop()
-		c.cancelled = true
+	if r := c.running[id]; r != nil {
+		r.stop()
+		r.cancelled = true
 		return
 	}
 	if _, ok := c.waiting[id]; ok {
@@ -195,29 +206,32 @@ func (c *requestCancels) cancel(id string) {
 
 // start makes the context the request runs with; false when the client cancelled it
 // while it waited.
-func (c *requestCancels) start(parent context.Context, id string) (context.Context, bool) {
+func (c *requestCancels) start(parent context.Context, id string) (context.Context, *runningRequest, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	cancelled := c.waiting[id]
 	delete(c.waiting, id)
 	if cancelled {
-		return nil, false
+		return nil, nil, false
 	}
 	ctx, stop := context.WithCancel(parent)
-	c.running, c.stop, c.cancelled = id, stop, false
-	return ctx, true
+	r := &runningRequest{stop: stop}
+	if c.running == nil {
+		c.running = map[string]*runningRequest{}
+	}
+	c.running[id] = r
+	return ctx, r, true
 }
 
-// finish ends the running request and reports whether the client cancelled it.
-func (c *requestCancels) finish() bool {
+// finish ends a running request and reports whether the client cancelled it.
+func (c *requestCancels) finish(id string, r *runningRequest) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.stop != nil {
-		c.stop()
+	r.stop()
+	if c.running[id] == r {
+		delete(c.running, id)
 	}
-	cancelled := c.cancelled
-	c.running, c.stop, c.cancelled = "", nil, false
-	return cancelled
+	return r.cancelled
 }
 
 type rpcRequest struct {
@@ -260,7 +274,13 @@ func ServeSession(ctx context.Context, engine *ops.Engine, webSrv *web.Server, r
 	if opts.OnSessionStart != nil {
 		opts.OnSessionStart(sess)
 	}
+	// Approval waits run beside the request loop with a context of the session: when the
+	// session ends, they end too, and nothing answers them.
+	sessCtx, endSession := context.WithCancel(ctx)
+	var waits sync.WaitGroup
 	defer func() {
+		endSession()
+		waits.Wait()
 		sess.wMu.Lock()
 		sess.closed = true
 		sess.wMu.Unlock()
@@ -271,9 +291,10 @@ func ServeSession(ctx context.Context, engine *ops.Engine, webSrv *web.Server, r
 
 	// Requests run one at a time, in order. A reader ahead of them takes each
 	// notifications/cancelled as it arrives, so the client can stop the request that runs
-	// or drop one that waits.
+	// or drop one that waits, and answers ping. An approval_status that waits for a
+	// decision runs beside the loop (see serveApprovalWait).
 	frames := make(chan sessionFrame, 32)
-	go sess.readFrames(ctx, bufio.NewReaderSize(r, 64*1024), frames)
+	go sess.readFrames(sessCtx, bufio.NewReaderSize(r, 64*1024), frames)
 	for {
 		var f sessionFrame
 		select {
@@ -283,6 +304,9 @@ func ServeSession(ctx context.Context, engine *ops.Engine, webSrv *web.Server, r
 		}
 		if f.err != nil {
 			if errors.Is(f.err, io.EOF) {
+				// The client stopped writing: it still gets the answers to what it asked
+				// before, those of approval waits too.
+				waits.Wait()
 				return nil
 			}
 			return f.err
@@ -302,31 +326,92 @@ func ServeSession(ctx context.Context, engine *ops.Engine, webSrv *web.Server, r
 			continue
 		}
 
-		reqCtx, run := sess.cancels.start(ctx, requestKey(req.ID))
+		key := requestKey(req.ID)
+		reqCtx, running, run := sess.cancels.start(sessCtx, key)
 		if !run {
 			continue // cancelled while it waited: MCP asks for no answer
 		}
 		if opts.OnActiveCallInc != nil {
 			opts.OnActiveCallInc()
 		}
+		if handle, ok := approvalWaitCall(req); ok {
+			if sess.waitsBeside.Add(1) <= maxWaitsBeside {
+				waits.Add(1)
+				go sess.serveApprovalWait(sessCtx, reqCtx, req, key, running, sess.clientName, &waits)
+				continue
+			}
+			// Too many waits run beside the loop already: this one gives the status at once.
+			sess.waitsBeside.Add(-1)
+			req.Params = approvalStatusNow(handle)
+		}
 		res, rpcErr := sess.handleRequest(reqCtx, req.Method, req.Params)
 		if opts.OnActiveCallDec != nil {
 			opts.OnActiveCallDec()
 		}
-		if sess.cancels.finish() {
+		if sess.cancels.finish(key, running) {
 			continue // the client cancelled it and expects no answer
 		}
-
-		resp := rpcResponse{JSONRPC: "2.0", ID: req.ID}
-		if rpcErr != nil {
-			resp.Error = rpcErr
-		} else {
-			resp.Result = res
-		}
-		if err := sess.send(resp); err != nil {
+		if err := sess.send(rpcAnswer(req.ID, res, rpcErr)); err != nil {
 			return err
 		}
 	}
+}
+
+// maxWaitsBeside bounds the approval waits that run beside a session's request loop. One
+// more approval_status runs in the loop, where it gives the status at once.
+const maxWaitsBeside = 8
+
+// approvalWaitCall returns the handle of an approval_status call that waits for a
+// decision.
+func approvalWaitCall(req rpcRequest) (string, bool) {
+	if req.Method != "tools/call" {
+		return "", false
+	}
+	name, args, err := parseToolCall(req.Params)
+	if err != nil || name != "approval_status" {
+		return "", false
+	}
+	handle, wait := approvalStatusArgs(args)
+	if wait <= 0 {
+		return "", false
+	}
+	return handle, true
+}
+
+// approvalStatusNow is the params of an approval_status call that does not wait.
+func approvalStatusNow(handle string) json.RawMessage {
+	b, _ := json.Marshal(map[string]any{"name": "approval_status", "arguments": map[string]any{"handle": handle}})
+	return b
+}
+
+// serveApprovalWait answers an approval_status that waits for a decision, beside the
+// request loop: the wait only reads and does not depend on the order of requests, so the
+// session goes on with the next request meanwhile, and a card's status polls are not
+// held up. It runs with the request's own context, which only the client's cancellation
+// or the end of the session ends. The loop passes the session's client name, since the
+// loop alone writes it.
+func (s *Session) serveApprovalWait(sessCtx, ctx context.Context, req rpcRequest, key string, running *runningRequest, clientName string, waits *sync.WaitGroup) {
+	defer waits.Done()
+	_, args, _ := parseToolCall(req.Params)
+	res := s.approvalStatus(ctx, clientName, args)
+	if s.opts.OnActiveCallDec != nil {
+		s.opts.OnActiveCallDec()
+	}
+	s.waitsBeside.Add(-1)
+	if s.cancels.finish(key, running) || sessCtx.Err() != nil {
+		return // cancelled by the client, or the session ended: nobody is to be answered
+	}
+	_ = s.send(rpcAnswer(req.ID, res, nil))
+}
+
+func rpcAnswer(id json.RawMessage, res any, rpcErr *rpcError) rpcResponse {
+	resp := rpcResponse{JSONRPC: "2.0", ID: id}
+	if rpcErr != nil {
+		resp.Error = rpcErr
+	} else {
+		resp.Result = res
+	}
+	return resp
 }
 
 // NotifyToolsChanged sends a notifications/tools/list_changed notification to the client.
@@ -375,8 +460,6 @@ func (s *Session) handleRequest(ctx context.Context, method string, params json.
 	switch method {
 	case "initialize":
 		return s.handleInitialize(ctx, params)
-	case "ping":
-		return map[string]any{}, nil
 	case "resources/list":
 		return s.handleResourcesList(), nil
 	case "resources/read":
