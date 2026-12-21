@@ -72,15 +72,24 @@ func TestCheckReleaseBuild(t *testing.T) {
 	t.Setenv("GRAI_HOME", filepath.Join(t.TempDir(), "outer"))
 	t.Setenv("FAKEGRAI_OUTER_HOME", os.Getenv("GRAI_HOME"))
 	key := updatertest.NewKey(t)
-	clean := buildFakeGrai(t, t.TempDir(), "")
+	root := t.TempDir()
+	dist := filepath.Join(root, "dist")
+	if err := os.Mkdir(dist, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	clean := buildFakeGrai(t, dist, "")
 	keyed := buildFakeGrai(t, t.TempDir(), "-X "+updatertest.LdflagsVariable+"="+updatertest.LdflagsValue(t, key))
 	self := version.Current()
 	if self.ExtraUpdateKeys {
 		t.Fatal("the test binary trusts a test key")
 	}
-	if err := checkReleaseBuild(self, clean, true); err != nil {
-		t.Fatal(err)
-	}
+	t.Run("relative executable in dist", func(t *testing.T) {
+		t.Chdir(root)
+		relative := filepath.Join("dist", filepath.Base(clean))
+		if err := checkReleaseBuild(self, relative, true); err != nil {
+			t.Fatal(err)
+		}
+	})
 	if err := checkReleaseBuild(self, keyed, true); err == nil || !strings.Contains(err.Error(), "test update key") {
 		t.Fatalf("a build with -ldflags test key: %v", err)
 	}

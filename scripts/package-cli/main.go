@@ -121,6 +121,11 @@ func checkReleaseBuild(self version.Info, exe string, runnable bool) error {
 	if !runnable {
 		return nil
 	}
+	// Resolve dist/grai before running it in the isolated working directory.
+	exe, err := filepath.Abs(exe)
+	if err != nil {
+		return err
+	}
 	home, err := os.MkdirTemp("", "grai-package-cli-")
 	if err != nil {
 		return err
