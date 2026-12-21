@@ -18,6 +18,8 @@ import java.util.concurrent.CompletableFuture;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 /**
  * DuckDB's own enforcement, with the classifier bypassed (docs/duckdb.md): statements go straight to the instances
@@ -46,6 +48,30 @@ class DuckDbEngineTest {
     Files.writeString(data.resolve("sales.csv"), "id,amount\n1,5\n2,7\n");
     outside = Files.createDirectories(temp.resolve("outside")).toRealPath();
     Files.writeString(outside.resolve("secret.csv"), "token\nnot-for-agents\n");
+  }
+
+  @Test
+  @ResourceLock(Resources.SYSTEM_PROPERTIES)
+  void aMissingNativeLibraryNeverFallsBackToTheSystemLibraryPath() throws Exception {
+    String os = System.getProperty("os.name");
+    String cpu = System.getProperty("os.arch");
+    try {
+      System.setProperty("os.name", "Mac OS X");
+      System.setProperty("os.arch", "x86_64");
+      assertThat(DuckDbEngine.libraryName()).isEqualTo("libduckdb_java.so_macos_amd64");
+      System.setProperty("os.name", "Windows 11");
+      System.setProperty("os.arch", "aarch64");
+      assertThat(DuckDbEngine.libraryName()).isEqualTo("libduckdb_java.so_windows_arm64");
+      if (DuckDbEngine.class.getResource("/" + DuckDbEngine.libraryName()) == null) {
+        assertThat(DuckDbEngine.missingLibrary()).contains("x64 Java");
+      }
+      System.setProperty("os.arch", "unsupported");
+      assertThatThrownBy(() -> DuckDbEngine.open(readOnly())).isInstanceOf(SQLException.class)
+          .hasMessageContaining("no native library").hasMessageContaining("unsupported");
+    } finally {
+      System.setProperty("os.name", os);
+      System.setProperty("os.arch", cpu);
+    }
   }
 
   private DuckDbEngine.Spec readOnly(Path... folders) {

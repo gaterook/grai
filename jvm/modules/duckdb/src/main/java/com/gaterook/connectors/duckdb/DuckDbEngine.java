@@ -290,7 +290,18 @@ final class DuckDbEngine {
 
   /** A fresh instance of {@code spec}'s file with its settings in place, read back and checked. */
   static Connection open(Spec spec) throws SQLException {
-    Connection c = Jdbc.DRIVER.connect("jdbc:duckdb:" + spec.database(), properties(spec));
+    String missing = missingLibrary();
+    if (missing != null) {
+      throw new SQLException(missing);
+    }
+    Connection c;
+    try {
+      c = Jdbc.DRIVER.connect("jdbc:duckdb:" + spec.database(), properties(spec));
+    } catch (LinkageError | RuntimeException e) {
+      // A failed native load must complete the call instead of killing its worker and waiting for a timeout.
+      throw new SQLException("Could not start DuckDB with this Java runtime. Check the JVM architecture and "
+          + "permission to load native libraries from the worker's temporary folder.", e);
+    }
     if (c == null) {
       throw new SQLException("The DuckDB driver didn't take the file " + spec.database().getFileName() + ".");
     }
@@ -383,8 +394,10 @@ final class DuckDbEngine {
     if (DuckDbEngine.class.getResource("/" + name) != null) {
       return null;
     }
-    return "This build of the DuckDB connector carries DuckDB for macOS on Apple Silicon and Windows x64, not for "
-        + System.getProperty("os.name", "this system") + " " + System.getProperty("os.arch", "") + ".";
+    return "This DuckDB package has no native library for the current JVM ("
+        + System.getProperty("os.name", "unknown OS") + " " + System.getProperty("os.arch", "unknown architecture")
+        + "). Install the matching GRAI release and Java 25."
+        + (name.equals("libduckdb_java.so_windows_arm64") ? " On Windows ARM64 use x64 Java." : "");
   }
 
   /**
