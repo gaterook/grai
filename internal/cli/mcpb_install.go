@@ -82,6 +82,9 @@ func (a *App) setupBundleCLI(ctx context.Context, client, option string) error {
 	if err := copyBundleCLI(a.ExePath, dst); err != nil {
 		return err
 	}
+	if err := recordClientCLI(a.HomeDir, dst, false); err != nil {
+		fmt.Fprintln(a.Stderr, "grai:", err)
+	}
 	if err := addMCPBPath(home, dir); err != nil {
 		return fmt.Errorf("installed %s, add %s to PATH manually: %w", dst, dir, err)
 	}

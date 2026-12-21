@@ -898,7 +898,7 @@ func (a *App) cmdActivity(ctx context.Context, args []string) error {
 
 func (a *App) cmdClients(ctx context.Context, args []string) error {
 	if len(args) == 0 || isHelpArg(args[0]) {
-		fmt.Fprintln(a.Stdout, "Usage: grai clients <list|connect <codex|claude-desktop|claude-code|cursor>|revoke <id>> [flags]")
+		fmt.Fprintln(a.Stdout, "Usage: grai clients <list|refresh|connect <codex|claude-desktop|claude-code|cursor>|revoke <id>> [flags]")
 		return nil
 	}
 	sub := strings.ToLower(args[0])
@@ -943,15 +943,19 @@ func (a *App) cmdClients(ctx context.Context, args []string) error {
 		fmt.Fprintf(a.Stdout, "Client grant %s revoked.\n", fs.Arg(0))
 		return nil
 
+	case "refresh":
+		return a.refreshClients(ctx, rest)
+
 	case "connect":
 		if len(rest) == 0 || isHelpArg(rest[0]) {
-			fmt.Fprintln(a.Stdout, "Usage: grai clients connect <codex|claude-desktop|claude-code|cursor> [--output ...] [--no-open] [--dry-run] [--mode plugin|toml] [--config-json]")
+			fmt.Fprintln(a.Stdout, "Usage: grai clients connect <codex|claude-desktop|claude-code|cursor> [--output ...] [--no-open] [--dry-run] [--mode plugin|toml] [--replace] [--config-json]")
 			return nil
 		}
 		target := strings.ToLower(strings.TrimSpace(rest[0]))
 		fs := a.newFlagSet("clients connect " + target)
 		output := fs.String("output", "", "Output path for .mcpb archive or marketplace directory")
 		configPath := fs.String("config", "", "Override client config file path")
+		replace := fs.Bool("replace", false, "Allow replacing an existing Codex GRAI configuration")
 		mode := fs.String("mode", "plugin", "Codex connection mode: plugin|toml")
 		configJSON := fs.Bool("config-json", false, "For claude-desktop: merge into claude_desktop_config.json instead of .mcpb")
 		noOpen := fs.Bool("no-open", false, "Do not auto-open generated .mcpb archive")
@@ -967,6 +971,7 @@ func (a *App) cmdClients(ctx context.Context, args []string) error {
 			OutputPath: *output,
 			ConfigPath: *configPath,
 			Mode:       *mode,
+			Replace:    *replace,
 			ConfigJSON: *configJSON,
 			NoOpen:     *noOpen,
 			NoCLI:      *noCLI,
