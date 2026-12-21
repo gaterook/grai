@@ -35,7 +35,8 @@ func javaAsset(ctx context.Context) (Asset, error) {
 	target, ext := runtime.GOOS, ".tar.gz"
 	switch runtime.GOOS {
 	case "windows":
-		target, ext = "win", ".zip"
+		// A single prefetched JRE must also run DuckDB's x64 JNI library.
+		target, ext, cpu = "win", ".zip", "x64"
 	case "darwin":
 		target = "macosx"
 	case "linux":
@@ -54,19 +55,19 @@ func javaAsset(ctx context.Context) (Asset, error) {
 
 // PrefetchJava caches the pinned archive without extracting or starting it.
 func PrefetchJava(ctx context.Context, home, javaBase string) error {
-	return provisionJava(ctx, home, javaBase, false)
+	return provisionJava(ctx, home, javaBase, "", "", false)
 }
 
 // EnsureJava makes a working Java 25+ available to gpp.LocateJava.
 func EnsureJava(ctx context.Context, home, javaBase string) error {
-	return provisionJava(ctx, home, javaBase, true)
+	return provisionJava(ctx, home, javaBase, "", "", true)
 }
 
-func provisionJava(ctx context.Context, home, javaBase string, activate bool) error {
+func provisionJava(ctx context.Context, home, javaBase, module, explicitJava string, activate bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, _, err := gpp.LocateJava("", home); err == nil {
+	if _, _, err := gpp.LocateJavaFor(module, explicitJava, home); err == nil {
 		return nil
 	}
 	a, err := javaAsset(ctx)
@@ -82,6 +83,15 @@ func provisionJava(ctx context.Context, home, javaBase string, activate bool) er
 	return activateJava(ctx, home, javaBase, a)
 }
 
+// Keep the Windows x64 runtime separate from a working Arm installation.
+// It may still be in use by another module when DuckDB starts.
+func privateJavaDir(a Asset) string {
+	if a.File == javaPrefix+"win_x64.zip" && runtime.GOARCH == "arm64" {
+		return "jre-x64"
+	}
+	return "jre"
+}
+
 func activateJava(ctx context.Context, home, javaBase string, a Asset) error {
 	// Different CLI versions may pin different archives but install to the
 	// same Java home. Serialize publishing that directory across processes.
@@ -93,7 +103,7 @@ func activateJava(ctx context.Context, home, javaBase string, a Asset) error {
 			_ = cleanupJavaLeftovers(root, staleJavaAge)
 			root.Close()
 		}
-		if privateJavaReady(filepath.Join(platform.RuntimeDir(home), "jre")) {
+		if privateJavaReady(filepath.Join(platform.RuntimeDir(home), privateJavaDir(a)), a) {
 			return nil
 		}
 		if err := Prefetch(ctx, home, javaBase, a); err != nil {
@@ -105,7 +115,7 @@ func activateJava(ctx context.Context, home, javaBase string, a Asset) error {
 
 // The locator also checks system installations. Only accept a usable
 // launcher in this directory, even if a system Java just became available.
-func privateJavaReady(dir string) bool {
+func privateJavaReady(dir string, a Asset) bool {
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() {
 		return false
@@ -114,7 +124,11 @@ func privateJavaReady(dir string) bool {
 	if err != nil {
 		return false
 	}
-	bin, _, err := gpp.LocateJava(abs, "")
+	module := ""
+	if a.File == javaPrefix+"win_x64.zip" {
+		module = "duckdb"
+	}
+	bin, _, err := gpp.LocateJavaFor(module, abs, "")
 	return err == nil && strings.HasPrefix(bin, abs+string(os.PathSeparator))
 }
 
@@ -134,7 +148,7 @@ func installJava(ctx context.Context, home string, a Asset) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !privateJavaReady(stage) {
+	if !privateJavaReady(stage, a) {
 		return errors.New("packages: private JRE did not pass its Java 25+ version check")
 	}
 	if err := ctx.Err(); err != nil {
@@ -144,7 +158,7 @@ func installJava(ctx context.Context, home string, a Asset) error {
 	if err := os.WriteFile(filepath.Join(stage, jreMarker), nil, 0600); err != nil {
 		return err
 	}
-	dst := filepath.Join(dir, "jre")
+	dst := filepath.Join(dir, privateJavaDir(a))
 	backup := stage + ".backup"
 	_, err = os.Lstat(dst)
 	hadPrevious := err == nil

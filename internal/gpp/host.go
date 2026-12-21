@@ -490,6 +490,14 @@ func (h *HostProcess) InvalidateConnection(connectionID string) error {
 //  5. JAVA_HOME
 //  6. PATH
 func LocateJava(explicitPath, graiHome string) (string, int, error) {
+	return LocateJavaFor("", explicitPath, graiHome)
+}
+
+// LocateJavaFor checks the JVM architecture when a JDBC driver needs it.
+// Windows on Arm can run the x64 JVM supplied for DuckDB alongside an
+// existing Arm JVM used by the other modules.
+func LocateJavaFor(module, explicitPath, graiHome string) (string, int, error) {
+	needX64 := runtime.GOOS == "windows" && module == "duckdb"
 	userHome, _ := os.UserHomeDir()
 	var candidates []string
 
@@ -518,6 +526,9 @@ func LocateJava(explicitPath, graiHome string) (string, int, error) {
 	if graiHome != "" {
 		addHome(filepath.Join(graiHome, "runtime"))
 		addHome(filepath.Join(graiHome, "runtime", "jre"))
+		if runtime.GOOS == "windows" {
+			addHome(filepath.Join(graiHome, "runtime", "jre-x64"))
+		}
 	}
 	if runtime.GOOS == "darwin" {
 		if out, err := exec.Command("/usr/libexec/java_home", "-v", "25+").Output(); err == nil {
@@ -571,7 +582,7 @@ func LocateJava(explicitPath, graiHome string) (string, int, error) {
 				continue
 			}
 		}
-		major, err := probeJavaMajor(abs)
+		major, err := probeJavaMajor(abs, needX64)
 		if err != nil {
 			lastErr = err
 			continue
@@ -587,14 +598,22 @@ func LocateJava(explicitPath, graiHome string) (string, int, error) {
 	return "", 0, fmt.Errorf("gpp: no Java %d+ runtime found", MinJavaMajor)
 }
 
+var x64JavaArch = regexp.MustCompile(`(?mi)^[ \t]*os\.arch[ \t]*=[ \t]*(amd64|x86_64)[ \t]*\r?$`)
 var javaVersionRe = regexp.MustCompile(`version "(\d+)(?:\.(\d+))?`)
 
-func probeJavaMajor(javaExe string) (int, error) {
+func probeJavaMajor(javaExe string, needX64 bool) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, javaExe, "-version").CombinedOutput()
+	args := []string{"-version"}
+	if needX64 {
+		args = []string{"-XshowSettings:properties", "-version"}
+	}
+	out, err := exec.CommandContext(ctx, javaExe, args...).CombinedOutput()
 	if err != nil {
 		return 0, err
+	}
+	if needX64 && !x64JavaArch.Match(out) {
+		return 0, fmt.Errorf("DuckDB requires a Windows x64 JVM, cannot use %s", javaExe)
 	}
 	m := javaVersionRe.FindSubmatch(out)
 	if m == nil {
@@ -1275,7 +1294,7 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec, disposable b
 
 	executable := spec.JarPath
 	if !spec.Native {
-		executable, _, err = LocateJava(m.cfg.JavaPath, m.cfg.GraiHome)
+		executable, _, err = LocateJavaFor(spec.ID, m.cfg.JavaPath, m.cfg.GraiHome)
 		if err != nil {
 			return nil, err
 		}

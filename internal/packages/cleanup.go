@@ -108,7 +108,7 @@ func managedJava(root *os.Root) bool {
 
 // Installed recognizes a prefetch-only installation even before first use.
 func Installed(root *os.Root) bool {
-	return marked(root, cacheMarker) || managedJava(root)
+	return marked(root, cacheMarker) || managedJava(root) || marked(root, "runtime/jre-x64/"+jreMarker)
 }
 
 // Cleanup runs with daemon startup excluded and the uninstall marker set.
@@ -141,6 +141,9 @@ func Cleanup(ctx context.Context, root *os.Root) error {
 	// Stages and GRAI's own backups go regardless of age: nothing installs
 	// while the uninstall marker is set.
 	leftovers := cleanupJavaLeftovers(root, 0)
+	if marked(root, "runtime/jre-x64/"+jreMarker) {
+		leftovers = errors.Join(leftovers, root.RemoveAll("runtime/jre-x64"))
+	}
 	if managedJava(root) {
 		return errors.Join(leftovers, root.RemoveAll("runtime/jre"))
 	}

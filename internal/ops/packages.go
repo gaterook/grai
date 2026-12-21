@@ -147,7 +147,7 @@ func (e *Engine) configurePackagedHost(spec *gpp.HostSpec, mod ModuleInfo) error
 			}
 			startup.TypeToolHashes[id] = tools
 		}
-		return idx.PrepareAsset(ctx, e.homeDir, asset, e.javaPath != "")
+		return idx.PrepareAsset(ctx, e.homeDir, asset, e.javaPath)
 	}
 	return nil
 }

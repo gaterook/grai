@@ -230,7 +230,37 @@ func TestJavaVendorArchive(t *testing.T) {
 	if err := activateJava(t.Context(), home, "", a); err != nil {
 		t.Fatal(err)
 	}
-	if p, _, err := gpp.LocateJava("", home); err != nil || !strings.HasPrefix(p, filepath.Join(home, "runtime", "jre")+string(os.PathSeparator)) {
+	if p, _, err := gpp.LocateJava("", home); err != nil || !strings.HasPrefix(p, filepath.Join(home, "runtime", privateJavaDir(a))+string(os.PathSeparator)) {
 		t.Fatalf("did not locate private Java 25, got %q %v", p, err)
+	}
+}
+
+func TestCleanupPrivateX64Runtime(t *testing.T) {
+	for _, managed := range []bool{false, true} {
+		home := t.TempDir()
+		dir := filepath.Join(home, "runtime", "jre-x64")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if managed {
+			if err := os.WriteFile(filepath.Join(dir, jreMarker), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		root, err := os.OpenRoot(home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if Installed(root) != managed {
+			t.Fatal("unexpected Java ownership")
+		}
+		err = Cleanup(t.Context(), root)
+		root.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(dir); managed && !os.IsNotExist(err) || !managed && err != nil {
+			t.Errorf("managed=%v, stat: %v", managed, err)
+		}
 	}
 }

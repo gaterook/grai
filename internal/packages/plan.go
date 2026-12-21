@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"strings"
 	"sync"
 )
@@ -65,6 +66,14 @@ func (idx Index) Prime(ctx context.Context, home, kind string, log io.Writer) er
 			java = true
 		}
 	}
+	// A full offline cache must also work on Windows machines whose
+	// current Java can run H2 and Access but cannot load DuckDB.
+	javaModule := kind
+	if kind == "" {
+		if _, ok := idx.Find("duckdb"); ok {
+			javaModule = "duckdb"
+		}
+	}
 	var mu sync.Mutex
 	var failures []error
 	record := func(id string, err error) {
@@ -93,7 +102,7 @@ func (idx Index) Prime(ctx context.Context, home, kind string, log io.Writer) er
 					return
 				}
 				if a.ID == "java-25" {
-					record(a.ID, PrefetchJava(ctx, home, s.JavaBase))
+					record(a.ID, provisionJava(ctx, home, s.JavaBase, javaModule, "", false))
 					continue
 				}
 				record(a.ID, s.prefetch(ctx, home, a))
@@ -112,10 +121,10 @@ func (idx Index) Prepare(ctx context.Context, home, kind string) error {
 	if !ok {
 		return fmt.Errorf("unknown packaged connector %q", kind)
 	}
-	return idx.PrepareAsset(ctx, home, a, false)
+	return idx.PrepareAsset(ctx, home, a, "")
 }
 
-func (idx Index) PrepareAsset(ctx context.Context, home string, a Asset, haveJava bool) error {
+func (idx Index) PrepareAsset(ctx context.Context, home string, a Asset, explicitJava string) error {
 	s := LoadSources(home, idx.Version)
 	if _, err := s.activate(ctx, home, a); err != nil {
 		return fmt.Errorf("%s: %w", a.ID, err)
@@ -130,8 +139,8 @@ func (idx Index) PrepareAsset(ctx context.Context, home string, a Asset, haveJav
 	if _, err := s.activate(ctx, home, host); err != nil {
 		return fmt.Errorf("plugin-host: %w", err)
 	}
-	if haveJava {
+	if explicitJava != "" && !(runtime.GOOS == "windows" && a.ID == "duckdb") {
 		return nil
 	}
-	return EnsureJava(ctx, home, s.JavaBase)
+	return provisionJava(ctx, home, s.JavaBase, a.ID, explicitJava, true)
 }

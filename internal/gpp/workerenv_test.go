@@ -93,3 +93,18 @@ func TestNativeWorkersGetTheUserHome(t *testing.T) {
 		}
 	}
 }
+
+func TestWindowsDuckDBJavaArch(t *testing.T) {
+	for line, want := range map[string]bool{
+		"    os.arch = amd64\r\n":                        true,
+		"os.arch=x86_64\n":                               true,
+		"os.arch = aarch64\r\n":                          false,
+		"os.arch = x86\n":                                false,
+		"os.arch = aarch64\n    other.os.arch = amd64\n": false,
+		"openjdk version \"25\"\n":                       false,
+	} {
+		if x64JavaArch.MatchString(line) != want {
+			t.Errorf("unexpected JVM architecture for %q", line)
+		}
+	}
+}
