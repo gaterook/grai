@@ -128,6 +128,19 @@ func result(out object, text string) gpp.ToolResult {
 func (a *action) change(ctx context.Context, client *mongo.Client, p gpp.ExecuteParams, start time.Time) (gpp.ToolResult, error) {
 	out := object{"tool": a.tool, "database": a.Database, "collection": a.Collection, "connection": p.Connection.Name}
 	comment := "gaterook " + p.CallID
+	// unknown reports a change that failed without an answer from the
+	// server. Once the change was sent, its outcome is unknown, whatever
+	// the guard refused afterwards. Before that, a refused reply says why
+	// nothing was sent.
+	sent := a.wire.commands.Load()
+	unknown := func() error {
+		if a.wire.commands.Load() == sent {
+			if err := a.refusal(); err != nil {
+				return err
+			}
+		}
+		return errUncertain
+	}
 	if a.tool == "mongo_insert" {
 		col := client.Database(a.Database).Collection(a.Collection, options.Collection().SetWriteConcern(writeconcern.W1()))
 		docs := get(a.command, "documents").(bson.A)
@@ -135,7 +148,7 @@ func (a *action) change(ctx context.Context, client *mongo.Client, p gpp.Execute
 		if err != nil {
 			var bulk mongo.BulkWriteException
 			if !errors.As(err, &bulk) || len(bulk.WriteErrors) == 0 || bulk.WriteConcernError != nil {
-				return gpp.ToolResult{}, errUncertain
+				return gpp.ToolResult{}, unknown()
 			}
 			fail := bulk.WriteErrors[0]
 			out["requestedCount"] = len(docs)
@@ -166,11 +179,14 @@ func (a *action) change(ctx context.Context, client *mongo.Client, p gpp.Execute
 	}
 	reply, err := command(ctx, client, db, add(a.command, "comment", comment), readpref.Primary())
 	if err != nil || get(reply, "writeConcernError") != nil || first(get(reply, "writeErrors")) != nil {
+		// Only a server that answered rejected the command. The driver
+		// reports a lost connection, or a reply the guard refused, as a
+		// command error of code 0 with a network error label.
 		var cmd mongo.CommandError
-		if errors.As(err, &cmd) && cmd.Code != 50 && cmd.Code != 64 {
+		if errors.As(err, &cmd) && cmd.Code != 50 && cmd.Code != 64 && !mongo.IsNetworkError(err) && !mongo.IsTimeout(err) {
 			return gpp.ToolResult{}, worker.PublicError(fmt.Sprintf("MongoDB rejected the command (code %d).", cmd.Code))
 		}
-		return gpp.ToolResult{}, errUncertain
+		return gpp.ToolResult{}, unknown()
 	}
 	n := number(get(reply, "n"))
 	// Taken when the server has answered: the size upsertedID works out
@@ -244,14 +260,14 @@ func (a *action) read(ctx context.Context, client *mongo.Client, p gpp.ExecutePa
 	case "mongo_count":
 		n, err := readCount(ctx, client, a.Database, cmd, a.pref)
 		if err != nil {
-			return gpp.ToolResult{}, readErr(err)
+			return gpp.ToolResult{}, a.readErr(err)
 		}
 		out["count"], out["estimated"] = n, a.Estimate
 		empty = n == 0
 	case "mongo_explain":
 		reply, err := command(ctx, client, a.Database, cmd, a.pref)
 		if err != nil {
-			return gpp.ToolResult{}, readErr(err)
+			return gpp.ToolResult{}, a.readErr(err)
 		}
 		out["operation"] = get(a.command, "explain").(bson.D)[0].Key
 		out["verbosity"], out["readPreference"] = a.Verbosity, a.Connection.ReadPreference
@@ -263,7 +279,7 @@ func (a *action) read(ctx context.Context, client *mongo.Client, p gpp.ExecutePa
 	default:
 		cur, err := client.Database(a.Database).RunCommandCursor(ctx, cmd, options.RunCmd().SetReadPreference(a.pref))
 		if err != nil {
-			return gpp.ToolResult{}, errRead
+			return gpp.ToolResult{}, a.readErr(err)
 		}
 		defer cur.Close(ctx)
 		docs := []json.RawMessage{}
@@ -279,7 +295,7 @@ func (a *action) read(ctx context.Context, client *mongo.Client, p gpp.ExecutePa
 			var doc bson.D
 			if err := unmarshal(cur.Current, &doc); err != nil {
 				if err != errWide {
-					return gpp.ToolResult{}, readErr(err)
+					return gpp.ToolResult{}, a.readErr(err)
 				}
 				// GRAI does not decode a document this wide. End the
 				// result here, as the size limit does, with a warning.
@@ -312,11 +328,21 @@ func (a *action) read(ctx context.Context, client *mongo.Client, p gpp.ExecutePa
 			docs = append(docs, data)
 			lines = append(lines, string(data))
 		}
+		spent := false
 		if err := cur.Err(); err != nil {
-			if !mongo.IsTimeout(err) || len(docs) == 0 {
+			refusal := a.refusal()
+			switch {
+			case refusal == errAllowance && len(docs) > 0:
+				// The call read all the replies it may. End the result
+				// here, as the size limit does.
+				why, spent = "size_limit", true
+			case refusal != nil:
+				return gpp.ToolResult{}, refusal
+			case !mongo.IsTimeout(err) || len(docs) == 0:
 				return gpp.ToolResult{}, errRead
+			default:
+				why = "timeout"
 			}
-			why = "timeout"
 		}
 		out["documents"], out["returned"], out["bytes"] = docs, len(docs), total
 		out["truncated"], out["truncatedReason"], out["readPreference"] = why != nil, why, a.Connection.ReadPreference
@@ -324,6 +350,8 @@ func (a *action) read(ctx context.Context, client *mongo.Client, p gpp.ExecutePa
 			warnings = append(warnings, fmt.Sprintf("Shortened %d long values or field names. Project only the fields you need.", cut))
 		}
 		switch {
+		case spent:
+			warnings = append(warnings, "MongoDB sent more than GRAI reads in one call, 64 MiB of replies in all. Project fewer fields or ask for fewer documents.")
 		case wide:
 			warnings = append(warnings, "A document has more than 262,144 fields and array items, more than GRAI reads. Project fewer fields.")
 		case why == "size_limit" && len(docs) == 0:
@@ -388,7 +416,7 @@ func (a *action) stats(ctx context.Context, client *mongo.Client, p gpp.ExecuteP
 			return nil
 		})
 		if err != nil {
-			return gpp.ToolResult{}, readErr(err)
+			return gpp.ToolResult{}, a.readErr(err)
 		}
 	}
 	out := object{"database": a.Database, "collections": len(names), "truncated": truncated, "documents": 0, "storageBytes": 0, "indexBytes": 0}
@@ -403,7 +431,7 @@ func (a *action) stats(ctx context.Context, client *mongo.Client, p gpp.ExecuteP
 			return nil
 		})
 		if err != nil {
-			return gpp.ToolResult{}, readErr(err)
+			return gpp.ToolResult{}, a.readErr(err)
 		}
 	}
 	return result(out, ""), nil

@@ -58,6 +58,9 @@ type settings struct {
 	tlsConfig      *tls.Config
 	auto           bool
 	pref           *readpref.ReadPref
+	// wire is what the wire guards of the call's connections share, from
+	// open on.
+	wire *wireState
 }
 
 var errConfig = worker.PublicError("Check the MongoDB host or URI, credentials, TLS options and namespace settings.")
@@ -227,12 +230,6 @@ func parseConfig(cfg gpp.ConnectionConfig) (settings, error) {
 	return s, nil
 }
 
-type dialer struct{ worker.Session }
-
-func (d dialer) DialContext(ctx context.Context, _ string, address string) (net.Conn, error) {
-	return d.Dial(ctx, address)
-}
-
 func (s *settings) credential(ctx context.Context, w worker.Session, cfg gpp.ConnectionConfig) (*options.Credential, error) {
 	if s.Credentials.Mechanism == "none" {
 		return nil, nil
@@ -274,35 +271,70 @@ func (s *settings) open(ctx context.Context, w worker.Session, cfg gpp.Connectio
 	if err != nil {
 		return nil, err
 	}
+	s.wire = newWireState()
 	if s.auto {
 		t, err := s.detect(ctx, w, opts.Hosts, wait)
 		if err != nil {
-			return nil, errDial
+			return nil, s.dialErr()
 		}
 		s.tlsConfig = t
 	}
-	opts.SetTLSConfig(s.tlsConfig)
+	// The dialer does the TLS handshake with the configuration the driver
+	// used to get, and puts a wire guard above it. The driver sees
+	// plaintext, and negotiates no compression: the guard refuses
+	// compressed replies. Compressor options in the URI are still accepted.
+	opts.SetDialer(dialer{Session: w, tls: s.tlsConfig, wire: s.wire}).SetTLSConfig(nil).SetCompressors(nil)
 	if credential != nil {
 		opts.SetAuth(*credential)
 	}
 	client, err := mongo.Connect(opts)
 	if err != nil {
-		return nil, errDial
+		return nil, s.dialErr()
 	}
 	return client, nil
 }
 
-// options builds the driver options of a connection, TLS and credentials
-// aside. ApplyURI resolves the SRV and TXT records of a mongodb+srv URI.
+// refusal returns why the wire guard refused a reply in this call, or nil.
+func (s *settings) refusal() error { return s.wire.refusal() }
+
+// dialErr reports a connection that failed: the reply the guard refused, if
+// it refused one, or errDial.
+func (s *settings) dialErr() error {
+	if err := s.refusal(); err != nil {
+		return err
+	}
+	return errDial
+}
+
+// readErr reports a command that failed: the document GRAI refused, the
+// reply the guard refused, or errRead.
+func (s *settings) readErr(err error) error {
+	if refused(err) {
+		return err
+	}
+	if err := s.refusal(); err != nil {
+		return err
+	}
+	return errRead
+}
+
+// options builds the driver options of a connection, TLS, credentials and
+// the dialer aside. ApplyURI resolves the SRV and TXT records of a
+// mongodb+srv URI.
 func (s *settings) options(w worker.Session, wait time.Duration) (*options.ClientOptions, error) {
-	opts := options.Client().ApplyURI(s.uri).SetAppName("GateRook").SetDialer(dialer{w}).
+	opts := options.Client().ApplyURI(s.uri).SetAppName("GateRook").
 		SetMaxPoolSize(uint64(max(1, min(10, s.Advanced.PoolSize)))).SetMinPoolSize(0).SetRetryWrites(false).SetRetryReads(false).
 		SetReadPreference(s.pref).SetServerSelectionTimeout(wait).SetConnectTimeout(wait).
-		// Without this, the driver posts to every OCSP responder named by a
-		// server certificate that verifies, and a draft can supply the CA
-		// that signs it. Those requests bypass the dialer and its egress
-		// grant, and the driver reads their answers without a size limit.
-		// Stapled OCSP responses are still checked.
+		// GRAI's dialer does the TLS handshake with Go's crypto/tls, which
+		// checks no certificate revocation: it posts to no OCSP responder
+		// and ignores a stapled OCSP response, so a staple that reports the
+		// certificate revoked, or its absence for a Must-Staple certificate,
+		// no longer fails the connection as it did when the driver did the
+		// handshake. The driver posted to every OCSP responder named by a
+		// server certificate that verified, outside the dialer and its
+		// egress grant, and read the answers without a size limit; a draft
+		// can supply the CA that signs such a certificate. This option
+		// keeps those requests off should the driver ever do TLS again.
 		SetDisableOCSPEndpointCheck(true)
 	if err := opts.Validate(); err != nil {
 		// A DNS server that cannot be reached, times out or fails says
@@ -385,7 +417,7 @@ func (s settings) detect(ctx context.Context, w worker.Session, seeds []string, 
 			stop()
 			return nil, errDial
 		}
-		client, err := mongo.Connect(options.Client().SetHosts([]string{seed}).SetDialer(dialer{w}).SetDirect(true).SetServerSelectionTimeout(wait))
+		client, err := mongo.Connect(options.Client().SetHosts([]string{seed}).SetDialer(dialer{Session: w, wire: s.wire}).SetDirect(true).SetServerSelectionTimeout(wait))
 		if err == nil {
 			err = client.Database("admin").RunCommand(probe, bson.D{{Key: "hello", Value: 1}}).Err()
 			client.Disconnect(probe)

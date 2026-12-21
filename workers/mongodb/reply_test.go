@@ -519,7 +519,8 @@ func TestServerStrings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &server{t: t, setName: long, raw: map[string][]byte{"buildinfo": build, "connectionstatus": status}}
+	// Hello replies are at most 64 KiB, which the wire guard checks.
+	s := &server{t: t, setName: long[:60<<10], raw: map[string][]byte{"buildinfo": build, "connectionstatus": status}}
 	res := probe(ctx, s.session(), gpp.TestParams{Connection: config})
 	if !res.OK || len(res.ServerVersion) > 1024 || !strings.HasPrefix(res.ServerVersion, "MongoDB 999") || len(res.Identity) > 1024 || len(res.Details) > 16<<10 || len(res.MetadataUpdate) > 4<<10 {
 		t.Fatalf("%+v", res.Error)
@@ -539,7 +540,7 @@ func TestServerStrings(t *testing.T) {
 		t.Fatalf("%v %d", err, len(r.Value))
 	}
 	// A setName that is not a string is left out rather than echoed.
-	names := make(bson.A, 1024)
+	names := make(bson.A, 60)
 	for i := range names {
 		names[i] = strings.Repeat("r", 1<<10)
 	}
@@ -550,6 +551,15 @@ func TestServerStrings(t *testing.T) {
 	res = probe(ctx, (&server{t: t, raw: map[string][]byte{"hello": hello}}).session(), gpp.TestParams{Connection: config})
 	if !res.OK || len(res.Details) > 16<<10 || !bytes.Contains(res.Details, []byte(`"setName":null`)) || !bytes.Contains(res.Details, []byte(`"topology":"replicaSet"`)) {
 		t.Fatalf("%+v %.300s", res.Error, res.Details)
+	}
+	// A longer hello reply is refused, and not retried as isMaster.
+	hello, err = bson.Marshal(add(d("setName", strings.Repeat("r", 64<<10)), "ok", 1.0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res = probe(ctx, (&server{t: t, raw: map[string][]byte{"hello": hello, "ismaster": document(okElement)}}).session(), gpp.TestParams{Connection: config})
+	if res.OK || res.Error.Message != errReply.Error() {
+		t.Fatalf("%+v", res.Error)
 	}
 	// Legitimate values come back unchanged.
 	res = probe(ctx, (&server{t: t, setName: "rs0"}).session(), gpp.TestParams{Connection: config})

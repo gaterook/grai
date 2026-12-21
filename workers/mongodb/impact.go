@@ -30,6 +30,9 @@ func (a *action) impact(ctx context.Context, w worker.Session, p gpp.PreparePara
 	client, err := a.open(ctx, w, p.Connection)
 	if err != nil {
 		if rename {
+			if refusal := a.refusal(); refusal != nil {
+				return refusal.Error()
+			}
 			return unverified
 		}
 		return ""
@@ -54,6 +57,9 @@ func (a *action) impact(ctx context.Context, w worker.Session, p gpp.PreparePara
 			return err.Error()
 		}
 		if err != nil || uuid == nil {
+			if refusal := a.refusal(); refusal != nil {
+				return refusal.Error()
+			}
 			return unverified
 		}
 		a.command = add(a.command, "collectionUUID", bson.Binary{Subtype: 4, Data: uuid})

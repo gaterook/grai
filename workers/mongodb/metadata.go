@@ -85,7 +85,7 @@ func health(ctx context.Context, w worker.Session, p gpp.TestParams) gpp.HealthR
 					return gpp.HealthResult{State: "HEALTHY", LatencyMs: time.Since(start).Milliseconds()}
 				}
 			}
-			err = errDial
+			err = s.dialErr()
 		}
 	}
 	return gpp.HealthResult{State: "UNREACHABLE", Message: err.Error()}
@@ -171,14 +171,14 @@ func probe(ctx context.Context, w worker.Session, p gpp.TestParams) gpp.TestResu
 	defer client.Disconnect(ctx)
 	primary := readpref.Primary()
 	if client.Ping(ctx, primary) != nil {
-		return fail(errDial.Error())
+		return fail(s.dialErr().Error())
 	}
 	connect := time.Since(start).Milliseconds()
 	var latency []int64
 	for range 3 {
 		t := time.Now()
 		if client.Ping(ctx, primary) != nil {
-			return fail(errDial.Error())
+			return fail(s.dialErr().Error())
 		}
 		latency = append(latency, time.Since(t).Milliseconds())
 	}
@@ -186,16 +186,16 @@ func probe(ctx context.Context, w worker.Session, p gpp.TestParams) gpp.TestResu
 	admin := func(cmd bson.D) (bson.D, error) { return command(ctx, client, "admin", cmd, primary) }
 	build, err := admin(d("buildInfo", 1))
 	if err != nil {
-		return fail(readErr(err).Error())
+		return fail(s.readErr(err).Error())
 	}
 	version := clip(str(get(build, "version")))
 	hello, err := admin(d("hello", 1))
-	if err != nil && !refused(err) {
+	if err != nil && !refused(err) && s.refusal() == nil {
 		// Older servers know only isMaster.
 		hello, err = admin(d("isMaster", 1))
 	}
 	if err != nil {
-		return fail(readErr(err).Error())
+		return fail(s.readErr(err).Error())
 	}
 	topology := "standalone"
 	if get(hello, "msg") == "isdbgrid" {
@@ -205,11 +205,11 @@ func probe(ctx context.Context, w worker.Session, p gpp.TestParams) gpp.TestResu
 	}
 	status, err := admin(add(d("connectionStatus", 1), "showPrivileges", true))
 	if err != nil {
-		return fail(readErr(err).Error())
+		return fail(s.readErr(err).Error())
 	}
 	names, err := databases(ctx, client)
 	if err != nil {
-		return fail(readErr(err).Error())
+		return fail(s.readErr(err).Error())
 	}
 	id, perm := permissions(get(status, "authInfo"), names)
 	available := []string{}
@@ -282,7 +282,7 @@ func suggest(ctx context.Context, w worker.Session, p gpp.SuggestParams) gpp.Sug
 	defer client.Disconnect(ctx)
 	names, err := databases(ctx, client)
 	if err != nil {
-		return gpp.Suggestions{Notes: []string{readErr(err).Error()}}
+		return gpp.Suggestions{Notes: []string{s.readErr(err).Error()}}
 	}
 	suggestions := gpp.SuggestedField{Source: "the server", Complete: true}
 	for _, db := range names {
@@ -306,7 +306,7 @@ func describe(ctx context.Context, w worker.Session, p gpp.DescribeConnectionPar
 	defer client.Disconnect(ctx)
 	build, err := command(ctx, client, "admin", d("buildInfo", 1), readpref.Primary())
 	if err != nil {
-		return empty, readErr(err)
+		return empty, s.readErr(err)
 	}
 	out := object{"server": object{"product": "MongoDB", "version": text(get(build, "version"))}, "defaultDatabase": nil, "namespaceAllowlist": append([]string{}, s.Advanced.NamespaceAllowlist...), "readPreference": s.Connection.ReadPreference,
 		"readsOnly": "Use mongo_find, mongo_aggregate, mongo_count, mongo_explain and storage statistics for reads.",
@@ -326,13 +326,13 @@ func describe(ctx context.Context, w worker.Session, p gpp.DescribeConnectionPar
 		}
 		detail, err := describeObject(ctx, client, db, c, s.pref, p.CallID)
 		if err != nil {
-			return empty, readErr(err)
+			return empty, s.readErr(err)
 		}
 		out["object"] = detail
 		return gpp.DescribeConnectionResult{Value: raw(out)}, nil
 	}
 	if err != nil {
-		return empty, readErr(err)
+		return empty, s.readErr(err)
 	}
 	items := []object{}
 	truncated := false

@@ -60,13 +60,6 @@ func refused(err error) bool {
 	return err == errNested || err == errWide || err == errMalformed || err == errKeys
 }
 
-func readErr(err error) error {
-	if refused(err) {
-		return err
-	}
-	return errRead
-}
-
 // checkDoc checks a document that GRAI decodes whole.
 func checkDoc(b []byte) error {
 	_, err := walk(b, maxElements, nil)
