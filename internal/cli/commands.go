@@ -758,6 +758,10 @@ func (a *App) cmdTools(ctx context.Context, args []string) error {
 		if *asJSON {
 			return a.writeJSON(out)
 		}
+		if out["status"] == "pending_approval" {
+			a.printReview(out)
+			return nil
+		}
 		fmt.Fprintf(a.Stdout, "Tool mode result: %v\n", out["status"])
 		return nil
 

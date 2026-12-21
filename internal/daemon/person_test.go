@@ -181,3 +181,41 @@ func TestCLITrustAndEnableNeedPersonAndDeleteOnlyDisables(t *testing.T) {
 		t.Fatalf("saved connection enabled=%v configVersion=%d err=%v", saved.Enabled, saved.ConfigVersion, err)
 	}
 }
+
+func TestCLIToolModeOpensOnlyRequestsForMoreAccess(t *testing.T) {
+	home := testHome(t)
+	opened := make(chan string, 2)
+	d := launchTestDaemon(t, home, RunConfig{BrowserOpener: func(u string) error { opened <- u; return nil }}).daemon(t)
+	ctx := t.Context()
+	conn := savedCLIConnection(t, d)
+	change := func(mode string) map[string]any {
+		t.Helper()
+		args := map[string]string{"connection": conn.Name, "tool": "sql_query", "mode": mode}
+		var out map[string]any
+		if err := CallCLIIfRunning(ctx, home, "tools/mode", args, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	if out := change("OFF"); out["status"] != "updated" || len(opened) != 0 {
+		t.Fatalf("restricting access: %+v", out)
+	}
+	out := change("READ_ONLY")
+	id, _ := out["changeRequestHandle"].(string)
+	if out["status"] != "pending_approval" || out["approval"] != nil || out["card"] == nil || id == "" || out["opened"] != true || len(opened) != 1 {
+		t.Fatalf("requesting access: %+v", out)
+	}
+	if a, err := d.engine.GetApproval(ctx, id); err != nil || a.Status != store.ApprovalStatusPending || a.ClientLabel != "cli" {
+		t.Fatalf("request status=%q label=%q error=%v", a.Status, a.ClientLabel, err)
+	}
+	detail, err := d.engine.DescribeConnection(ctx, conn.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range detail.Tools {
+		if tool.ToolName == "sql_query" && tool.Mode == "OFF" {
+			return
+		}
+	}
+	t.Fatal("sql_query must stay off until the request is approved")
+}

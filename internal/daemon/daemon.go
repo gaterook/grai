@@ -654,8 +654,10 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 			Mode       string `json:"mode"`
 			Reason     string `json:"reason"`
 		}
-		_ = json.Unmarshal(params, &p)
-		// Try tighten first; if weakening is requested from CLI, create a change_request approval.
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		// The CLI can restrict access directly. More access needs the person's approval.
 		tp, err := d.engine.TightenToolMode(ctx, p.Endpoint, p.Connection, p.Tool, p.Mode, "cli-user", p.Reason)
 		if errors.Is(err, ops.ErrCannotWeaken) {
 			card, ap, rerr := d.engine.RequestPolicyChange(ctx, ops.RequestPolicyChangeRequest{
@@ -670,7 +672,11 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 			if rerr != nil {
 				return nil, rerr
 			}
-			return map[string]any{"status": "pending_approval", "approval": ap, "card": card}, nil
+			_, openErr := d.webSrv.OpenInBrowser(ctx, web.ScreenApproval, ap.ID, "")
+			return map[string]any{
+				"status": "pending_approval", "changeRequestHandle": ap.ID,
+				"card": card, "opened": openErr == nil,
+			}, nil
 		}
 		if err != nil {
 			return nil, err
