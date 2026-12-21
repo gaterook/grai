@@ -283,11 +283,17 @@ func TestBrowserSettingsNavigationAndAssets(t *testing.T) {
 				t.Error("all settings tabs and icons must remain visible on standalone pages")
 			}
 			if name == "console" {
+				if !strings.Contains(header, `id="grai-home" href="#overview"`) {
+					t.Fatal("logo must navigate to the overview tab")
+				}
 				js := extractBetween(t, html, `<script type="module">`, "</script>")
 				if strings.Contains(js, "from './") || !strings.Contains(js, "function mountOverview(") || !strings.Contains(js, "function renderInsights(") {
 					t.Fatal("console modules must be embedded in the script")
 				}
 				return
+			}
+			if !strings.Contains(header, `id="grai-home" href="/console#overview"`) {
+				t.Fatal("standalone logo must link back to the console overview")
 			}
 			current := "connections"
 			if name == "approval-card" {

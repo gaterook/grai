@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/gaterook/grai/internal/ops"
+	"github.com/gaterook/grai/internal/platform"
 	"github.com/gaterook/grai/internal/store"
 	"github.com/gaterook/grai/ui"
 )
@@ -97,6 +98,9 @@ type Server struct {
 	srv     *http.Server
 	baseURL string
 	port    int
+	// The daemon can show only one key picker across all signed-in pages.
+	pickSSHKey   func(context.Context) (string, error)
+	cancelPicker context.CancelFunc
 	// peerHooks are the system parts of the peer check (tests replace them), and peer
 	// is the check of the page's current run (G-11).
 	peerHooks peerHooks
@@ -116,7 +120,7 @@ func New(engine *ops.Engine) (*Server, error) {
 	if engine == nil {
 		return nil, errors.New("web: ops.Engine is required")
 	}
-	return &Server{engine: engine, peerHooks: systemPeerHooks()}, nil
+	return &Server{engine: engine, peerHooks: systemPeerHooks(), pickSSHKey: platform.PickSSHKey}, nil
 }
 
 // EnsureStarted binds 127.0.0.1:0 if not already listening and returns http://127.0.0.1:<port>.
@@ -165,6 +169,9 @@ func (s *Server) Port() int {
 func (s *Server) Close(ctx context.Context) error {
 	s.mu.Lock()
 	srv := s.srv
+	if s.cancelPicker != nil {
+		s.cancelPicker()
+	}
 	if s.downloads != nil {
 		s.downloads.cancel()
 		s.downloads = nil
@@ -588,6 +595,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/connections/databases", s.apiGuard(s.apiDiscoverDatabases))
 	mux.HandleFunc("POST /api/connections/projects", s.apiGuard(s.apiDiscoverProjects))
 	mux.HandleFunc("POST /api/connections/browse-files", s.apiGuard(s.apiBrowseRemoteFiles))
+	mux.HandleFunc("POST /api/connections/pick-ssh-key", s.apiGuard(s.apiPickSSHKey))
 	mux.HandleFunc("GET /api/connections/{id}", s.apiGuard(s.apiGetConnectionDetail))
 	mux.HandleFunc("PUT /api/connections/{id}", s.apiGuard(s.apiUpdateConnection))
 	mux.HandleFunc("DELETE /api/connections/{id}", s.apiGuard(s.apiDeleteConnection))

@@ -249,12 +249,6 @@ td.grai-log-value {
   cursor: default;
 }
 
-#service-start {
-  justify-content: center;
-  min-block-size: calc(4 * var(--gw-space-12));
-  border-style: dashed;
-}
-
 .grai-col-access .grai-row {
   flex-wrap: nowrap;
 }
@@ -538,6 +532,48 @@ td.grai-log-value {
 
 .grai-details[open] > summary {
   margin-bottom: var(--gw-space-3);
+}
+
+.grai-ssh-address {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(5.5rem, 20%, 8rem);
+  align-items: start;
+  gap: var(--gw-space-3);
+}
+
+.grai-ssh-address > *,
+.grai-ssh-key > input {
+  min-width: 0;
+}
+
+.grai-ssh-key {
+  display: flex;
+  gap: var(--gw-space-2);
+}
+
+.grai-ssh-key > input {
+  flex: 1 1 0;
+}
+
+.grai-ssh-key > button {
+  flex: none;
+  white-space: nowrap;
+}
+
+.grai-ssh-advanced {
+  border-block-start: var(--gw-border-width-default) solid var(--gw-color-border-subtle);
+  padding-block-start: var(--gw-space-3);
+}
+
+.grai-ssh-advanced > summary {
+  cursor: pointer;
+  font-size: var(--gw-type-ui-size);
+  font-weight: var(--gw-font-weight-medium);
+  color: var(--gw-color-text-secondary);
+}
+
+.grai-ssh-advanced[open] > summary {
+  margin-block-end: var(--gw-space-3);
 }
 
 .grai-console-grid {
