@@ -12,7 +12,7 @@
     irm https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.ps1 | iex
 
 .EXAMPLE
-    .\install.ps1 -Version v0.6.0
+    .\install.ps1 -Version v0.7.0
 #>
 [CmdletBinding()]
 param(
@@ -184,7 +184,7 @@ function Resolve-LatestVersion([string]$RepoSlug, [string]$TmpDir) {
     Invoke-GraiDownload "https://api.github.com/repos/$RepoSlug/releases/latest" $file
     $release = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
     if (-not $release -or -not $release.tag_name) {
-        throw "Could not resolve latest release tag for $RepoSlug. Pass -Version v0.6.0 explicitly."
+        throw "Could not resolve latest release tag for $RepoSlug. Pass -Version v0.7.0 explicitly."
     }
     return [string]$release.tag_name
 }
@@ -424,7 +424,7 @@ try {
     }
     $Ver = $Version.TrimStart("v", "V")
     if ($Ver -cnotmatch '^[0-9][0-9A-Za-z.+-]*\z') {
-        throw "Invalid GRAI version '$Version' (expected e.g. v0.6.0)."
+        throw "Invalid GRAI version '$Version' (expected e.g. v0.7.0)."
     }
     $Tag = "v$Ver"
     if (-not $BaseUrl) {

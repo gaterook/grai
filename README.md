@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.
 To install a specific release with the current installer, use the version flag.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.sh | sh -s -- --version v0.6.0
+curl -fsSL https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.sh | sh -s -- --version v0.7.0
 ```
 
 ### Windows (PowerShell)
@@ -49,9 +49,9 @@ irm https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.ps1 | i
 
 ### Manual Download (GitHub Releases)
 
-Download prebuilt archives, per-platform Claude Desktop `.mcpb` bundles, `grai-runtime-0.6.0.{tar.gz,zip}`, `checksums.txt`, and `manifest.json` from [GitHub Releases (`v0.6.0`)](https://github.com/gaterook/grai/releases/tag/v0.6.0).
+Choose the CLI archive or Claude Desktop `.mcpb` bundle for your operating system and CPU from [GRAI v0.7.0](https://github.com/gaterook/grai/releases/tag/v0.7.0). Use `checksums.txt` to verify the download. The CLI downloads individual connector packages as needed. Run `grai packages prefetch` before working offline.
 
-> **Note:** Manual archives and the original `v0.6.0` scripts omit Java. Run the current installer above for automatic Java setup. Run `grai doctor` to check the selected Java path and connector JARs.
+**Upgrading from 0.6.0?** Update every installed copy of GRAI and keep the same OS account and GRAI home. The first writable start upgrades the vault. Read the [upgrade and recovery notes](internal/vault/UPGRADE.md) before switching versions.
 
 ## Quick Start
 

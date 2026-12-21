@@ -2207,7 +2207,7 @@ export function mountConnectionEdit(win, options = {}) {
 
   const transport = createTransport(win, {
     ...options,
-    appInfo: { name: 'GRAI connection edit', version: '0.6.0' },
+    appInfo: { name: 'GRAI connection edit', version: '0.7.0' },
     displayModes: ['fullscreen', 'inline'],
     onReady({ mode, bootstrap }) {
       syncThemeButtons();
