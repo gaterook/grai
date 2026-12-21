@@ -7,8 +7,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
@@ -121,9 +123,13 @@ final class DuckDbFiles {
     if (gaterookHome != null && gaterooks(real, gaterookHome)) {
       throw ConnectorException.denied("GateRook's own files can't be the database of a connection.");
     }
+    if (!DuckDbAccess.allowedFileName(p) || DuckDbAccess.blocked(real, false)) {
+      throw DuckDbAccess.denied();
+    }
+    verifyDatabaseFiles(real);
     byte[] head = new byte[MAGIC_OFFSET + MAGIC.length];
     int read;
-    try (InputStream in = Files.newInputStream(real)) {
+    try (InputStream in = Files.newInputStream(real, LinkOption.NOFOLLOW_LINKS)) {
       read = in.readNBytes(head, 0, head.length);
     } catch (IOException | SecurityException e) {
       throw ConnectorException.badInput("GateRook may not read the database file " + p + ".");
@@ -135,6 +141,35 @@ final class DuckDbFiles {
       throw ConnectorException.badInput(p + " isn't a DuckDB database.");
     }
     return real;
+  }
+
+  /** Check DuckDB's journal and checkpoint files before any native open, including read-only opens. */
+  static void verifyDatabaseFiles(Path database) throws ConnectorException {
+    try {
+      if (!DuckDbAccess.regular(database, attributes(database))) {
+        throw DuckDbAccess.denied();
+      }
+      for (String suffix : List.of(".wal", ".wal.checkpoint", ".wal.recovery", ".tmp")) {
+        Path path = database.resolveSibling(database.getFileName() + suffix);
+        try {
+          BasicFileAttributes a = attributes(path);
+          if (suffix.equals(".tmp") && a.isDirectory() && !a.isSymbolicLink() && !a.isOther()) {
+            continue;
+          }
+          if (!DuckDbAccess.regular(path, a) || DuckDbAccess.blocked(path, false)) {
+            throw DuckDbAccess.denied();
+          }
+        } catch (NoSuchFileException ignored) {
+          // DuckDB can create a missing companion itself.
+        }
+      }
+    } catch (IOException | SecurityException | UnsupportedOperationException e) {
+      throw DuckDbAccess.denied();
+    }
+  }
+
+  private static BasicFileAttributes attributes(Path path) throws IOException {
+    return Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
   }
 
   /**
@@ -181,6 +216,9 @@ final class DuckDbFiles {
       if (database != null && database.startsWith(real)) {
         throw ConnectorException.denied("The data folder " + p + " holds the database file. DuckDB lets a statement "
             + "write files in its data folders, so keep the database file outside them, or choose a subfolder.");
+      }
+      if (DuckDbAccess.blocked(real, true)) {
+        throw DuckDbAccess.denied();
       }
       out.add(new Folder(p, real));
     }
@@ -232,7 +270,8 @@ final class DuckDbFiles {
         return true;
       }
     }
-    for (String name : List.of("gateway.db", "gateway.db-wal", "gateway.db-shm", "gateway.db-journal")) {
+    for (String name : List.of("grai.db", "grai.db-wal", "grai.db-shm", "grai.db-journal",
+        "gateway.db", "gateway.db-wal", "gateway.db-shm", "gateway.db-journal")) {
       if (same(real, home.resolve(name))) {
         return true;
       }
@@ -258,7 +297,9 @@ final class DuckDbFiles {
   static boolean writable(Path real) {
     try {
       Path folder = real.getParent();
-      return Files.isWritable(real) && folder != null && Files.isWritable(folder);
+      // GRAI grants the file and its exact journal names in the sandbox. It never grants the parent.
+      return Files.isWritable(real) && folder != null && (Files.isWritable(folder)
+          || "sandbox-exec".equals(System.getenv("MCP_GATEWAY_SANDBOX")));
     } catch (SecurityException e) {
       return false;
     }

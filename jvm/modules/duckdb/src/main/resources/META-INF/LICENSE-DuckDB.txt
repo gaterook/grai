@@ -1,9 +1,11 @@
-This package includes the DuckDB JDBC driver (org.duckdb:duckdb_jdbc 2.0.0.1, https://duckdb.org) with DuckDB's
-native libraries for macOS on Apple Silicon and Windows x64. DuckDB is distributed under the MIT License
-(https://github.com/duckdb/duckdb/blob/main/LICENSE):
+GRAI includes the DuckDB JDBC driver (org.duckdb:duckdb_jdbc 2.0.1.0, https://duckdb.org) and native
+libraries for Linux x64 and ARM64, macOS on Apple Silicon, and Windows x64. The Intel macOS library,
+when included, is built from https://github.com/duckdb/duckdb-java/tree/v2.0.1.0.
+DuckDB and DuckDB JDBC are distributed under the MIT License.
 
 The MIT License (MIT)
 
+Copyright 2018-2025 Stichting DuckDB Foundation (DuckDB JDBC)
 Copyright 2018-2026 Stichting DuckDB Foundation
 
 Permission is hereby granted, free of charge, to any person obtaining a copy

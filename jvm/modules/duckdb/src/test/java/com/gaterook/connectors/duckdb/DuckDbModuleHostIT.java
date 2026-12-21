@@ -45,9 +45,8 @@ import tools.jackson.databind.JsonNode;
  * The release JAR in a real module host, spawned as the core spawns one (docs/module-architecture.md): a child JVM with
  * the host's flags and a cleared environment, GPP/1 over its stdin and stdout, the connector's data folder as its
  * temporary folder. On macOS the host runs under {@code sandbox-exec} with the core's rules for files: GateRook's home
- * and the credential folders unreadable, nothing writable but the data folder and the devices. There DuckDB loads its
- * library from the data folder and reads the person's file, and an approved change can't open the file for writing;
- * without the sandbox the same change applies. Skipped where the JAR carries no DuckDB library for this system.
+ * and the credential folders unreadable. Checks that an approved change in the sandbox requires explicit grants
+ * for the database and its journals. Skipped where the JAR carries no DuckDB library for this system.
  */
 class DuckDbModuleHostIT {
 
@@ -130,6 +129,31 @@ class DuckDbModuleHostIT {
   }
 
   @Test
+  void anApprovedChangeUsesTheExactMacSandboxFileGrants() throws Exception {
+    Assumptions.assumeTrue(System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("mac")
+        && Files.isExecutable(Path.of("/usr/bin/sandbox-exec")), "sandbox-exec is macOS's");
+    start(true, true);
+    TestResult result = test();
+    assertThat(result.ok()).as(String.valueOf(result.error()) + " " + stderr).isTrue();
+    assertThat(result.details().path("writable").asBoolean()).isTrue();
+    ToolResult done = WireCodec.result(execute(TestCalls.sql("duckdb_execute", "INSERT INTO orders VALUES (3, 1.00)"),
+        true));
+    assertThat(done.isError()).as(done.content().toString()).isFalse();
+    ToolResult count = WireCodec.result(execute(TestCalls.sql("duckdb_query", "SELECT count(*) FROM orders"), false));
+    assertThat(count.table().rows().get(0).get(0).asInt()).isEqualTo(3);
+  }
+
+  @Test
+  void protectedRootsAreAppliedInTheRealHost() throws Exception {
+    start(false);
+    Path original = database;
+    database = TestCalls.database(temp.resolve("protected").resolve("hidden.duckdb"), "CREATE TABLE hidden (i INT)");
+    assertThat(test().ok()).isFalse();
+    database = original;
+    assertThat(test().ok()).isTrue();
+  }
+
+  @Test
   void anApprovedChangeAppliesWhereTheHostMayWriteTheFile() throws Exception {
     Messages.Loaded loaded = start(false);
     assertThat(loaded.tools()).extracting(ToolDefinition::name).containsExactly("duckdb_query", "duckdb_list_tables",
@@ -153,13 +177,17 @@ class DuckDbModuleHostIT {
   }
 
   private Messages.Loaded start(boolean sandbox) throws Exception {
+    return start(sandbox, false);
+  }
+
+  private Messages.Loaded start(boolean sandbox, boolean grant) throws Exception {
     Path java = Path.of(System.getProperty("java.home"), "bin", "java");
     String hostJar = System.getProperty("gateway.pluginHostJar");
     Assumptions.assumeTrue(hostJar != null && Files.isRegularFile(Path.of(hostJar)), "plugin-host.jar is copied by "
         + "pre-integration-test");
     List<String> argv = new ArrayList<>();
     if (sandbox) {
-      argv.addAll(List.of("/usr/bin/sandbox-exec", "-p", macProfile()));
+      argv.addAll(List.of("/usr/bin/sandbox-exec", "-p", macProfile(grant)));
     }
     // The core's flags for a host (HostLauncher.command), its heap from the manifest.
     argv.addAll(List.of(java.toString(), "-Xlog:disable", "-Xlog:all=warning:stderr", "-XX:+UseSerialGC",
@@ -171,6 +199,8 @@ class DuckDbModuleHostIT {
     ProcessBuilder pb = new ProcessBuilder(argv).directory(dataDir.toFile());
     pb.environment().clear();
     pb.environment().put("LANG", "C.UTF-8");
+    pb.environment().put("GRAI_WORKER_PROTECTED_PATHS", Manifests.JSON.writeValueAsString(
+        List.of(home.toString(), temp.toRealPath().resolve("protected").toString())));
     pb.environment().put("TMPDIR", dataDir.resolve("tmp").toString());
     pb.environment().put("PATH", "/usr/bin:/bin");
     if (sandbox) {
@@ -193,7 +223,7 @@ class DuckDbModuleHostIT {
   }
 
   /** The core's file rules for a host on macOS (HostLauncher.macProfile), with this test's home and data folder. */
-  private String macProfile() throws IOException {
+  private String macProfile(boolean grant) throws IOException {
     String user = System.getProperty("user.home");
     StringBuilder b = new StringBuilder("(version 1)\n(allow default)\n(deny file-write* (subpath \"/\"))\n"
         + "(allow file-write* (subpath \"/dev\"))\n(deny file-read* file-write*\n");
@@ -203,6 +233,11 @@ class DuckDbModuleHostIT {
     b.append(")\n(allow file-read* file-write* (subpath \"").append(dataDir.toRealPath()).append("\"))\n");
     b.append("(allow file-read-metadata (literal \"").append(home).append("\") (literal \"")
         .append(home.resolve("plugin-data")).append("\"))\n");
+    if (grant) {
+      for (String suffix : List.of("", ".wal", ".wal.checkpoint", ".wal.recovery")) {
+        b.append("(allow file-read* file-write* (literal \"").append(database).append(suffix).append("\"))\n");
+      }
+    }
     return b.toString();
   }
 

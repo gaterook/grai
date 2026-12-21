@@ -185,7 +185,11 @@ final class DuckDbEngine {
       }
       Connection c;
       try {
+        DuckDbFiles.verifyDatabaseFiles(spec.database());
         c = open(spec);
+      } catch (ConnectorException e) {
+        result.completeExceptionally(e);
+        return;
       } catch (SQLException e) {
         result.completeExceptionally(new Failure(e.getMessage(), true, false, false, false, e));
         return;

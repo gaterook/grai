@@ -10,6 +10,8 @@ import java.nio.file.Path;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
@@ -110,6 +112,43 @@ class DuckDbFilesTest {
     Path odd = Files.move(temp.resolve("ab"), temp.resolve("a;b")).resolve("x.duckdb");
     Path link = Files.createSymbolicLink(temp.resolve("plain.duckdb"), odd);
     assertThat(refusal(() -> DuckDbFiles.database(link.toString(), home))).contains("semicolon");
+  }
+
+  @Test
+  @DisabledOnOs(OS.WINDOWS)
+  void privateFilesAndAliasesAreRefusedBeforeReadingTheirContents() throws Exception {
+    Path other = Files.writeString(temp.resolve("other"), "keep this");
+    Path db = database.toRealPath();
+    for (String suffix : List.of(".wal", ".wal.checkpoint", ".wal.recovery", ".tmp")) {
+      Path companion = db.resolveSibling(db.getFileName() + suffix);
+      Files.createSymbolicLink(companion, other);
+      assertThat(refusal(() -> DuckDbFiles.database(db.toString(), home))).contains("aliases");
+      Files.delete(companion);
+      Files.createLink(companion, other);
+      assertThat(refusal(() -> DuckDbFiles.database(db.toString(), home))).contains("aliases");
+      Files.delete(companion);
+      Files.createSymbolicLink(companion, temp.resolve("missing"));
+      assertThat(refusal(() -> DuckDbFiles.database(db.toString(), home))).contains("aliases");
+      Files.delete(companion);
+    }
+    assertThat(Files.readString(other)).isEqualTo("keep this");
+    Path credential = Files.copy(database, temp.resolve("Cookies"));
+    assertThat(refusal(() -> DuckDbFiles.database(credential.toString(), home))).contains("protected folders");
+    Files.createLink(temp.resolve("alias.duckdb"), database);
+    assertThat(refusal(() -> DuckDbFiles.database(db.toString(), home))).contains("aliases");
+  }
+
+  @Test
+  void protectedRootsApplyToFilesAndRecursiveFolders() throws Exception {
+    Path real = database.toRealPath();
+    List<Path> roots = DuckDbAccess.roots(Manifests.JSON.writeValueAsString(List.of(real.getParent().toString())));
+    assertThat(DuckDbAccess.blocked(real, false, roots)).isTrue();
+    assertThat(DuckDbAccess.blocked(real.getParent().getParent(), true, roots)).isTrue();
+    assertThat(DuckDbAccess.blocked(real.getParent().getParent(), false, roots)).isFalse();
+    assertThat(DuckDbAccess.blocked(temp.resolve("other"), true, roots)).isFalse();
+    for (String invalid : List.of("[]", "{}", "[1]", "null", "[\"relative\"]", "broken")) {
+      assertThat(DuckDbAccess.blocked(real, false, DuckDbAccess.roots(invalid))).isTrue();
+    }
   }
 
   @Test

@@ -226,6 +226,30 @@ class DuckDbConnectorTest {
   }
 
   @Test
+  @DisabledOnOs(OS.WINDOWS)
+  void dataFilesAreCheckedWhenQueriesAndApprovedChangesRun() throws Exception {
+    String all = "SELECT count(*) FROM read_csv('" + data.resolve("*.csv") + "')";
+    ToolResult valid = duckdb.execute(TestCalls.sql("duckdb_query", all), withData(), new TestCalls.NoSecrets(), read());
+    assertThat(valid.isError()).as(valid.content().toString()).isFalse();
+    assertThat(rows(valid).get(0).get(0).asInt()).isEqualTo(2);
+
+    Path other = Files.writeString(temp.resolve("elsewhere.csv"), "id,amount\n7,8\n");
+    Path alias = Files.createSymbolicLink(data.resolve("linked.csv"), other);
+    for (String query : List.of(all, "SELECT * FROM read_csv('" + alias + "')")) {
+      assertThatThrownBy(() -> duckdb.execute(TestCalls.sql("duckdb_query", query), withData(),
+          new TestCalls.NoSecrets(), read())).isInstanceOf(ConnectorException.class).hasMessageContaining("aliases");
+      String sql = "CREATE TABLE imported AS " + query;
+      assertThatThrownBy(() -> duckdb.execute(TestCalls.sql("duckdb_execute", sql), withData(),
+          new TestCalls.NoSecrets(), approved(sql))).isInstanceOf(ConnectorException.class)
+          .hasMessageContaining("aliases");
+    }
+    Files.delete(alias);
+    Files.createLink(alias, other);
+    assertThatThrownBy(() -> duckdb.execute(TestCalls.sql("duckdb_query", all), withData(),
+        new TestCalls.NoSecrets(), read())).isInstanceOf(ConnectorException.class).hasMessageContaining("aliases");
+  }
+
+  @Test
   void aRunawayQueryStopsAtItsDeadline() throws Exception {
     TestCalls.Context ctx = new TestCalls.Context(workDir, false, null, Env.DEV,
         TestCalls.limits(1000, Duration.ofSeconds(1)), Duration.ofSeconds(10));

@@ -6,13 +6,11 @@ import com.gaterook.connector.api.ExecContext;
 import com.gaterook.connector.api.Suggestions;
 import com.gaterook.connector.api.Suggestions.Option;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -60,11 +58,14 @@ final class DuckDbSuggestions {
       return out.build();
     }
     Path home = DuckDbFiles.home(ctx == null ? null : ctx.workDir());
+    if (blocked(folder, home, false)) {
+      return out.build();
+    }
     List<Path> entries = entries(folder);
     List<Option> databases = new ArrayList<>();
     for (Path p : entries) {
       if (databases.size() < MAX_OPTIONS && Files.isRegularFile(p) && DATABASES.contains(extension(p))
-          && duckDb(p) && !gaterooks(p, home)) {
+          && duckDb(p, home)) {
         databases.add(new Option(shown(p), p.getFileName().toString(), p.equals(path) ? "chosen" : null));
       }
     }
@@ -89,7 +90,7 @@ final class DuckDbSuggestions {
       if (looked == MAX_FOLDERS || folders.size() == MAX_OPTIONS) {
         break;
       }
-      if (Files.isDirectory(p) && !p.getFileName().toString().startsWith(".") && !gaterooks(p, home)) {
+      if (Files.isDirectory(p) && !p.getFileName().toString().startsWith(".") && !blocked(p, home, true)) {
         looked++;
         String files = dataFiles(entries(p, MAX_FOLDER_ENTRIES));
         if (files != null) {
@@ -155,23 +156,19 @@ final class DuckDbSuggestions {
     return dot <= 0 ? "" : name.substring(dot + 1).toLowerCase(Locale.ROOT);
   }
 
-  /** A file that starts as a DuckDB database does: its header's magic at byte 8. */
-  private static boolean duckDb(Path p) {
-    byte[] head = new byte[DuckDbFiles.MAGIC_OFFSET + DuckDbFiles.MAGIC.length];
-    try (InputStream in = Files.newInputStream(p)) {
-      return in.readNBytes(head, 0, head.length) == head.length && Arrays.equals(head, DuckDbFiles.MAGIC_OFFSET,
-          head.length, DuckDbFiles.MAGIC, 0, DuckDbFiles.MAGIC.length);
-    } catch (IOException | SecurityException e) {
+  private static boolean duckDb(Path p, Path home) {
+    try {
+      DuckDbFiles.database(p.toString(), home);
+      return true;
+    } catch (ConnectorException e) {
       return false;
     }
   }
 
-  private static boolean gaterooks(Path p, Path home) {
-    if (home == null) {
-      return false;
-    }
+  private static boolean blocked(Path p, Path home, boolean recursive) {
     try {
-      return DuckDbFiles.gaterooks(p.toRealPath(), home);
+      Path real = p.toRealPath();
+      return home != null && DuckDbFiles.gaterooks(real, home) || DuckDbAccess.blocked(real, recursive);
     } catch (IOException | SecurityException e) {
       return true;
     }

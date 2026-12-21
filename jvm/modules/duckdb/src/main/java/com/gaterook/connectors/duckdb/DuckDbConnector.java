@@ -412,6 +412,7 @@ public final class DuckDbConnector implements Connector {
     long timeout = timeoutMs(ctx, target.config());
     try {
       DuckDbResults.Read read = DuckDbEngine.run(spec(target, false), ctx, timeout, (c, state) -> {
+        DuckDbAccess.checkReads(v.files(), target.folders(), c, state);
         try (Statement st = c.createStatement()) {
           state.running(st);
           if (!st.execute(run)) {
@@ -614,6 +615,7 @@ public final class DuckDbConnector implements Connector {
     try {
       // Exactly the approved text: DuckDB parses it as written.
       out = DuckDbEngine.run(spec(target, true), ctx, timeoutMs(ctx, target.config()), (c, state) -> {
+        DuckDbAccess.checkReads(v.files(), target.folders(), c, state);
         try (Statement st = c.createStatement()) {
           state.running(st);
           ObjectNode o = NODES.objectNode();
