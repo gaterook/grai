@@ -405,3 +405,57 @@ func TestVerifyBeforeExecuteProdConnectionOnUnifiedDefaultEndpoint(t *testing.T)
 		t.Fatalf("expected PROD policy decision after re-verify, got %+v", verified.Decision)
 	}
 }
+
+func TestReusedApprovalKeepsItsDraftOnlyUntilTheLifetimeCap(t *testing.T) {
+	ctx := t.Context()
+	st, svc, clock := setupApprovalTest(t)
+	*clock = st.Now()
+	d := store.ConnectionDraft{ID: "dr_reuse", Name: "reuse", Type: "postgres", Env: "dev",
+		CreatedAt: clock.Add(-store.MaxDraftLifetime + 10*time.Minute).UnixMilli(),
+		ExpiresAt: clock.Add(time.Minute).UnixMilli(),
+	}
+	if err := st.CreateConnectionDraft(ctx, &d); err != nil {
+		t.Fatal(err)
+	}
+	req := NewRequest{
+		Kind: store.ApprovalKindChangeRequest, ToolName: "create_connection",
+		EndpointID: store.DefaultEndpointID, EndpointSlug: store.DefaultEndpointSlug,
+		ClientID: "cli_1", ClientLabel: "cursor",
+		ConnectionID: d.ID, Connection: d.Name, Env: gpp.EnvDev,
+		ChangeRequest: json.RawMessage(`{"changeType":"new_connection","draftId":"dr_reuse"}`),
+	}
+	// A waiting approval from before draft extensions were introduced.
+	first, err := svc.RequestOrReuse(ctx, req)
+	if err != nil || first.Reused {
+		t.Fatalf("first: %+v %v", first, err)
+	}
+	req.DraftMargin = 30 * time.Minute
+	if _, err := st.DB().ExecContext(ctx, `CREATE TRIGGER refuse_received BEFORE INSERT ON audit_setup_changes
+		WHEN NEW.what='change-request' BEGIN SELECT RAISE(ABORT, 'test failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RequestOrReuse(ctx, req); err == nil {
+		t.Fatal("reuse succeeded without an audit entry")
+	}
+	if cur, err := st.GetConnectionDraft(ctx, d.ID); err != nil || cur.ExpiresAt != d.ExpiresAt {
+		t.Fatalf("failed reuse changed the draft: %+v %v", cur, err)
+	}
+	if _, err := st.DB().ExecContext(ctx, "DROP TRIGGER refuse_received"); err != nil {
+		t.Fatal(err)
+	}
+	again, err := svc.RequestOrReuse(ctx, req)
+	if err != nil || !again.Reused || again.Approval.ID != first.Approval.ID {
+		t.Fatalf("reuse: %+v %v", again, err)
+	}
+	cur, err := st.GetConnectionDraft(ctx, d.ID)
+	if err != nil || cur.ExpiresAt != d.CreatedAt+store.MaxDraftLifetime.Milliseconds() {
+		t.Fatalf("lifetime cap: %+v %v", cur, err)
+	}
+	// A pending row cannot supply its own unverified deadline.
+	if _, err = st.DB().ExecContext(ctx, "UPDATE approvals SET expires_at=expires_at+1 WHERE id=?", first.Approval.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.RequestOrReuse(ctx, req); !errors.Is(err, ErrTampered) {
+		t.Fatalf("forged expiry: %v", err)
+	}
+}

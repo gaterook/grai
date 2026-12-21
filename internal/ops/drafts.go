@@ -707,14 +707,11 @@ func (e *Engine) CommitDraft(ctx context.Context, req CommitDraftRequest) (Commi
 			Target:   target,
 			Summary:  summary,
 		},
-		RuleID: "core.change-request.new-connection",
+		RuleID:      "core.change-request.new-connection",
+		DraftMargin: approvalDraftMargin,
 	})
-	if err != nil {
+	if writeFailure(err) != nil {
 		return CommitDraftResult{}, err
-	}
-	// The draft stays while its request waits, so the person's approval finds it.
-	if cur, gerr := e.store.GetConnectionDraft(ctx, d.ID); gerr == nil {
-		_, _ = e.store.ExtendConnectionDraft(ctx, cur, ticket.Approval.ExpiresAt+approvalDraftMargin.Milliseconds())
 	}
 	card := e.BuildApprovalCard(ctx, ticket.Approval)
 	return CommitDraftResult{

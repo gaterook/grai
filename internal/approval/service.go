@@ -105,6 +105,9 @@ type NewRequest struct {
 	RuleID          string
 	CommentPolicy   string        // "optional" | "recommended" | "required"
 	Timeout         time.Duration // defaults to 5m (dev) / 10m (stage/prod)
+	// DraftMargin keeps the draft named by ConnectionID this long past the
+	// approval's expiry. Only a request to create a connection sets it.
+	DraftMargin time.Duration
 }
 
 // Ticket is returned by RequestOrReuse.
@@ -459,7 +462,7 @@ func (s *Service) RequestOrReuse(ctx context.Context, req NewRequest) (Ticket, e
 		// Dedup unexpired PENDING by (endpointID, clientID, digest).
 		existing, err := s.store.FindPendingApprovalByDigestTx(ctx, tx, req.EndpointID, req.ClientID, digest, nowMs)
 		if err == nil {
-			if err := s.writeReceivedAuditTx(ctx, tx, req, existing, nowMs); err != nil {
+			if err := s.recordRequestTx(ctx, tx, req, existing, nowMs); err != nil {
 				return err
 			}
 			ticket.Approval = existing
@@ -519,7 +522,7 @@ func (s *Service) RequestOrReuse(ctx context.Context, req NewRequest) (Ticket, e
 		if err := s.store.CreateApprovalTx(ctx, tx, &row); err != nil {
 			return err
 		}
-		if err := s.writeReceivedAuditTx(ctx, tx, req, row, nowMs); err != nil {
+		if err := s.recordRequestTx(ctx, tx, req, row, nowMs); err != nil {
 			return err
 		}
 		ticket.Approval = row
@@ -529,7 +532,20 @@ func (s *Service) RequestOrReuse(ctx context.Context, req NewRequest) (Ticket, e
 	return ticket, err
 }
 
-func (s *Service) writeReceivedAuditTx(ctx context.Context, tx *sql.Tx, req NewRequest, row store.Approval, nowMs int64) error {
+func (s *Service) recordRequestTx(ctx context.Context, tx *sql.Tx, req NewRequest, row store.Approval, nowMs int64) error {
+	if req.DraftMargin > 0 {
+		// On reuse, only the original, verified expiry counts. A retry
+		// cannot extend the approval or slide the draft deadline forward.
+		if row.Kind != store.ApprovalKindChangeRequest || row.ConnectionID != req.ConnectionID {
+			return ErrTampered
+		}
+		if err := VerifyContent(s.store.Vault(), row); err != nil {
+			return err
+		}
+		if err := s.store.KeepApprovalDraftTx(ctx, tx, row.ConnectionID, row.ExpiresAt+req.DraftMargin.Milliseconds()); err != nil {
+			return err
+		}
+	}
 	if row.Kind == store.ApprovalKindChangeRequest {
 		return s.store.AppendSetupChangeTx(ctx, tx, &audit.SetupChangeRow{
 			CreatedAtMs:    nowMs,

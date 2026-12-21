@@ -107,3 +107,63 @@ func TestApprovalOfExpiredDraftDoesNotCreateAConnection(t *testing.T) {
 		t.Fatalf("connection created: %v", err)
 	}
 }
+
+// A refused extension must leave neither a new approval nor its received
+// audit entry. An audit failure also rolls the extended draft and its MAC
+// back. A retry can safely use the original draft.
+func TestDraftExtensionAndApprovalCommitTogether(t *testing.T) {
+	ctx, e := t.Context(), newTestEngine(t)
+	st := e.store
+	draft := store.ConnectionDraft{
+		ID: "dr_atomic", Name: "atomic", Type: "postgres", Env: "dev",
+		ExpiresAt: st.Now().Add(time.Minute).UnixMilli(),
+	}
+	if err := st.CreateConnectionDraft(ctx, &draft); err != nil {
+		t.Fatal(err)
+	}
+	req := CommitDraftRequest{DraftID: draft.ID, ClientName: "codex"}
+	sql := func(query string) {
+		t.Helper()
+		if _, err := st.DB().ExecContext(ctx, query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, when := range []string{
+		"BEFORE UPDATE OF expires_at ON connection_drafts",
+		"BEFORE INSERT ON audit_setup_changes WHEN NEW.what='change-request'",
+	} {
+		sql("CREATE TRIGGER refuse_draft_commit " + when + " BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+		if res, err := e.CommitDraft(ctx, req); err == nil || res.Approval != nil || !strings.Contains(err.Error(), "test failure") {
+			t.Fatalf("%s: %+v %v", when, res, err)
+		}
+		sql("DROP TRIGGER refuse_draft_commit")
+		cur, err := st.GetConnectionDraft(ctx, draft.ID)
+		if err != nil || cur.RowMAC != draft.RowMAC || cur.ExpiresAt != draft.ExpiresAt {
+			t.Fatalf("draft after rollback: %+v %v", cur, err)
+		}
+		var n int
+		for _, query := range []string{
+			"SELECT COUNT(*) FROM approvals",
+			"SELECT COUNT(*) FROM audit_setup_changes WHERE what='change-request'",
+		} {
+			if err := st.DB().QueryRowContext(ctx, query).Scan(&n); err != nil || n != 0 {
+				t.Fatalf("%s: %d %v", query, n, err)
+			}
+		}
+	}
+	first, err := e.CommitDraft(ctx, req)
+	if err != nil || first.Approval == nil {
+		t.Fatalf("retry: %+v %v", first, err)
+	}
+	again, err := e.CommitDraft(ctx, req)
+	if err != nil || again.Approval == nil || again.Approval.ID != first.Approval.ID || again.Approval.ExpiresAt != first.Approval.ExpiresAt {
+		t.Fatalf("reused request: %+v %v", again, err)
+	}
+	cur, err := st.GetConnectionDraft(ctx, draft.ID)
+	if err != nil || cur.ExpiresAt != first.Approval.ExpiresAt+approvalDraftMargin.Milliseconds() {
+		t.Fatalf("draft expiry after reuse: %+v %v", cur, err)
+	}
+	if rep, err := st.VerifyAuditChain(ctx); err != nil || !rep.OK {
+		t.Fatalf("chain after retry: %+v %v", rep, err)
+	}
+}

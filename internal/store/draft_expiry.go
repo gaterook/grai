@@ -52,40 +52,46 @@ func checkDraftLifetime(d ConnectionDraft) error {
 // An expired draft is not extended, nor one changed outside GRAI. It returns the draft
 // as written.
 func (s *Store) ExtendConnectionDraft(ctx context.Context, d ConnectionDraft, until int64) (ConnectionDraft, error) {
-	nowMs := s.now().UnixMilli()
-	if d.ExpiresAt <= nowMs {
-		return ConnectionDraft{}, &DraftExpiredError{ID: d.ID, ExpiresAt: d.ExpiresAt}
-	}
-	next := d.ExpiresAt
-	if until > next {
-		next = until
-	}
-	if limit := d.CreatedAt + MaxDraftLifetime.Milliseconds(); next > limit {
-		next = limit
-	}
-	if next <= d.ExpiresAt {
-		return d, nil
-	}
 	var out ConnectionDraft
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
-		st := s.integ.cur
-		// Only a draft GRAI wrote last lives longer (a draft changed outside
-		// GRAI returns a DraftChangedError).
-		cur, err := s.liveDraftTx(ctx, tx, st, d.ID, nowMs)
+		cur, err := s.liveDraftTx(ctx, tx, s.integ.cur, d.ID, s.now().UnixMilli())
 		if err != nil {
 			return err
 		}
 		if cur.ExpiresAt != d.ExpiresAt || cur.CreatedAt != d.CreatedAt {
 			return ErrConflict
 		}
-		out = cur
-		out.ExpiresAt = next
-		return s.writeDraftTx(ctx, tx, st, cur, &out)
+		out, err = s.extendDraftTx(ctx, tx, cur, until)
+		return err
 	})
 	if err != nil {
 		return ConnectionDraft{}, err
 	}
 	return out, nil
+}
+
+// KeepApprovalDraftTx reads the latest verified draft and extends its life
+// in the same transaction that creates or reuses its approval.
+func (s *Store) KeepApprovalDraftTx(ctx context.Context, tx *sql.Tx, id string, until int64) error {
+	cur, err := s.liveDraftTx(ctx, tx, s.integ.cur, id, s.now().UnixMilli())
+	if err != nil {
+		return err
+	}
+	_, err = s.extendDraftTx(ctx, tx, cur, until)
+	return err
+}
+
+func (s *Store) extendDraftTx(ctx context.Context, tx *sql.Tx, cur ConnectionDraft, until int64) (ConnectionDraft, error) {
+	until = min(until, cur.CreatedAt+MaxDraftLifetime.Milliseconds())
+	if until <= cur.ExpiresAt {
+		return cur, nil
+	}
+	next := cur
+	next.ExpiresAt = until
+	if err := s.writeDraftTx(ctx, tx, s.integ.cur, cur, &next); err != nil {
+		return ConnectionDraft{}, err
+	}
+	return next, nil
 }
 
 // PurgeExpiredConnectionDrafts removes expired drafts with their secrets and returns
