@@ -40,7 +40,8 @@ func TestJudgePipeServer(t *testing.T) {
 		{"owner Administrators, token error", testSelf, pipeFacts{PID: 7, Owner: administratorsSID, UserErr: broken}, false, "cannot inspect the server process"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := judgePipeServer(testEndpoint, tc.self, tc.facts)
+			lookups := 0
+			err := judgePipeServer(testEndpoint, tc.self, tc.facts, func(string) string { lookups++; return "" })
 			var unverified *UnverifiedDaemonError
 			switch {
 			case tc.foreign:
@@ -55,6 +56,34 @@ func TestJudgePipeServer(t *testing.T) {
 				if err != nil {
 					t.Fatalf("refused its own pipe: %v", err)
 				}
+				if lookups != 0 {
+					t.Fatalf("an accepted pipe looked up %d account names; only a refusal may", lookups)
+				}
+			}
+		})
+	}
+}
+
+// Account names appear only in refusals, and a SID stands in for a name that
+// cannot be looked up.
+func TestJudgePipeServerNamesOnlyRefusals(t *testing.T) {
+	names := map[string]string{testOther: `CONTOSO\eve`, administratorsSID: `BUILTIN\Administrators`}
+	nameOf := func(sid string) string { return names[sid] }
+	for _, tc := range []struct {
+		name   string
+		facts  pipeFacts
+		nameOf func(string) string
+		want   string
+	}{
+		{"foreign owner", pipeFacts{PID: 7, Owner: testOther, User: testSelf}, nameOf, `owner CONTOSO\eve)`},
+		{"foreign user", pipeFacts{PID: 7, Owner: administratorsSID, User: testOther}, nameOf, `owner BUILTIN\Administrators, user CONTOSO\eve)`},
+		{"name unknown", pipeFacts{PID: 7, Owner: testOther, User: testSelf}, func(string) string { return "" }, "owner " + testOther + ")"},
+		{"no lookup", pipeFacts{PID: 7, Owner: administratorsSID, User: testOther}, nil, "owner " + administratorsSID + ", user " + testOther + ")"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := judgePipeServer(testEndpoint, testSelf, tc.facts, tc.nameOf)
+			if !errors.Is(err, ErrForeignDaemon) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want a ForeignDaemonError with %q", err, tc.want)
 			}
 		})
 	}

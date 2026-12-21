@@ -18,6 +18,8 @@ var (
 	listenPipe       = winio.ListenPipe
 	gatherPipeFacts  = pipeServerFacts
 	testHookPipeFact func(pipeFacts)
+	// accountNameOf names a SID for a refusal's message.
+	accountNameOf = sidAccountName
 	// listenRetryFor bounds how long ListenDaemon waits for a pipe name that
 	// another process holds, such as a daemon that is still stopping.
 	listenRetryFor = 5 * time.Second
@@ -50,14 +52,12 @@ func pipeServerFacts(conn net.Conn) pipeFacts {
 		f.OwnerErr = err
 	} else {
 		f.Owner = owner.String()
-		f.OwnerName = accountName(owner)
 	}
 	if f.PID != 0 {
 		if user, err := processUser(f.PID); err != nil {
 			f.UserErr = err
 		} else {
 			f.User = user.String()
-			f.UserName = accountName(user)
 		}
 	}
 	return f
@@ -100,6 +100,16 @@ func processUser(pid uint32) (*windows.SID, error) {
 		return nil, err
 	}
 	return user.User.Sid, nil
+}
+
+// sidAccountName returns DOMAIN\account for a SID in string form, or "" when
+// it cannot be looked up.
+func sidAccountName(sid string) string {
+	s, err := windows.StringToSid(sid)
+	if err != nil {
+		return ""
+	}
+	return accountName(s)
 }
 
 // accountName returns DOMAIN\account for sid, or "" when it cannot be looked up.

@@ -80,9 +80,15 @@ func TestDialDaemonRefusesAForeignServer(t *testing.T) {
 	}
 	conns := acceptAll(t, ln)
 	gatherPipeFacts = func(net.Conn) pipeFacts {
-		return pipeFacts{PID: 4242, Owner: "S-1-5-21-1111-2222-3333-1002", OwnerName: `CONTOSO\eve`}
+		return pipeFacts{PID: 4242, Owner: "S-1-5-21-1111-2222-3333-1002"}
 	}
-	t.Cleanup(func() { gatherPipeFacts = pipeServerFacts })
+	accountNameOf = func(sid string) string {
+		if sid == "S-1-5-21-1111-2222-3333-1002" {
+			return `CONTOSO\eve`
+		}
+		return ""
+	}
+	t.Cleanup(func() { gatherPipeFacts = pipeServerFacts; accountNameOf = sidAccountName })
 
 	conn, err := DialDaemon(home, 5*time.Second)
 	if err == nil {

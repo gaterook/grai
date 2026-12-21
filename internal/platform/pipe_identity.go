@@ -96,23 +96,30 @@ func (e *PipeNameHeldError) Error() string {
 func (e *PipeNameHeldError) Is(target error) bool { return target == ErrPipeNameHeld }
 
 // pipeFacts is what Windows reports about the server of a connected pipe.
-// SIDs are in string form; the names are for messages and fall back to SIDs.
+// SIDs are in string form.
 type pipeFacts struct {
-	PID       uint32
-	PIDErr    error
-	Owner     string
-	OwnerName string
-	OwnerErr  error
-	User      string
-	UserName  string
-	UserErr   error
+	PID      uint32
+	PIDErr   error
+	Owner    string
+	OwnerErr error
+	User     string
+	UserErr  error
 }
 
 // judgePipeServer decides whether a connected pipe is served by this account.
 // The owner check is decisive about who created the pipe and survives PID
 // reuse; the token check also refuses a pipe that Administrators own but
-// another account serves. self is this process's user SID.
-func judgePipeServer(endpoint, self string, f pipeFacts) error {
+// another account serves. self is this process's user SID. nameOf turns a SID
+// into an account name for a refusal's message ("" falls back to the SID). It
+// runs only to refuse: on a domain computer a lookup can wait for a domain
+// controller, and an accepted dial must not pay for that.
+func judgePipeServer(endpoint, self string, f pipeFacts, nameOf func(sid string) string) error {
+	name := func(sid string) string {
+		if nameOf == nil {
+			return sid
+		}
+		return nameOrSID(nameOf(sid), sid)
+	}
 	if f.PIDErr != nil || f.PID == 0 {
 		return &UnverifiedDaemonError{Endpoint: endpoint, Reason: "server process unknown"}
 	}
@@ -123,15 +130,14 @@ func judgePipeServer(endpoint, self string, f pipeFacts) error {
 	if f.OwnerErr != nil || f.Owner == "" {
 		return &UnverifiedDaemonError{Endpoint: endpoint, PID: pid, Reason: "pipe owner unreadable"}
 	}
-	owner := nameOrSID(f.OwnerName, f.Owner)
 	if !sameSID(f.Owner, self) && !sameSID(f.Owner, administratorsSID) {
-		return &ForeignDaemonError{Endpoint: endpoint, PID: pid, Owner: owner}
+		return &ForeignDaemonError{Endpoint: endpoint, PID: pid, Owner: name(f.Owner)}
 	}
 	if f.UserErr != nil || f.User == "" {
 		return &UnverifiedDaemonError{Endpoint: endpoint, PID: pid, Reason: "cannot inspect the server process"}
 	}
 	if !sameSID(f.User, self) {
-		return &ForeignDaemonError{Endpoint: endpoint, PID: pid, Owner: owner, User: nameOrSID(f.UserName, f.User)}
+		return &ForeignDaemonError{Endpoint: endpoint, PID: pid, Owner: name(f.Owner), User: name(f.User)}
 	}
 	return nil
 }

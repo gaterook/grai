@@ -94,7 +94,7 @@ func DialDaemon(home string, timeout time.Duration) (net.Conn, error) {
 	if hook := testHookPipeFact; hook != nil {
 		hook(facts)
 	}
-	if err := judgePipeServer(pipeName, selfSID(), facts); err != nil {
+	if err := judgePipeServer(pipeName, selfSID(), facts, accountNameOf); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
