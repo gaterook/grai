@@ -43,6 +43,9 @@ type Options struct {
 	NoOpen     bool   // do not launch OS open on .mcpb
 	NoCLI      bool   // do not invoke external codex/claude CLI even if on PATH
 	DryRun     bool   // preview changes without writing files or running commands
+	// Replace lets codex --mode toml replace an [mcp_servers.grai] table
+	// that GRAI did not write. Without it GRAI refuses and changes nothing.
+	Replace bool
 }
 
 // Result reports what a Connect* operation produced or previewed.
@@ -256,7 +259,7 @@ func ConnectCodex(opts Options) (Result, error) {
 		if cfgPath == "" {
 			cfgPath = platform.ClientPaths().CodexConfig
 		}
-		preview, err := updateCodexTOML(cfgPath, opts.BinaryPath, opts.DryRun)
+		preview, err := updateCodexTOML(cfgPath, opts.BinaryPath, opts.Replace, opts.DryRun)
 		if err != nil {
 			return Result{Client: "codex", Mode: "toml", DryRun: opts.DryRun, ConfigPath: cfgPath}, err
 		}
@@ -320,26 +323,6 @@ func ConnectCodex(opts Options) (Result, error) {
 	return res, nil
 }
 
-func updateCodexTOML(cfgPath, binaryPath string, dryRun bool) (string, error) {
-	existing := ""
-	if b, err := os.ReadFile(cfgPath); err == nil {
-		existing = string(b)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-
-	updated := replaceOrAppendMarkedBlock(existing, tomlBeginMarker, tomlEndMarker, codexTOMLBlock(binaryPath))
-	if !dryRun {
-		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
-			return "", err
-		}
-		if err := atomicWriteFile(cfgPath, []byte(updated), 0o600); err != nil {
-			return "", err
-		}
-	}
-	return updated, nil
-}
-
 func codexTOMLBlock(binaryPath string) string {
 	escapedBin := strings.ReplaceAll(binaryPath, `\`, `\\`)
 	escapedBin = strings.ReplaceAll(escapedBin, `"`, `\"`)
@@ -352,23 +335,6 @@ func codexTOMLBlock(binaryPath string) string {
 		"tool_timeout_sec = 600",
 		tomlEndMarker,
 	}, "\n")
-}
-
-func replaceOrAppendMarkedBlock(content, beginMarker, endMarker, block string) string {
-	startIdx := strings.Index(content, beginMarker)
-	endIdx := strings.Index(content, endMarker)
-	if startIdx >= 0 && endIdx > startIdx {
-		afterEnd := endIdx + len(endMarker)
-		if afterEnd < len(content) && content[afterEnd] == '\n' {
-			afterEnd++
-		}
-		return content[:startIdx] + block + "\n" + content[afterEnd:]
-	}
-	trimmed := strings.TrimRight(content, "\r\n")
-	if trimmed == "" {
-		return block + "\n"
-	}
-	return trimmed + "\n\n" + block + "\n"
 }
 
 // ── Claude Code (local plugin marketplace, strictly NO top-level bin/) ──────────────────────────
@@ -670,27 +636,41 @@ func stagePluginMarketplace(embedRoot, destDir, binaryPath, targetOS string, cla
 	return nil
 }
 
+// mergeMCPServersJSON sets mcpServers.grai in a client's JSON configuration.
+// Every other value stays raw JSON, so numbers keep their exact digits and
+// strings their characters. A root or mcpServers value that is not an
+// object refuses the write and leaves the file unchanged.
 func mergeMCPServersJSON(cfgPath, command string, args []string, dryRun bool) (string, error) {
-	doc := make(map[string]any)
-	if raw, err := os.ReadFile(cfgPath); err == nil && len(bytes.TrimSpace(raw)) > 0 {
-		if err := json.Unmarshal(raw, &doc); err != nil {
-			return "", fmt.Errorf("clients: parse existing %s: %w", cfgPath, err)
-		}
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+	entry, err := encodeJSON(map[string]any{"command": command, "args": args}, "")
+	if err != nil {
 		return "", err
 	}
-
-	servers, ok := doc["mcpServers"].(map[string]any)
-	if !ok || servers == nil {
-		servers = make(map[string]any)
-		doc["mcpServers"] = servers
+	indented, err := encodeJSON(map[string]json.RawMessage{"grai": entry}, "  ")
+	if err != nil {
+		return "", err
 	}
-	servers["grai"] = map[string]any{
-		"command": command,
-		"args":    args,
+	hint := "Under \"mcpServers\":\n" + string(indented)
+	doc := map[string]json.RawMessage{}
+	raw, err := readConfigFile(cfgPath, hint)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
 	}
-
-	out, err := json.MarshalIndent(doc, "", "  ")
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
+			return "", fmt.Errorf("%s is not a JSON object. GRAI left the file unchanged; fix the file and run the command again", cfgPath)
+		}
+	}
+	servers := map[string]json.RawMessage{}
+	if rawServers, ok := doc["mcpServers"]; ok {
+		if err := json.Unmarshal(rawServers, &servers); err != nil || servers == nil {
+			return "", fmt.Errorf("%s: \"mcpServers\" is not a JSON object. GRAI left the file unchanged; fix the file and run the command again", cfgPath)
+		}
+	}
+	servers["grai"] = entry
+	if doc["mcpServers"], err = encodeJSON(servers, ""); err != nil {
+		return "", err
+	}
+	out, err := encodeJSON(doc, "  ")
 	if err != nil {
 		return "", err
 	}
@@ -699,11 +679,26 @@ func mergeMCPServersJSON(cfgPath, command string, args []string, dryRun bool) (s
 		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
 			return "", err
 		}
-		if err := atomicWriteFile(cfgPath, out, 0o600); err != nil {
+		if err := writeConfigFile(cfgPath, out, hint); err != nil {
 			return "", err
 		}
 	}
 	return string(out), nil
+}
+
+// encodeJSON encodes v without escaping <, > and &, so values copied from
+// the person's file keep their characters. indent "" encodes compactly.
+func encodeJSON(v any, indent string) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if indent != "" {
+		enc.SetIndent("", indent)
+	}
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
 func copyExecutable(src, dst string) error {
@@ -777,7 +772,11 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
-func openLocalFile(path string) error {
+// openLocalFile hands a file to the system opener. Tests replace it so
+// that they never open a real file or application.
+var openLocalFile = openWithSystem
+
+func openWithSystem(path string) error {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":

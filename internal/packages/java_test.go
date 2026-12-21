@@ -36,6 +36,19 @@ func TestJavaPinsMatchLegacyInstallers(t *testing.T) {
 			t.Errorf("pin for %s differs from standalone installer", platform)
 		}
 	}
+	// The installers recognise the pinned build by its release file, as
+	// pinnedAzulJava does.
+	implementor, java, ok := pinnedZulu(javaPrefix)
+	if !ok {
+		t.Fatal("javaPrefix names no Zulu build")
+	}
+	for name, script := range map[string][]byte{"install.sh": sh, "install.ps1": ps} {
+		for _, want := range []string{`"` + implementor + `"`, `"` + java + `"`, `IMPLEMENTOR="Azul Systems, Inc."`} {
+			if !bytes.Contains(script, []byte(want)) {
+				t.Errorf("%s does not recognise the pinned build by %s", name, want)
+			}
+		}
+	}
 }
 
 func TestJavaArchive(t *testing.T) {

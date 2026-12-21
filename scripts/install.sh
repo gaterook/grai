@@ -201,6 +201,67 @@ find_java() {
   esac
 }
 
+# >>> java-activation (tests run these functions on their own)
+# The release file of the pinned Azul build below. Installers before the
+# .grai-managed-jre marker existed left this runtime unmarked.
+ZULU_IMPLEMENTOR_VERSION="Zulu25.38+201-CA"
+ZULU_JAVA_VERSION="25.0.5.1"
+
+# grai_java DIR succeeds when GRAI installed the runtime in DIR: it carries
+# GRAI's empty marker file, or it is the pinned Azul build. Links are never
+# followed.
+grai_java() {
+  dir="$1"
+  { [ -d "$dir" ] && [ ! -L "$dir" ]; } || return 1
+  marker="$dir/.grai-managed-jre"
+  if [ -f "$marker" ] && [ ! -L "$marker" ] && [ ! -s "$marker" ]; then
+    return 0
+  fi
+  for release in "$dir/release" "$dir/zulu-25.jre/Contents/Home/release"; do
+    { [ -f "$release" ] && [ ! -L "$release" ]; } || continue
+    case "$release" in
+      */zulu-25.jre/*)
+        if [ -L "$dir/zulu-25.jre" ] || [ -L "$dir/zulu-25.jre/Contents" ] || [ -L "$dir/zulu-25.jre/Contents/Home" ]; then
+          continue
+        fi
+        ;;
+    esac
+    if grep -qxF 'IMPLEMENTOR="Azul Systems, Inc."' "$release" &&
+      grep -qxF "IMPLEMENTOR_VERSION=\"$ZULU_IMPLEMENTOR_VERSION\"" "$release" &&
+      grep -qxF "JAVA_VERSION=\"$ZULU_JAVA_VERSION\"" "$release"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# activate_java_stage NEW SUFFIX marks the verified runtime NEW as GRAI's and
+# moves it to $GRAI_HOME/runtime/jre. An earlier runtime that GRAI installed
+# is removed; one it cannot attribute to itself is kept and reported.
+activate_java_stage() {
+  new="$1"
+  jre="$GRAI_HOME/runtime/jre"
+  backup="$jre.backup-$2"
+  : > "$new/.grai-managed-jre" || fail "Cannot mark the Java runtime in $new."
+  if [ -e "$jre" ] || [ -L "$jre" ]; then
+    mv "$jre" "$backup" || fail "Cannot move the earlier Java runtime out of $jre."
+  fi
+  if ! mv "$new" "$jre"; then
+    if [ -e "$backup" ] || [ -L "$backup" ]; then mv "$backup" "$jre"; fi
+    fail "Cannot install Java in $jre."
+  fi
+  if [ -e "$backup" ] || [ -L "$backup" ]; then
+    if grai_java "$backup"; then
+      rm -rf "$backup"
+      echo "  -> Removed the earlier Java runtime that GRAI had installed"
+    else
+      echo "  -> GRAI cannot tell whether it installed the Java runtime kept at $backup. Delete it when you no longer need it."
+    fi
+  fi
+  echo "  ✓ Installed private Java 25: $jre"
+}
+# <<< java-activation
+
 ensure_java() (
   if find_java; then
     echo "  ✓ Using Java 25+: $java_path"
@@ -240,17 +301,7 @@ ensure_java() (
   trap 'rm -rf "$stage"' EXIT
   tar -xzf "$archive" -C "$stage"
   java_in_home "$stage/$package" || fail "Downloaded Java runtime failed its version check on $target."
-  jre="$GRAI_HOME/runtime/jre"
-  backup="$jre.backup-${stage##*.}"
-  if [ -e "$jre" ] || [ -L "$jre" ]; then
-    mv "$jre" "$backup"
-    echo "  -> Saved previous Java runtime at $backup"
-  fi
-  if ! mv "$stage/$package" "$jre"; then
-    if [ -e "$backup" ] || [ -L "$backup" ]; then mv "$backup" "$jre"; fi
-    fail "Cannot install Java in $jre."
-  fi
-  echo "  ✓ Installed private Java 25: $jre"
+  activate_java_stage "$stage/$package" "${stage##*.}"
 )
 
 need_cmd tar

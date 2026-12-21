@@ -1,15 +1,11 @@
-// Package updater implements GRAI's cross-platform self-updater supporting both
-// direct GRAI manifest.json feeds and GitHub Releases API (+ checksums.txt),
-// strict SHA-256 integrity checks, optional Ed25519 signature verification,
-// zip-slip-safe archive extraction, cached check state, and atomic binary replacement.
+// Package updater implements GRAI's self-updater. It reads direct GRAI
+// manifest.json feeds and the GitHub Releases API, installs only the exact
+// archive AssetName names, checks it against a strict checksums.txt, takes
+// the binary from the archive root, caches check state, and replaces the
+// binary atomically. Every request follows internal/netsafe's rules.
 package updater
 
 import (
-	"archive/tar"
-	"archive/zip"
-	"bufio"
-	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -18,7 +14,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -62,6 +57,14 @@ type ReleaseManifest struct {
 	ReleasedAt string      `json:"releasedAt,omitempty"`
 	Notes      string      `json:"notes,omitempty"`
 	Assets     []AssetInfo `json:"assets"`
+	// ChecksumsURL and SignatureURL locate the release's checksums.txt and
+	// checksums.txt.sig. A direct manifest may name them; otherwise they are
+	// read next to the manifest. GitHub releases list them as assets.
+	ChecksumsURL string `json:"checksumsUrl,omitempty"`
+	SignatureURL string `json:"signatureUrl,omitempty"`
+
+	github    bool   // read from the GitHub Releases API
+	checksums []byte // checksums.txt as fetched, once fetched
 }
 
 // AssetInfo describes one downloadable OS/arch release artifact.
@@ -104,6 +107,11 @@ type ApplyResult struct {
 	SHA256            string `json:"sha256"`
 	SignatureVerified bool   `json:"signatureVerified"`
 	RestartRequired   bool   `json:"restartRequired"`
+	// Downgrade is set when an older release was installed on purpose.
+	Downgrade bool `json:"downgrade,omitempty"`
+	// Notices are sentences for the person, such as how the update was
+	// verified.
+	Notices []string `json:"notices,omitempty"`
 }
 
 // Options configures an Updater instance.
@@ -225,7 +233,7 @@ func (u *Updater) ForceCheck(ctx context.Context) (CheckResult, error) {
 	if err != nil {
 		return CheckResult{}, err
 	}
-	asset := findMatchingAsset(manifest.Assets, u.opts.OS, u.opts.Arch)
+	asset := findMatchingAsset(manifest, u.opts.OS, u.opts.Arch)
 	available := CompareSemver(manifest.Version, u.opts.CurrentVersion) > 0 && asset != nil
 
 	res := CheckResult{
@@ -264,6 +272,12 @@ func (u *Updater) Apply(ctx context.Context, targetBinaryPath string) (ApplyResu
 }
 
 // ApplyAsset downloads, verifies, extracts, and atomically installs a specific AssetInfo.
+//
+// Deprecated: ApplyAsset trusts the hash and file name the caller passes,
+// and for a direct manifest it still installs a non-archive asset as the
+// binary itself. Use ApplyRelease, which installs only the exact AssetName
+// archive checked against checksums.txt. ApplyAsset stays until the CLI and
+// its tests call ApplyRelease.
 func (u *Updater) ApplyAsset(ctx context.Context, newVersion string, asset AssetInfo, targetBinaryPath string) (ApplyResult, error) {
 	if strings.TrimSpace(targetBinaryPath) == "" {
 		return ApplyResult{}, errors.New("updater: targetBinaryPath is required")
@@ -296,53 +310,14 @@ func (u *Updater) ApplyAsset(ctx context.Context, newVersion string, asset Asset
 		sigVerified = true
 	}
 
-	binaryBytes, err := extractBinaryFromArtifact(asset, archiveBytes, u.opts.BinaryName)
+	binaryBytes, err := extractBinaryFromArtifact(asset, archiveBytes, u.opts.BinaryName, u.opts.OS == "windows")
 	if err != nil {
 		return ApplyResult{}, err
 	}
-
-	targetAbs, err := filepath.Abs(targetBinaryPath)
+	targetAbs, err := installBinary(binaryBytes, targetBinaryPath)
 	if err != nil {
-		targetAbs = filepath.Clean(targetBinaryPath)
+		return ApplyResult{}, err
 	}
-	targetDir := filepath.Dir(targetAbs)
-	if err := os.MkdirAll(targetDir, 0o755); err != nil {
-		return ApplyResult{}, fmt.Errorf("updater: ensure target dir: %w", err)
-	}
-
-	tmp, err := os.CreateTemp(targetDir, ".grai-update-*")
-	if err != nil {
-		return ApplyResult{}, fmt.Errorf("updater: create staging binary: %w", err)
-	}
-	tmpPath := tmp.Name()
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tmp.Close()
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if _, err := tmp.Write(binaryBytes); err != nil {
-		return ApplyResult{}, fmt.Errorf("updater: write staging binary: %w", err)
-	}
-	if runtime.GOOS != "windows" {
-		if err := tmp.Chmod(0o755); err != nil {
-			return ApplyResult{}, fmt.Errorf("updater: chmod staging binary: %w", err)
-		}
-	}
-	if err := tmp.Sync(); err != nil {
-		return ApplyResult{}, fmt.Errorf("updater: sync staging binary: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return ApplyResult{}, fmt.Errorf("updater: close staging binary: %w", err)
-	}
-
-	if err := replaceBinary(tmpPath, targetAbs); err != nil {
-		return ApplyResult{}, fmt.Errorf("updater: replace binary %s: %w", targetAbs, err)
-	}
-	committed = true
-
 	return ApplyResult{
 		PreviousVersion:   u.opts.CurrentVersion,
 		NewVersion:        newVersion,
@@ -394,6 +369,18 @@ type githubRelease struct {
 	} `json:"assets"`
 }
 
+// githubPlatforms are the platforms GRAI publishes CLI archives for.
+var githubPlatforms = [][2]string{
+	{"darwin", "amd64"}, {"darwin", "arm64"},
+	{"linux", "amd64"}, {"linux", "arm64"},
+	{"windows", "amd64"}, {"windows", "arm64"},
+}
+
+// parseGitHubRelease reads a release of the GitHub Releases API. Only assets
+// whose names are exactly AssetName(version, os, arch) count as CLI archives;
+// runtime archives, drivers, signatures and other files never do. When the
+// release has checksums.txt it is fetched and parsed strictly, and it alone
+// supplies the hashes; GitHub's own digest must then agree with it.
 func (u *Updater) parseGitHubRelease(ctx context.Context, raw []byte) (*ReleaseManifest, error) {
 	var gh githubRelease
 	if err := json.Unmarshal(raw, &gh); err != nil {
@@ -403,63 +390,69 @@ func (u *Updater) parseGitHubRelease(ctx context.Context, raw []byte) (*ReleaseM
 	if ver == "" {
 		return nil, fmt.Errorf("%w: github release missing tag_name", ErrInvalidManifest)
 	}
+	m := &ReleaseManifest{Version: ver, ReleasedAt: gh.PublishedAt, Notes: gh.Body, github: true}
 
-	checksums := make(map[string]string)
-	sigURLs := make(map[string]string)
-
-	for _, a := range gh.Assets {
-		lower := strings.ToLower(a.Name)
-		if lower == "checksums.txt" || lower == "sha256sums" || lower == "sha256sums.txt" {
-			body, err := u.fetchSmallText(ctx, a.BrowserDownloadURL)
-			if errors.Is(err, ErrRefusedURL) {
-				return nil, err
-			}
-			if err == nil {
-				parseChecksumsTxt(body, checksums)
-			}
-		}
-		if strings.HasSuffix(lower, ".sig") {
-			sigURLs[strings.TrimSuffix(a.Name, ".sig")] = a.BrowserDownloadURL
-		}
+	type ghAsset = struct {
+		Name               string `json:"name"`
+		BrowserDownloadURL string `json:"browser_download_url"`
+		Size               int64  `json:"size"`
+		Digest             string `json:"digest"`
 	}
-
-	assets := make([]AssetInfo, 0, len(gh.Assets))
+	byName := make(map[string]ghAsset, len(gh.Assets))
 	for _, a := range gh.Assets {
-		osName, archName, ok := inferOSArchFromFilename(a.Name)
+		if _, dup := byName[a.Name]; dup {
+			return nil, fmt.Errorf("%w: the release lists an asset name twice", ErrInvalidManifest)
+		}
+		byName[a.Name] = a
+	}
+	var table map[string]string
+	if a, ok := byName["checksums.txt"]; ok {
+		m.ChecksumsURL = a.BrowserDownloadURL
+		b, err := u.f.fetchMetadata(ctx, a.BrowserDownloadURL, "checksums.txt", "text/plain, */*", MaxChecksumsBytes)
+		if err != nil {
+			return nil, err
+		}
+		if table, err = ParseChecksums(b); err != nil {
+			return nil, err
+		}
+		m.checksums = b
+	}
+	if a, ok := byName["checksums.txt.sig"]; ok {
+		m.SignatureURL = a.BrowserDownloadURL
+	}
+	for _, p := range githubPlatforms {
+		name := AssetName(ver, p[0], p[1])
+		a, ok := byName[name]
 		if !ok {
 			continue
 		}
-		sha := checksums[a.Name]
-		if sha == "" && strings.HasPrefix(strings.ToLower(a.Digest), "sha256:") {
-			sha = strings.TrimSpace(a.Digest[len("sha256:"):])
+		digest := ""
+		if d := strings.ToLower(strings.TrimSpace(a.Digest)); strings.HasPrefix(d, "sha256:") {
+			digest = strings.TrimPrefix(d, "sha256:")
+		}
+		sha := digest
+		if table != nil {
+			sha = table[name]
+			if sha != "" && digest != "" && sha != digest {
+				return nil, fmt.Errorf("%w: GitHub's digest of %s differs from checksums.txt", ErrChecksumConflict, name)
+			}
 		}
 		var sig string
-		if sigURL, hasSig := sigURLs[a.Name]; hasSig {
-			s, err := u.fetchSmallText(ctx, sigURL)
-			if errors.Is(err, ErrRefusedURL) {
-				return nil, err
-			}
-			if err == nil {
-				sig = strings.TrimSpace(s)
+		if len(u.opts.PublicKey) > 0 {
+			if s, ok := byName[name+".sig"]; ok {
+				text, err := u.fetchSmallText(ctx, s.BrowserDownloadURL)
+				if err != nil {
+					return nil, err
+				}
+				sig = strings.TrimSpace(text)
 			}
 		}
-		assets = append(assets, AssetInfo{
-			OS:        osName,
-			Arch:      archName,
-			URL:       a.BrowserDownloadURL,
-			SHA256:    strings.ToLower(sha),
-			Size:      a.Size,
-			Signature: sig,
-			Name:      a.Name,
+		m.Assets = append(m.Assets, AssetInfo{
+			OS: p[0], Arch: p[1], URL: a.BrowserDownloadURL, SHA256: sha,
+			Size: a.Size, Signature: sig, Name: name,
 		})
 	}
-
-	return &ReleaseManifest{
-		Version:    ver,
-		ReleasedAt: gh.PublishedAt,
-		Notes:      gh.Body,
-		Assets:     assets,
-	}, nil
+	return m, nil
 }
 
 func (u *Updater) fetchSmallText(ctx context.Context, rawURL string) (string, error) {
@@ -470,56 +463,26 @@ func (u *Updater) fetchSmallText(ctx context.Context, rawURL string) (string, er
 	return string(b), nil
 }
 
-func parseChecksumsTxt(text string, out map[string]string) {
-	sc := bufio.NewScanner(strings.NewReader(text))
-	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
-		if len(fields) < 2 {
-			continue
+// findMatchingAsset returns the asset for a platform: the one named exactly
+// AssetName(version, os, arch). A direct manifest may still describe its
+// asset by os and arch fields under another name; that older form is kept
+// for ApplyAsset only, and ApplyRelease never uses it.
+func findMatchingAsset(m *ReleaseManifest, targetOS, targetArch string) *AssetInfo {
+	if v, err := releaseVersion(m.Version); err == nil {
+		name := AssetName(v, targetOS, targetArch)
+		for i := range m.Assets {
+			if m.Assets[i].Name == name {
+				cp := m.Assets[i]
+				return &cp
+			}
 		}
-		hash := strings.ToLower(strings.TrimSpace(fields[0]))
-		name := strings.TrimPrefix(strings.TrimSpace(fields[1]), "*")
-		name = path.Base(strings.ReplaceAll(name, `\`, "/"))
-		if len(hash) == 64 && isHexString(hash) && name != "" {
-			out[name] = hash
-		}
 	}
-}
-
-func inferOSArchFromFilename(name string) (osName, archName string, ok bool) {
-	lower := strings.ToLower(name)
-	if strings.HasSuffix(lower, ".txt") || strings.HasSuffix(lower, ".sig") || strings.HasSuffix(lower, ".sha256") ||
-		strings.HasSuffix(lower, ".json") || strings.HasSuffix(lower, ".mcpb") ||
-		strings.HasSuffix(lower, ".sh") || strings.HasSuffix(lower, ".ps1") || strings.HasSuffix(lower, ".md") ||
-		strings.Contains(lower, "runtime") {
-		return "", "", false
+	if m.github {
+		return nil
 	}
-	switch {
-	case strings.Contains(lower, "darwin") || strings.Contains(lower, "macos") || strings.Contains(lower, "osx"):
-		osName = "darwin"
-	case strings.Contains(lower, "linux"):
-		osName = "linux"
-	case strings.Contains(lower, "windows") || strings.Contains(lower, "win64") || strings.HasSuffix(lower, ".exe"):
-		osName = "windows"
-	default:
-		return "", "", false
-	}
-
-	switch {
-	case strings.Contains(lower, "arm64") || strings.Contains(lower, "aarch64"):
-		archName = "arm64"
-	case strings.Contains(lower, "amd64") || strings.Contains(lower, "x86_64") || strings.Contains(lower, "x64"):
-		archName = "amd64"
-	default:
-		return "", "", false
-	}
-	return osName, archName, true
-}
-
-func findMatchingAsset(assets []AssetInfo, targetOS, targetArch string) *AssetInfo {
-	for i := range assets {
-		if strings.EqualFold(assets[i].OS, targetOS) && strings.EqualFold(assets[i].Arch, targetArch) {
-			cp := assets[i]
+	for i := range m.Assets {
+		if strings.EqualFold(m.Assets[i].OS, targetOS) && strings.EqualFold(m.Assets[i].Arch, targetArch) {
+			cp := m.Assets[i]
 			return &cp
 		}
 	}
@@ -535,7 +498,10 @@ func (u *Updater) downloadAndHash(ctx context.Context, assetURL string) ([]byte,
 	return data, hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func extractBinaryFromArtifact(asset AssetInfo, data []byte, binaryName string) ([]byte, error) {
+// extractBinaryFromArtifact takes the binary from an archive by the rules of
+// extractRootBinary. A direct manifest's asset that is no archive is still
+// installed as the binary itself; ApplyRelease never does this.
+func extractBinaryFromArtifact(asset AssetInfo, data []byte, binaryName string, foldCase bool) ([]byte, error) {
 	hint := strings.ToLower(asset.Name)
 	if hint == "" {
 		if u, err := url.Parse(asset.URL); err == nil {
@@ -543,86 +509,11 @@ func extractBinaryFromArtifact(asset AssetInfo, data []byte, binaryName string) 
 		}
 	}
 	switch {
-	case strings.HasSuffix(hint, ".tar.gz") || strings.HasSuffix(hint, ".tgz"):
-		return extractFromTarGz(data, binaryName)
-	case strings.HasSuffix(hint, ".zip"):
-		return extractFromZip(data, binaryName)
+	case strings.HasSuffix(hint, ".tar.gz"), strings.HasSuffix(hint, ".tgz"), strings.HasSuffix(hint, ".zip"):
+		return extractRootBinary(data, hint, binaryName, foldCase)
 	default:
 		return data, nil
 	}
-}
-
-func extractFromTarGz(data []byte, binaryName string) ([]byte, error) {
-	gr, err := gzip.NewReader(bytes.NewReader(data))
-	if err != nil {
-		return nil, fmt.Errorf("updater: open gzip: %w", err)
-	}
-	defer gr.Close()
-
-	tr := tar.NewReader(gr)
-	for {
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("updater: read tar: %w", err)
-		}
-		if err := validateArchiveEntryPath(hdr.Name); err != nil {
-			return nil, err
-		}
-		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
-			return nil, fmt.Errorf("%w: symlink/hardlink entry %q", ErrArchiveUnsafePath, hdr.Name)
-		}
-		if hdr.Typeflag != tar.TypeReg {
-			continue
-		}
-		if matchesBinaryEntry(hdr.Name, binaryName) {
-			b, err := io.ReadAll(io.LimitReader(tr, MaxDownloadBytes+1))
-			if err != nil {
-				return nil, fmt.Errorf("updater: read tar entry %q: %w", hdr.Name, err)
-			}
-			if len(b) > MaxDownloadBytes {
-				return nil, fmt.Errorf("updater: extracted binary exceeds max size")
-			}
-			return b, nil
-		}
-	}
-	return nil, fmt.Errorf("%w: %s", ErrBinaryNotInArchive, binaryName)
-}
-
-func extractFromZip(data []byte, binaryName string) ([]byte, error) {
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		return nil, fmt.Errorf("updater: open zip: %w", err)
-	}
-	for _, f := range zr.File {
-		if err := validateArchiveEntryPath(f.Name); err != nil {
-			return nil, err
-		}
-		if f.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("%w: symlink entry %q", ErrArchiveUnsafePath, f.Name)
-		}
-		if f.FileInfo().IsDir() {
-			continue
-		}
-		if matchesBinaryEntry(f.Name, binaryName) {
-			rc, err := f.Open()
-			if err != nil {
-				return nil, fmt.Errorf("updater: open zip entry %q: %w", f.Name, err)
-			}
-			b, rerr := io.ReadAll(io.LimitReader(rc, MaxDownloadBytes+1))
-			_ = rc.Close()
-			if rerr != nil {
-				return nil, fmt.Errorf("updater: read zip entry %q: %w", f.Name, rerr)
-			}
-			if len(b) > MaxDownloadBytes {
-				return nil, fmt.Errorf("updater: extracted binary exceeds max size")
-			}
-			return b, nil
-		}
-	}
-	return nil, fmt.Errorf("%w: %s", ErrBinaryNotInArchive, binaryName)
 }
 
 func validateArchiveEntryPath(name string) error {
@@ -639,18 +530,6 @@ func validateArchiveEntryPath(name string) error {
 		}
 	}
 	return nil
-}
-
-func matchesBinaryEntry(entryName, binaryName string) bool {
-	base := path.Base(strings.ReplaceAll(entryName, `\`, "/"))
-	if strings.EqualFold(base, binaryName) {
-		return true
-	}
-	// Also match binary without/with .exe if OS aligns.
-	if strings.EqualFold(base, binaryName+".exe") {
-		return true
-	}
-	return false
 }
 
 func (u *Updater) loadState() (*UpdateState, error) {

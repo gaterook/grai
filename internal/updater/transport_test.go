@@ -29,14 +29,16 @@ type dialLog struct {
 	addrs []string
 }
 
+// transport counts every connection attempt; attempts to leave this
+// computer are refused (loopbackOnly), never made.
 func (d *dialLog) transport(base *http.Transport) *http.Transport {
 	tr := base.Clone()
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	tr.Proxy = nil
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		d.mu.Lock()
 		d.addrs = append(d.addrs, addr)
 		d.mu.Unlock()
-		return dialer.DialContext(ctx, network, addr)
+		return loopbackOnly(ctx, network, addr)
 	}
 	return tr
 }
@@ -160,6 +162,7 @@ func TestUpdateRefusesRedirectDowngrade(t *testing.T) {
 	// replace it on its own copy and leave the caller's client alone.
 	callerRule := false
 	client := tlsSrv.Client()
+	client.Transport.(*http.Transport).DialContext = loopbackOnly
 	client.CheckRedirect = func(*http.Request, []*http.Request) error {
 		callerRule = true
 		return nil

@@ -112,7 +112,7 @@ func TestDirectManifestCheckCacheOptOutAndApplyTarGzEd25519(t *testing.T) {
 	}
 
 	newBin := []byte("#!/bin/sh\necho grai v1.2.0\n")
-	archive := buildTarGz(t, map[string][]byte{"bin/grai": newBin})
+	archive := buildTarGz(t, map[string][]byte{"grai": newBin})
 	archiveSHA := sha256Hex(archive)
 	archiveSig := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, archive))
 
@@ -317,12 +317,12 @@ func TestGitHubReleasesFormatZipAndZipSlipRejection(t *testing.T) {
 	}
 
 	// Verify zip-slip entry rejection for both zip and tar.gz!
-	evilZip := buildZip(t, map[string][]byte{"../../evil/grai.exe": []byte("pwn")})
-	if _, err := extractFromZip(evilZip, "grai.exe"); !errors.Is(err, ErrArchiveUnsafePath) {
+	evilZip := buildZip(t, map[string][]byte{"../../evil/grai.exe": []byte("pwn"), "grai.exe": winBin})
+	if _, err := extractRootBinary(evilZip, "x.zip", "grai.exe", true); !errors.Is(err, ErrArchiveUnsafePath) {
 		t.Fatalf("expected ErrArchiveUnsafePath for zip-slip, got %v", err)
 	}
 	evilTar := buildTarGz(t, map[string][]byte{"../grai": []byte("pwn")})
-	if _, err := extractFromTarGz(evilTar, "grai"); !errors.Is(err, ErrArchiveUnsafePath) {
+	if _, err := extractRootBinary(evilTar, "x.tar.gz", "grai", false); !errors.Is(err, ErrArchiveUnsafePath) {
 		t.Fatalf("expected ErrArchiveUnsafePath for tar-slip, got %v", err)
 	}
 }

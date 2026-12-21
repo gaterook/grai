@@ -57,15 +57,20 @@ func Disconnect(ctx context.Context, opts Options) ([]string, error) {
 	return notices, ctx.Err()
 }
 
+// readClientConfig reads a client configuration the way connect writes it:
+// through symbolic links, refusing anything but a regular file.
 func readClientConfig(path string) ([]byte, error) {
-	info, err := os.Lstat(path)
+	_, info, err := configTarget(path)
 	if err != nil {
 		return nil, err
+	}
+	if info == nil {
+		return nil, os.ErrNotExist
 	}
 	if !info.Mode().IsRegular() {
 		return nil, platform.ErrNotRegularFile
 	}
-	return os.ReadFile(path)
+	return readConfigFile(path, "")
 }
 
 func disconnectConfig(path, client, binary string) (string, error) {
@@ -111,7 +116,14 @@ func disconnectConfig(path, client, binary string) (string, error) {
 	if updated == nil {
 		return "Left " + path + " unchanged. Review any custom GRAI entry manually.", nil
 	}
-	return "Removed GRAI from " + path, atomicWriteFile(path, updated, 0o600)
+	if err := writeConfigFile(path, updated, ""); err != nil {
+		var linked *LinkedConfigError
+		if errors.As(err, &linked) {
+			return "Could not safely edit " + linked.Target + ", which " + path + " links to. Remove the GRAI entry there yourself.", nil
+		}
+		return "", err
+	}
+	return "Removed GRAI from " + path, nil
 }
 
 // Keep other client fields as raw JSON, including numbers larger than 2^53.
@@ -127,10 +139,10 @@ func withoutMCPServer(raw []byte, client, binary string) []byte {
 	}
 	delete(servers, "grai")
 	var err error
-	if doc["mcpServers"], err = json.Marshal(servers); err != nil {
+	if doc["mcpServers"], err = encodeJSON(servers, ""); err != nil {
 		return nil
 	}
-	out, err := json.MarshalIndent(doc, "", "  ")
+	out, err := encodeJSON(doc, "  ")
 	if err != nil {
 		return nil
 	}

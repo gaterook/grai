@@ -310,7 +310,9 @@ func TestPackageMirrors(t *testing.T) {
 		http.Redirect(w, r, target+"/"+a.File, http.StatusFound)
 	}))
 	defer tlsSrv.Close()
-	counter = useTransport(t, tlsSrv.Client().Transport)
+	tlsTransport := tlsSrv.Client().Transport.(*http.Transport)
+	tlsTransport.DialContext = loopbackOnly
+	counter = useTransport(t, tlsTransport)
 	if err := Prefetch(t.Context(), t.TempDir(), tlsSrv.URL, a); err == nil || len(counter.hosts) != 1 {
 		t.Fatalf("https to http redirect accepted: %v, %v", err, counter.hosts)
 	}
@@ -327,7 +329,9 @@ func TestPackageMirrors(t *testing.T) {
 		http.Redirect(w, r, "/next/"+a.File, http.StatusFound)
 	}))
 	defer safe.Close()
-	counter = useTransport(t, safe.Client().Transport)
+	safeTransport := safe.Client().Transport.(*http.Transport)
+	safeTransport.DialContext = loopbackOnly
+	counter = useTransport(t, safeTransport)
 	home := t.TempDir()
 	if err := Prefetch(t.Context(), home, safe.URL, a); err != nil || !Cached(home, a) || len(counter.hosts) != 2 {
 		t.Fatalf("https redirect refused: %v, %v", err, counter.hosts)

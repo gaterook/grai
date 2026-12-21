@@ -17,6 +17,7 @@ import (
 
 	"github.com/gaterook/grai/internal/clients"
 	"github.com/gaterook/grai/internal/packages"
+	"github.com/gaterook/grai/internal/updater"
 	"github.com/gaterook/grai/internal/version"
 )
 
@@ -49,11 +50,12 @@ func pack(dist, goos, arch string, idx packages.Index) error {
 	if !ok || sql.Platform != goos+"-"+arch || idx.Version != version.Version {
 		return errors.New("CLI platform or version differs from the connector index")
 	}
-	name, ext := "grai", ".tar.gz"
+	name := "grai"
 	if goos == "windows" {
-		name, ext = "grai.exe", ".zip"
+		name = "grai.exe"
 	}
-	file := fmt.Sprintf("grai-%s-%s-%s%s", version.Version, goos, arch, ext)
+	// The updater downloads exactly this name.
+	file := updater.AssetName(version.Version, goos, arch)
 	if filepath.Base(file) != file {
 		return errors.New("invalid archive name")
 	}

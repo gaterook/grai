@@ -103,6 +103,28 @@ function Assert-ArchiveHash([string]$ArchivePath, [string]$ArchiveName, [string]
     Write-Host "  [ok] Verified SHA-256 for $ArchiveName"
 }
 
+# A running grai.exe can be renamed but not replaced or deleted. Each
+# replacement moves it to a name of its own, so a copy still running from an
+# earlier update never blocks this one; copies no longer running are removed.
+# The names match the updater's (grai.exe.old and grai.exe.old-<12 base32>).
+function Remove-GraiOldBinaries([string]$Exe) {
+    $dir = Split-Path -Parent $Exe
+    $pattern = "^" + [Regex]::Escape((Split-Path -Leaf $Exe)) + "\.old(-[a-z2-7]{12})?$"
+    Get-ChildItem -LiteralPath $dir -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -imatch $pattern -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+        ForEach-Object {
+            try { [IO.File]::Delete($_.FullName) } catch { }
+        }
+}
+
+function New-GraiOldName([string]$Exe) {
+    $alphabet = "abcdefghijklmnopqrstuvwxyz234567"
+    $bytes = New-Object byte[] 12
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    return "$Exe.old-" + (-join ($bytes | ForEach-Object { $alphabet[$_ % 32] }))
+}
+
 function Test-GraiPackages([string]$Exe) {
     # Older releases reject this command. Suppress their usage text even on
     # PowerShell versions that promote native stderr to an error record.
@@ -156,6 +178,32 @@ function Find-GraiJava([string]$RuntimeDir) {
     if ($command -and (Test-GraiJava $command.Source)) { return $command.Source }
 }
 
+# The release file of the pinned Azul build below. Installers before the
+# .grai-managed-jre marker existed left this runtime unmarked.
+$ZuluImplementorVersion = "Zulu25.38+201-CA"
+$ZuluJavaVersion = "25.0.5.1"
+
+function Test-ReparsePoint([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    return (-not $item) -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+
+# True when GRAI installed the runtime in $Dir: it carries GRAI's empty marker
+# file, or it is the pinned Azul build. Links and junctions are not followed.
+function Test-GraiInstalledJava([string]$Dir) {
+    if (-not [IO.Directory]::Exists($Dir) -or (Test-ReparsePoint $Dir)) { return $false }
+    $marker = Join-Path $Dir ".grai-managed-jre"
+    if ([IO.File]::Exists($marker) -and -not (Test-ReparsePoint $marker) -and (Get-Item -LiteralPath $marker -Force).Length -eq 0) {
+        return $true
+    }
+    $release = Join-Path $Dir "release"
+    if (-not [IO.File]::Exists($release) -or (Test-ReparsePoint $release)) { return $false }
+    $lines = [IO.File]::ReadAllLines($release)
+    return ($lines -ccontains 'IMPLEMENTOR="Azul Systems, Inc."') -and
+        ($lines -ccontains "IMPLEMENTOR_VERSION=""$ZuluImplementorVersion""") -and
+        ($lines -ccontains "JAVA_VERSION=""$ZuluJavaVersion""")
+}
+
 function Install-GraiJava([string]$RuntimeDir, [string]$Arch, [string]$TmpDir) {
     $java = Find-GraiJava $RuntimeDir
     if ($java) {
@@ -177,8 +225,9 @@ function Install-GraiJava([string]$RuntimeDir, [string]$Arch, [string]$TmpDir) {
     Invoke-WebRequest -Uri "$url/$package.zip" -OutFile $zip -UseBasicParsing
     Assert-ArchiveHash $zip "$package.zip" $sha256
 
-    # Stage on the same volume for an atomic directory rename. Preserve any
-    # incompatible runtime, which may have been installed by the user.
+    # Stage on the same volume for an atomic directory rename. An earlier
+    # runtime that GRAI installed is removed afterwards; one it cannot
+    # attribute to itself may be the user's and is kept.
     $id = [Guid]::NewGuid().ToString("N")
     $stage = Join-Path $RuntimeDir ".jre-$id"
     $dest = Join-Path $RuntimeDir "jre"
@@ -189,15 +238,24 @@ function Install-GraiJava([string]$RuntimeDir, [string]$Arch, [string]$TmpDir) {
         if (-not (Test-GraiJava (Join-Path $source "bin\java.exe"))) {
             throw "Downloaded Java runtime failed its Java 25+ version check."
         }
+        [IO.File]::WriteAllBytes((Join-Path $source ".grai-managed-jre"), [byte[]]@())
         if (Test-Path -LiteralPath $dest) {
             [IO.Directory]::Move($dest, $backup)
-            Write-Host "  -> Preserved previous runtime at $backup"
         }
         try {
             [IO.Directory]::Move($source, $dest)
         } catch {
             if (Test-Path -LiteralPath $backup) { [IO.Directory]::Move($backup, $dest) }
             throw
+        }
+        if (Test-Path -LiteralPath $backup) {
+            if (Test-GraiInstalledJava $backup) {
+                # .NET removes links and junctions inside without following them.
+                [IO.Directory]::Delete($backup, $true)
+                Write-Host "  -> Removed the earlier Java runtime that GRAI had installed"
+            } else {
+                Write-Host "  -> GRAI cannot tell whether it installed the Java runtime kept at $backup. Delete it when you no longer need it."
+            }
         }
         Write-Host "  [ok] Installed private Java 25 runtime: $dest"
     } finally {
@@ -262,19 +320,30 @@ try {
 
     New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
     $TargetExe = Join-Path $BinDir "grai.exe"
-    $OldExe = "$TargetExe.old"
-    if (Test-Path $OldExe) {
-        Remove-Item -Path $OldExe -Force -ErrorAction SilentlyContinue
-    }
-    if (Test-Path $TargetExe) {
+    Remove-GraiOldBinaries $TargetExe
+    $OldExe = $null
+    if (Test-Path -LiteralPath $TargetExe) {
+        $OldExe = New-GraiOldName $TargetExe
         try {
-            Move-Item -Path $TargetExe -Destination $OldExe -Force
+            # File.Move never replaces an existing file.
+            [IO.File]::Move($TargetExe, $OldExe)
         } catch {
             throw "Failed to replace running $TargetExe. Run 'grai stop' and re-run this installer."
         }
     }
-    Copy-Item -Path $ExtractedExe -Destination $TargetExe -Force
-    Remove-Item -Path $OldExe -Force -ErrorAction SilentlyContinue
+    try {
+        Copy-Item -LiteralPath $ExtractedExe -Destination $TargetExe
+    } catch {
+        if ($OldExe) {
+            Remove-Item -LiteralPath $TargetExe -Force -ErrorAction SilentlyContinue
+            [IO.File]::Move($OldExe, $TargetExe)
+        }
+        throw
+    }
+    if ($OldExe) {
+        # Still running: the next update or install removes it.
+        try { [IO.File]::Delete($OldExe) } catch { }
+    }
     Write-Host "  [ok] Installed binary: $TargetExe"
 
     if ($packageCli -and $NoRuntime) {

@@ -87,6 +87,12 @@ func activateJava(ctx context.Context, home, javaBase string, a Asset) error {
 	// same Java home. Serialize publishing that directory across processes.
 	lock := Asset{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("grai/runtime/jre")))}
 	return WithAssetLock(ctx, home, lock, func() error {
+		// Remove what interrupted or earlier activations and installers left
+		// behind; a failure here must not block Java.
+		if root, err := os.OpenRoot(home); err == nil {
+			_ = cleanupJavaLeftovers(root, staleJavaAge)
+			root.Close()
+		}
 		if privateJavaReady(filepath.Join(platform.RuntimeDir(home), "jre")) {
 			return nil
 		}
@@ -154,6 +160,13 @@ func installJava(ctx context.Context, home string, a Asset) error {
 			err = errors.Join(err, os.Rename(backup, dst))
 		}
 		return fmt.Errorf("packages: activate private JRE: %w", err)
+	}
+	if hadPrevious {
+		// GRAI's own earlier runtime is of no further use. One GRAI cannot
+		// attribute to itself stays; KeptJavaRuntimes reports it.
+		if err := removeGRAIJavaBackup(home, backup); err != nil {
+			return fmt.Errorf("packages: remove the replaced private JRE: %w", err)
+		}
 	}
 	return nil
 }

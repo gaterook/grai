@@ -33,6 +33,17 @@ const defaultFeedPrefix = "https://api.github.com/repos/gaterook/grai/releases/"
 // request. Its texts name only the scheme and host, never a path or query.
 var ErrRefusedURL = errors.New("updater: refused URL")
 
+// StatusError reports a response other than 200 OK.
+type StatusError struct {
+	What   string
+	Origin string
+	Code   int
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("updater: %s from %s answered HTTP %d", e.What, e.Origin, e.Code)
+}
+
 // TagFeedURL returns the default feed's URL for one release tag, such as
 // "v0.8.0". The updater treats it as the default feed: every request and
 // redirect must stay on GitHub's hosts.
@@ -139,7 +150,7 @@ func (f *fetcher) fetchMetadata(ctx context.Context, raw, what, accept string, l
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("updater: %s from %s answered HTTP %d", what, netsafe.Origin(u), resp.StatusCode)
+		return nil, &StatusError{What: what, Origin: netsafe.Origin(u), Code: resp.StatusCode}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
@@ -175,7 +186,7 @@ func (f *fetcher) download(ctx context.Context, raw, what string, limit int64, s
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("updater: %s from %s answered HTTP %d", what, netsafe.Origin(u), resp.StatusCode)
+		return nil, &StatusError{What: what, Origin: netsafe.Origin(u), Code: resp.StatusCode}
 	}
 	if resp.ContentLength > limit {
 		return nil, fmt.Errorf("updater: %s from %s exceeds %d bytes", what, netsafe.Origin(u), limit)

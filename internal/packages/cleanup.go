@@ -100,9 +100,10 @@ func marked(root *os.Root, path string) bool {
 	return err == nil && info.Mode().IsRegular() && info.Size() == 0
 }
 
+// managedJava reports whether runtime/jre is GRAI's: it carries the marker,
+// or it is the pinned Azul build that earlier installers left unmarked.
 func managedJava(root *os.Root) bool {
-	info, err := root.Lstat("runtime/jre")
-	return err == nil && info.IsDir() && marked(root, "runtime/jre/"+jreMarker)
+	return graiJava(root, "runtime/jre")
 }
 
 // Installed recognizes a prefetch-only installation even before first use.
@@ -137,10 +138,13 @@ func Cleanup(ctx context.Context, root *os.Root) error {
 			return err
 		}
 	}
+	// Stages and GRAI's own backups go regardless of age: nothing installs
+	// while the uninstall marker is set.
+	leftovers := cleanupJavaLeftovers(root, 0)
 	if managedJava(root) {
-		return root.RemoveAll("runtime/jre")
+		return errors.Join(leftovers, root.RemoveAll("runtime/jre"))
 	}
-	return nil
+	return leftovers
 }
 
 var (
