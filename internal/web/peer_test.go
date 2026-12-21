@@ -255,7 +255,7 @@ func TestPeerRefusalMessage(t *testing.T) {
 	// link.
 	browser := newJarClient(t)
 	csrf := signIn(t, srv, browser, "/console")
-	link, err := srv.OneTimeSignInURL(ctx, "/approvals")
+	link, err := srv.oneTimeSignInURL(ctx, "/approvals")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -630,7 +630,7 @@ func TestPeerCheckFindsOwnSocketLive(t *testing.T) {
 		t.Fatalf("the system's self-test did not pass: %+v", state)
 	}
 
-	link, err := srv.OneTimeSignInURL(ctx, "/console")
+	link, err := srv.oneTimeSignInURL(ctx, "/console")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -66,12 +66,12 @@ func TestSignInLinkWorksOnceAndOnlyForLocalPages(t *testing.T) {
 	_, srv, base := newSignInTestServer(t)
 
 	for _, target := range []string{"", "console", "//evil.example/x", "http://evil.example/", "/\\evil.example", "/console\r\nX: y"} {
-		if _, err := srv.OneTimeSignInURL(ctx, target); err == nil {
+		if _, err := srv.oneTimeSignInURL(ctx, target); err == nil {
 			t.Fatalf("expected a sign-in link to %q to be refused", target)
 		}
 	}
 
-	link, err := srv.OneTimeSignInURL(ctx, "/approvals?id=ap_x")
+	link, err := srv.oneTimeSignInURL(ctx, "/approvals?id=ap_x")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func TestSignInLinkWorksOnceAndOnlyForLocalPages(t *testing.T) {
 	}
 
 	// An expired link does not sign in either.
-	expired, err := srv.OneTimeSignInURL(ctx, "/console")
+	expired, err := srv.oneTimeSignInURL(ctx, "/console")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,12 +180,12 @@ func TestUsedSignInLinkGivesNoToken(t *testing.T) {
 	jar, _ := cookiejar.New(nil)
 	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	browser := &http.Client{Jar: jar, CheckRedirect: noRedirect}
-	link, err := srv.OneTimeSignInURL(ctx, "/approvals?id=ap_used")
+	link, err := srv.oneTimeSignInURL(ctx, "/approvals?id=ap_used")
 	if err != nil {
 		t.Fatal(err)
 	}
 	csrf, _ := openSignInPage(t, browser, link)
-	expired, err := srv.OneTimeSignInURL(ctx, "/connections/cn_x")
+	expired, err := srv.oneTimeSignInURL(ctx, "/connections/cn_x")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +231,7 @@ func TestSessionCookieNameCarriesThePort(t *testing.T) {
 	if srv.sessionCookieName() != want {
 		t.Fatalf("cookie name %q, want %q", srv.sessionCookieName(), want)
 	}
-	link, err := srv.OneTimeSignInURL(ctx, "/console")
+	link, err := srv.oneTimeSignInURL(ctx, "/console")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,7 +433,7 @@ func TestHostHeaderMustNameGRAIsPort(t *testing.T) {
 		}
 	}
 	// A sign-in link sent to another host is refused before it is used.
-	link, err := srv.OneTimeSignInURL(ctx, "/console")
+	link, err := srv.oneTimeSignInURL(ctx, "/console")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -544,7 +544,7 @@ func TestSignInLinksLiveOnlyInMemory(t *testing.T) {
 
 	// The links GRAI makes never reach grai.db.
 	before := countTickets("")
-	link, err := srv.OneTimeSignInURL(ctx, "/approvals?id=ap_m1")
+	link, err := srv.oneTimeSignInURL(ctx, "/approvals?id=ap_m1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -573,7 +573,7 @@ func TestSignInLinksLiveOnlyInMemory(t *testing.T) {
 	if code, cookies := getNoSession(t, base+"/t/"+strings.Repeat("0", 64)); code != http.StatusNotFound || cookies != 0 {
 		t.Fatalf("an unknown link: status %d, %d cookies", code, cookies)
 	}
-	unused, err := srv.OneTimeSignInURL(ctx, "/console")
+	unused, err := srv.oneTimeSignInURL(ctx, "/console")
 	if err != nil {
 		t.Fatal(err)
 	}

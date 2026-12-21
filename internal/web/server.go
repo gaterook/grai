@@ -226,11 +226,11 @@ func (s *Server) ApprovalsURL() (string, error) {
 	return base + "/approvals", nil
 }
 
-// OneTimeSignInURL returns a link that signs one browser in to GRAI and then shows
+// oneTimeSignInURL returns a link that signs one browser in to GRAI and then shows
 // target, a path on this server. The link works once and for two minutes. It is for
-// the person's browser and the local command line only: never return it over MCP.
+// the person's browser or the Linux fallback after a failed browser launch.
 // The link exists only in this server's memory.
-func (s *Server) OneTimeSignInURL(_ context.Context, target string) (string, error) {
+func (s *Server) oneTimeSignInURL(_ context.Context, target string) (string, error) {
 	if !isLocalPath(target) {
 		return "", fmt.Errorf("%w: sign-in target must be a path on GRAI's page, got %q", ops.ErrInvalidInput, target)
 	}
@@ -439,7 +439,7 @@ func (s *Server) SignInLinkForTerminal(ctx context.Context, screen, id, connType
 	if err != nil {
 		return TerminalSignIn{}, err
 	}
-	link, err := s.OneTimeSignInURL(ctx, path)
+	link, err := s.oneTimeSignInURL(ctx, path)
 	if err != nil {
 		return TerminalSignIn{}, err
 	}
@@ -486,7 +486,7 @@ func (s *Server) browserTarget(ctx context.Context, screen, id, connType string)
 	if err != nil {
 		return "", err
 	}
-	return s.OneTimeSignInURL(ctx, path)
+	return s.oneTimeSignInURL(ctx, path)
 }
 
 // ScreenPath returns the path of one of GRAI's pages on this server.

@@ -829,9 +829,9 @@ func TestConnectionEditAndHelperEndpoints(t *testing.T) {
 // CSRF token the sign-in page stores in GRAI's origin, then opens the target page.
 func signIn(t *testing.T, srv *Server, client *http.Client, target string) string {
 	t.Helper()
-	link, err := srv.OneTimeSignInURL(context.Background(), target)
+	link, err := srv.oneTimeSignInURL(context.Background(), target)
 	if err != nil {
-		t.Fatalf("OneTimeSignInURL: %v", err)
+		t.Fatalf("oneTimeSignInURL: %v", err)
 	}
 	csrf, landed := openSignInPage(t, client, link)
 	if landed != target {
