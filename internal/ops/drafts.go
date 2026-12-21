@@ -822,7 +822,7 @@ func (e *Engine) TestDirectSubmission(ctx context.Context, sub DirectConnectionS
 	defer func() { _ = e.store.DeleteConnectionDraft(context.Background(), d.ID) }()
 
 	res, err := e.TestDraftWithOptions(ctx, d.ID, DraftTestOptions{ByPerson: personChannel})
-	nextTicket, _ := e.CreateFormTicket(ctx, sub.ClientName, "connection-form", sub.Type, "", 10*time.Minute)
+	nextTicket, _ := e.CreateFormTicket(ctx, sub.ClientName, FormTicketKindConnection, sub.Type, "", 10*time.Minute)
 	return res, nextTicket, err
 }
 

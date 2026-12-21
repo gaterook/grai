@@ -307,8 +307,8 @@ func TestOnlySignInLinksOpenAtT(t *testing.T) {
 			t.Fatalf("a %s ticket in a signed-in browser: status %d: %.200s", kind, resp.StatusCode, body)
 		}
 		// The ticket stays unused for the API that it was made for.
-		if row, err := f.eng.Store().GetFormTicket(ctx, ft.Ticket); err != nil || row.Consumed {
-			t.Fatalf("opening a %s ticket at /t/ used it: %+v %v", kind, row, err)
+		if !f.eng.FormTicketLive(ft.Ticket) {
+			t.Fatalf("opening a %s ticket at /t/ used it", kind)
 		}
 	}
 }

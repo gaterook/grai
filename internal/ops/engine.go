@@ -82,6 +82,8 @@ type Engine struct {
 	// approvalTimer makes the timer of a WaitApproval. Tests set it before any wait;
 	// nil is time.NewTimer.
 	approvalTimer func(time.Duration) *time.Timer
+	// tickets are the connection form's one-time tickets, kept only in memory.
+	tickets formTickets
 
 	mu             sync.RWMutex
 	approvalsURLFn func() (string, error)
@@ -410,7 +412,7 @@ func (e *Engine) ExpirePendingApprovals(ctx context.Context) (int, error) {
 	due, _ := e.store.ListExpiredPendingApprovals(ctx, e.store.Now().UnixMilli())
 	n, err := e.approvals.ExpireDue(ctx)
 	_, _ = e.approvals.ForgetExpiredResults(ctx)
-	_, _ = e.store.PurgeExpiredFormTickets(ctx)
+	e.tickets.purge(e.ticketNow())
 	if purged, perr := e.store.PurgeExpiredConnectionDrafts(ctx); perr == nil {
 		for _, id := range purged {
 			e.takeDraftHealth(id)
@@ -1750,77 +1752,7 @@ func (e *Engine) EnsureClientGrant(ctx context.Context, clientName, endpointSlug
 	return e.clientGrant(ctx, clientName, endpointSlug, 0)
 }
 
-// ── Form Tickets & WebCrypto Decryption ─────────────────────────────────────────────────────────
-
-func (e *Engine) CreateFormTicket(ctx context.Context, clientID, kind, targetID, field string, ttl time.Duration) (FormTicketInfo, error) {
-	if ttl <= 0 || ttl > 30*time.Minute {
-		ttl = 10 * time.Minute
-	}
-	if kind == "" {
-		kind = "connection-form"
-	}
-	id, err := randomPrefixedID("ft_")
-	if err != nil {
-		return FormTicketInfo{}, err
-	}
-	now := e.store.Now()
-	exp := now.Add(ttl)
-	t := store.FormTicket{
-		ID:        id,
-		ClientID:  clientID,
-		Kind:      kind,
-		TargetID:  targetID,
-		Field:     field,
-		CreatedAt: now.UnixMilli(),
-		ExpiresAt: exp.UnixMilli(),
-	}
-	if err := e.store.CreateFormTicket(ctx, &t); err != nil {
-		return FormTicketInfo{}, err
-	}
-	return FormTicketInfo{
-		Ticket:             id,
-		ExpiresAt:          exp.UTC().Format(time.RFC3339),
-		EphemeralPublicKey: e.vault.WidgetPublicKeyJWK(),
-	}, nil
-}
-
-// DecryptWidgetSecrets atomically consumes ticketID and decrypts each WebCrypto WidgetEnvelope.
-// Callers MUST zero every byte slice in the returned map as soon as secrets are stored.
-func (e *Engine) DecryptWidgetSecrets(ctx context.Context, ticketID string, envelopes map[string]vault.WidgetEnvelope) (map[string][]byte, error) {
-	if strings.TrimSpace(ticketID) == "" {
-		return nil, fmt.Errorf("%w: ticket is required", ErrInvalidInput)
-	}
-	if t, err := e.store.GetFormTicket(ctx, ticketID); errors.Is(err, store.ErrNotFound) {
-		return nil, store.ErrTicketInvalid
-	} else if err != nil {
-		return nil, err
-	} else if t.Kind != "connection-form" {
-		return nil, fmt.Errorf("%w: this ticket cannot carry secrets", ErrAccessDenied)
-	}
-	if _, err := e.store.ConsumeFormTicket(ctx, ticketID); err != nil {
-		return nil, err
-	}
-	out := make(map[string][]byte, len(envelopes))
-	for field, env := range envelopes {
-		var (
-			pt  []byte
-			err error
-		)
-		if len(env.EPK) > 0 || env.Alg != "" {
-			pt, err = e.vault.DecryptWidgetFieldEnvelope(ticketID, field, env)
-		} else {
-			pt, err = e.vault.DecryptWidgetEnvelope(ticketID, env)
-		}
-		if err != nil {
-			for _, b := range out {
-				vault.ZeroBytes(b)
-			}
-			return nil, fmt.Errorf("ops: decrypt secret %q: %w", field, err)
-		}
-		out[field] = pt
-	}
-	return out, nil
-}
+// Form tickets and the WebCrypto decryption of their secrets are in form_tickets.go.
 
 // ── Approval Pub-Sub Waiter ─────────────────────────────────────────────────────────────────────
 

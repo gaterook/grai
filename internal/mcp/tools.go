@@ -579,7 +579,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			Variant string `json:"variant"`
 		}
 		_ = json.Unmarshal(args, &a)
-		ft, err := s.engine.CreateFormTicket(ctx, s.clientName, "connection-form", a.Type, "", 15*time.Minute)
+		ft, err := s.engine.CreateFormTicket(ctx, s.clientName, ops.FormTicketKindConnection, a.Type, "", 15*time.Minute)
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
@@ -884,7 +884,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			Type string `json:"type"`
 		}
 		_ = json.Unmarshal(args, &a)
-		ft, err := s.engine.CreateFormTicket(ctx, s.clientName, "connection-form", a.Type, "", 15*time.Minute)
+		ft, err := s.engine.CreateFormTicket(ctx, s.clientName, ops.FormTicketKindConnection, a.Type, "", 15*time.Minute)
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
@@ -900,7 +900,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
-		ft, err := s.engine.CreateFormTicket(ctx, s.clientName, "connection-form", schemaResp.Type, "", 15*time.Minute)
+		ft, err := s.engine.CreateFormTicket(ctx, s.clientName, ops.FormTicketKindConnection, schemaResp.Type, "", 15*time.Minute)
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}

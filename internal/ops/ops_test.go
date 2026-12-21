@@ -233,7 +233,7 @@ func TestFormTicketWebCryptoRoundTripAndSingleUse(t *testing.T) {
 	// Replay with same one-time ticket must fail!
 	if _, err := eng.DecryptWidgetSecrets(ctx, ticket.Ticket, map[string]vault.WidgetEnvelope{
 		"/credentials/password": env,
-	}); !errors.Is(err, store.ErrTicketInvalid) {
+	}); !errors.Is(err, ErrTicketInvalid) {
 		t.Fatalf("expected ErrTicketInvalid on replay, got %v", err)
 	}
 }

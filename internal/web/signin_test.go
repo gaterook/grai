@@ -357,8 +357,8 @@ func TestOnlyConnectionFormTicketsCarrySecrets(t *testing.T) {
 	if _, err := eng.DecryptWidgetSecrets(ctx, ft.Ticket, nil); err == nil {
 		t.Fatal("a sign-in ticket must not carry secrets")
 	}
-	if got, err := eng.Store().GetFormTicket(ctx, ft.Ticket); err != nil || got.Consumed {
-		t.Fatalf("a refused ticket must stay unused, got %+v, %v", got, err)
+	if !eng.FormTicketLive(ft.Ticket) {
+		t.Fatal("a refused ticket must stay unused")
 	}
 }
 
