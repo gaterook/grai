@@ -1101,6 +1101,24 @@ test('connection-form renders JSON Schema presets and encrypts secret fields cli
   dbInput.dispatchEvent(new FakeEvent('input'));
   passInput.value = CANARY;
   passInput.dispatchEvent(new FakeEvent('input'));
+  const group = passInput.parentNode;
+  const reveal = group.querySelector('[data-secret-action="reveal"]');
+  assert.equal(reveal.type, 'button');
+  assert.equal(reveal.getAttribute('aria-controls'), passInput.id);
+  assert.equal(reveal.getAttribute('aria-label'), 'Show password');
+  reveal.click();
+  assert.equal(passInput.type, 'text');
+  assert.equal(reveal.getAttribute('aria-pressed'), 'true');
+  assert.equal(reveal.getAttribute('aria-label'), 'Hide password');
+  group.dispatchEvent(new FakeEvent('focusout', { relatedTarget: passInput }));
+  assert.equal(passInput.type, 'text');
+  group.dispatchEvent(new FakeEvent('focusout', { relatedTarget: dbInput }));
+  assert.equal(passInput.type, 'password');
+  reveal.click();
+  group.dispatchEvent(new FakeEvent('keydown', { key: 'Escape' }));
+  assert.equal(passInput.type, 'password');
+  assert.equal(passInput.value, CANARY);
+  assert.equal(reveal.getAttribute('aria-pressed'), 'false');
 
   // Submit Save & Connect
   h.el('continue-button').click();
@@ -3657,6 +3675,33 @@ test('createSuggestionController merges local + service, drops stale responses, 
   assert.match(notesEl.textContent, /Checking service/);
 });
 
+test('MySQL suggestions stay local and never read credentials even with a warm worker', async t => {
+  for (const mode of ['create', 'edit']) {
+    const h = createWindow(connHtml, { mode: 'loopback' });
+    const calls = [];
+    let reads = 0;
+    const ctrl = createSuggestionController({
+      win: h.win, doc: h.document, mode,
+      getType: () => 'mysql', isDirty: () => true,
+      getConfig: () => ({ connection: { host: 'db.example' }, credentials: { user: 'reader' } }),
+      getSecrets: () => { reads++; return { '/credentials/password': 'example' }; },
+      requestSuggest: async body => {
+        calls.push(body);
+        return { skipped: false, fields: {}, notes: ['Ready'] };
+      },
+    });
+    t.after(() => ctrl.destroy());
+    ctrl.schedule('both');
+    await h.advance(350);
+    await h.advance(1000);
+    await ctrl.runService();
+    assert.deepEqual(calls.map(call => call.scope), ['local']);
+    assert.equal(calls[0].secrets, undefined);
+    assert.equal(reads, 0);
+    assert.deepEqual(ctrl.getState().notes, ['Ready']);
+  }
+});
+
 test('idle connector suggestions wait for a click and preserve local scheme detection', async t => {
   const h = createWindow(connHtml, { mode: 'loopback', bootstrap: { mode: 'loopback' } });
   const calls = [];
@@ -4712,8 +4757,13 @@ test('MySQL keeps TLS and key retrieval together without changing explicit trans
   assert.ok(fields.some(f => f.sectionKey === 'sshTunnel' && !f.advanced));
   const tls = fields.find(f => f.pointer === ssl);
   assert.equal(tls.defaultValue, 'auto');
-  assert.equal(tls.options.find(o => o.value === 'auto').label, 'Auto (TLS when offered)');
-  assert.match(tls.description, /Locally or over SSH.*skips certificate checks.*custom CA.*Direct remote connections require TLS/);
+  assert.equal(tls.options.find(o => o.value === 'auto').label, 'Auto (default)');
+  assert.equal(tls.options.find(o => o.value === 'disable').label, 'Off (localhost or SSH only)');
+  assert.match(tls.description, /Direct remote connections require TLS.*DEV.*skips certificate checks.*custom CA/);
+  for (const env of ['stage', 'prod']) {
+    const secure = compileSchemaFields(schema, env).find(f => f.pointer === ssl);
+    assert.match(secure.description, /verified TLS for direct remote connections.*Locally or over SSH.*custom CA/);
+  }
   const retrieval = fields.find(f => f.pointer === key);
   assert.equal(retrieval.defaultValue, true);
   assert.match(retrieval.description, /offers no TLS.*only locally or over SSH.*enabled.*no custom CA/);
@@ -4775,10 +4825,17 @@ test('MySQL edit blocks discovery, test and save before POST until the user reso
   assert.equal(calls[0].body.config.advanced.allowPublicKeyRetrieval, true);
   assert.ok(h.document.querySelector('[data-db-checkbox="inventory"]'));
   const password = () => h.document.querySelector('[data-secret-pointer="/credentials/password"]');
+  assert.equal(password().querySelector('[data-secret-action="reveal"]'), null);
   password().querySelector('[data-secret-action="replace"]').click();
   const input = password().querySelector('[data-field-pointer="/credentials/password"]');
   input.value = 'updated';
   input.dispatchEvent(new FakeEvent('input'));
+  const reveal = password().querySelector('[data-secret-action="reveal"]');
+  reveal.click();
+  assert.equal(input.type, 'text');
+  reveal.click();
+  assert.equal(input.type, 'password');
+  assert.equal(input.value, 'updated');
   assert.equal(h.document.querySelector('[data-db-checkbox="inventory"]'), null);
   assert.equal(h.document.querySelector('[data-db-checkbox="demo"]').checked, true);
   load.click();
@@ -4786,6 +4843,7 @@ test('MySQL edit blocks discovery, test and save before POST until the user reso
   assert.equal(calls[1].body.secrets['/credentials/password'], 'updated');
   assert.ok(h.document.querySelector('[data-db-checkbox="inventory"]'));
   password().querySelector('[data-secret-action="cancel"]').click();
+  assert.equal(password().querySelector('[data-secret-action="reveal"]'), null);
   assert.equal(h.document.querySelector('[data-db-checkbox="inventory"]'), null);
 });
 

@@ -1356,13 +1356,6 @@ td.grai-log-value {
   margin-block-start: var(--gw-space-1-5);
 }
 
-.grai-reveal-btn {
-  font-size: var(--gw-type-caption-size);
-  font-weight: var(--gw-font-weight-medium, 500);
-  padding-inline: var(--gw-space-2-5, 10px);
-  cursor: pointer;
-}
-
 .grai-tool-desc {
   margin: var(--gw-space-0-5) 0 0;
 }

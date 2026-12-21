@@ -20,13 +20,17 @@ func SQLProbeMessage(code string) string {
 	case "MYSQL_KEY_RETRIEVAL":
 		return "Enable TLS to connect to MySQL with public key retrieval disabled."
 	case "MYSQL_NO_TLS":
-		return "MySQL did not offer TLS. Check SSL mode in Advanced settings."
+		return "MySQL did not offer TLS. For a trusted server without TLS, use SSH or loopback with Auto, public key retrieval enabled and no custom CA."
+	case "MYSQL_REMOTE_TLS":
+		return "Direct remote MySQL connections require TLS. Choose Auto in Advanced settings or connect through SSH if the server has no TLS."
 	case "MYSQL_CERTIFICATE":
 		return "MySQL certificate verification failed. Check the database hostname and CA certificate."
 	case "MYSQL_TLS_REQUIRED":
 		return "MySQL requires a secure connection (3159). Enable TLS for MySQL even when using SSH."
 	case "MYSQL_ACCESS_DENIED":
 		return "MySQL rejected the login (1045). Check the database user, password and allowed client host. With SSH, MySQL sees the connection from the SSH server."
+	case "MYSQL_PASSWORD_MISSING":
+		return "MySQL rejected a login without a password (1045). Enter the MySQL password under Credentials. SSH credentials are separate."
 	case "MYSQL_HOST_DENIED":
 		return "MySQL refused this client host (1130). Check which hosts the database account may connect from."
 	case "MYSQL_DATABASE_DENIED":

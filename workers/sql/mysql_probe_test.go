@@ -84,6 +84,12 @@ func TestMySQLDiscoveryOverSSH(t *testing.T) {
 func TestMySQLProbeDoesNotExposeDriverErrors(t *testing.T) {
 	q := query{kind: "mysql", probing: true}
 	const sensitive = "account@private.example PASSWORD never-log-this"
+	noPassword := q
+	noPassword.passwordMissing = true
+	missing := probeTestError(noPassword.mysqlConnectError(&mysql.MySQLError{Number: 1045, Message: sensitive}))
+	if missing.Code != "MYSQL_PASSWORD_MISSING" || missing.Message == "" || strings.Contains(string(js(missing)), sensitive) {
+		t.Fatalf("unexpected passwordless login diagnostic: %+v", missing)
+	}
 	for _, tc := range []struct {
 		err  error
 		code string

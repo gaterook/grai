@@ -83,14 +83,17 @@ func (q query) connect(ip string, port int, user, pw string, timeout time.Durati
 		cfg.User, cfg.Passwd, cfg.DBName = user, pw, q.database
 		cfg.Net, cfg.Addr, cfg.TLS, cfg.Timeout, cfg.DialFunc = "tcp", addr, encryption, timeout, dial.DialContext
 		// MySQL Auto negotiates from the server greeting on the same socket.
-		// Never retry a failed TLS handshake or login in plaintext. Keep
-		// verification for a supplied CA and for direct non-loopback traffic.
+		// Never retry a failed TLS handshake or login in plaintext. Direct
+		// remote DEV permits self-signed certs in explicit Auto, but still
+		// requires TLS. A supplied CA always retains full verification.
 		opt := q.cfg.Connection
 		local := q.cfg.SSHTunnel.Host != "" || net.ParseIP(ip).IsLoopback()
-		if local && encryption != nil && (opt.SSLMode == "" || opt.SSLMode == "auto") && opt.CACertificate == "" {
+		preferred := local && (opt.SSLMode == "" || opt.SSLMode == "auto")
+		devAuto := q.env == gpp.EnvDev && opt.SSLMode == "auto"
+		if (preferred || devAuto) && encryption != nil && opt.CACertificate == "" {
 			cfg.TLS = encryption.Clone()
 			cfg.TLS.InsecureSkipVerify = true
-			cfg.AllowFallbackToPlaintext = allow == nil || *allow
+			cfg.AllowFallbackToPlaintext = local && (allow == nil || *allow)
 		}
 		connector, err := mysqlConnector(cfg)
 		if err != nil {
@@ -256,6 +259,9 @@ func (q query) mysqlConnectError(err error) error {
 		case 1044:
 			return q.probeFailure(err, "MYSQL_DATABASE_DENIED")
 		case 1045:
+			if q.passwordMissing {
+				return q.probeFailure(err, "MYSQL_PASSWORD_MISSING")
+			}
 			return q.probeFailure(err, "MYSQL_ACCESS_DENIED")
 		case 1049:
 			return q.probeFailure(err, "MYSQL_UNKNOWN_DATABASE")

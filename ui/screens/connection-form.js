@@ -10,6 +10,7 @@ import {
 import {
   applyEnvDefaultsToMap,
   appendPathInput,
+  passwordControl,
   renderSshFields,
   revealSshErrors,
   clearMysqlConflict,
@@ -1447,9 +1448,10 @@ export function mountConnectionForm(win, options = {}) {
     const directWrap = doc.createElement('div');
     directWrap.className = 'gw-stack gw-stack--sm';
     const secretControl = field.multiline ? doc.createElement('textarea') : doc.createElement('input');
+    secretControl.id = `secret-${encodeURIComponent(field.pointer)}`;
+    label.htmlFor = secretControl.id;
     secretControl.className = field.multiline ? 'gw-textarea gw-textarea--code' : 'gw-input gw-input--mono';
     if (!field.multiline) {
-      secretControl.type = 'password';
       secretControl.setAttribute('autocomplete', 'off');
     } else {
       secretControl.rows = 3;
@@ -1463,7 +1465,7 @@ export function mountConnectionForm(win, options = {}) {
       notifyFieldMutated(field.pointer, true);
     });
     secretInputs.set(field.pointer, secretControl);
-    directWrap.appendChild(secretControl);
+    directWrap.appendChild(field.multiline ? secretControl : passwordControl(secretControl, field.title));
 
     const fileWrap = doc.createElement('div');
     fileWrap.className = 'gw-stack gw-stack--sm';
