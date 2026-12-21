@@ -16,6 +16,7 @@ import (
 
 // StatusReport summarizes local GRAI daemon, vault, runtime, connections, and update state.
 type StatusReport struct {
+	EnvironmentSettings []string              `json:"environmentSettings,omitempty"`
 	Integrity           store.IntegrityStatus `json:"integrity"`
 	Running             bool                  `json:"running"`
 	PID                 int                   `json:"pid"`

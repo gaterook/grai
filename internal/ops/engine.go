@@ -89,6 +89,8 @@ type Config struct {
 
 // Engine is the single typed control-plane & execution engine behind MCP, CLI, and Web UI.
 type Engine struct {
+	environmentSettings []string
+
 	auditCheck  sync.WaitGroup
 	quotas      serviceQuotas
 	homeDir     string
@@ -247,7 +249,8 @@ func openHome(home string, cfg Config) (*Engine, error) {
 		javaExe, javaMajor, _ = gpp.LocateJava(cfg.JavaPath, home)
 	}
 
-	source, err := connectorPolicies(disc, os.Getenv("GRAI_HTTP_ALLOWED_BASE_URLS"), os.Getenv("GRAI_SSH_EXEC_ENVS"))
+	httpOrigins, sshEnvs := os.Getenv("GRAI_HTTP_ALLOWED_BASE_URLS"), os.Getenv("GRAI_SSH_EXEC_ENVS")
+	source, err := connectorPolicies(disc, httpOrigins, sshEnvs)
 	if err != nil {
 		st.Close()
 		v.Close()
@@ -298,6 +301,14 @@ func openHome(home string, cfg Config) (*Engine, error) {
 		waiters:          make(map[string][]chan struct{}),
 		healthCache:      make(map[string]ConnectionHealth),
 		draftHealthCache: make(map[string]ConnectionHealth),
+	}
+	// Record only the names that shaped this engine's policy. Never
+	// expose the configured URLs or re-read a changed environment.
+	if httpOrigins != "" {
+		eng.environmentSettings = append(eng.environmentSettings, "GRAI_HTTP_ALLOWED_BASE_URLS")
+	}
+	if sshEnvs != "" {
+		eng.environmentSettings = append(eng.environmentSettings, "GRAI_SSH_EXEC_ENVS")
 	}
 	eng.seedSecretFingerprints(context.Background())
 	if !cfg.ReadOnly {
@@ -651,6 +662,7 @@ func (e *Engine) Status(ctx context.Context) (StatusReport, error) {
 	e.mu.RUnlock()
 
 	rep := StatusReport{
+		EnvironmentSettings: append([]string(nil), e.environmentSettings...),
 		Integrity:           e.store.IntegrityStatus(),
 		Running:             true,
 		PID:                 os.Getpid(),
@@ -704,6 +716,9 @@ func (e *Engine) Doctor(ctx context.Context) (DoctorReport, error) {
 	vaultDetail := fmt.Sprintf("%s (protection=%s, id=%s, gen=%d)", e.vault.StatusDescription(), e.vault.Protection(), kr.VaultID, kr.Generation)
 	add("vault", kr.VaultID != "", vaultDetail, "")
 
+	if len(e.environmentSettings) > 0 {
+		add("environment_settings", true, "These environment variables affect connector access: "+strings.Join(e.environmentSettings, ", "), "")
+	}
 	integrity, ierr := e.store.CheckIntegrity(ctx)
 	const reviewFix = "Open GRAI and review the problems under Integrity. Accept the reviewed records or restore grai.db from a backup."
 	if writeFailure(ierr) != nil {

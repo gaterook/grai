@@ -430,3 +430,26 @@ func TestActivityMarksChangedValuesAndMissingMACs(t *testing.T) {
 	}
 	check(true)
 }
+
+func TestStatusNamesOnlyTheEnvironmentSettingsUsedAtOpen(t *testing.T) {
+	t.Setenv("GRAI_HTTP_ALLOWED_BASE_URLS", `{"dev":["https://internal.example.test"]}`)
+	t.Setenv("GRAI_SSH_EXEC_ENVS", "stage")
+	ctx, e := t.Context(), newTestEngine(t)
+	t.Setenv("GRAI_HTTP_ALLOWED_BASE_URLS", "")
+	t.Setenv("GRAI_SSH_EXEC_ENVS", "")
+	st, err := e.Status(ctx)
+	if err != nil || len(st.EnvironmentSettings) != 2 {
+		t.Fatalf("settings: %v, %v", st.EnvironmentSettings, err)
+	}
+	doc, err := e.Doctor(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rep := range []any{st, doc} {
+		raw, _ := json.Marshal(rep)
+		text := string(raw)
+		if strings.Contains(text, "internal.example.test") || !strings.Contains(text, "GRAI_SSH_EXEC_ENVS") || !strings.Contains(text, "GRAI_HTTP_ALLOWED_BASE_URLS") {
+			t.Fatal("settings names missing or values exposed")
+		}
+	}
+}
