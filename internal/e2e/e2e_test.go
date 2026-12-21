@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -71,7 +70,7 @@ func getBuiltBinary(t *testing.T) (string, int64) {
 
 		// Exercise the same embedded catalog and worker hashes as the CLI.
 		// Keep the legacy path for unpackaged developer checkouts.
-		args := []string{"build"}
+		args := []string{"build", "-tags", "grai_e2e"}
 		dir := filepath.Join(repoRootDir, "dist", "packages")
 		overlay := filepath.Join(dir, "overlay.json")
 		if _, err := os.Stat(overlay); err == nil {
@@ -157,8 +156,9 @@ func stopDaemonCleanup(binPath, graiHome string) {
 func isolatedEnv(graiHome, fakeUserHome string) []string {
 	env := os.Environ()
 	overrides := map[string]string{
-		"GRAI_HOME":           graiHome,
-		"GRAI_NO_AUTO_UPDATE": "1",
+		"GRAI_HOME":            graiHome,
+		"GRAI_E2E_BROWSER_LOG": browserLog(graiHome),
+		"GRAI_NO_AUTO_UPDATE":  "1",
 	}
 	if packageMirror != nil {
 		overrides["GRAI_BASE_URL"] = packageMirror.URL
@@ -768,7 +768,7 @@ func TestZeroSecretRepoOnboardingAndApprovalE2E(t *testing.T) {
 		t.Fatalf("expected test_connection_draft ok=true, got %+v", testSC)
 	}
 
-	// 5. commit_connection_draft -> pending change_request approval -> approval_card -> CLI approve!
+	// 5. commit_connection_draft -> pending change_request approval -> approval_card -> review in GRAI.
 	commitResp := mc.CallTool("commit_connection_draft", map[string]any{"draft_id": sqliteDraftID})
 	commitSC := toolStructured(t, commitResp)
 	if commitSC["status"] != "pending_approval" {
@@ -797,41 +797,14 @@ func TestZeroSecretRepoOnboardingAndApprovalE2E(t *testing.T) {
 	if anonResp.StatusCode != http.StatusUnauthorized || len(anonResp.Cookies()) != 0 {
 		t.Fatalf("reviewUrl must not open GRAI without sign-in: status=%d cookies=%d", anonResp.StatusCode, len(anonResp.Cookies()))
 	}
-	// The person's browser signs in through the one-time link that `grai open` gives.
-	code, signInOut, signInErr := runCLI(t, binPath, home, "", nil, "open", "approvals", "--no-browser")
-	signInLink := strings.TrimSpace(signInOut)
-	if code != 0 || !strings.Contains(signInLink, "/t/") {
-		t.Fatalf("grai open --no-browser failed: code=%d out=%q err=%q", code, signInOut, signInErr)
-	}
-	jar, _ := cookiejar.New(nil)
-	browser := &http.Client{Jar: jar}
-	signInResp, err := browser.Get(signInLink)
-	if err != nil {
-		t.Fatalf("GET sign-in link: %v", err)
-	}
-	signInPage, _ := io.ReadAll(signInResp.Body)
-	_ = signInResp.Body.Close()
-	// The sign-in page hands the session's CSRF token to GRAI's origin storage and then
-	// shows the page; the token is never part of a GRAI page.
-	var signInData struct {
-		CSRF   string `json:"csrf"`
-		Target string `json:"target"`
-	}
-	const dataOpen = `<script id="grai-signin" type="application/json">`
-	if i := strings.Index(string(signInPage), dataOpen); i >= 0 {
-		rest := string(signInPage)[i+len(dataOpen):]
-		if j := strings.Index(rest, "</script>"); j >= 0 {
-			_ = json.Unmarshal([]byte(rest[:j]), &signInData)
+	// Both CLI variants leave the sign-in link with the browser.
+	for _, args := range [][]string{{"open", "approvals", "--no-browser"}, {"open", "approvals"}} {
+		code, out, stderr := runCLI(t, binPath, home, "", nil, args...)
+		if code != 0 || strings.Contains(out+stderr, "/t/") {
+			t.Fatalf("open: %d %q %q", code, out, stderr)
 		}
 	}
-	if signInResp.StatusCode != http.StatusOK || signInData.CSRF == "" || signInData.Target != "/approvals" {
-		t.Fatalf("sign-in page unexpected: status=%d data=%+v", signInResp.StatusCode, signInData)
-	}
-	if again, err := http.Get(signInLink); err != nil || again.StatusCode != http.StatusGone {
-		t.Fatalf("the sign-in link must work once: %v %+v", err, again)
-	} else {
-		_ = again.Body.Close()
-	}
+	browser, _, csrf := browserSignIn(t, home, "/approvals")
 	// Verify loopback approval page renders cleanly with NO PIN prompt!
 	httpResp, err := browser.Get(reviewURL)
 	if err != nil {
@@ -842,7 +815,7 @@ func TestZeroSecretRepoOnboardingAndApprovalE2E(t *testing.T) {
 	if httpResp.StatusCode != http.StatusOK || !strings.Contains(string(pageBytes), "approval-card") || !strings.Contains(string(pageBytes), crHandle) {
 		t.Fatalf("loopback approval page unexpected: status=%d len=%d", httpResp.StatusCode, len(pageBytes))
 	}
-	if strings.Contains(string(pageBytes), signInData.CSRF) {
+	if strings.Contains(string(pageBytes), csrf) {
 		t.Fatalf("the approval page must not carry the session's CSRF token")
 	}
 	lowerPage := strings.ToLower(string(pageBytes))
@@ -850,11 +823,7 @@ func TestZeroSecretRepoOnboardingAndApprovalE2E(t *testing.T) {
 		t.Fatalf("approval page must NOT require a PIN or passphrase")
 	}
 
-	// Approve change request via real CLI (`grai approvals approve <handle> --yes`, NO PIN!).
-	code, appOut, appErr := runCLI(t, binPath, home, "", nil, "approvals", "approve", crHandle, "--yes")
-	if code != 0 || !strings.Contains(strings.ToLower(appOut), "completed") {
-		t.Fatalf("CLI approve change_request failed: code=%d out=%q err=%q", code, appOut, appErr)
-	}
+	approveInPage(t, binPath, home, crHandle)
 
 	// Verify connection is live!
 	listResp := mc.CallTool("list_connections", nil)
@@ -906,18 +875,7 @@ func TestZeroSecretRepoOnboardingAndApprovalE2E(t *testing.T) {
 		t.Fatalf("expected exact SQL preview in approval_card, got %+v", reqObj)
 	}
 
-	// Forged wrong digestPrefix MUST BE REJECTED!
-	badCode, _, badErr := runCLI(t, binPath, home, "", nil, "approvals", "approve", apHandle, "--digest", "000000000000")
-	if badCode == 0 {
-		t.Fatalf("SECURITY FAILURE: forged wrong digestPrefix was accepted!")
-	}
-	t.Logf("Forged digestPrefix properly rejected: %s", strings.TrimSpace(badErr))
-
-	// Approve with valid digestPrefix!
-	okCode, okOut, okErr := runCLI(t, binPath, home, "", nil, "approvals", "approve", apHandle, "--digest", apDigest[:12])
-	if okCode != 0 {
-		t.Fatalf("valid digestPrefix approve failed: code=%d out=%s err=%s", okCode, okOut, okErr)
-	}
+	approveInPage(t, binPath, home, apHandle)
 
 	// Poll approval_status -> COMPLETED!
 	stSC := toolStructured(t, mc.CallTool("approval_status", map[string]any{"handle": apHandle}))
@@ -969,7 +927,7 @@ func TestSecuritySuitePlanSection5(t *testing.T) {
 
 	const canaryToken = "CANARY_DB_TOKEN_77665544"
 
-	// Create a SQLite connection draft, attach canaryToken via CLI `secret set`, and commit with --apply.
+	// Create a SQLite connection draft, attach canaryToken via CLI `secret set`, and review it in GRAI.
 	cfgJSON, _ := json.Marshal(map[string]any{"connection": map[string]any{"file": dbPath}})
 	code, draftOut, draftErr := runCLI(t, binPath, home, "", nil, "connections", "draft", "--name", "sec-sqlite", "--type", "sqlite", "--config", string(cfgJSON), "--json")
 	if code != 0 {
@@ -986,15 +944,12 @@ func TestSecuritySuitePlanSection5(t *testing.T) {
 		t.Fatalf("secret set failed or leaked: code=%d out=%q err=%q", code, setOut, setErr)
 	}
 
-	// Also commit the draft through MCP + CLI approve so connection & secrets live in vault-backed `secrets` table.
+	// Also commit the draft through MCP and the signed-in page so connection & secrets live in vault-backed `secrets` table.
 	mc := startLiveMCP(t, binPath, home, "codex")
 	mc.Initialize("codex")
 	crSC := toolStructured(t, mc.CallTool("commit_connection_draft", map[string]any{"draft_id": draft.ID}))
 	crHandle := crSC["changeRequestHandle"].(string)
-	code, _, approveErr := runCLI(t, binPath, home, "", nil, "approvals", "approve", crHandle, "--yes")
-	if code != 0 {
-		t.Fatalf("approve sec-sqlite failed: %s", approveErr)
-	}
+	approveInPage(t, binPath, home, crHandle)
 
 	// 4.1 CANARY SECRET REDACTION (both live AND across daemon restart!)
 	outerT := t
@@ -1191,10 +1146,7 @@ func TestSecuritySuitePlanSection5(t *testing.T) {
 		}
 		_ = json.Unmarshal([]byte(dOut), &d2)
 		cr2 := toolStructured(t, mc.CallTool("commit_connection_draft", map[string]any{"draft_id": d2.ID}))
-		c, _, errStr := runCLI(t, binPath, home, "", nil, "approvals", "approve", cr2["changeRequestHandle"].(string), "--yes")
-		if c != 0 {
-			t.Fatalf("approve grant-sql failed: %s", errStr)
-		}
+		approveInPage(t, binPath, home, cr2["changeRequestHandle"].(string))
 
 		// Connect claude-desktop -> call_read_tool succeeds before revocation!
 		claude := startLiveMCP(t, binPath, home, "claude-desktop")
@@ -1208,7 +1160,7 @@ func TestSecuritySuitePlanSection5(t *testing.T) {
 		}
 
 		// Revoke claude-desktop grant via CLI!
-		c, _, errStr = runCLI(t, binPath, home, "", nil, "clients", "revoke", "claude-desktop", "--reason", "security-test")
+		c, _, errStr := runCLI(t, binPath, home, "", nil, "clients", "revoke", "claude-desktop", "--reason", "security-test")
 		if c != 0 {
 			t.Fatalf("grai clients revoke claude-desktop failed: %s", errStr)
 		}
@@ -1580,14 +1532,7 @@ func TestSingleEndpointProdAndDevCoexistenceE2E(t *testing.T) {
 		}))
 		crSC := toolStructured(t, mc.CallTool("commit_connection_draft", map[string]any{"draft_id": dSC["id"]}))
 		crHandle := crSC["changeRequestHandle"].(string)
-		approveArgs := []string{"approvals", "approve", crHandle, "--yes"}
-		if spec.env == "prod" {
-			approveArgs = append(approveArgs, "--comment", "enable prod connection on unified default endpoint")
-		}
-		code, out, errStr := runCLI(t, binPath, home, "", nil, approveArgs...)
-		if code != 0 {
-			t.Fatalf("approve %s failed: code=%d out=%s err=%s", spec.name, code, out, errStr)
-		}
+		approveInPage(t, binPath, home, crHandle)
 	}
 
 	// CLI `grai tools list <prod-connection>` (positional argument) lists PROD tools on default!
@@ -1627,23 +1572,12 @@ func TestSingleEndpointProdAndDevCoexistenceE2E(t *testing.T) {
 		t.Fatalf("expected pending_approval for prod mutation, got %+v", mutSC)
 	}
 	apHandle := mutSC["handle"].(string)
-	apDigest := mutSC["digest"].(string)
 	cardSC := toolStructured(t, mc.CallTool("approval_card", map[string]any{"handle": apHandle}))
 	if cardSC["environment"] != "prod" || cardSC["commentRequired"] != true {
 		t.Fatalf("expected prod approval card with commentRequired=true, got %+v", cardSC)
 	}
 
-	// Approve without comment must fail on PROD!
-	if badCode, _, _ := runCLI(t, binPath, home, "", nil, "approvals", "approve", apHandle, "--digest", apDigest[:12]); badCode == 0 {
-		t.Fatalf("expected PROD approval without --comment to fail")
-	}
-
-	// Approve with digest + comment completes and writes to prodDB!
-	okCode, okOut, okErr := runCLI(t, binPath, home, "", nil,
-		"approvals", "approve", apHandle, "--digest", apDigest[:12], "--comment", "approved prod insert")
-	if okCode != 0 {
-		t.Fatalf("PROD approval with comment failed: code=%d out=%s err=%s", okCode, okOut, okErr)
-	}
+	approveInPage(t, binPath, home, apHandle)
 	stSC := toolStructured(t, mc.CallTool("approval_status", map[string]any{"handle": apHandle}))
 	if stSC["status"] != "completed" {
 		t.Fatalf("expected completed PROD approval, got %+v", stSC)

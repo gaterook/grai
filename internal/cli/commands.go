@@ -817,8 +817,8 @@ func (a *App) cmdApprovals(ctx context.Context, args []string) error {
 
 	case "approve", "reject":
 		fs := a.newFlagSet("approvals " + sub)
-		digest := fs.String("digest", "", "SHA-256 digest prefix (>= 8 chars; required for approve unless --yes)")
-		yes := fs.Bool("yes", false, "Confirm displayed digest prefix automatically (no PIN/password)")
+		digest := fs.String("digest", "", "Legacy option. Only the signed-in page can approve a request")
+		fs.Bool("yes", false, "Legacy option. Open the request in GRAI for review")
 		comment := fs.String("comment", "", "Reviewer comment")
 		asJSON := fs.Bool("json", false, "Output JSON")
 		if err := parseFlags(fs, rest); err != nil {
@@ -829,17 +829,6 @@ func (a *App) cmdApprovals(ctx context.Context, args []string) error {
 		}
 		id := fs.Arg(0)
 		dig := strings.TrimSpace(*digest)
-		if sub == "approve" && dig == "" && *yes {
-			var cur ops.ApprovalCardView
-			if err := a.callDaemon(ctx, "approvals/show", map[string]string{"id": id}, &cur); err != nil {
-				return err
-			}
-			if len(cur.Digest) >= 12 {
-				dig = cur.Digest[:12]
-			} else {
-				dig = cur.Digest
-			}
-		}
 		var card ops.ApprovalCardView
 		if err := a.callDaemon(ctx, "approvals/"+sub, map[string]string{
 			"id": id, "digest": dig, "comment": *comment,
@@ -1022,7 +1011,7 @@ func (a *App) cmdClients(ctx context.Context, args []string) error {
 
 func (a *App) cmdOpen(ctx context.Context, args []string) error {
 	fs := a.newFlagSet("open")
-	noBrowser := fs.Bool("no-browser", false, "Print a one-time sign-in link instead of opening a browser")
+	noBrowser := fs.Bool("no-browser", false, "Print the page address. Linux checks for a browser before offering a headless sign-in link")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -1030,25 +1019,17 @@ func (a *App) cmdOpen(ctx context.Context, args []string) error {
 	if fs.NArg() > 0 {
 		screen = fs.Arg(0)
 	}
-	var res map[string]string
-	if err := a.callDaemon(ctx, "open", map[string]string{"screen": screen}, &res); err != nil {
+	var res daemon.OpenPageResult
+	if err := a.callDaemon(ctx, "open", map[string]any{"screen": screen, "noBrowser": *noBrowser}, &res); err != nil {
 		return err
 	}
-	u := res["url"]
-	signIn := res["signInUrl"]
-	if signIn == "" {
-		signIn = u
-	}
-	if *noBrowser {
-		fmt.Fprintf(a.Stdout, "%s\n", signIn)
-		fmt.Fprintln(a.Stderr, "This link signs one browser in to GRAI. It works once, within two minutes.")
-		return nil
-	}
-	fmt.Fprintf(a.Stdout, "%s\n", u)
-	if signIn != "" {
-		if err := platform.OpenBrowser(signIn); err != nil {
-			fmt.Fprintf(a.Stderr, "Could not open a browser (%v). Run `grai open --no-browser %s` and open the printed link within two minutes.\n", err, screen)
-		}
+	switch {
+	case res.TerminalMessage != "":
+		fmt.Fprint(a.Stdout, res.TerminalMessage)
+	case res.Opened:
+		fmt.Fprintf(a.Stdout, "Opened GRAI in your browser at %s.\n", res.URL)
+	default:
+		fmt.Fprintf(a.Stdout, "GRAI is at %s. To sign in, run grai open %s on this computer.\n", res.URL, screen)
 	}
 	return nil
 }

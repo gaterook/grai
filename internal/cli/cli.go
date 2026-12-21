@@ -145,7 +145,7 @@ Core commands:
   connections   Manage connections (list|show|draft|test|health|enable|disable|delete)
   secret        Import or set connection secrets safely (import|set)
   tools         Inspect or tighten connector tools (list|find|mode)
-  approvals     Review and decide approvals (list|show|approve|reject)
+  approvals     List or decline requests, or open one in GRAI for approval
   activity      Inspect audit activity & verify cryptographic hash chain
   clients       Manage & connect MCP clients (list|connect <codex|claude-desktop|claude-code|cursor>|revoke)
   open          Open the authenticated local Web UI (console|connect|approvals)

@@ -34,6 +34,7 @@ import (
 
 // Meta is persisted atomically at <home>/run/daemon.json while the daemon is listening.
 type Meta struct {
+	PageApproval    bool      `json:"pageApproval,omitempty"`
 	Instance        string    `json:"instance,omitempty"`
 	PID             int       `json:"pid"`
 	Version         string    `json:"version"`
@@ -62,6 +63,7 @@ type RunConfig struct {
 	DisableBackgroundUpdateCheck bool
 	OnReady                      func(Meta)
 	OnHomeBusy                   func(platform.LockHolder)
+	BrowserOpener                func(string) error // injected by in-process tests only
 
 	testReady                 func(*Daemon)
 	testHookBeforeEngineClose func()
@@ -83,6 +85,7 @@ type cliRequest struct {
 }
 
 type cliResponse struct {
+	Code   string `json:"code,omitempty"`
 	ID     int64  `json:"id,omitempty"`
 	OK     bool   `json:"ok"`
 	Result any    `json:"result,omitempty"`
@@ -200,12 +203,16 @@ func Run(ctx context.Context, cfg RunConfig) error {
 		return err
 	}
 
+	if cfg.BrowserOpener != nil {
+		webSrv.SetBrowserOpener(cfg.BrowserOpener)
+	}
 	d := &Daemon{
 		homeDir: home,
 		engine:  eng,
 		webSrv:  webSrv,
 		conns:   make(map[net.Conn]struct{}),
 		meta: Meta{
+			PageApproval:    true,
 			Instance:        instance,
 			PID:             os.Getpid(),
 			Version:         version.Version,
@@ -414,7 +421,11 @@ func (d *Daemon) serveCLIConn(ctx context.Context, br *bufio.Reader, w io.Writer
 		res, callErr := d.dispatchCLI(ctx, req.Method, req.Params)
 
 		if callErr != nil {
-			_ = enc.Encode(cliResponse{ID: req.ID, OK: false, Error: callErr.Error()})
+			resp := cliResponse{ID: req.ID, OK: false, Error: callErr.Error()}
+			if errors.Is(callErr, ops.ErrNeedsPerson) {
+				resp.Code = needsPersonCode
+			}
+			_ = enc.Encode(resp)
 		} else {
 			_ = enc.Encode(cliResponse{ID: req.ID, OK: true, Result: res})
 		}
@@ -679,13 +690,12 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 			Comment string `json:"comment"`
 		}
 		_ = json.Unmarshal(params, &p)
-		decision := "approve"
-		if method == "approvals/reject" {
-			decision = "decline"
+		if method == "approvals/approve" {
+			return nil, d.reviewApproval(ctx, p.ID)
 		}
 		ap, err := d.engine.DecideApproval(ctx, ops.DecideApprovalRequest{
 			IDOrHandle:   p.ID,
-			Decision:     decision,
+			Decision:     "decline",
 			DigestPrefix: p.Digest,
 			Comment:      p.Comment,
 			Via:          "cli",
@@ -720,32 +730,13 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 
 	case "open":
 		var p struct {
-			Screen string `json:"screen"` // "console" | "connect" | "approvals"
+			Screen    string `json:"screen"`
+			NoBrowser bool   `json:"noBrowser"`
 		}
-		_ = json.Unmarshal(params, &p)
-		var targetURL, path string
-		var err error
-		switch strings.ToLower(strings.TrimSpace(p.Screen)) {
-		case "connect", "connection", "connection-form":
-			targetURL, err = d.webSrv.ConnectURL()
-			path = "/connect"
-		case "approvals", "approval":
-			targetURL, err = d.webSrv.ApprovalsURL()
-			path = "/approvals"
-		default:
-			targetURL, err = d.webSrv.ConsoleURL()
-			path = "/console"
-		}
-		if err != nil {
+		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, err
 		}
-		// The local command line opens the one-time sign-in link in the person's browser
-		// and prints only the page's address.
-		signIn, err := d.webSrv.OneTimeSignInURL(ctx, path)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"url": targetURL, "signInUrl": signIn}, nil
+		return d.openPage(ctx, p.Screen, p.NoBrowser)
 
 	case "update/check":
 		var p struct {

@@ -87,6 +87,7 @@ func TestCLIVersionScanClientsAndDaemonLifecycle(t *testing.T) {
 	go func() {
 		done <- daemon.Run(ctx, daemon.RunConfig{
 			HomeDir:                      home,
+			BrowserOpener:                func(string) error { return nil },
 			DisableSandbox:               true,
 			DisableBackgroundUpdateCheck: true,
 			OnReady:                      func(daemon.Meta) { close(ready) },
@@ -202,6 +203,7 @@ func TestCLIApprovalsOnlyShowTheModelView(t *testing.T) {
 	go func() {
 		done <- daemon.Run(ctx, daemon.RunConfig{
 			HomeDir:                      home,
+			BrowserOpener:                func(string) error { return nil },
 			DisableSandbox:               true,
 			DisableBackgroundUpdateCheck: true,
 			OnReady:                      func(daemon.Meta) { close(ready) },
@@ -231,6 +233,9 @@ func TestCLIApprovalsOnlyShowTheModelView(t *testing.T) {
 		t.Fatalf("approvals list --json: code=%d out=%q err=%q", code, out, stderr)
 	}
 
+	if code, out, stderr := run("approvals", "approve", ap.ID, "--yes"); code != 1 || !strings.Contains(stderr, "did not approve") || strings.Contains(out+stderr, "/t/") {
+		t.Fatalf("unexpected approval: %d %s %s", code, out, stderr)
+	}
 	for _, sub := range []string{"show", "reject"} {
 		code, out, stderr := run("approvals", sub, ap.ID, "--json")
 		if code != 0 || strings.Contains(out, "billing-7f2") || strings.Contains(out, ap.Digest[:12]) || !strings.Contains(out, "shown to the person only") {

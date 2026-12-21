@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gaterook/grai/internal/ops"
 	"github.com/gaterook/grai/internal/packages"
 	"github.com/gaterook/grai/internal/platform"
 	"github.com/gaterook/grai/internal/updater"
@@ -73,7 +74,13 @@ func EnsureDaemon(ctx context.Context, homeDir, exePath string) (Meta, error) {
 }
 
 func needsRestart(meta Meta) bool {
-	return needsRestartFor(meta, version.Current(), packages.Release())
+	// A previous build with the same version may still accept a CLI
+	// approval. Replace it before forwarding any CLI request.
+	current := version.Current()
+	if !meta.PageApproval && meta.ProtocolVersion <= current.ProtocolVersion && updater.CompareSemver(meta.Version, current.Version) == 0 {
+		return true
+	}
+	return needsRestartFor(meta, current, packages.Release())
 }
 
 func needsRestartFor(meta Meta, current version.Info, index packages.Index) bool {
@@ -795,11 +802,15 @@ func CallCLIIfRunning(ctx context.Context, homeDir, method string, params any, o
 		OK     bool            `json:"ok"`
 		Result json.RawMessage `json:"result"`
 		Error  string          `json:"error"`
+		Code   string          `json:"code"`
 	}
 	if err := json.Unmarshal(line, &resp); err != nil {
 		return fmt.Errorf("daemon: decode CLI response: %w", err)
 	}
 	if !resp.OK {
+		if resp.Code == needsPersonCode {
+			return ops.NeedsPersonf("%s", resp.Error)
+		}
 		return errors.New(resp.Error)
 	}
 	if out != nil && len(resp.Result) > 0 && string(resp.Result) != "null" {

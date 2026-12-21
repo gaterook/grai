@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,11 +58,13 @@ func TestDaemonCLIRPCAndConcurrentMCPSessions(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	opened := make(chan string, 1)
 	readyCh := make(chan Meta, 1)
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- Run(ctx, RunConfig{
 			HomeDir:                      home,
+			BrowserOpener:                func(u string) error { opened <- u; return nil },
 			DisableSandbox:               true,
 			DisableBackgroundUpdateCheck: true,
 			OnReady: func(m Meta) {
@@ -95,12 +98,21 @@ func TestDaemonCLIRPCAndConcurrentMCPSessions(t *testing.T) {
 		t.Fatalf("unexpected status: %+v", st)
 	}
 
-	var openRes map[string]string
+	var openRes map[string]any
 	if err := CallCLIIfRunning(ctx, home, "open", map[string]string{"screen": "console"}, &openRes); err != nil {
 		t.Fatalf("CLI open failed: %v", err)
 	}
-	if openRes["url"] == "" {
-		t.Fatalf("expected non-empty loopback URL from open RPC")
+	raw, _ := json.Marshal(openRes)
+	if openRes["opened"] != true || openRes["url"] == nil || openRes["signInUrl"] != nil || strings.Contains(string(raw), "/t/") {
+		t.Fatalf("unexpected open reply: %s", raw)
+	}
+	select {
+	case u := <-opened:
+		if !strings.Contains(u, "/t/") {
+			t.Fatal("browser did not receive a sign-in link")
+		}
+	default:
+		t.Fatal("no browser open")
 	}
 
 	// 2. Concurrent MCP session multiplexed over the SAME shared daemon socket!
