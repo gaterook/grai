@@ -157,6 +157,108 @@ func TestShareDecisionsAreBoundToPeopleAndDevices(t *testing.T) {
 	c.act(t, c.recipient, request, 403)
 }
 
+func TestOffersToJoinedDevices(t *testing.T) {
+	c := newCompany(t)
+	create := teams.Action{Kind: "create-company", Name: "Project", Device: c.other.Device}
+	c.act(t, c.admin, create, 403)
+	create.Device = c.admin.Device
+	c.id = c.act(t, c.admin, create, 200)
+	c.add(t, c.host, "host") // Older clients do not publish a device.
+	c.act(t, c.admin, teams.Action{Kind: "invite", Company: c.id, Email: c.recipient.Email, Role: "client"}, 200)
+	checkDevices := func(viewer testIdentity, want map[string]string) {
+		t.Helper()
+		found := 0
+		for _, group := range c.statusOf(t, viewer).Companies {
+			for _, m := range group.Members {
+				if m.Device == "" {
+					continue
+				}
+				if group.ID != c.id || m.Pending || want[m.Email] != m.Device {
+					t.Fatal("device exposed outside the authorized membership")
+				}
+				found++
+			}
+		}
+		if found != len(want) {
+			t.Fatal("missing group device")
+		}
+	}
+	checkDevices(c.admin, map[string]string{c.admin.Email: c.admin.Device})
+	checkDevices(c.recipient, nil)
+	join := teams.Action{Kind: "join", Company: c.id, Device: c.host.Device}
+	c.act(t, c.recipient, join, 403)
+	join.Device = c.recipient.Device
+	c.act(t, c.recipient, join, 200)
+	for _, viewer := range []testIdentity{c.admin, c.host} {
+		checkDevices(viewer, map[string]string{c.admin.Email: c.admin.Device, c.recipient.Email: c.recipient.Device})
+	}
+	checkDevices(c.recipient, nil)
+	c.nowTime = c.nowTime.Add(time.Minute)
+	otherDevice := c.login(t, c.recipient.Email)
+	join.Device = otherDevice.Device
+	c.act(t, otherDevice, join, 403)
+	offer := c.offer()
+	for _, wrong := range []string{otherDevice.Device, c.admin.Device, c.host.Device} {
+		offer.Peer = wrong
+		c.act(t, c.host, offer, 403)
+	}
+	offer.Peer = c.recipient.Device
+	id := c.act(t, c.host, offer, 200)
+	c.assertState(t, id, "offered")
+	if len(c.statusOf(t, otherDevice).Shares) != 0 {
+		t.Fatal("another session saw the offer")
+	}
+	accept := teams.Action{Kind: "accept", Share: id, Device: c.admin.Device}
+	c.act(t, c.recipient, accept, 403)
+	accept.Device = c.host.Device
+	c.act(t, c.admin, accept, 403)
+	c.act(t, otherDevice, accept, 403)
+	c.act(t, c.recipient, teams.Action{Kind: "request", Share: id}, 403)
+	c.act(t, c.recipient, accept, 200)
+	c.assertState(t, id, "active")
+	c.act(t, c.recipient, accept, 403)
+	c.act(t, c.admin, teams.Action{Kind: "remove", Company: c.id, Email: c.recipient.Email}, 200)
+	c.assertState(t, id, "revoked")
+	c.add(t, c.recipient, "client")
+	checkDevices(c.host, map[string]string{c.admin.Email: c.admin.Device})
+	c.act(t, c.host, offer, 403)
+	offer.Peer = ""
+	accept.Share = c.act(t, c.host, offer, 200)
+	c.act(t, c.recipient, accept, 403) // No host approval for this device.
+}
+
+func TestBoundDeviceExpirationBeforeCleanup(t *testing.T) {
+	for _, actor := range []string{"host", "recipient"} {
+		t.Run(actor, func(t *testing.T) {
+			c := newCompany(t)
+			c.act(t, c.admin, teams.Action{Kind: "invite", Company: c.id, Email: c.other.Email, Role: "client"}, 200)
+			c.act(t, c.other, teams.Action{Kind: "join", Company: c.id, Device: c.other.Device}, 200)
+			offer := c.offer()
+			offer.Recipient, offer.Peer = c.other.Email, c.other.Device
+			id := c.act(t, c.host, offer, 200)
+			expired := c.other
+			if actor == "host" {
+				expired = c.host
+			}
+			if _, err := c.db.Exec("UPDATE hub_sessions SET expires=0 WHERE device=?", expired.Device); err != nil {
+				t.Fatal(err)
+			}
+			accept := teams.Action{Kind: "accept", Share: id, Device: c.host.Device}
+			if actor == "host" {
+				c.act(t, c.other, accept, 403)
+			} else {
+				c.act(t, c.other, accept, 401)
+				c.act(t, c.host, offer, 403)
+				for _, m := range c.statusOf(t, c.host).Companies[0].Members {
+					if m.Device == expired.Device {
+						t.Fatal("expired device listed in group")
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestOfferPolicy(t *testing.T) {
 	c := newCompany(t)
 	offer := c.offer()

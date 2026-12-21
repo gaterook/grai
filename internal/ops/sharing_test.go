@@ -40,8 +40,17 @@ func TestCompanySharingAcrossHomes(t *testing.T) {
 	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/call" || r.URL.Path == "/v1/reply" || r.URL.Path == "/v1/action" {
 			raw, _ := io.ReadAll(r.Body)
+			if r.URL.Path != "/v1/action" {
+				var envelope teams.Envelope
+				if json.Unmarshal(raw, &envelope) != nil || !envelope.Signal {
+					t.Error("a WebRTC-capable peer sent tool data through the directory")
+				}
+			}
 			if bytes.Contains(raw, []byte("private-argument")) || bytes.Contains(raw, []byte("private-result")) || bytes.Contains(raw, []byte("streamable-http")) {
 				t.Error("relay saw connector settings, arguments or results")
+			}
+			if r.URL.Path == "/v1/action" && (bytes.Contains(raw, []byte(`"review":`)) || bytes.Contains(raw, []byte(`"localApproval":`))) {
+				t.Error("sent local approval preferences to the directory")
 			}
 			r.Body = io.NopCloser(bytes.NewReader(raw))
 		}
@@ -110,12 +119,12 @@ func TestCompanySharingAcrossHomes(t *testing.T) {
 	must(err)
 	tp.Mode = string(gpp.ModeReadOnly)
 	must(host.store.UpsertToolPair(ctx, &tp))
-	must(host.SharingAction(ctx, teams.Action{Kind: "create-company", Name: "Acme"}))
+	must(host.SharingAction(ctx, teams.Action{Kind: "create-company", Name: "Acme", Device: alice.Device}))
 	status, err := host.SharingStatus(ctx)
 	must(err)
 	company := status.Companies[0].ID
 	must(host.SharingAction(ctx, teams.Action{Kind: "invite", Company: company, Email: bob.Email, Role: "client"}))
-	must(peer.SharingAction(ctx, teams.Action{Kind: "join", Company: company}))
+	must(peer.SharingAction(ctx, teams.Action{Kind: "join", Company: company, Device: bob.Device}))
 	offer := teams.Action{Kind: "offer", Company: company, Title: "Reports", Recipient: bob.Email, Endpoint: "grai-dev", Tools: []teams.Tool{{Connection: "reports", Tool: "up_echo", Ceiling: "BYPASS"}}, ExpiresAt: time.Now().Add(time.Hour)}
 	if host.SharingAction(ctx, offer) == nil {
 		t.Fatal("shared above the configured mode")
@@ -136,9 +145,10 @@ func TestCompanySharingAcrossHomes(t *testing.T) {
 	if len(tools) != 1 || tools[0].Mode != "OFF" {
 		t.Fatalf("received tools: %+v", tools)
 	}
-	call := func() (json.RawMessage, error) {
-		return peer.CallSharedTool(ctx, id, "reports", "up_echo", json.RawMessage(`{"message":"private-argument"}`), false, "test")
+	callWith := func(wait context.Context) (json.RawMessage, error) {
+		return peer.CallSharedTool(wait, id, "reports", "up_echo", json.RawMessage(`{"message":"private-argument"}`), false, "test")
 	}
+	call := func() (json.RawMessage, error) { return callWith(ctx) }
 	if _, err = call(); err == nil {
 		t.Fatal("called while off")
 	}
@@ -169,12 +179,29 @@ func TestCompanySharingAcrossHomes(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
+	checkRoute := func(want string) {
+		t.Helper()
+		for _, device := range []*Engine{host, peer} {
+			s, err := device.SharingStatus(ctx)
+			must(err)
+			if len(s.Shares) != 1 || s.Shares[0].Route != want {
+				t.Fatalf("expected route %q on both devices", want)
+			}
+			x := s.Shares[0]
+			x.Route = "turn"
+			if digestShare(x) != digestShare(s.Shares[0]) {
+				t.Fatal("the observed transport must not change the pinned grant")
+			}
+		}
+	}
 	waitHost()
+	checkRoute("")
 	out, err := call()
 	must(err)
 	if !strings.Contains(string(out), "private-result") || strings.Contains(string(out), "never-send") || calls.Load() != 1 {
 		t.Fatalf("result %s calls %d", out, calls.Load())
 	}
+	checkRoute("direct")
 	must(peer.SetSharedMode(ctx, id, "reports", "up_echo", "APPROVAL"))
 	out, err = call()
 	must(err)
@@ -195,6 +222,7 @@ func TestCompanySharingAcrossHomes(t *testing.T) {
 		t.Fatalf("local approval result %s, %s", done.ResultJSON, done.ErrorText)
 	}
 	must(host.SharingAction(ctx, teams.Action{Kind: "pause", Share: id}))
+	checkRoute("")
 	if _, err = call(); err == nil {
 		t.Fatal("called a paused share")
 	}
@@ -202,12 +230,12 @@ func TestCompanySharingAcrossHomes(t *testing.T) {
 	must(peer.SetSharedMode(ctx, id, "reports", "up_echo", "FORWARD"))
 	tp.Mode = string(gpp.ModeApproval)
 	must(host.store.UpsertToolPair(ctx, &tp))
-	hostReview := func() (store.Approval, <-chan bool) {
+	hostReview := func(wait context.Context) (store.Approval, <-chan bool) {
 		t.Helper()
 		waitHost()
 		finished := make(chan bool, 1)
 		go func() {
-			result, err := call()
+			result, err := callWith(wait)
 			finished <- err != nil || bytes.Contains(result, []byte(`"isError":true`))
 		}()
 		for {
@@ -224,14 +252,36 @@ func TestCompanySharingAcrossHomes(t *testing.T) {
 		}
 		return pending[0], finished
 	}
-	approval, finished := hostReview()
+	approval, finished := hostReview(ctx)
 	if done := decide(host, approval); done.Status != store.ApprovalStatusCompleted {
 		t.Fatalf("host decision %s: %s", done.Status, done.ErrorText)
 	}
 	if <-finished || calls.Load() != 3 {
 		t.Fatal("approved call failed")
 	}
-	approval, finished = hostReview()
+	// A dropped channel invalidates even a queued approval on a live grant.
+	wait, disconnect := context.WithCancel(ctx)
+	approval, finished = hostReview(wait)
+	disconnect()
+	if !<-finished {
+		t.Fatal("disconnected client got a result")
+	}
+	for {
+		live := false
+		host.sharing.hostCalls.Range(func(_, _ any) bool { live = true; return false })
+		if !live {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("host still serving a disconnected peer")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if done := decide(host, approval); done.Status != store.ApprovalStatusFailed || calls.Load() != 3 {
+		t.Fatalf("executed after disconnect: %s", done.Status)
+	}
+	approval, finished = hostReview(ctx)
 	must(host.SharingAction(ctx, teams.Action{Kind: "revoke", Share: id}))
 	if done := decide(host, approval); done.Status != store.ApprovalStatusFailed {
 		t.Fatalf("executed after revocation: %s", done.Status)
@@ -244,6 +294,83 @@ func TestCompanySharingAcrossHomes(t *testing.T) {
 	if len(tools) > 0 {
 		t.Fatal("revoked share in catalog")
 	}
+
+	// The group device selected by Alice can accept a reviewed offer without
+	// a second host decision. Bob must still approve each outgoing call.
+	tp.Mode = string(gpp.ModeBypass)
+	must(host.store.UpsertToolPair(ctx, &tp))
+	offer.Peer = bob.Device
+	must(host.SharingAction(ctx, offer))
+	status, err = peer.SharingStatus(ctx)
+	must(err)
+	x := status.Shares[0]
+	if x.Peer != bob.Device || x.Review == "" || x.State != "offered" {
+		t.Fatal("missing device-bound review")
+	}
+	id = x.ID
+	accept := teams.Action{Kind: "accept", Share: id, Device: bob.Device, Review: x.Review}
+	if peer.SharingAction(ctx, accept) == nil {
+		t.Fatal("accepted a different host")
+	}
+	accept.Device = alice.Device
+	x.Tools[0].Tool = "changed"
+	accept.Review = digestShare(x)
+	if peer.SharingAction(ctx, accept) == nil {
+		t.Fatal("accepted an unreviewed tool")
+	}
+	accept.Review = x.Review
+	must(peer.SharingAction(ctx, accept))
+	tools, err = peer.SharedTools(ctx)
+	must(err)
+	if len(tools) != 1 || tools[0].Mode != "APPROVAL" {
+		t.Fatalf("direct grant: %+v", tools)
+	}
+	status, err = host.SharingStatus(ctx)
+	must(err)
+	x = status.Shares[0]
+	x.Peer = alice.Device
+	if host.sharing.current.Load().permits(x, true) {
+		t.Fatal("directory could substitute the pinned peer")
+	}
+	out, err = call()
+	must(err)
+	if !bytes.Contains(out, []byte("pending_approval")) || calls.Load() != 3 {
+		t.Fatal("accepted offer bypassed local approval")
+	}
+	pending, err = peer.ListApprovals(ctx, store.ApprovalStatusPending, 5)
+	must(err)
+	waitHost()
+	done = decide(peer, pending[0])
+	if !bytes.Contains(done.ResultJSON, []byte("private-result")) || calls.Load() != 4 {
+		t.Fatalf("group access failed: %s %s", done.ResultJSON, done.ErrorText)
+	}
+	must(host.SharingAction(ctx, teams.Action{Kind: "revoke", Share: id}))
+
+	// A member using an older directory can opt into the same local policy,
+	// but the host must still approve the requesting device.
+	offer.Peer = ""
+	must(host.SharingAction(ctx, offer))
+	status, err = peer.SharingStatus(ctx)
+	must(err)
+	x = status.Shares[0]
+	request := teams.Action{Kind: "request", Share: x.ID, Device: x.Device, LocalApproval: true}
+	if peer.SharingAction(ctx, request) == nil {
+		t.Fatal("enabled legacy offer without reviewing it")
+	}
+	request.Review = x.Review
+	must(peer.SharingAction(ctx, request))
+	tools, err = peer.SharedTools(ctx)
+	must(err)
+	if len(tools) != 0 {
+		t.Fatal("shared tools enabled before host approval")
+	}
+	must(host.SharingAction(ctx, teams.Action{Kind: "approve", Share: x.ID, Peer: bob.Device}))
+	tools, err = peer.SharedTools(ctx)
+	must(err)
+	if len(tools) != 1 || tools[0].Mode != "APPROVAL" {
+		t.Fatalf("legacy grant after explicit opt-in: %+v", tools)
+	}
+	must(host.SharingAction(ctx, teams.Action{Kind: "revoke", Share: x.ID}))
 	// Exercise a native connector as well in the release integration suite.
 	if root := os.Getenv("GRAI_TEST_PACKAGE_DIR"); root != "" {
 		if a, ok := packages.Release().Driver("sqlite"); ok && a.Platform != "" {

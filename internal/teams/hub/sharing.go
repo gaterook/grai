@@ -21,6 +21,10 @@ func (s *Server) initSharing() error {
  CREATE TABLE IF NOT EXISTS companies(id TEXT PRIMARY KEY, name TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS members(company TEXT, email TEXT, role TEXT NOT NULL, joined INTEGER NOT NULL, PRIMARY KEY(company,email));
  CREATE INDEX IF NOT EXISTS member_by_email ON members(email);
+ CREATE TABLE IF NOT EXISTS member_devices(company TEXT, email TEXT, device TEXT NOT NULL, PRIMARY KEY(company,email));
+ CREATE TRIGGER IF NOT EXISTS forget_member_device AFTER DELETE ON members BEGIN
+   DELETE FROM member_devices WHERE company=OLD.company AND email=OLD.email;
+ END;
  CREATE TABLE IF NOT EXISTS shares(id TEXT PRIMARY KEY, company TEXT, host TEXT, device TEXT, recipient TEXT, peer TEXT, state TEXT, expires INTEGER, offer BLOB);
  CREATE INDEX IF NOT EXISTS shares_by_company ON shares(company);
  CREATE INDEX IF NOT EXISTS shares_by_device ON shares(device);
@@ -43,7 +47,7 @@ func (s *Server) serveSharing(w http.ResponseWriter, r *http.Request, email, dev
 	case "GET /v1/status":
 		status, err := s.status(r.Context(), email, device)
 		if err != nil {
-			fail(w, 500, "Could not load company information.")
+			fail(w, 500, "Could not load your groups.")
 			return
 		}
 		reply(w, status)
@@ -58,7 +62,7 @@ func (s *Server) serveSharing(w http.ResponseWriter, r *http.Request, email, dev
 			return
 		}
 		if err != nil {
-			fail(w, 500, "The company change could not be saved.")
+			fail(w, 500, "The group change could not be saved.")
 			return
 		}
 		reply(w, map[string]string{"id": id})
@@ -113,10 +117,14 @@ func (s *Server) status(ctx context.Context, email, device string) (teams.Status
 		return out, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.Query(`SELECT c.id,c.name,m.role,m.joined,o.email,o.role,o.joined FROM companies c
+	// Only joined hosts and admins can address a device directly. Publishing
+	// a key in one group does not publish it in another or after a new login.
+	rows, err := tx.Query(`SELECT c.id,c.name,m.role,m.joined,o.email,o.role,o.joined,COALESCE(s.device,'') FROM companies c
  JOIN members m ON m.company=c.id AND m.email=?
  JOIN members o ON o.company=c.id AND (o.email=m.email OR (m.joined=1 AND (o.joined=1 OR m.role='admin')))
- ORDER BY c.name,c.id,o.email`, email)
+ LEFT JOIN member_devices d ON d.company=c.id AND d.email=o.email AND m.joined=1 AND m.role IN ('admin','host') AND o.joined=1
+ LEFT JOIN hub_sessions s ON s.device=d.device AND s.email=d.email AND s.token_hash IS NOT NULL AND s.expires>?
+ ORDER BY c.name,c.id,o.email`, email, s.now().Unix())
 	if err != nil {
 		return out, err
 	}
@@ -125,7 +133,7 @@ func (s *Server) status(ctx context.Context, email, device string) (teams.Status
 		var c teams.Company
 		var m teams.Member
 		var joined, other bool
-		if err := rows.Scan(&c.ID, &c.Name, &c.Role, &joined, &m.Email, &m.Role, &other); err != nil {
+		if err := rows.Scan(&c.ID, &c.Name, &c.Role, &joined, &m.Email, &m.Role, &other, &m.Device); err != nil {
 			return out, err
 		}
 		if !joined {
@@ -157,7 +165,7 @@ func (s *Server) status(ctx context.Context, email, device string) (teams.Status
 		}
 		// An administrator reviewing other members' grants only needs the
 		// participants, dates and state to revoke them.
-		participant := x.Device == device || x.Peer == device || (x.State == "offered" && x.Recipient == email)
+		participant := x.Device == device || x.Peer == device || (x.State == "offered" && x.Recipient == email && x.Peer == "")
 		if !participant || x.State == "revoked" || x.State == "expired" {
 			x.Tools = nil
 		}
@@ -179,16 +187,20 @@ func memberRole(tx *sql.Tx, company, email string) string {
 	return role
 }
 
+func (s *Server) validSession(tx *sql.Tx, email, device string) bool {
+	var session int
+	return tx.QueryRow("SELECT 1 FROM hub_sessions WHERE email=? AND device=? AND token_hash IS NOT NULL AND expires>?", email, device, s.now().Unix()).Scan(&session) == nil
+}
+
 // All membership and grant transitions serialize with each other. Revocation
-// is terminal, including when a former member is invited to the company again.
+// is terminal, including when a former member is invited to the group again.
 func (s *Server) change(ctx context.Context, email, device string, a teams.Action) (string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", err
 	}
 	defer tx.Rollback()
-	var session int
-	if tx.QueryRow("SELECT 1 FROM hub_sessions WHERE email=? AND device=? AND token_hash IS NOT NULL AND expires>?", email, device, s.now().Unix()).Scan(&session) != nil {
+	if !s.validSession(tx, email, device) {
 		return "", refused
 	}
 	a.Email = strings.ToLower(strings.TrimSpace(a.Email))
@@ -257,6 +269,13 @@ func (s *Server) change(ctx context.Context, email, device string, a teams.Actio
 		if role != "host" && role != "admin" || email == a.Recipient || memberRole(tx, id, a.Recipient) == "" || !validOffer(a) {
 			return "", refused
 		}
+		if a.Peer != "" {
+			var published string
+			if tx.QueryRow("SELECT device FROM member_devices WHERE company=? AND email=?", id, a.Recipient).Scan(&published) != nil ||
+				published != a.Peer || !s.validSession(tx, a.Recipient, a.Peer) {
+				return "", refused
+			}
+		}
 		id = newID()
 		data, e := json.Marshal(teams.Action{Title: a.Title, Endpoint: a.Endpoint, Tools: a.Tools})
 		if e != nil {
@@ -270,10 +289,10 @@ func (s *Server) change(ctx context.Context, email, device string, a teams.Actio
 				return "", refused
 			}
 		}
-		err = run("INSERT INTO shares VALUES (?,?,?,?,?,'','offered',?,?)", id, a.Company, email, device, a.Recipient, a.ExpiresAt.Unix(), data)
+		err = run("INSERT INTO shares VALUES (?,?,?,?,?,?,'offered',?,?)", id, a.Company, email, device, a.Recipient, a.Peer, a.ExpiresAt.Unix(), data)
 	default:
 		x, e := readShare(tx.QueryRow("SELECT "+columns+" FROM shares s WHERE s.id=?", a.Share))
-		if e != nil || x.State == "revoked" || x.State == "expired" {
+		if e != nil || x.State == "revoked" || x.State == "expired" || !x.ExpiresAt.After(s.now()) {
 			return "", refused
 		}
 		id = x.ID
@@ -281,7 +300,12 @@ func (s *Server) change(ctx context.Context, email, device string, a teams.Actio
 		host := x.Device == device && email == x.Host && (role == "host" || role == "admin")
 		recipient := x.Recipient == email && (x.Peer == "" || x.Peer == device) && role != ""
 		switch {
-		case a.Kind == "request" && recipient && x.State == "offered":
+		case a.Kind == "accept" && recipient && x.State == "offered" && x.Peer == device && a.Device == x.Device:
+			if !s.validSession(tx, x.Host, x.Device) {
+				return "", refused
+			}
+			x.State = "active"
+		case a.Kind == "request" && recipient && x.State == "offered" && x.Peer == "":
 			x.Peer, x.State = device, "requested"
 		case a.Kind == "approve" && host && x.State == "requested":
 			x.State = "active"
@@ -298,6 +322,16 @@ func (s *Server) change(ctx context.Context, email, device string, a teams.Actio
 	}
 	if err != nil {
 		return "", err
+	}
+	// A legacy join carries no device and still needs the separate request
+	// and approval exchange. Never infer consent from a session alone.
+	if (a.Kind == "create-company" || a.Kind == "join") && a.Device != "" {
+		if a.Device != device {
+			return "", refused
+		}
+		if err := run("INSERT INTO member_devices VALUES (?,?,?)", id, email, device); err != nil {
+			return "", err
+		}
 	}
 	return id, tx.Commit()
 }

@@ -32,11 +32,12 @@ type sharingSession struct {
 }
 
 type sharingRuntime struct {
-	edit    sync.Mutex
-	current atomic.Pointer[sharingSession]
-	cancel  context.CancelFunc
-	workers sync.WaitGroup
-	closed  bool
+	hostCalls sync.Map // [share, call] -> live host context, never restored
+	edit      sync.Mutex
+	current   atomic.Pointer[sharingSession]
+	cancel    context.CancelFunc
+	workers   sync.WaitGroup
+	closed    bool
 }
 
 const sharingKey = "sharing.session.v1"
@@ -176,11 +177,21 @@ func (e *Engine) SharingStatus(ctx context.Context) (teams.Status, error) {
 			return teams.Status{}, e.clearSharing()
 		}
 	}
+	for i := range status.Shares {
+		x := &status.Shares[i]
+		x.Review = ""
+		if session.permits(*x, x.Device == status.Device) {
+			x.Route = session.Account.LastRoute(x.ID)
+		}
+		if x.State == "offered" && x.Recipient == status.Email && (x.Peer == "" || x.Peer == status.Device) {
+			x.Review = digestShare(*x)
+		}
+	}
 	return status, err
 }
 
 func digestShare(s teams.Share) string {
-	s.Peer, s.State, s.Online = "", "", false
+	s.Peer, s.State, s.Online, s.Review, s.Route = "", "", false, "", ""
 	raw, err := json.Marshal(s)
 	if err != nil {
 		return ""
@@ -208,6 +219,46 @@ func (session *sharingSession) permits(x teams.Share, hosting bool) bool {
 	return x.Recipient == session.Account.Email && x.Peer == session.Account.Device && x.Device == pin.Peer
 }
 
+// A published device is scoped to one group and email. A changed or expired
+// key requires the host to review a new offer, never an automatic substitution.
+func publishedDevice(state teams.Status, offer teams.Share, peer string) bool {
+	for _, group := range state.Companies {
+		if group.ID != offer.Company || (group.Role != "admin" && group.Role != "host") {
+			continue
+		}
+		for _, member := range group.Members {
+			if !member.Pending && member.Email == offer.Recipient && member.Device == peer {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Only enable local approvals for the exact offer the recipient reviewed.
+// A legacy request without an explicit opt-in still starts with all tools off.
+func (next *sharingSession) receiveOffer(a teams.Action, x teams.Share) (pinnedShare, error) {
+	var pin pinnedShare
+	if _, exists := next.Pins[x.ID]; exists || x.State != "offered" || x.Recipient != next.Account.Email ||
+		x.Device == "" || x.Device != a.Device || len(x.Tools) == 0 {
+		return pin, teams.ErrUnavailable
+	}
+	if (a.Kind == "accept" && x.Peer != next.Account.Device) || (a.Kind == "request" && x.Peer != "") {
+		return pin, teams.ErrUnavailable
+	}
+	pin = pinnedShare{Digest: digestShare(x), Peer: x.Device}
+	if a.Kind == "accept" || a.LocalApproval {
+		if a.Review == "" || a.Review != pin.Digest {
+			return pin, teams.ErrUnavailable
+		}
+		next.Modes = maps.Clone(next.Modes)
+		for _, t := range x.Tools {
+			next.Modes[modeKey(x.ID, t.Connection, t.Tool)] = "APPROVAL"
+		}
+	}
+	return pin, nil
+}
+
 // SharingAction is called exclusively by the signed-in loopback UI. The
 // browser selects pairs and ceilings. Definitions come from verified rows.
 func (e *Engine) SharingAction(ctx context.Context, a teams.Action) error {
@@ -224,12 +275,26 @@ func (e *Engine) SharingAction(ctx context.Context, a teams.Action) error {
 	var offer teams.Share
 	var err error
 	switch a.Kind {
+	case "create-company", "join":
+		if a.Device != "" && a.Device != session.Account.Device {
+			return teams.ErrUnavailable
+		}
 	case "offer":
 		offer, pin, err = e.prepareOffer(ctx, session.Account, &a)
 		if err != nil {
 			return err
 		}
-	case "request", "approve", "resume":
+		if a.Peer != "" {
+			state, err := session.Account.Status(ctx)
+			if err != nil {
+				return err
+			}
+			if !publishedDevice(state, offer, a.Peer) {
+				return teams.ErrUnavailable
+			}
+			pin.Peer = a.Peer
+		}
+	case "accept", "request", "approve", "resume":
 		state, err := session.Account.Status(ctx)
 		if err != nil {
 			return err
@@ -238,18 +303,18 @@ func (e *Engine) SharingAction(ctx context.Context, a teams.Action) error {
 		if err != nil {
 			return err
 		}
-		if a.Kind == "request" {
-			if x.Device != a.Device || x.Recipient != session.Account.Email || x.State != "offered" {
-				return teams.ErrUnavailable
+		if a.Kind == "accept" || a.Kind == "request" {
+			pin, err = next.receiveOffer(a, x)
+			if err != nil {
+				return err
 			}
-			pin = pinnedShare{Digest: digestShare(x), Peer: x.Device}
 		} else {
 			pin = next.Pins[a.Share]
 			if x.Device != session.Account.Device || x.Peer == "" || pin.Digest != digestShare(x) {
 				return teams.ErrUnavailable
 			}
 			if a.Kind == "approve" {
-				if x.Peer != a.Peer || x.State != "requested" {
+				if pin.Peer != "" || x.Peer != a.Peer || x.State != "requested" {
 					return teams.ErrUnavailable
 				}
 				pin.Peer = x.Peer
@@ -259,6 +324,7 @@ func (e *Engine) SharingAction(ctx context.Context, a teams.Action) error {
 			pin.Paused = false
 		}
 	}
+	a.Review, a.LocalApproval = "", false
 	id, err := session.Account.Change(ctx, a)
 	if err != nil {
 		return err
@@ -274,7 +340,7 @@ func (e *Engine) SharingAction(ctx context.Context, a teams.Action) error {
 		offer.ID = id
 		pin.Digest = digestShare(offer)
 		next.Pins[id] = pin
-	case "request", "approve", "resume":
+	case "accept", "request", "approve", "resume":
 		next.Pins[id] = pin
 	case "pause":
 		pin = next.Pins[id]

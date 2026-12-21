@@ -12,16 +12,18 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/nacl/box"
 )
 
 var (
-	ErrSession     = errors.New("Sign in to company sharing again.")
-	ErrUnavailable = errors.New("The shared endpoint is unavailable or access has changed.")
-	ErrNetwork     = errors.New("Could not reach the company server. Check its address and connection.")
+	ErrSession     = errors.New("Sign in to sharing again.")
+	ErrUnavailable = errors.New("The shared connection is unavailable or access has changed.")
+	ErrNetwork     = errors.New("Could not reach the sharing service. Check your connection and try again.")
 )
 
 type Account struct {
@@ -30,10 +32,17 @@ type Account struct {
 	Token   string
 	Device  string
 	Private [32]byte
+	routes  sync.Map // grant ID -> last observed transport, never serialized
+}
+
+func (a *Account) LastRoute(share string) string {
+	value, _ := a.routes.Load(share)
+	route, _ := value.(string)
+	return route
 }
 
 type SignIn struct {
-	Server string `json:"server"`
+	Server string `json:"-"`
 	Email  string `json:"email"`
 	Code   string `json:"code,omitempty"`
 }
@@ -45,7 +54,12 @@ const hostedServer = "https://teams.gaterook.com/grai"
 
 func serverAddress(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
-	if strings.TrimSuffix(raw, "/") == hostedServer {
+	// Only the daemon can select a private service. A page cannot redirect
+	// a sign-in code or choose a different service during verification.
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv("GRAI_TEAMS_SERVER"))
+	}
+	if raw == "" || strings.TrimSuffix(raw, "/") == hostedServer {
 		return hostedServer, nil
 	}
 	u, err := url.Parse(raw)
@@ -53,7 +67,7 @@ func serverAddress(raw string) (string, error) {
 		(u.Scheme == "https" || u.Scheme == "http" && net.ParseIP(u.Hostname()).IsLoopback()) {
 		return u.Scheme + "://" + u.Host, nil
 	}
-	return "", errors.New("Enter the HTTPS address of your company's GRAI server.")
+	return "", errors.New("Invalid sharing service configuration.")
 }
 
 func (a *Account) request(ctx context.Context, op string, in, out any) error {
@@ -81,16 +95,30 @@ func (a *Account) request(ctx context.Context, op string, in, out any) error {
 		req.Header.Set("Authorization", "Bearer "+a.Token)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if op == "poll" {
+		req.Header.Set("X-GRAI-WebRTC", "1")
+	}
+	stream, signaling := out.(func(io.Reader) error)
+	if signaling {
+		// A gzip buffer must not hold the answer until the call ends.
+		req.Header.Set("Accept-Encoding", "identity")
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return ErrNetwork
 	}
 	defer resp.Body.Close()
+	if signaling && resp.StatusCode == http.StatusOK {
+		return stream(io.LimitReader(resp.Body, 128<<10))
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, (16<<20)+1))
 	if err != nil || len(data) > 16<<20 {
 		return ErrNetwork
 	}
 	if resp.StatusCode != http.StatusOK {
+		if op == "ice" && resp.StatusCode == http.StatusNotFound || signaling && resp.StatusCode == http.StatusConflict {
+			return errLegacySharing
+		}
 		if resp.StatusCode == 401 && a.Token != "" {
 			return ErrSession
 		}
@@ -144,6 +172,9 @@ func (a *Account) Status(ctx context.Context) (Status, error) {
 	}
 	if v.Email != a.Email || v.Device != a.Device {
 		return Status{}, ErrSession
+	}
+	for i := range v.Shares {
+		v.Shares[i].Route = ""
 	}
 	v.Server = a.Server
 	return v, nil
@@ -226,14 +257,23 @@ func (a *Account) Call(ctx context.Context, share, host string, request json.Raw
 	if err != nil {
 		return nil, err
 	}
-	var resp Envelope
-	if err = a.request(ctx, "call", msg, &resp); err != nil {
+	resp, err := a.peerCall(ctx, host, msg)
+	// Capability negotiation precedes delivery of the encrypted call.
+	// Never retry a tool over another path after sending it to a peer.
+	legacy := errors.Is(err, errLegacySharing)
+	if legacy {
+		err = a.request(ctx, "call", msg, &resp)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if resp.ID != msg.ID || resp.Share != share {
 		return nil, ErrUnavailable
 	}
 	result, err := a.Open(host, "result", resp)
+	if legacy && err == nil {
+		a.routes.Store(share, "http")
+	}
 	return result.Payload, err
 }
 
@@ -249,7 +289,11 @@ func (a *Account) Reply(ctx context.Context, peer string, m Message, result json
 	if err != nil {
 		return err
 	}
-	return a.request(ctx, "reply", msg, nil)
+	err = a.request(ctx, "reply", msg, nil)
+	if err == nil {
+		a.routes.Store(m.Share, "http")
+	}
+	return err
 }
 
 func (a *Account) CheckCall(ctx context.Context, id, share string) (Share, error) {
@@ -258,5 +302,6 @@ func (a *Account) CheckCall(ctx context.Context, id, share string) (Share, error
 	if err != nil || x.ID != share {
 		return Share{}, ErrUnavailable
 	}
+	x.Route = ""
 	return x, nil
 }

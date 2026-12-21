@@ -12,6 +12,22 @@ import (
 	"golang.org/x/crypto/nacl/box"
 )
 
+func TestSharingServiceDefaults(t *testing.T) {
+	for _, tc := range []struct{ configured, want string }{
+		{"", hostedServer},
+		{"  ", hostedServer},
+		{"https://org.example.org/", "https://org.example.org"},
+		{"http://127.0.0.1:8090", "http://127.0.0.1:8090"},
+		{"http://example.org", ""},
+		{"https://org.example.org/untrusted", ""},
+	} {
+		t.Setenv("GRAI_TEAMS_SERVER", tc.configured)
+		if got, err := serverAddress(""); got != tc.want || (err == nil) != (tc.want != "") {
+			t.Fatalf("configured %q, got %q, %v", tc.configured, got, err)
+		}
+	}
+}
+
 func TestCompanyOriginsAndRedirects(t *testing.T) {
 	for _, raw := range []string{"http://example.org", "https://user:password@example.org", "https://example.org/private", "https://example.org?code=8", "https://example.org#fragment", "file:///a", "http://127.0.0.1.example.org",
 		"https://example.org/grai", hostedServer + "?", hostedServer + "#", hostedServer + "//", hostedServer + "/v1", hostedServer + "/.."} {

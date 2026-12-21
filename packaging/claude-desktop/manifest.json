@@ -68,7 +68,7 @@
     },
     {
       "name": "open_in_grai",
-      "description": "Open local GRAI settings in the person's browser. For online endpoint sharing with a company or teammate, use screen=sharing alone. Only the person manages sharing in GRAI."
+      "description": "Open local GRAI settings in the person's browser. For sharing connections with a group or teammate, use screen=sharing alone. Only the person manages sharing in GRAI."
     },
     {
       "name": "list_connections",

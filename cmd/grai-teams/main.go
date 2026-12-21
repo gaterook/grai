@@ -51,7 +51,7 @@ func run(ctx context.Context) error {
 		return err
 	}
 	defer db.Close()
-	handler, err := hub.New(db, sender.send)
+	handler, err := hub.NewWithTURN(db, sender.send, os.Getenv("GRAI_TEAMS_TURN_SECRET"))
 	if err != nil {
 		return err
 	}

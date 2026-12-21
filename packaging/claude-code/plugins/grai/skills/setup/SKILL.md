@@ -1,6 +1,6 @@
 ---
 name: setup
-description: Set up GRAI (GateRook AI Development Kit), open endpoint sharing settings, proactively discover missing repo connectors with zero secret disclosure, configure SSH tunnels (TOFU auto-trust), verify daemon health, and activate connections once the person approves them in GRAI.
+description: Set up GRAI (GateRook AI Development Kit), open connection sharing settings, proactively discover missing repo connectors with zero secret disclosure, configure SSH tunnels (TOFU auto-trust), verify daemon health, and activate connections once the person approves them in GRAI.
 ---
 
 # Set up GRAI & onboard a repository
@@ -9,7 +9,7 @@ Guide the user through checking their local GRAI daemon, proactively discovering
 
 If the user asks to open GRAI settings, call `open_in_grai(screen: "ui")` once. This opens the overview in the user's browser. If the browser cannot open, ask the user to run `grai ui` in their own terminal and keep any sign-in link private.
 
-For online endpoint sharing with a company or teammate, including invitations and permissions, call `open_in_grai(screen: "sharing")` once with no other arguments and stop there. Only the person uses **Endpoint sharing** in GRAI. Never automate the page or call its APIs. If the browser cannot open, ask the person to run `grai open sharing` in their own terminal and keep any sign-in link private.
+For sharing connections with a group or teammate, including invitations and permissions, call `open_in_grai(screen: "sharing")` once with no other arguments and stop there. Only the person uses **Connection sharing** in GRAI. Never automate the page or call its APIs. If the browser cannot open, ask the person to run `grai open sharing` in their own terminal and keep any sign-in link private.
 
 ## 1. Check daemon & existing connections
 

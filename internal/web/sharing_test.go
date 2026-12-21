@@ -85,7 +85,9 @@ func TestSharingRequiresLocalSignInAndCSRF(t *testing.T) {
 		{"forget", "null"},
 		{"logout", "{} {}"},
 		{"logout?code=12345678", "{}"},
-		{"login", `{"server":"http://127.0.0.1","code":"12345678","private":"echo-me"}`},
+		{"login", `{"server":"http://127.0.0.1","code":"12345678"}`},
+		{"code", `{"server":"https://example.org","email":"admin@example.com"}`},
+		{"login", `{"code":"12345678","private":"echo-me"}`},
 		{"code", `{"code":"12345678"}`},
 		{"action", `{"kind":"offer","tools":[{"connection":"db","tool":"query","mode":"BYPASS"}]}`},
 		{"received-tools", `{"token":"echo-me"}`},
@@ -120,18 +122,19 @@ func TestSharingCompanySessionStaysInGRAI(t *testing.T) {
 	jar, _ := cookiejar.New(nil)
 	b := sharingBrowser{base: base, client: &http.Client{Jar: jar}}
 	b.csrf = signIn(t, srv, b.client, "/sharing")
-	b.call(t, "code", fmt.Sprintf(`{"email":"admin@example.com","server":%q}`, remote.URL), http.StatusOK)
+	t.Setenv("GRAI_TEAMS_SERVER", remote.URL)
+	b.call(t, "code", `{"email":"admin@example.com"}`, http.StatusOK)
 	var code string
 	select {
 	case code = <-codes:
 	default:
 		t.Fatal("the company server did not issue a code")
 	}
-	b.call(t, "login", fmt.Sprintf(`{"email":"admin@example.com","server":%q,"code":%q}`, remote.URL, code), http.StatusOK)
+	b.call(t, "login", fmt.Sprintf(`{"email":"admin@example.com","code":%q}`, code), http.StatusOK)
 	b.call(t, "action", `{"kind":"create-company","name":"Example"}`, http.StatusOK)
 	raw := b.call(t, "status", "", http.StatusOK)
 	var status teams.Status
-	if err := json.Unmarshal([]byte(raw), &status); err != nil || status.Server != remote.URL || status.Email != "admin@example.com" ||
+	if err := json.Unmarshal([]byte(raw), &status); err != nil || status.Server != "" || status.Email != "admin@example.com" ||
 		len(status.Companies) != 1 || status.Companies[0].Name != "Example" || status.Companies[0].Role != "admin" {
 		t.Fatal("the browser did not receive its company membership")
 	}
@@ -155,7 +158,8 @@ func TestSharingErrorsDoNotEchoCode(t *testing.T) {
 	jar, _ := cookiejar.New(nil)
 	b := sharingBrowser{base: base, client: &http.Client{Jar: jar}}
 	b.csrf = signIn(t, srv, b.client, "/sharing")
-	raw := b.call(t, "login", fmt.Sprintf(`{"email":"admin@example.com","server":%q,"code":"12345678"}`, remote.URL), http.StatusBadRequest)
+	t.Setenv("GRAI_TEAMS_SERVER", remote.URL)
+	raw := b.call(t, "login", `{"email":"admin@example.com","code":"12345678"}`, http.StatusBadRequest)
 	if strings.Contains(raw, "12345678") {
 		t.Fatal("remote message exposed a sign-in code")
 	}
@@ -186,7 +190,8 @@ func TestSharingDisconnectOfflineDevice(t *testing.T) {
 	jar, _ := cookiejar.New(nil)
 	b := sharingBrowser{base: base, client: &http.Client{Jar: jar}}
 	b.csrf = signIn(t, srv, b.client, "/sharing")
-	b.call(t, "login", fmt.Sprintf(`{"email":"test@example.com","server":%q,"code":"12345678"}`, remote.URL), http.StatusOK)
+	t.Setenv("GRAI_TEAMS_SERVER", remote.URL)
+	b.call(t, "login", `{"email":"test@example.com","code":"12345678"}`, http.StatusOK)
 	b.call(t, "status", "", http.StatusServiceUnavailable)
 	b.call(t, "forget", "{}", http.StatusOK)
 	b.call(t, "status", "", http.StatusOK)

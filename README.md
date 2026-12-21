@@ -125,17 +125,18 @@ GRAI lists eligible connector tools directly until there are more than **40 dist
 
 Discovery uses locally reviewed definitions and never contacts upstream servers. Older external MCP connections gain searchable descriptions and schemas during their next successful connection test or health check if the live definitions still match their reviewed hashes.
 
-## Online endpoint sharing
+## Connection sharing
 
-Open **Settings → Endpoint sharing**, run `grai open sharing` or ask your assistant to open sharing settings. The assistant calls `open_in_grai({"screen":"sharing"})`. Only the signed-in page can manage companies, invitations, grants and received tool permissions.
+Open **Settings → Connection sharing**, run `grai open sharing` or ask your assistant to open sharing settings. Sign in with your email and the eight-digit code. GRAI handles the server and network settings automatically.
 
-1. Use the default GRAI server at `https://teams.gaterook.com/grai` or enter your company's [self-hosted server](docs/company-server.md). Both devices must use the same server. Sign in with the code sent to your email.
-2. Under **Companies**, create a company or accept an invitation. Admins manage members and roles. Admins and hosts can offer access to a member.
-3. Under **Share endpoint**, select a recipient, environment, tools, permission limits and expiry. GRAI groups the local `default` endpoint by environment. Production shares cannot use Bypass.
-4. The recipient requests access under **Shared with you**. Compare the device fingerprints through a trusted channel. The host approves the recipient's device under **Shared by you**.
-5. Received tools start **Off**. Select **Approval** to review each outgoing call or **Forward** to send calls directly. An assistant can then use `list_shared_tools` and `call_shared_tool`. The host's own approval rules still apply.
+1. Select **Create group** to become its first admin. If someone invited you, sign in with the invited email and select **Join group**.
+2. As an admin, select **Invite member** and choose a role. **Clients** can use connections shared with them. **Hosts** can also share their own connections. **Admins** can do both, manage members and revoke access across the group. Invitations appear in GRAI.
+3. Once someone joins, select **Share connections**. Choose connections and recipients, adjust **Tool permissions** and the maximum duration, then select **Review access**. Compare device fingerprints through a trusted channel before confirming. Each connection goes only to the selected members. By default the host approves each call. Production connections never allow **Bypass**.
+4. As a recipient, check the host's fingerprint and select **Accept**. If you see **Request access**, the host must approve this device first. Your local **Approval** setting asks you before forwarding each call. Under **Details → Tool permissions**, choose **Off** to block a tool or **Forward** to skip your local prompt. Host rules always apply.
 
-Keep the host daemon online. Calls and replies are encrypted between devices. Connection settings and credentials stay with the host. The server sees the company directory, offer metadata and selected tool schemas. The host can pause, resume or revoke access. Changing the connection target or tool definition requires a new offer. Signing out revokes that device's shares.
+Your assistant can use `list_shared_tools` and `call_shared_tool`. Keep GRAI running on the host. Calls and replies are encrypted between devices and travel directly (P2P) or through GateRook's TURN relay when available. After a call, the connection row shows the last observed route on this device. Older versions may use the encrypted HTTPS relay. Connection settings and credentials stay on the host. The [sharing service](docs/company-server.md) stores membership, access rules and selected tool schemas.
+
+The host can pause or resume access. Open **Details** to revoke it. **Manage** changes a member's role or removes them. Changing a connection target or tool definition requires a new offer. Signing out revokes that device's shares.
 
 ## Updates
 

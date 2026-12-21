@@ -231,7 +231,7 @@ func coreTools() []mcpToolDef {
 		},
 		{
 			Name:        "open_in_grai",
-			Description: "Open GRAI in the person's browser. Use screen=ui for the local settings overview (grai ui), connect to add a service, connection to edit one, approvals for the queue or approval for one request. For online endpoint sharing with a company or teammate, use screen=sharing alone. Only the person can configure sharing or approve in GRAI. Poll approval_status(handle) for a pending request. No sign-in address is returned.",
+			Description: "Open GRAI in the person's browser. Use screen=ui for the local settings overview (grai ui), connect to add a service, connection to edit one, approvals for the queue or approval for one request. For sharing connections with a group or teammate, use screen=sharing alone. Only the person can configure sharing or approve in GRAI. Poll approval_status(handle) for a pending request. No sign-in address is returned.",
 			InputSchema: objSchema(map[string]any{
 				"screen": strProp("ui | console | sharing | approval | approvals | connect | connection"),
 				"id":     strProp("Approval handle (ap_... or ah_...) for screen=approval; connection name or ID for screen=connection"),
@@ -1463,8 +1463,8 @@ func (s *Session) openInGRAI(ctx context.Context, screen, id, connType string) a
 	next := "Wait for the person to finish in GRAI."
 	switch opened.Screen {
 	case web.ScreenSharing:
-		text = "Opened Endpoint sharing in the person's browser."
-		next = "Only the person manages company sharing, invitations and access in GRAI. Wait for them to finish."
+		text = "Opened Connection sharing in the person's browser."
+		next = "Only the person manages groups, invitations and access in GRAI. Wait for them to finish."
 	case web.ScreenApproval:
 		text = "Opened this request in GRAI in the person's browser. They approve or decline it there."
 		next = "Poll approval_status(handle) for the decision. Do not repeat the original call."
