@@ -20,6 +20,8 @@ guests=$!
 (
   # Keep ignored experiments and local build output out of go test ./...
   # while still checking distribution files directly in the signing tree.
+  export GRAI_TEST_REFERENCE_DIR="$PWD/dist/releases/java-$(git rev-parse --short HEAD:jvm)/reference"
+  test -s "$GRAI_TEST_REFERENCE_DIR/plugin-host.jar"
   mkdir "$work/source"
   git archive HEAD | tar -x -C "$work/source"
   (
@@ -27,7 +29,9 @@ guests=$!
     node --test ui/test/*.mjs
     CGO_ENABLED=0 go vet ./...
     CGO_ENABLED=1 go test -count=1 ./internal/vault/...
-    CGO_ENABLED=0 go test -count=1 ./...
+    # git archive excludes Maven targets. Use the matching full JVM catalog
+    # only in the source suite, never when testing the packaged CLI.
+    GRAI_RUNTIME_DIR="$GRAI_TEST_REFERENCE_DIR" CGO_ENABLED=0 go test -count=1 ./...
   )
   for arch in arm64 amd64; do
     GOARCH="$arch" CGO_ENABLED=1 GRAI_TEST_CLI_DIST="$targets/darwin-$arch" \
@@ -36,7 +40,6 @@ guests=$!
       grep -q "^--- PASS: $check " "$work/$arch.log"
     done
   done
-  export GRAI_TEST_REFERENCE_DIR="$PWD/dist/releases/java-$(git rev-parse --short HEAD:jvm)/reference"
   export GRAI_TEST_PACKAGE_DIR="$dist/packages"
   CGO_ENABLED=0 go test -count=1 -v -overlay "$dist/packages/overlay.json" ./internal/ops \
     -run '^Test(PackagedConnectors.*|PackageParity|PackageAccess)$' | tee "$work/ops.log"
