@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Test the staged Linux releases on an ARM64 Ubuntu VM and in an AMD64 container.
+set -euo pipefail
+umask 077
+targets=${1:?Usage: linux.sh /absolute/path/to/targets}
+[[ "$targets" = /* && -d "$targets" ]] || { echo "Expected an absolute targets directory" >&2; exit 1; }
+cd "$(dirname "$0")/../.."
+vm=${GRAI_LINUX_VM:-Ubuntu 26.04 ARM64}
+cache=${GRAI_LINUX_JDK_CACHE:-$HOME/.cache/grai/linux-jdk-25.0.5.1}
+mkdir -p "$HOME/.cache" "$cache"
+# Parallels shares the Mac home at /media/psf/Home. Only copy the files needed
+# by the tests, so the checkout and targets can also live on another volume.
+work=$(mktemp -d "$HOME/.cache/grai-linux.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+cp scripts/release/linux-check.sh scripts/install.sh internal/ops/testdata/JdbcFixtures.java "$work/"
+cp -R "$targets/../runtime" "$work/"
+for arch in arm64 amd64; do
+  src="$targets/linux-$arch"
+  mkdir -p "$work/$arch/packages"
+  cp -R "$src"/{grai,grai.mcpb,cli,ops.test,scripts.test} "$work/$arch/"
+  cp "$src"/packages/*.gz "$work/$arch/packages/"
+  if [[ "$arch" = arm64 ]]; then
+    cp "$src/worker.test" "$work/$arch/"
+    cpu=aarch64
+    sha=7f0c356813de315dbac44d1a2a2d61a5cab9d6ac8f2cdff6e32c994be5c02da1
+  else
+    cpu=x64
+    sha=fc7a3d9396b443134666b9cf7cd946b532dc1781f5350c725849ac50d16a7198
+  fi
+  jdk="$cache/$arch-jdk.tar.gz"
+  if [[ ! -f "$jdk" ]]; then
+    curl -fsSL --max-time 240 --retry 2 "https://cdn.azul.com/zulu/bin/zulu25.38.201-ca-jdk25.0.5.1-linux_$cpu.tar.gz" -o "$work/jdk.download"
+    echo "$sha  $work/jdk.download" | shasum -a 256 -c -
+    mv "$work/jdk.download" "$jdk"
+  fi
+  cp "$jdk" "$work/$arch/jdk.tar.gz"
+  echo "$sha  jdk.tar.gz" > "$work/$arch/jdk.sha256"
+done
+
+# Keep restoration local to the VM check, including a failed guest test.
+(
+  guest="/media/psf/Home/${work#"$HOME"/}"
+  state=$(prlctl status "$vm")
+  case "${state##* }" in
+    running) ;;
+    suspended) trap 'prlctl suspend "$vm"' EXIT; prlctl start "$vm" ;;
+    stopped) trap 'prlctl stop "$vm"' EXIT; prlctl start "$vm" ;;
+    paused) trap 'prlctl pause "$vm"' EXIT; prlctl resume "$vm" ;;
+    *) echo "Unexpected VM status: $state" >&2; exit 1 ;;
+  esac
+  for attempt in {1..45}; do
+    if prlctl exec "$vm" /usr/bin/test -r "$guest/linux-check.sh" >/dev/null 2>&1; then break; fi
+    sleep 2
+  done
+  prlctl exec "$vm" /usr/sbin/runuser -u "${GRAI_LINUX_USER:-parallels}" -- /usr/bin/env -i \
+    PATH=/usr/bin:/bin /bin/bash "$guest/linux-check.sh" arm64
+)
+# Rosetta reserves a large address space. Exercise the heap limit only in the native ARM64 guest.
+docker run --rm --network none --platform linux/amd64 --cpus=2 -v "$work:/input:ro" \
+  golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e \
+  /bin/bash /input/linux-check.sh amd64
