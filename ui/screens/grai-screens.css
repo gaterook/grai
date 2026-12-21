@@ -1666,17 +1666,84 @@ td.grai-log-value {
   inline-size: var(--gw-size-icon-md);
   block-size: var(--gw-size-icon-md);
 }
-.grai-sharing-form {
-  align-items: flex-end;
-  gap: var(--gw-space-3);
-}
 
-.grai-sharing-form > .gw-field {
-  flex: 1 1 16rem;
+#sharing-auth {
+  background: transparent;
+  padding-inline: 0;
 }
-
-.grai-sharing-form > .gw-btn {
-  height: var(--gw-size-control-md);
+#sharing-auth .gw-status-screen__column {
+  inline-size: min(100%, var(--gw-layout-dialog-sm) - var(--gw-space-10));
+}
+#sharing-auth #sharing-login {
+  align-self: stretch;
+  gap: var(--gw-space-6);
+}
+#sharing-auth #sharing-mark {
+  display: grid;
+  place-items: center;
+  min-block-size: calc(2 * var(--gw-space-12));
+}
+#sharing-auth #sharing-mark > * {
+  grid-area: 1/1;
+}
+#sharing-auth #sharing-mark .gw-stage {
+  place-self: stretch;
+  border: 0;
+  --gw-stage-fill: var(--gw-color-brand-subtle);
+  mask-image: radial-gradient(ellipse closest-side, currentColor, transparent);
+}
+#sharing-auth #sharing-mark > svg {
+  width: 100%;
+  color: var(--gw-color-brand-border);
+  mask-image: linear-gradient(to right, transparent, currentColor 25% 75%, transparent);
+}
+#sharing-auth #sharing-mark > svg g:first-of-type {
+  fill: var(--gw-color-bg-field);
+}
+#sharing-auth #sharing-mark > svg g:last-of-type {
+  color: var(--gw-color-brand-solid);
+}
+#sharing-auth #sharing-mark .gw-logo, #sharing-auth #sharing-mark .gw-icon-tile {
+  position: relative;
+  --gw-logo-size: calc(var(--gw-space-12) + var(--gw-space-2));
+  width: var(--gw-logo-size);
+  height: var(--gw-logo-size);
+  border-radius: var(--gw-radius-lg);
+  box-shadow: var(--gw-shadow-md);
+}
+#sharing-auth .gw-input-group, #sharing-auth #sharing-code, #sharing-auth .gw-btn--primary {
+  height: calc(var(--gw-size-control-lg) + var(--gw-space-1));
+  border-radius: var(--gw-radius-md);
+  font-size: var(--gw-type-body-size);
+}
+#sharing-auth .gw-input-group > .gw-icon {
+  align-self: center;
+  margin-inline-start: var(--gw-space-3);
+  color: var(--gw-color-text-muted);
+}
+#sharing-auth #sharing-hint {
+  justify-content: center;
+  text-align: center;
+  text-wrap: balance;
+  gap: var(--gw-space-1);
+}
+#sharing-auth #sharing-resend:disabled {
+  text-decoration: none;
+}
+#sharing-auth #sharing-code {
+  text-align: center;
+  font-family: var(--gw-font-family-mono);
+  font-size: var(--gw-type-h2-size);
+  letter-spacing: var(--gw-space-2);
+  padding-inline-start: calc(var(--gw-space-3) + var(--gw-space-2));
+}
+@media (width < 32rem) {
+  #sharing-auth {
+    padding-block: var(--gw-space-4);
+  }
+  #sharing-auth #sharing-title {
+    font-size: var(--gw-type-h1-size);
+  }
 }
 
 .grai-sharing-list > * + * {
@@ -1719,10 +1786,6 @@ td.grai-log-value {
 }
 
 @media (max-width: 565px) {
-  .grai-sharing-form > .gw-btn {
-    flex: 1 0 auto;
-  }
-
   .grai-sharing-tools > .grai-row {
     flex-wrap: wrap;
   }
