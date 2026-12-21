@@ -202,7 +202,7 @@ bash scripts/build.sh
 
 On Apple silicon, `GRAI_TARGET_ARCH=amd64 bash scripts/build.sh` builds the Intel macOS release. Intel macOS builds also need Git, CMake and Xcode command line tools. The upstream JDBC archive omits the Intel library, so the build compiles that library from the [pinned DuckDB Java source](scripts/duckdb-intel.sh).
 
-The build creates a CLI archive containing just `grai` or `grai.exe` with a separate `checksums.txt` in `dist/cli/`. Each build leaves only its own archive there, so a build for another architecture replaces the previous one. The second artifact, `dist/grai.mcpb`, contains the same executable and a Claude Desktop manifest. CI saves these two formats per platform. Use `grai clients connect` to create Codex and Claude Code integrations locally.
+The build creates a CLI archive containing just `grai` or `grai.exe` with a separate `checksums.txt` in `dist/cli/`. Each build leaves only its own archive there, so a build for another architecture replaces the previous one. The second artifact, `dist/grai.mcpb`, contains the same executable and a Claude Desktop manifest. GitHub Actions saves both formats and the matching connector archives for each platform. Use `grai clients connect` to create Codex and Claude Code integrations locally.
 
 The [default distribution](docs/go-connector-matrix.md) packages 457 tools across 49 Go connector types in 23 archives. The 12 tools for DuckDB, H2 and Microsoft Access use three JDBC archives and a shared Java host. Only those three connector modules are compiled by Maven for distribution. The CLI embeds the catalog and hashes. Keep the matching `dist/packages/grai-runtime-*.gz` files with the release. A plain `go build` skips release packaging and is intended for source development.
 
@@ -222,9 +222,25 @@ open dist/grai.mcpb
 
 The first build prepares the connector packages. Later runs of `--mcpb` reuse the matching index and its version while rebuilding the CLI and extension. Run `bash scripts/build.sh` after changing connector code, dependencies, descriptors or the release version. On Windows, use `dist/grai.exe` and open the bundle in Claude Desktop.
 
-Prefetching from the checkout populates the local cache for an unpublished build. The copy inside Claude Desktop cannot see the checkout's adjacent packages. Use the same GRAI home and unset remote mirror overrides for this local test. In a published installation, the package mirror must serve the matching connector archives separately from the two CI downloads.
+Prefetching from the checkout populates the local cache for an unpublished build. The copy inside Claude Desktop cannot see the checkout's adjacent packages. Use the same GRAI home and unset remote mirror overrides for this local test. When testing an Actions build, extract its matching runtime artifact under `packages/` beside the CLI. Each CLI embeds the hashes of its own packages.
 
 To exercise first launch without touching the current account or opening Claude Desktop, run `go test -count=1 -run '^TestMCPBInstallCLI$' -v ./internal/e2e` on macOS or Linux. The test uses isolated homes and a loopback mirror.
+
+### Publish a signed release
+
+GitHub Actions builds and tests all six targets on pushes to `main`, pull requests and manual runs. The signed release uses a separate local build so the Developer ID private key stays on the Mac.
+
+Use a clean checkout on Apple silicon with Rosetta, a Developer ID Application identity, Go, JDK 25, Maven 3.9+, Node, Python 3.10+, CMake, Xcode command line tools, Docker and the Parallels CLI. If more than one signing identity is available, set `GRAI_CODESIGN_IDENTITY` to its certificate hash. Set the version in the repository and commit the notes under `docs/releases/vX.Y.Z.md`.
+
+```bash
+bash scripts/release.sh build 0.7.1
+bash scripts/release.sh test 0.7.1
+bash scripts/release.sh publish 0.7.1
+```
+
+The build writes to `dist/releases/<version>-<commit>/` and refuses to overwrite a previous build. The tests use Windows 11 ARM and Ubuntu 26.04 ARM64 with Parallels Tools and the shared Mac home directory. Override their names with `GRAI_WINDOWS_VM` and `GRAI_LINUX_VM`, and the Linux account with `GRAI_LINUX_USER` (default `parallels`). Linux x64 runs in Docker. Windows x64 runs under emulation.
+
+Only `publish` writes to GitHub. It requires an authenticated `gh` CLI, checks the tested files again, pushes `main` and the version tag, uploads a draft, then verifies every remote digest before making it public. Retry the same command to resume a partial draft with the same notes and files. Existing tags and uploaded files are never overwritten. A third argument can specify the notes file.
 
 ### Check the connector release
 
