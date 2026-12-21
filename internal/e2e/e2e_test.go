@@ -1373,7 +1373,6 @@ func TestClientPackagingCLIE2E(t *testing.T) {
 		".agents/plugins/marketplace.json",
 		"plugins/grai/.codex-plugin/plugin.json",
 		"plugins/grai/.mcp.json",
-		"plugins/grai/server/grai",
 		"plugins/grai/skills/setup/SKILL.md",
 		"plugins/grai/skills/connect/SKILL.md",
 		"plugins/grai/skills/approvals/SKILL.md",
@@ -1390,9 +1389,14 @@ func TestClientPackagingCLIE2E(t *testing.T) {
 				t.Fatalf("invalid JSON in Codex %s: %v", rel, err)
 			}
 		}
-		if rel == "plugins/grai/server/grai" && fi.Mode()&0o111 == 0 {
-			t.Fatalf("expected executable plugins/grai/server/grai")
-		}
+		_ = fi
+	}
+
+	if raw, _ := os.ReadFile(filepath.Join(codexDir, "plugins", "grai", ".mcp.json")); !strings.Contains(string(raw), strconv.Quote(binPath)) {
+		t.Fatalf("Codex plugin does not run %s: %s", binPath, raw)
+	}
+	if _, err := os.Stat(filepath.Join(codexDir, "plugins", "grai", "server")); !os.IsNotExist(err) {
+		t.Fatalf("Codex stage holds a copy of GRAI: %v", err)
 	}
 
 	// 5.3 Claude Code marketplace (both --dry-run preview AND isolated staged bundle with NO top-level bin/!)
@@ -1412,7 +1416,6 @@ func TestClientPackagingCLIE2E(t *testing.T) {
 		".claude-plugin/marketplace.json",
 		"plugins/grai/.claude-plugin/plugin.json",
 		"plugins/grai/.mcp.json",
-		"plugins/grai/server/grai",
 		"plugins/grai/skills/setup/SKILL.md",
 		"plugins/grai/skills/connect/SKILL.md",
 		"plugins/grai/skills/approvals/SKILL.md",

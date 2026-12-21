@@ -7,6 +7,7 @@ package clients
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -46,6 +48,9 @@ type Options struct {
 	// Replace lets codex --mode toml replace an [mcp_servers.grai] table
 	// that GRAI did not write. Without it GRAI refuses and changes nothing.
 	Replace bool
+	// Run runs the codex and claude programs; nil runs them from PATH.
+	// Tests set it so that no real client program runs.
+	Run Runner
 }
 
 // Result reports what a Connect* operation produced or previewed.
@@ -299,7 +304,7 @@ func ConnectCodex(opts Options) (Result, error) {
 		return res, nil
 	}
 
-	if err := stagePluginMarketplace("codex", stageDir, opts.BinaryPath, opts.TargetOS, false); err != nil {
+	if err := stagePluginMarketplace("codex", stageDir, opts.BinaryPath); err != nil {
 		return res, err
 	}
 	if err := appendSyncedRuntimeNote(&res, opts.HomeDir, opts.BinaryPath); err != nil {
@@ -308,16 +313,15 @@ func ConnectCodex(opts Options) (Result, error) {
 	res.Notes = append(res.Notes, "Staged Codex local marketplace at "+stageDir)
 
 	if !opts.NoCLI {
-		if codexBin, err := exec.LookPath("codex"); err == nil {
-			_ = exec.Command(codexBin, "plugin", "marketplace", "add", stageDir).Run()
-			if err := exec.Command(codexBin, "plugin", "add", "grai@gaterook").Run(); err == nil {
-				res.CLIExecuted = true
-				res.Notes = append(res.Notes, "Registered GRAI plugin via codex CLI.")
-			} else {
-				res.Notes = append(res.Notes, "Run the commands above to finish activating the plugin in Codex.")
-			}
-		} else {
+		ctx := context.Background()
+		// The marketplace may be registered already; the add below decides.
+		if _, err := opts.runClient(ctx, "", "codex", "plugin", "marketplace", "add", stageDir); errors.Is(err, ErrClientCLIMissing) {
 			res.Notes = append(res.Notes, "Codex CLI not found on PATH; run the commands above (or use --mode toml).")
+		} else if _, err := opts.runClient(ctx, "", "codex", "plugin", "add", "grai@gaterook"); err == nil {
+			res.CLIExecuted = true
+			res.Notes = append(res.Notes, "Registered GRAI plugin via codex CLI.")
+		} else {
+			res.Notes = append(res.Notes, "Run the commands above to finish activating the plugin in Codex.")
 		}
 	}
 	return res, nil
@@ -331,7 +335,7 @@ func codexTOMLBlock(binaryPath string) string {
 		"[mcp_servers.grai]",
 		fmt.Sprintf(`command = "%s"`, escapedBin),
 		`args = ["mcp", "--client", "codex"]`,
-		"startup_timeout_sec = 15",
+		"startup_timeout_sec = 60",
 		"tool_timeout_sec = 600",
 		tomlEndMarker,
 	}, "\n")
@@ -366,7 +370,7 @@ func ConnectClaudeCode(opts Options) (Result, error) {
 		return res, nil
 	}
 
-	if err := stagePluginMarketplace("claude-code", stageDir, opts.BinaryPath, opts.TargetOS, true); err != nil {
+	if err := stagePluginMarketplace("claude-code", stageDir, opts.BinaryPath); err != nil {
 		return res, err
 	}
 	if err := appendSyncedRuntimeNote(&res, opts.HomeDir, opts.BinaryPath); err != nil {
@@ -375,16 +379,14 @@ func ConnectClaudeCode(opts Options) (Result, error) {
 	res.Notes = append(res.Notes, "Staged Claude Code local marketplace at "+stageDir+" (no top-level bin/ directory).")
 
 	if !opts.NoCLI {
-		if claudeBin, err := exec.LookPath("claude"); err == nil {
-			_ = exec.Command(claudeBin, "plugin", "marketplace", "add", stageDir).Run()
-			if err := exec.Command(claudeBin, "plugin", "install", "grai@gaterook").Run(); err == nil {
-				res.CLIExecuted = true
-				res.Notes = append(res.Notes, "Installed GRAI plugin via claude CLI.")
-			} else {
-				res.Notes = append(res.Notes, "Run the commands above to finish installing GRAI in Claude Code.")
-			}
-		} else {
+		ctx := context.Background()
+		if _, err := opts.runClient(ctx, "", "claude", "plugin", "marketplace", "add", stageDir); errors.Is(err, ErrClientCLIMissing) {
 			res.Notes = append(res.Notes, "Claude Code CLI not found on PATH; run the commands above once installed.")
+		} else if _, err := opts.runClient(ctx, "", "claude", "plugin", "install", "grai@gaterook"); err == nil {
+			res.CLIExecuted = true
+			res.Notes = append(res.Notes, "Installed GRAI plugin via claude CLI.")
+		} else {
+			res.Notes = append(res.Notes, "Run the commands above to finish installing GRAI in Claude Code.")
 		}
 	}
 	return res, nil
@@ -571,69 +573,137 @@ func sameModTime(a, b time.Time) bool {
 	return b.Nanosecond() == 0 && a.Truncate(time.Second).Equal(b.Truncate(time.Second))
 }
 
-func stagePluginMarketplace(embedRoot, destDir, binaryPath, targetOS string, claudeRootVar bool) error {
+// stagePluginMarketplace writes GRAI's marketplace for a client into
+// destDir. The plugin runs the installed CLI at binaryPath by its absolute
+// path (S-8), so neither the stage nor the client's plugin cache holds a
+// copy of GRAI that could go stale. The plugin version is GRAI's version, so
+// the client sees a new plugin, with its skills, after every update. All
+// writes stay inside destDir, even through links planted in it.
+func stagePluginMarketplace(embedRoot, destDir, binaryPath string) error {
+	if !filepath.IsAbs(binaryPath) {
+		return fmt.Errorf("clients: the plugin needs the absolute path of the GRAI CLI, not %q", binaryPath)
+	}
 	if err := os.MkdirAll(destDir, 0o700); err != nil {
 		return err
 	}
-	err := fs.WalkDir(packaging.FS, embedRoot, func(p string, d fs.DirEntry, walkErr error) error {
+	root, err := os.OpenRoot(destDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	err = fs.WalkDir(packaging.FS, embedRoot, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		rel := strings.TrimPrefix(p, embedRoot)
-		rel = strings.TrimPrefix(rel, "/")
+		rel := strings.TrimPrefix(strings.TrimPrefix(p, embedRoot), "/")
 		if rel == "" {
 			return nil
 		}
-		target := filepath.Join(destDir, filepath.FromSlash(rel))
 		if d.IsDir() {
-			return os.MkdirAll(target, 0o755)
+			return root.MkdirAll(rel, 0o755)
 		}
 		data, err := packaging.FS.ReadFile(p)
 		if err != nil {
 			return err
 		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return err
+		if data, err = stagedFile(rel, data, binaryPath); err != nil {
+			return fmt.Errorf("%s: %w", rel, err)
 		}
-		return os.WriteFile(target, data, 0o644)
+		return root.WriteFile(rel, data, 0o644)
 	})
 	if err != nil {
 		return fmt.Errorf("clients: stage %s marketplace: %w", embedRoot, err)
 	}
-
-	// Copy GRAI binary into plugins/grai/server/grai (or grai.exe on Windows).
-	binName := binaryFilename(targetOS)
-	serverDir := filepath.Join(destDir, "plugins", "grai", "server")
-	if err := os.MkdirAll(serverDir, 0o755); err != nil {
-		return err
-	}
-	binDst := filepath.Join(serverDir, binName)
-	if err := copyExecutable(binaryPath, binDst); err != nil {
-		return fmt.Errorf("clients: copy binary to %s: %w", binDst, err)
-	}
-
-	// Update plugins/grai/.mcp.json if Windows (.exe suffix) so command points accurately to grai.exe.
-	if targetOS == "windows" {
-		mcpPath := filepath.Join(destDir, "plugins", "grai", ".mcp.json")
-		if raw, err := os.ReadFile(mcpPath); err == nil {
-			var doc map[string]any
-			if json.Unmarshal(raw, &doc) == nil {
-				if servers, ok := doc["mcpServers"].(map[string]any); ok {
-					if grai, ok := servers["grai"].(map[string]any); ok {
-						if claudeRootVar {
-							grai["command"] = "${CLAUDE_PLUGIN_ROOT}/server/grai.exe"
-						} else {
-							grai["command"] = "./server/grai.exe"
-						}
-					}
-				}
-				if out, err := json.MarshalIndent(doc, "", "  "); err == nil {
-					_ = os.WriteFile(mcpPath, append(out, '\n'), 0o644)
-				}
+	// Stages written before S-8 carried a copy of the binary, which the
+	// client would copy into its cache with every new plugin version.
+	for _, name := range []string{"grai", "grai.exe"} {
+		old := path.Join("plugins", "grai", "server", name)
+		if info, err := root.Lstat(old); err == nil && info.Mode().IsRegular() {
+			if err := root.Remove(old); err != nil {
+				return fmt.Errorf("clients: remove the old copy %s: %w", filepath.Join(destDir, filepath.FromSlash(old)), err)
 			}
 		}
 	}
+	_ = root.Remove(path.Join("plugins", "grai", "server")) // only when empty
 	return nil
+}
+
+// stagedFile adapts an embedded marketplace file: .mcp.json runs the
+// installed CLI, and plugin.json and the Claude Code marketplace entry carry
+// GRAI's version.
+func stagedFile(rel string, data []byte, binaryPath string) ([]byte, error) {
+	switch rel {
+	case "plugins/grai/.mcp.json":
+		return editJSONObject(data, func(doc map[string]json.RawMessage) error {
+			var servers map[string]json.RawMessage
+			if err := json.Unmarshal(doc["mcpServers"], &servers); err != nil {
+				return err
+			}
+			var grai map[string]json.RawMessage
+			if err := json.Unmarshal(servers["grai"], &grai); err != nil || grai == nil {
+				return errors.New("no mcpServers.grai object")
+			}
+			command, err := encodeJSON(binaryPath, "")
+			if err != nil {
+				return err
+			}
+			grai["command"] = command
+			if servers["grai"], err = encodeJSON(grai, ""); err != nil {
+				return err
+			}
+			doc["mcpServers"], err = encodeJSON(servers, "")
+			return err
+		})
+	case "plugins/grai/.codex-plugin/plugin.json", "plugins/grai/.claude-plugin/plugin.json":
+		return editJSONObject(data, func(doc map[string]json.RawMessage) error {
+			v, err := encodeJSON(version.Version, "")
+			doc["version"] = v
+			return err
+		})
+	case ".claude-plugin/marketplace.json":
+		return editJSONObject(data, func(doc map[string]json.RawMessage) error {
+			var plugins []map[string]json.RawMessage
+			if err := json.Unmarshal(doc["plugins"], &plugins); err != nil {
+				return err
+			}
+			found := false
+			for _, p := range plugins {
+				var name string
+				if json.Unmarshal(p["name"], &name) == nil && name == "grai" {
+					v, err := encodeJSON(version.Version, "")
+					if err != nil {
+						return err
+					}
+					p["version"] = v
+					found = true
+				}
+			}
+			if !found {
+				return errors.New("no grai plugin entry")
+			}
+			var err error
+			doc["plugins"], err = encodeJSON(plugins, "")
+			return err
+		})
+	}
+	return data, nil
+}
+
+// editJSONObject decodes a JSON object, lets edit change its members and
+// encodes it again with two-space indentation.
+func editJSONObject(data []byte, edit func(map[string]json.RawMessage) error) ([]byte, error) {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(data, &doc); err != nil || doc == nil {
+		return nil, fmt.Errorf("not a JSON object: %v", err)
+	}
+	if err := edit(doc); err != nil {
+		return nil, err
+	}
+	out, err := encodeJSON(doc, "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
 }
 
 // mergeMCPServersJSON sets mcpServers.grai in a client's JSON configuration.
@@ -699,42 +769,6 @@ func encodeJSON(v any, indent string) ([]byte, error) {
 		return nil, err
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
-}
-
-func copyExecutable(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	tmp, err := os.CreateTemp(filepath.Dir(dst), ".grai-bin-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	ok := false
-	defer func() {
-		if !ok {
-			_ = tmp.Close()
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := io.Copy(tmp, in); err != nil {
-		return err
-	}
-	if runtime.GOOS != "windows" {
-		if err := tmp.Chmod(0o755); err != nil {
-			return err
-		}
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, dst); err != nil {
-		return err
-	}
-	ok = true
-	return nil
 }
 
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {

@@ -651,6 +651,20 @@ if [ "$PACKAGE_CLI" = 1 ]; then
   fi
 fi
 
+# Record this installation and point GRAI's AI client setups at it. Releases
+# before clients refresh reject the command and have nothing to refresh.
+if refresh_out="$(GRAI_HOME="$GRAI_HOME" "${GRAI_BIN_DIR}/grai" clients refresh --from-installer </dev/null 2>&1)"; then
+  [ -z "$refresh_out" ] || printf '%s\n' "$refresh_out"
+else
+  case "$refresh_out" in
+    *'unknown clients subcommand "refresh"'*|*'unknown command "clients"'*) ;;
+    *)
+      [ -z "$refresh_out" ] || printf '%s\n' "$refresh_out" >&2
+      echo "WARNING: Could not refresh GRAI's AI client setups. Run grai clients refresh." >&2
+      ;;
+  esac
+fi
+
 echo ""
 "${GRAI_BIN_DIR}/grai" version
 

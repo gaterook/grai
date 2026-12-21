@@ -119,12 +119,15 @@ func TestConnectCodexClaudeCodeAndCursor(t *testing.T) {
 		".agents/plugins/marketplace.json",
 		"plugins/grai/.codex-plugin/plugin.json",
 		"plugins/grai/.mcp.json",
-		"plugins/grai/server/grai",
 		"plugins/grai/skills/setup/SKILL.md",
 	} {
 		if _, err := os.Stat(filepath.Join(codexRes.ArtifactPath, filepath.FromSlash(rel))); err != nil {
 			t.Fatalf("expected staged Codex file %s: %v", rel, err)
 		}
+	}
+	// The plugin runs the installed CLI; the stage holds no copy of it.
+	if _, err := os.Stat(filepath.Join(codexRes.ArtifactPath, "plugins", "grai", "server")); !os.IsNotExist(err) {
+		t.Fatalf("the Codex stage holds a server folder: %v", err)
 	}
 
 	// 2. Codex TOML merge & idempotent update
@@ -149,8 +152,8 @@ func TestConnectCodexClaudeCodeAndCursor(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(ccRes.ArtifactPath, "bin")); err == nil {
 		t.Fatalf("Claude Code marketplace must NOT contain a top-level bin/ directory")
 	}
-	if _, err := os.Stat(filepath.Join(ccRes.ArtifactPath, "plugins", "grai", "server", "grai")); err != nil {
-		t.Fatalf("expected plugins/grai/server/grai: %v", err)
+	if _, err := os.Stat(filepath.Join(ccRes.ArtifactPath, "plugins", "grai", "server")); !os.IsNotExist(err) {
+		t.Fatalf("the Claude Code stage holds a server folder: %v", err)
 	}
 
 	// 4. Cursor mcp.json merge preserving other servers

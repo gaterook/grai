@@ -35,6 +35,26 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(2)
 	}
+	if len(os.Args) >= 3 && os.Args[1] == "clients" && os.Args[2] == "refresh" {
+		// The installer records itself and refreshes the AI clients.
+		if call := os.Getenv("TEST_REFRESH_CALL"); call != "" {
+			line := strings.Join(append(os.Args[1:], os.Getenv("GRAI_HOME")), "\n")
+			if err := os.WriteFile(call, []byte(line), 0600); err != nil {
+				panic(err)
+			}
+		}
+		switch os.Getenv("TEST_GRAI_REFRESH") {
+		case "old":
+			// What GRAI 0.6.0 prints.
+			fmt.Fprintln(os.Stderr, `Error: unknown clients subcommand "refresh"`)
+			os.Exit(1)
+		case "fail":
+			fmt.Fprintln(os.Stderr, "grai: the refresh broke")
+			os.Exit(1)
+		}
+		fmt.Println("  Refreshed GRAI's client setups.")
+		return
+	}
 	if len(os.Args) == 2 {
 		switch os.Args[1] {
 		case "version":

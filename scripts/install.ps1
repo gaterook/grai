@@ -247,6 +247,18 @@ function Test-GraiPackages([string]$Exe) {
     return ($LASTEXITCODE -eq 0 -and $capability -is [string] -and $capability -ceq "packages-v1")
 }
 
+function Invoke-GraiRefresh([string]$Exe) {
+    # Native stderr must not become a terminating error record.
+    $ErrorActionPreference = "Continue"
+    $PSNativeCommandUseErrorActionPreference = $false
+    $output = (& $Exe clients refresh --from-installer 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    if ($LASTEXITCODE -eq 0) { return @{ Ok = $true; Output = $output } }
+    if ($output -match 'unknown clients subcommand "refresh"|unknown command "clients"') {
+        return @{ Ok = $true; Output = "" }
+    }
+    return @{ Ok = $false; Output = $output }
+}
+
 function Test-GraiJava([string]$Java) {
     if (-not [IO.File]::Exists($Java)) { return $false }
     # java -version writes to stderr. Capture both streams without PowerShell 5.1
@@ -551,6 +563,15 @@ try {
         if (($env:Path -split ';') -notcontains $BinDir) {
             $env:Path = "$BinDir;$env:Path"
         }
+    }
+
+    # Record this installation and point GRAI's AI client setups at it.
+    # Releases before clients refresh reject the command and have nothing
+    # to refresh.
+    $refresh = Invoke-GraiRefresh $TargetExe
+    if ($refresh.Output) { Write-Host $refresh.Output }
+    if (-not $refresh.Ok) {
+        Write-Warning "Could not refresh GRAI's AI client setups. Run grai clients refresh."
     }
 
     Write-Host ""

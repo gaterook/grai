@@ -179,7 +179,7 @@ func newInstaller(t *testing.T) *installer {
 		"HOME": root, "USERPROFILE": root, "TMPDIR": root, "TMP": root, "TEMP": root, "LOCALAPPDATA": root,
 		"GRAI_HOME": in.home, "GRAI_BIN_DIR": in.bin, "GRAI_VERSION": testRelease, "GRAI_SKIP_RUNTIME": "1",
 		"GRAI_REPO": "", "GRAI_BASE_URL": "", "GRAI_JAVA_BASE_URL": "", "GRAI_INSTALL_TEST_KEYS": "",
-		"TEST_GRAI_PACKAGES": "", "NO_PROXY": "127.0.0.1,localhost,::1", "no_proxy": "127.0.0.1,localhost,::1",
+		"TEST_GRAI_PACKAGES": "", "TEST_GRAI_REFRESH": "", "TEST_REFRESH_CALL": "", "NO_PROXY": "127.0.0.1,localhost,::1", "no_proxy": "127.0.0.1,localhost,::1",
 		"http_proxy": "", "https_proxy": "", "HTTP_PROXY": "", "HTTPS_PROXY": "", "ALL_PROXY": "", "all_proxy": "",
 		"CURL_HOME": root, "WGETRC": filepath.Join(root, "wgetrc"),
 	}
@@ -728,6 +728,7 @@ func TestWindowsInstallerDownloadRules(t *testing.T) {
 		"GRAI_INSTALL_TEST_KEYS is accepted only with a loopback GRAI_BASE_URL.",
 		"checksums.txt is not signed by a GRAI release key (checksums.txt.sig is missing). Nothing was changed.",
 		"the signature of checksums.txt does not verify with any GRAI release key. Nothing was changed.",
+		"& $Exe clients refresh --from-installer 2>&1",
 	} {
 		if !strings.Contains(ps, want) {
 			t.Errorf("install.ps1 lacks %q", want)
@@ -744,6 +745,7 @@ func TestWindowsInstallerDownloadRules(t *testing.T) {
 		`Invoke-GraiDownload "$BaseUrl/$BinArchive" $BinZipPath`,
 		"Assert-Checksum -ChecksumsPath $ChecksumsFile -ArchivePath $BinZipPath",
 		"$packageCli = Test-GraiPackages $ExtractedExe",
+		"$refresh = Invoke-GraiRefresh $TargetExe",
 	}
 	last := -1
 	for _, step := range order {
@@ -752,5 +754,33 @@ func TestWindowsInstallerDownloadRules(t *testing.T) {
 			t.Fatalf("install.ps1: %q is missing or out of order", step)
 		}
 		last = i
+	}
+}
+
+func TestInstallerRefreshesClients(t *testing.T) {
+	m := newMirror(t, releaseFiles(t, nil))
+	for _, tc := range []struct {
+		mode, want, absent string
+	}{
+		{"", "Refreshed GRAI's client setups.", "WARNING"},
+		// A release before clients refresh has nothing to refresh.
+		{"old", "", "refresh"},
+		{"fail", "Could not refresh GRAI's AI client setups. Run grai clients refresh.", "Refreshed"},
+	} {
+		t.Run("mode "+tc.mode, func(t *testing.T) {
+			in := newInstaller(t)
+			call := filepath.Join(in.root, "refresh-call")
+			out, err := in.run(t, map[string]string{"GRAI_BASE_URL": m.URL, "TEST_GRAI_REFRESH": tc.mode, "TEST_REFRESH_CALL": call})
+			if err != nil || !in.installed() {
+				t.Fatalf("install failed: %v\n%s", err, out)
+			}
+			got, err := os.ReadFile(call)
+			if want := "clients\nrefresh\n--from-installer\n" + in.home; err != nil || string(got) != want {
+				t.Fatalf("refresh call %q, want %q (%v)", got, want, err)
+			}
+			if !strings.Contains(out, tc.want) || strings.Contains(strings.ReplaceAll(out, "grai clients refresh", ""), tc.absent) {
+				t.Fatalf("output lacks %q or has %q:\n%s", tc.want, tc.absent, out)
+			}
+		})
 	}
 }
