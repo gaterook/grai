@@ -233,6 +233,7 @@ func openHome(home string, cfg Config) (*Engine, error) {
 
 	var disc *RuntimeDiscovery
 	var javaExe string
+	var resolveJava func(context.Context, string) (string, int, error)
 	var javaMajor int
 	if index := packages.Release(); len(index.Assets) > 0 && cfg.RuntimeDir == "" {
 		disc, err = packagedRuntime(home, index)
@@ -242,7 +243,15 @@ func openHome(home string, cfg Config) (*Engine, error) {
 			return nil, err
 		}
 		if cfg.JavaPath != "" {
+			// The JVM contract tests supply a development JDK explicitly.
 			javaExe, javaMajor, _ = gpp.LocateJava(cfg.JavaPath, home)
+		}
+		if javaExe == "" {
+			// A usable installation at prefetch time can disappear while
+			// the daemon runs. Resolve again for each new JDBC worker.
+			resolveJava = func(ctx context.Context, module string) (string, int, error) {
+				return packages.ResolveJava(ctx, home, module)
+			}
 		}
 	} else {
 		disc = DiscoverRuntime(home, cfg.RuntimeDir)
@@ -269,6 +278,7 @@ func openHome(home string, cfg Config) (*Engine, error) {
 	hm := gpp.NewHostManager(gpp.HostManagerConfig{
 		GraiHome:       home,
 		JavaPath:       javaExe,
+		JavaResolver:   resolveJava,
 		PluginHostJar:  disc.PluginHostJar,
 		CoreVersion:    version.Version,
 		LogLevel:       "warn",
@@ -610,6 +620,15 @@ func (e *Engine) CheckUpdate(ctx context.Context, force bool) (updater.CheckResu
 
 // ── Read Operations ─────────────────────────────────────────────────────────────────────────────
 
+func (e *Engine) javaRuntime() (string, int) {
+	if e.hosts != nil {
+		if path, major := e.hosts.LastJava(); path != "" {
+			return path, major
+		}
+	}
+	return e.javaPath, e.javaMajor
+}
+
 func (e *Engine) Status(ctx context.Context) (StatusReport, error) {
 	conns, err := e.store.ListConnections(ctx)
 	if err != nil {
@@ -661,6 +680,7 @@ func (e *Engine) Status(ctx context.Context) (StatusReport, error) {
 	upd := e.lastUpdate
 	e.mu.RUnlock()
 
+	javaPath, javaMajor := e.javaRuntime()
 	rep := StatusReport{
 		EnvironmentSettings: append([]string(nil), e.environmentSettings...),
 		Integrity:           e.store.IntegrityStatus(),
@@ -675,8 +695,8 @@ func (e *Engine) Status(ctx context.Context) (StatusReport, error) {
 		VaultFallbackReason: e.vault.FallbackReason(),
 		VaultID:             kr.VaultID,
 		VaultGeneration:     kr.Generation,
-		JavaPath:            e.javaPath,
-		JavaMajor:           e.javaMajor,
+		JavaPath:            javaPath,
+		JavaMajor:           javaMajor,
 		PluginHostJar:       e.runtime.PluginHostJar,
 		ModulesDiscovered:   modules,
 		ModuleTypesLoaded:   len(e.runtime.ByType),
@@ -744,10 +764,11 @@ func (e *Engine) Doctor(ctx context.Context) (DoctorReport, error) {
 	}
 
 	// 3. Java 25+ runtime.
-	if e.runtime.managed() && e.javaPath == "" {
-		add("java_runtime", true, "Java 25+ is provisioned automatically for DuckDB, H2 and Microsoft Access", "")
-	} else if e.javaPath != "" && e.javaMajor >= gpp.MinJavaMajor {
-		add("java_runtime", true, fmt.Sprintf("Java %d at %s", e.javaMajor, e.javaPath), "")
+	javaPath, javaMajor := e.javaRuntime()
+	if e.runtime.managed() && javaPath == "" {
+		add("java_runtime", true, "GRAI checks for Java 25+ on each JDBC worker start and provisions a private runtime if needed", "")
+	} else if javaPath != "" && javaMajor >= gpp.MinJavaMajor {
+		add("java_runtime", true, fmt.Sprintf("Java %d at %s", javaMajor, javaPath), "")
 	} else {
 		add("java_runtime", false, "No working Java 25+ runtime found", "Run the current GRAI installer with runtime setup enabled to download Java automatically")
 	}

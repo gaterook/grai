@@ -168,11 +168,22 @@ func TestCleanupRemovesStaleStages(t *testing.T) {
 // fakeJava caches an archive whose java prints the given major version.
 func fakeJava(t *testing.T, home string, major int) Asset {
 	t.Helper()
+	data := javaArchive(t, "pkg", major)
+	a := Asset{ID: "java-25", File: "pkg.tar.gz", SHA256: fmt.Sprintf("%x", sha256.Sum256(data))}
+	writeFile(t, ArchivePath(home, a), string(data))
+	if err := Prefetch(t.Context(), home, "", a); err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func javaArchive(t *testing.T, name string, major int) []byte {
+	t.Helper()
 	java := fmt.Sprintf("#!/bin/sh\necho 'openjdk version \"%d.0.1\"' >&2\n", major)
 	var b bytes.Buffer
 	gz := gzip.NewWriter(&b)
 	tw := tar.NewWriter(gz)
-	if err := tw.WriteHeader(&tar.Header{Name: "pkg/bin/java", Mode: 0o755, Size: int64(len(java))}); err != nil {
+	if err := tw.WriteHeader(&tar.Header{Name: name + "/bin/java", Mode: 0o755, Size: int64(len(java))}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := io.WriteString(tw, java); err != nil {
@@ -183,12 +194,7 @@ func fakeJava(t *testing.T, home string, major int) Asset {
 			t.Fatal(err)
 		}
 	}
-	a := Asset{ID: "java-25", File: "pkg.tar.gz", SHA256: fmt.Sprintf("%x", sha256.Sum256(b.Bytes()))}
-	writeFile(t, ArchivePath(home, a), b.String())
-	if err := Prefetch(t.Context(), home, "", a); err != nil {
-		t.Fatal(err)
-	}
-	return a
+	return b.Bytes()
 }
 
 func TestJavaReplacementRemovesManagedBackup(t *testing.T) {

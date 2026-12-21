@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strings"
 
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/platform"
@@ -63,24 +62,45 @@ func EnsureJava(ctx context.Context, home, javaBase string) error {
 	return provisionJava(ctx, home, javaBase, "", "", true)
 }
 
+// ResolveJava looks for a compatible JVM at launch time. A previously
+// discovered system JVM may have been removed since the last launch.
+func ResolveJava(ctx context.Context, home, module string) (string, int, error) {
+	return resolveJava(ctx, home, LoadSources(home, Release().Version).JavaBase, true, func() (string, int, error) {
+		return gpp.LocateJavaFor(module, "", home)
+	})
+}
+
 func provisionJava(ctx context.Context, home, javaBase, module, explicitJava string, activate bool) error {
+	_, _, err := resolveJava(ctx, home, javaBase, activate, func() (string, int, error) {
+		return gpp.LocateJavaFor(module, explicitJava, home)
+	})
+	return err
+}
+
+func resolveJava(ctx context.Context, home, javaBase string, activate bool, locate func() (string, int, error)) (string, int, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return "", 0, err
 	}
-	if _, _, err := gpp.LocateJavaFor(module, explicitJava, home); err == nil {
-		return nil
+	if path, major, err := locate(); err == nil {
+		return path, major, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
 	}
 	a, err := javaAsset(ctx)
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 	if javaBase == "" {
 		javaBase = "https://cdn.azul.com/zulu/bin"
 	}
 	if !activate {
-		return Prefetch(ctx, home, javaBase, a)
+		return "", 0, Prefetch(ctx, home, javaBase, a)
 	}
-	return activateJava(ctx, home, javaBase, a)
+	if err := activateJava(ctx, home, javaBase, a); err != nil {
+		return "", 0, err
+	}
+	return locate()
 }
 
 // Keep the Windows x64 runtime separate from a working Arm installation.
@@ -113,23 +133,11 @@ func activateJava(ctx context.Context, home, javaBase string, a Asset) error {
 	})
 }
 
-// The locator also checks system installations. Only accept a usable
-// launcher in this directory, even if a system Java just became available.
+// Verify only the staged or installed JVM. An unrelated runtime appearing
+// during installation must not make a broken archive pass validation.
 func privateJavaReady(dir string, a Asset) bool {
-	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() {
-		return false
-	}
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return false
-	}
-	module := ""
-	if a.File == javaPrefix+"win_x64.zip" {
-		module = "duckdb"
-	}
-	bin, _, err := gpp.LocateJavaFor(module, abs, "")
-	return err == nil && strings.HasPrefix(bin, abs+string(os.PathSeparator))
+	_, _, err := gpp.LocatePrivateJava(dir, a.File == javaPrefix+"win_x64.zip")
+	return err == nil
 }
 
 func installJava(ctx context.Context, home string, a Asset) error {
