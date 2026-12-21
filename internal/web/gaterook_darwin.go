@@ -11,7 +11,7 @@ package web
 #include <sys/un.h>
 #include <unistd.h>
 
-#define GATEROOK_RELEASE " and anchor apple generic and certificate leaf[subject.OU] = \"3TQQT549QW\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and not entitlement[\"com.apple.security.get-task-allow\"] exists"
+#define GATEROOK_RELEASE " and anchor apple generic and certificate leaf[subject.OU] = \"3TQQT549QW\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and !(entitlement[\"com.apple.security.get-task-allow\"] exists)"
 
 static int valid_guest(CFStringRef key, CFTypeRef value, CFStringRef requirement, int adhoc) {
 	if (!value) return 0;
@@ -92,6 +92,8 @@ import (
 
 // GateRookConsoleVersion advertises the authenticated desktop transport.
 const GateRookConsoleVersion = 1
+
+const gateRookReleaseRequirement = C.GATEROOK_RELEASE
 
 var devRuntime = regexp.MustCompile(`^\.dev/runtime/[0-9a-f]{24}/GateRook\.app/Contents/MacOS/Electron$`)
 

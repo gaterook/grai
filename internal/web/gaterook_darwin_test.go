@@ -13,6 +13,17 @@ import (
 	"time"
 )
 
+// A malformed release requirement would reject every signed desktop even
+// when the ad hoc development test below succeeds.
+func TestGateRookReleaseRequirement(t *testing.T) {
+	for _, id := range []string{"com.gaterook.workspace.core", "ai.msrv.gaterook.desktop"} {
+		rule := `=identifier "` + id + `"` + gateRookReleaseRequirement
+		if out, err := exec.CommandContext(t.Context(), "/usr/bin/csreq", "-r", rule, "-t").CombinedOutput(); err != nil {
+			t.Fatalf("invalid requirement for %s: %v, %s", id, err, out)
+		}
+	}
+}
+
 // Exercise the real audit token and code checks with an ad hoc app. No user
 // profile, signing certificate or interactive prompt is used.
 func TestGateRookDevelopmentPeer(t *testing.T) {
