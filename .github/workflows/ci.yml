@@ -70,6 +70,14 @@ jobs:
         run: |
           go test -count=1 -run '^Test(WorkerMemoryCap|Watchdog)' ./internal/worker
           go test -count=1 -run '^Test(Disposable|SharedHostAtMemoryCap|PumpStderr|HostKeepsAnswering|JVMHostHeap)' ./internal/gpp
+      - name: Check the platform layer and local path rules on macOS and Windows
+        if: matrix.os == 'darwin' || (matrix.os == 'windows' && matrix.arch == 'amd64')
+        shell: bash
+        # The full suite runs on Linux only. These packages also have tests
+        # for macOS and Windows alone (the daemon pipe's owner, junctions,
+        # network drives, the openers, the loopback peer lookup), and a
+        # release needs them to pass.
+        run: go test -count=1 ./internal/platform/... ./internal/localpath/... ./internal/netsafe/... ./internal/secretimport/...
       - name: Fetch disposable database fixtures
         if: matrix.os == 'linux' && matrix.arch == 'amd64'
         run: |
@@ -89,6 +97,7 @@ jobs:
           GRAI_TEST_DOWNLOAD_JAVA: "1"
         run: |
           go vet ./...
+          GOOS=windows go vet ./internal/platform/... ./internal/localpath/... ./internal/secretimport/...
           go test -count=1 ./...
       - name: Run the core packages under the race detector
         if: matrix.os == 'linux' && matrix.arch == 'amd64'
