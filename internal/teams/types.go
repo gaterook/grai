@@ -1,4 +1,4 @@
-// Package teams implements GRAI's opt-in online company sharing.
+// Package teams implements GRAI's opt-in group connection sharing.
 package teams
 
 import (
@@ -10,6 +10,7 @@ type Member struct {
 	Email   string `json:"email"`
 	Role    string `json:"role"`
 	Pending bool   `json:"pending,omitempty"`
+	Device  string `json:"device,omitempty"`
 }
 
 type Company struct {
@@ -53,6 +54,8 @@ type Share struct {
 	State     string    `json:"state"`
 	ExpiresAt time.Time `json:"expiresAt"`
 	Online    bool      `json:"online"`
+	Review    string    `json:"review,omitempty"` // Local fingerprint of the offer shown to its recipient.
+	Route     string    `json:"route,omitempty"`  // Locally observed route of the last call, never a directory claim.
 }
 
 type Status struct {
@@ -78,6 +81,9 @@ type Action struct {
 	Endpoint  string    `json:"endpoint,omitempty"`
 	Tools     []Tool    `json:"tools,omitempty"`
 	ExpiresAt time.Time `json:"expiresAt"`
+	// Local review options are consumed by the daemon before contacting the hub.
+	Review        string `json:"review,omitempty"`
+	LocalApproval bool   `json:"localApproval,omitempty"`
 }
 
 type ReceivedTool struct {
@@ -111,7 +117,8 @@ func (t Tool) ValidCeiling(env string) bool {
 }
 
 type Envelope struct {
-	ID    string `json:"id"`
-	Share string `json:"share"`
-	Data  []byte `json:"data"`
+	ID     string `json:"id"`
+	Share  string `json:"share"`
+	Data   []byte `json:"data"`
+	Signal bool   `json:"signal,omitempty"`
 }

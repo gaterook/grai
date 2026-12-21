@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="{{CSP}}">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>GRAI · Endpoint sharing</title>
+  <title>GRAI · Connection sharing</title>
   <style>{{KIT_CSS}}</style>
 </head>
 <body>
@@ -15,31 +15,44 @@
           <li><a id="sharing-back">Settings</a></li>
           <li>
             <svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"></path></svg>
-            <span aria-current="page">Endpoint sharing</span>
+            <span aria-current="page">Connection sharing</span>
           </li>
         </ol>
       </nav>
       <div class="gw-page-header__row">
         <div class="gw-page-header__heading">
-          <h1 class="gw-page-header__title">Endpoint sharing</h1>
-          <p class="gw-page-header__description">Let company members use selected tools while your GRAI is online. Credentials stay on your device.</p>
+          <h1 class="gw-page-header__title">Connection sharing</h1>
         </div>
       </div>
     </header>
     <p class="gw-alert gw-alert--danger" role="alert" id="sharing-error" tabindex="-1" hidden></p>
     <p class="gw-alert gw-alert--info gw-alert--compact" role="status" id="sharing-progress">Loading sharing settings…</p>
-    <fieldset class="gw-stack gw-stack--lg" id="sharing-controls">
+    <fieldset class="gw-stack" id="sharing-controls">
       <div class="gw-stack" id="sharing-account"></div>
-      <nav class="gw-tabs__list" aria-label="Endpoint sharing" id="sharing-sections" hidden></nav>
+      <div class="gw-stack" id="sharing-groups" hidden></div>
       <div class="gw-stack" id="sharing-content"></div>
     </fieldset>
   </main>
-  <dialog class="gw-dialog gw-dialog--lg" id="sharing-dialog" aria-labelledby="sharing-question">
-    <header class="gw-dialog__header">
-      <h2 class="gw-dialog__title" id="sharing-question"></h2>
-    </header>
-    <div class="gw-dialog__body gw-stack" id="sharing-description"></div>
+  <!-- Local Lucide icons from the design kit. See assets/lucide-LICENSE. -->
+  <div hidden>
+    <svg class="gw-icon" id="sharing-icon-users" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><path d="M16 3.128a4 4 0 0 1 0 7.744"></path><path d="M22 21v-2a4 4 0 0 0-3-3.87"></path><circle cx="9" cy="7" r="4"></circle></svg>
+    <svg class="gw-icon" id="sharing-icon-user-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><line x1="19" x2="19" y1="8" y2="14"></line><line x1="22" x2="16" y1="11" y2="11"></line></svg>
+    <svg class="gw-icon" id="sharing-icon-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="M12 5v14"></path></svg>
+    <svg class="gw-icon" id="sharing-icon-user-round" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="5"></circle><path d="M20 21a8 8 0 0 0-16 0"></path></svg>
+    <svg class="gw-icon" id="sharing-icon-mail" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 7-8.991 5.727a2 2 0 0 1-2.009 0L2 7"></path><rect x="2" y="4" width="20" height="16" rx="2"></rect></svg>
+    <svg class="gw-icon" id="sharing-icon-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"></path></svg>
+    <svg class="gw-icon" id="sharing-icon-shield-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"></path><path d="m9 12 2 2 4-4"></path></svg>
+    <svg class="gw-icon" id="sharing-icon-share-2" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="3"></circle><circle cx="6" cy="12" r="3"></circle><circle cx="18" cy="19" r="3"></circle><line x1="8.59" x2="15.42" y1="13.51" y2="17.49"></line><line x1="15.41" x2="8.59" y1="6.51" y2="10.49"></line></svg>
+    <svg class="gw-icon" id="sharing-icon-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></svg>
+  </div>
+  <dialog class="gw-dialog gw-dialog--md" id="sharing-dialog" aria-labelledby="sharing-question">
+    <header class="gw-dialog__header" id="sharing-head"><h2 id="sharing-question" class="gw-dialog__title"></h2></header>
+    <div class="gw-dialog__body gw-stack">
+      <div class="gw-stack" id="sharing-description"></div>
+      <p class="gw-field__error" id="sharing-validation" role="alert" tabindex="-1" hidden></p>
+    </div>
     <footer class="gw-dialog__footer">
+      <button type="button" id="sharing-extra" class="gw-btn" hidden></button>
       <button type="button" id="sharing-cancel" class="gw-btn" autofocus>Cancel</button>
       <button type="button" id="sharing-confirm" class="gw-btn gw-btn--primary">Confirm</button>
     </footer>

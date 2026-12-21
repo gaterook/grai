@@ -322,7 +322,7 @@ func TestSharingPageIsLoopbackOnly(t *testing.T) {
 		t.Fatal("sharing page missing the settings navigation or loopback CSP")
 	}
 	script := extractBetween(t, html, `<script type="module">`, "</script>")
-	if strings.Contains(script, "from './") || !strings.Contains(script, "function renderNewShare(") || !strings.Contains(script, "function renderCompanies(") {
+	if strings.Contains(script, "from './") || !strings.Contains(script, "function renderNewShare(") || !strings.Contains(script, "function renderGroups(") {
 		t.Fatal("sharing modules must be bundled into the page")
 	}
 }

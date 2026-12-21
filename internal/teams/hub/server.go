@@ -8,28 +8,39 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
 
 type Server struct {
-	db    *sql.DB
-	relay relay
-	send  func(context.Context, string, string) error
-	now   func() time.Time
-	auth  authState
+	db         *sql.DB
+	relay      relay
+	send       func(context.Context, string, string) error
+	now        func() time.Time
+	auth       authState
+	turnSecret []byte
 }
 
 // New uses a caller-owned SQLite database. The sender delivers a one-time
 // code to the given email address. No codes are written to the database.
 func New(db *sql.DB, send func(context.Context, string, string) error) (*Server, error) {
+	return NewWithTURN(db, send, "")
+}
+
+// NewWithTURN enables the GateRook relay when the operator provides its
+// coturn shared secret. With no secret, devices can still use direct ICE.
+func NewWithTURN(db *sql.DB, send func(context.Context, string, string) error, secret string) (*Server, error) {
 	if db == nil || send == nil {
 		return nil, errors.New("company sharing requires a database and an email sender")
 	}
+	if secret != "" && (len(secret) < 32 || strings.ContainsAny(secret, " \t\r\n")) {
+		return nil, errors.New("the TURN secret must be at least 32 bytes without whitespace")
+	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	s := &Server{db: db, send: send, now: time.Now}
+	s := &Server{db: db, send: send, now: time.Now, turnSecret: []byte(secret)}
 	if err := s.initAuth(); err != nil {
 		return nil, err
 	}
@@ -86,6 +97,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/v1/logout" {
 		s.logout(w, r, device)
+		return
+	}
+	if r.URL.Path == "/v1/ice" && r.Method == http.MethodPost {
+		s.serveICE(w, r, device)
 		return
 	}
 	s.serveSharing(w, r, email, device)

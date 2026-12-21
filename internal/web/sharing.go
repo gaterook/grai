@@ -11,8 +11,7 @@ import (
 	"github.com/gaterook/grai/ui"
 )
 
-// Keep company sharing on the same authenticated local page as other settings.
-// There is no arbitrary forwarding route to the company server.
+// Keep group management on the same authenticated local page as other settings.
 func (s *Server) registerSharing(mux *http.ServeMux) {
 	mux.HandleFunc("GET /sharing", func(w http.ResponseWriter, r *http.Request) {
 		if s.authenticatePage(w, r) {
@@ -23,7 +22,7 @@ func (s *Server) registerSharing(mux *http.ServeMux) {
 		status, err := s.engine.SharingStatus(r.Context())
 		if err != nil {
 			if s.engine.SharingActive() {
-				writeJSONError(w, http.StatusServiceUnavailable, "Could not reach your company server. Check its address and connection.")
+				writeJSONError(w, http.StatusServiceUnavailable, teams.ErrNetwork.Error())
 				return
 			}
 			sharingError(w, err, "Could not load sharing settings. Refresh to try again.")
@@ -33,12 +32,13 @@ func (s *Server) registerSharing(mux *http.ServeMux) {
 			writeJSON(w, http.StatusOK, struct{}{})
 			return
 		}
+		status.Server = ""
 		writeJSON(w, http.StatusOK, status)
 	}))
 	mux.HandleFunc("GET /api/sharing/endpoints", s.apiGuard(func(w http.ResponseWriter, r *http.Request) {
 		items, err := s.engine.SharingEndpoints(r.Context())
 		if err != nil {
-			sharingError(w, err, "Could not load the available endpoints.")
+			sharingError(w, err, "Could not load your connections.")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": items})
@@ -52,12 +52,11 @@ func (s *Server) registerSharing(mux *http.ServeMux) {
 		writeJSON(w, http.StatusOK, map[string]any{"items": items})
 	}))
 	mux.HandleFunc("POST /api/sharing/code", s.apiGuard(sharingMutation(
-		"Could not send a sign-in code. Check the server address and email.",
+		"Could not send a sign-in code. Check your email address and try again in a minute.",
 		func(ctx context.Context, in struct {
-			Server string `json:"server"`
-			Email  string `json:"email"`
+			Email string `json:"email"`
 		}) error {
-			return s.engine.SharingCode(ctx, teams.SignIn{Server: in.Server, Email: in.Email})
+			return s.engine.SharingCode(ctx, teams.SignIn{Email: in.Email})
 		})))
 	mux.HandleFunc("POST /api/sharing/login", s.apiGuard(sharingMutation(
 		"Could not sign in. Check your email address and code or request a new code.", s.engine.SharingLogin)))

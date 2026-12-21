@@ -1627,7 +1627,7 @@ td.grai-log-value {
   border-radius: var(--gw-radius-sm);
 }
 
-/* Endpoint sharing is a standalone browser page. */
+/* Connection sharing is a standalone browser page. */
 #sharing-controls {
   min-inline-size: 0;
   margin: 0;
@@ -1644,16 +1644,57 @@ td.grai-log-value {
   scroll-margin-block-start: var(--gw-space-16);
 }
 
-#sharing-sections [aria-current] {
-  color: var(--gw-color-text-primary);
-  font-weight: var(--gw-font-weight-semibold);
+.grai-sharing-account {
+  display: flex;
+  align-items: center;
+  gap: var(--gw-space-3);
+  min-inline-size: 0;
+}
+.grai-sharing-account > :is(.gw-avatar, .gw-icon-tile) {
+  flex: none;
+}
+.grai-sharing-account .grai-row {
+  min-inline-size: 0;
+}
+#sharing-page .gw-card__actions {
+  max-inline-size: 100%;
+}
+#sharing-dialog .gw-dialog__body > .gw-stack > .gw-stack {
+  gap: var(--gw-space-3);
+}
+#sharing-dialog .gw-icon-tile .gw-icon {
+  inline-size: var(--gw-size-icon-md);
+  block-size: var(--gw-size-icon-md);
+}
+.grai-sharing-form {
+  align-items: flex-end;
+  gap: var(--gw-space-3);
 }
 
-#sharing-sections [aria-current]::after {
-  border-bottom: var(--gw-border-width-strong) solid var(--gw-color-brand-fg);
+.grai-sharing-form > .gw-field {
+  flex: 1 1 16rem;
 }
 
-#sharing-page .grai-row > .gw-select {
+.grai-sharing-form > .gw-btn {
+  height: var(--gw-size-control-md);
+}
+
+.grai-sharing-list > * + * {
+  margin-block-start: var(--gw-space-3);
+  padding-block-start: var(--gw-space-3);
+  border-block-start: var(--gw-border-width-default) solid var(--gw-color-border-subtle);
+}
+
+:is(#sharing-controls, #sharing-dialog) .grai-row > * {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+:is(#sharing-controls, #sharing-dialog) .gw-checkbox__label {
+  overflow-wrap: anywhere;
+}
+
+:is(#sharing-page, #sharing-dialog) .grai-row > .gw-select {
   width: auto;
   max-inline-size: 100%;
 }
@@ -1678,15 +1719,8 @@ td.grai-log-value {
 }
 
 @media (max-width: 565px) {
-  #sharing-sections {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  #sharing-sections .gw-tabs__tab {
-    justify-content: center;
-    padding-inline: var(--gw-space-1);
-    white-space: normal;
+  .grai-sharing-form > .gw-btn {
+    flex: 1 0 auto;
   }
 
   .grai-sharing-tools > .grai-row {

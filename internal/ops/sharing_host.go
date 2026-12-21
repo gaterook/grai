@@ -14,8 +14,9 @@ import (
 
 const hostApprovalRule = "sharing.host."
 
-// No listeners are exposed to the network. A signed-in daemon keeps an
-// outbound wait open and caps concurrent calls, including waits for a person.
+// A signed-in daemon keeps an outbound signaling wait open. Only a pinned
+// device can start a temporary data channel. The same limit covers setup,
+// execution and waits for a person.
 func (e *Engine) listenSharing(account *teams.Account) {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &e.sharing
@@ -62,7 +63,11 @@ func (e *Engine) listenSharing(account *teams.Account) {
 			if !ok || pin.Peer == "" || pin.Paused || len(pin.Bindings) == 0 {
 				continue
 			}
-			msg, err := account.Open(pin.Peer, "call", envelope)
+			direction := "call"
+			if envelope.Signal {
+				direction = "offer"
+			}
+			msg, err := account.Open(pin.Peer, direction, envelope)
 			if err != nil {
 				continue
 			}
@@ -85,6 +90,10 @@ func (e *Engine) listenSharing(account *teams.Account) {
 				defer func() { <-slots }()
 				run, stop := context.WithTimeout(ctx, 115*time.Second)
 				defer stop()
+				if envelope.Signal {
+					account.ServePeer(run, pin.Peer, msg, e.serveSharedCall)
+					return
+				}
 				result := e.serveSharedCall(run, msg)
 				_ = account.Reply(ctx, pin.Peer, msg, result)
 			})
@@ -106,7 +115,8 @@ func (e *Engine) hostPermission(ctx context.Context, id, callID, connection, too
 		return nil, teams.ErrUnavailable
 	}
 	x, err := session.Account.CheckCall(ctx, callID, id)
-	if err != nil || !session.permits(x, true) || session != e.sharing.current.Load() {
+	live, found := e.sharing.hostCalls.Load([2]string{id, callID})
+	if err != nil || !found || live.(context.Context).Err() != nil || !session.permits(x, true) || session != e.sharing.current.Load() {
 		return nil, teams.ErrUnavailable
 	}
 	for _, t := range x.Tools {
@@ -156,6 +166,11 @@ func sharedFailure(text string) json.RawMessage {
 
 func (e *Engine) serveSharedCall(ctx context.Context, msg teams.Message) json.RawMessage {
 	denied := sharedFailure("The host declined this call or access has changed.")
+	key := [2]string{msg.Share, msg.ID}
+	if _, exists := e.sharing.hostCalls.LoadOrStore(key, ctx); exists {
+		return denied
+	}
+	defer e.sharing.hostCalls.Delete(key)
 	var call sharedCall
 	if json.Unmarshal(msg.Payload, &call) != nil {
 		return denied
