@@ -9,8 +9,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"syscall"
 
-	"github.com/gaterook/grai/internal/platform"
 	"golang.org/x/sys/windows"
 )
 
@@ -80,7 +80,9 @@ for ($i = 0; $i -lt 50; $i++) {
 	cmd.Env = append(os.Environ(), "GRAI_UNINSTALL_PID="+strconv.Itoa(os.Getpid()), "GRAI_UNINSTALL_PATH="+staged)
 	cmd.Dir = systemDir
 	cmd.Stderr = os.Stderr
-	platform.ConfigureDetached(cmd)
+	// DETACHED_PROCESS can make Windows PowerShell exit successfully
+	// without running the cleanup command. Hide the console window only.
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_NO_WINDOW}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
