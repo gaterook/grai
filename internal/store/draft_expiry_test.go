@@ -58,7 +58,9 @@ func TestExpiredDraftRefusedOnRead(t *testing.T) {
 	clk.add(time.Millisecond) // exactly expires_at: expired
 	_, err := st.GetConnectionDraft(ctx, d.ID)
 	requireExpired(t, err, d.ID, d.ExpiresAt)
-	if !strings.Contains(err.Error(), "expired at 2026-12-20T11:00:00Z") {
+	// The person sees local time. The MCP response formats the same instant in UTC.
+	local := time.Date(2026, 12, 20, 11, 0, 0, 0, time.UTC).Local().Format("2006-01-02 15:04:05 MST")
+	if !strings.Contains(err.Error(), "expired at "+local) || !strings.Contains(err.Error(), "Start again from Add connection") {
 		t.Fatalf("error text: %v", err)
 	}
 	pt, _, err := st.GetDraftSecret(ctx, d.ID, "/credentials/password")
