@@ -75,6 +75,9 @@ func (d *Daemon) openPage(ctx context.Context, screen string, noBrowser bool) (O
 	case "approvals", "approval":
 		screen = web.ScreenApprovals
 		res.URL, err = d.webSrv.ApprovalsURL()
+	case web.ScreenSharing:
+		screen = web.ScreenSharing
+		res.URL, err = d.webSrv.SharingURL()
 	default:
 		screen = web.ScreenConsole
 		res.URL, err = d.webSrv.ConsoleURL()

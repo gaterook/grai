@@ -149,7 +149,7 @@ Core commands:
   activity      Inspect audit activity & verify cryptographic hash chain
   clients       Manage & connect MCP clients (list|refresh|connect <codex|claude-desktop|claude-code|cursor>|revoke)
   ui            Open the local settings overview in your browser
-  open          Open the authenticated local Web UI (console|connect|approvals)
+  open          Open the authenticated local Web UI (console|connect|approvals|sharing)
   update        Check for or apply verified GRAI binary updates
   uninstall     Remove GRAI, keeping local data unless --purge is specified
   version       Print version and build metadata

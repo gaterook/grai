@@ -229,6 +229,58 @@ func TestOpenInGRAISettings(t *testing.T) {
 	}
 }
 
+func TestEndpointSharingOnlyOpensSettings(t *testing.T) {
+	s := discoverySession(t)
+	srv, err := web.New(s.engine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close(context.Background()) })
+	s.web = srv
+	open := func(args map[string]any) map[string]any {
+		t.Helper()
+		response := discoveryRPC(t, s, "open_in_grai", args)
+		raw, _ := json.Marshal(response)
+		for _, private := range []string{"http", "/t/", "private-input"} {
+			if bytes.Contains(raw, []byte(private)) {
+				t.Fatalf("private data in open_in_grai response")
+			}
+		}
+		return response
+	}
+	srv.SetBrowserOpener(func(u string) error { return fmt.Errorf("cannot open %s", u) })
+	if failed := open(map[string]any{"screen": "sharing"}); failed["isError"] != true || !strings.Contains(toolText(failed), "grai open sharing") {
+		t.Fatalf("expected a private fallback, got %+v", failed)
+	}
+	var links []string
+	srv.SetBrowserOpener(func(u string) error { links = append(links, u); return nil })
+	for _, key := range []string{"id", "type", "action", "company", "recipient", "permissions"} {
+		if res := open(map[string]any{"screen": "Sharing", key: "private-input"}); res["isError"] != true || len(links) != 0 {
+			t.Fatalf("accepted sharing argument %q", key)
+		}
+	}
+	for call, cards := range []bool{false, true} {
+		s.supportsUI = cards
+		listed := discoveryListing(t, s)
+		schema, _ := json.Marshal(listed["open_in_grai"]["inputSchema"])
+		if !bytes.Contains(schema, []byte("sharing")) || !strings.Contains(serverInstructions, `open_in_grai(screen: "sharing")`) {
+			t.Fatal("missing guidance for opening endpoint sharing")
+		}
+		for name := range listed {
+			if strings.Contains(name, "share") || strings.Contains(name, "sharing") {
+				t.Fatalf("unexpected sharing action %q in tools/list", name)
+			}
+		}
+		sc, _ := open(map[string]any{"screen": "sharing"})["structuredContent"].(map[string]any)
+		if sc["screen"] != "sharing" || sc["opened"] != true || sc["alreadyOpen"] != (call > 0) {
+			t.Fatalf("unexpected result from opening endpoint sharing: %+v", sc)
+		}
+	}
+	if len(links) != 1 || signInTarget(t, s, links[0]) != "/sharing" {
+		t.Fatal("the browser must receive a single link to the settings page without parameters")
+	}
+}
+
 func TestOpenInGRAIWithoutAWebServerPointsToTheCLI(t *testing.T) {
 	s := discoverySession(t)
 	res := discoveryRPC(t, s, "open_in_grai", map[string]any{"screen": "approvals"})

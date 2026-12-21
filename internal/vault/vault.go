@@ -420,6 +420,7 @@ type SecretOwner struct {
 const (
 	SecretOwnerConnection = "connection"
 	SecretOwnerDraft      = "draft"
+	SecretOwnerSharing    = "sharing"
 )
 
 // ConnectionSecret names a secret of a saved connection.
@@ -436,7 +437,7 @@ func DraftSecret(draftID string) SecretOwner {
 // only in the slot it was written for: copied to another connection, draft or field,
 // it fails to decrypt.
 func secretAAD(o SecretOwner, field string, version int) ([]byte, error) {
-	if (o.Kind != SecretOwnerConnection && o.Kind != SecretOwnerDraft) || o.ID == "" || field == "" || version < 1 {
+	if (o.Kind != SecretOwnerConnection && o.Kind != SecretOwnerDraft && o.Kind != SecretOwnerSharing) || o.ID == "" || field == "" || version < 1 {
 		return nil, errors.New("vault: a secret needs an owner kind, an owner id, a field and a version >= 1")
 	}
 	return canonical.Marshal(map[string]any{

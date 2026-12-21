@@ -26,6 +26,7 @@ import (
 	"github.com/gaterook/grai/internal/mask"
 	"github.com/gaterook/grai/internal/policy"
 	"github.com/gaterook/grai/internal/store"
+	"github.com/gaterook/grai/internal/teams"
 )
 
 // taintWithFingerprints mirrors every secret into BOTH per-call mask.Taint AND (for committed
@@ -750,6 +751,10 @@ func (e *Engine) FetchLiveConnectorTools(ctx context.Context, endpointSlug, conn
 // ── Unified Tool Call Execution & Policy Pipeline ───────────────────────────────────────────────
 
 func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallResponse, error) {
+	return e.callTool(ctx, req, nil)
+}
+
+func (e *Engine) callTool(ctx context.Context, req ToolCallRequest, host *sharedHost) (ToolCallResponse, error) {
 	epSlug := strings.TrimSpace(req.EndpointSlug)
 	if epSlug == "" {
 		epSlug = store.DefaultEndpointSlug
@@ -880,6 +885,16 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 		return ToolCallResponse{Status: "error", Reason: err.Error()}, nil
 	}
 
+	if host != nil {
+		if binding(conn, tp) != host.binding || conn.Name != req.Connection || toolName != req.ToolName {
+			return ToolCallResponse{}, ErrAccessDenied
+		}
+		// Temporary bypass is local to the person's own endpoint.
+		pv.TempBypassUntil = nil
+		if teams.Rank(string(pv.Mode)) > teams.Rank(string(host.ceiling)) {
+			pv.Mode = host.ceiling
+		}
+	}
 	callID, _ := randomPrefixedID("call_")
 	var preview gpp.ActionPreview
 	var preparedState json.RawMessage
@@ -900,6 +915,10 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 			return nil
 		}
 	}
+	if host != nil && recheck == nil {
+		recheck = func() error { return e.recheckPackageAccess(ctx, grant, ep, conn, tp) }
+	}
+	recheck = e.recheckShare(ctx, host, conn, tp, recheck)
 	if dec.Outcome != policy.OutcomeDeny && dec.Outcome != policy.OutcomeUnknownTool {
 		cls, preview, preparedState, err = e.classifyAndDescribe(ctx, conn, connCfg, pv, mod, grant.ID, callID, toolName, argsRaw, false, recheck)
 		if err == nil {
@@ -1194,8 +1213,14 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 				return ToolCallResponse{Status: "denied", RuleID: "core.prepare-error", Reason: "Unable to bind connector action."}, nil
 			}
 		}
+		var timeout time.Duration
+		if host != nil {
+			dec.RuleID = host.rule()
+			timeout = 100 * time.Second
+		}
 		return e.askApproval(ctx, approval.NewRequest{
 			Kind:          store.ApprovalKindToolCall,
+			Timeout:       timeout,
 			EndpointID:    ep.ID,
 			EndpointSlug:  ep.Slug,
 			ClientID:      grant.ID,
@@ -1526,7 +1551,7 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 	_ = json.Unmarshal(ap.ActionPreviewJSON, &preview)
 
 	var recheck func() error
-	if e.runtime.managed() && mod != nil {
+	if e.runtime.managed() && mod != nil || strings.HasPrefix(ap.RuleID, hostApprovalRule) {
 		recheck = func() error {
 			current, err := e.approvals.VerifyBeforeExecute(ctx, ap.ID, options)
 			if err != nil {
@@ -1538,6 +1563,13 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 			return nil
 		}
 	}
+	host, err := e.approvedHost(ctx, ap)
+	if err != nil {
+		failed := e.failApproval(ctx, ap, "The shared endpoint is no longer available.")
+		e.notifyApproval(ap.ID, ap.Handle)
+		return failed, nil
+	}
+	recheck = e.recheckShare(ctx, host, conn, *verified.ToolPair, recheck)
 	started := time.Now()
 	res, _, execErr := e.executeConnectorTool(ctx, conn, connCfg, mod, ap.ClientID, ap.ID, ap.ToolName, args, true, ap.ID, ap.PreparedStateJSON, *verified.Decision, recheck)
 	res, execErr = e.withholdPrepared(res, execErr, preparedValues(preview))
@@ -1656,6 +1688,9 @@ func (e *Engine) executeApprovedChangeRequest(ctx context.Context, ap store.Appr
 
 	case "mode_weakening", "policy_change", "bypass":
 		resultObj, applyErr = e.applyPolicyChange(ctx, ap, cr, actor)
+
+	case sharedToolChange:
+		resultObj, applyErr = e.forwardApproved(ctx, ap, cr)
 
 	default:
 		applyErr = fmt.Errorf("unsupported changeType %q", changeType)
@@ -2370,6 +2405,11 @@ func (e *Engine) executeConnectorTool(
 		cl, err := e.extmcp.GetOrConnect(ctx, conn.ID, fmt.Sprintf("v%d", conn.ConfigVersion), cfg, e.extMCPSecretResolver(conn))
 		if err != nil {
 			return gpp.ToolResult{}, 0, err
+		}
+		if recheck != nil {
+			if err := recheck(); err != nil {
+				return gpp.ToolResult{}, 0, err
+			}
 		}
 		rawRes, err = cl.CallTool(ctx, toolName, argsRaw)
 		if err != nil {

@@ -179,6 +179,11 @@ func (c *connectorCatalog) reach() string {
 
 func (s *Session) handleToolsList(ctx context.Context) map[string]any {
 	tools := slices.Clone(gatewayTools)
+	if !s.engine.SharingActive() {
+		tools = slices.DeleteFunc(tools, func(def mcpToolDef) bool {
+			return def.Name == "list_shared_tools" || def.Name == "call_shared_tool"
+		})
+	}
 	if !s.supportsUI {
 		tools = slices.DeleteFunc(tools, func(def mcpToolDef) bool { return appOnlyTools[def.Name] })
 	}

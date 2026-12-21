@@ -309,3 +309,20 @@ func TestBrowserSettingsNavigationAndAssets(t *testing.T) {
 		})
 	}
 }
+
+func TestSharingPageIsLoopbackOnly(t *testing.T) {
+	if _, _, _, err := RenderMcpApp("sharing"); err == nil {
+		t.Fatal("sharing must not be available as a widget")
+	}
+	html, err := RenderLoopbackPage("sharing", LoopbackPage{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(html, `href="/console#setup" aria-current="page"`) || !strings.Contains(html, "connect-src 'self'") {
+		t.Fatal("sharing page missing the settings navigation or loopback CSP")
+	}
+	script := extractBetween(t, html, `<script type="module">`, "</script>")
+	if strings.Contains(script, "from './") || !strings.Contains(script, "function renderNewShare(") || !strings.Contains(script, "function renderCompanies(") {
+		t.Fatal("sharing modules must be bundled into the page")
+	}
+}

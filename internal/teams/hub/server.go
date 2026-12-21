@@ -1,0 +1,113 @@
+// Package hub serves the online company directory and relay.
+package hub
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+type Server struct {
+	db    *sql.DB
+	relay relay
+	send  func(context.Context, string, string) error
+	now   func() time.Time
+	auth  authState
+}
+
+// New uses a caller-owned SQLite database. The sender delivers a one-time
+// code to the given email address. No codes are written to the database.
+func New(db *sql.DB, send func(context.Context, string, string) error) (*Server, error) {
+	if db == nil || send == nil {
+		return nil, errors.New("company sharing requires a database and an email sender")
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	s := &Server{db: db, send: send, now: time.Now}
+	if err := s.initAuth(); err != nil {
+		return nil, err
+	}
+	if err := s.initSharing(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// The local GRAI daemon is the client. A page must not be able to
+	// trigger email delivery with a cross-origin form or a simple fetch.
+	if len(r.Header.Values("Origin")) != 0 {
+		fail(w, http.StatusForbidden, "Use the company sharing page in GRAI.")
+		return
+	}
+	switch r.URL.Path {
+	case "/healthz":
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			fail(w, http.StatusMethodNotAllowed, "Use GET.")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		var ok bool
+		if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM hub_sessions)").Scan(&ok); err != nil {
+			fail(w, http.StatusServiceUnavailable, "Account service unavailable.")
+			return
+		}
+		reply(w, map[string]string{"service": "grai-teams", "status": "ok"})
+		return
+	case "/v1/code", "/v1/login", "/v1/logout":
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			fail(w, http.StatusMethodNotAllowed, "Use POST.")
+			return
+		}
+		if r.URL.Path != "/v1/logout" {
+			s.signIn(w, r)
+			return
+		}
+	}
+	email, device, err := s.authenticate(r)
+	if errors.Is(err, sql.ErrNoRows) {
+		fail(w, http.StatusUnauthorized, "Sign in to your company account again.")
+		return
+	}
+	if err != nil {
+		fail(w, http.StatusServiceUnavailable, "Account service unavailable.")
+		return
+	}
+	if r.URL.Path == "/v1/logout" {
+		s.logout(w, r, device)
+		return
+	}
+	s.serveSharing(w, r, email, device)
+}
+
+func readJSON(w http.ResponseWriter, r *http.Request, dst any, limit int64) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
+	dec.DisallowUnknownFields()
+	if dec.Decode(dst) != nil || dec.Decode(new(any)) != io.EOF {
+		fail(w, http.StatusBadRequest, "Invalid request.")
+		return false
+	}
+	return true
+}
+
+func fail(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
+}
+
+func reply(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}

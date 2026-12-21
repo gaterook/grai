@@ -216,6 +216,15 @@ func (s *Server) ConsoleURL() (string, error) {
 	return base + "/console", nil
 }
 
+// SharingURL is the address of the endpoint sharing page without credentials.
+func (s *Server) SharingURL() (string, error) {
+	base, err := s.EnsureStarted()
+	if err != nil {
+		return "", err
+	}
+	return base + "/sharing", nil
+}
+
 // ConnectURL lazily starts the server and returns the connection form's address, without credentials.
 func (s *Server) ConnectURL() (string, error) {
 	base, err := s.EnsureStarted()
@@ -309,6 +318,7 @@ const (
 	ScreenApprovals  = "approvals"
 	ScreenUI         = "ui" // Alias for the console overview.
 	ScreenConsole    = "console"
+	ScreenSharing    = "sharing"
 	ScreenConnect    = "connect"
 	ScreenConnection = "connection"
 	// ScreenDeleteConnection opens a confirmation. Only the signed-in page can delete.
@@ -517,6 +527,8 @@ func (s *Server) ScreenPath(ctx context.Context, screen, id, connType string) (s
 		return "/approvals", nil
 	case ScreenConsole, "", ScreenUI:
 		return "/console", nil
+	case ScreenSharing:
+		return "/sharing", nil
 	case ScreenConnect:
 		if connType == "" {
 			return "/connect", nil
@@ -539,7 +551,7 @@ func (s *Server) ScreenPath(ctx context.Context, screen, id, connType string) (s
 		}
 		return path, nil
 	default:
-		return "", fmt.Errorf("%w: unknown GRAI page %q (use ui, console, approval, approvals, connect or connection)", ops.ErrInvalidInput, screen)
+		return "", fmt.Errorf("%w: unknown GRAI page %q (use ui, console, sharing, approval, approvals, connect or connection)", ops.ErrInvalidInput, screen)
 	}
 }
 
@@ -565,6 +577,7 @@ func (s *Server) routes() http.Handler {
 	// Entry page routes
 	mux.HandleFunc("GET /t/{ticketId}", s.handleTicketEntry)
 	mux.HandleFunc("GET /console", s.handleConsolePage)
+	s.registerSharing(mux)
 	mux.HandleFunc("GET /connect", s.handleConnectPage)
 	mux.HandleFunc("GET /connections/{id}", s.handleConnectionEditPage)
 	mux.HandleFunc("GET /approvals", s.handleApprovalsPage)
@@ -1437,6 +1450,14 @@ func (s *Server) apiDecideApproval(w http.ResponseWriter, r *http.Request) {
 	decision := body.Decision
 	if decision == "" {
 		decision = body.Action
+	}
+	// The recipient can be waiting on a second person at the host. Leave
+	// the normal server timeout intact for every other approval.
+	if s.engine.SharingActive() && decision == "approve" {
+		pending, err := s.engine.GetApproval(r.Context(), r.PathValue("id"))
+		if err == nil && pending.Kind == store.ApprovalKindChangeRequest && pending.ToolKey == "shared_tool_call" {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(4 * time.Minute))
+		}
 	}
 	ap, err := s.engine.DecideApproval(r.Context(), ops.DecideApprovalRequest{
 		IDOrHandle:   r.PathValue("id"),
