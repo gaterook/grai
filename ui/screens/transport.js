@@ -255,7 +255,12 @@ export function createTransport(win, options = {}) {
   const displayModes = options.displayModes ?? ['inline'];
   const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
 
-  const themeController = initTheme(win, bootstrap);
+  // Keep browser preferences on this local origin. A hosted widget follows its host.
+  let appearance = null;
+  if (mode === 'loopback') {
+    try { appearance = JSON.parse(win.localStorage?.getItem('grai.appearance') || 'null'); } catch { /* Storage blocked. */ }
+  }
+  const themeController = initTheme(win, { ...appearance, ...bootstrap });
   let destroyed = false;
 
   if (mode === 'loopback') {
@@ -348,7 +353,15 @@ export function createTransport(win, options = {}) {
       setTicket(next) { if (typeof next === 'string') ticket = next; },
       getEphemeralPublicKey: () => ephemeralPublicKey,
       setEphemeralPublicKey(jwk) { ephemeralPublicKey = isRecord(jwk) ? jwk : null; },
-      theme: themeController,
+      theme: {
+        ...themeController,
+        set(next) {
+          const result = themeController.set(next);
+          const { theme, contrast } = themeController.get();
+          try { win.localStorage?.setItem('grai.appearance', JSON.stringify({ theme, contrast })); } catch { /* Session only. */ }
+          return result;
+        },
+      },
       requestHttp,
       callTool() {
         return Promise.reject(new Error('MCP Apps tool bridge is not active in loopback mode.'));

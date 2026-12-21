@@ -82,8 +82,9 @@ const (
 // anything else, a connection that another user of this computer made is refused
 // (peer.go).
 type Server struct {
-	engine    *ops.Engine
-	downloads *packageDownloads
+	engine      *ops.Engine
+	downloads   *packageDownloads
+	clientSetup sync.Mutex
 
 	sessMu   sync.Mutex
 	sessions map[string]*webSession
@@ -299,6 +300,7 @@ func isLocalPath(target string) bool {
 const (
 	ScreenApproval   = "approval"
 	ScreenApprovals  = "approvals"
+	ScreenUI         = "ui" // Alias for the console overview.
 	ScreenConsole    = "console"
 	ScreenConnect    = "connect"
 	ScreenConnection = "connection"
@@ -318,6 +320,9 @@ const (
 // terminalLinkOS is the system GRAI runs on, which decides whether a sign-in link may
 // be printed in a terminal (tests change it).
 var terminalLinkOS = runtime.GOOS
+
+// ErrBrowserOpen identifies launcher failures whose details must stay out of MCP.
+var ErrBrowserOpen = errors.New("web: could not open a browser")
 
 // OpenResult says which page OpenInBrowser showed. AlreadyOpen is true when GRAI had
 // opened the same page a moment before and did not open another tab.
@@ -382,7 +387,7 @@ func (s *Server) OpenInBrowser(ctx context.Context, screen, id, connType string)
 			}
 		}
 		s.openFailed[key] = now
-		return OpenResult{}, fmt.Errorf("web: could not open a browser (%v); run `grai open %s` in a terminal", err, screen)
+		return OpenResult{}, fmt.Errorf("%w (%v); run `grai open %s` in a terminal", ErrBrowserOpen, err, screen)
 	}
 	if s.lastOpened == nil {
 		s.lastOpened = make(map[string]time.Time)
@@ -461,7 +466,7 @@ func (s *Server) LastTerminalSignIn() time.Time {
 // normalizeOpen cleans the arguments of a request to open a page.
 func normalizeOpen(screen, id, connType string) (string, string, string) {
 	screen = strings.ToLower(strings.TrimSpace(screen))
-	if screen == "" {
+	if screen == "" || screen == ScreenUI {
 		screen = ScreenConsole
 	}
 	return screen, strings.TrimSpace(id), strings.TrimSpace(connType)
@@ -503,7 +508,7 @@ func (s *Server) ScreenPath(ctx context.Context, screen, id, connType string) (s
 		return "/approvals?id=" + url.QueryEscape(ap.ID), nil
 	case ScreenApprovals:
 		return "/approvals", nil
-	case ScreenConsole, "":
+	case ScreenConsole, "", ScreenUI:
 		return "/console", nil
 	case ScreenConnect:
 		if connType == "" {
@@ -527,7 +532,7 @@ func (s *Server) ScreenPath(ctx context.Context, screen, id, connType string) (s
 		}
 		return path, nil
 	default:
-		return "", fmt.Errorf("%w: unknown GRAI page %q (use approval, approvals, console, connect or connection)", ops.ErrInvalidInput, screen)
+		return "", fmt.Errorf("%w: unknown GRAI page %q (use ui, console, approval, approvals, connect or connection)", ops.ErrInvalidInput, screen)
 	}
 }
 
@@ -536,6 +541,19 @@ func (s *Server) routes() http.Handler {
 
 	// Static non-secret vendor integration icons (strictly validated bare filenames from embedded FS)
 	mux.HandleFunc("GET /assets/integrations/{name}", s.handleIntegrationAsset)
+	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/svg+xml")
+		_, _ = io.WriteString(w, ui.LogoMarkSVG())
+	})
+	mux.HandleFunc("GET /assets/fonts/{name}", func(w http.ResponseWriter, r *http.Request) {
+		font, err := ui.AssetsFS.ReadFile("assets/fonts/" + r.PathValue("name"))
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "font/woff2")
+		_, _ = w.Write(font)
+	})
 
 	// Entry page routes
 	mux.HandleFunc("GET /t/{ticketId}", s.handleTicketEntry)
@@ -553,6 +571,8 @@ func (s *Server) routes() http.Handler {
 
 	// Authenticated JSON API routes
 	mux.HandleFunc("GET /api/status", s.apiGuard(s.apiStatus))
+	mux.HandleFunc("GET /api/endpoint", s.apiGuard(s.apiEndpoint))
+	mux.HandleFunc("POST /api/endpoint", s.apiGuard(s.apiEndpoint))
 	mux.HandleFunc("GET /api/catalog", s.apiGuard(s.apiCatalog))
 	mux.HandleFunc("GET /api/schema/{type}", s.apiGuard(s.apiSchema))
 	mux.HandleFunc("GET /api/connector-types/{type}/form", s.apiGuard(s.apiConnectorFormSchema))
@@ -585,6 +605,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/approvals/{id}", s.apiGuard(s.apiGetApproval))
 	mux.HandleFunc("POST /api/approvals/{id}/decide", s.apiGuard(s.apiDecideApproval))
 
+	mux.HandleFunc("GET /api/insights", s.apiGuard(s.apiInsights))
 	mux.HandleFunc("GET /api/activity", s.apiGuard(s.apiActivity))
 	mux.HandleFunc("GET /api/activity/{id}", s.apiGuard(s.apiActivityDetail))
 	mux.HandleFunc("GET /api/audit", s.apiGuard(s.apiActivity))
@@ -595,6 +616,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/integrity/accept", s.apiGuard(s.apiAcceptIntegrity))
 
 	mux.HandleFunc("GET /api/clients", s.apiGuard(s.apiListClients))
+	mux.HandleFunc("POST /api/clients/connect", s.apiGuard(s.apiConnectClient))
 	mux.HandleFunc("POST /api/clients/{id}/revoke", s.apiGuard(s.apiRevokeClient))
 	mux.HandleFunc("POST /api/clients/{id}/restore", s.apiGuard(s.apiRestoreClient))
 

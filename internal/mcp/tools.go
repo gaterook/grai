@@ -208,9 +208,9 @@ func coreTools() []mcpToolDef {
 		},
 		{
 			Name:        "open_in_grai",
-			Description: "Open a GRAI page in the person's browser so they can act there: one approval to review and approve, the approvals queue, the console, the connection form, or one connection. GRAI opens the page itself and returns only whether it opened, never an address. Use it when the person has to approve something or choose local credentials; then poll approval_status(handle).",
+			Description: "Open GRAI in the person's browser. Use screen=ui for the local settings overview (grai ui), connect to add a service, connection to edit one, approvals for the queue or approval for one request. Only the person can approve in GRAI. Poll approval_status(handle) for a pending request. No sign-in address is returned.",
 			InputSchema: objSchema(map[string]any{
-				"screen": strProp("approval | approvals | console | connect | connection"),
+				"screen": strProp("ui | console | approval | approvals | connect | connection"),
 				"id":     strProp("Approval handle (ap_... or ah_...) for screen=approval; connection name or ID for screen=connection"),
 				"type":   strProp("Optional connector type to preselect for screen=connect"),
 			}, "screen"),
@@ -1404,19 +1404,24 @@ func (s *Session) decoratePendingCommit(ctx context.Context, res *ops.CommitDraf
 // The result says only whether it opened: the page address carries the person's
 // session and never goes back over MCP.
 func (s *Session) openInGRAI(ctx context.Context, screen, id, connType string) any {
-	if strings.ToLower(strings.TrimSpace(screen)) == web.ScreenDeleteConnection {
+	screen = strings.ToLower(strings.TrimSpace(screen))
+	if screen == web.ScreenDeleteConnection {
 		return toolErrorResult("The person manages deletions in GRAI's console.")
 	}
 	// A session opens only its own client's requests for the person.
-	if strings.EqualFold(strings.TrimSpace(screen), web.ScreenApproval) && strings.TrimSpace(id) != "" {
+	if screen == web.ScreenApproval && strings.TrimSpace(id) != "" {
 		if _, err := s.engine.GetApprovalForClient(ctx, id, s.clientName); err != nil {
 			return toolErrorResult(err.Error())
 		}
 	}
 	if s.web == nil {
-		return toolErrorResult("GRAI cannot open a browser from this session. Ask the person to run `grai open approvals` in a terminal.")
+		return browserUnavailable(screen)
 	}
 	opened, err := s.web.OpenInBrowser(ctx, screen, id, connType)
+	if errors.Is(err, web.ErrBrowserOpen) {
+		// The browser launcher may quote the one-time sign-in link in its error.
+		return browserUnavailable(screen)
+	}
 	if err != nil {
 		return toolErrorResult(err.Error())
 	}
@@ -1430,6 +1435,17 @@ func (s *Session) openInGRAI(ctx context.Context, screen, id, connType string) a
 		text = "GRAI opened this page in the person's browser a moment ago; no new tab was opened."
 	}
 	return structuredToolResult(text, map[string]any{"opened": true, "alreadyOpen": opened.AlreadyOpen, "screen": opened.Screen, "nextStep": next})
+}
+
+func browserUnavailable(screen string) any {
+	cmd := "grai ui"
+	switch screen {
+	case web.ScreenApprovals, web.ScreenApproval:
+		cmd = "grai open approvals"
+	case web.ScreenConnect:
+		cmd = "grai open connect"
+	}
+	return toolErrorResult("GRAI cannot open a browser from this session. Ask the person to run `" + cmd + "` in their own terminal and keep any sign-in link private.")
 }
 
 // testResultForMCP returns a connection test result for a caller over MCP. It leaves out

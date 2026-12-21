@@ -195,6 +195,40 @@ func TestOpenInGRAIOpensTheBrowserWithoutReturningAnAddress(t *testing.T) {
 	}
 }
 
+func TestOpenInGRAISettings(t *testing.T) {
+	s := discoverySession(t)
+	srv, err := web.New(s.engine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close(context.Background()) })
+	s.web = srv
+	open := func(screen string) map[string]any {
+		t.Helper()
+		res := discoveryRPC(t, s, "open_in_grai", map[string]any{"screen": screen})
+		raw, _ := json.Marshal(res)
+		if bytes.Contains(raw, []byte("http")) || bytes.Contains(raw, []byte("/t/")) {
+			t.Fatal("browser sign-in address leaked to MCP")
+		}
+		return res
+	}
+	srv.SetBrowserOpener(func(u string) error { return fmt.Errorf("cannot open %s", u) })
+	if failed := open("ui"); failed["isError"] != true || !strings.Contains(toolText(failed), "grai ui") {
+		t.Fatalf("expected a private CLI fallback, got %+v", failed)
+	}
+	var links []string
+	srv.SetBrowserOpener(func(u string) error { links = append(links, u); return nil })
+	for _, name := range []string{"ui", "console"} {
+		sc, _ := open(name)["structuredContent"].(map[string]any)
+		if sc["opened"] != true || sc["alreadyOpen"] != (name == "console") || sc["screen"] != "console" {
+			t.Fatalf("open %s: %+v", name, sc)
+		}
+	}
+	if len(links) != 1 || signInTarget(t, s, links[0]) != "/console" {
+		t.Fatal("ui and console must open the same signed-in settings page once")
+	}
+}
+
 func TestOpenInGRAIWithoutAWebServerPointsToTheCLI(t *testing.T) {
 	s := discoverySession(t)
 	res := discoveryRPC(t, s, "open_in_grai", map[string]any{"screen": "approvals"})

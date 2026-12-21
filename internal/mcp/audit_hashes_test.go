@@ -136,10 +136,11 @@ func TestModelToolsGiveNoAuditHashToTestGuessesWith(t *testing.T) {
 	}
 	rebuild := func(actionSHA string) string {
 		t.Helper()
+		requestBytes := int64(len(args))
 		h, err := audit.HashToolCall(det.PrevSHA256, audit.ToolCallRow{
 			CallID: seen["callId"].(string), Phase: "received", CreatedAtMs: int64(seen["createdAt"].(float64)), EndpointSlug: s.endpointSlug,
 			ToolName: seen["tool"].(string), ToolKey: seen["tool"].(string), ConnectionName: seen["connection"].(string), Env: seen["env"].(string),
-			Client: grantID, TokenLabel: seen["client"].(string), ArgsMaskedJSON: maskedArgs, Decision: "pending",
+			Client: grantID, TokenLabel: seen["client"].(string), ArgsMaskedJSON: maskedArgs, RequestBytes: &requestBytes, Decision: "pending",
 			RuleID: seen["ruleId"].(string), ApprovalID: ticket.Approval.ID, ActionSHA256: actionSHA,
 		})
 		if err != nil {

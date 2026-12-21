@@ -463,6 +463,13 @@ func (s *Store) createEndpointTx(ctx context.Context, tx *sql.Tx, st *integStage
 // in grai.db must verify (MAC and registry), and when e was read through the
 // store it must still be that row. The slug doesn't change.
 func (s *Store) UpdateEndpoint(ctx context.Context, e *Endpoint) error {
+	return s.UpdateEndpointWithAudit(ctx, e, nil)
+}
+
+// UpdateEndpointWithAudit commits the signed endpoint and its setup change
+// together. Console edits must still match the revision the person reviewed,
+// even if another tab changed a setting and then changed it back.
+func (s *Store) UpdateEndpointWithAudit(ctx context.Context, e *Endpoint, change *audit.SetupChangeRow) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
 		st := s.integ.cur
 		cur, err := getEndpoint(ctx, tx, st, `id=?`, e.ID)
@@ -472,8 +479,11 @@ func (s *Store) UpdateEndpoint(ctx context.Context, e *Endpoint) error {
 		if err := checkWrite(VerifyEndpoint(s.vault, cur), cur.RowMAC, e.RowMAC, "endpoint "+cur.Slug); err != nil {
 			return err
 		}
+		if change != nil && (e.RowMAC == "" || cur.UpdatedAt != e.UpdatedAt) {
+			return ErrConflict
+		}
 		e.Slug, e.CreatedAt = cur.Slug, cur.CreatedAt
-		e.UpdatedAt = s.now().UnixMilli()
+		e.UpdatedAt = max(s.now().UnixMilli(), cur.UpdatedAt+1)
 		if len(e.LimitsJSON) == 0 {
 			e.LimitsJSON = json.RawMessage(`{}`)
 		}
@@ -491,6 +501,9 @@ func (s *Store) UpdateEndpoint(ctx context.Context, e *Endpoint) error {
 		}
 		st.put(endpointKey(e.ID), e.RowMAC, "")
 		e.Stale = false
+		if change != nil {
+			return s.AppendSetupChangeTx(ctx, tx, change)
+		}
 		return nil
 	})
 }

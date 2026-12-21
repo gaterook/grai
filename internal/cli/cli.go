@@ -100,8 +100,8 @@ func Run(ctx context.Context, app *App, args []string) int {
 		err = app.cmdActivity(ctx, rest)
 	case "clients", "client":
 		err = app.cmdClients(ctx, rest)
-	case "open":
-		err = app.cmdOpen(ctx, rest)
+	case "ui", "open":
+		err = app.cmdOpen(ctx, cmd, rest)
 	case "update":
 		err = app.cmdUpdate(ctx, rest)
 	case "uninstall":
@@ -148,6 +148,7 @@ Core commands:
   approvals     List or decline requests, or open one in GRAI for approval
   activity      Inspect audit activity & verify cryptographic hash chain
   clients       Manage & connect MCP clients (list|refresh|connect <codex|claude-desktop|claude-code|cursor>|revoke)
+  ui            Open the local settings overview in your browser
   open          Open the authenticated local Web UI (console|connect|approvals)
   update        Check for or apply verified GRAI binary updates
   uninstall     Remove GRAI, keeping local data unless --purge is specified

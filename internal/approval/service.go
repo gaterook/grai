@@ -29,6 +29,7 @@ import (
 	"github.com/gaterook/grai/internal/canonical"
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/inspect"
+	"github.com/gaterook/grai/internal/limit"
 	"github.com/gaterook/grai/internal/policy"
 	"github.com/gaterook/grai/internal/store"
 	"github.com/gaterook/grai/internal/vault"
@@ -560,6 +561,7 @@ func (s *Service) recordRequestTx(ctx context.Context, tx *sql.Tx, req NewReques
 			DetailsJSON:    req.ChangeRequest,
 		})
 	}
+	requestBytes := int64(len(req.Arguments))
 	return s.store.AppendToolCallTx(ctx, tx, &audit.ToolCallRow{
 		CallID:         req.CallID,
 		Phase:          "received",
@@ -572,6 +574,7 @@ func (s *Service) recordRequestTx(ctx context.Context, tx *sql.Tx, req NewReques
 		Client:         row.ClientID,
 		TokenLabel:     row.ClientLabel,
 		ArgsMaskedJSON: req.ArgumentsMasked,
+		RequestBytes:   &requestBytes,
 		Decision:       "pending",
 		RuleID:         row.RuleID,
 		ApprovalID:     row.ID,
@@ -719,6 +722,26 @@ func (s *Service) writeResolvedAuditTx(ctx context.Context, tx *sql.Tx, row stor
 // Complete marks a RUNNING approval COMPLETED, caches resultJSON for 60 minutes,
 // and appends the "completed" audit row atomically.
 func (s *Service) Complete(ctx context.Context, id string, expectedVersion int64, resultJSON json.RawMessage, executedSHA256 string) (store.Approval, error) {
+	return s.complete(ctx, id, expectedVersion, resultJSON, executedSHA256, toolCompletion{})
+}
+
+type toolCompletion struct {
+	bytes   *int64
+	isError bool
+}
+
+// CompleteTool records the same masked result size and connector errors as
+// calls that ran without an approval. Measure before acquiring the write lock.
+func (s *Service) CompleteTool(ctx context.Context, id string, expectedVersion int64, result gpp.ToolResult, executedSHA256 string) (store.Approval, error) {
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return store.Approval{}, err
+	}
+	size := limit.Size(result)
+	return s.complete(ctx, id, expectedVersion, raw, executedSHA256, toolCompletion{bytes: &size, isError: result.IsError})
+}
+
+func (s *Service) complete(ctx context.Context, id string, expectedVersion int64, resultJSON json.RawMessage, executedSHA256 string, result toolCompletion) (store.Approval, error) {
 	cur, err := s.store.GetApproval(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
 		return store.Approval{}, ErrNotFound
@@ -741,7 +764,7 @@ func (s *Service) Complete(ctx context.Context, id string, expectedVersion int64
 			}
 			return err
 		}
-		return s.writeCompletedAuditTx(ctx, tx, cur, "approved", "", false, executedSHA256, nowMs)
+		return s.writeCompletedAuditTx(ctx, tx, cur, "approved", "", false, executedSHA256, nowMs, result)
 	})
 	if err != nil {
 		return store.Approval{}, err
@@ -767,7 +790,7 @@ func (s *Service) Fail(ctx context.Context, id string, expectedVersion int64, er
 			}
 			return err
 		}
-		return s.writeCompletedAuditTx(ctx, tx, cur, "error", errText, outcomeUnknown, "", nowMs)
+		return s.writeCompletedAuditTx(ctx, tx, cur, "error", errText, outcomeUnknown, "", nowMs, toolCompletion{})
 	})
 	if err != nil {
 		return store.Approval{}, err
@@ -775,7 +798,7 @@ func (s *Service) Fail(ctx context.Context, id string, expectedVersion int64, er
 	return s.store.GetApproval(ctx, id)
 }
 
-func (s *Service) writeCompletedAuditTx(ctx context.Context, tx *sql.Tx, row store.Approval, verdict, errText string, outcomeUnknown bool, executedSHA string, nowMs int64) error {
+func (s *Service) writeCompletedAuditTx(ctx context.Context, tx *sql.Tx, row store.Approval, verdict, errText string, outcomeUnknown bool, executedSHA string, nowMs int64, result toolCompletion) error {
 	if row.Kind == store.ApprovalKindChangeRequest {
 		to := "completed"
 		if verdict != "approved" {
@@ -802,6 +825,8 @@ func (s *Service) writeCompletedAuditTx(ctx context.Context, tx *sql.Tx, row sto
 		errKind = "OUTCOME_UNKNOWN"
 	} else if errText != "" {
 		errKind = "EXECUTION_ERROR"
+	} else if result.isError {
+		errKind = "TOOL_ERROR"
 	}
 	return s.store.AppendToolCallTx(ctx, tx, &audit.ToolCallRow{
 		CallID:         row.ID,
@@ -818,6 +843,7 @@ func (s *Service) writeCompletedAuditTx(ctx context.Context, tx *sql.Tx, row sto
 		RuleID:         row.RuleID,
 		ApprovalID:     row.ID,
 		ErrorKind:      errKind,
+		ResultBytes:    result.bytes,
 		ErrorMessage:   errText,
 		ActionSHA256:   row.ActionSHA256,
 		ExecutedSHA256: executedSHA,

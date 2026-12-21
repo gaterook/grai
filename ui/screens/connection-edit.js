@@ -2340,7 +2340,7 @@ export function mountConnectionEdit(win, options = {}) {
   byId('contrast-toggle-button')?.addEventListener('click', onContrastToggle);
 
   syncThemeButtons();
-  selectTab('settings');
+  selectTab(win.location?.hash === '#tools' ? 'tools' : 'settings');
   updateDirtyNote();
 
   function destroy() {

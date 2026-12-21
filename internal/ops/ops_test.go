@@ -2044,6 +2044,14 @@ func TestApprovedCallsFinishAndTheAuditKeepsArgumentsMasked(t *testing.T) {
 	if stored, err := eng.Store().GetApproval(ctx, resp.Approval.ID); err != nil || stored.Status != store.ApprovalStatusCompleted {
 		t.Fatalf("stored approval: %s %v", stored.Status, err)
 	}
+	days, err := eng.Store().DailyInsights(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	day := days[len(days)-1]
+	if day.Calls != 1 || day.Allowed != 1 || day.RequestBytes != int64(len(`{"user":"app","password":"`+secret+`"}`)) || day.ResultBytes != int64(len("password changed")) {
+		t.Fatalf("approved payload sizes: %+v", day)
+	}
 }
 
 // X-09 review: a call that ran is audited even when the client cancels the request while
@@ -2103,6 +2111,9 @@ func TestCancelledCallIsStillAudited(t *testing.T) {
 	completed := 0
 	for _, row := range rows {
 		if row.ToolName == "up_lookup" && row.Phase == "completed" {
+			if row.RequestBytes == nil || *row.RequestBytes != 2 {
+				t.Fatalf("missing size for the direct call's {} arguments")
+			}
 			completed++
 		}
 	}

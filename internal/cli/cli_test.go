@@ -34,6 +34,25 @@ func shortHomeDir(t *testing.T) string {
 	return dir
 }
 
+func TestUIHelpAndArguments(t *testing.T) {
+	var out bytes.Buffer
+	app := &App{HomeDir: shortHomeDir(t), Stdout: &out, Stderr: &out}
+	for _, tc := range []struct {
+		args []string
+		code int
+		want string
+	}{
+		{[]string{"--help"}, 0, "Open the local settings overview"},
+		{[]string{"ui", "--help"}, 0, "grai ui [--no-browser]"},
+		{[]string{"ui", "unexpected"}, 1, "grai ui [--no-browser]"},
+	} {
+		out.Reset()
+		if code := Run(t.Context(), app, tc.args); code != tc.code || !strings.Contains(out.String(), tc.want) {
+			t.Fatalf("%v: exit %d, output %q", tc.args, code, out.String())
+		}
+	}
+}
+
 func TestCLIVersionScanClientsAndDaemonLifecycle(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

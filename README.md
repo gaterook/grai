@@ -55,6 +55,12 @@ Choose the CLI archive or Claude Desktop `.mcpb` bundle for your operating syste
 
 ## Quick Start
 
+Run `grai ui` to open local settings in your browser. The overview shows which services your AI apps can use through the single `default` endpoint. You can also ask a connected assistant to “Open GRAI settings.” It calls `open_in_grai({"screen":"ui"})` and GRAI signs your browser in without sharing the sign-in link with the assistant. The existing `grai open console` command opens the same page.
+
+On the map, select a service or app to inspect its access. **Tools and rules** opens the tool modes for a service. **Read only** blocks changes across all services and **Access** pauses or resumes calls without clearing your rules. You can always reopen the page from the terminal with `grai ui`.
+
+**AI apps** lets you review local setup and manage grants. A new grant appears after the app first connects. The 30-day charts count tool calls and recorded payload sizes. Older calls without size measurements still count toward calls.
+
 ### 1. Connect your AI client
 
 ```bash
@@ -147,6 +153,7 @@ grai status [--json]            # Daemon, vault, Go workers, JVM host, connectio
 grai doctor [--json]            # Permissions, vault, audit chain, Java 25+, module checks
 grai stop                       # Gracefully stop the shared local daemon
 grai scan [path] [--json]       # Zero-disclosure repository connector scanner
+grai ui [--no-browser]          # Open the local settings overview
 grai open [console|connect|approvals] [--no-browser]
 
 grai connections list|show|draft|test|health|enable|disable|delete
@@ -179,7 +186,7 @@ grai version [--json]
 | `grai connections disable <name>` | Disables the connection immediately. |
 | `grai connections delete <name>` | Disables the connection and opens the delete dialog. Exit 0 means the connection is disabled. It stays saved until you confirm deletion in GRAI. |
 
-If the page did not open, run `grai open approvals` or `grai open console` in your own terminal. On Linux, including WSL, if the daemon cannot launch a browser, GRAI prints a one-time sign-in link valid for two minutes. For a remote host, first use the printed `ssh -L <port>:127.0.0.1:<port> <host>` command on the computer with the browser. Keep both port numbers identical, then open the link there. **Keep it out of chat, logs and shared terminals.** On Linux even `--no-browser` tries the browser before offering the link. On macOS and Windows it prints only a plain page address for a browser already signed in.
+If the page did not open, run `grai open approvals` or `grai ui` in your own terminal. On Linux, including WSL, if the daemon cannot launch a browser, GRAI prints a one-time sign-in link valid for two minutes. For a remote host, first use the printed `ssh -L <port>:127.0.0.1:<port> <host>` command on the computer with the browser. Keep both port numbers identical, then open the link there. **Keep it out of chat, logs and shared terminals.** On Linux even `--no-browser` tries the browser before offering the link. On macOS and Windows it prints only a plain page address for a browser already signed in.
 
 ## Security Model
 
@@ -207,6 +214,8 @@ The build creates a CLI archive containing just `grai` or `grai.exe` with a sepa
 The [default distribution](docs/go-connector-matrix.md) packages 457 tools across 49 Go connector types in 23 archives. The 12 tools for DuckDB, H2 and Microsoft Access use three JDBC archives and a shared Java host. Only those three connector modules are compiled by Maven for distribution. The CLI embeds the catalog and hashes. Keep the matching `dist/packages/grai-runtime-*.gz` files with the release. A plain `go build` skips release packaging and is intended for source development.
 
 Run `dist/grai` directly to use the verified archives in the adjacent `dist/packages` directory. An installer configuration, `GRAI_BASE_URL` or `GRAI_REPO` selects a remote source instead. Mirrors must use HTTPS or loopback HTTP. Set `GRAI_JAVA_BASE_URL` for a private mirror of the pinned JRE. Only unpackaged development builds honor `GRAI_RUNTIME_DIR`.
+
+The running daemon serves the UI embedded in its executable. When testing a rebuild with the same version, use a separate `GRAI_HOME` or let active calls finish and run `./dist/grai stop` followed by `./dist/grai ui` to load the new page.
 
 The daemon reads two optional operator settings at startup. HTTP access requires an environment allowlist in addition to the connection's own base URLs. For example, `GRAI_HTTP_ALLOWED_BASE_URLS='{"dev":["https://api.example.test/v1"]}'` grants that prefix only in dev. Production requires HTTPS. SSH shell commands, file writes, Docker actions and service restarts outside runbooks are disabled by default. An operator can set `GRAI_SSH_EXEC_ENVS=dev,stage` to permit those actions in selected environments, subject to connection restrictions, endpoint limits and approvals.
 

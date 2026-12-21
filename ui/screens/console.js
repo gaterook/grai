@@ -10,7 +10,10 @@ import {
   requestTextNotice,
 } from './transport.js';
 
-const TABS = ['connections', 'approvals', 'activity', 'clients', 'setup'];
+import { mountOverview } from './overview.js';
+import { renderInsights } from './insights.js';
+
+const TABS = ['overview', 'connections', 'clients', 'approvals', 'activity', 'setup'];
 const HEALTH_CHECK_ALL_TIMEOUT_MS = 35_000;
 const HEALTH_CHECK_ONE_TIMEOUT_MS = 20_000;
 const CONSOLE_AI_PROMPTS = Object.freeze([
@@ -64,7 +67,8 @@ export function mountConsole(win, options = {}) {
   const doc = win.document;
   const byId = id => doc.getElementById(id);
 
-  let activeTab = 'connections';
+  let activeTab = 'overview';
+  let generation = 0;
   let connections = [];
   let approvals = [];
   let activity = [];
@@ -89,35 +93,43 @@ export function mountConsole(win, options = {}) {
     byId('console-error').hidden = !msg;
   };
 
-  const selectTab = name => {
+  const selectTab = (name, navigate = true) => {
     if (!TABS.includes(name)) return;
+    if (navigate && name !== activeTab && transport.mode === 'loopback') {
+      win.history?.pushState(null, '', '#' + name);
+      win.scrollTo?.(0, 0);
+    }
     activeTab = name;
+    if (name === 'overview') overview.redraw();
+    if (navigate) byId('tab-' + name).scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     for (const t of TABS) {
       const tabBtn = byId(`tab-${t}`);
       const panel = byId(`panel-${t}`);
       const selected = t === name;
       tabBtn?.setAttribute('aria-selected', String(selected));
+      tabBtn?.setAttribute('tabindex', selected ? '0' : '-1');
       if (panel) panel.hidden = !selected;
     }
   };
 
   const syncThemeButtons = () => {
-    const { resolved } = transport.theme.get();
+    const { theme, contrast, resolved } = transport.theme.get();
+    byId('theme-choice').value = theme;
+    byId('contrast-choice').value = contrast;
     const darkBtn = byId('theme-toggle-button');
     const contrastBtn = byId('contrast-toggle-button');
     darkBtn.setAttribute('aria-pressed', String(resolved.theme === 'dark'));
-    darkBtn.textContent = resolved.theme === 'dark' ? 'Light mode' : 'Dark mode';
+    darkBtn.title = resolved.theme === 'dark' ? 'Light mode' : 'Dark mode';
     contrastBtn.setAttribute('aria-pressed', String(resolved.contrast === 'more'));
   };
 
   const copyPromptToClipboard = async (promptText, chipBtn) => {
     try {
       const clip = win.navigator?.clipboard;
-      if (clip && typeof clip.writeText === 'function') {
-        await clip.writeText(promptText);
-      }
+      await clip.writeText(promptText);
     } catch {
-      // Clipboard may be unavailable in restricted sandboxes; still indicate selection.
+      showError('Clipboard unavailable. Select the prompt and copy it manually.');
+      return;
     }
     if (!chipBtn || destroyed) return;
     chipBtn.setAttribute('data-copied', 'true');
@@ -1059,6 +1071,7 @@ export function mountConsole(win, options = {}) {
     const empty = byId('activity-empty');
     const tbody = byId('activity-tbody');
     clearNode(tbody);
+    byId('activity-empty-title').textContent = q ? 'No matching activity' : 'No activity recorded yet';
     wrap.hidden = visible.length === 0;
     empty.hidden = visible.length > 0;
 
@@ -1351,8 +1364,8 @@ export function mountConsole(win, options = {}) {
     integrityBanner(statusInfo?.integrity);
     const badge = byId('daemon-status-badge');
     if (!statusInfo) {
-      badge.textContent = 'Connected';
-      badge.className = 'gw-badge gw-badge--success';
+      badge.textContent = 'Status unknown';
+      badge.className = 'gw-badge gw-badge--neutral';
       return;
     }
     const running = statusInfo.running !== false;
@@ -1389,7 +1402,10 @@ export function mountConsole(win, options = {}) {
       if (!destroyed) showError(err?.message || 'Could not check connection health.');
     } finally {
       checkingAll = false;
-      if (!destroyed) renderConnections();
+      if (!destroyed) {
+        renderConnections();
+        overview.update({ connections });
+      }
     }
   };
 
@@ -1414,7 +1430,10 @@ export function mountConsole(win, options = {}) {
       if (!destroyed) showError(err?.message || `Could not check health for ${conn?.name || key}.`);
     } finally {
       checkingIds.delete(key);
-      if (!destroyed) renderConnections();
+      if (!destroyed) {
+        renderConnections();
+        overview.update({ connections });
+      }
     }
   };
 
@@ -1443,6 +1462,9 @@ export function mountConsole(win, options = {}) {
     renderActivity();
     renderClients();
     renderStatus();
+    overview.update({ connections, clients, endpoint: data.endpoint || null });
+    byId('insights').hidden = transport.mode !== 'loopback';
+    if (transport.mode === 'loopback') renderInsights(doc, data.insights);
     maybeAutoCheckHealth();
   };
 
@@ -1450,19 +1472,26 @@ export function mountConsole(win, options = {}) {
 
   const loadAll = async () => {
     if (destroyed || !transport.hasServerTools()) return;
+    const current = ++generation;
     activityDetails.clear();
     showError('');
     try {
       if (transport.mode === 'loopback') {
-        const [st, conns, apps, act, cls] = await Promise.all([
-          transport.requestHttp('GET', '/api/status').catch(() => null),
-          transport.requestHttp('GET', '/api/connections').catch(() => null),
-          transport.requestHttp('GET', '/api/approvals').catch(() => null),
-          transport.requestHttp('GET', '/api/audit').catch(() => null),
-          transport.requestHttp('GET', '/api/clients').catch(() => null),
-        ]);
+        const failures = [];
+        const [st, conns, apps, act, cls, endpoint, insights] = await Promise.all(
+          ['status', 'connections', 'approvals', 'audit', 'clients', 'endpoint', 'insights'].map(resource =>
+            transport.requestHttp('GET', '/api/' + resource).catch(error => {
+              if (resource !== 'insights') failures.push({ resource, error });
+              return null;
+            })));
+        if (current !== generation || destroyed) return;
+        if (failures.length) {
+          const expired = failures.some(f => [401, 403].includes(f.error.status));
+          showError(expired ? 'Sign in again using grai ui in your terminal.'
+            : 'Could not refresh ' + failures.map(f => f.resource).join(', ') + '. Some data may be out of date.');
+        }
         applySnapshot({
-          status: st,
+          status: st, endpoint, insights,
           connections: Array.isArray(conns?.items) ? conns.items : (Array.isArray(conns) ? conns : connections),
           approvals: Array.isArray(apps?.items) ? apps.items : (Array.isArray(apps) ? apps : approvals),
           activity: Array.isArray(act?.items) ? act.items : (Array.isArray(act) ? act : activity),
@@ -1471,7 +1500,7 @@ export function mountConsole(win, options = {}) {
         });
       } else {
         const res = await transport.callTool('grai_console_snapshot', {});
-        applySnapshot(unwrap(res));
+        if (current === generation && !destroyed) applySnapshot(unwrap(res));
       }
     } catch (err) {
       showError(err?.message || 'Could not load console state.');
@@ -1539,7 +1568,7 @@ export function mountConsole(win, options = {}) {
     }
   };
 
-  const changeGrant = async (action, grantId, button) => {
+  const changeGrant = async (action, grantId, button = {}) => {
     if (button.disabled || destroyed) return;
     button.disabled = true;
     showError('');
@@ -1557,6 +1586,7 @@ export function mountConsole(win, options = {}) {
           if (grant.own) grant.status = 'revoked';
         }
         renderClients();
+        overview.update({ clients });
         showNotice('Access revoked. To restore it, open the Clients tab in GRAI.');
       } else {
         const res = await transport.callTool('open_in_grai', { screen: 'console' });
@@ -1617,6 +1647,7 @@ export function mountConsole(win, options = {}) {
     syncThemeButtons();
   };
   const onRefresh = () => void loadAll();
+  const onPageShow = event => { if (event.persisted) onRefresh(); };
   const onCheckHealth = () => void checkAllHealth();
   const onVerify = () => void verifyAuditChain();
   const onFilter = () => renderActivity();
@@ -1628,13 +1659,28 @@ export function mountConsole(win, options = {}) {
     }
   };
 
+  const overview = mountOverview(win, {
+    transport, showNotice, showError, selectTab, reload: loadAll, add: onAddConnection,
+    grant: changeGrant, health: normalizeUiHealthState, toggle: toggleConnection, filterActivity: renderActivity,
+  });
+  const onTabKey = event => {
+    const i = TABS.indexOf(activeTab);
+    const target = { Home: 0, End: TABS.length - 1, ArrowLeft: (i + TABS.length - 1) % TABS.length, ArrowRight: (i + 1) % TABS.length }[event.key];
+    if (!Number.isInteger(target)) return;
+    event.preventDefault();
+    selectTab(TABS[target]);
+    byId('tab-' + activeTab).focus();
+  };
+  const onAppearance = () => {
+    transport.theme.set({ theme: byId('theme-choice').value, contrast: byId('contrast-choice').value });
+    syncThemeButtons();
+  };
   const tabFromHash = () => {
     const raw = String(win.location?.hash || '').replace(/^#/, '').trim().toLowerCase();
     return TABS.includes(raw) ? raw : null;
   };
   const onHashChange = () => {
-    const nextTab = tabFromHash();
-    if (nextTab) selectTab(nextTab);
+    selectTab(tabFromHash() || 'overview', false);
   };
 
   byId('integrity-check').addEventListener('click', openReview);
@@ -1650,15 +1696,23 @@ export function mountConsole(win, options = {}) {
   byId('verify-chain-button').addEventListener('click', onVerify);
   byId('audit-filter').addEventListener('input', onFilter);
   byId('add-connection-button').addEventListener('click', onAddConnection);
+  byId('console-tabs').addEventListener('keydown', onTabKey);
+  byId('theme-choice').addEventListener('change', onAppearance);
+  byId('contrast-choice').addEventListener('change', onAppearance);
   win.addEventListener?.('hashchange', onHashChange);
+  win.addEventListener?.('pageshow', onPageShow);
 
   syncThemeButtons();
   renderQuickActions();
-  selectTab(tabFromHash() || 'connections');
+  onHashChange();
 
   function destroy() {
     if (destroyed) return;
     destroyed = true;
+    overview.destroy();
+    byId('console-tabs').removeEventListener('keydown', onTabKey);
+    byId('theme-choice').removeEventListener('change', onAppearance);
+    byId('contrast-choice').removeEventListener('change', onAppearance);
     transport.destroy();
     for (const [btn, fn] of tabHandlers) btn?.removeEventListener('click', fn);
     byId('integrity-check').removeEventListener('click', openReview);
@@ -1675,6 +1729,7 @@ export function mountConsole(win, options = {}) {
     byId('audit-filter').removeEventListener('input', onFilter);
     byId('add-connection-button').removeEventListener('click', onAddConnection);
     win.removeEventListener?.('hashchange', onHashChange);
+    win.removeEventListener?.('pageshow', onPageShow);
   }
 
   return { destroy, transport, selectTab, applySnapshot, checkAllHealth, checkSingleHealth };

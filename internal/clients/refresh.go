@@ -31,6 +31,14 @@ var ErrClientCLIMissing = errors.New("clients: client program not found on PATH"
 var ClientCLITimeout = 30 * time.Second
 
 func execClientCLI(ctx context.Context, dir, program string, args ...string) ([]byte, error) {
+	cmd, err := clientCommand(ctx, dir, program, args...)
+	if err != nil {
+		return nil, err
+	}
+	return cmd.CombinedOutput()
+}
+
+func clientCommand(ctx context.Context, dir, program string, args ...string) (*exec.Cmd, error) {
 	exe, err := exec.LookPath(program)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", ErrClientCLIMissing, program)
@@ -38,7 +46,7 @@ func execClientCLI(ctx context.Context, dir, program string, args ...string) ([]
 	cmd := exec.CommandContext(ctx, exe, args...)
 	cmd.Dir = dir
 	cmd.WaitDelay = 5 * time.Second
-	return cmd.CombinedOutput()
+	return cmd, nil
 }
 
 func (o Options) runClient(ctx context.Context, dir, program string, args ...string) ([]byte, error) {
@@ -305,7 +313,7 @@ func refreshJSONEntry(cfg, client, binary string) (updated, note string) {
 	if !ok || command == binary {
 		return "", ""
 	}
-	if _, err := mergeMCPServersJSON(cfg, binary, []string{"mcp", "--client", client}, false); err != nil {
+	if _, err := mergeMCPServersJSON(cfg, Options{BinaryPath: binary}, client); err != nil {
 		return "", "Could not update GRAI's entry in " + cfg + ": " + err.Error()
 	}
 	return "Pointed GRAI's entry in " + cfg + " at " + binary + " (it ran " + command + ").", ""

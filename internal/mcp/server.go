@@ -39,6 +39,7 @@ const serverInstructions = `You are connected to GRAI (GateRook AI Development K
 
 Single-endpoint model:
 - GRAI uses ONE single unified endpoint ('default') for ALL connections (DEV, STAGE, and PROD). Never ask the user to create or switch to a separate PROD endpoint.
+- When asked to open GRAI settings, call open_in_grai(screen: "ui") once. This opens the same overview as grai ui in the person's browser.
 - All policies, tool modes, row/timeout limits, masking rules, and human approval requirements are separated per connection by its name, connector type, and environment (dev / stage / prod).
 
 Security & data rules:
