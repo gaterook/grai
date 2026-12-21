@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/localpath"
 	"github.com/gaterook/grai/internal/worker"
 )
 
@@ -25,7 +27,7 @@ func classify(p gpp.ClassifyParams) gpp.Classification {
 	q, err := build(p.Connection, p.Call.Tool, p.Call.Arguments, false)
 	if err != nil || p.Call.Template != nil {
 		rule := "read-only"
-		if err == fileDenied {
+		if err == fileDenied || errors.Is(err, localpath.ErrRefused) {
 			rule = "config"
 		} else if p.Call.Tool == execute {
 			rule = "change"
@@ -66,36 +68,46 @@ func preview(p gpp.DescribeActionParams) gpp.ActionPreview {
 	}
 	return a
 }
+
+// fileMessage is the message of a file that cannot be used: a refused local
+// path keeps its own, which says what to choose instead.
+func fileMessage(err error) string {
+	if errors.Is(err, localpath.ErrRefused) {
+		return err.Error()
+	}
+	return fileDenied.Error()
+}
+
 func probe(ctx context.Context, s worker.Session, p gpp.TestParams) gpp.TestResult {
 	start := time.Now()
-	fail := func() gpp.TestResult {
-		return gpp.TestResult{Error: &gpp.TestError{Code: "file", Message: fileDenied.Error()}}
+	fail := func(err error) gpp.TestResult {
+		return gpp.TestResult{Error: &gpp.TestError{Code: "file", Message: fileMessage(err)}}
 	}
 	c, err := settings(p.Connection)
 	if err != nil {
-		return fail()
+		return fail(err)
 	}
 	ctx, cancel := c.deadline(ctx, p.Limits)
 	defer cancel()
-	db, err := c.open(ctx, s.Home, false)
+	db, real, err := c.open(ctx, s, false)
 	if err != nil {
-		return fail()
+		return fail(err)
 	}
 	defer db.Close()
 	var version string
 	var tables, views int
 	if db.QueryRowContext(ctx, `SELECT version(), (SELECT count(*) FROM duckdb_tables() WHERE database_name=current_database() AND NOT internal), (SELECT count(*) FROM duckdb_views() WHERE database_name=current_database() AND NOT internal)`).Scan(&version, &tables, &views) != nil {
-		return fail()
+		return fail(fileDenied)
 	}
-	fi, err := os.Stat(c.File)
+	fi, err := os.Stat(real)
 	if err != nil {
-		return fail()
+		return fail(fileDenied)
 	}
-	file, err := os.OpenFile(c.File, os.O_RDWR, 0)
-	writable := err == nil
-	if writable {
-		file.Close()
-	}
+	// The mode bits say whether approved changes could write the file and
+	// its write-ahead log beside it: a probe may run in a worker that may
+	// not write them, so opening the file for writing would not tell.
+	dir, err := os.Stat(filepath.Dir(real))
+	writable := err == nil && fi.Mode().Perm()&0o222 != 0 && dir.Mode().Perm()&0o222 != 0
 	level := "READ"
 	if writable {
 		level = "WRITE"
@@ -103,15 +115,24 @@ func probe(ctx context.Context, s worker.Session, p gpp.TestParams) gpp.TestResu
 	details := obj{"file": obj{"name": filepath.Base(c.File), "sizeBytes": fi.Size()}, "duckdbVersion": version, "tables": tables, "views": views, "dataFolders": len(c.DataFolders), "memoryLimitMb": c.Options.MemoryLimitMB, "threads": c.Options.Threads, "writable": writable, "totalMs": time.Since(start).Milliseconds()}
 	return gpp.TestResult{OK: true, ServerVersion: "DuckDB " + version, Details: raw(details), Permissions: &gpp.TestPermissions{Level: level}, MetadataUpdate: raw(obj{"serverVersion": "DuckDB " + version}), LatencyMs: time.Since(start).Milliseconds(), Checks: []gpp.TestCheck{{Name: "Open database", OK: true}}}
 }
-func suggest(_ context.Context, _ worker.Session, p gpp.SuggestParams) gpp.Suggestions {
+func suggest(_ context.Context, s worker.Session, p gpp.SuggestParams) gpp.Suggestions {
 	result := gpp.Suggestions{Fields: map[string]gpp.SuggestedField{}}
 	c, err := settings(p.Connection)
 	if err != nil {
-		result.Notes = []string{fileDenied.Error()}
+		result.Notes = []string{fileMessage(err)}
 		return result
 	}
-	if fi, err := os.Stat(c.File); err == nil && fi.Mode().IsRegular() {
-		result.Fields["/file"] = gpp.SuggestedField{Value: c.File, Source: "local file", Options: []gpp.SuggestedOption{{Value: c.File, Label: fi.Name()}}}
+	real, err := localpath.Resolve(c.File, localpath.FollowLocalLinks)
+	if errors.Is(err, localpath.ErrRefused) {
+		result.Notes = []string{err.Error()}
+	}
+	if err != nil {
+		return result
+	}
+	// Only a regular file outside the sensitive roots is offered; a FIFO
+	// or a device is never opened.
+	if fi, err := os.Lstat(real); err == nil && fi.Mode().IsRegular() && s.Protected.CheckFile(real) == nil {
+		result.Fields["/file"] = gpp.SuggestedField{Value: c.File, Source: "local file", Options: []gpp.SuggestedOption{{Value: c.File, Label: filepath.Base(c.File)}}}
 	}
 	return result
 }
@@ -232,7 +253,7 @@ func run(ctx context.Context, s worker.Session, p gpp.ExecuteParams) (gpp.ToolRe
 	}
 	ctx, cancel := q.deadline(ctx, p.Limits)
 	defer cancel()
-	db, err := q.open(ctx, s.Home, writing)
+	db, _, err := q.open(ctx, s, writing)
 	if err != nil {
 		return empty, err
 	}

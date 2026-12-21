@@ -6,7 +6,9 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -16,6 +18,7 @@ import (
 
 	duck "github.com/duckdb/duckdb-go/v2"
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/localpath"
 	"github.com/gaterook/grai/internal/worker"
 )
 
@@ -43,22 +46,35 @@ func settings(c gpp.ConnectionConfig) (config, error) {
 		return v, fileDenied
 	}
 	v.File = strings.TrimSpace(v.File)
-	if !filepath.IsAbs(v.File) || strings.ContainsAny(v.File, "?#\x00") || strings.Contains(v.File, "://") {
+	if strings.ContainsAny(v.File, "?#") || strings.Contains(v.File, "://") {
 		return v, fileDenied
 	}
+	// Every operation reads the settings first: the paths are checked here
+	// before any file-system call on them, and resolved in open.
+	file, err := worker.CheckPath(v.File, worker.UserHome())
+	if err != nil {
+		return v, err
+	}
+	v.File = file
 	v.Options.MaxRows = max(1, min(10000, v.Options.MaxRows))
 	v.Options.MemoryLimitMB = max(64, min(16384, v.Options.MemoryLimitMB))
 	v.Options.Threads = max(1, min(16, v.Options.Threads))
 	v.Options.StatementTimeoutMs = max(100, min(600000, v.Options.StatementTimeoutMs))
 	for i, dir := range v.DataFolders {
-		dir = strings.TrimSpace(dir)
-		if !filepath.IsAbs(dir) || filepath.Dir(dir) == dir {
+		dir, err := worker.CheckPath(strings.TrimSpace(dir), worker.UserHome())
+		if err != nil {
+			return v, err
+		}
+		if filepath.Dir(dir) == dir {
 			return v, fileDenied
 		}
-		v.DataFolders[i] = filepath.Clean(dir)
+		v.DataFolders[i] = dir
 	}
 	return v, nil
 }
+
+// contains compares names only. fileAllowed uses it for names in SQL, which
+// it checks before any file-system call; open compares by identity.
 func contains(parent, child string) bool {
 	if parent == "" || child == "" {
 		return false
@@ -66,33 +82,69 @@ func contains(parent, child string) bool {
 	rel, err := filepath.Rel(parent, child)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
-func (v config) open(ctx context.Context, home string, write bool) (*sql.DB, error) {
-	file, err := filepath.EvalSymlinks(v.File)
-	if err != nil || !filepath.IsAbs(file) || strings.ContainsAny(file, "?#") {
-		return nil, fileDenied
+
+// refusedOr keeps a refused local path, whose message says what to choose
+// instead, and replaces any other error with fallback.
+func refusedOr(err, fallback error) error {
+	if errors.Is(err, localpath.ErrRefused) {
+		return worker.PathRefusal(err)
 	}
-	info, err := os.Stat(file)
+	return fallback
+}
+
+// walFiles are the files DuckDB writes beside a database. Each must be
+// absent or a regular file of its own: a link, folder or FIFO there, or a
+// second name of another file, would take DuckDB's writes elsewhere.
+var walFiles = []string{".wal", ".wal.checkpoint", ".wal.recovery"}
+
+// spillFolder is DuckDB's default folder for spilled data, the database's
+// name with ".tmp". DuckDB never writes there, because open sets
+// temp_directory to empty before any statement; a link, junction or other
+// special file there is still refused, while a folder or file is allowed.
+const spillFolder = ".tmp"
+
+// open checks the database file and the data folders and opens the
+// database. It returns the database file's real path.
+func (v config) open(ctx context.Context, s worker.Session, write bool) (*sql.DB, string, error) {
+	file, err := localpath.Resolve(v.File, localpath.FollowLocalLinks)
+	if err != nil || strings.ContainsAny(file, "?#") {
+		return nil, "", refusedOr(err, fileDenied)
+	}
+	info, err := os.Lstat(file)
 	if err != nil || !info.Mode().IsRegular() {
-		return nil, fileDenied
+		return nil, "", fileDenied
+	}
+	// By identity, so that another spelling of GRAI's home, a link to it or
+	// a second name of one of its folders is found too.
+	root, err := localpath.Resolve(s.Home, localpath.FollowLocalLinks)
+	if err != nil || localpath.Contains(root, file) {
+		return nil, "", fileDenied
+	}
+	// Before the file is read: nothing of a protected file is told.
+	if err := s.Protected.CheckFile(file); err != nil {
+		return nil, "", refusedOr(err, fileDenied)
+	}
+	for _, suffix := range walFiles {
+		sibling, err := os.Lstat(file + suffix)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil || !sibling.Mode().IsRegular() || s.Protected.CheckFile(file+suffix) != nil {
+			return nil, "", fileDenied
+		}
+	}
+	if fi, err := os.Lstat(file + spillFolder); err == nil && !fi.Mode().IsRegular() && !fi.IsDir() {
+		return nil, "", fileDenied
 	}
 	f, err := os.Open(file)
 	if err != nil {
-		return nil, fileDenied
+		return nil, "", fileDenied
 	}
 	var magic [4]byte
 	_, err = f.ReadAt(magic[:], 8)
 	f.Close()
 	if err != nil || string(magic[:]) != "DUCK" {
-		return nil, fileDenied
-	}
-	root, err := filepath.EvalSymlinks(home)
-	if err != nil || contains(root, file) {
-		return nil, fileDenied
-	}
-	for _, suffix := range []string{".wal", ".tmp"} {
-		if fi, err := os.Lstat(file + suffix); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-			return nil, fileDenied
-		}
+		return nil, "", fileDenied
 	}
 	q := url.Values{
 		"access_mode":                  {"READ_ONLY"},
@@ -106,16 +158,22 @@ func (v config) open(ctx context.Context, home string, write bool) (*sql.DB, err
 	}
 	var paths []string
 	for _, folder := range v.DataFolders {
-		real, err := filepath.EvalSymlinks(folder)
-		if err != nil || contains(real, file) || contains(real, root) || contains(root, real) || filepath.Dir(real) == real {
-			return nil, fileDenied
+		real, err := localpath.Resolve(folder, localpath.FollowLocalLinks)
+		if err != nil {
+			return nil, "", refusedOr(err, fileDenied)
 		}
-		if userHome, err := os.UserHomeDir(); err == nil && contains(real, userHome) {
-			return nil, fileDenied
+		if localpath.Contains(real, file) || localpath.Contains(real, root) || localpath.Contains(root, real) || filepath.Dir(real) == real {
+			return nil, "", fileDenied
+		}
+		if s.UserHome != "" && localpath.Contains(real, s.UserHome) {
+			return nil, "", fileDenied
+		}
+		if err := s.Protected.CheckFolder(real); err != nil {
+			return nil, "", refusedOr(err, fileDenied)
 		}
 		fi, err := os.Stat(real)
 		if err != nil || !fi.IsDir() {
-			return nil, fileDenied
+			return nil, "", fileDenied
 		}
 		for _, s := range []string{folder, real} {
 			paths = append(paths, "'"+strings.ReplaceAll(s+string(filepath.Separator), "'", "''")+"'")
@@ -138,7 +196,7 @@ func (v config) open(ctx context.Context, home string, write bool) (*sql.DB, err
 		return nil
 	})
 	if err != nil {
-		return nil, fileDenied
+		return nil, "", fileDenied
 	}
 	db := sql.OpenDB(connector)
 	db.SetMaxOpenConns(1)
@@ -149,9 +207,9 @@ func (v config) open(ctx context.Context, home string, write bool) (*sql.DB, err
  AND current_setting('temp_directory')='' AND current_setting('access_mode')=?`, strings.ToLower(q.Get("access_mode"))).Scan(&locked)
 	if err != nil || !locked {
 		db.Close()
-		return nil, worker.PublicError("Could not verify the DuckDB instance settings.")
+		return nil, "", worker.PublicError("Could not verify the DuckDB instance settings.")
 	}
-	return db, nil
+	return db, file, nil
 }
 func (v config) deadline(ctx context.Context, lim gpp.Limits) (context.Context, context.CancelFunc) {
 	d := int64(v.Options.StatementTimeoutMs)

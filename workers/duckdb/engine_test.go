@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/gaterook/grai/internal/gpp"
-	"github.com/gaterook/grai/internal/worker"
 	"github.com/gaterook/grai/internal/workertest"
 )
 
@@ -27,7 +26,7 @@ func TestEngine(t *testing.T) {
 	c := config{File: f}
 	c.Options.MemoryLimitMB = 128
 	c.Options.Threads = 2
-	db, e = c.open(t.Context(), t.TempDir(), false)
+	db, _, e = c.open(t.Context(), testSession(t.TempDir(), t.TempDir()), false)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -51,7 +50,7 @@ func TestTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	home := t.TempDir()
-	session := worker.Session{Home: home}
+	session := testSession(t.TempDir(), home)
 	dir := t.TempDir()
 	csv := filepath.Join(dir, "a.csv")
 	if err := os.WriteFile(csv, []byte("name\napple\n"), 0600); err != nil {
@@ -59,7 +58,7 @@ func TestTools(t *testing.T) {
 	}
 	conn := gpp.ConnectionConfig{Type: "duckdb", Config: raw(obj{"file": f, "dataFolders": []string{dir}})}
 	cfg, _ := settings(conn)
-	d, problem := cfg.open(ctx, home, false)
+	d, _, problem := cfg.open(ctx, session, false)
 	if problem != nil {
 		t.Fatal(problem)
 	}
@@ -126,7 +125,7 @@ func TestTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = q.open(ctx, filepath.Dir(f), true); err == nil {
+	if _, _, err = q.open(ctx, testSession(t.TempDir(), filepath.Dir(f)), true); err == nil {
 		t.Fatal("opened protected data")
 	}
 }
