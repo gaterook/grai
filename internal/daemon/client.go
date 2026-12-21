@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -205,12 +207,61 @@ type daemonEvent struct {
 	err    error
 }
 
+// inflightRequest is a host request the daemon has not answered yet.
 type inflightRequest struct {
+	id       string // normalizeRPCID(idRaw)
+	seq      uint64 // arrival order, set by inflightTable.add
 	rawLine  []byte
 	idRaw    json.RawMessage
 	method   string
 	toolName string
 	retried  bool
+}
+
+// inflightTable holds the host's requests that wait for the daemon's answer, each id
+// once, so a reconnect replays or fails each of them once, in the order the host sent
+// them. Only the bridge's loop uses it.
+type inflightTable struct {
+	next    uint64
+	entries map[string]inflightRequest
+}
+
+// add holds req under its id. A request that uses the id of one still waiting replaces
+// it, so the id is still replayed or failed once.
+func (t *inflightTable) add(req inflightRequest) {
+	if t.entries == nil {
+		t.entries = make(map[string]inflightRequest)
+	}
+	t.next++
+	req.seq = t.next
+	t.entries[req.id] = req
+}
+
+// answered forgets the request the daemon answered.
+func (t *inflightTable) answered(id string) {
+	delete(t.entries, id)
+}
+
+// cancelled forgets a request the host cancelled. The daemon sends no answer to it
+// (MCP), so the bridge neither replays, fails nor waits for it. An answer that comes
+// anyway still goes to the host, which ignores it.
+func (t *inflightTable) cancelled(id string) {
+	delete(t.entries, id)
+}
+
+func (t *inflightTable) empty() bool {
+	return len(t.entries) == 0
+}
+
+// drain removes every request and returns them in the order the host sent them.
+func (t *inflightTable) drain() []inflightRequest {
+	out := make([]inflightRequest, 0, len(t.entries))
+	for _, req := range t.entries {
+		out = append(out, req)
+	}
+	clear(t.entries)
+	slices.SortFunc(out, func(a, b inflightRequest) int { return cmp.Compare(a.seq, b.seq) })
+	return out
 }
 
 type rpcEnvelope struct {
@@ -219,6 +270,12 @@ type rpcEnvelope struct {
 	Params json.RawMessage `json:"params,omitempty"`
 }
 
+// idempotentReadOnlyTools are the GRAI tools a reconnect may send again. Each only reads
+// GRAI's own state or, for scan_repo_connectors, a repository's files, so a second run
+// changes nothing the first did not (at most a client grant's last-seen time).
+// call_read_tool is not here: whether a connector call only reads is decided at call
+// time, from GRAI's policy and the connector's or external server's metadata, and the
+// daemon that went away may already have run it.
 var idempotentReadOnlyTools = map[string]bool{
 	"grai_status":           true,
 	"list_connections":      true,
@@ -227,7 +284,6 @@ var idempotentReadOnlyTools = map[string]bool{
 	"get_connector_schema":  true,
 	"scan_repo_connectors":  true,
 	"find_tools":            true,
-	"call_read_tool":        true,
 	"approval_card":         true,
 	"approval_status":       true,
 	"list_approvals":        true,
@@ -256,6 +312,18 @@ func normalizeRPCID(raw json.RawMessage) string {
 		return ""
 	}
 	return s
+}
+
+// cancelledRequestID returns the normalized id of the request a notifications/cancelled
+// names, or "" when it names none.
+func cancelledRequestID(params json.RawMessage) string {
+	var p struct {
+		RequestID json.RawMessage `json:"requestId"`
+	}
+	if len(params) == 0 || json.Unmarshal(params, &p) != nil {
+		return ""
+	}
+	return normalizeRPCID(p.RequestID)
 }
 
 func extractToolCallName(params json.RawMessage) string {
@@ -351,8 +419,7 @@ func proxyMCPStdio(ctx context.Context, opts mcpProxyOptions, stdin io.Reader, s
 		initReqID            string
 		initAnswered         bool
 		initializedNotifLine []byte
-		inflight             = make(map[string]inflightRequest)
-		inflightOrder        []string
+		inflight             inflightTable
 		hostClosed           bool
 		stdoutMu             sync.Mutex
 	)
@@ -452,7 +519,7 @@ func proxyMCPStdio(ctx context.Context, opts mcpProxyOptions, stdin io.Reader, s
 							return werr
 						}
 						initAnswered = true
-						delete(inflight, initReqID)
+						inflight.answered(initReqID)
 					}
 					break
 				}
@@ -513,14 +580,7 @@ func proxyMCPStdio(ctx context.Context, opts mcpProxyOptions, stdin io.Reader, s
 	}
 
 	failAllInflight := func(msg string) error {
-		keys := inflightOrder
-		inflightOrder = nil
-		for _, k := range keys {
-			req, ok := inflight[k]
-			if !ok {
-				continue
-			}
-			delete(inflight, k)
+		for _, req := range inflight.drain() {
 			if err := writeHostRPCError(req.idRaw, msg); err != nil {
 				return err
 			}
@@ -539,29 +599,18 @@ func proxyMCPStdio(ctx context.Context, opts mcpProxyOptions, stdin io.Reader, s
 			}
 			return failAllInflight("GRAI daemon restarted; please retry")
 		}
-		// Replay idempotent in-flight requests once; return a clean JSON-RPC error for interrupted mutations.
-		prevKeys := inflightOrder
-		inflightOrder = nil
-		for _, k := range prevKeys {
-			req, ok := inflight[k]
-			if !ok {
-				continue
+		// Replay each idempotent request once, in the order the host sent it, and answer
+		// any other interrupted request with a clean JSON-RPC error the host can retry.
+		for _, req := range inflight.drain() {
+			if activeConn != nil && !req.retried && isIdempotentMCPRequest(req.method, req.toolName) {
+				if _, werr := activeConn.Write(append(append([]byte(nil), req.rawLine...), '\n')); werr == nil {
+					req.retried = true
+					inflight.add(req)
+					continue
+				}
 			}
-			if isIdempotentMCPRequest(req.method, req.toolName) && !req.retried && activeConn != nil {
-				req.retried = true
-				inflight[k] = req
-				inflightOrder = append(inflightOrder, k)
-				if _, werr := activeConn.Write(append(append([]byte(nil), req.rawLine...), '\n')); werr != nil {
-					delete(inflight, k)
-					if err := writeHostRPCError(req.idRaw, "GRAI daemon restarted; please retry"); err != nil {
-						return err
-					}
-				}
-			} else {
-				delete(inflight, k)
-				if err := writeHostRPCError(req.idRaw, "GRAI daemon restarted; please retry"); err != nil {
-					return err
-				}
+			if err := writeHostRPCError(req.idRaw, "GRAI daemon restarted; please retry"); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -587,7 +636,7 @@ func proxyMCPStdio(ctx context.Context, opts mcpProxyOptions, stdin io.Reader, s
 						_ = cw.CloseWrite()
 					}
 				}
-				if len(inflight) == 0 {
+				if inflight.empty() {
 					closeActiveConn()
 					return nil
 				}
@@ -625,6 +674,11 @@ func proxyMCPStdio(ctx context.Context, opts mcpProxyOptions, stdin io.Reader, s
 				initAnswered = false
 			case "notifications/initialized":
 				initializedNotifLine = append([]byte(nil), rawLine...)
+			case "notifications/cancelled":
+				// The daemon still gets the notification, and stops or drops the request.
+				if idKey == "" {
+					inflight.cancelled(cancelledRequestID(env.Params))
+				}
 			}
 
 			if idKey != "" && env.Method != "" {
@@ -632,15 +686,13 @@ func proxyMCPStdio(ctx context.Context, opts mcpProxyOptions, stdin io.Reader, s
 				if env.Method == "tools/call" {
 					toolName = extractToolCallName(env.Params)
 				}
-				if _, exists := inflight[idKey]; !exists {
-					inflightOrder = append(inflightOrder, idKey)
-				}
-				inflight[idKey] = inflightRequest{
+				inflight.add(inflightRequest{
+					id:       idKey,
 					rawLine:  rawLine,
 					idRaw:    append(json.RawMessage(nil), env.ID...),
 					method:   env.Method,
 					toolName: toolName,
-				}
+				})
 			}
 
 			if _, werr := activeConn.Write(append(append([]byte(nil), rawLine...), '\n')); werr != nil {
@@ -677,7 +729,7 @@ func proxyMCPStdio(ctx context.Context, opts mcpProxyOptions, stdin io.Reader, s
 			var env rpcEnvelope
 			if json.Unmarshal([]byte(trimmed), &env) == nil && env.Method == "" {
 				if idKey := normalizeRPCID(env.ID); idKey != "" {
-					delete(inflight, idKey)
+					inflight.answered(idKey)
 					if idKey == initReqID {
 						initAnswered = true
 					}
@@ -690,7 +742,7 @@ func proxyMCPStdio(ctx context.Context, opts mcpProxyOptions, stdin io.Reader, s
 				}
 				return werr
 			}
-			if hostClosed && len(inflight) == 0 {
+			if hostClosed && inflight.empty() {
 				closeActiveConn()
 				return nil
 			}
