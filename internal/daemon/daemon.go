@@ -125,8 +125,15 @@ func Run(ctx context.Context, cfg RunConfig) error {
 		}
 	}
 
+	floor := updater.CheckFloor(home, updater.CurrentBuild())
+	if floor.Refusal != nil {
+		return floor.Refusal
+	}
+	if floor.Warning != "" {
+		log.Print(floor.Warning)
+	}
 	if exe, err := os.Executable(); err == nil {
-		_ = updater.CleanupOldBinary(exe)
+		_ = updater.CleanupOldBinaries(exe)
 	}
 
 	bindLock, err := platform.AcquireBindLock(home)
