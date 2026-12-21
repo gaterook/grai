@@ -770,6 +770,17 @@ func TestConnectionEditAndHelperEndpoints(t *testing.T) {
 		t.Fatalf("POST test-edit failed: status=%d body=%s", status, string(testEditBytes))
 	}
 
+	if status, _ := doJSON(http.MethodGet, "/api/connection-logs", nil, false); status != http.StatusForbidden {
+		t.Fatalf("diagnostics without CSRF: status %d", status)
+	}
+	status, logs := doJSON(http.MethodGet, "/api/connection-logs", nil, true)
+	var report struct{ Items []ops.ConnectionLog }
+	if status != http.StatusOK || json.Unmarshal(logs, &report) != nil || len(report.Items) == 0 ||
+		report.Items[0].Operation != "test" || report.Items[0].Type != "postgres" ||
+		strings.Contains(string(logs), "stageuser") || strings.Contains(string(logs), "WebReplacedPass_7777!") {
+		t.Fatalf("unexpected connection diagnostics: status %d, %d entries", status, len(report.Items))
+	}
+
 	// 12. Helper APIs: /api/connections/{suggest,databases,projects,browse-files}.
 	status, suggBytes := doJSON(http.MethodPost, "/api/connections/suggest", map[string]any{
 		"type":   "http",

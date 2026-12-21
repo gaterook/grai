@@ -11,6 +11,7 @@ import {
   appendPathInput,
   renderSshFields,
   revealSshErrors,
+  clearMysqlConflict,
   compileFormSchemaFields,
   createDatabasePicker,
   createFileBrowser,
@@ -742,6 +743,7 @@ export function mountConnectionEdit(win, options = {}) {
   const notifyEditFieldMutated = pointer => {
     dirtyFields.add(pointer);
     suggestionCtrl?.clearAutoFilled(pointer);
+    clearMysqlConflict(pointer, validationErrors, clearEditFieldError, showError);
     clearEditFieldError(pointer);
     markDirty(true);
     suggestionCtrl?.schedule('both');
@@ -850,6 +852,7 @@ export function mountConnectionEdit(win, options = {}) {
     if (isRecord(schema['x-database-selection'])) {
       const spec = schema['x-database-selection'];
       const picker = createDatabasePicker({
+        onValidationError: applyEditValidationFeedback,
         win,
         doc,
         mode: 'edit',
@@ -1620,7 +1623,7 @@ export function mountConnectionEdit(win, options = {}) {
     };
 
     for (const f of list) {
-      if (isCompactScalar(f)) {
+      if (isCompactScalar(f) || f.pairWithPrevious) {
         pair.push(f);
         if (pair.length === 2) flushPair();
       } else {

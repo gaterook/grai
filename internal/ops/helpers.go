@@ -836,6 +836,9 @@ func probeHTTPHead(ctx context.Context, rawURL string) bool {
 func (e *Engine) DiscoverDatabases(ctx context.Context, req HelperRequest) (*DiscoverDatabasesResult, error) {
 	prep, err := e.prepareHelperCall(ctx, req, !req.Automatic)
 	if err != nil {
+		if !req.Automatic {
+			e.finishConnectionLog(newConnectionLog("discover", req.Type), false, nil, nil)
+		}
 		return nil, err
 	}
 	defer prep.cleanup()
@@ -845,6 +848,11 @@ func (e *Engine) DiscoverDatabases(ctx context.Context, req HelperRequest) (*Dis
 	}
 	out := &DiscoverDatabasesResult{
 		Databases: []string{},
+	}
+	var diagnostic *ConnectionLog
+	if !req.Automatic {
+		diagnostic = newConnectionLog("discover", prep.connType)
+		defer func() { e.finishConnectionLog(diagnostic, out.OK, out.NeedsConfirmation, out.Error) }()
 	}
 	if prep.connType == "mcp-server" {
 		out.Error = &gpp.TestError{
@@ -856,6 +864,7 @@ func (e *Engine) DiscoverDatabases(ctx context.Context, req HelperRequest) (*Dis
 
 	callTaint := newDraftCallTaint()
 	defer callTaint.Clear()
+	defer diagnostic.maskTargets(callTaint.taint)
 	for _, b := range prep.overrides {
 		callTaint.AddBytes(b)
 	}
@@ -871,6 +880,9 @@ func (e *Engine) DiscoverDatabases(ctx context.Context, req HelperRequest) (*Dis
 		cfgBytes, merr := json.Marshal(cfgMap)
 		if merr != nil {
 			return nil, fmt.Errorf("%w: invalid config JSON: %v", ErrInvalidInput, merr)
+		}
+		if hop == 0 {
+			diagnostic.targets(cfgBytes)
 		}
 		callID, _ := randomPrefixedID("disc_")
 		connCfg, _ := gpp.ConnectionConfig{

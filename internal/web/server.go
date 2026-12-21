@@ -587,6 +587,9 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/connector-types/{type}/package", s.apiGuard(s.downloads.handle))
 	mux.HandleFunc("POST /api/form-tickets", s.apiGuard(s.apiCreateFormTicket))
 
+	mux.HandleFunc("GET /api/connection-logs", s.apiGuard(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"items": s.engine.ConnectionLogs(ops.MaxConnectionLogs)})
+	}))
 	mux.HandleFunc("GET /api/connections", s.apiGuard(s.apiListConnections))
 	mux.HandleFunc("POST /api/connections", s.apiGuard(s.apiSaveDirectConnection))
 	mux.HandleFunc("POST /api/connections/health", s.apiGuard(s.apiCheckAllConnectionsHealth))

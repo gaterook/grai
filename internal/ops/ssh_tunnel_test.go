@@ -469,6 +469,9 @@ func testRedisSSHTunnel(t *testing.T, eng *Engine) {
 	if len(testRes.AutoTrustedHostKeys) != 1 {
 		t.Fatalf("expected 1 auto-trusted SSH host key, got %+v", testRes.AutoTrustedHostKeys)
 	}
+	if logs := eng.ConnectionLogs(0); len(logs) != 1 || logs[0].Code != "OK" || logs[0].SSH != "" {
+		t.Fatalf("expected one completed Redis test across TOFU retries, got %+v", logs)
+	}
 	tk := testRes.AutoTrustedHostKeys[0]
 	if tk.Host != "127.0.0.1" || tk.Port != sshSrv.Port || tk.Fingerprint == "" {
 		t.Fatalf("unexpected autoTrustedHostKey metadata: %+v", tk)

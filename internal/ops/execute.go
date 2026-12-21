@@ -86,7 +86,7 @@ func (t *taintWithFingerprints) Clear() {
 
 // runConnectorTest tests a connection. A saved connection is tested on its
 // module's shared worker, unsaved settings on a disposable worker of their own.
-func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionConfig, provider gpp.SecretProvider, caller testCaller) (gpp.TestResult, error) {
+func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionConfig, provider gpp.SecretProvider, caller testCaller, diagnostic *ConnectionLog) (gpp.TestResult, error) {
 	if err := e.checkDispatchPaths(connCfg.Type, connCfg.Config); err != nil {
 		return gpp.TestResult{Error: &gpp.TestError{Code: "LOCAL_FILE", Message: err.Error()}}, nil
 	}
@@ -160,6 +160,7 @@ func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionCon
 		callTaint = newConnectionCallTaint(connCfg.Name, connCfg.Type, connCfg.Config)
 	}
 	defer callTaint.Clear()
+	defer diagnostic.maskTargets(callTaint.taint)
 
 	allowedFields := mergeFieldLists(connCfg.SecretFields, mod.SecretPointers)
 	callID, _ := randomPrefixedID("test_")
@@ -364,7 +365,7 @@ func (e *Engine) CheckConnectionHealth(ctx context.Context, idOrName string) (Co
 		_ = json.Unmarshal(conn.ConfigJSON, &cfgMap)
 		if autoTrustHostKeyEnabled(cfgMap) {
 			tCtx, cancelT := context.WithTimeout(ctx, healthHostStartTimeout)
-			tr, terr := e.TestConnection(tCtx, conn.ID)
+			tr, terr := e.testConnection(tCtx, conn.ID, false, false)
 			cancelT()
 			if terr == nil {
 				h := e.healthFromTestResult(tr, callTaint.taint)

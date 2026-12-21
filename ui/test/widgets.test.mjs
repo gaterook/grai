@@ -4596,3 +4596,124 @@ test('Activity follows cursors for one fixed range and polls only while visible'
   await h.advance(60000);
   assert.equal(queries.length, 4);
 });
+
+test('MySQL keeps TLS and key retrieval together without changing explicit transport choices', async () => {
+  const { configSchema: schema } = JSON.parse(await readFile(new URL('../../workers/descriptors/mysql.json', screensDir), 'utf8'));
+  const fields = compileSchemaFields(schema, 'dev');
+  const ssl = '/connection/sslMode';
+  const key = '/advanced/allowPublicKeyRetrieval';
+  assert.deepEqual(fields.filter(f => f.advanced).slice(0, 2).map(f => f.pointer), [ssl, key]);
+  assert.ok(fields.every(f => f.sectionKey !== 'advanced' || f.advanced));
+  assert.ok(fields.some(f => f.sectionKey === 'sshTunnel' && !f.advanced));
+  const tls = fields.find(f => f.pointer === ssl);
+  assert.match(tls.options.find(o => o.value === 'auto').label, /verify CA and host name/);
+  assert.match(tls.description, /requires TLS.*SSH/);
+  for (const [mode, allowed, conflict] of [['disable', false, true], ['disable', true, false], ['auto', false, false]]) {
+    const values = new Map([[ssl, mode], [key, allowed]]);
+    const result = validateSchemaFields({ fields, values });
+    assert.equal(Boolean(result.errorsByPointer[ssl]), conflict);
+    assert.equal(values.get(key), allowed);
+    assert.equal(values.get(ssl), mode);
+  }
+});
+
+test('MySQL edit blocks discovery, test and save before POST until the user resolves the TLS conflict', async t => {
+  const { configSchema: schema } = JSON.parse(await readFile(new URL('../../workers/descriptors/mysql.json', screensDir), 'utf8'));
+  const calls = [];
+  const h = createWindow(connEditHtml, {
+    mode: 'loopback',
+    bootstrap: { mode: 'loopback', csrfToken: 'test', initialData: {
+      id: 'cn_mysql', name: 'demo-mysql', type: 'mysql', env: 'dev', enabled: true, schema,
+      config: { connection: { host: 'mysql.example.test', port: 3306, databases: ['demo'], sslMode: 'auto' },
+        credentials: { user: 'reader' }, advanced: { allowPublicKeyRetrieval: false } },
+    } },
+    fetchImpl: async (url, init) => {
+      calls.push({ url, body: init.body && JSON.parse(init.body) });
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, databases: ['demo'] }) };
+    },
+  });
+  const edit = mountConnectionEdit(h.win);
+  t.after(() => edit.destroy());
+  await settle();
+  const advanced = h.el('advanced-body');
+  const ssl = advanced.querySelector('[data-field-pointer="/connection/sslMode"]');
+  const allow = advanced.querySelector('[data-field-pointer="/advanced/allowPublicKeyRetrieval"]');
+  const load = h.el('edit-discovery-fields').querySelector('[data-db-picker-action="load"]');
+  assert.equal(allow.checked, false);
+  ssl.value = 'disable';
+  ssl.dispatchEvent(new FakeEvent('change'));
+  for (const button of [load, h.el('test-edit-button'), h.el('save-changes-button')]) {
+    if (!advanced.hidden) h.el('advanced-toggle').click();
+    button.click();
+    await settle();
+    assert.equal(advanced.hidden, false);
+    assert.equal(h.document.activeElement, ssl);
+    assert.equal(ssl.getAttribute('aria-invalid'), 'true');
+    assert.match(h.el('edit-error-message').textContent, /Auto for TLS.*trusted development MySQL/);
+    assert.equal(allow.checked, false);
+    assert.equal(calls.length, 0);
+  }
+  allow.checked = true;
+  allow.dispatchEvent(new FakeEvent('change'));
+  assert.equal(ssl.getAttribute('aria-invalid'), null);
+  assert.equal(h.el('edit-error').hidden, true);
+  load.click();
+  await settle();
+  assert.equal(calls[0].url, '/api/connections/databases');
+  assert.equal(calls[0].body.config.connection.sslMode, 'disable');
+  assert.equal(calls[0].body.config.advanced.allowPublicKeyRetrieval, true);
+});
+
+test('Connection logs are browser-only, fetched on demand and isolated from Activity', async t => {
+  const demo = await openOverview(t, { activity: [] });
+  assert.equal(demo.el('ac-logs').hidden, true);
+  let requests = 0;
+  const checks = [
+    { time: '2026-12-20T16:14:50Z', operation: 'test', type: 'postgres', durationMs: 0, code: 'OK' },
+    { time: '2026-12-20T16:14:49Z', operation: 'test', type: 'ssh', durationMs: 3, code: 'NEEDS_CONFIRMATION' },
+    { time: '2026-12-20T16:14:51Z', operation: 'discover', type: 'mysql', database: 'db.example.test:3306',
+      ssh: 'ssh.example.test:22', sslMode: 'auto', allowPublicKeyRetrieval: false, durationMs: 236,
+      code: 'TLS', message: 'Server requires TLS.', password: 'no-display', privateKey: 'no-display' },
+  ];
+  const h = await openOverview(t, undefined, async (path, init) => {
+    let items = [];
+    if (path === '/api/connection-logs') {
+      assert.equal(init.method, 'GET');
+      requests++;
+      if (requests === 1) items = checks;
+      if (requests === 3) throw new Error('no-display');
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify({ items }) };
+  });
+  const dialog = h.el('ac-logs-dialog');
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; dialog.dispatchEvent(new FakeEvent('close')); };
+  const rows = h.el('ac-logs-rows');
+  h.el('tab-activity').click();
+  await settle();
+  assert.equal(requests, 0);
+  assert.equal(h.el('ac-logs').hidden, false);
+  h.el('ac-logs').click();
+  assert.equal(dialog.open, true);
+  await settle();
+  assert.equal(rows.children.length, 3);
+  assert.equal(h.el('ac-logs-summary').textContent, '3 checks · 1 failed');
+  assert.match(rows.children[0].textContent, /Load databases.*mysql.*db.example.test:3306.*ssh.example.test:22.*auto.*Key retrieval · Off.*TLS.*236 ms.*Server requires TLS/);
+  assert.match(rows.children[1].textContent, /Test connection.*OK.*0 ms/);
+  assert.doesNotMatch(dialog.textContent, /no-display/);
+  assert.equal(h.el('ac-calls-count').textContent, '0');
+  assert.equal(h.el('ac-changes-count').textContent, '0');
+  assert.doesNotMatch(h.el('activity-tbody').textContent, /db.example.test/);
+  h.el('ac-logs-refresh').click();
+  await settle();
+  assert.equal(rows.children.length, 0);
+  assert.match(h.el('ac-logs-state').textContent, /No checks yet/);
+  h.el('ac-logs-refresh').click();
+  await settle();
+  assert.match(h.el('ac-logs-state').textContent, /Could not load/);
+  assert.doesNotMatch(dialog.textContent, /no-display/);
+  assert.equal(h.el('ac-logs-refresh').disabled, false);
+  h.el('ac-logs-close').click();
+  assert.equal(dialog.open, false);
+  assert.equal(requests, 3);
+});

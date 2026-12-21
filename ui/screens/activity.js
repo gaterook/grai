@@ -60,6 +60,87 @@ export function mountActivity(win, actions) {
   ac('export-wrap').hidden = !actions.download;
   ac('views').hidden = !actions.download;
 
+  // Local diagnostics never enter the audit rows, filters or downloads.
+  const logDialog = ac('logs-dialog');
+  const logRows = ac('logs-rows');
+  const logTone = code => code === 'OK' ? 'success' : code === 'NEEDS_CONFIRMATION' ? 'warning' : 'danger';
+  let logRequest = 0;
+  function logRow(item) {
+    const row = add(logRows, 'tr');
+    const stamp = Date.parse(item.time);
+    const when = add(row, 'td');
+    if (Number.isFinite(stamp)) {
+      const time = add(when, 'time', 'grai-log-time', new Date(stamp).toLocaleTimeString('en-GB'));
+      time.setAttribute('datetime', item.time);
+      add(when, 'div', 'gw-fg-muted', shortDate.format(stamp));
+    } else when.textContent = '—';
+    const check = add(row, 'td');
+    add(check, 'strong', '', item.operation === 'discover' ? 'Load databases' : 'Test connection');
+    add(check, 'div', 'gw-fg-muted', item.type);
+    const target = add(row, 'td', 'gw-mono');
+    if (item.database) add(target, 'div', '', item.database);
+    if (item.ssh) add(target, 'div', 'gw-fg-muted', 'SSH · ' + item.ssh);
+    if (!item.database && !item.ssh) target.textContent = '—';
+    const settings = add(row, 'td');
+    if (item.sslMode) add(settings, 'div', '', 'SSL · ' + (item.sslMode === 'disable' ? 'Off' : item.sslMode));
+    if (typeof item.allowPublicKeyRetrieval === 'boolean') {
+      add(settings, 'div', 'gw-fg-muted', 'Key retrieval · ' + (item.allowPublicKeyRetrieval ? 'On' : 'Off'));
+    }
+    if (!settings.textContent) settings.textContent = '—';
+    const result = add(row, 'td');
+    add(result, 'span', 'gw-badge gw-badge--wrap gw-badge--' + logTone(item.code), item.code || 'Unknown');
+    if (Number.isFinite(item.durationMs)) add(result, 'span', 'gw-fg-muted', ' ' + number(item.durationMs) + ' ms');
+    if (item.message) add(result, 'div', '', item.message);
+  }
+  function clearLogs() {
+    logRequest++;
+    logRows.replaceChildren();
+    ac('logs-table').hidden = true;
+    ac('logs-summary').textContent = '';
+    ac('logs-state').hidden = false;
+    ac('logs-refresh').disabled = false;
+  }
+  async function refreshLogs() {
+    const request = ++logRequest;
+    const status = ac('logs-state');
+    ac('logs-refresh').disabled = true;
+    if (status.hidden) ac('logs-summary').textContent = 'Refreshing…';
+    else status.textContent = 'Loading connection checks…';
+    try {
+      const data = await actions.fetchLogs();
+      if (request !== logRequest || !logDialog.open) return;
+      const items = data.items.slice().sort((a, b) => Date.parse(b.time) - Date.parse(a.time)).slice(0, 100);
+      logRows.replaceChildren();
+      items.forEach(logRow);
+      ac('logs-table').hidden = !items.length;
+      status.hidden = !!items.length;
+      status.textContent = items.length ? '' : 'No checks yet. Test a connection or load databases to see results here.';
+      ac('logs-summary').textContent = items.length + (items.length === 1 ? ' check' : ' checks') +
+        ' · ' + items.filter(item => logTone(item.code) === 'danger').length + ' failed';
+      ac('logs-body').scrollTop = 0;
+    } catch (error) {
+      if (request !== logRequest || !logDialog.open) return;
+      clearLogs();
+      status.textContent = [401, 403].includes(error.status) ? 'Session expired. Run grai ui to open a new session.'
+        : 'Could not load connection checks. Try Refresh.';
+    } finally {
+      if (request === logRequest) ac('logs-refresh').disabled = false;
+    }
+  }
+  if (actions.fetchLogs) {
+    ac('logs').hidden = false;
+    icon(ac('logs-icon'), 'logs');
+    icon(ac('logs-refresh'), 'refresh');
+    on(ac('logs'), 'click', () => {
+      logDialog.showModal();
+      void refreshLogs();
+    });
+    on(ac('logs-refresh'), 'click', refreshLogs);
+    on(ac('logs-close'), 'click', () => logDialog.close());
+    on(logDialog, 'close', clearLogs);
+    on(win, 'pagehide', () => { if (logDialog.open) logDialog.close(); });
+  }
+
   function age(time) {
     if (!Number.isFinite(time)) return '—';
     const seconds = Math.floor((Date.now() - time) / 1000);
@@ -454,7 +535,7 @@ export function mountActivity(win, actions) {
   });
   on(search, 'input', () => { shown = pageSize; render(); });
   on(doc, 'keydown', event => {
-    if (!active || event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey ||
+    if (!active || logDialog.open || event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey ||
         ['INPUT', 'SELECT', 'TEXTAREA'].includes(event.target?.tagName)) return;
     event.preventDefault();
     search.focus();
@@ -532,10 +613,13 @@ export function mountActivity(win, actions) {
     activate(next) {
       if (next === active) return;
       active = next;
+      if (!next && logDialog.open) logDialog.close();
       if (active && actions.fetchPage) void refresh();
       else schedule();
     },
     destroy() {
+      if (logDialog.open) logDialog.close();
+      clearLogs();
       generation++;
       active = false;
       win.clearTimeout(timer);

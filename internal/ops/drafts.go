@@ -349,6 +349,9 @@ func (e *Engine) TestDraftWithOptions(ctx context.Context, draftID string, opts 
 	var trustedKeys []gpp.AutoTrustedHostKey
 	var mergedPatch map[string]any
 	var res gpp.TestResult
+	diagnostic := newConnectionLog("test", d.Type)
+	diagnostic.targets(d.ConfigJSON)
+	defer e.logTest(diagnostic, &res)
 
 	for hop := 0; hop <= maxSSHAutoTrustHops; hop++ {
 		connCfg := gpp.ConnectionConfig{
@@ -364,7 +367,7 @@ func (e *Engine) TestDraftWithOptions(ctx context.Context, draftID string, opts 
 		if opts.ByPerson {
 			caller = draftByPerson
 		}
-		res, err = e.runConnectorTest(ctx, connCfg, provider, caller)
+		res, err = e.runConnectorTest(ctx, connCfg, provider, caller, diagnostic)
 		if err != nil {
 			return res, err
 		}
@@ -444,6 +447,10 @@ func (e *Engine) TestConnection(ctx context.Context, idOrName string) (gpp.TestR
 
 // TestConnectionWithOptions tests a committed connection, optionally forcing explicit trust of a host-key confirmation patch.
 func (e *Engine) TestConnectionWithOptions(ctx context.Context, idOrName string, forceTrust bool) (gpp.TestResult, error) {
+	return e.testConnection(ctx, idOrName, forceTrust, true)
+}
+
+func (e *Engine) testConnection(ctx context.Context, idOrName string, forceTrust, explicit bool) (gpp.TestResult, error) {
 	conn, err := e.savedConnection(ctx, idOrName)
 	if err != nil {
 		return gpp.TestResult{}, err
@@ -453,6 +460,12 @@ func (e *Engine) TestConnectionWithOptions(ctx context.Context, idOrName string,
 	var trustedKeys []gpp.AutoTrustedHostKey
 	var mergedPatch map[string]any
 	var res gpp.TestResult
+	var diagnostic *ConnectionLog
+	if explicit {
+		diagnostic = newConnectionLog("test", conn.Type)
+		diagnostic.targets(conn.ConfigJSON)
+		defer e.logTest(diagnostic, &res)
+	}
 
 	for hop := 0; hop <= maxSSHAutoTrustHops; hop++ {
 		connCfg := gpp.ConnectionConfig{
@@ -466,7 +479,7 @@ func (e *Engine) TestConnectionWithOptions(ctx context.Context, idOrName string,
 			SecretFields: fields,
 		}
 		provider := &connSecretProvider{store: e.store, conn: conn}
-		res, err = e.runConnectorTest(ctx, connCfg, provider, savedConnection)
+		res, err = e.runConnectorTest(ctx, connCfg, provider, savedConnection, diagnostic)
 		if err != nil {
 			return res, err
 		}

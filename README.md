@@ -65,6 +65,10 @@ On the map, select a service or app to inspect its access. Each service has its 
 
 **Activity** separates agent calls from setup changes. Search with `decision:denied tool:sql_* env:prod`, choose a time range or select a bar to zoom. **Events** lists individual audit records, including separate approval phases. **Traces** groups related records. Expand a row to inspect details. CSV and JSON exports contain only filtered metadata. Saved views stay in this browser on the current local origin.
 
+Open **Activity → Connection logs** or run `grai logs --limit 5` after **Load databases** or **Test connection**. The daemon holds the last 100 explicit checks in memory until it stops. Entries show the operation, duration and outcome. SQL checks can include database and SSH addresses and ports, SSL mode and the MySQL public key retrieval setting. The log excludes usernames, passwords, keys, database names and raw server replies. It stays out of audit exports and MCP responses.
+
+For MySQL over SSH, enter the database address as seen from the SSH server. Use `127.0.0.1` only if MySQL listens there on that machine. Under **Advanced settings**, **Auto** requires TLS and verifies the certificate and host name. For a trusted development database without TLS, choose **Off** and **Allow public key retrieval** together. If loading names fails, the diagnostic distinguishes SSH setup, MySQL sign-in and database discovery.
+
 ### 1. Connect your AI client
 
 ```bash
@@ -167,6 +171,7 @@ grai secret set --draft <id> --field /credentials/password
 grai tools list|find|mode
 grai approvals list|show|approve|reject
 grai activity [--limit 50] [--verify-chain]
+grai logs [--limit 1-100] [--json]  # Recent connection checks in this daemon session
 grai clients list|revoke <id>
 grai clients connect <codex|claude-desktop|claude-code|cursor>
 grai clients refresh [--no-cli] [--json]

@@ -185,16 +185,16 @@ func (w *worker) tunnel(ctx context.Context, p gpp.ExecuteParams, q query, timeo
 	pivot.cfg.Connection.SSLMode = ""
 	ip, port, err := pivot.target(ctx, p.Egress)
 	if err != nil {
-		return nil, err
+		return nil, q.probeFailure(err, "SSH_CONNECT")
 	}
 	addr := net.JoinHostPort(t.Host, strconv.Itoa(port))
 	auth, err := w.tunnelAuth(ctx, p, t)
 	if err != nil {
-		return nil, err
+		return nil, q.probeFailure(err, "SSH_CREDENTIALS")
 	}
 	raw, err := (&net.Dialer{Timeout: timeout}).DialContext(ctx, "tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
 	if err != nil {
-		return nil, errDestination
+		return nil, q.probeFailure(errDestination, "SSH_CONNECT")
 	}
 	_ = raw.SetDeadline(time.Now().Add(timeout))
 	stop := context.AfterFunc(ctx, func() { raw.Close() })
@@ -204,19 +204,28 @@ func (w *worker) tunnel(ctx context.Context, p gpp.ExecuteParams, q query, timeo
 	sshConn, chans, reqs, err := ssh.NewClientConn(raw, addr, config)
 	if err != nil {
 		raw.Close()
-		return nil, err
+		var confirmation *hostConfirmation
+		var keyError *knownhosts.KeyError
+		var revoked *knownhosts.RevokedError
+		switch {
+		case errors.As(err, &confirmation):
+			return nil, err
+		case errors.Is(err, errDestination), errors.As(err, &keyError), errors.As(err, &revoked):
+			return nil, q.probeFailure(err, "SSH_HOST_KEY")
+		}
+		return nil, q.probeFailure(err, "SSH_HANDSHAKE")
 	}
 	client := ssh.NewClient(sshConn, chans, reqs)
 	target, err := t.Docker.Resolve(ctx, client, q.cfg.Connection.Host, p.Egress)
 	if err != nil {
 		client.Close()
-		return nil, err
+		return nil, q.probeFailure(err, "SSH_DOCKER")
 	}
 	dest := net.JoinHostPort(target, strconv.Itoa(q.port()))
 	channel, err := client.DialContext(ctx, "tcp", dest)
 	if err != nil {
 		client.Close()
-		return nil, errDestination
+		return nil, q.probeFailure(errDestination, "SSH_FORWARD")
 	}
 	_ = raw.SetDeadline(time.Time{})
 	return shared.ForwardedConn(channel, client, raw), nil

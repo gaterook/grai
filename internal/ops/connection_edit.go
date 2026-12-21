@@ -133,6 +133,9 @@ func (e *Engine) TestConnectionEdit(ctx context.Context, idOrName string, req Te
 	if err != nil {
 		return gpp.TestResult{}, err
 	}
+	var res gpp.TestResult
+	diagnostic := newConnectionLog("test", conn.Type)
+	defer e.logTest(diagnostic, &res)
 
 	testEnv := conn.Env
 	if strings.TrimSpace(req.Env) != "" {
@@ -158,7 +161,8 @@ func (e *Engine) TestConnectionEdit(ctx context.Context, idOrName string, req Te
 	}
 
 	if err := e.checkLocalPathSettings(conn.Type, cfgMap); err != nil {
-		return gpp.TestResult{Error: &gpp.TestError{Code: "LOCAL_FILE", Message: err.Error()}}, nil
+		res.Error = &gpp.TestError{Code: "LOCAL_FILE", Message: err.Error()}
+		return res, nil
 	}
 	overrides, overrideSources, _, cleanup, err := e.resolveEditSecrets(ctx, req.Secrets, req.SecretSources)
 	if err != nil {
@@ -175,7 +179,6 @@ func (e *Engine) TestConnectionEdit(ctx context.Context, idOrName string, req Te
 
 	var trustedKeys []gpp.AutoTrustedHostKey
 	var mergedPatch map[string]any
-	var res gpp.TestResult
 
 	for hop := 0; hop <= maxSSHAutoTrustHops; hop++ {
 		cfgBytes, merr := json.Marshal(cfgMap)
@@ -197,9 +200,12 @@ func (e *Engine) TestConnectionEdit(ctx context.Context, idOrName string, req Te
 			Config:       json.RawMessage(cfgBytes),
 			SecretFields: allSecretFields,
 		}
+		if hop == 0 {
+			diagnostic.targets(cfgBytes)
+		}
 		// A draft test keeps its secrets in a per-call mask.Taint only (never in the
 		// process-wide SecretFingerprints) and runs on a disposable worker.
-		res, err = e.runConnectorTest(ctx, connCfg, provider, draftByPerson)
+		res, err = e.runConnectorTest(ctx, connCfg, provider, draftByPerson, diagnostic)
 		if err != nil {
 			return res, err
 		}

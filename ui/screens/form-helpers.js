@@ -533,6 +533,21 @@ function fhFormPropertyEntries(properties) {
   return entries;
 }
 
+const FH_MYSQL_SSL = '/connection/sslMode';
+const FH_MYSQL_KEY = '/advanced/allowPublicKeyRetrieval';
+const FH_MYSQL_CONFLICT = 'SSL and public key retrieval are both off. Choose Auto for TLS. For a trusted development MySQL server without TLS, select “Allow public key retrieval”.';
+
+function fhMysqlConflict(values) {
+  return fhReadFieldValue(values, FH_MYSQL_SSL) === 'disable' && fhReadFieldValue(values, FH_MYSQL_KEY) === false;
+}
+
+export function clearMysqlConflict(pointer, errors, clearField, showError) {
+  if ((pointer === FH_MYSQL_KEY || pointer === FH_MYSQL_SSL) && errors[FH_MYSQL_SSL] === FH_MYSQL_CONFLICT) {
+    clearField(FH_MYSQL_SSL);
+    if (!Object.keys(errors).length) showError('');
+  }
+}
+
 export function compileFormSchemaFields(schema, env = 'dev', secretFields = [], currentValues = null) {
   const normEnv = String(env || 'dev').toLowerCase();
   const secretSet = new Set(Array.isArray(secretFields) ? secretFields.map(f => (fhIsRecord(f) ? f.pointer : f)) : []);
@@ -699,6 +714,20 @@ export function compileFormSchemaFields(schema, env = 'dev', secretFields = [], 
   }
 
   walk(schema, [], null, false, 0, new Set(), null);
+  // MySQL puts TLS in connection (x-section) and key retrieval in advanced.
+  // Present both in one disclosure without changing their paths or defaults.
+  const key = fields.find(f => f.pointer === FH_MYSQL_KEY);
+  const ssl = key && fields.find(f => f.pointer === FH_MYSQL_SSL);
+  if (ssl) {
+    for (const field of fields) if (field.sectionKey === 'advanced') field.advanced = true;
+    const auto = ssl.options.find(o => o.value === 'auto');
+    if (auto) auto.label = 'Auto (verify CA and host name)';
+    ssl.description = 'Auto requires TLS and verifies the CA and host name.' + (normEnv === 'dev'
+      ? ' If a trusted development server lacks TLS, connect over SSH, choose Off and enable public key retrieval.' : '');
+    key.description = 'Use only with a trusted MySQL server. Without TLS, a fake server could capture your password.';
+    key.pairWithPrevious = true;
+    return [ssl, key, ...fields.filter(f => f !== ssl && f !== key)];
+  }
   return fields;
 }
 
@@ -2564,15 +2593,21 @@ export function createDatabasePicker(opts = {}) {
 
   const load = async (trustHostKey = false, automatic = false) => {
     if (!canDiscover() || loading || destroyed) return;
+    const type = opts.getType?.() || '';
+    const config = opts.getConfig?.() || {};
+    if (type === 'mysql' && fhMysqlConflict(config)) {
+      if (!automatic) opts.onValidationError?.(fhValidationResult({ [FH_MYSQL_SSL]: FH_MYSQL_CONFLICT }, ['advanced']));
+      return;
+    }
     loading = true;
     statusText = 'Loading databases…';
     statusTone = 'muted';
     render();
 
     const body = {
-      type: opts.getType?.() || '',
+      type,
       env: opts.getEnv?.() || 'dev',
-      config: opts.getConfig?.() || {},
+      config,
       secrets: opts.getSecrets?.() || {},
       trustHostKey: Boolean(trustHostKey),
     };
@@ -3518,6 +3553,10 @@ export function validateSchemaFields({
     }
   };
 
+  if (fhMysqlConflict(effectiveValues)) {
+    recordError(FH_MYSQL_SSL, FH_MYSQL_CONFLICT, compiled.find(f => f.pointer === FH_MYSQL_SSL));
+  }
+
   // Inactive optional host sections (empty sshTunnel.host / jump.host) are omitted & never required!
   const inactiveOptionalRoots = new Set();
   for (const rootKey of FH_OPTIONAL_HOST_SECTIONS) {
@@ -3741,6 +3780,10 @@ export function validateSchemaFields({
     }
   }
 
+  return fhValidationResult(errorsByPointer, collapsedSet);
+}
+
+function fhValidationResult(errorsByPointer, collapsedSet) {
   const invalidPointers = Object.keys(errorsByPointer);
   const firstInvalidPointer = invalidPointers[0] || null;
   const firstError = firstInvalidPointer ? errorsByPointer[firstInvalidPointer] : null;
