@@ -2,6 +2,7 @@ package cassandra
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -154,6 +155,8 @@ type seed struct {
 	ctx     context.Context
 	address string
 	secure  bool
+	// watch guards the connections of one open.
+	watch *watch
 }
 
 var unavailable = worker.PublicError("Cassandra did not answer in the configured data center. Check contact points, credentials and TLS.")
@@ -238,6 +241,11 @@ func (t tunneledConn) RemoteAddr() net.Addr {
 	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9042}
 }
 func (s seed) DialHost(ctx context.Context, _ *gocql.HostInfo) (*gocql.DialedHost, error) {
+	// After a refusal, gocql gets no more connections: reconnecting would
+	// only meet the server that sent it.
+	if err := s.watch.dial(); err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(s.ctx, cancel)
@@ -249,7 +257,7 @@ func (s seed) DialHost(ctx context.Context, _ *gocql.HostInfo) (*gocql.DialedHos
 	if _, ok := conn.RemoteAddr().(*net.TCPAddr); !ok {
 		conn = tunneledConn{conn}
 	}
-	return &gocql.DialedHost{Conn: conn, DisableCoalesce: true}, nil
+	return &gocql.DialedHost{Conn: newGuard(conn, s.watch), DisableCoalesce: true}, nil
 }
 
 type client struct {
@@ -260,6 +268,16 @@ type client struct {
 	limits  gpp.Limits
 	session *gocql.Session
 	secure  bool
+	watch   *watch
+}
+
+// refused returns the first refusal of the guard in place of err, which is
+// then most likely its consequence.
+func (c *client) refused(err error) error {
+	if r := c.watch.refusal(); r != nil {
+		return r
+	}
+	return err
 }
 
 func open(ctx context.Context, w worker.Session, cfg gpp.ConnectionConfig, s settings, limits gpp.Limits, draft bool) (*client, error) {
@@ -278,6 +296,7 @@ func open(ctx context.Context, w worker.Session, cfg gpp.ConnectionConfig, s set
 			return nil, worker.PublicError("The Cassandra login is unavailable.")
 		}
 	}
+	var refused error
 	for _, address := range s.ContactPoints {
 		if ctx.Err() != nil {
 			break
@@ -291,9 +310,13 @@ func open(ctx context.Context, w worker.Session, cfg gpp.ConnectionConfig, s set
 		if err := point.detect(cfgDB.ConnectTimeout); err != nil {
 			continue
 		}
-		cfgDB.HostDialer = point
 		cfgDB.ProtoVersion = 4
-		cfgDB.DisableInitialHostLookup = true
+		// The control connection reads system.local and system.peers once,
+		// and the guard's host filter keeps every pool to the control host.
+		cfgDB.DisableInitialHostLookup = false
+		// Servers then describe the columns of every page of rows, which the
+		// guard checks.
+		cfgDB.DisableSkipMetadata = true
 		cfgDB.Events.DisableNodeStatusEvents = true
 		cfgDB.Events.DisableSchemaEvents = true
 		cfgDB.Events.DisableTopologyEvents = true
@@ -311,6 +334,9 @@ func open(ctx context.Context, w worker.Session, cfg gpp.ConnectionConfig, s set
 		if s.Advanced.StatementTimeoutMs > 0 {
 			cfgDB.Timeout = min(cfgDB.Timeout, time.Duration(max(100, min(600000, s.Advanced.StatementTimeoutMs)))*time.Millisecond)
 		}
+		point.watch = newWatch(cfgDB.Timeout, cfgDB.NumConns)
+		cfgDB.HostDialer = point
+		cfgDB.HostFilter = point.watch
 		if s.scope(name{}, false) == "" && !draft {
 			cfgDB.Keyspace = s.Keyspace
 		}
@@ -319,15 +345,19 @@ func open(ctx context.Context, w worker.Session, cfg gpp.ConnectionConfig, s set
 		}
 		session, err := cfgDB.CreateSession()
 		if err != nil {
+			refused = cmp.Or(refused, point.watch.refusal())
 			continue
 		}
 		var dc string
 		if err := session.Query("SELECT data_center FROM system.local").ScanContext(ctx, &dc); err != nil || !draft && dc != s.LocalDataCenter {
 			session.Close()
+			refused = cmp.Or(refused, point.watch.refusal())
 			continue
 		}
 		s.LocalDataCenter = dc
-		return &client{settings: s, w: w, cfg: cfg, ctx: ctx, limits: limits, session: session, secure: point.secure}, nil
+		return &client{settings: s, w: w, cfg: cfg, ctx: ctx, limits: limits, session: session, secure: point.secure, watch: point.watch}, nil
 	}
-	return nil, unavailable
+	// A contact point whose server the guard refused says why, unless
+	// another answered.
+	return nil, cmp.Or(refused, error(unavailable))
 }

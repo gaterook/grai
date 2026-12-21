@@ -120,7 +120,7 @@ func testConnection(ctx context.Context, w worker.Session, p gpp.TestParams) gpp
 	}
 	defer c.session.Close()
 	rows, err := c.read("SELECT * FROM system.local", 1)
-	if errors.Is(err, tooManyPages) || errors.Is(err, badCell) || errors.Is(err, tooMuch) {
+	if errors.Is(err, tooManyPages) || errors.Is(err, badCell) || errors.Is(err, tooMuch) || isRefusal(err) {
 		// The server answered: say what it did wrong rather than that it
 		// did not answer.
 		return failure("probe", err)

@@ -278,8 +278,9 @@ func TestLargeVectors(t *testing.T) {
 		t.Fatal(v, err)
 	}
 	// Through the driver, the row comes back with as much of the vector as
-	// fits its cell.
-	class := "org.apache.cassandra.db.marshal.VectorType(org.apache.cassandra.db.marshal.FloatType, 70000)"
+	// fits its cell. The guard reads vectors of up to 65,536 dimensions.
+	values, data = embedding(65536)
+	class := "org.apache.cassandra.db.marshal.VectorType(org.apache.cassandra.db.marshal.FloatType, 65536)"
 	server := &fixture{answer: func(r asked, b *frame) bool {
 		if !strings.HasSuffix(r.q, " FROM demo.vec") {
 			return false
@@ -296,11 +297,16 @@ func TestLargeVectors(t *testing.T) {
 	w, _ := g.session(t)
 	w.Dial = server.dial
 	res := fetch(t, w, gpp.Limits{MaxRows: 100, MaxCellChars: 8192, MaxResponseBytes: 512 << 10}, object{"statement": "SELECT id, embedding FROM demo.vec"})
-	if len(res.Table.Rows) != 1 || res.Table.Columns[1].Type != "vector<float, 70000>" {
+	if len(res.Table.Rows) != 1 || res.Table.Columns[1].Type != "vector<float, 65536>" {
 		t.Fatal(res.Table.Columns, len(res.Table.Rows))
 	}
 	embedded, _ := res.Table.Rows[0].([]any)[1].([]any)
 	shown(t, embedded, values, 8192)
+	// One dimension more is refused.
+	class = strings.Replace(class, "65536", "65537", 1)
+	if _, err := call(t, w, gpp.Limits{MaxRows: 100, MaxCellChars: 8192, MaxResponseBytes: 512 << 10}, object{"statement": "SELECT id, embedding FROM demo.vec"}); !errors.Is(err, errVector) {
+		t.Fatal(err)
+	}
 }
 
 // TestEmptyValues reads the empty value that Cassandra stores for most types,
@@ -905,17 +911,21 @@ func TestDeepTypes(t *testing.T) {
 			}
 		}
 	}
-	// Through the driver, a list nested 10,000 levels deep.
-	var typ []byte
-	for range 10000 {
-		typ = append(typ, 0, 0x20)
+	// Through the driver, a list nested 64 levels deep, as deep as the guard
+	// reads.
+	levels := 64
+	deep := func() []byte {
+		var typ []byte
+		for range levels {
+			typ = append(typ, 0, 0x20)
+		}
+		return append(typ, 0, 9)
 	}
-	typ = append(typ, 0, 9)
 	server := &fixture{answer: func(r asked, b *frame) bool {
 		if !strings.HasSuffix(r.q, " FROM demo.deep") {
 			return false
 		}
-		b.result([]column{idColumn, {"deep", typ}}, nil, 1, func(b *frame, i int) {
+		b.result([]column{idColumn, {"deep", deep()}}, nil, 1, func(b *frame, i int) {
 			b.i(4)
 			b.i(1)
 			b.i(-1)
@@ -925,16 +935,18 @@ func TestDeepTypes(t *testing.T) {
 	g := &pages{sizes: map[string][]int{}}
 	w, _ := g.session(t)
 	w.Dial = server.dial
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
 	res := fetch(t, w, gpp.Limits{MaxRows: 100, MaxCellChars: 8192, MaxResponseBytes: 64 << 10}, object{"statement": "SELECT id, deep FROM demo.deep"})
-	runtime.ReadMemStats(&after)
 	if got, want := shows(res), "[id:int@big deep:"+strings.Repeat("list<", 17)+"…"+strings.Repeat(">", 17)+"@big] [[1 <nil>]]"; got != want {
 		t.Fatal(got)
 	}
-	// The driver's own types take a few MiB; the names took 310 MiB.
-	if grown := after.TotalAlloc - before.TotalAlloc; grown > 64<<20 {
-		t.Fatalf("the call took %d MiB", grown>>20)
+	// Nested 10,000 levels, the type is refused before the driver reads it;
+	// its names took 310 MiB.
+	levels = 10000
+	var err error
+	if grown := allocated(func() {
+		_, err = call(t, w, gpp.Limits{MaxRows: 100, MaxCellChars: 8192, MaxResponseBytes: 64 << 10}, object{"statement": "SELECT id, deep FROM demo.deep"})
+	}); !errors.Is(err, errTooComplex) || grown > 16<<20 {
+		t.Fatalf("%v, %d MiB", err, grown>>20)
 	}
 	// The driver hands each element of a tuple column to readValue as a cell
 	// of its own, so the elements of a tuple column are named from the depth
@@ -1044,14 +1056,19 @@ func TestWideTypes(t *testing.T) {
 	if grown := allocated(func() { name = typeName(bushy, 0) }); grown > 64<<10 || len(name) > maxTypeName+20*len(", …>") || !strings.HasSuffix(name, ", …>, …>") {
 		t.Fatalf("a tree of maps took %d KiB for a name of %d bytes: %q", grown>>10, len(name), tail(name))
 	}
-	// Through the driver, with 4 MiB of type in the metadata of a result.
-	typ := slices.Concat(typeBytes(0x31, 32))
-	for range 32 {
-		typ = append(typ, typeBytes(0x31, 65535)...)
-		for range 65535 {
-			typ = append(typ, 0, 9)
+	// Through the driver, a tuple of two tuples of 32,000 ints: 64,004
+	// types with the id, within the 65,536 that the guard reads.
+	wideType := func(outer, inner int) []byte {
+		typ := typeBytes(0x31, outer)
+		for range outer {
+			typ = append(typ, typeBytes(0x31, inner)...)
+			for range inner {
+				typ = append(typ, 0, 9)
+			}
 		}
+		return typ
 	}
+	typ := wideType(2, 32000)
 	server := &fixture{answer: func(r asked, b *frame) bool {
 		if !strings.HasSuffix(r.q, " FROM demo.wide_type") {
 			return false
@@ -1067,18 +1084,27 @@ func TestWideTypes(t *testing.T) {
 	w, _ := g.session(t)
 	w.Dial = server.dial
 	var res gpp.ToolResult
-	// The driver's own types take 16 bytes an element, 32 MiB; with a name
-	// 10 MiB long, the call took 249 MiB.
 	if grown := allocated(func() {
 		res = fetch(t, w, gpp.Limits{MaxRows: 100, MaxCellChars: 8192, MaxResponseBytes: 64 << 10}, object{"statement": "SELECT id, t FROM demo.wide_type"})
-	}); grown > 96<<20 {
+	}); grown > 32<<20 {
 		t.Fatalf("the call took %d MiB", grown>>20)
 	}
 	name = res.Table.Columns[1].Type
 	inner, rest, _ = strings.Cut(strings.TrimPrefix(name, "tuple<"), ">, ")
 	// A null tuple column shows a null for each of its elements.
-	if counted(inner+">", 65535) < 500 || rest != "…‹31 more elements›>" || string(raw(res.Table.Rows)) != "[[1,["+strings.Repeat("null,", 31)+"null]]]" {
+	if counted(inner+">", 32000) < 500 || rest != "…‹1 more element›>" || string(raw(res.Table.Rows)) != "[[1,[null,null]]]" {
 		t.Fatalf("%q %v", tail(name), res.Table.Rows)
+	}
+	// With 4 MiB of type in the metadata of a result, 32 tuples of 65,535
+	// ints, the guard refuses the result before the driver reads it. The
+	// driver's own types took 32 MiB, and with a name 10 MiB long the call
+	// took 249 MiB.
+	typ = wideType(32, 65535)
+	var err error
+	if grown := allocated(func() {
+		_, err = call(t, w, gpp.Limits{MaxRows: 100, MaxCellChars: 8192, MaxResponseBytes: 64 << 10}, object{"statement": "SELECT id, t FROM demo.wide_type"})
+	}); !errors.Is(err, errTooComplex) || grown > 32<<20 {
+		t.Fatalf("%v, %d MiB", err, grown>>20)
 	}
 }
 
@@ -2051,7 +2077,7 @@ func TestColumnsChangeBetweenPages(t *testing.T) {
 		t.Fatal(got)
 	}
 	// A failed request has no columns either. It fails the call as before,
-	// rather than passing for a change of columns.
+	// rather than passing for a change of columns, and the guard says why.
 	var requests atomic.Int32
 	server := &fixture{answer: func(r asked, b *frame) bool {
 		if !strings.HasSuffix(r.q, " FROM demo.failing") {
@@ -2067,7 +2093,7 @@ func TestColumnsChangeBetweenPages(t *testing.T) {
 		return true
 	}}
 	w.Dial = server.dial
-	if _, err := call(t, w, limits, object{"statement": "SELECT * FROM demo.failing", "limit": 10}); err == nil || err.Error() != queryError.Error() || requests.Load() != 2 {
+	if _, err := call(t, w, limits, object{"statement": "SELECT * FROM demo.failing", "limit": 10}); !errors.Is(err, errProtocol) || requests.Load() != 2 {
 		t.Fatal(err, requests.Load())
 	}
 }

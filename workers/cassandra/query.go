@@ -475,8 +475,9 @@ const (
 
 // failure maps the error of a statement to what the caller is told. A bind
 // error means nothing was sent; once a change was sent, any failure leaves its
-// outcome unknown.
-func failure(a action, err error) error {
+// outcome unknown, a refusal of the guard included. Otherwise a refusal says
+// what the server did.
+func (c *client) failure(a action, err error) error {
 	switch {
 	case errors.Is(err, badValue):
 		return badValue
@@ -485,7 +486,7 @@ func failure(a action, err error) error {
 	case errors.Is(err, badCell):
 		return badCell
 	}
-	return queryError
+	return c.refused(queryError)
 }
 
 // statement builds one request of a with the consistency of its tool. With
@@ -548,10 +549,10 @@ func (c *client) send(a action, check bool) (page, error) {
 		if errors.Is(err, badValue) {
 			return p, badValue
 		}
-		return p, queryError
+		return p, c.refused(queryError)
 	}
 	if _, err := c.collect(iter, &p, 0, 1, c.budget()); err != nil {
-		return p, failure(a, err)
+		return p, c.failure(a, err)
 	}
 	if a.ddl {
 		ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
@@ -594,7 +595,7 @@ func (c *client) rows(a action, pos cursor, limit int) (page, *cursor, error) {
 		}
 		used, err := c.collect(iter, &p, skip, limit, c.budget())
 		if err != nil {
-			return p, nil, failure(a, err)
+			return p, nil, c.failure(a, err)
 		}
 		if used < n {
 			// The next row is in this page: a later call fetches it again
@@ -799,7 +800,7 @@ func (c *client) read(q string, limit int, values ...any) ([]object, error) {
 			if errors.Is(err, badCell) {
 				return nil, badCell
 			}
-			return nil, queryError
+			return nil, c.refused(queryError)
 		}
 		if p.full {
 			return nil, tooMuch
