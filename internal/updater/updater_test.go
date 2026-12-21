@@ -6,10 +6,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -104,17 +101,11 @@ func TestCompareSemver(t *testing.T) {
 	}
 }
 
-func TestDirectManifestCheckCacheOptOutAndApplyTarGzEd25519(t *testing.T) {
+func TestDirectManifestCheckCacheOptOutAndApplyTarGz(t *testing.T) {
 	ctx := context.Background()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	newBin := []byte("#!/bin/sh\necho grai v1.2.0\n")
 	archive := buildTarGz(t, map[string][]byte{"grai": newBin})
 	archiveSHA := sha256Hex(archive)
-	archiveSig := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, archive))
 
 	var manifestHits atomic.Int32
 	var srvURL string
@@ -129,13 +120,12 @@ func TestDirectManifestCheckCacheOptOutAndApplyTarGzEd25519(t *testing.T) {
 				Notes:      "Security & performance release",
 				Assets: []AssetInfo{
 					{
-						OS:        "darwin",
-						Arch:      "arm64",
-						Name:      "grai_1.2.0_darwin_arm64.tar.gz",
-						URL:       srvURL + "/downloads/grai_1.2.0_darwin_arm64.tar.gz",
-						SHA256:    archiveSHA,
-						Size:      int64(len(archive)),
-						Signature: archiveSig,
+						OS:     "darwin",
+						Arch:   "arm64",
+						Name:   "grai_1.2.0_darwin_arm64.tar.gz",
+						URL:    srvURL + "/downloads/grai_1.2.0_darwin_arm64.tar.gz",
+						SHA256: archiveSHA,
+						Size:   int64(len(archive)),
 					},
 				},
 			})
@@ -160,7 +150,6 @@ func TestDirectManifestCheckCacheOptOutAndApplyTarGzEd25519(t *testing.T) {
 		OS:             "darwin",
 		Arch:           "arm64",
 		BinaryName:     "grai",
-		PublicKey:      pub,
 		Now:            func() time.Time { return now },
 	})
 
@@ -198,7 +187,7 @@ func TestDirectManifestCheckCacheOptOutAndApplyTarGzEd25519(t *testing.T) {
 		t.Fatalf("expected fresh Check 3 after TTL, got res=%+v hits=%d err=%v", res3, manifestHits.Load(), err)
 	}
 
-	// 5. Apply atomically replaces target binary and verifies SHA-256 + Ed25519!
+	// 5. Apply atomically replaces target binary and verifies SHA-256.
 	targetPath := filepath.Join(t.TempDir(), "grai")
 	if err := os.WriteFile(targetPath, []byte("old-binary"), 0o755); err != nil {
 		t.Fatal(err)
@@ -207,7 +196,7 @@ func TestDirectManifestCheckCacheOptOutAndApplyTarGzEd25519(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
-	if applied.NewVersion != "1.2.0" || !applied.SignatureVerified || applied.SHA256 != archiveSHA {
+	if applied.NewVersion != "1.2.0" || applied.SignatureVerified || applied.SHA256 != archiveSHA {
 		t.Fatalf("unexpected ApplyResult: %+v", applied)
 	}
 	installed, err := os.ReadFile(targetPath)
@@ -220,14 +209,6 @@ func TestDirectManifestCheckCacheOptOutAndApplyTarGzEd25519(t *testing.T) {
 	tamperedAsset.SHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
 	if _, err := up.ApplyAsset(ctx, "1.2.0", tamperedAsset, targetPath); !errors.Is(err, ErrChecksumMismatch) {
 		t.Fatalf("expected ErrChecksumMismatch, got %v", err)
-	}
-
-	// 7. Tampered Ed25519 signature rejected!
-	badSigAsset := *res1.Asset
-	badSig := make([]byte, ed25519.SignatureSize)
-	badSigAsset.Signature = base64.StdEncoding.EncodeToString(badSig)
-	if _, err := up.ApplyAsset(ctx, "1.2.0", badSigAsset, targetPath); !errors.Is(err, ErrSignatureInvalid) {
-		t.Fatalf("expected ErrSignatureInvalid, got %v", err)
 	}
 }
 

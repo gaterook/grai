@@ -1,19 +1,25 @@
 // Command package-cli writes the installer archive and Claude Desktop bundle
 // from the same executable. It runs on the builder, including for Windows Arm.
+// It refuses an executable that trusts a test update key.
 package main
 
 import (
 	"archive/tar"
 	"archive/zip"
+	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"time"
 
 	"github.com/gaterook/grai/internal/clients"
 	"github.com/gaterook/grai/internal/packages"
@@ -53,6 +59,10 @@ func pack(dist, goos, arch string, idx packages.Index) error {
 	name := "grai"
 	if goos == "windows" {
 		name = "grai.exe"
+	}
+	runnable := goos == runtime.GOOS && arch == runtime.GOARCH
+	if err := checkReleaseBuild(version.Current(), filepath.Join(dist, name), runnable); err != nil {
+		return err
 	}
 	// The updater downloads exactly this name.
 	file := updater.AssetName(version.Version, goos, arch)
@@ -94,6 +104,51 @@ func pack(dist, goos, arch string, idx packages.Index) error {
 		HomeDir: dist, BinaryPath: exe, OutputPath: filepath.Join(dist, "grai.mcpb"), TargetOS: goos, NoOpen: true,
 	})
 	return err
+}
+
+// versionTimeout bounds `grai version --json` of the executable to package.
+var versionTimeout = 30 * time.Second
+
+// checkReleaseBuild refuses to package an executable that trusts a test
+// update key. self is package-cli's own build information: build.sh runs it
+// with the executable's -ldflags, so a test key shows here also for a target
+// the builder cannot run. When it can run the executable, the executable's
+// own `version --json` must report the same version and no test key.
+func checkReleaseBuild(self version.Info, exe string, runnable bool) error {
+	if self.ExtraUpdateKeys {
+		return errors.New("this build trusts a test update key (-X github.com/gaterook/grai/internal/version.extraUpdateKey); a release must not")
+	}
+	if !runnable {
+		return nil
+	}
+	home, err := os.MkdirTemp("", "grai-package-cli-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(home)
+	ctx, cancel := context.WithTimeout(context.Background(), versionTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "version", "--json")
+	cmd.Dir = home
+	cmd.Env = append(os.Environ(), "GRAI_HOME="+filepath.Join(home, "grai"), "GRAI_NO_AUTO_UPDATE=1")
+	cmd.WaitDelay = 5 * time.Second
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("%s version --json: %v %s", exe, err, bytes.TrimSpace(stderr.Bytes()))
+	}
+	var info version.Info
+	if err := json.Unmarshal(out, &info); err != nil {
+		return fmt.Errorf("%s version --json printed no version information: %v", exe, err)
+	}
+	if info.ExtraUpdateKeys {
+		return fmt.Errorf("%s trusts a test update key (it reports extraUpdateKeys); a release must not", exe)
+	}
+	if info.Version != self.Version {
+		return fmt.Errorf("%s reports version %q, but it is packaged as %q", exe, info.Version, self.Version)
+	}
+	return nil
 }
 
 // removeOtherArchives keeps the directory consumable as a single-version CLI

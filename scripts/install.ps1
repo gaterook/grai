@@ -27,6 +27,16 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# >>> release-keys
+# The keys GRAI trusts to sign checksums.txt: the same list as
+# internal/updater/keys.go and install.sh (TestKeyListsMatch). Each key is its
+# ID with its RSA modulus and exponent in base64, because .NET Framework
+# cannot import a PEM public key. While the list is empty, releases are
+# checked against checksums.txt from the same source only.
+$GraiReleaseKeys = @(
+)
+# <<< release-keys
+
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {

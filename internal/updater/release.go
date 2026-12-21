@@ -47,6 +47,8 @@ var (
 type refusal struct {
 	kind error
 	msg  string
+	// checkMsg is the sentence an update check reports instead, if any.
+	checkMsg string
 }
 
 func (r *refusal) Error() string { return r.msg }
@@ -54,6 +56,27 @@ func (r *refusal) Unwrap() error { return r.kind }
 
 func refuse(kind error, format string, args ...any) error {
 	return &refusal{kind: kind, msg: fmt.Sprintf(format, args...)}
+}
+
+// refuseRelease refuses one release. Installing it says "GRAI did not
+// install v<v>: <reason>. Nothing was changed."; an update check says "GRAI
+// will not install v<v>: <reason>."
+func refuseRelease(kind error, v, format string, args ...any) error {
+	reason := fmt.Sprintf(format, args...)
+	return &refusal{
+		kind:     kind,
+		msg:      fmt.Sprintf("GRAI did not install v%s: %s. Nothing was changed.", v, reason),
+		checkMsg: fmt.Sprintf("GRAI will not install v%s: %s.", v, reason),
+	}
+}
+
+// asCheck returns err as an update check reports it.
+func asCheck(err error) error {
+	var r *refusal
+	if errors.As(err, &r) && r.checkMsg != "" {
+		return &refusal{kind: r.kind, msg: r.checkMsg}
+	}
+	return err
 }
 
 // AssetName returns the exact file name of GRAI's CLI archive for a release
@@ -185,7 +208,7 @@ func (u *Updater) ApplyRelease(ctx context.Context, req ReleaseRequest) (ApplyRe
 		return ApplyResult{}, err
 	}
 	if sum != rel.sha256 {
-		return ApplyResult{}, refuse(ErrChecksumMismatch, "GRAI did not install v%s: %s does not match its SHA-256 (got %s, want %s). Nothing was changed.", v, rel.assetName, sum, rel.sha256)
+		return ApplyResult{}, refuseRelease(ErrChecksumMismatch, v, "%s does not match its SHA-256 (got %s, want %s)", rel.assetName, sum, rel.sha256)
 	}
 	bin, err := extractRootBinary(data, rel.assetName, u.opts.BinaryName, u.opts.OS == "windows")
 	if err != nil {
@@ -241,13 +264,17 @@ func (u *Updater) resolveRelease(ctx context.Context, m *ReleaseManifest, v stri
 	for i := range m.Assets {
 		if m.Assets[i].Name == name {
 			if asset != nil {
-				return resolved{}, refuse(ErrInvalidManifest, "GRAI did not install v%s: the release lists %s twice. Nothing was changed.", v, name)
+				return resolved{}, refuseRelease(ErrInvalidManifest, v, "the release lists %s twice", name)
 			}
 			asset = &m.Assets[i]
 		}
 	}
 	if asset == nil || strings.TrimSpace(asset.URL) == "" {
-		return resolved{}, refuse(ErrAssetNotFound, "Release v%s has no %s; nothing was changed.", v, name)
+		return resolved{}, &refusal{
+			kind:     ErrAssetNotFound,
+			msg:      fmt.Sprintf("Release v%s has no %s; nothing was changed.", v, name),
+			checkMsg: fmt.Sprintf("GRAI will not install v%s: the release has no %s.", v, name),
+		}
 	}
 	rel := resolved{version: v, assetName: name, assetURL: asset.URL}
 
@@ -255,23 +282,36 @@ func (u *Updater) resolveRelease(ctx context.Context, m *ReleaseManifest, v stri
 	if err != nil {
 		return resolved{}, err
 	}
+	signedBy := ""
+	if u.requiresSignature() {
+		// Verified before anything else reads checksums.txt.
+		if signedBy, err = u.verifyRelease(ctx, m, v, sums); err != nil {
+			return resolved{}, err
+		}
+		rel.signed = true
+	}
 	var listed string
 	if sums != nil {
 		table, err := ParseChecksums(sums)
 		if err != nil {
-			return resolved{}, refuse(ErrInvalidChecksums, "GRAI did not install v%s: checksums.txt is malformed (%s). Nothing was changed.", v, strings.TrimPrefix(err.Error(), ErrInvalidChecksums.Error()+": "))
+			return resolved{}, refuseRelease(ErrInvalidChecksums, v, "checksums.txt is malformed (%s)", strings.TrimPrefix(err.Error(), ErrInvalidChecksums.Error()+": "))
 		}
 		if listed = table[name]; listed == "" {
-			return resolved{}, refuse(ErrMissingChecksum, "GRAI did not install v%s: checksums.txt has no line for %s. Nothing was changed.", v, name)
+			return resolved{}, refuseRelease(ErrMissingChecksum, v, "checksums.txt has no line for %s", name)
 		}
 	}
 	stated := strings.ToLower(strings.TrimSpace(asset.SHA256))
 	if stated != "" && (len(stated) != 64 || !isHexString(stated)) {
-		return resolved{}, refuse(ErrInvalidManifest, "GRAI did not install v%s: the release manifest states an unusable SHA-256 for %s. Nothing was changed.", v, name)
+		return resolved{}, refuseRelease(ErrInvalidManifest, v, "the release manifest states an unusable SHA-256 for %s", name)
 	}
 	switch {
+	case listed != "" && stated != "" && listed != stated && rel.signed:
+		return resolved{}, refuseRelease(ErrChecksumConflict, v, "the release manifest disagrees with the signed checksums.txt about %s", name)
 	case listed != "" && stated != "" && listed != stated:
-		return resolved{}, refuse(ErrChecksumConflict, "GRAI did not install v%s: the release manifest disagrees with checksums.txt about %s. Nothing was changed.", v, name)
+		return resolved{}, refuseRelease(ErrChecksumConflict, v, "the release manifest disagrees with checksums.txt about %s", name)
+	case rel.signed:
+		rel.sha256 = listed
+		rel.notices = append(rel.notices, fmt.Sprintf("checksums.txt of v%s is signed by GRAI release key %s.", v, signedBy))
 	case listed != "":
 		rel.sha256 = listed
 		rel.notices = append(rel.notices, "This GRAI build has no release signing key; the update was checked against checksums.txt from the same source only.")
@@ -279,7 +319,7 @@ func (u *Updater) resolveRelease(ctx context.Context, m *ReleaseManifest, v stri
 		rel.sha256 = stated
 		rel.notices = append(rel.notices, "This GRAI build has no release signing key, and the release publishes no checksums.txt; the update was checked against the SHA-256 in the release manifest only.")
 	default:
-		return resolved{}, refuse(ErrMissingChecksum, "GRAI did not install v%s: the release states no SHA-256 for %s. Nothing was changed.", v, name)
+		return resolved{}, refuseRelease(ErrMissingChecksum, v, "the release states no SHA-256 for %s", name)
 	}
 	return rel, nil
 }

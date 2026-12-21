@@ -1,15 +1,14 @@
 // Package updater implements GRAI's self-updater. It reads direct GRAI
 // manifest.json feeds and the GitHub Releases API, installs only the exact
-// archive AssetName names, checks it against a strict checksums.txt, takes
-// the binary from the archive root, caches check state, and replaces the
-// binary atomically. Every request follows internal/netsafe's rules.
+// archive AssetName names, checks it against a strict checksums.txt (signed
+// by a release key once the build trusts one), takes the binary from the
+// archive root, caches check state, and replaces the binary atomically.
+// Every request follows internal/netsafe's rules.
 package updater
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -23,6 +22,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/gaterook/grai/internal/version"
 )
 
 const (
@@ -44,8 +45,8 @@ var (
 	ErrAssetNotFound      = errors.New("updater: no release asset for target os/arch")
 	ErrMissingChecksum    = errors.New("updater: release asset missing valid SHA-256 checksum")
 	ErrChecksumMismatch   = errors.New("updater: downloaded asset SHA-256 mismatch")
-	ErrSignatureMissing   = errors.New("updater: release asset missing required Ed25519 signature")
-	ErrSignatureInvalid   = errors.New("updater: Ed25519 signature verification failed")
+	ErrSignatureMissing   = errors.New("updater: checksums.txt is not signed")
+	ErrSignatureInvalid   = errors.New("updater: release signature does not verify")
 	ErrArchiveUnsafePath  = errors.New("updater: unsafe archive entry path (zip-slip rejected)")
 	ErrBinaryNotInArchive = errors.New("updater: target binary not found in archive")
 	ErrInvalidManifest    = errors.New("updater: invalid release manifest")
@@ -69,13 +70,12 @@ type ReleaseManifest struct {
 
 // AssetInfo describes one downloadable OS/arch release artifact.
 type AssetInfo struct {
-	OS        string `json:"os"`
-	Arch      string `json:"arch"`
-	URL       string `json:"url"`
-	SHA256    string `json:"sha256"`
-	Size      int64  `json:"size,omitempty"`
-	Signature string `json:"signature,omitempty"` // optional hex or base64 Ed25519 signature over archive bytes
-	Name      string `json:"name,omitempty"`
+	OS     string `json:"os"`
+	Arch   string `json:"arch"`
+	URL    string `json:"url"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size,omitempty"`
+	Name   string `json:"name,omitempty"`
 }
 
 // UpdateState is persisted at <home>/run/update-state.json to cache update checks.
@@ -124,14 +124,20 @@ type Options struct {
 	OS             string
 	Arch           string
 	BinaryName     string
-	PublicKey      ed25519.PublicKey
-	Now            func() time.Time
+	// ExtraKeys are trusted besides GRAI's release keys. Tests inject
+	// generated keys here; a release build passes none.
+	ExtraKeys []ReleaseKey
+	Now       func() time.Time
 }
 
 // Updater checks for and atomically applies signed/hashed GRAI binary updates.
 type Updater struct {
 	opts Options
 	f    *fetcher
+	// keys are the trusted release keys. When there are any, or keyErr is
+	// set, every release must carry a valid checksums.txt.sig.
+	keys   []trustedKey
+	keyErr error
 }
 
 // New creates an Updater with sensible cross-platform defaults.
@@ -152,7 +158,8 @@ func New(opts Options) *Updater {
 }
 
 func newUpdater(opts Options, hostRule func(string) bool) *Updater {
-	return &Updater{opts: opts, f: newFetcher(opts.HTTPClient, "grai-updater/"+opts.CurrentVersion, hostRule)}
+	keys, keyErr := loadTrustedKeys(opts.ExtraKeys, version.ExtraUpdateKey())
+	return &Updater{opts: opts, f: newFetcher(opts.HTTPClient, "grai-updater/"+opts.CurrentVersion, hostRule), keys: keys, keyErr: keyErr}
 }
 
 func withDefaults(opts Options) Options {
@@ -227,7 +234,10 @@ func (u *Updater) Check(ctx context.Context) (CheckResult, error) {
 }
 
 // ForceCheck fetches the latest release manifest immediately, bypassing both
-// GRAI_NO_AUTO_UPDATE and the cached state TTL.
+// GRAI_NO_AUTO_UPDATE and the cached state TTL. When this build trusts
+// release keys, a newer release is reported only if its signature verifies,
+// so a check never offers a release that ApplyRelease would refuse; a
+// refused release is recorded as no update.
 func (u *Updater) ForceCheck(ctx context.Context) (CheckResult, error) {
 	manifest, err := u.FetchManifest(ctx)
 	if err != nil {
@@ -235,6 +245,23 @@ func (u *Updater) ForceCheck(ctx context.Context) (CheckResult, error) {
 	}
 	asset := findMatchingAsset(manifest, u.opts.OS, u.opts.Arch)
 	available := CompareSemver(manifest.Version, u.opts.CurrentVersion) > 0 && asset != nil
+	if available && u.requiresSignature() {
+		v, err := releaseVersion(manifest.Version)
+		if err == nil {
+			_, err = u.resolveRelease(ctx, manifest, v)
+		}
+		if err != nil {
+			var r *refusal
+			if errors.As(err, &r) {
+				_ = u.saveState(UpdateState{
+					LastCheckedAt:  u.opts.Now().UTC(),
+					CurrentVersion: u.opts.CurrentVersion,
+					LatestVersion:  manifest.Version,
+				})
+			}
+			return CheckResult{}, asCheck(err)
+		}
+	}
 
 	res := CheckResult{
 		CurrentVersion:  u.opts.CurrentVersion,
@@ -255,8 +282,9 @@ func (u *Updater) ForceCheck(ctx context.Context) (CheckResult, error) {
 }
 
 // Apply checks for an available update, downloads the matching asset, strictly verifies
-// SHA-256 (and Ed25519 signature if PublicKey is configured), safely extracts the binary,
-// and atomically replaces targetBinaryPath.
+// its SHA-256, safely extracts the binary, and atomically replaces targetBinaryPath.
+//
+// Deprecated: Apply goes through ApplyAsset; use ApplyRelease.
 func (u *Updater) Apply(ctx context.Context, targetBinaryPath string) (ApplyResult, error) {
 	check, err := u.ForceCheck(ctx)
 	if err != nil {
@@ -277,10 +305,14 @@ func (u *Updater) Apply(ctx context.Context, targetBinaryPath string) (ApplyResu
 // and for a direct manifest it still installs a non-archive asset as the
 // binary itself. Use ApplyRelease, which installs only the exact AssetName
 // archive checked against checksums.txt. ApplyAsset stays until the CLI and
-// its tests call ApplyRelease.
+// its tests call ApplyRelease. It cannot check release signatures, so it
+// refuses to install anything once this build trusts a release key.
 func (u *Updater) ApplyAsset(ctx context.Context, newVersion string, asset AssetInfo, targetBinaryPath string) (ApplyResult, error) {
 	if strings.TrimSpace(targetBinaryPath) == "" {
 		return ApplyResult{}, errors.New("updater: targetBinaryPath is required")
+	}
+	if u.requiresSignature() {
+		return ApplyResult{}, refuseRelease(ErrSignatureMissing, strings.TrimPrefix(newVersion, "v"), "this GRAI build checks release signatures, and only ApplyRelease can")
 	}
 	expectedSHA := strings.ToLower(strings.TrimSpace(asset.SHA256))
 	if len(expectedSHA) != 64 || !isHexString(expectedSHA) {
@@ -293,21 +325,6 @@ func (u *Updater) ApplyAsset(ctx context.Context, newVersion string, asset Asset
 	}
 	if actualSHA != expectedSHA {
 		return ApplyResult{}, fmt.Errorf("%w: got %s, want %s", ErrChecksumMismatch, actualSHA, expectedSHA)
-	}
-
-	sigVerified := false
-	if len(u.opts.PublicKey) > 0 {
-		if strings.TrimSpace(asset.Signature) == "" {
-			return ApplyResult{}, ErrSignatureMissing
-		}
-		sigBytes, err := decodeSignature(asset.Signature)
-		if err != nil || len(sigBytes) != ed25519.SignatureSize {
-			return ApplyResult{}, fmt.Errorf("%w: malformed signature encoding", ErrSignatureInvalid)
-		}
-		if !ed25519.Verify(u.opts.PublicKey, archiveBytes, sigBytes) {
-			return ApplyResult{}, ErrSignatureInvalid
-		}
-		sigVerified = true
 	}
 
 	binaryBytes, err := extractBinaryFromArtifact(asset, archiveBytes, u.opts.BinaryName, u.opts.OS == "windows")
@@ -324,7 +341,7 @@ func (u *Updater) ApplyAsset(ctx context.Context, newVersion string, asset Asset
 		TargetPath:        targetAbs,
 		AssetURL:          asset.URL,
 		SHA256:            actualSHA,
-		SignatureVerified: sigVerified,
+		SignatureVerified: false,
 		RestartRequired:   true,
 	}, nil
 }
@@ -437,30 +454,12 @@ func (u *Updater) parseGitHubRelease(ctx context.Context, raw []byte) (*ReleaseM
 				return nil, fmt.Errorf("%w: GitHub's digest of %s differs from checksums.txt", ErrChecksumConflict, name)
 			}
 		}
-		var sig string
-		if len(u.opts.PublicKey) > 0 {
-			if s, ok := byName[name+".sig"]; ok {
-				text, err := u.fetchSmallText(ctx, s.BrowserDownloadURL)
-				if err != nil {
-					return nil, err
-				}
-				sig = strings.TrimSpace(text)
-			}
-		}
 		m.Assets = append(m.Assets, AssetInfo{
 			OS: p[0], Arch: p[1], URL: a.BrowserDownloadURL, SHA256: sha,
-			Size: a.Size, Signature: sig, Name: name,
+			Size: a.Size, Name: name,
 		})
 	}
 	return m, nil
-}
-
-func (u *Updater) fetchSmallText(ctx context.Context, rawURL string) (string, error) {
-	b, err := u.f.fetchMetadata(ctx, rawURL, "a release file", "*/*", MaxManifestBytes)
-	if err != nil {
-		return "", err
-	}
-	return string(b), nil
 }
 
 // findMatchingAsset returns the asset for a platform: the one named exactly
@@ -588,20 +587,6 @@ func (u *Updater) saveState(st UpdateState) error {
 	}
 	ok = true
 	return nil
-}
-
-func decodeSignature(s string) ([]byte, error) {
-	s = strings.TrimSpace(s)
-	if len(s) == 128 && isHexString(strings.ToLower(s)) {
-		return hex.DecodeString(s)
-	}
-	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
-		return b, nil
-	}
-	if b, err := base64.RawStdEncoding.DecodeString(s); err == nil {
-		return b, nil
-	}
-	return base64.RawURLEncoding.DecodeString(strings.TrimRight(s, "="))
 }
 
 func isHexString(s string) bool {

@@ -10,8 +10,11 @@ import (
 	"testing"
 )
 
-// installScript is the installer under test.
-var installScript = "install.sh"
+// installScript and powershellScript are the installers under test.
+var (
+	installScript    = "install.sh"
+	powershellScript = "install.ps1"
+)
 
 // javaActivation returns install.sh's Java activation functions. The
 // installer downloads only the pinned Azul archive, which a test cannot
@@ -145,7 +148,7 @@ func TestInstallerJavaBackups(t *testing.T) {
 // way the updater does, so each removes what the other left, and that it
 // never reuses one fixed name a running copy could hold.
 func TestWindowsInstallerOldNames(t *testing.T) {
-	ps, err := os.ReadFile("install.ps1")
+	ps, err := os.ReadFile(powershellScript)
 	if err != nil {
 		t.Fatal(err)
 	}

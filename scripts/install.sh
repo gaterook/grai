@@ -10,6 +10,15 @@ GRAI_BIN_DIR="${GRAI_BIN_DIR:-$HOME/.local/bin}"
 GRAI_HOME="${GRAI_HOME:-$HOME/.grai}"
 GRAI_SKIP_RUNTIME="${GRAI_SKIP_RUNTIME:-0}"
 
+# >>> release-keys
+# The keys GRAI trusts to sign checksums.txt: the same list as
+# internal/updater/keys.go and install.ps1 (TestKeyListsMatch). Each key is a
+# line "key <id>" followed by its PEM public key. While the list is empty,
+# releases are checked against checksums.txt from the same source only.
+GRAI_RELEASE_KEYS='
+'
+# <<< release-keys
+
 usage() {
   cat <<'EOF'
 Install GRAI (GateRook AI Development Kit) on macOS or Linux.
