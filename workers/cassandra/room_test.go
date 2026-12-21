@@ -563,20 +563,29 @@ func TestDecodingStopsAtTheRoom(t *testing.T) {
 		{"markup, frame", text, bytes.Repeat([]byte("<"), 8192), decoding{left: 1 << 40, frame: 100000}, 3, 1 << 20},
 	} {
 		row := tc.row
-		decoded, skipped := 0, uint64(0)
+		decoded := 0
 		grown := allocated(func() {
-			for range 2 * tc.decoded {
+			for decoded < 2*tc.decoded && !row.spent() {
 				c := cell{max: 8192, row: &row}
-				if row.spent() {
-					skipped += allocated(func() { c.UnmarshalCQL(tc.info, tc.data) })
-					continue
-				}
 				c.UnmarshalCQL(tc.info, tc.data)
 				decoded++
 			}
 		})
-		if decoded != tc.decoded || skipped > 0 || grown > tc.most {
-			t.Fatalf("%s: %d cells decoded, %d bytes for those skipped, %d MiB in all", tc.name, decoded, skipped, grown>>20)
+		if decoded != tc.decoded || grown > tc.most {
+			t.Fatalf("%s: %d cells decoded, %d MiB in all", tc.name, decoded, grown>>20)
+		}
+		// TotalAlloc includes unrelated goroutines. Measure the hot path
+		// over many fresh cells and check every skip, including the first.
+		before := row
+		allocs := testing.AllocsPerRun(100, func() {
+			c := cell{max: 8192, row: &row}
+			err := c.UnmarshalCQL(tc.info, tc.data)
+			if _, ok := c.value.(skipped); err != nil || !ok || row != before {
+				t.Fatalf("%s: spent row returned %T, %v, budget changed: %v", tc.name, c.value, err, row != before)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("%s: %.0f allocations per skipped cell", tc.name, allocs)
 		}
 	}
 	// Through a query at 64 KiB, a row of 200 lists of 8,192 zeros, in a
