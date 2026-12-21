@@ -11,6 +11,8 @@ import stat
 import subprocess
 import time
 
+from notarize import notarize
+
 REPO = "gaterook/grai"
 BATCH = 20
 RETRIES = 4
@@ -164,6 +166,9 @@ def publish(args):
     notes = args.notes.read_text(encoding="utf-8").strip()
     require(notes, "release notes cannot be empty")
     files = local_assets(args.assets, args.version)
+    # Check Apple's current response even when invoked outside release.sh.
+    # Only release.sh may submit new code for notarization.
+    notarize(args.assets, args.version, submit=False)
     check_tag(tag, commit)
     release = lookup(tag)
     if release is None:

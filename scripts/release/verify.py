@@ -112,6 +112,9 @@ def check_signature(path, teams):
             and "Timestamp=" in details and "(runtime)" in details, f"invalid signing identity: {path}")
     teams.add(team.group(1))
     require(len(teams) == 1, f"Developer ID team mismatch: {path}")
+    digest = re.search(r"^CDHash=([0-9a-f]{40})$", details, re.M)
+    require(digest, f"missing CDHash: {path}")
+    return digest.group(1)
 
 
 def unzip(data, expected):
@@ -133,7 +136,13 @@ def archives(target, exe, binary, stem, version):
     require(directory(folder) == {name, "checksums.txt"}, folder)
     data = read(folder / name)
     require(read(folder / "checksums.txt") == f"{sha(data)}  {name}\n".encode(), name)
-    if windows:
+    mcpb = read(target / "grai.mcpb")
+    check_archives(name, data, mcpb, exe, binary, version)
+    return name, data, mcpb
+
+
+def check_archives(name, data, mcpb, exe, binary, version):
+    if exe.endswith(".exe"):
         require(unzip(data, {exe: len(binary)})[exe] == binary, name)
     else:
         raw = gunzip(data, len(binary) + (1 << 20))
@@ -144,7 +153,6 @@ def archives(target, exe, binary, stem, version):
             require(item.name == exe and item.isfile() and item.mode == 0o755
                     and item.size == len(binary) and tar.extractfile(item).read() == binary
                     and not any(raw[item.offset_data + item.size:]), name)
-    mcpb = read(target / "grai.mcpb")
     entry = "server/" + exe
     bundle = unzip(mcpb, {entry: len(binary), "manifest.json": 1 << 20})
     manifest = load(bundle["manifest.json"])
@@ -155,8 +163,19 @@ def archives(target, exe, binary, stem, version):
             and config["command"] == "${__dirname}/" + entry
             and config["args"] == ["mcp", "--client", "claude-desktop"]
             and config["env"] == {"GRAI_MCPB_INSTALL_CLI": "${user_config.install_cli}"},
-            f"invalid extension for {stem}")
-    return name, data, mcpb
+            f"invalid extension for {name}")
+
+
+def package_bytes(folder, key, asset):
+    require(key in JAVA or re.fullmatch(r"go-[a-z0-9-]+", key), key)
+    digest = asset["SHA256"]
+    name = f"grai-runtime-{key}-{digest[:20]}.gz"
+    require(re.fullmatch("[0-9a-f]{64}", digest) and name == asset["File"], key)
+    data = read(folder / name)
+    require(len(data) == asset["Size"] and sha(data) == digest, name)
+    raw = gunzip(data, LIMIT)
+    require(len(raw) == asset["RawSize"] and sha(raw) == asset["RawSHA256"], name)
+    return name, data, raw
 
 
 def packages(folder, index, system, arch, version, teams, tmp, put):
@@ -169,14 +188,7 @@ def packages(folder, index, system, arch, version, teams, tmp, put):
     require(files <= names and names - files <= {"_release.go", "overlay.json"}, folder)
     types, tools = set(), set()
     for key, asset in by_id.items():
-        require(key in JAVA or re.fullmatch(r"go-[a-z0-9-]+", key), key)
-        digest = asset["SHA256"]
-        name = f"grai-runtime-{key}-{digest[:20]}.gz"
-        require(re.fullmatch("[0-9a-f]{64}", digest) and name == asset["File"], key)
-        data = read(folder / name)
-        require(len(data) == asset["Size"] and sha(data) == digest, name)
-        raw = gunzip(data, LIMIT)
-        require(len(raw) == asset["RawSize"] and sha(raw) == asset["RawSHA256"], name)
+        name, data, raw = package_bytes(folder, key, asset)
         if key in JAVA:
             require(not asset.get("Platform") and re.fullmatch(r"[a-z0-9.-]+[.]jar", asset["Name"]), key)
             with zipfile.ZipFile(io.BytesIO(raw)) as jar:

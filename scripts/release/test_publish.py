@@ -24,6 +24,7 @@ class PublicationTests(unittest.TestCase):
         for obj, name, opts in [
             (publish.time, "sleep", {}),
             (publish.subprocess, "check_output", dict(return_value=self.commit)),
+            (publish, "notarize", {}),
             (publish, "local_assets", dict(return_value={"cli": (1, "sha256:test")})),
             (publish, "api", dict(side_effect=self.api)),
             (publish, "gh", dict(side_effect=self.mutate)),
@@ -53,6 +54,14 @@ class PublicationTests(unittest.TestCase):
         if path == "releases/tags/v1.2.3":
             return dict(self.draft, draft=self.reads.count(path) == 1)
         self.fail(path)
+
+    def test_missing_notarization_prevents_all_github_operations(self):
+        publish.notarize.side_effect = ValueError("not accepted")
+        with self.assertRaisesRegex(ValueError, "not accepted"):
+            publish.publish(self.args)
+        publish.notarize.assert_called_once_with(self.args.assets, self.args.version, submit=False)
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.reads, [])
 
     def test_delayed_draft_and_latest_do_not_repeat_writes(self):
         publish.publish(self.args)

@@ -5,8 +5,8 @@ cd "$(dirname "$0")/.."
 action=${1:-}
 version=${2:-}
 version=${version#v}
-if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$action" != build && "$action" != test && "$action" != publish ]]; then
-  echo "Usage: bash scripts/release.sh {build|test|publish} X.Y.Z [release-notes.md]" >&2
+if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$action" != build && "$action" != test && "$action" != notarize && "$action" != publish ]]; then
+  echo "Usage: bash scripts/release.sh {build|test|notarize|publish} X.Y.Z [release-notes.md]" >&2
   exit 2
 fi
 [[ $(uname -s) == Darwin ]] || { echo "Use the signing Mac" >&2; exit 1; }
@@ -87,11 +87,18 @@ case "$action" in
     diff -qr "$scratch/assets" "$out/assets"
     (cd "$out/assets"; shasum -a 256 checksums.txt) > "$out/tested"
     ;;
-  publish)
-    notes=${3:-"docs/releases/$tag.md"}
-    test -s "$notes" || { echo "Missing release notes: $notes" >&2; exit 1; }
-    [[ $(git branch --show-current) == main ]] || { echo "Publish from main" >&2; exit 1; }
+  notarize|publish)
+    if [[ "$action" == publish ]]; then
+      notes=${3:-"docs/releases/$tag.md"}
+      test -s "$notes" || { echo "Missing release notes: $notes" >&2; exit 1; }
+      [[ $(git branch --show-current) == main ]] || { echo "Publish from main" >&2; exit 1; }
+    fi
+    # Apple must accept the same code that passed the guest and host tests
+    # before creating a tag or pushing anything to GitHub.
     (cd "$out/assets"; shasum -a 256 -c ../tested; shasum -a 256 -c checksums.txt)
+    python3 -B scripts/release/notarize.py --assets "$out/assets" --version "$version"
+    check_source
+    [[ "$action" == publish ]] || exit 0
     [[ $(gh repo view --json nameWithOwner -q .nameWithOwner) == gaterook/grai ]]
     git fetch origin main
     git merge-base --is-ancestor FETCH_HEAD "$sha"
