@@ -48,6 +48,8 @@ type Options struct {
 	// Replace lets codex --mode toml replace an [mcp_servers.grai] table
 	// that GRAI did not write. Without it GRAI refuses and changes nothing.
 	Replace bool
+	// KeepCustomJSON refuses to replace a custom mcpServers.grai entry.
+	KeepCustomJSON bool
 	// Run runs the codex and claude programs; nil runs them from PATH.
 	// Tests set it so that no real client program runs.
 	Run Runner
@@ -126,7 +128,7 @@ func ConnectClaudeDesktop(opts Options) (Result, error) {
 		}
 		res.Mode = "config-json"
 		res.ConfigPath = cfgPath
-		preview, err := mergeMCPServersJSON(cfgPath, opts.BinaryPath, []string{"mcp", "--client", "claude-desktop"}, opts.DryRun)
+		preview, err := mergeMCPServersJSON(cfgPath, opts, "claude-desktop")
 		if err != nil {
 			return res, err
 		}
@@ -404,7 +406,7 @@ func ConnectCursor(opts Options) (Result, error) {
 	if cfgPath == "" {
 		cfgPath = platform.ClientPaths().CursorConfig
 	}
-	preview, err := mergeMCPServersJSON(cfgPath, opts.BinaryPath, []string{"mcp", "--client", "cursor"}, opts.DryRun)
+	preview, err := mergeMCPServersJSON(cfgPath, opts, "cursor")
 	if err != nil {
 		return Result{Client: "cursor", Mode: "mcp-json", DryRun: opts.DryRun, ConfigPath: cfgPath}, err
 	}
@@ -710,8 +712,8 @@ func editJSONObject(data []byte, edit func(map[string]json.RawMessage) error) ([
 // Every other value stays raw JSON, so numbers keep their exact digits and
 // strings their characters. A root or mcpServers value that is not an
 // object refuses the write and leaves the file unchanged.
-func mergeMCPServersJSON(cfgPath, command string, args []string, dryRun bool) (string, error) {
-	entry, err := encodeJSON(map[string]any{"command": command, "args": args}, "")
+func mergeMCPServersJSON(cfgPath string, opts Options, client string) (string, error) {
+	entry, err := encodeJSON(map[string]any{"command": opts.BinaryPath, "args": []string{"mcp", "--client", client}}, "")
 	if err != nil {
 		return "", err
 	}
@@ -736,6 +738,11 @@ func mergeMCPServersJSON(cfgPath, command string, args []string, dryRun bool) (s
 			return "", fmt.Errorf("%s: \"mcpServers\" is not a JSON object. GRAI left the file unchanged; fix the file and run the command again", cfgPath)
 		}
 	}
+	if _, exists := servers["grai"]; exists && opts.KeepCustomJSON {
+		if _, managed := graiJSONEntry(raw, client); !managed {
+			return "", ErrUnmarkedEntry
+		}
+	}
 	servers["grai"] = entry
 	if doc["mcpServers"], err = encodeJSON(servers, ""); err != nil {
 		return "", err
@@ -745,7 +752,7 @@ func mergeMCPServersJSON(cfgPath, command string, args []string, dryRun bool) (s
 		return "", err
 	}
 	out = append(out, '\n')
-	if !dryRun {
+	if !opts.DryRun {
 		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
 			return "", err
 		}

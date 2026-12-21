@@ -4,35 +4,40 @@
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="{{CSP}}">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>GRAI · Local Console</title>
+  <title>GRAI · Settings</title>
   <style>{{KIT_CSS}}</style>
 </head>
 <body>
-  <div class="grai-shell grai-shell--console" id="grai-console">
-    <header class="gw-page-header">
-      <div class="gw-page-header__row">
-        <div class="gw-page-header__heading">
-          <div class="grai-row">
-            <span class="gw-logo" aria-label="GRAI">
-              <svg class="gw-logo__mark" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
-                <rect width="64" height="64" rx="16" fill="#6C56EE"></rect>
-                <path fill="#FFFFFF" d="M13.5 12H18.5Q20 12 20 13.5V20H28V13.5Q28 12 29.5 12H34.5Q36 12 36 13.5V20H44V13.5Q44 12 45.5 12H50.5Q52 12 52 13.5V26Q52 28 50 28H48L44 44H50Q52 44 52 46V50.5Q52 52 50.5 52H40V38A8 8 0 0 0 24 38V52H13.5Q12 52 12 50.5V46Q12 44 14 44H20L16 28H14Q12 28 12 26V13.5Q12 12 13.5 12Z"></path>
-              </svg>
-              <span class="gw-logo__name">GRAI</span>
-            </span>
-            <h1 class="gw-page-header__title">Local Console</h1>
-            <span class="gw-badge gw-badge--neutral" id="daemon-status-badge">Connecting…</span>
+  <div id="grai-console">
+    <!-- Local Lucide icons. See assets/lucide-LICENSE. -->
+    <header class="grai-top">
+      <div class="grai-top__row">
+        <span class="gw-logo" aria-label="GRAI">
+          <svg class="gw-logo__mark" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+            <rect width="64" height="64" rx="16" fill="#6C56EE"></rect>
+            <path fill="#FFFFFF" d="M13.5 12H18.5Q20 12 20 13.5V20H28V13.5Q28 12 29.5 12H34.5Q36 12 36 13.5V20H44V13.5Q44 12 45.5 12H50.5Q52 12 52 13.5V26Q52 28 50 28H48L44 44H50Q52 44 52 46V50.5Q52 52 50.5 52H40V38A8 8 0 0 0 24 38V52H13.5Q12 52 12 50.5V46Q12 44 14 44H20L16 28H14Q12 28 12 26V13.5Q12 12 13.5 12Z"></path>
+          </svg>
+          <span class="gw-logo__name">GRAI</span>
+        </span>
+        <nav aria-label="GRAI settings">
+          <div class="gw-tabs__list" id="console-tabs" role="tablist" aria-label="GRAI settings">
+            <button class="gw-tabs__tab" id="tab-overview" role="tab" type="button" aria-selected="true" aria-controls="panel-overview" tabindex="0"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="7" height="9" x="3" y="3" rx="1"></rect><rect width="7" height="5" x="14" y="3" rx="1"></rect><rect width="7" height="9" x="14" y="12" rx="1"></rect><rect width="7" height="5" x="3" y="16" rx="1"></rect></svg> Overview</button>
+            <button class="gw-tabs__tab" id="tab-connections" role="tab" type="button" aria-selected="false" aria-controls="panel-connections" tabindex="-1"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"></ellipse><path d="M3 5V19A9 3 0 0 0 21 19V5"></path><path d="M3 12A9 3 0 0 0 21 12"></path></svg> Connections <span class="gw-tabs__count" id="count-connections">0</span></button>
+            <button class="gw-tabs__tab" id="tab-clients" role="tab" type="button" aria-selected="false" aria-controls="panel-clients" tabindex="-1"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"></rect><path d="M10 4v4"></path><path d="M2 8h20"></path><path d="M6 4v4"></path></svg> AI apps <span class="gw-tabs__count" id="count-clients">0</span></button>
+            <button class="gw-tabs__tab" id="tab-approvals" role="tab" type="button" aria-selected="false" aria-controls="panel-approvals" tabindex="-1"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m16 11 2 2 4-4"></path><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle></svg> Approvals <span class="gw-tabs__count" id="count-approvals">0</span></button>
+            <button class="gw-tabs__tab" id="tab-activity" role="tab" type="button" aria-selected="false" aria-controls="panel-activity" tabindex="-1"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"></path></svg> Activity <span class="gw-tabs__count" id="count-activity">0</span></button>
+            <button class="gw-tabs__tab" id="tab-setup" role="tab" type="button" aria-selected="false" aria-controls="panel-setup" tabindex="-1"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"></path><circle cx="12" cy="12" r="3"></circle></svg> Settings</button>
           </div>
-          <p class="gw-page-header__description" id="console-subtitle">GateRook AI Development Kit — connections, approvals, hash-chained audit log, and client grants.</p>
-        </div>
-
-        <div class="gw-page-header__actions grai-theme-controls">
-          <button class="gw-btn gw-btn--ghost gw-btn--sm" id="theme-toggle-button" type="button" aria-pressed="false">Dark mode</button>
-          <button class="gw-btn gw-btn--ghost gw-btn--sm" id="contrast-toggle-button" type="button" aria-pressed="false">High contrast</button>
-          <button class="gw-btn gw-btn--secondary gw-btn--sm" id="refresh-all-button" type="button">Refresh</button>
+        </nav>
+        <div class="grai-top__tools">
+          <span class="gw-badge gw-badge--neutral" id="daemon-status-badge">Connecting…</span>
+          <button class="gw-btn gw-btn--ghost gw-btn--icon" id="refresh-all-button" type="button" aria-label="Refresh" title="Refresh"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path><path d="M8 16H3v5"></path></svg></button>
+          <button class="gw-btn gw-btn--ghost gw-btn--icon" id="contrast-toggle-button" type="button" aria-label="High contrast" title="High contrast" aria-pressed="false"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M12 18a6 6 0 0 0 0-12v12z"></path></svg></button>
+          <button class="gw-btn gw-btn--ghost gw-btn--icon" id="theme-toggle-button" type="button" aria-label="Dark mode" title="Dark mode" aria-pressed="false"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"></path></svg> <svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2"></path><path d="M12 20v2"></path><path d="m4.93 4.93 1.41 1.41"></path><path d="m17.66 17.66 1.41 1.41"></path><path d="M2 12h2"></path><path d="M20 12h2"></path><path d="m6.34 17.66-1.41 1.41"></path><path d="m19.07 4.93-1.41 1.41"></path></svg></button>
         </div>
       </div>
-
+    </header>
+    <main class="gw-page">
       <div class="gw-alert gw-alert--danger" id="console-error" role="alert" hidden>
         <div class="gw-alert__content">
           <p class="gw-alert__body" id="console-error-message"></p>
@@ -49,32 +54,163 @@
         <button type="button" class="gw-btn gw-btn--secondary gw-btn--sm" id="integrity-review">Review</button>
       </div>
 
-      <nav class="gw-tabs" aria-label="Console sections">
-        <div class="gw-tabs__list" role="tablist">
-          <button class="gw-tabs__tab" id="tab-connections" role="tab" type="button" aria-selected="true" aria-controls="panel-connections">
-            Connections <span class="gw-tabs__count" id="count-connections">0</span>
-          </button>
-          <button class="gw-tabs__tab" id="tab-approvals" role="tab" type="button" aria-selected="false" aria-controls="panel-approvals">
-            Approvals &amp; Requests <span class="gw-tabs__count" id="count-approvals">0</span>
-          </button>
-          <button class="gw-tabs__tab" id="tab-activity" role="tab" type="button" aria-selected="false" aria-controls="panel-activity">
-            Activity / Audit <span class="gw-tabs__count" id="count-activity">0</span>
-          </button>
-          <button class="gw-tabs__tab" id="tab-clients" role="tab" type="button" aria-selected="false" aria-controls="panel-clients">
-            Clients &amp; Grants <span class="gw-tabs__count" id="count-clients">0</span>
-          </button>
-          <button class="gw-tabs__tab" id="tab-setup" role="tab" type="button" aria-selected="false" aria-controls="panel-setup">
-            Setup / Status
-          </button>
-        </div>
-      </nav>
-    </header>
+      <section class="gw-tabs__panel gw-stack gw-stack--lg" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
+        <header class="gw-page-header">
+          <div class="gw-page-header__row">
+            <div class="gw-page-header__heading">
+              <h1 class="gw-page-header__title">Overview</h1>
+              <p class="gw-page-header__description">Manage the services and tools your AI apps can use through GRAI.</p>
+            </div>
+            <div class="gw-page-header__actions">
+              <button class="gw-btn gw-btn--ghost" id="overview-help" type="button"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><path d="M12 17h.01"></path></svg> How it works</button>
+              <button class="gw-btn gw-btn--primary" id="overview-add" type="button"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="M12 5v14"></path></svg> Add service</button>
+            </div>
+          </div>
+        </header>
+        <section class="gw-section" aria-labelledby="map-title">
+          <header class="gw-section__header">
+            <div>
+              <h2 class="gw-section__title" id="map-title">Connection map</h2>
+              <p class="gw-section__description">Select a service or app to see its access through the local endpoint.</p>
+            </div>
+            <span class="gw-badge gw-badge--neutral grai-local-label"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="14" x="2" y="3" rx="2"></rect><line x1="8" x2="16" y1="21" y2="21"></line><line x1="12" x2="12" y1="17" y2="21"></line></svg> On your computer</span>
+          </header>
+          <div class="gw-alert gw-alert--info gw-alert--compact" role="status" id="pause-banner" hidden>
+            <svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M12 16v-4"></path><path d="M12 8h.01"></path></svg> <p class="gw-alert__body"><strong>Access is paused.</strong> Turn on the endpoint to resume. Your services and tool settings are saved.</p>
+          </div>
+          <div class="gw-stage gw-setup-map gw-setup-map--network gw-setup-map--vertical" id="connection-map" aria-busy="true">
+            <svg class="gw-setup-map__network-wires" id="map-wires" aria-hidden="true" focusable="false"></svg>
+            <section class="gw-setup-map__network-side" aria-labelledby="services-title">
+              <header class="gw-setup-map__network-step">
+                <span class="gw-icon-tile gw-icon-tile--lg gw-icon-tile--brand gw-icon-tile--raised"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"></ellipse><path d="M3 5V19A9 3 0 0 0 21 19V5"></path><path d="M3 12A9 3 0 0 0 21 12"></path></svg></span>
+                <div class="gw-setup-map__network-step-text">
+                  <p class="gw-text-overline gw-fg-brand">Step 1 · Choose your services</p>
+                  <h3 class="gw-text-h2" id="services-title">Services</h3>
+                  <p class="gw-text-small gw-fg-secondary">Connect databases, clouds, SSH hosts and MCP servers. Credentials stay in GRAI.</p>
+                </div>
+                <div class="gw-setup-map__network-step-actions">
+                  <button class="gw-btn gw-btn--sm" id="map-add" type="button"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="M12 5v14"></path></svg> Add service</button>
+                  <button class="gw-btn gw-btn--ghost gw-btn--sm" id="map-list" type="button"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h.01"></path><path d="M3 12h.01"></path><path d="M3 19h.01"></path><path d="M8 5h13"></path><path d="M8 12h13"></path><path d="M8 19h13"></path></svg> All connections</button>
+                </div>
+              </header>
+              <div class="gw-setup-map__network-native">
+                <div class="gw-setup-map__network-scope" id="service-scope" hidden>
+                  <search aria-label="Services">
+                    <div class="gw-search gw-search--sm"><svg class="gw-icon gw-search__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 21-4.34-4.34"></path><circle cx="11" cy="11" r="8"></circle></svg>
+                      <input class="gw-search__input" type="search" id="map-search" placeholder="Find a connection" aria-label="Find a connection" aria-keyshortcuts="/" aria-controls="map-services" autocomplete="off">
+                      <kbd class="gw-search__kbd" aria-hidden="true">/</kbd>
+                    </div>
+                  </search>
+                  <select class="gw-select gw-select--sm" id="map-filter" aria-label="Filter services">
+                    <option value="">All services</option><option value="dev">Development</option><option value="stage">Staging</option><option value="prod">Production</option>
+                    <option value="enabled">Enabled</option><option value="disabled">Disabled</option><option value="issues">Health issues</option>
+                  </select>
+                  <p class="gw-text-caption gw-fg-muted" id="service-count" role="status"></p>
+                  <button class="gw-btn gw-btn--ghost gw-btn--sm" type="button" id="map-expand" aria-controls="map-services" hidden>Show all</button>
+                </div>
+                <div class="gw-stack gw-stack--sm" id="service-start" hidden>
+                  <h4 class="gw-text-h3">Add your first service</h4>
+                  <p class="gw-text-small gw-fg-secondary">Choose a starting point or browse the full catalog.</p>
+                </div>
+                <ul class="gw-setup-map__network-grid" id="map-services" aria-label="Services"><li class="gw-setup-map__network-empty">Loading services…</li></ul>
+              </div>
+            </section>
+            <section class="gw-card gw-setup-map__network-hub" id="map-hub" aria-labelledby="hub-title">
+              <div class="gw-setup-map__network-brand">
+                <span class="gw-logo" aria-label="GRAI">
+              <svg class="gw-logo__mark" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+                <rect width="64" height="64" rx="16" fill="#6C56EE"></rect>
+                <path fill="#FFFFFF" d="M13.5 12H18.5Q20 12 20 13.5V20H28V13.5Q28 12 29.5 12H34.5Q36 12 36 13.5V20H44V13.5Q44 12 45.5 12H50.5Q52 12 52 13.5V26Q52 28 50 28H48L44 44H50Q52 44 52 46V50.5Q52 52 50.5 52H40V38A8 8 0 0 0 24 38V52H13.5Q12 52 12 50.5V46Q12 44 14 44H20L16 28H14Q12 28 12 26V13.5Q12 12 13.5 12Z"></path>
+              </svg>
+              <span class="gw-logo__name">GRAI</span>
+            </span>
+                <div class="gw-setup-map__network-step-text">
+                  <p class="gw-text-overline gw-fg-brand">Step 2 · Set the boundaries</p>
+                  <h3 class="gw-text-h2" id="hub-title">Local endpoint</h3>
+                  <p class="gw-text-small gw-fg-secondary">One set of access controls for all your AI apps.</p>
+                </div>
+              </div>
+              <div class="gw-setup-map__network-endpoints">
+                <div class="grai-row grai-row--between">
+                  <div class="grai-row">
+                    <h4 class="gw-mono gw-text-h2">default</h4>
+                    <span class="gw-badge gw-badge--neutral" id="endpoint-status">Loading…</span>
+                  </div>
+                  <p id="endpoint-counts" class="gw-text-small gw-fg-muted"></p>
+                </div>
+                <div class="gw-grid gw-grid--2" id="endpoint-controls">
+                  <label class="gw-switch">
+                    <input type="checkbox" role="switch" class="gw-switch__input" id="endpoint-enabled" aria-label="Endpoint access" disabled>
+                    <span class="gw-switch__control"></span>
+                    <span class="gw-switch__label">Access</span><span class="gw-switch__hint">Allow calls to enabled services.</span>
+                  </label>
+                  <label class="gw-switch">
+                    <input type="checkbox" role="switch" class="gw-switch__input" id="endpoint-readonly" aria-label="Read only" disabled>
+                    <span class="gw-switch__control"></span>
+                    <span class="gw-switch__label">Read only</span><span class="gw-switch__hint">Block changes across all services.</span>
+                  </label>
+                </div>
+                <button class="gw-btn gw-btn--sm" type="button" id="endpoint-open" hidden>Manage access in GRAI <svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10"></path><path d="M7 17 17 7"></path></svg></button>
+              </div>
+              <footer class="gw-setup-map__network-address">
+                <span class="gw-text-small gw-fg-muted">MCP over stdio</span>
+                <div class="gw-copy-field"><code class="gw-copy-field__value">grai mcp</code>
+                  <button class="gw-btn gw-btn--sm gw-btn--icon" id="copy-mcp" type="button" aria-label="Copy MCP command" title="Copy MCP command"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path></svg></button>
+                </div>
+                <button class="gw-btn gw-btn--ghost gw-btn--sm" type="button" id="map-tools">Tools and rules <svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10"></path><path d="M7 17 17 7"></path></svg></button>
+              </footer>
+            </section>
+            <section class="gw-setup-map__network-side gw-setup-map__network-side--apps" aria-labelledby="apps-title">
+              <header class="gw-setup-map__network-step">
+                <span class="gw-icon-tile gw-icon-tile--lg gw-icon-tile--brand gw-icon-tile--raised"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"></rect><path d="M10 4v4"></path><path d="M2 8h20"></path><path d="M6 4v4"></path></svg></span>
+                <div class="gw-setup-map__network-step-text">
+                  <p class="gw-text-overline gw-fg-brand">Step 3 · Use GRAI</p>
+                  <h3 class="gw-text-h2" id="apps-title">AI apps</h3>
+                  <p class="gw-text-small gw-fg-secondary">Connect an app or manage its access by name.</p>
+                </div>
+                <button class="gw-btn gw-btn--sm" type="button" id="map-connect"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="M12 5v14"></path></svg> Connect an AI app</button>
+              </header>
+              <div class="gw-stack" id="map-apps"></div>
+            </section>
+          </div>
+          <div class="gw-toolbar">
+            <p class="gw-text-caption gw-fg-muted"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="19" r="3"></circle><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"></path><circle cx="18" cy="5" r="3"></circle></svg> Lines show configured access. Dashed lines indicate paused or disabled access.</p>
+          </div>
+        </section>
+        <section class="gw-card" aria-labelledby="inspect-title">
+          <div class="gw-card__header">
+            <div class="gw-setup-map__network-inspect">
+              <span class="gw-icon-tile gw-icon-tile--lg gw-icon-tile--brand"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m10.586 5.414-5.172 5.172"></path><path d="m18.586 13.414-5.172 5.172"></path><path d="M6 12h12"></path><circle cx="12" cy="20" r="2"></circle><circle cx="12" cy="4" r="2"></circle><circle cx="20" cy="12" r="2"></circle><circle cx="4" cy="12" r="2"></circle></svg></span>
+              <div class="gw-card__heading">
+                <h2 class="gw-card__title" id="inspect-title">Access through default</h2>
+                <p class="gw-card__description" id="inspect-description"></p>
+              </div>
+            </div>
+            <div class="gw-card__actions">
+              <button class="gw-btn gw-btn--ghost gw-btn--sm" id="inspect-reset" type="button" hidden>Clear selection</button>
+              <button class="gw-btn gw-btn--ghost gw-btn--sm" id="inspect-activity" type="button"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"></path></svg> View activity</button>
+              <button class="gw-btn gw-btn--ghost gw-btn--sm" id="inspect-manage" type="button">Manage access</button>
+            </div>
+          </div>
+          <p class="gw-card__body gw-text-small" id="inspect-detail" aria-live="polite"></p>
+        </section>
+        <section class="gw-section" id="insights" aria-labelledby="insights-title">
+          <header class="gw-section__header">
+            <div>
+              <h2 class="gw-section__title" id="insights-title">Last 30 days</h2>
+              <p class="gw-section__description">Tool calls and recorded data by day, in the daemon’s local time.</p>
+            </div>
+            <button class="gw-btn gw-btn--ghost gw-btn--sm" type="button" id="insights-activity">Open activity <svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10"></path><path d="M7 17 17 7"></path></svg></button>
+          </header>
+          <div id="insights-state" class="gw-text-small gw-fg-muted" role="status">Loading activity…</div>
+          <dl id="insights-stats" class="gw-grid gw-grid--4"></dl>
+          <div id="insights-charts" class="gw-grid gw-grid--2"></div>
+        </section>
+      </section>
 
-    <main class="gw-stack">
-      <!-- Tab 1: Connections -->
-      <section class="gw-tabs__panel gw-stack" id="panel-connections" role="tabpanel" aria-labelledby="tab-connections">
+      <section class="gw-tabs__panel gw-stack" id="panel-connections" role="tabpanel" aria-labelledby="tab-connections" hidden>
         <div class="grai-row grai-row--between">
-          <h2 class="grai-section-title">Configured connections</h2>
+          <h2 class="gw-page-header__title">Connections</h2>
           <div class="grai-row">
             <button class="gw-btn gw-btn--secondary gw-btn--sm" id="check-health-button" type="button">Check health</button>
             <button class="gw-btn gw-btn--primary gw-btn--sm" id="add-connection-button" type="button">Add connection</button>
@@ -115,11 +251,10 @@
         </div>
       </section>
 
-      <!-- Tab 2: Approvals & Requests -->
       <section class="gw-tabs__panel gw-stack" id="panel-approvals" role="tabpanel" aria-labelledby="tab-approvals" hidden>
         <div class="grai-row grai-row--between">
-          <h2 class="grai-section-title">Pending approvals &amp; change requests</h2>
-          <span class="grai-muted">Direct approval with SHA-256 verification and invisible/confusable inspection.</span>
+          <h2 class="gw-page-header__title">Approvals</h2>
+          <span class="grai-muted">Check each action and its highlighted characters before you decide.</span>
         </div>
         <div class="gw-stack" id="approvals-list"></div>
         <div class="gw-empty gw-empty--compact" id="approvals-empty">
@@ -128,15 +263,14 @@
         </div>
       </section>
 
-      <!-- Tab 3: Activity / Audit -->
       <section class="gw-tabs__panel gw-stack" id="panel-activity" role="tabpanel" aria-labelledby="tab-activity" hidden>
         <div class="grai-row grai-row--between">
           <div class="grai-row">
-            <h2 class="grai-section-title">Audit trail</h2>
+            <h2 class="gw-page-header__title">Activity</h2>
             <span class="gw-badge gw-badge--neutral" id="audit-chain-badge">Chain not verified</span>
           </div>
           <div class="grai-row">
-            <input class="gw-input gw-input--sm" id="audit-filter" type="search" placeholder="Filter tool, connection, client…">
+            <input class="gw-input gw-input--sm" id="audit-filter" type="search" aria-label="Filter activity" placeholder="Filter tool, connection, client…">
             <button class="gw-btn gw-btn--secondary gw-btn--sm" id="verify-chain-button" type="button">Verify hash chain</button>
           </div>
         </div>
@@ -159,18 +293,20 @@
               </table>
             </div>
             <div class="gw-empty gw-empty--compact" id="activity-empty">
-              <p class="gw-empty__title">No activity recorded yet</p>
+              <p class="gw-empty__title" id="activity-empty-title">No activity recorded yet</p>
               <p class="gw-empty__text">Every tool call, approval decision, and policy change is appended to the tamper-evident hash chain.</p>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- Tab 4: Clients & Grants -->
       <section class="gw-tabs__panel gw-stack" id="panel-clients" role="tabpanel" aria-labelledby="tab-clients" hidden>
         <div class="grai-row grai-row--between">
-          <h2 class="grai-section-title">Connected AI hosts &amp; grants</h2>
-          <span class="grai-muted">Apps choose their own names. Revoking access blocks that name on this endpoint. An app can reconnect under another name.</span>
+          <h2 class="gw-page-header__title">AI apps</h2>
+          <button type="button" id="clients-connect" class="gw-btn gw-btn--primary"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="M12 5v14"></path></svg> Connect an AI app</button>
+        </div>
+        <div>
+          <span class="gw-fg-secondary">Apps choose their own names. Revoking access blocks that name on this endpoint. An app can reconnect under another name.</span>
         </div>
         <div class="gw-card gw-card--flush">
           <div class="gw-card__body">
@@ -196,8 +332,24 @@
         </div>
       </section>
 
-      <!-- Tab 5: Setup / Status -->
       <section class="gw-tabs__panel gw-stack" id="panel-setup" role="tabpanel" aria-labelledby="tab-setup" hidden>
+        <h2 class="gw-page-header__title">Settings</h2>
+        <div class="gw-card">
+          <div class="gw-card__body grai-row grai-row--between">
+            <div class="gw-card__heading">
+              <h3 class="gw-card__title">Appearance</h3>
+              <p class="gw-card__description">Shared by GRAI pages in this browser until the daemon restarts.</p>
+            </div>
+            <div class="grai-row">
+              <select id="theme-choice" class="gw-select" aria-label="Color theme">
+                <option value="system">System theme</option><option value="light">Light</option><option value="dark">Dark</option>
+              </select>
+              <select id="contrast-choice" class="gw-select" aria-label="Contrast">
+                <option value="system">System contrast</option><option value="normal">Normal contrast</option><option value="more">High contrast</option>
+              </select>
+            </div>
+          </div>
+        </div>
         <div class="grai-console-grid">
           <div class="gw-card">
             <header class="gw-card__header">
@@ -220,19 +372,8 @@
               <h2 class="gw-card__title">Connect AI hosts</h2>
             </header>
             <div class="gw-card__body gw-stack gw-stack--sm">
-              <p class="grai-muted">All hosts share one local GRAI daemon over a 0600 Unix socket.</p>
-              <div class="gw-stack gw-stack--sm">
-                <span class="gw-text-small">Codex</span>
-                <div class="grai-command-box"><code>codex plugin marketplace add gaterook/grai &amp;&amp; codex plugin add grai@gaterook</code></div>
-              </div>
-              <div class="gw-stack gw-stack--sm">
-                <span class="gw-text-small">Claude Code</span>
-                <div class="grai-command-box"><code>claude plugin install grai --marketplace gaterook/grai</code></div>
-              </div>
-              <div class="gw-stack gw-stack--sm">
-                <span class="gw-text-small">Claude Desktop (.mcpb)</span>
-                <div class="grai-command-box"><code>grai clients connect claude-desktop</code></div>
-              </div>
+              <p class="grai-muted">All apps share the same local GRAI endpoint. Run a command in your terminal, then restart the app.</p>
+              <div class="gw-stack gw-stack--sm" id="setup-commands"></div>
             </div>
           </div>
         </div>
@@ -240,14 +381,14 @@
         <div class="gw-card" id="setup-quick-actions-card">
           <header class="gw-card__header">
             <div class="gw-card__heading">
-              <h2 class="gw-card__title">Quick Actions &amp; AI Prompts</h2>
-              <p class="gw-card__description">One-click console actions and copyable prompts to ask Codex, Claude, or Cursor right now.</p>
+              <h2 class="gw-card__title">Quick actions and AI prompts</h2>
+              <p class="gw-card__description">Run a check or copy a prompt for your AI app.</p>
             </div>
           </header>
           <div class="gw-card__body gw-stack">
             <div class="grai-quick-actions" id="setup-quick-actions" role="region" aria-label="Setup quick actions"></div>
             <div class="gw-stack gw-stack--sm">
-              <span class="grai-muted">Click any prompt to copy it for your AI assistant:</span>
+              <span class="grai-muted">Copy a prompt</span>
               <div class="grai-prompt-chips" id="setup-prompt-chips" aria-label="Copyable AI prompts"></div>
             </div>
           </div>
@@ -255,6 +396,16 @@
       </section>
     </main>
   </div>
+  <dialog class="gw-dialog" id="overview-dialog" aria-labelledby="overview-dialog-title">
+    <header class="gw-dialog__header">
+      <h2 class="gw-dialog__title" id="overview-dialog-title"></h2>
+    </header>
+    <div class="gw-dialog__body gw-stack" id="overview-dialog-body"></div>
+    <footer class="gw-dialog__footer">
+      <button type="button" id="overview-close" class="gw-btn" autofocus>Close</button>
+      <button type="button" id="overview-confirm" class="gw-btn gw-btn--primary" hidden>Confirm</button>
+    </footer>
+  </dialog>
   <dialog class="gw-dialog gw-dialog--lg gw-dialog--warning" id="integrity-dialog" aria-labelledby="integrity-title">
     <header class="gw-dialog__header">
       <h2 class="gw-dialog__title" id="integrity-title">Review record integrity</h2>

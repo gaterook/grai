@@ -66,6 +66,25 @@ func browserSignIn(t *testing.T, home, target string) (*http.Client, string, str
 	return browser, u.Scheme + "://" + u.Host, signed.CSRF
 }
 
+func TestUIOpensSignedInConsole(t *testing.T) {
+	bin, _ := getBuiltBinary(t)
+	home := newIsolatedHome(t, bin)
+	code, out, stderr := runCLI(t, bin, home, "", nil, "ui")
+	if code != 0 || !strings.Contains(out, "/console") || strings.Contains(out+stderr, "/t/") {
+		t.Fatalf("grai ui: exit %d, output %q, stderr %q", code, out, stderr)
+	}
+	browser, base, _ := browserSignIn(t, home, "/console")
+	resp, err := browser.Get(base + "/console")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	page, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusOK || !bytes.Contains(page, []byte(`id="grai-console"`)) {
+		t.Fatalf("console page: HTTP %d, err %v", resp.StatusCode, err)
+	}
+}
+
 // approveInPage exercises the real signed-in API, including its digest and
 // production-comment checks. The request must still be pending after --yes.
 func approveInPage(t *testing.T, binary, home, handle string) {

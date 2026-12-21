@@ -56,6 +56,8 @@ const connJs = await readFile(new URL('connection-form.js', screensDir), 'utf8')
 const connEditHtml = await readFile(new URL('connection-edit.html', screensDir), 'utf8');
 const connEditJs = await readFile(new URL('connection-edit.js', screensDir), 'utf8');
 const consoleHtml = await readFile(new URL('console.html', screensDir), 'utf8');
+const overviewSrc = await readFile(new URL('overview.js', screensDir), 'utf8');
+const insightsSrc = await readFile(new URL('insights.js', screensDir), 'utf8');
 const consoleJs = await readFile(new URL('console.js', screensDir), 'utf8');
 
 const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
@@ -160,7 +162,7 @@ class FakeElement extends FakeNode {
     node.parentNode = this;
     this.childNodes.push(node);
     if (this.tagName === 'SELECT' && node.tagName === 'OPTION') {
-      if (node.selected || this.value === '') this.value = node.value;
+      if (node.selected || this.children.length === 1) this.value = node.value;
     }
     return node;
   }
@@ -470,11 +472,18 @@ test('all single-file templates obey strict CSP placeholders, zero inline handle
 
     // Simulate Go ui/embed.go inline bundling (prepending form-helpers.js for connection-form & connection-edit) and verify valid JS syntax.
     const screenInline = js
+      .replace(/^import\s+\{[^}]*\}\s+from\s+['"]\.\/(overview|insights)\.js['"];?\s*\n?/gm, '')
       .replace(/^import\s+\{[^}]*\}\s+from\s+['"]\.\/transport\.js['"];?\s*\n?/ms, '')
       .replace(/^import\s+\{[^}]*\}\s+from\s+['"]\.\/form-helpers\.js['"];?\s*\n?/ms, '')
       .replace(/^export\s+/gm, '');
     const parts = [transportInline.trim()];
     if (name === 'connection-form' || name === 'connection-edit') parts.push(formHelpersInline.trim());
+    if (name === 'console') {
+      for (const src of [overviewSrc, insightsSrc]) {
+        assert.doesNotMatch(src, /\.innerHTML|\beval\(|new Function\(/);
+        parts.push(src.replace(/^import\s+\{[^}]*\}\s+from\s+['"]\.\/transport\.js['"];?\s*\n?/ms, '').replace(/^export\s+/gm, ''));
+      }
+    }
     parts.push(screenInline.trim());
     const bundled = `${parts.join('\n\n')}\n`;
     assert.doesNotMatch(bundled, /<\/script/i, `${name} bundled script must not contain closing script tag`);
@@ -1147,7 +1156,7 @@ test('compileSchemaFields detects x-secret, x-gateway-secret, x-gateway-credenti
 
 // ── 6. Console Screen Tests ──
 
-test('console renders all 5 tabs, hash-chain verification badge, inspected approval segments, and 4 themes', async t => {
+test('console renders all 6 tabs, hash-chain verification badge, inspected approval segments, and 4 themes', async t => {
   const h = createWindow(consoleHtml, {
     mode: 'loopback',
     bootstrap: {
@@ -4105,4 +4114,95 @@ test('unverified activity is marked and unverified settings cannot start an edit
   assert.equal(page.el('edit-ready-body').hidden, true);
   assert.equal(page.el('edit-error-message').textContent, 'Review these settings first.');
   assert.equal(page.el('dlg-delete-connection').getAttribute('open'), null);
+});
+
+async function openOverview(t, initialData, fetchImpl) {
+  const h = createWindow(consoleHtml, {
+    mode: 'loopback', bootstrap: { mode: 'loopback', csrfToken: 'test', initialData }, fetchImpl,
+  });
+  const dialog = h.el('overview-dialog');
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; };
+  const app = mountConsole(h.win);
+  t.after(() => app.destroy());
+  await settle();
+  assert.equal(h.el('tab-overview').getAttribute('aria-selected'), 'true');
+  return h;
+}
+
+test('overview maps real services and grants to default, filters locally and deep-links to tool modes', async t => {
+  const h = await openOverview(t, {
+    endpoint: { slug: 'default', enabled: true, readOnly: false, revision: 'rev1' },
+    connections: [
+      { id: 'cn_1', name: 'orders-dev', type: 'postgres', env: 'dev', enabled: true, health: { state: 'healthy' }, toolCount: 4 },
+      { id: 'cn_2', name: 'billing', type: 'redis', env: 'prod', enabled: false },
+    ],
+    clients: [
+      { grantId: 'cg1', name: 'codex', status: 'active', endpoint: 'default' },
+      { grantId: 'cg2', name: 'cursor', status: 'revoked', endpoint: 'default' },
+    ],
+  });
+  let destination;
+  h.win.location.assign = url => { destination = url; };
+  assert.equal(h.el('endpoint-counts').textContent, '1 enabled service · 1 active grant');
+  assert.match(h.el('map-apps').textContent, /CodexGrant active/);
+  assert.match(h.el('map-apps').textContent, /CursorRevoked/);
+  const services = h.el('map-services');
+  assert.equal(services.querySelectorAll('[data-service]').length, 2);
+  services.querySelector('button').click();
+  assert.equal(h.el('inspect-title').textContent, 'orders-dev through default');
+  assert.match(h.el('inspect-detail').textContent, /4 tools/);
+  const search = h.el('map-search');
+  search.value = 'BILL';
+  search.dispatchEvent(new FakeEvent('input'));
+  assert.equal(services.querySelectorAll('[data-service]').length, 1);
+  assert.equal(services.querySelector('[data-service]').dataset.service, 'cn_2');
+  assert.equal(h.el('inspect-title').textContent, 'Access through default');
+  h.el('map-tools').click();
+  h.el('overview-dialog-body').querySelector('.grai-tool-link').click();
+  assert.equal(destination, '/connections/cn_1#tools');
+});
+
+test('overview confirms the displayed endpoint revision and reloads on conflict without replay', async t => {
+  const posts = [];
+  const endpoint = { slug: 'default', enabled: true, readOnly: false, revision: 'rev1' };
+  const h = await openOverview(t, { endpoint }, async (url, init) => {
+    const respond = (value, status = 200) => ({ status, ok: status === 200, text: async () => JSON.stringify(value) });
+    if (init.method === 'POST') {
+      posts.push([url, init.headers['X-GRAI-CSRF'], JSON.parse(init.body)]);
+      return respond({ error: 'Endpoint settings changed.' }, 409);
+    }
+    return respond(url === '/api/endpoint' ? { ...endpoint, enabled: false, revision: 'rev2' } : {});
+  });
+  const readOnly = h.el('endpoint-readonly');
+  readOnly.checked = true;
+  readOnly.dispatchEvent(new FakeEvent('change'));
+  assert.equal(readOnly.checked, false);
+  assert.equal(h.el('overview-dialog').open, true);
+  assert.equal(posts.length, 0);
+  h.el('overview-confirm').click();
+  h.el('overview-confirm').click();
+  await settle();
+  await settle();
+  assert.deepEqual(posts, [['/api/endpoint', 'test', { revision: 'rev1', readOnly: true }]]);
+  assert.equal(h.el('overview-confirm').hidden, true);
+  assert.match(h.el('overview-dialog-body').textContent, /Endpoint settings changed/);
+  assert.equal(h.el('pause-banner').hidden, false);
+  assert.equal(h.el('endpoint-enabled').checked, false);
+});
+
+test('embedded overview opens personal settings via MCP without posting endpoint changes', async t => {
+  const h = createWindow(consoleHtml);
+  const app = mountConsole(h.win);
+  t.after(() => app.destroy());
+  await h.initialize();
+  await settle();
+  await h.reply(h.calls()[0], { structuredContent: { clients: [], connections: [] } });
+  assert.equal(h.el('endpoint-controls').hidden, true);
+  assert.equal(h.el('endpoint-enabled').disabled, true);
+  h.el('endpoint-open').click();
+  const open = h.calls()[1];
+  assert.equal(open.params.name, 'open_in_grai');
+  assert.deepEqual(open.params.arguments, { screen: 'ui' });
+  await h.reply(open, { structuredContent: { opened: true } });
 });

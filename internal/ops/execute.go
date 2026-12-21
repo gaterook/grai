@@ -764,6 +764,7 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 		return ToolCallResponse{Status: "error", RuleID: "core.arguments", Reason: argErr.Error()}, nil
 	}
 
+	requestBytes := int64(len(argsRaw))
 	grant, ep, err := e.EnsureClientGrant(ctx, clientName, epSlug)
 	if err != nil {
 		return ToolCallResponse{Status: "denied", RuleID: "core.client-grant", Reason: err.Error()}, nil
@@ -791,6 +792,7 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 			Client:         grant.ID,
 			TokenLabel:     grant.ClientName,
 			ArgsMaskedJSON: maskedArgs,
+			RequestBytes:   &requestBytes,
 			Decision:       "denied",
 			RuleID:         "core.connection-disabled",
 			ErrorKind:      "POLICY_DENIED",
@@ -850,6 +852,7 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 					Client:         grant.ID,
 					TokenLabel:     grant.ClientName,
 					ArgsMaskedJSON: maskedArgs,
+					RequestBytes:   &requestBytes,
 					Decision:       "denied",
 					RuleID:         resp.RuleID,
 					ErrorKind:      "POLICY_DENIED",
@@ -917,6 +920,7 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 			Client:         grant.ID,
 			TokenLabel:     grant.ClientName,
 			ArgsMaskedJSON: maskedArgs,
+			RequestBytes:   &requestBytes,
 			Decision:       "denied",
 			RuleID:         "core.classify-error",
 			ErrorKind:      "CLASSIFY_ERROR",
@@ -952,6 +956,7 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 			Client:         grant.ID,
 			TokenLabel:     grant.ClientName,
 			ArgsMaskedJSON: maskedArgs,
+			RequestBytes:   &requestBytes,
 			Classification: string(cls.Kind),
 			Decision:       "denied",
 			RuleID:         "core.read-tool-only",
@@ -1001,6 +1006,7 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 			Client:         grant.ID,
 			TokenLabel:     grant.ClientName,
 			ArgsMaskedJSON: maskedArgs,
+			RequestBytes:   &requestBytes,
 			Classification: string(cls.Kind),
 			Decision:       "denied",
 			RuleID:         dec.RuleID,
@@ -1074,6 +1080,7 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 				Client:         grant.ID,
 				TokenLabel:     grant.ClientName,
 				ArgsMaskedJSON: maskedArgs,
+				RequestBytes:   &requestBytes,
 				Classification: string(cls.Kind),
 				Decision:       "error",
 				RuleID:         dec.RuleID,
@@ -1120,6 +1127,7 @@ func (e *Engine) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRes
 			Client:         grant.ID,
 			TokenLabel:     grant.ClientName,
 			ArgsMaskedJSON: maskedArgs,
+			RequestBytes:   &requestBytes,
 			Classification: string(cls.Kind),
 			Decision:       "allowed",
 			RuleID:         dec.RuleID,
@@ -1564,8 +1572,7 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 		MaskMode:       verified.Decision.Mask,
 	})
 
-	resJSON, _ := json.Marshal(res)
-	completed, err := e.approvals.Complete(ctx, ap.ID, ap.Version, json.RawMessage(resJSON), ap.ActionSHA256)
+	completed, err := e.approvals.CompleteTool(ctx, ap.ID, ap.Version, res, ap.ActionSHA256)
 	e.notifyApproval(ap.ID, ap.Handle)
 	if err != nil {
 		return ap, err

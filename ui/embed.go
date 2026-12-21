@@ -14,12 +14,12 @@ import (
 
 // AssetsFS holds the bundled GateRook Design Kit CSS, SVG, and theme boot assets.
 //
-//go:embed assets/gw-kit.css assets/theme-boot.js assets/logo-mark.svg assets/gw-browser-page.css assets/gw-browser-page-svg.json
+//go:embed assets/gw-kit.css assets/theme-boot.js assets/logo-mark.svg assets/gw-browser-page.css assets/gw-browser-page-svg.json assets/fonts/*.woff2
 var AssetsFS embed.FS
 
 // ScreensFS holds the single-file GRAI screen templates, shared dual-transport helper, and layout CSS.
 //
-//go:embed screens/grai-screens.css screens/transport.js screens/form-helpers.js screens/approval-card.html screens/approval-card.js screens/connection-form.html screens/connection-form.js screens/connection-edit.html screens/connection-edit.js screens/console.html screens/console.js
+//go:embed screens/grai-screens.css screens/transport.js screens/form-helpers.js screens/approval-card.html screens/approval-card.js screens/connection-form.html screens/connection-form.js screens/connection-edit.html screens/connection-edit.js screens/console.html screens/console.js screens/overview.js screens/insights.js screens/subnav.html
 var ScreensFS embed.FS
 
 var (
@@ -27,6 +27,7 @@ var (
 	reCharset        = regexp.MustCompile(`@charset\s+"[^"]+";`)
 	reTransportImp   = regexp.MustCompile(`(?ms)^import\s+\{[^}]*\}\s+from\s+['"]\.\/transport\.js['"];?\s*\n?`)
 	reFormHelpersImp = regexp.MustCompile(`(?ms)^import\s+\{[^}]*\}\s+from\s+['"]\.\/form-helpers\.js['"];?\s*\n?`)
+	reConsoleImp     = regexp.MustCompile(`(?ms)^import\s+\{[^}]*\}\s+from\s+['"]\./(overview|insights)\.js['"];?\s*\n?`)
 	reExportPrefix   = regexp.MustCompile(`(?m)^export\s+`)
 	reCloseStyleTag  = regexp.MustCompile(`(?i)</style`)
 	reCloseScriptTag = regexp.MustCompile(`(?i)</script`)
@@ -125,7 +126,7 @@ func sha256CSP(content string) string {
 	return "sha256-" + base64.StdEncoding.EncodeToString(sum[:])
 }
 
-func assembleAssets(name string) (templateHTML string, css string, script string, hashScript string, hashStyle string, err error) {
+func assembleAssets(name string, browser bool) (templateHTML string, css string, script string, hashScript string, hashStyle string, err error) {
 	if _, ok := validScreens[name]; !ok {
 		return "", "", "", "", "", fmt.Errorf("ui: unknown screen %q", name)
 	}
@@ -143,6 +144,10 @@ func assembleAssets(name string) (templateHTML string, css string, script string
 	}
 
 	css = StrippedKitCSS()
+	if browser {
+		// Only browser pages can load the kit fonts from the local daemon.
+		css = strings.Join(reFontFace.FindAllString(KitCSS(), -1), "\n") + "\n" + css
+	}
 	if reCloseStyleTag.MatchString(css) {
 		return "", "", "", "", "", errors.New("ui: stylesheet contains unescaped </style tag")
 	}
@@ -162,6 +167,17 @@ func assembleAssets(name string) (templateHTML string, css string, script string
 		fhInline := reTransportImp.ReplaceAllString(string(formHelpersBytes), "")
 		fhInline = reExportPrefix.ReplaceAllString(fhInline, "")
 		parts = append(parts, strings.TrimSpace(fhInline))
+	}
+	if name == "console" {
+		screenInline = reConsoleImp.ReplaceAllString(screenInline, "")
+		for _, file := range []string{"screens/overview.js", "screens/insights.js"} {
+			module, err := ScreensFS.ReadFile(file)
+			if err != nil {
+				return "", "", "", "", "", fmt.Errorf("ui: read %s: %w", file, err)
+			}
+			inline := reTransportImp.ReplaceAllString(string(module), "")
+			parts = append(parts, strings.TrimSpace(reExportPrefix.ReplaceAllString(inline, "")))
+		}
 	}
 	parts = append(parts, strings.TrimSpace(screenInline))
 	script = strings.Join(parts, "\n\n") + "\n"
@@ -184,7 +200,7 @@ func RenderMcpApp(name string) (html string, cspHashScript string, cspHashStyle 
 		return r.html, r.hashScript, r.hashStyle, nil
 	}
 
-	tpl, css, script, hashScript, hashStyle, err := assembleAssets(name)
+	tpl, css, script, hashScript, hashStyle, err := assembleAssets(name, false)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -240,7 +256,7 @@ type LoopbackPage struct {
 // daemon's ephemeral 127.0.0.1 loopback HTTP server, with the page's parameters as
 // script-tag-escaped JSON in `<script id="grai-bootstrap" type="application/json">`.
 func RenderLoopbackPage(name string, page LoopbackPage) (html string, err error) {
-	tpl, css, script, hashScript, hashStyle, err := assembleAssets(name)
+	tpl, css, script, hashScript, hashStyle, err := assembleAssets(name, true)
 	if err != nil {
 		return "", err
 	}
@@ -255,11 +271,24 @@ func RenderLoopbackPage(name string, page LoopbackPage) (html string, err error)
 	trimmed := string(raw)
 
 	csp := fmt.Sprintf(
-		"default-src 'none'; script-src '%s'; style-src '%s'; connect-src 'self'; img-src 'self' data:; font-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'",
+		"default-src 'none'; script-src '%s'; style-src '%s'; connect-src 'self'; img-src 'self' data:; font-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'",
 		hashScript, hashStyle,
 	)
 	bootstrapTag := `<script id="grai-bootstrap" type="application/json">` + escapeJSONForScriptTag(trimmed) + `</script>`
 
+	if name != "console" {
+		nav, err := ScreensFS.ReadFile("screens/subnav.html")
+		if err != nil {
+			return "", err
+		}
+		current := "connections"
+		if name == "approval-card" {
+			current = "approvals"
+		}
+		link := `href="/console#` + current + `"`
+		header := strings.Replace(string(nav), link, link+` aria-current="page"`, 1)
+		tpl = strings.Replace(tpl, "<body>", "<body>\n"+header, 1)
+	}
 	out := strings.Replace(tpl, "{{CSP}}", csp, 1)
 	out = strings.Replace(out, "{{KIT_CSS}}", css, 1)
 	out = strings.Replace(out, "{{BOOTSTRAP_TAG}}", bootstrapTag, 1)

@@ -259,3 +259,38 @@ func TestVendorIconsAndDataURIs(t *testing.T) {
 		}
 	}
 }
+
+func TestBrowserSettingsNavigationAndAssets(t *testing.T) {
+	for _, name := range ScreenNames() {
+		t.Run(name, func(t *testing.T) {
+			html, err := RenderLoopbackPage(name, LoopbackPage{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(html, "font-src 'self'") || !strings.Contains(html, "@font-face") {
+				t.Fatal("browser page must load local kit fonts")
+			}
+			if strings.Count(html, `<nav aria-label="GRAI settings">`) != 1 {
+				t.Fatal("expected one settings navigation header")
+			}
+			if name == "console" {
+				js := extractBetween(t, html, `<script type="module">`, "</script>")
+				if strings.Contains(js, "from './") || !strings.Contains(js, "function mountOverview(") || !strings.Contains(js, "function renderInsights(") {
+					t.Fatal("console modules must be embedded in the script")
+				}
+				return
+			}
+			current := "connections"
+			if name == "approval-card" {
+				current = "approvals"
+			}
+			if !strings.Contains(html, `href="/console#`+current+`" aria-current="page"`) {
+				t.Fatal("expected active settings section")
+			}
+			widget, _, _, err := RenderMcpApp(name)
+			if err != nil || strings.Contains(widget, `href="/console#`) {
+				t.Fatalf("widget must not contain browser links, err=%v", err)
+			}
+		})
+	}
+}

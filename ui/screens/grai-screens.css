@@ -12,9 +12,180 @@ html, body {
   margin-inline: auto;
 }
 
-.grai-shell--console {
-  max-inline-size: 1180px;
-  padding: var(--gw-space-5) var(--gw-space-6);
+/* Header navigation stays above the map. At small widths its tabs scroll on a second row. */
+.grai-top {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: var(--gw-z-sticky);
+  border-bottom: var(--gw-border-width-default) solid var(--gw-color-border-default);
+  background: var(--gw-color-bg-surface);
+}
+
+.grai-top__row {
+  display: flex;
+  align-items: center;
+  gap: var(--gw-space-6);
+  max-inline-size: calc(var(--gw-layout-content-max) + 2 * var(--gw-layout-page-gutter));
+  margin-inline: auto;
+  padding-inline: var(--gw-layout-page-gutter);
+}
+
+.grai-top nav {
+  flex: 1;
+  min-width: 0;
+}
+
+.grai-top .gw-tabs__list {
+  box-shadow: none;
+}
+
+.grai-top .gw-tabs__tab {
+  height: calc(var(--gw-space-12) + var(--gw-space-2));
+}
+
+.grai-top a.gw-tabs__tab {
+  text-decoration: none;
+}
+
+.grai-top a[aria-current] {
+  font-weight: var(--gw-font-weight-semibold);
+  color: var(--gw-color-brand-fg);
+  box-shadow: inset 0 calc(-1 * var(--gw-border-width-strong)) var(--gw-color-brand-fg);
+}
+
+.grai-local-label {
+  justify-self: start;
+}
+
+.grai-top__tools {
+  display: flex;
+  align-items: center;
+  gap: var(--gw-space-1);
+  margin-inline-start: auto;
+}
+
+.grai-top__tools .gw-badge {
+  margin-inline-end: var(--gw-space-2);
+}
+
+#theme-toggle-button[aria-pressed=false] svg:last-child,
+#theme-toggle-button[aria-pressed=true] svg:first-child {
+  display: none;
+}
+
+.grai-top button[aria-pressed=true] {
+  color: var(--gw-color-brand-fg);
+  background: var(--gw-color-brand-subtle);
+}
+
+#grai-console .gw-tabs__panel {
+  padding-top: 0;
+}
+
+#grai-console .gw-select {
+  width: auto;
+}
+
+#grai-console .gw-setup-map__network-name strong {
+  font-weight: var(--gw-font-weight-semibold);
+}
+
+#grai-console .gw-setup-map__network-service .gw-setup-map__network-actions > button {
+  margin-inline-end: 0;
+}
+
+#grai-console .gw-setup-map__network-node {
+  cursor: pointer;
+}
+
+#grai-console div.gw-setup-map__network-node {
+  cursor: default;
+}
+
+#map-services button.gw-card > svg {
+  margin-inline-start: auto;
+  color: var(--gw-color-text-muted);
+}
+
+#map-services button.gw-card:hover {
+  border-color: var(--gw-color-brand-fg);
+  box-shadow: var(--gw-shadow-sm);
+}
+
+#endpoint-controls {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+}
+
+#map-hub {
+  scroll-margin-block-start: var(--gw-space-16);
+}
+
+.grai-tool-link.gw-btn {
+  justify-content: start;
+  height: auto;
+  min-width: 0;
+  padding-block: var(--gw-space-2);
+}
+
+.grai-tool-link > :last-child {
+  margin-inline-start: auto;
+}
+
+#setup-commands code, #overview-dialog-body, #inspect-detail {
+  overflow-wrap: anywhere;
+}
+
+#insights-stats {
+  margin: 0;
+}
+
+@media (max-width: 1199px) {
+  #grai-console .grai-top__row {
+    flex-wrap: wrap;
+    gap: 0;
+    padding-block-start: var(--gw-space-2);
+  }
+  #grai-console .grai-top nav {
+    order: 1;
+    flex-basis: 100%;
+  }
+  .grai-top .gw-tabs__tab {
+    height: var(--gw-size-control-lg);
+  }
+}
+
+@media (max-width: 900px) {
+  #insights-charts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .grai-top__row {
+    flex-wrap: wrap;
+    gap: var(--gw-space-2);
+    padding-block-start: var(--gw-space-2);
+    padding-inline: var(--gw-layout-page-gutter-sm);
+  }
+  .grai-top nav {
+    flex-basis: 100%;
+  }
+  .grai-top .gw-tabs__tab {
+    padding-inline: var(--gw-space-2);
+  }
+  .grai-top .gw-tabs__tab .gw-icon {
+    display: none;
+  }
+  #grai-console .gw-card__header {
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 460px) {
+  .grai-top__tools .gw-badge,
+  #insights-charts .gw-chart__axis > :nth-child(even) {
+    display: none;
+  }
 }
 
 .grai-shell--widget {
@@ -997,10 +1168,6 @@ html, body {
 }
 
 @media (max-width: 760px) {
-  .grai-shell--console {
-    padding: var(--gw-space-3);
-  }
-
   .grai-connections-table th,
   .grai-connections-table td {
     padding-inline: var(--gw-space-2);

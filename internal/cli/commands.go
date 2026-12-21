@@ -1045,14 +1045,25 @@ func (a *App) cmdClients(ctx context.Context, args []string) error {
 
 // ── open ────────────────────────────────────────────────────────────────────────────────────────
 
-func (a *App) cmdOpen(ctx context.Context, args []string) error {
-	fs := a.newFlagSet("open")
+func (a *App) cmdOpen(ctx context.Context, cmd string, args []string) error {
+	const uiUsage = "grai ui [--no-browser]"
+	fs := a.newFlagSet(cmd)
+	if cmd == "ui" {
+		fs.Usage = func() {
+			fmt.Fprintln(fs.Output(), "Usage:", uiUsage)
+			fmt.Fprintln(fs.Output(), "Open the local settings overview in your browser.")
+			fs.PrintDefaults()
+		}
+	}
 	noBrowser := fs.Bool("no-browser", false, "Print the page address. Linux checks for a browser before offering a headless sign-in link")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	screen := "console"
 	if fs.NArg() > 0 {
+		if cmd == "ui" {
+			return errors.New("usage: " + uiUsage)
+		}
 		screen = fs.Arg(0)
 	}
 	var res daemon.OpenPageResult
@@ -1065,7 +1076,10 @@ func (a *App) cmdOpen(ctx context.Context, args []string) error {
 	case res.Opened:
 		fmt.Fprintf(a.Stdout, "Opened GRAI in your browser at %s.\n", res.URL)
 	default:
-		fmt.Fprintf(a.Stdout, "GRAI is at %s. To sign in, run grai open %s on this computer.\n", res.URL, screen)
+		if cmd == "open" {
+			cmd += " " + screen
+		}
+		fmt.Fprintf(a.Stdout, "GRAI is at %s. To sign in, run grai %s on this computer.\n", res.URL, cmd)
 	}
 	return nil
 }

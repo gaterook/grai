@@ -7,6 +7,8 @@ description: Set up GRAI (GateRook AI Development Kit), proactively discover mis
 
 Guide the user through checking their local GRAI daemon, proactively discovering unconfigured services in their repository, configuring SSH tunnels when hosts are private, and onboarding connectors cleanly without ever placing secrets into chat.
 
+If the user asks to open GRAI settings, call `open_in_grai(screen: "ui")` once. This opens the overview in the user's browser. If the browser cannot open, ask the user to run `grai ui` in their own terminal and keep any sign-in link private.
+
 ## 1. Check daemon & existing connections
 
 1. Call `grai_status` and `list_connections` to inspect:
