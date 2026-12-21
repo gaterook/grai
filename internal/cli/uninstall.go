@@ -194,7 +194,7 @@ func uninstallHome(home string) (*os.Root, error) {
 	if packages.Installed(root) {
 		return root, nil
 	}
-	for _, marker := range []string{"grai.db", "vault/keyring.json", "runtime/plugin-host.jar",
+	for _, marker := range []string{"grai.db", "vault/keyring.json", "vault/keyring.pending", "runtime/plugin-host.jar",
 		"plugins/codex/plugins/grai/.mcp.json", "plugins/claude-code/plugins/grai/.mcp.json",
 		"clients/claude-desktop/grai.mcpb", "run/update-state.json"} {
 		if fi, err := root.Lstat(marker); err == nil && fi.Mode().IsRegular() {
@@ -262,6 +262,11 @@ func removeInstallation(root *os.Root, purge bool) error {
 		// A standalone runtime install is not proof that an arbitrary vault
 		// or plugin-data directory in a custom home belongs to GRAI.
 		_, keyErr := root.Lstat("vault/keyring.json")
+		// A crash during the first launch can leave only the pending
+		// metadata. Let the vault authenticate it before removing files.
+		if errors.Is(keyErr, os.ErrNotExist) {
+			_, keyErr = root.Lstat("vault/keyring.pending")
+		}
 		if keyErr != nil && !errors.Is(keyErr, os.ErrNotExist) {
 			return keyErr
 		}
@@ -269,7 +274,7 @@ func removeInstallation(root *os.Root, purge bool) error {
 			if err := vault.DeleteMasterKey(home); err != nil {
 				return err
 			}
-			files = append(files, "vault/master.key", "vault/master.key.dpapi", "vault/keyring.json", "vault/integrity-record.json", "vault/integrity-registry.json")
+			files = append(files, "vault/master.key", "vault/master.key.dpapi", "vault/keyring.json", "vault/keyring.pending", "vault/integrity-record.json", "vault/integrity-registry.json")
 		}
 		if db, err := root.Lstat("grai.db"); err == nil && db.Mode().IsRegular() {
 			files = append(files, "grai.db", "grai.db-wal", "grai.db-shm", "grai.db-journal")

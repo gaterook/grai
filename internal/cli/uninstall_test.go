@@ -158,7 +158,7 @@ func TestUninstallStopsOrphan(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, file := range []string{"keyring.json", "integrity-record.json", "integrity-registry.json"} {
-		data := []byte(`{"formatVersion":1,"vaultId":"test","mode":"file","keyProtection":"file","generation":1}`)
+		data := []byte(`{"formatVersion":1,"vaultId":"0123456789abcdef0123456789abcdef","mode":"file","keyProtection":"file","generation":1}`)
 		if err := os.WriteFile(filepath.Join(home, "vault", file), data, 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -173,5 +173,32 @@ func TestUninstallStopsOrphan(t *testing.T) {
 	}
 	if _, err := os.Lstat(home); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("purge left runtime files: %v", err)
+	}
+}
+
+func TestPurgePreservesUnverifiedPendingKeyring(t *testing.T) {
+	uninstallFixture(t)
+	home := os.Getenv("GRAI_HOME")
+	if err := platform.EnsureOwnerDir(home); err != nil {
+		t.Fatal(err)
+	}
+	if err := platform.EnsureOwnerDir(filepath.Join(home, "vault")); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(home, "vault", "keyring.pending")
+	data := []byte(`{"formatVersion":1,"vaultId":"0123456789abcdef0123456789abcdef","mode":"file","keyProtection":"file","generation":1}`)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := uninstallHome(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := removeInstallation(root, true); err == nil || !strings.Contains(err.Error(), "interrupted vault upgrade") {
+		t.Fatalf("unverified pending keyring: %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(data, got) {
+		t.Fatalf("pending metadata lost: %v", err)
 	}
 }
