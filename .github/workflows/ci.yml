@@ -50,6 +50,14 @@ jobs:
           GRAI_TEST_CLI_DIST: ${{ github.workspace }}/dist
           GRAI_TARGET_ARCH: ${{ matrix.arch }}
         run: go test -count=1 -run '^TestCLI(Install|Artifacts)$' ./scripts
+      - name: Check automatic JRE download and offline reuse after Java disappears
+        if: matrix.os == 'linux'
+        env:
+          GRAI_TEST_CLI_DIST: ${{ github.workspace }}/dist
+          GRAI_TEST_ARCH: ${{ matrix.arch }}
+        run: |
+          archive=$(bash scripts/release/linux-jre.sh "$GRAI_TEST_ARCH" "$RUNNER_TEMP")
+          GRAI_TEST_JRE_ARCHIVE="$archive" go test -v -count=1 -run '^TestCLIJavaFallback$' ./scripts
       # The Linux amd64 job runs this in check-go-connectors.sh.
       - name: Exercise the packaged DuckDB JDBC connector
         if: (matrix.os == 'linux' && matrix.arch == 'arm64') || matrix.os == 'darwin' || (matrix.os == 'windows' && matrix.arch == 'amd64')

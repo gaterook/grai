@@ -23,12 +23,17 @@ javac -version
 cp -R "$src"/{grai,grai.mcpb,cli,packages} "$input/runtime" dist/
 cp "$input/install.sh" scripts/
 cp "$input/JdbcFixtures.java" ops/testdata/
+mkdir -p internal/ops/testdata
+cp "$input/JdbcFixtures.java" internal/ops/testdata/
+jre=("$src"/zulu*-jre*.tar.gz)
+export GRAI_TEST_JRE_ARCHIVE="${jre[0]}"
 cp "$src"/{ops.test,scripts.test} .
 chmod 700 dist/grai ops.test scripts.test
 dist/grai version --json
 (cd dist/cli; sha256sum -c checksums.txt)
-(cd scripts; ../scripts.test -test.v -test.run='^Test(CLIInstall|CLIArtifacts)$' -test.timeout=120s) | tee cli.log
+(cd scripts; ../scripts.test -test.v -test.run='^Test(CLIInstall|CLIArtifacts|CLIJavaFallback)$' -test.timeout=240s) | tee cli.log
 grep -q '^--- PASS: TestCLIInstall ' cli.log
+grep -q '^--- PASS: TestCLIJavaFallback ' cli.log
 grep -q '^--- PASS: TestCLIArtifacts ' cli.log
 (cd ops; ../ops.test -test.v -test.run='^TestPackagedConnectorsJDBC$/^duckdb$' -test.timeout=180s) | tee ops.log
 for tool in list_tables describe_table query execute; do

@@ -27,6 +27,7 @@ for arch in arm64 amd64; do
     cpu=x64
     sha=fc7a3d9396b443134666b9cf7cd946b532dc1781f5350c725849ac50d16a7198
   fi
+  bash scripts/release/linux-jre.sh "$arch" "$work/$arch" >/dev/null
   jdk="$cache/$arch-jdk.tar.gz"
   if [[ ! -f "$jdk" ]]; then
     curl -fsSL --max-time 240 --retry 2 "https://cdn.azul.com/zulu/bin/zulu25.38.201-ca-jdk25.0.5.1-linux_$cpu.tar.gz" -o "$work/jdk.download"
