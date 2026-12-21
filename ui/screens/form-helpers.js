@@ -518,6 +518,21 @@ export function appendPathInput(wrap, input, field, transport) {
   });
 }
 
+// Connector schemas often arrive alphabetized. Keep sibling login fields in
+// sign-in order for rendering, keyboard navigation and first-error focus.
+function fhFormPropertyEntries(properties) {
+  const entries = Object.entries(properties);
+  const user = entries.findIndex(([key]) => key === 'user' || key === 'username');
+  if (user < 0) return entries;
+  // Some Basic auth schemas use "secret" for the password.
+  const password = entries.findIndex(([key]) => key === 'password' || key === 'secret');
+  if (password >= 0 && password < user) {
+    const [entry] = entries.splice(password, 1);
+    entries.splice(user, 0, entry);
+  }
+  return entries;
+}
+
 export function compileFormSchemaFields(schema, env = 'dev', secretFields = [], currentValues = null) {
   const normEnv = String(env || 'dev').toLowerCase();
   const secretSet = new Set(Array.isArray(secretFields) ? secretFields.map(f => (fhIsRecord(f) ? f.pointer : f)) : []);
@@ -535,7 +550,7 @@ export function compileFormSchemaFields(schema, env = 'dev', secretFields = [], 
       const port = rawNode.allOf.find(branch => branch?.if?.properties?.host && branch.then?.properties?.port)?.then.properties.port;
       if (fhIsRecord(port)) properties = { ...properties, port };
     }
-    for (const [key, rawProp] of Object.entries(properties)) {
+    for (const [key, rawProp] of fhFormPropertyEntries(properties)) {
       if (!fhIsRecord(rawProp)) continue;
       const nextPath = [...path, key];
       const pointer = pointerOfPath(nextPath);
