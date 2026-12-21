@@ -8,8 +8,10 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -22,6 +24,7 @@ import (
 	"time"
 
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/localpath"
 	"github.com/gaterook/grai/internal/worker"
 	"github.com/gaterook/grai/workers/internal/jsonbudget"
 	yaml "sigs.k8s.io/yaml"
@@ -98,14 +101,36 @@ func validServer(s string) bool {
 	u, e := url.Parse(s)
 	return e == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.RawQuery == "" && u.Fragment == "" && !strings.ContainsAny(u.Path, "%\\") && !strings.Contains(u.Path, "..")
 }
+
+// orRefusal keeps a refused local path, whose message says what to choose
+// instead, and replaces any other error with fallback.
+func orRefusal(e, fallback error) error {
+	if errors.Is(e, localpath.ErrRefused) {
+		return worker.PathRefusal(e)
+	}
+	return fallback
+}
+
+// readFile reads the kubeconfig or a file it names. A network path, or a
+// link that leads to one, is refused before any access to it, and only a
+// regular file is opened, so a FIFO or a device cannot hold the worker. The
+// sensitive roots do not apply: a kubeconfig lives in ~/.kube.
 func readFile(name string) (string, error) {
-	f, e := os.Open(name)
+	real, e := localpath.Resolve(name, localpath.FollowLocalLinks)
+	if e != nil {
+		return "", orRefusal(e, invalid)
+	}
+	before, e := os.Lstat(real)
+	if e != nil || !before.Mode().IsRegular() {
+		return "", invalid
+	}
+	f, e := os.Open(real)
 	if e != nil {
 		return "", invalid
 	}
 	defer f.Close()
 	info, e := f.Stat()
-	if e != nil || !info.Mode().IsRegular() {
+	if e != nil || !info.Mode().IsRegular() || !os.SameFile(before, info) {
 		return "", invalid
 	}
 	b, e := io.ReadAll(io.LimitReader(f, (2<<20)+1))
@@ -118,12 +143,9 @@ func kubeconfig(cfg config, s worker.Session, ctx context.Context) (obj, string,
 	var payload, folder string
 	var e error
 	if cfg.Auth == "kubeconfig-file" {
-		path := cfg.KubeconfigPath
-		if strings.HasPrefix(path, "~/") && filepath.IsAbs(s.UserHome) {
-			path = filepath.Join(s.UserHome, path[2:])
-		}
-		if !filepath.IsAbs(path) {
-			return nil, "", invalid
+		path, err := worker.CheckPath(cfg.KubeconfigPath, s.UserHome)
+		if err != nil {
+			return nil, "", err
 		}
 		payload, e = readFile(path)
 		folder = filepath.Dir(path)
@@ -131,7 +153,10 @@ func kubeconfig(cfg config, s worker.Session, ctx context.Context) (obj, string,
 		payload, e = s.Secret(ctx, "/kubeconfig")
 	}
 	var root obj
-	if e != nil || len(payload) > 2<<20 || yaml.UnmarshalStrict([]byte(payload), &root) != nil {
+	if e != nil {
+		return nil, "", orRefusal(e, invalid)
+	}
+	if len(payload) > 2<<20 || yaml.UnmarshalStrict([]byte(payload), &root) != nil {
 		return nil, "", invalid
 	}
 	return root, folder, nil
@@ -195,7 +220,7 @@ func (c *cluster) resolve(ctx context.Context, s worker.Session, env gpp.Env) er
 	}
 	ca, e := c.field(cl, "certificate-authority")
 	if e != nil {
-		return invalid
+		return orRefusal(e, invalid)
 	}
 	c.CACert = ca
 	// A proxy sees the traffic unless TLS is verified.
@@ -224,16 +249,16 @@ func (c *cluster) resolve(ctx context.Context, s worker.Session, env gpp.Env) er
 	if c.token == "" {
 		c.token, e = c.field(user, "tokenFile")
 		if e != nil {
-			return invalid
+			return orRefusal(e, invalid)
 		}
 	}
 	c.cert, e = c.field(user, "client-certificate")
 	if e != nil {
-		return invalid
+		return orRefusal(e, invalid)
 	}
 	c.key, e = c.field(user, "client-key")
 	if e != nil {
-		return invalid
+		return orRefusal(e, invalid)
 	}
 	if c.token == "" && c.cert == "" {
 		return invalid
@@ -276,6 +301,11 @@ func (c *cluster) credential(ctx context.Context, s worker.Session, spec obj) er
 	if !filepath.IsAbs(path) {
 		return invalid
 	}
+	// A program on a network share is refused before the person is asked to
+	// trust it.
+	if e := localpath.CheckLocal(path); e != nil {
+		return worker.PathRefusal(e)
+	}
 	args := []string{}
 	env := map[string]string{}
 	keys := []string{}
@@ -301,9 +331,22 @@ func (c *cluster) credential(ctx context.Context, s worker.Session, spec obj) er
 		c.confirmation = &gpp.TestConfirmation{Kind: "exec-plugin", Text: "Confirm the kubeconfig credential program before running it.", Data: raw(obj{"command": path, "args": args, "env": keys, "fingerprint": signature}), ConfigPatch: raw(obj{"trustedExec": signature, "allowExecPlugin": true})}
 		return denied
 	}
+	// The trusted path runs only if it leads to a file on this computer, and
+	// the file it leads to now is the one that runs.
+	real, e := localpath.Resolve(path, localpath.FollowLocalLinks)
+	if errors.Is(e, fs.ErrNotExist) {
+		// Windows finds the program "kubelogin" as kubelogin.exe.
+		if found, err := exec.LookPath(path); err == nil && found != path {
+			real, e = localpath.Resolve(found, localpath.FollowLocalLinks)
+		}
+	}
+	if e != nil {
+		return orRefusal(e, denied)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	command := exec.CommandContext(ctx, path, args...)
+	command := exec.CommandContext(ctx, real, args...)
+	command.Args[0] = path
 	command.Dir = or(c.folder, s.UserHome)
 	command.Env = []string{"HOME=" + s.UserHome, "PATH=" + os.Getenv("PATH")}
 	for _, k := range keys {
