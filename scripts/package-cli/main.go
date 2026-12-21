@@ -28,13 +28,14 @@ import (
 )
 
 func main() {
+	dist := flag.String("dist", "dist", "target directory containing the CLI executable and packages")
+	goos := flag.String("os", runtime.GOOS, "target CLI operating system (darwin, linux, windows)")
 	arch := flag.String("arch", runtime.GOARCH, "target CLI architecture")
 	printVersion := flag.Bool("index-version", false, "print the cached version for a local rebuild")
 	flag.Parse()
 	if *printVersion {
 		idx := packages.Release()
-		a, ok := idx.Find("go-sql")
-		if !ok || a.Platform != runtime.GOOS+"-"+*arch || idx.Version == "" {
+		if !matchesTarget(idx, *goos, *arch) || idx.Version == "" {
 			os.Exit(1)
 		}
 		// Older indexes pin a Go DuckDB worker, even when the SQL
@@ -43,22 +44,29 @@ func main() {
 			os.Exit(1)
 		}
 		for _, a := range idx.Assets {
-			if info, err := os.Lstat(filepath.Join("dist", "packages", a.File)); err != nil || !info.Mode().IsRegular() || info.Size() != a.Size {
+			if info, err := os.Lstat(filepath.Join(*dist, "packages", a.File)); err != nil || !info.Mode().IsRegular() || info.Size() != a.Size {
 				os.Exit(1)
 			}
 		}
 		fmt.Println(idx.Version)
 		return
 	}
-	if err := pack("dist", runtime.GOOS, *arch, packages.Release()); err != nil {
+	if err := pack(*dist, *goos, *arch, packages.Release()); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func pack(dist, goos, arch string, idx packages.Index) error {
+func matchesTarget(idx packages.Index, goos, arch string) bool {
+	if (goos != "darwin" && goos != "linux" && goos != "windows") || (arch != "amd64" && arch != "arm64") {
+		return false
+	}
 	sql, ok := idx.Find("go-sql")
-	if !ok || sql.Platform != goos+"-"+arch || idx.Version != version.Version {
+	return ok && sql.Platform == goos+"-"+arch
+}
+
+func pack(dist, goos, arch string, idx packages.Index) error {
+	if !matchesTarget(idx, goos, arch) || idx.Version != version.Version {
 		return errors.New("CLI platform or version differs from the connector index")
 	}
 	name := "grai"

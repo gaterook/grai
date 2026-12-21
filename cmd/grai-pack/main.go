@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -47,6 +48,25 @@ func main() {
 	}
 }
 
+func codesign(args ...string) ([]byte, error) {
+	return exec.Command("/usr/bin/codesign", args...).CombinedOutput()
+}
+
+func signWorker(platform, id, path string, run func(...string) ([]byte, error)) error {
+	identity := os.Getenv("GRAI_CODESIGN_IDENTITY")
+	if identity == "" || (platform != "darwin-arm64" && platform != "darwin-amd64") {
+		return nil
+	}
+	if out, err := run("--force", "--sign", identity, "--identifier", "com.gaterook.grai."+id,
+		"--options", "runtime", "--timestamp", path); err != nil {
+		return fmt.Errorf("signing %s: %w: %s", id, err, out)
+	}
+	if out, err := run("--verify", "--strict", path); err != nil {
+		return fmt.Errorf("verifying %s: %w: %s", id, err, out)
+	}
+	return nil
+}
+
 func pack(root, out, version, target string, write bool) error {
 	if version == "" {
 		return fmt.Errorf("version is required")
@@ -62,6 +82,10 @@ func pack(root, out, version, target string, write bool) error {
 	}
 	defer os.RemoveAll(stage)
 	add := func(dir, id, path string, manifest json.RawMessage, platform string) error {
+		// Signing changes the executable. Both hashes must cover the final signed bytes.
+		if err := signWorker(platform, id, path, codesign); err != nil {
+			return err
+		}
 		src, err := os.Open(path)
 		if err != nil {
 			return err
