@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -101,7 +102,9 @@ func runWatchdogChild(mode string) {
 // capMB (none when empty) and the extra environment entries env.
 func runWatchdog(t *testing.T, mode, capMB string, env ...string) (stdout, stderr string, code int) {
 	t.Helper()
-	cmd := exec.Command(os.Args[0])
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0])
 	for _, kv := range os.Environ() {
 		if !strings.HasPrefix(kv, "GOMEMLIMIT=") && !strings.HasPrefix(kv, gpp.EnvWorkerMemoryCap+"=") && !strings.HasPrefix(kv, gpp.EnvWorkerHardMemoryLimit+"=") {
 			cmd.Env = append(cmd.Env, kv)
@@ -115,6 +118,9 @@ func runWatchdog(t *testing.T, mode, capMB string, env ...string) (stdout, stder
 	var out, errOut strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &errOut
 	err := cmd.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("worker %s timed out: %v, stderr starts %.300q", mode, ctx.Err(), errOut.String())
+	}
 	var exit *exec.ExitError
 	switch {
 	case err == nil:
@@ -230,11 +236,10 @@ func hasOutOfMemoryLine(stderr string) bool {
 
 // checkHeapStoppedByHardLimit runs workers with a hard limit of 128 MiB and
 // no cap. One allocation larger than the limit ends the worker with the Go
-// runtime's out-of-memory message, which the core reads as such. A heap that
-// grows past the limit in steps ends the worker too, but the runtime may then
-// crash in its own code instead: Go 1.27's garbage collector does not check
-// one of its own allocations (newSpanSPMC), and the core reads that end as a
-// stopped worker. With a cap, the watchdog stops such a heap long before.
+// runtime's out-of-memory message, which the core reads as such. Test growth
+// in steps without concurrent collection. Exhausting the OS memory budget
+// inside the collector can hang the runtime itself on Windows and leaves
+// the parent unable to tell whether a heap allocation was refused.
 func checkHeapStoppedByHardLimit(t *testing.T) {
 	t.Helper()
 	if raceDetector {
@@ -244,7 +249,7 @@ func checkHeapStoppedByHardLimit(t *testing.T) {
 	if code != 2 || stdout != "" || !hasOutOfMemoryLine(stderr) {
 		t.Fatalf("one large allocation: exit code %d, stdout %q, stderr starts %.300q", code, stdout, stderr)
 	}
-	stdout, stderr, code = runWatchdog(t, "heap", "", hardLimit(128))
+	stdout, stderr, code = runWatchdog(t, "heap", "", hardLimit(128), "GOGC=off")
 	if code == 0 || stdout != "" {
 		t.Fatalf("a heap growing in steps: exit code %d, stdout %q, stderr starts %.300q", code, stdout, stderr)
 	}
