@@ -57,9 +57,13 @@ Choose the CLI archive or Claude Desktop `.mcpb` bundle for your operating syste
 
 Run `grai ui` to open local settings in your browser. The overview shows which services your AI apps can use through the single `default` endpoint. You can also ask a connected assistant to “Open GRAI settings.” It calls `open_in_grai({"screen":"ui"})` and GRAI signs your browser in without sharing the sign-in link with the assistant. The existing `grai open console` command opens the same page.
 
-On the map, select a service or app to inspect its access. **Tools and rules** opens the tool modes for a service. **Read only** blocks changes across all services and **Access** pauses or resumes calls without clearing your rules. You can always reopen the page from the terminal with `grai ui`.
+Start with **Add connection**. Choose a connector, configure it, test the connection and confirm access on `default`. The catalog runs locally. You can also paste a supported database URL or an HTTP MCP configuration. Enter credentials only in the local form.
+
+On the map, select a service or app to inspect its access. Each service has its own on/off switch, also available under **Connections**. Turning one off preserves its configuration and leaves other services unchanged. **Tools and rules** opens the tool modes for a service. **Read only** blocks changes across all services and **Access** pauses or resumes calls without clearing your rules. You can always reopen the page from the terminal with `grai ui`.
 
 **AI apps** lets you review local setup and manage grants. A new grant appears after the app first connects. The 30-day charts count tool calls and recorded payload sizes. Older calls without size measurements still count toward calls.
+
+**Activity** separates agent calls from setup changes. Search with `decision:denied tool:sql_* env:prod`, choose a time range or select a bar to zoom. **Events** lists individual audit records, including separate approval phases. **Traces** groups related records. Expand a row to inspect details. CSV and JSON exports contain only filtered metadata. Saved views stay in this browser on the current local origin.
 
 ### 1. Connect your AI client
 

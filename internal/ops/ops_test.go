@@ -1969,6 +1969,14 @@ func TestExternalServerErrorsReachTheModelMasked(t *testing.T) {
 	if err != nil || done.Status != store.ApprovalStatusFailed || done.ErrorText == "" || strings.Contains(done.ErrorText, secret) {
 		t.Fatalf("approved call: status=%s error=%q err=%v", done.Status, done.ErrorText, err)
 	}
+	rows, err := eng.Store().ListToolCalls(ctx, 100)
+	if err != nil || len(rows) == 0 {
+		t.Fatalf("missing failed tool call: %v", err)
+	}
+	failed := rows[len(rows)-1]
+	if failed.Phase != "completed" || failed.DurationMs == nil || strings.Contains(failed.ErrorMessage, secret) {
+		t.Fatalf("failed tool duration: %v, masked: %v", failed.DurationMs, !strings.Contains(failed.ErrorMessage, secret))
+	}
 	if card := eng.BuildApprovalCard(ctx, store.Approval{ID: "ap_x", Status: store.ApprovalStatusFailed, ErrorText: "upstream said " + secret}); strings.Contains(card.ErrorText, secret) {
 		t.Fatalf("the card shows a stored error unmasked: %q", card.ErrorText)
 	}
@@ -2043,6 +2051,14 @@ func TestApprovedCallsFinishAndTheAuditKeepsArgumentsMasked(t *testing.T) {
 	}
 	if stored, err := eng.Store().GetApproval(ctx, resp.Approval.ID); err != nil || stored.Status != store.ApprovalStatusCompleted {
 		t.Fatalf("stored approval: %s %v", stored.Status, err)
+	}
+	rows, err = eng.Store().ListToolCalls(ctx, 100)
+	if err != nil || len(rows) == 0 {
+		t.Fatalf("missing approved tool call: %v", err)
+	}
+	completed := rows[len(rows)-1]
+	if completed.Phase != "completed" || completed.DurationMs == nil || *completed.DurationMs < 150 {
+		t.Fatalf("approved tool duration: %v", completed.DurationMs)
 	}
 	days, err := eng.Store().DailyInsights(ctx)
 	if err != nil {

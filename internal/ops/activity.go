@@ -471,12 +471,39 @@ func (e *Engine) listActivity(ctx context.Context, limitN int, includeVerify boo
 		return ActivityReport{}, err
 	}
 
+	detailsByCall, _ := e.store.ListAuditCallDetails(ctx)
+	items := e.activityEntries(ctx, calls, changes, detailsByCall, false)
+
+	if keep != nil {
+		kept := items[:0]
+		for _, it := range items {
+			if keep(it) {
+				kept = append(kept, it)
+			}
+		}
+		items = kept
+	}
+
+	if len(items) > limitN {
+		items = items[:limitN]
+	}
+
+	rep := ActivityReport{Items: items}
+	if includeVerify {
+		chain, err := e.VerifyAuditChain(ctx)
+		if err == nil {
+			rep.Chain = &chain
+		}
+	}
+	return rep, nil
+}
+
+func (e *Engine) activityEntries(ctx context.Context, calls []audit.ToolCallRow, changes []audit.SetupChangeRow, detailsByCall map[string]store.AuditCallDetail, browser bool) []ActivityEntry {
 	conns, _ := e.store.ListConnections(ctx)
 	connByName := make(map[string]store.Connection, len(conns))
 	for _, c := range conns {
 		connByName[strings.ToLower(c.Name)] = c
 	}
-	detailsByCall, _ := e.store.ListAuditCallDetails(ctx)
 
 	base := e.store.AuditBaseline()
 	items := make([]ActivityEntry, 0, len(calls)+len(changes))
@@ -524,8 +551,6 @@ func (e *Engine) listActivity(ctx context.Context, limitN int, includeVerify boo
 				summaryReason = r.ResultPreview
 			}
 		}
-		summaryReason = compactOneLine(summaryReason, maxSummaryReasonRunes)
-
 		clientLabel := r.TokenLabel
 		if clientLabel == "" && hasDet {
 			clientLabel = det.ClientName
@@ -534,7 +559,7 @@ func (e *Engine) listActivity(ctx context.Context, limitN int, includeVerify boo
 			clientLabel = r.Client
 		}
 
-		items = append(items, ActivityEntry{
+		entry := ActivityEntry{
 			ID:             r.ID,
 			Kind:           "tool_call",
 			NotByGrai:      e.unverifiedToolRow(base, r),
@@ -558,7 +583,19 @@ func (e *Engine) listActivity(ctx context.Context, limitN int, includeVerify boo
 			SummaryReason:  summaryReason,
 			HasDetails:     true,
 			quotesAction:   quotesAction,
-		})
+		}
+		if browser {
+			entry.Detail = e.browserSummary(entry.Detail)
+			entry.SummaryReason = e.browserSummary(summaryReason)
+			entry.BrowserActivityFields = &BrowserActivityFields{
+				BrowserMeasurements: measurements(r), Phase: r.Phase, Classification: r.Classification,
+				ErrorKind: r.ErrorKind, ResultBytes: r.ResultBytes, MaskedCount: r.MaskedCount,
+				Truncated: r.Truncated, DecidedVia: r.DecidedVia,
+			}
+		} else {
+			entry.SummaryReason = compactOneLine(summaryReason, maxSummaryReasonRunes)
+		}
+		items = append(items, entry)
 	}
 
 	for _, r := range changes {
@@ -582,9 +619,7 @@ func (e *Engine) listActivity(ctx context.Context, limitN int, includeVerify boo
 				summaryReason = r.Subject + " → " + r.ChangeTo
 			}
 		}
-		summaryReason = compactOneLine(summaryReason, maxSummaryReasonRunes)
-
-		items = append(items, ActivityEntry{
+		entry := ActivityEntry{
 			ID:             r.ID,
 			Kind:           "setup_change",
 			NotByGrai:      e.unverifiedSetupRow(base, r),
@@ -602,19 +637,14 @@ func (e *Engine) listActivity(ctx context.Context, limitN int, includeVerify boo
 			Detail:         r.Reason,
 			SummaryReason:  summaryReason,
 			HasDetails:     true,
-		})
-	}
-
-	if keep != nil {
-		kept := items[:0]
-		for _, it := range items {
-			if keep(it) {
-				kept = append(kept, it)
-			}
 		}
-		items = kept
+		if browser {
+			e.browserSetup(r, &entry)
+		} else {
+			entry.SummaryReason = compactOneLine(summaryReason, maxSummaryReasonRunes)
+		}
+		items = append(items, entry)
 	}
-
 	// Newest first.
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].CreatedMs != items[j].CreatedMs {
@@ -625,18 +655,7 @@ func (e *Engine) listActivity(ctx context.Context, limitN int, includeVerify boo
 		}
 		return items[i].ID > items[j].ID
 	})
-	if len(items) > limitN {
-		items = items[:limitN]
-	}
-
-	rep := ActivityReport{Items: items}
-	if includeVerify {
-		chain, err := e.VerifyAuditChain(ctx)
-		if err == nil {
-			rep.Chain = &chain
-		}
-	}
-	return rep, nil
+	return items
 }
 
 // GetActivityDetail fetches and enriches full masked details for one audit_tool_calls or
@@ -832,42 +851,48 @@ func (e *Engine) getToolCallActivityDetail(ctx context.Context, id int64, forMod
 
 	clientLabel := firstNonEmptyStr(row.TokenLabel, det.ClientName, row.Client)
 
+	var extra *BrowserMeasurements
+	if !forModel {
+		m := measurements(row)
+		extra = &m
+	}
 	return ActivityDetail{
-		NotByGrai:      e.unverifiedToolRow(e.store.AuditBaseline(), row),
-		ID:             row.ID,
-		Kind:           "tool_call",
-		CallID:         row.CallID,
-		Phase:          row.Phase,
-		Timestamp:      time.UnixMilli(row.CreatedAtMs).UTC().Format(time.RFC3339),
-		CreatedMs:      row.CreatedAtMs,
-		Client:         clientLabel,
-		Connection:     row.ConnectionName,
-		ConnectionType: connType,
-		ConnectionEnv:  connEnv,
-		IconURL:        iconURL,
-		IconDataURI:    iconDataURI,
-		Tool:           row.ToolName,
-		Decision:       row.Decision,
-		Outcome:        outcome,
-		Classification: row.Classification,
-		RuleID:         row.RuleID,
-		ActionLanguage: actionLang,
-		ActionText:     actionText,
-		Arguments:      argsText,
-		ResultPreview:  resultPreview,
-		PolicyReason:   policyReason,
-		ErrorKind:      row.ErrorKind,
-		ErrorDetail:    errorDetail,
-		ApprovalID:     apID,
-		ApprovalStatus: approvalStatus,
-		DecidedVia:     row.DecidedVia,
-		DurationMs:     row.DurationMs,
-		ResultBytes:    row.ResultBytes,
-		MaskedCount:    row.MaskedCount,
-		Truncated:      row.Truncated,
-		ResultSHA256:   row.ResultSHA256,
-		RowSHA256:      row.RowSHA256,
-		PrevSHA256:     row.PrevSHA256,
+		BrowserMeasurements: extra,
+		NotByGrai:           e.unverifiedToolRow(e.store.AuditBaseline(), row),
+		ID:                  row.ID,
+		Kind:                "tool_call",
+		CallID:              row.CallID,
+		Phase:               row.Phase,
+		Timestamp:           time.UnixMilli(row.CreatedAtMs).UTC().Format(time.RFC3339),
+		CreatedMs:           row.CreatedAtMs,
+		Client:              clientLabel,
+		Connection:          row.ConnectionName,
+		ConnectionType:      connType,
+		ConnectionEnv:       connEnv,
+		IconURL:             iconURL,
+		IconDataURI:         iconDataURI,
+		Tool:                row.ToolName,
+		Decision:            row.Decision,
+		Outcome:             outcome,
+		Classification:      row.Classification,
+		RuleID:              row.RuleID,
+		ActionLanguage:      actionLang,
+		ActionText:          actionText,
+		Arguments:           argsText,
+		ResultPreview:       resultPreview,
+		PolicyReason:        policyReason,
+		ErrorKind:           row.ErrorKind,
+		ErrorDetail:         errorDetail,
+		ApprovalID:          apID,
+		ApprovalStatus:      approvalStatus,
+		DecidedVia:          row.DecidedVia,
+		DurationMs:          row.DurationMs,
+		ResultBytes:         row.ResultBytes,
+		MaskedCount:         row.MaskedCount,
+		Truncated:           row.Truncated,
+		ResultSHA256:        row.ResultSHA256,
+		RowSHA256:           row.RowSHA256,
+		PrevSHA256:          row.PrevSHA256,
 	}, nil
 }
 

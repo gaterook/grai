@@ -25,6 +25,7 @@ import {
   compileSchemaFields,
   filterCatalog,
   mountConnectionForm,
+  parsePickerPaste,
 } from '../screens/connection-form.js';
 import { mountConsole } from '../screens/console.js';
 import { mountConnectionEdit } from '../screens/connection-edit.js';
@@ -55,8 +56,11 @@ const connHtml = await readFile(new URL('connection-form.html', screensDir), 'ut
 const connJs = await readFile(new URL('connection-form.js', screensDir), 'utf8');
 const connEditHtml = await readFile(new URL('connection-edit.html', screensDir), 'utf8');
 const connEditJs = await readFile(new URL('connection-edit.js', screensDir), 'utf8');
-const consoleHtml = await readFile(new URL('console.html', screensDir), 'utf8');
+const navigation = await readFile(new URL('subnav.html', screensDir), 'utf8');
+const consoleHtml = (await readFile(new URL('console.html', screensDir), 'utf8')).replace('{{NAVIGATION}}', navigation.trim());
 const overviewSrc = await readFile(new URL('overview.js', screensDir), 'utf8');
+const activitySrc = await readFile(new URL('activity.js', screensDir), 'utf8');
+const activityDataSrc = await readFile(new URL('activity-data.js', screensDir), 'utf8');
 const insightsSrc = await readFile(new URL('insights.js', screensDir), 'utf8');
 const consoleJs = await readFile(new URL('console.js', screensDir), 'utf8');
 
@@ -472,16 +476,16 @@ test('all single-file templates obey strict CSP placeholders, zero inline handle
 
     // Simulate Go ui/embed.go inline bundling (prepending form-helpers.js for connection-form & connection-edit) and verify valid JS syntax.
     const screenInline = js
-      .replace(/^import\s+\{[^}]*\}\s+from\s+['"]\.\/(overview|insights)\.js['"];?\s*\n?/gm, '')
+      .replace(/^import\s+\{[^}]*\}\s+from\s+['"]\.\/(overview|insights|activity|activity-data)\.js['"];?\s*\n?/gm, '')
       .replace(/^import\s+\{[^}]*\}\s+from\s+['"]\.\/transport\.js['"];?\s*\n?/ms, '')
       .replace(/^import\s+\{[^}]*\}\s+from\s+['"]\.\/form-helpers\.js['"];?\s*\n?/ms, '')
       .replace(/^export\s+/gm, '');
     const parts = [transportInline.trim()];
     if (name === 'connection-form' || name === 'connection-edit') parts.push(formHelpersInline.trim());
     if (name === 'console') {
-      for (const src of [overviewSrc, insightsSrc]) {
+      for (const src of [overviewSrc, insightsSrc, activityDataSrc, activitySrc]) {
         assert.doesNotMatch(src, /\.innerHTML|\beval\(|new Function\(/);
-        parts.push(src.replace(/^import\s+\{[^}]*\}\s+from\s+['"]\.\/transport\.js['"];?\s*\n?/ms, '').replace(/^export\s+/gm, ''));
+        parts.push(src.replace(/^import\s+\{[^}]*\}\s+from\s+['"]\.\/(transport|activity-data)\.js['"];?\s*\n?/ms, '').replace(/^export\s+/gm, ''));
       }
     }
     parts.push(screenInline.trim());
@@ -1099,6 +1103,8 @@ test('connection-form renders JSON Schema presets and encrypts secret fields cli
   passInput.dispatchEvent(new FakeEvent('input'));
 
   // Submit Save & Connect
+  h.el('continue-button').click();
+  h.el('skip-test-button').click();
   h.el('save-connection-button').click();
   // Wait for async WebCrypto encryption
   for (let i = 0; i < 20 && !h.calls().some(c => c.params.name === 'connection_form_save'); i++) {
@@ -1264,8 +1270,9 @@ test('console in an AI host opens GRAI to approve or turn a connection on, and d
 
   h.el('tab-connections').click();
   const enableBtn = h.document.querySelector('[data-action="toggle-enabled"]');
-  assert.equal(enableBtn.textContent, 'Enable');
-  enableBtn.click();
+  assert.equal(enableBtn.checked, false);
+  enableBtn.checked = true;
+  enableBtn.dispatchEvent(new FakeEvent('change'));
   await settle();
   const enableCall = h.calls().find(c => c.params.name === 'enable_connection');
   assert.deepEqual(enableCall.params.arguments, { name: 'pb-redis-dev' });
@@ -1364,6 +1371,8 @@ test('connection-form refuses plaintext direct secrets without ephemeral key in 
   passInput.dispatchEvent(new FakeEvent('input'));
 
   // Clicking save when ticket tool returns no key must refuse to send plaintext
+  h.el('continue-button').click();
+  h.el('skip-test-button').click();
   h.el('save-connection-button').click();
   await settle();
   const ticketCall = h.calls().find(c => c.params.name === 'connection_form_ticket');
@@ -1438,6 +1447,7 @@ test('connection-form inside an AI app sends what only the person may allow or c
   command.value = 'npx';
   command.dispatchEvent(new FakeEvent('input'));
 
+  h.el('continue-button').click();
   const runTest = async result => {
     const before = h.calls().filter(c => c.params.name === 'connection_form_test').length;
     h.el('test-connection-button').click();
@@ -1857,6 +1867,99 @@ test('console renders vendor logos, colored health pills, inline error details, 
   assert.ok(updatedRows[0].querySelector('.gw-badge--warning'));
 });
 
+test('Add connection imports a single remote MCP address without headers, commands or credentials', () => {
+  const remote = 'https://tools.example.org/mcp';
+  const options = { url: remote, headers: { Authorization: 'Bearer NEVER_COPY_ME' } };
+  const parsed = parsePickerPaste(JSON.stringify({ mcpServers: { tools: options } }));
+  assert.equal(parsed.type, 'mcp-server');
+  assert.deepEqual(parsed.configPatch, { '/connection/transport': 'streamable-http', '/connection/url': remote });
+  assert.doesNotMatch(JSON.stringify(parsed), /NEVER_COPY_ME/);
+  assert.equal(parsePickerPaste(`claude mcp add --transport http tools ${remote}`).type, 'mcp-server');
+  assert.equal(parsePickerPaste(remote).type, 'mcp-server');
+  assert.equal(parsePickerPaste(remote, 'connectors').type, 'http');
+  assert.equal(parsePickerPaste('https://example.org/api', 'mcp').type, 'mcp-server');
+  assert.equal(parsePickerPaste('https://example.org/api').type, 'http');
+  for (const text of [
+    JSON.stringify({ mcpServers: { one: options, two: options } }),
+    JSON.stringify({ command: 'run-something', url: remote }),
+    'claude mcp add tools -- run-something',
+    'https://user:pass@tools.example.org/mcp',
+    remote + '?token=NEVER_COPY_ME',
+  ]) assert.equal(parsePickerPaste(text).matched, false);
+});
+
+test('Add connection chooses before loading a package and tests before the final default endpoint save', async t => {
+  const posts = [];
+  const h = createWindow(connHtml, {
+    mode: 'loopback',
+    bootstrap: { mode: 'loopback', csrfToken: 'local', initialData: {} },
+    fetchImpl: async (url, init) => {
+      if (init.method === 'POST') posts.push({ url, body: init.body && JSON.parse(init.body) });
+      const body = url.endsWith('/package') ? { state: 'active' }
+        : url.includes('/form?') ? { schema: { type: 'object', properties: {} }, secretFields: [] }
+        : { ok: true };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body) };
+    },
+  });
+  const form = mountConnectionForm(h.win);
+  t.after(() => form.destroy());
+  await settle();
+  const change = id => h.el(id).dispatchEvent(new FakeEvent('change', { target: h.el(id) }));
+  const names = () => h.el('connector-groups').querySelectorAll('.gw-choice-card__title').map(el => el.textContent);
+  assert.deepEqual(names().slice(0, 3), ['PostgreSQL', 'MySQL', 'Oracle Database']);
+  assert.equal(h.el('chosen-name').textContent, 'PostgreSQL');
+  change('show-mcp');
+  assert.deepEqual(names(), ['External MCP Server']);
+  change('show-connectors');
+  assert.ok(!names().includes('External MCP Server'));
+  h.el('connector-sort').value = 'az';
+  change('connector-sort');
+  const alphabetical = names();
+  assert.deepEqual(alphabetical, [...alphabetical].sort((a, b) => a.localeCompare(b, 'en')));
+  h.el('connector-sort').value = 'za';
+  change('connector-sort');
+  assert.equal(names()[0], alphabetical.at(-1));
+  h.el('connector-search').value = 'no-match-xyz';
+  h.el('connector-search').dispatchEvent(new FakeEvent('input'));
+  assert.equal(h.el('continue-button').disabled, true);
+  h.el('clear-connector-search').click();
+  const radio = h.document.querySelectorAll('[data-connector-type="mysql"]')
+    .find(tile => !tile.getAttribute('data-connector-variant')).querySelector('input');
+  radio.checked = true;
+  radio.dispatchEvent(new FakeEvent('change', { target: radio }));
+  assert.equal(h.el('chosen-name').textContent, 'MySQL');
+  assert.equal(h.el('config-step').hidden, true);
+  assert.deepEqual(posts, []);
+  h.el('continue-button').click();
+  await settle();
+  assert.equal(h.el('wizard-step-2').getAttribute('aria-current'), 'step');
+  assert.equal(h.el('selected-connector-title').textContent, 'MySQL');
+  assert.deepEqual(posts.map(p => p.url), ['/api/connector-types/mysql/package']);
+  h.el('conn-name').value = 'orders';
+  h.el('continue-button').click();
+  assert.equal(h.el('test-step').hidden, false);
+  assert.equal(h.el('save-connection-button').hidden, true);
+  h.el('save-connection-button').click();
+  assert.equal(posts.length, 1);
+  h.el('back-button').click();
+  assert.equal(h.el('conn-name').value, 'orders');
+  h.el('continue-button').click();
+  h.el('test-connection-button').click();
+  await settle();
+  assert.equal(posts.at(-1).url, '/api/connections/test');
+  h.el('continue-button').click();
+  assert.equal(h.el('endpoint-step').hidden, false);
+  assert.equal(h.el('review-status').textContent, 'Test passed');
+  assert.equal(posts.some(p => p.url === '/api/connections'), false);
+  h.el('save-connection-button').click();
+  await settle();
+  assert.equal(posts.at(-1).url, '/api/connections');
+  assert.equal(posts.at(-1).body.endpoint, 'default');
+  assert.equal(posts.at(-1).body.name, 'orders');
+  assert.equal(h.el('view-connections').hidden, false);
+  assert.equal(h.el('view-connections').getAttribute('href'), '/console#connections');
+});
+
 test('connection-form renders vendor logos on all 124 catalog cards and in Step 2 header', async t => {
   const h = createWindow(connHtml, {
     mode: 'loopback',
@@ -2131,7 +2234,7 @@ test('console Activity rows expand on click to show executed query, result previ
   assert.equal(initialRows[0].getAttribute('aria-expanded'), 'false');
 
   // 1. Click allowed row -> fetches detail & shows executed SQL + masked result preview!
-  initialRows[0].click();
+  h.el('activity-tbody').querySelector('[data-activity-key="tool_call:101"]').click();
   await settle();
   assert.ok(detailCalls.some(c => c.url === '/api/activity/101?kind=tool_call'));
   const allowedDrawer = h.el('activity-tbody').querySelector('[data-activity-detail-for="tool_call:101"]');
@@ -2403,6 +2506,7 @@ test('connection-form descends into x-gateway-secret:login, omits empty sshTunne
   const dbInput = h.document.querySelector('[data-field-pointer="/connection/database"]');
   dbInput.value = 'orders';
   dbInput.dispatchEvent(new FakeEvent('input'));
+  h.el('continue-button').click();
   h.el('test-connection-button').click();
   await settle();
   const directTestPost = posted.find(p => p.url === '/api/connections/test');
@@ -2410,6 +2514,7 @@ test('connection-form descends into x-gateway-secret:login, omits empty sshTunne
   assert.equal(directTestPost.body.config.sshTunnel, undefined, 'direct connection must omit empty sshTunnel');
   assert.equal(h.el('form-error').hidden, true);
 
+  h.el('back-button').click();
   // 4. Typing into sshTunnel.host reactively expands $ref + allOf/if/then fields (with x-enumTitles & ~/.ssh/id_ed25519 placeholder)!
   const sshHostInput = h.document.querySelector('[data-field-pointer="/sshTunnel/host"]');
   sshHostInput.value = 'bastion.example.com';
@@ -2446,6 +2551,7 @@ test('connection-form descends into x-gateway-secret:login, omits empty sshTunne
   sshPwIn.value = 'bastion-pw';
   sshPwIn.dispatchEvent(new FakeEvent('input'));
 
+  h.el('continue-button').click();
   h.el('test-connection-button').click();
   await settle();
   assert.equal(h.el('host-key-confirm-box').hidden, false, 'must render Host-Key Confirmation UI on needsConfirmation');
@@ -2988,6 +3094,8 @@ test('connection-form updates quick-paste placeholder per connector/variant, hid
   const dbInput = h.document.querySelector('[data-field-pointer="/connection/database"]');
   dbInput.value = 'shop';
   dbInput.dispatchEvent(new FakeEvent('input'));
+  h.el('continue-button').click();
+  h.el('skip-test-button').click();
   h.el('save-connection-button').click();
   await settle();
   assert.equal(savedPayloads.length, 1);
@@ -3781,7 +3889,7 @@ test('connection-form wires Step 1 URL paste quick-card, x-database-selection pi
   const timeoutIn = h.document.querySelector('[data-field-pointer="/advanced/connectTimeoutMs"]');
   timeoutIn.value = '200';
   timeoutIn.dispatchEvent(new FakeEvent('input'));
-  h.el('save-connection-button').click();
+  h.el('continue-button').click();
   await settle();
   assert.equal(h.el('form-error').hidden, false);
   assert.equal(h.el('form-error-title').textContent, 'Check the connection settings');
@@ -4205,4 +4313,196 @@ test('embedded overview opens personal settings via MCP without posting endpoint
   assert.equal(open.params.name, 'open_in_grai');
   assert.deepEqual(open.params.arguments, { screen: 'ui' });
   await h.reply(open, { structuredContent: { opened: true } });
+});
+
+test('connection switches share pending state and update only the chosen ID from either surface', async t => {
+  const endpoint = { slug: 'default', enabled: true, readOnly: false, revision: 'rev1' };
+  const connections = [
+    { id: 'cn_orders', name: 'orders', type: 'postgres', enabled: true, health: { state: 'healthy' } },
+    { id: 'cn_logs', name: 'cn_orders', type: 'redis', enabled: true, health: { state: 'healthy' } },
+  ];
+  const posts = [];
+  let finish;
+  const h = await openOverview(t, { endpoint, connections }, async (url, init) => {
+    const respond = data => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+    if (init.method === 'POST') {
+      posts.push([url, init.headers['X-GRAI-CSRF'], JSON.parse(init.body)]);
+      return new Promise(resolve => {
+        finish = enabled => {
+          connections[0].enabled = enabled;
+          resolve(respond({ id: 'cn_orders', enabled }));
+        };
+      });
+    }
+    if (url === '/api/connections') return respond({ items: connections });
+    return respond(url === '/api/endpoint' ? endpoint : {});
+  });
+  const map = () => h.el('map-services').querySelector('[data-service="cn_orders"]');
+  const list = () => h.el('connections-tbody').querySelector('[data-service="cn_orders"]');
+  const assertSwitches = (enabled, pending) => {
+    for (const input of [map(), list()]) {
+      assert.equal(input.getAttribute('role'), 'switch');
+      assert.equal(input.getAttribute('aria-label'), 'Enable orders');
+      assert.equal(input.checked, enabled);
+      assert.equal(input.disabled, pending);
+      assert.equal(input.parentNode.parentNode.textContent, enabled ? 'On' : 'Off');
+    }
+    const others = h.document.querySelectorAll('[data-service="cn_logs"]');
+    assert.equal(others.length, 2);
+    for (const other of others) {
+      assert.equal(other.checked, true);
+      assert.equal(other.disabled, false);
+    }
+    assert.equal(h.el('endpoint-enabled').checked, true);
+  };
+  assertSwitches(true, false);
+  map().checked = false;
+  map().dispatchEvent(new FakeEvent('change'));
+  h.el('tab-connections').click();
+  list().dispatchEvent(new FakeEvent('change'));
+  assertSwitches(true, true);
+  assert.deepEqual(posts, [['/api/connections/cn_orders/disable', 'test', {}]]);
+  finish(false);
+  await settle();
+  await settle();
+  assertSwitches(false, false);
+  assert.match(h.el('endpoint-counts').textContent, /^1 enabled service /);
+  assert.match(h.el('map-services').textContent, /Disabled/);
+
+  list().checked = true;
+  list().dispatchEvent(new FakeEvent('change'));
+  assertSwitches(false, true);
+  assert.deepEqual(posts[1], ['/api/connections/cn_orders/enable', 'test', {}]);
+  finish(true);
+  await settle();
+  await settle();
+  assertSwitches(true, false);
+  assert.match(h.el('endpoint-counts').textContent, /^2 enabled services /);
+  assert.equal(posts.length, 2);
+});
+
+test('connection switches stay unchanged when the server confirms a different ID or state', async t => {
+  const connections = [{ id: 'cn_1', name: 'orders', type: 'postgres', enabled: false }];
+  for (const response of [{ id: 'cn_2', enabled: true }, { id: 'cn_1', enabled: false }]) {
+    const h = await openOverview(t, { connections }, async () => ({
+      ok: true, status: 200, text: async () => JSON.stringify(response),
+    }));
+    const input = h.el('map-services').querySelector('[data-service]');
+    input.checked = true;
+    input.dispatchEvent(new FakeEvent('change'));
+    await settle();
+    assert.match(h.el('console-error-message').textContent, /Could not confirm/);
+    const switches = h.document.querySelectorAll('[data-service]');
+    assert.equal(switches.length, 2);
+    assert.ok(switches.every(s => !s.checked && !s.disabled));
+  }
+});
+
+test('empty connections offer the form in both views and hide irrelevant filters and actions', async t => {
+  const h = await openOverview(t, { connections: [] });
+  const visits = [];
+  h.win.location.assign = url => visits.push(url);
+  for (const id of ['service-scope', 'map-services', 'map-add', 'map-list', 'connections-table-wrap',
+    'connections-quick-actions', 'add-connection-button', 'check-health-button']) {
+    assert.equal(h.el(id).hidden, true, id);
+  }
+  assert.equal(h.document.querySelectorAll('[data-service]').length, 0);
+  for (const [tab, id] of [['overview', 'service-start'], ['connections', 'connections-empty']]) {
+    h.el('tab-' + tab).click();
+    const empty = h.el(id);
+    assert.equal(empty.hidden, false);
+    assert.equal(empty.querySelector('.gw-empty__title').textContent, 'No connections yet');
+    const actions = empty.querySelectorAll('button');
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0].textContent.trim(), 'Add connection');
+    actions[0].click();
+  }
+  assert.deepEqual(visits, ['/connect', '/connect']);
+});
+
+test('a filter with no matches leaves search available and keeps the full connections list', async t => {
+  const connections = [{ id: 'cn_1', name: 'orders', type: 'postgres', enabled: false }];
+  const h = await openOverview(t, { connections });
+  h.el('map-filter').value = 'enabled';
+  h.el('map-filter').dispatchEvent(new FakeEvent('change'));
+  assert.equal(h.el('service-start').hidden, true);
+  assert.equal(h.el('connections-empty').hidden, true);
+  assert.equal(h.el('service-scope').hidden, false);
+  assert.equal(h.el('connections-table-wrap').hidden, false);
+  assert.equal(h.el('connections-tbody').querySelectorAll('[data-service]').length, 1);
+  assert.match(h.el('map-services').textContent, /No matching services/);
+  h.el('map-services').querySelector('button').click();
+  assert.equal(h.el('map-filter').value, '');
+  assert.equal(h.el('map-services').querySelectorAll('[data-service]').length, 1);
+});
+
+test('Activity switches between agent events, grouped traces and unverified setup changes', async t => {
+  const now = Date.now();
+  const h = await openOverview(t, {
+    activity: [
+      { id: 7, kind: 'tool_call', createdAt: now - 1, decision: 'approved', env: 'prod', tool: 'sql_query', traceId: 'tr1', requestBytes: 0 },
+      { id: 6, kind: 'tool_call', createdAt: now - 2, decision: 'pending', env: 'prod', tool: 'sql_query', traceId: 'tr1' },
+      { id: 5, kind: 'tool_call', createdAt: now - 3, decision: 'denied', env: 'dev', tool: 'ping', notByGrai: true },
+      { id: 7, kind: 'setup_change', createdAt: now - 4, event: 'disable', subject: 'sandbox', notByGrai: true },
+    ],
+  });
+  const body = h.el('activity-tbody');
+  h.el('tab-activity').click();
+  assert.equal(h.el('ac-calls-count').textContent, '3');
+  assert.equal(h.el('ac-changes-count').textContent, '1');
+  assert.match(body.textContent, /0 B in/);
+  assert.match(body.textContent, /Unverified/);
+  assert.doesNotMatch(body.textContent, /sandbox/);
+  h.el('audit-filter').value = 'tool:sql_* env:prod';
+  h.el('audit-filter').dispatchEvent(new FakeEvent('input'));
+  assert.equal(h.el('ac-events-count').textContent, '2');
+  h.el('ac-traces').click();
+  assert.equal(h.el('ac-traces-count').textContent, '1');
+  body.querySelector('.grai-activity-row').click();
+  assert.match(body.textContent, /Approved/);
+  assert.match(body.textContent, /Waiting for approval/);
+  h.el('ac-changes').click();
+  assert.match(body.textContent, /sandbox/);
+  assert.match(body.textContent, /Unverified/);
+  assert.equal(h.el('ac-histogram').hidden, true);
+  assert.equal(h.el('ac-modes').hidden, true);
+  assert.equal(h.el('audit-filter').value, '');
+});
+
+test('Activity follows cursors for one fixed range and polls only while visible', async t => {
+  const queries = [];
+  const stamp = Date.now() - 50;
+  const h = await openOverview(t, undefined, async path => {
+    let data = { items: [] };
+    if (path === '/api/status') data = { running: true, activityCount: 208 };
+    if (path.startsWith('/api/activity?')) {
+      const q = new URL(path, 'http://localhost').searchParams;
+      queries.push(q);
+      data = q.has('cursor')
+        ? { items: [{ kind: 'setup_change', id: 7, event: 'enable', createdAt: stamp - 1 }] }
+        : { items: [{ kind: 'tool_call', id: 9, outcome: 'allowed', createdAt: stamp }], nextCursor: stamp + ':tool_call:9' };
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify(data) };
+  });
+  assert.equal(queries.length, 0);
+  h.el('tab-activity').click();
+  await settle();
+  await settle();
+  assert.equal(queries.length, 2);
+  assert.equal(queries[0].get('from'), queries[1].get('from'));
+  assert.equal(+queries[0].get('to') - +queries[1].get('from'), 7 * 86400000);
+  assert.equal(queries[1].get('cursor'), stamp + ':tool_call:9');
+  assert.equal(h.el('count-activity').textContent, '208');
+  assert.equal(h.el('ac-calls-count').textContent, '1');
+  assert.equal(h.el('ac-changes-count').textContent, '1');
+  h.setHidden(true);
+  await h.advance(30000);
+  assert.equal(queries.length, 2);
+  h.setHidden(false);
+  await settle();
+  await settle();
+  assert.equal(queries.length, 4);
+  h.el('tab-overview').click();
+  await h.advance(60000);
+  assert.equal(queries.length, 4);
 });

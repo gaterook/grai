@@ -1888,6 +1888,13 @@ func (s *Store) ListToolCalls(ctx context.Context, limit int) ([]audit.ToolCallR
 }
 
 func listToolCalls(ctx context.Context, db queryer, limit int) ([]audit.ToolCallRow, error) {
+	if limit <= 0 {
+		limit = -1
+	}
+	return queryToolCalls(ctx, db, "ORDER BY id ASC LIMIT ?", limit)
+}
+
+func queryToolCalls(ctx context.Context, db queryer, suffix string, args ...any) ([]audit.ToolCallRow, error) {
 	q := `SELECT id, call_id, phase, created_at, hour_bucket, endpoint_slug, tool_name, tool_key,
 			connection_name, env, client, client_info_json, token_label, principal_kind,
 			ingress, caller_ip, protocol_version, approval_delivery, trace_id, span_id,
@@ -1896,16 +1903,8 @@ func listToolCalls(ctx context.Context, db queryer, limit int) ([]audit.ToolCall
 			result_sha256, result_preview, masked_count, truncated, error_kind, error_message,
 			facets_json, action_sha256, executed_sha256, outcome_unknown, decided_via,
 			comment_sha256, prev_sha256, row_sha256, row_mac
-		  FROM audit_tool_calls ORDER BY id ASC`
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	if limit > 0 {
-		rows, err = db.QueryContext(ctx, q+` LIMIT ?`, limit)
-	} else {
-		rows, err = db.QueryContext(ctx, q)
-	}
+		  FROM audit_tool_calls `
+	rows, err := db.QueryContext(ctx, q+suffix, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1959,18 +1958,17 @@ func (s *Store) ListSetupChanges(ctx context.Context, limit int) ([]audit.SetupC
 }
 
 func listSetupChanges(ctx context.Context, db queryer, limit int) ([]audit.SetupChangeRow, error) {
+	if limit <= 0 {
+		limit = -1
+	}
+	return querySetupChanges(ctx, db, "ORDER BY id ASC LIMIT ?", limit)
+}
+
+func querySetupChanges(ctx context.Context, db queryer, suffix string, args ...any) ([]audit.SetupChangeRow, error) {
 	q := `SELECT id, created_at, what, subject, change_from, change_to, reason, by_actor,
 			env, endpoint_slug, connection_name, details_json, prev_sha256, row_sha256, row_mac
-		  FROM audit_setup_changes ORDER BY id ASC`
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	if limit > 0 {
-		rows, err = db.QueryContext(ctx, q+` LIMIT ?`, limit)
-	} else {
-		rows, err = db.QueryContext(ctx, q)
-	}
+		  FROM audit_setup_changes `
+	rows, err := db.QueryContext(ctx, q+suffix, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -1,21 +1,28 @@
-<header class="grai-top">
-  <div class="grai-top__row">
-    <span class="gw-logo" aria-label="GRAI">
-      <svg class="gw-logo__mark" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
-        <rect width="64" height="64" rx="16" fill="#6C56EE"></rect>
-        <path fill="#FFFFFF" d="M13.5 12H18.5Q20 12 20 13.5V20H28V13.5Q28 12 29.5 12H34.5Q36 12 36 13.5V20H44V13.5Q44 12 45.5 12H50.5Q52 12 52 13.5V26Q52 28 50 28H48L44 44H50Q52 44 52 46V50.5Q52 52 50.5 52H40V38A8 8 0 0 0 24 38V52H13.5Q12 52 12 50.5V46Q12 44 14 44H20L16 28H14Q12 28 12 26V13.5Q12 12 13.5 12Z"></path>
-      </svg>
-      <span class="gw-logo__name">GRAI</span>
-    </span>
-    <nav aria-label="GRAI settings">
-      <div class="gw-tabs__list">
-        <a class="gw-tabs__tab" href="/console#overview">Overview</a>
-        <a class="gw-tabs__tab" href="/console#connections">Connections</a>
-        <a class="gw-tabs__tab" href="/console#clients">AI apps</a>
-        <a class="gw-tabs__tab" href="/console#approvals">Approvals</a>
-        <a class="gw-tabs__tab" href="/console#activity">Activity</a>
-        <a class="gw-tabs__tab" href="/console#setup">Settings</a>
+    <!-- Local Lucide icons. See assets/lucide-LICENSE. -->
+    <header class="grai-top">
+      <div class="grai-top__row">
+        <span class="gw-logo" aria-label="GRAI">
+          <svg class="gw-logo__mark" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+            <rect width="64" height="64" rx="16" fill="#6C56EE"></rect>
+            <path fill="#FFFFFF" d="M13.5 12H18.5Q20 12 20 13.5V20H28V13.5Q28 12 29.5 12H34.5Q36 12 36 13.5V20H44V13.5Q44 12 45.5 12H50.5Q52 12 52 13.5V26Q52 28 50 28H48L44 44H50Q52 44 52 46V50.5Q52 52 50.5 52H40V38A8 8 0 0 0 24 38V52H13.5Q12 52 12 50.5V46Q12 44 14 44H20L16 28H14Q12 28 12 26V13.5Q12 12 13.5 12Z"></path>
+          </svg>
+          <span class="gw-logo__name">GRAI</span>
+        </span>
+        <nav aria-label="GRAI settings">
+          <div class="gw-tabs__list" id="console-tabs" role="tablist" aria-label="GRAI settings">
+            <button class="gw-tabs__tab" id="tab-overview" role="tab" type="button" aria-selected="true" aria-controls="panel-overview" tabindex="0"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="7" height="9" x="3" y="3" rx="1"></rect><rect width="7" height="5" x="14" y="3" rx="1"></rect><rect width="7" height="9" x="14" y="12" rx="1"></rect><rect width="7" height="5" x="3" y="16" rx="1"></rect></svg> Overview</button>
+            <button class="gw-tabs__tab" id="tab-connections" role="tab" type="button" aria-selected="false" aria-controls="panel-connections" tabindex="-1"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"></ellipse><path d="M3 5V19A9 3 0 0 0 21 19V5"></path><path d="M3 12A9 3 0 0 0 21 12"></path></svg> Connections <span class="gw-tabs__count" id="count-connections">0</span></button>
+            <button class="gw-tabs__tab" id="tab-clients" role="tab" type="button" aria-selected="false" aria-controls="panel-clients" tabindex="-1"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"></rect><path d="M10 4v4"></path><path d="M2 8h20"></path><path d="M6 4v4"></path></svg> AI apps <span class="gw-tabs__count" id="count-clients">0</span></button>
+            <button class="gw-tabs__tab" id="tab-approvals" role="tab" type="button" aria-selected="false" aria-controls="panel-approvals" tabindex="-1"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m16 11 2 2 4-4"></path><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle></svg> Approvals <span class="gw-tabs__count" id="count-approvals">0</span></button>
+            <button class="gw-tabs__tab" id="tab-activity" role="tab" type="button" aria-selected="false" aria-controls="panel-activity" tabindex="-1"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"></path></svg> Activity <span class="gw-tabs__count" id="count-activity">0</span></button>
+            <button class="gw-tabs__tab" id="tab-setup" role="tab" type="button" aria-selected="false" aria-controls="panel-setup" tabindex="-1"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"></path><circle cx="12" cy="12" r="3"></circle></svg> Settings</button>
+          </div>
+        </nav>
+        <div class="grai-top__tools">
+          <span class="gw-badge gw-badge--neutral" id="daemon-status-badge">Connecting…</span>
+          <button class="gw-btn gw-btn--ghost gw-btn--icon" id="refresh-all-button" type="button" aria-label="Refresh" title="Refresh"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path><path d="M8 16H3v5"></path></svg></button>
+          <button class="gw-btn gw-btn--ghost gw-btn--icon" id="contrast-toggle-button" type="button" aria-label="High contrast" title="High contrast" aria-pressed="false"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M12 18a6 6 0 0 0 0-12v12z"></path></svg></button>
+          <button class="gw-btn gw-btn--ghost gw-btn--icon" id="theme-toggle-button" type="button" aria-label="Dark mode" title="Dark mode" aria-pressed="false"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"></path></svg> <svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2"></path><path d="M12 20v2"></path><path d="m4.93 4.93 1.41 1.41"></path><path d="m17.66 17.66 1.41 1.41"></path><path d="M2 12h2"></path><path d="M20 12h2"></path><path d="m6.34 17.66-1.41 1.41"></path><path d="m19.07 4.93-1.41 1.41"></path></svg></button>
+        </div>
       </div>
-    </nav>
-  </div>
-</header>
+    </header>

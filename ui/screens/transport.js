@@ -241,6 +241,50 @@ export function initTheme(win, initial = null) {
   };
 }
 
+// A standalone editor keeps its draft when the user refreshes the header.
+function mountPageLinks(doc, transport) {
+  const get = id => doc.getElementById(id);
+  const dark = get('theme-toggle-nav');
+  const contrast = get('contrast-toggle-nav');
+  const refresh = get('refresh-all-button');
+  const badge = get('daemon-status-badge');
+  const sync = () => {
+    const r = transport.theme.get().resolved;
+    dark.setAttribute('aria-pressed', String(r.theme === 'dark'));
+    dark.title = r.theme === 'dark' ? 'Light mode' : 'Dark mode';
+    contrast.setAttribute('aria-pressed', String(r.contrast === 'more'));
+  };
+  dark.addEventListener('click', () => {
+    transport.theme.set({ theme: transport.theme.get().resolved.theme === 'dark' ? 'light' : 'dark' });
+    sync();
+  });
+  contrast.addEventListener('click', () => {
+    transport.theme.set({ contrast: transport.theme.get().resolved.contrast === 'more' ? 'normal' : 'more' });
+    sync();
+  });
+  const update = async () => {
+    refresh.disabled = true;
+    try {
+      const status = await transport.requestHttp('GET', '/api/status');
+      get('count-connections').textContent = String(status.connectionCount);
+      get('count-approvals').textContent = String(status.pendingApprovals);
+      get('count-clients').textContent = String(status.clientCount);
+      get('count-activity').textContent = String(status.activityCount);
+      const running = status.running !== false;
+      badge.textContent = running ? 'Daemon running' : 'Daemon stopped';
+      badge.className = 'gw-badge gw-badge--' + (running ? 'success' : 'danger');
+    } catch {
+      badge.textContent = 'Status unknown';
+      badge.className = 'gw-badge gw-badge--neutral';
+    } finally {
+      refresh.disabled = false;
+    }
+  };
+  refresh.addEventListener('click', update);
+  sync();
+  void update();
+}
+
 /**
  * Dual-transport abstraction:
  *  - `mcp-app`: JSON-RPC 2.0 over `window.parent.postMessage` (protocol 2026-01-26)
@@ -379,6 +423,7 @@ export function createTransport(win, options = {}) {
 
     Promise.resolve().then(() => {
       if (destroyed) return;
+      if (doc.getElementById('page-links')) mountPageLinks(doc, transport);
       options.onReady?.({ mode: 'loopback', serverTools: true, bootstrap });
       if (bootstrap?.initialData !== undefined) {
         options.onInitialData?.(bootstrap.initialData);

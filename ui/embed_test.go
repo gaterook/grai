@@ -273,6 +273,15 @@ func TestBrowserSettingsNavigationAndAssets(t *testing.T) {
 			if strings.Count(html, `<nav aria-label="GRAI settings">`) != 1 {
 				t.Fatal("expected one settings navigation header")
 			}
+			header := extractBetween(t, html, `<header class="grai-top">`, "</header>")
+			for _, id := range []string{"count-connections", "count-approvals", "count-clients", "count-activity", "daemon-status-badge", "refresh-all-button", "theme-toggle-", "contrast-toggle-"} {
+				if !strings.Contains(header, `id="`+id) {
+					t.Errorf("missing %s in settings navigation", id)
+				}
+			}
+			if strings.Count(header, `class="gw-tabs__tab"`) != 6 || strings.Count(header, `class="gw-icon"`) != 10 {
+				t.Error("all settings tabs and icons must remain visible on standalone pages")
+			}
 			if name == "console" {
 				js := extractBetween(t, html, `<script type="module">`, "</script>")
 				if strings.Contains(js, "from './") || !strings.Contains(js, "function mountOverview(") || !strings.Contains(js, "function renderInsights(") {

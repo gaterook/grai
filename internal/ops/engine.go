@@ -1840,63 +1840,67 @@ func (e *Engine) TightenToolMode(ctx context.Context, endpointSlug, connNameOrID
 
 // DisableConnection immediately disables a connection and logs a setup_change audit row.
 func (e *Engine) DisableConnection(ctx context.Context, idOrName, actor, reason string) (store.Connection, error) {
-	conn, err := e.verifiedConnection(ctx, idOrName)
+	conn, err := e.resolveConnection(ctx, idOrName)
 	if err != nil {
 		return store.Connection{}, err
 	}
-	if !conn.Enabled {
-		return conn, nil
-	}
-	conn.Enabled = false
-	if err := e.store.UpdateConnection(ctx, &conn); writeFailure(err) != nil {
-		return store.Connection{}, err
-	}
-	e.invalidateConnectionCache(conn.ID)
-	e.setConnectionHealth(conn.ID, ConnectionHealth{
-		State:     "disabled",
-		CheckedAt: e.store.Now().UTC(),
-	})
-	if actor == "" {
-		actor = "local-user"
-	}
-	_ = e.store.AppendSetupChange(ctx, &audit.SetupChangeRow{
-		What:           "disable-connection",
-		Subject:        conn.Name,
-		ChangeFrom:     "enabled",
-		ChangeTo:       "disabled",
-		Reason:         reason,
-		ByActor:        actor,
-		Env:            conn.Env,
-		ConnectionName: conn.Name,
-	})
-	e.emitToolsChanged()
-	return conn, nil
+	return e.setConnectionEnabled(ctx, conn, false, actor, reason)
 }
 
 // EnableConnection turns a disabled connection back on. It loosens, so only the person
 // asks for it, in GRAI's own signed-in page.
 func (e *Engine) EnableConnection(ctx context.Context, idOrName, actor, reason string) (store.Connection, error) {
-	conn, err := e.verifiedConnection(ctx, idOrName)
+	conn, err := e.resolveConnection(ctx, idOrName)
 	if err != nil {
 		return store.Connection{}, err
 	}
-	if conn.Enabled {
+	return e.setConnectionEnabled(ctx, conn, true, actor, reason)
+}
+
+// SetConnectionEnabledByID is the person's browser switch. Always use the
+// selected row's ID, even if another connection has that string as its name.
+func (e *Engine) SetConnectionEnabledByID(ctx context.Context, id string, enabled bool) (store.Connection, error) {
+	conn, err := e.store.GetConnection(ctx, id)
+	if err != nil {
+		return store.Connection{}, err
+	}
+	reason := "disabled via loopback console"
+	if enabled {
+		reason = "enabled via loopback console"
+	}
+	return e.setConnectionEnabled(ctx, conn, enabled, "loopback-user", reason)
+}
+
+func (e *Engine) setConnectionEnabled(ctx context.Context, conn store.Connection, enabled bool, actor, reason string) (store.Connection, error) {
+	if !store.VerifyConnection(e.vault, conn) {
+		return store.Connection{}, fmt.Errorf("%w: review the connection in GRAI before using it", store.ErrRowChanged)
+	}
+	if conn.Enabled == enabled {
 		return conn, nil
 	}
-	conn.Enabled = true
+	conn.Enabled = enabled
 	if err := e.store.UpdateConnection(ctx, &conn); writeFailure(err) != nil {
 		return store.Connection{}, err
 	}
 	e.invalidateConnectionCache(conn.ID)
-	e.deleteConnectionHealth(conn.ID)
+	what, from, to := "disable-connection", "enabled", "disabled"
+	if enabled {
+		what, from, to = "connection_enabled", "disabled", "enabled"
+		e.deleteConnectionHealth(conn.ID)
+	} else {
+		e.setConnectionHealth(conn.ID, ConnectionHealth{
+			State:     "disabled",
+			CheckedAt: e.store.Now().UTC(),
+		})
+	}
 	if actor == "" {
 		actor = "local-user"
 	}
 	_ = e.store.AppendSetupChange(ctx, &audit.SetupChangeRow{
-		What:           "connection_enabled",
+		What:           what,
 		Subject:        conn.Name,
-		ChangeFrom:     "disabled",
-		ChangeTo:       "enabled",
+		ChangeFrom:     from,
+		ChangeTo:       to,
 		Reason:         reason,
 		ByActor:        actor,
 		Env:            conn.Env,
