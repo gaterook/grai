@@ -1,20 +1,20 @@
 # GRAI — GateRook AI Development Kit
 
-GRAI is a local MCP gateway connecting **53 connector types** (50 downloadable Go drivers, two JDBC drivers and the built-in Go `mcp-server`) and **71 compatible service cards** (124 total) to **Codex**, **Claude Desktop**, **Claude Code**, and **Cursor** across **macOS**, **Linux**, and **Windows** (`amd64` and `arm64`).
+GRAI is a local MCP gateway connecting **53 connector types** (49 downloadable Go drivers, three JDBC drivers and the built-in Go `mcp-server`) and **71 compatible service cards** (124 total) to **Codex**, **Claude Desktop**, **Claude Code**, and **Cursor** across **macOS**, **Linux**, and **Windows** (`amd64` and `arm64`).
 
 ## Key Capabilities
 
 - **Zero credentials in chat:** Secrets are imported directly by the local daemon from local files (`--dotenv`, `--properties`, `--yaml`, `--json`, `--pgpass`, `--whole`, `--parse-dsn`), environment variables, secret stores (`vault://`, `aws-sm://`, `gcp-sm://`, `azure-kv://`), or submitted via browser WebCrypto (`ECDH P-256 + HKDF-SHA256 + AES-256-GCM`).
 - **Zero-prompt OS-protected master key (no PIN, TouchID, Windows Hello, or root):** On supported platforms, GRAI stores its 256-bit vault master key automatically in the OS keystore without interactive prompts or elevation — **Windows DPAPI** (`CRYPTPROTECT_UI_FORBIDDEN` + owner-only NTFS DACL), **Developer-ID-signed macOS Keychain** (`Security.framework` with user interaction disabled), or an **unlocked Linux Freedesktop Secret Service** (`org.freedesktop.secrets` over pure-Go D-Bus, never invoking `Unlock()`). When no OS keystore is available on initial creation (for example, headless Linux, SSH, containers, or unsigned local development builds), GRAI falls back to a hardened owner-only `~/.grai/vault/master.key` (`0600`, `O_NOFOLLOW`, owner UID check on Unix; owner-only NTFS DACL on Windows). Only the person approves, in GRAI's own page (a card in the chat can decline a request or open it in GRAI), with exact action previews, `ActionInspector` hidden/confusable Unicode detection, canonical SHA-256 digest verification (`digestPrefix >= 8`), live pre-execution re-verification, and a tamper-evident hash-chained SQLite audit log.
 - **Single unified endpoint:** One `default` endpoint serves all `DEV`, `STAGE`, and `PROD` connections together — no separate endpoints to create or switch between. Policies, tool modes, row/timeout limits, secret/PII masking, and approval badges are separated cleanly per connection (`name`, connector `type`, and `env`).
-- **Single shared local daemon:** Multiple MCP hosts (Codex + Claude Desktop + Claude Code + Cursor) multiplex cleanly onto one lightweight daemon (`~/.grai/run/daemon.sock` on macOS/Linux; owner-only Named Pipe on Windows). Go workers start on demand. Only H2 and Microsoft Access start the shared JVM host. Idle workers shut down automatically.
+- **Single shared local daemon:** Multiple MCP hosts (Codex + Claude Desktop + Claude Code + Cursor) multiplex cleanly onto one lightweight daemon (`~/.grai/run/daemon.sock` on macOS/Linux; owner-only Named Pipe on Windows). Go workers start on demand. Only DuckDB, H2 and Microsoft Access start the shared JVM host. Idle workers shut down automatically.
 - **Self-updates.** Check with `grai update --check`. Applying an update checks the archive's SHA-256, replaces the executable, refreshes client setups and restarts the daemon. See [how GRAI verifies releases](docs/release-verification.md).
 
 ## Quick Install
 
 The installers verify the CLI archive against `checksums.txt`. With a package-enabled release, the CLI is ready immediately after installation. A background process downloads the connector archives and their shared dependencies into `~/.grai/packages/archives`. The CLI pins the SHA-256 hashes. The first explicit use unpacks just the required files under `~/.grai/packages/active`. The connection form can request a selected package while you fill in the fields. Compatible cards share downloads.
 
-**Only H2 and Microsoft Access need Java.** If no working Java 25+ is available, GRAI also downloads a verified [Azul Zulu JRE 25](https://www.azul.com/downloads/). It installs the private copy under `~/.grai/runtime/jre` when one of those two drivers is first activated. System Java and `JAVA_HOME` are unchanged. Older releases without package support still use the synchronous runtime installer.
+**Only DuckDB, H2 and Microsoft Access need Java.** If no working Java 25+ is available, GRAI also downloads a verified [Azul Zulu JRE 25](https://www.azul.com/downloads/). It installs the private copy under `~/.grai/runtime/jre` when a JDBC driver first needs it. On Windows ARM64, DuckDB uses an x64 JVM under emulation. GRAI keeps its private x64 runtime in `~/.grai/runtime/jre-x64` alongside any ARM64 Java installation. System Java and `JAVA_HOME` are unchanged. Older releases without package support still use the synchronous runtime installer.
 
 For on-demand downloads, pass `--no-runtime` on macOS/Linux or `-NoRuntime` on Windows, or set `GRAI_SKIP_RUNTIME=1`. These skip installation-time downloads. Older releases require a separate runtime installation in this mode. Set `GRAI_HOME` for a custom location and use the same value on subsequent runs.
 
@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.
 To install a specific release with the current installer, use the version flag.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.sh | sh -s -- --version v0.7.0
+curl -fsSL https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.sh | sh -s -- --version v0.7.1
 ```
 
 ### Windows (PowerShell)
@@ -49,7 +49,7 @@ irm https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.ps1 | i
 
 ### Manual Download (GitHub Releases)
 
-Choose the CLI archive or Claude Desktop `.mcpb` bundle for your operating system and CPU from [GRAI v0.7.0](https://github.com/gaterook/grai/releases/tag/v0.7.0). Use `checksums.txt` to verify the download. The CLI downloads individual connector packages as needed. Run `grai packages prefetch` before working offline.
+Choose the CLI archive or Claude Desktop `.mcpb` bundle for your operating system and CPU from [GRAI v0.7.1](https://github.com/gaterook/grai/releases/tag/v0.7.1). Use `checksums.txt` to verify the download. The CLI downloads individual connector packages as needed. Run `grai packages prefetch` before working offline.
 
 **Upgrading from 0.6.0?** Update every installed copy of GRAI and keep the same OS account and GRAI home. The first writable start upgrades the vault. Read the [upgrade and recovery notes](internal/vault/UPGRADE.md) before switching versions.
 
@@ -194,17 +194,17 @@ If the page did not open, run `grai open approvals` or `grai open console` in yo
 
 ## Building from Source
 
-Build on the target platform with Go 1.27.5 or later, a C/C++ toolchain for DuckDB, JDK 25 and Maven 3.9+. The build enables CGO for the macOS Keychain when Clang is available. The other platforms use a CGO-free CLI. DuckDB is a separate executable.
+Build on the target platform with Go 1.27.5 or later, JDK 25 and Maven 3.9+. The build enables CGO for the macOS Keychain when Clang is available. The other platforms use a CGO-free CLI. All Go connector workers build with `CGO_ENABLED=0`. DuckDB runs in the Java host with its engine bundled in the JDBC module.
 
 ```bash
 bash scripts/build.sh
 ```
 
-On Apple silicon, `GRAI_TARGET_ARCH=amd64 bash scripts/build.sh` builds the Intel macOS release. The script runs the Go build tools under Rosetta 2, so DuckDB is compiled and validated as on an Intel Mac. Other architectures still need a machine of the target platform.
+On Apple silicon, `GRAI_TARGET_ARCH=amd64 bash scripts/build.sh` builds the Intel macOS release. Intel macOS builds also need Git, CMake and Xcode command line tools. The upstream JDBC archive omits the Intel library, so the build compiles that library from the [pinned DuckDB Java source](scripts/duckdb-intel.sh).
 
 The build creates a CLI archive containing just `grai` or `grai.exe` with a separate `checksums.txt` in `dist/cli/`. Each build leaves only its own archive there, so a build for another architecture replaces the previous one. The second artifact, `dist/grai.mcpb`, contains the same executable and a Claude Desktop manifest. CI saves these two formats per platform. Use `grai clients connect` to create Codex and Claude Code integrations locally.
 
-The [default distribution](docs/go-connector-matrix.md) packages 461 tools across 50 Go connector types in 24 archives. The eight tools for H2 and Microsoft Access use two JDBC archives and a shared Java host. Only those two connector modules are compiled by Maven for distribution. The CLI embeds the catalog and hashes. Keep the matching `dist/packages/grai-runtime-*.gz` files with the release. A plain `go build` skips release packaging and is intended for source development.
+The [default distribution](docs/go-connector-matrix.md) packages 457 tools across 49 Go connector types in 23 archives. The 12 tools for DuckDB, H2 and Microsoft Access use three JDBC archives and a shared Java host. Only those three connector modules are compiled by Maven for distribution. The CLI embeds the catalog and hashes. Keep the matching `dist/packages/grai-runtime-*.gz` files with the release. A plain `go build` skips release packaging and is intended for source development.
 
 Run `dist/grai` directly to use the verified archives in the adjacent `dist/packages` directory. An installer configuration, `GRAI_BASE_URL` or `GRAI_REPO` selects a remote source instead. Mirrors must use HTTPS or loopback HTTP. Set `GRAI_JAVA_BASE_URL` for a private mirror of the pinned JRE. Only unpackaged development builds honor `GRAI_RUNTIME_DIR`.
 

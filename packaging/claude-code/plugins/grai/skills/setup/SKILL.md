@@ -12,7 +12,7 @@ Guide the user through checking their local GRAI daemon, proactively discovering
 1. Call `grai_status` and `list_connections` to inspect:
    - Shared local daemon health (`~/.grai/run/daemon.sock` on macOS/Linux, owner-only Named Pipe on Windows).
    - Auto-opened vault using zero-prompt OS key protection where available (Windows DPAPI, Developer-ID-signed macOS Keychain, or unlocked Linux Secret Service) with automatic owner-only file fallback (`~/.grai/vault/master.key`, 0600 — **no PIN, TouchID, Windows Hello, or master-key passphrase required**).
-   - Available connectors (50 Go drivers, two JDBC drivers and the built-in `mcp-server`).
+   - Available connectors (49 Go drivers, three JDBC drivers and the built-in `mcp-server`).
    - Existing connections, health status, `quickActions`, client grants and update availability. Client names are labels supplied by the apps. Check each request even if its label is familiar.
    - **Single unified endpoint:** GRAI uses ONE single endpoint (`default`) for ALL connections (`DEV`, `STAGE`, and `PROD`). Never create or ask for a separate PROD endpoint — policies, tool modes, limits, masking, and approval badges are separated per connection by its name, type, and `env` (`dev`/`stage`/`prod`).
 
