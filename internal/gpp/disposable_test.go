@@ -52,7 +52,12 @@ func TestMain(m *testing.M) {
 	}
 	code := m.Run()
 	if fakeWorker.dir != "" {
-		_ = os.RemoveAll(fakeWorker.dir)
+		// The orphan test can leave the executable in use briefly on Windows.
+		// Wait only after the assertions about the host's drain time.
+		deadline := time.Now().Add(7 * time.Second)
+		for os.RemoveAll(fakeWorker.dir) != nil && runtime.GOOS == "windows" && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+		}
 	}
 	os.Exit(code)
 }
@@ -203,6 +208,9 @@ func serveFakeWorker() {
 			stuck.Store(true)
 		case "orphan":
 			cmd := exec.Command(os.Args[0], "sleep")
+			// Keep the inherited pipes open without locking the test's
+			// temporary plugin-data directory on Windows.
+			cmd.Dir = filepath.Dir(os.Args[0])
 			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 			if err := cmd.Start(); err != nil {
 				return nil, err
