@@ -50,6 +50,7 @@ def extract(assets, version, arch, directory, teams):
         path.chmod(0o755)
         require(verify.output("/usr/bin/lipo", "-archs", path).strip() == cpu, path)
         hashes[name] = verify.check_signature(path, teams)
+    require(teams == {"3TQQT549QW"}, "unexpected Developer ID team")
     require(len(set(hashes.values())) == len(hashes) == 25, f"incomplete {arch} notarization set")
     return hashes
 

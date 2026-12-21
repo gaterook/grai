@@ -20,7 +20,6 @@ def check(assets, version):
         for arch in ("arm64", "amd64"):
             directory = Path(work) / arch
             hashes = extract(assets, version, arch, directory, teams)
-            require(teams == {"3TQQT549QW"}, "unexpected Developer ID team")
             for name in hashes:
                 # --check-notarization alone can exit successfully for a signed
                 # binary without a ticket. Require the notarized predicate too.

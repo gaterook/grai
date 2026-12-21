@@ -25,6 +25,15 @@ class NotaryTests(unittest.TestCase):
     def submit(self, submit=True):
         notarize.submission([], self.archive, self.hashes, self.root, submit)
 
+    @patch.object(notarize, "apple")
+    def test_other_developer_team_is_blocked_before_submission(self, apple):
+        with patch.object(notarize, "payloads", return_value=[("grai", b"other team")]), \
+             patch.object(verify, "output", return_value="arm64"), \
+             patch.object(verify, "check_signature", return_value="a" * 40):
+            with self.assertRaisesRegex(ValueError, "unexpected Developer ID team"):
+                notarize.stage(self.root, "0.7.1", "arm64", self.root, {"OTHERTEAM1"})
+        apple.assert_not_called()
+
     def test_wrong_archive_job_or_status_never_qualifies(self):
         for key, value in [("sha256", "0" * 64), ("jobId", "wrong"), ("statusCode", 1),
                            ("status", "Invalid"), ("status", "In Progress")]:

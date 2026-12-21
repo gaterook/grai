@@ -6,7 +6,7 @@ The installers check the CLI archive against `checksums.txt`. The updater select
 
 ## macOS release requirements
 
-For every release, sign the CLI, each Go worker and the native DuckDB library on both Apple silicon and Intel with Developer ID Application, Hardened Runtime and a secure timestamp. The CLI inside the Claude Desktop extension must match the executable in the CLI archive byte for byte. GitHub Actions build artifacts are for testing. Distribute the signed files from GitHub Releases.
+For every release, sign the CLI, each Go worker and the native DuckDB library on both Apple silicon and Intel with Developer ID Application, Hardened Runtime and a secure timestamp. Verify the GateRook Team ID (`3TQQT549QW`) before submission and after publication. The CLI inside the Claude Desktop extension must match the executable in the CLI archive byte for byte. GitHub Actions build artifacts are for testing. Distribute the signed files from GitHub Releases.
 
 After the local tests pass, `scripts/release.sh publish` sends Apple two ZIPs containing the exact signed code extracted from the tested assets. Each submission must have status `Accepted`, the expected archive SHA-256 and a ticket covering each code directory hash (CDHash). A failure blocks publication. The publisher checks the logs directly with Apple again before uploading to GitHub. Keep the private `notary/` directory next to `assets/` to resume after a timeout. Any change to the signed code requires a new submission.
 
