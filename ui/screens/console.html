@@ -36,7 +36,7 @@
             </div>
             <div class="gw-page-header__actions">
               <button class="gw-btn gw-btn--ghost" id="overview-help" type="button"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><path d="M12 17h.01"></path></svg> How it works</button>
-              <button class="gw-btn gw-btn--primary" id="overview-add" type="button"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="M12 5v14"></path></svg> Add service</button>
+              <button class="gw-btn gw-btn--primary" id="overview-add" type="button"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="M12 5v14"></path></svg> Add connection</button>
             </div>
           </div>
         </header>
@@ -57,12 +57,15 @@
               <header class="gw-setup-map__network-step">
                 <span class="gw-icon-tile gw-icon-tile--lg gw-icon-tile--brand gw-icon-tile--raised"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"></ellipse><path d="M3 5V19A9 3 0 0 0 21 19V5"></path><path d="M3 12A9 3 0 0 0 21 12"></path></svg></span>
                 <div class="gw-setup-map__network-step-text">
-                  <p class="gw-text-overline gw-fg-brand">Step 1 · Choose your services</p>
-                  <h3 class="gw-text-h2" id="services-title">Services</h3>
-                  <p class="gw-text-small gw-fg-secondary">Connect databases, clouds, SSH hosts and MCP servers. Credentials stay in GRAI.</p>
+                  <p class="gw-text-overline gw-fg-brand">Step 1 · Choose what AI can use</p>
+                  <div class="gw-setup-map__network-step-title">
+                    <h3 class="gw-text-h2" id="services-title">Services</h3>
+                    <span class="gw-badge gw-badge--brand" id="service-first" hidden>Start here</span>
+                  </div>
+                  <p class="gw-text-small gw-fg-secondary">Databases, logs, clouds and MCP servers. Their credentials stay in GRAI.</p>
                 </div>
                 <div class="gw-setup-map__network-step-actions">
-                  <button class="gw-btn gw-btn--sm" id="map-add" type="button"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="M12 5v14"></path></svg> Add service</button>
+                  <button class="gw-btn gw-btn--sm" id="map-add" type="button"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="M12 5v14"></path></svg> Add connection</button>
                   <button class="gw-btn gw-btn--ghost gw-btn--sm" id="map-list" type="button"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h.01"></path><path d="M3 12h.01"></path><path d="M3 19h.01"></path><path d="M8 5h13"></path><path d="M8 12h13"></path><path d="M8 19h13"></path></svg> All connections</button>
                 </div>
               </header>
@@ -81,9 +84,15 @@
                   <p class="gw-text-caption gw-fg-muted" id="service-count" role="status"></p>
                   <button class="gw-btn gw-btn--ghost gw-btn--sm" type="button" id="map-expand" aria-controls="map-services" hidden>Show all</button>
                 </div>
-                <div class="gw-card gw-empty" id="service-start" hidden>
-                  <h4 class="gw-empty__title">No connections yet</h4>
-                  <button class="gw-btn gw-btn--primary" type="button" id="empty-add"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="M12 5v14"></path></svg> Add connection</button>
+                <div class="gw-card gw-card--dashed" id="service-start" hidden>
+                  <div class="gw-empty gw-empty--compact">
+                    <span class="gw-empty__icon gw-icon-tile--brand"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"></ellipse><path d="M3 5V19A9 3 0 0 0 21 19V5"></path><path d="M3 12A9 3 0 0 0 21 12"></path></svg></span>
+                    <h4 class="gw-empty__title">No services on this endpoint</h4>
+                    <p class="gw-empty__text">Add a database, a log source, a cloud account or an MCP server. You decide what AI may do with it.</p>
+                    <div class="gw-empty__actions">
+                      <button class="gw-btn gw-btn--primary gw-btn--sm" type="button" id="empty-add"><svg class="gw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="M12 5v14"></path></svg> Add connection</button>
+                    </div>
+                  </div>
                 </div>
                 <ul class="gw-setup-map__network-grid" id="map-services" aria-label="Services"><li class="gw-setup-map__network-empty">Loading services…</li></ul>
               </div>

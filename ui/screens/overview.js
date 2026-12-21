@@ -329,34 +329,44 @@ export function mountOverview(win, actions) {
     const list = get('map-services');
     if (selection?.side === 'service') choose(null);
     list.replaceChildren();
-    get('service-scope').hidden = !connections.length;
-    get('service-start').hidden = !!connections.length;
-    get('map-add').hidden = !connections.length;
-    get('map-list').hidden = !connections.length;
-    list.hidden = !connections.length;
-    if (connections.length) {
-      const q = search.value.trim().toLowerCase();
-      const f = filter.value;
-      const matches = connections.filter(c => {
-        const health = actions.health(c.health?.state, c.enabled);
-        if (f === 'issues' ? !['unhealthy', 'degraded'].includes(health)
-          : f === 'enabled' ? c.enabled === false : f === 'disabled' ? c.enabled !== false : f && f !== c.env) return false;
-        return [c.name, c.typeName, c.type, c.env, c.target].some(v => String(v || '').toLowerCase().includes(q));
-      });
-      get('service-count').textContent = count(matches.length, 'service');
-      get('map-expand').hidden = matches.length <= 6;
-      get('map-expand').textContent = expanded ? 'Show fewer' : 'Show all';
-      get('map-expand').setAttribute('aria-expanded', String(expanded));
-      for (const conn of matches.slice(0, expanded ? matches.length : 6)) {
-        const li = el('li');
-        li.appendChild(renderService(conn));
-        list.appendChild(li);
-      }
-      if (!matches.length) {
-        const empty = el('li', network('empty') + ' grai-row', 'No matching services');
-        empty.appendChild(button('Clear filters', () => { search.value = filter.value = ''; renderServices(); search.focus(); }));
-        list.appendChild(empty);
-      }
+    const q = search.value.trim().toLowerCase();
+    const noServices = connections.length === 0;
+    const showStart = noServices && !q;
+    get('service-scope').hidden = false;
+    get('service-first').hidden = !noServices;
+    get('service-start').hidden = !showStart;
+    list.hidden = showStart;
+    filter.hidden = get('map-list').hidden = noServices;
+    if (noServices) {
+      filter.value = '';
+      expanded = false;
+    }
+    const f = filter.value;
+    const matches = connections.filter(c => {
+      const health = actions.health(c.health?.state, c.enabled);
+      if (f === 'issues' ? !['unhealthy', 'degraded'].includes(health)
+        : f === 'enabled' ? c.enabled === false : f === 'disabled' ? c.enabled !== false : f && f !== c.env) return false;
+      return [c.name, c.typeName, c.type, c.env, c.target].some(v => String(v || '').toLowerCase().includes(q));
+    });
+    get('service-count').textContent = count(matches.length, 'service') + ' on this endpoint';
+    get('map-expand').hidden = matches.length <= 6;
+    get('map-expand').textContent = expanded ? 'Show fewer' : 'Show all';
+    get('map-expand').setAttribute('aria-expanded', String(expanded));
+    for (const conn of matches.slice(0, expanded ? matches.length : 6)) {
+      const li = el('li');
+      li.appendChild(renderService(conn));
+      list.appendChild(li);
+    }
+    if (!showStart && !matches.length) {
+      const empty = el('li', network('empty') + ' gw-card gw-card--dashed');
+      const message = el('div', 'gw-empty gw-empty--compact');
+      message.appendChild(el('p', 'gw-empty__title', 'No matching services'));
+      message.appendChild(el('p', 'gw-empty__text', 'Try a different connection name or filter.'));
+      const actions = el('div', 'gw-empty__actions');
+      actions.appendChild(button('Clear filters', () => { search.value = filter.value = ''; renderServices(); search.focus(); }));
+      message.appendChild(actions);
+      empty.appendChild(message);
+      list.appendChild(empty);
     }
     wires.schedule();
   }

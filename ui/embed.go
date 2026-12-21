@@ -196,7 +196,8 @@ func assembleAssets(name string, browser bool) (templateHTML string, css string,
 			return "", "", "", "", "", fmt.Errorf("ui: read navigation: %w", err)
 		}
 		if name == "console" {
-			templateHTML = strings.Replace(templateHTML, "{{NAVIGATION}}", strings.TrimSpace(string(nav)), 1)
+			header := strings.Replace(string(nav), `id="grai-home"`, `id="grai-home" href="#overview"`, 1)
+			templateHTML = strings.Replace(templateHTML, "{{NAVIGATION}}", strings.TrimSpace(header), 1)
 		} else {
 			// Standalone pages link to the very same tabs, with full keyboard
 			// navigation for links instead of the console's roving tab index.
@@ -205,6 +206,7 @@ func assembleAssets(name string, browser bool) (templateHTML string, css string,
 				current = "approvals"
 			}
 			header := reNavTab.ReplaceAllString(string(nav), `<a class="gw-tabs__tab" href="/console#$1">$2</a>`)
+			header = strings.Replace(header, `id="grai-home"`, `id="grai-home" href="/console#overview"`, 1)
 			header = strings.Replace(header, `id="console-tabs" role="tablist"`, `id="page-links"`, 1)
 			header = strings.ReplaceAll(header, "-toggle-button", "-toggle-nav")
 			link := `href="/console#` + current + `"`

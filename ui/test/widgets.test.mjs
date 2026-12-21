@@ -2411,6 +2411,11 @@ test('connection-form descends into x-gateway-secret:login, omits empty sshTunne
   const fetchImpl = async (url, init) => {
     const body = init.body ? JSON.parse(init.body) : null;
     posted.push({ url, method: init.method, body });
+    if (url === '/api/connections/pick-ssh-key') {
+      assert.equal(init.method, 'POST');
+      assert.deepEqual(body, {});
+      return { ok: true, status: 200, text: async () => JSON.stringify({ path: '/tmp/Example Key' }) };
+    }
     if (url.startsWith('/api/connector-types/postgres/form')) {
       return {
         ok: true,
@@ -2502,6 +2507,11 @@ test('connection-form descends into x-gateway-secret:login, omits empty sshTunne
   assert.ok(tunnelDetails.querySelector('[data-field-pointer="/sshTunnel/host"]'), 'must show sshTunnel.host inside details');
   assert.equal(h.document.querySelector('[data-field-pointer="/sshTunnel/username"]'), null, 'sshTunnel.username hidden while host is empty');
 
+  const address = tunnelDetails.querySelector('.grai-ssh-address');
+  assert.deepEqual(address.querySelectorAll('[data-field-pointer]').map(input => input.getAttribute('data-field-pointer')),
+    ['/sshTunnel/host', '/sshTunnel/port']);
+  assert.equal(String(address.querySelector('[data-field-pointer="/sshTunnel/port"]').value), '22');
+
   // 3. Direct connection test succeeds WITHOUT requiring sshTunnel.host AND omits config.sshTunnel!
   const dbInput = h.document.querySelector('[data-field-pointer="/connection/database"]');
   dbInput.value = 'orders';
@@ -2528,11 +2538,27 @@ test('connection-form descends into x-gateway-secret:login, omits empty sshTunne
   assert.equal(methodSelect.children[0].textContent, 'Private key file', 'must honor x-enumTitles');
   assert.equal(keyPathInput?.placeholder, '~/.ssh/id_ed25519', 'must set ~/.ssh/id_ed25519 placeholder for ssh-private-key');
 
+  const tunnel = h.document.querySelector('details[data-section-key="sshTunnel"]');
+  assert.deepEqual(tunnel.querySelectorAll('[data-field-pointer]').slice(0, 5).map(input => input.getAttribute('data-field-pointer')),
+    ['/sshTunnel/host', '/sshTunnel/port', '/sshTunnel/username', '/sshTunnel/credentials/method', '/sshTunnel/credentials/privateKeyPath']);
+  const advanced = () => h.document.querySelector('details[data-ssh-advanced="sshTunnel"]');
+  assert.equal(advanced().open, false);
+  assert.ok(advanced().querySelector('[data-field-pointer="/sshTunnel/credentials/passphrase"]'));
+  assert.ok(advanced().querySelector('[data-field-pointer="/sshTunnel/legacyAlgorithms"]'));
+  tunnel.querySelector('[data-pick-ssh-key]').click();
+  await settle();
+  assert.equal(keyPathInput.value, '/tmp/Example Key');
+  GraiFormHelpers.revealSshErrors(tunnel, { '/sshTunnel/hostKeys/pinned': 'Invalid key' });
+  assert.equal(advanced().open, true);
+
   // Switching method to privateKey swaps privateKeyPath -> privateKey secret textarea!
   methodSelect.value = 'privateKey';
   methodSelect.dispatchEvent(new FakeEvent('change'));
   assert.equal(h.document.querySelector('[data-field-pointer="/sshTunnel/credentials/privateKeyPath"]'), null);
   assert.ok(h.document.querySelector('[data-field-pointer="/sshTunnel/credentials/privateKey"]'), 'switching to privateKey must reveal privateKey textarea');
+
+  assert.equal(advanced().open, true, 'respect open Advanced settings across conditional renders');
+  assert.equal(h.document.querySelector('[data-pick-ssh-key]'), null);
 
   // Switching method to vaultSshCa reveals Vault store + mount!
   const methodSelect2 = h.document.querySelector('[data-field-pointer="/sshTunnel/credentials/method"]');
@@ -2729,6 +2755,12 @@ test('connection-edit renders GateRook sections, in-place secret replace, Test +
     const body = init.body ? JSON.parse(init.body) : null;
     calls.push({ method: init.method, url, body });
 
+    if (url === '/api/connections/pick-ssh-key') {
+      const attempt = calls.filter(c => c.url === url).length;
+      if (attempt === 2) throw new Error('No desktop');
+      const path = attempt === 1 ? '' : '/tmp/chosen ssh key';
+      return { ok: true, status: 200, text: async () => JSON.stringify({ path }) };
+    }
     if (url === '/api/connections/cn_orders_1/secrets' && init.method === 'POST') {
       return {
         ok: true,
@@ -2866,6 +2898,28 @@ test('connection-edit renders GateRook sections, in-place secret replace, Test +
   h.el('tab-settings').click();
   assert.equal(h.document.querySelector('[data-field-pointer="/connection/database"]')?.value, 'orders_v2');
 
+  const tunnel = h.el('ssh-tunnel-body');
+  const field = key => tunnel.querySelector('[data-field-pointer="/sshTunnel/' + key + '"]');
+  assert.equal(tunnel.querySelector('details[data-ssh-advanced]').open, false);
+  assert.equal(tunnel.querySelector('[data-pick-ssh-key]'), null);
+  const method = field('credentials/method');
+  method.value = 'privateKeyFile';
+  method.dispatchEvent(new FakeEvent('change'));
+  const manual = field('credentials/privateKeyPath');
+  manual.value = '/tmp/manual';
+  manual.dispatchEvent(new FakeEvent('input'));
+  const choose = tunnel.querySelector('[data-pick-ssh-key]');
+  choose.click();
+  await settle();
+  assert.equal(manual.value, '/tmp/manual', 'cancel keeps the existing path');
+  choose.click();
+  await settle();
+  assert.equal(manual.value, '/tmp/manual', 'manual fallback if the dialog is unavailable');
+  assert.match(tunnel.textContent, /manually/);
+  choose.click();
+  await settle();
+  assert.equal(manual.value, '/tmp/chosen ssh key');
+
   // 4. Test connection -> opens #dlg-trust on host-key confirmation -> Trust & re-test passes!
   h.el('test-edit-button').click();
   await settle();
@@ -2875,6 +2929,7 @@ test('connection-edit renders GateRook sections, in-place secret replace, Test +
   await settle();
   const testCalls = calls.filter(c => c.url === '/api/connections/cn_orders_1/test-edit');
   assert.equal(testCalls.length, 2);
+  assert.equal(testCalls[0].body.config.sshTunnel.credentials.privateKeyPath, '/tmp/chosen ssh key');
   assert.equal(testCalls[1].body.trustHostKey, true);
 
   // 5. Save changes sends PUT /api/connections/{id} with updated config + pinned host key!
@@ -2884,6 +2939,7 @@ test('connection-edit renders GateRook sections, in-place secret replace, Test +
   assert.ok(putCall);
   assert.equal(putCall.body.env, 'prod');
   assert.equal(putCall.body.config.connection.database, 'orders_v2');
+  assert.equal(putCall.body.config.sshTunnel.credentials.privateKeyPath, '/tmp/chosen ssh key');
   assert.deepEqual(putCall.body.config.sshTunnel.hostKeys.pinned, ['ssh-ed25519 AAAAC3NzaEditKey']);
 
   // 6. Clickable health pill triggers live health check!
@@ -4402,7 +4458,16 @@ test('empty connections offer the form in both views and hide irrelevant filters
   const h = await openOverview(t, { connections: [] });
   const visits = [];
   h.win.location.assign = url => visits.push(url);
-  for (const id of ['service-scope', 'map-services', 'map-add', 'map-list', 'connections-table-wrap',
+  for (const id of ['service-scope', 'service-first', 'map-add']) assert.equal(h.el(id).hidden, false, id);
+  assert.equal(h.el('service-count').textContent, '0 services on this endpoint');
+  h.el('map-search').value = 'test';
+  h.el('map-search').dispatchEvent(new FakeEvent('input'));
+  assert.equal(h.el('service-start').hidden, true);
+  h.el('map-services').querySelector('button').click();
+  assert.equal(h.el('service-start').hidden, false);
+  assert.ok(h.el('service-start').querySelector('.gw-empty__icon'));
+  assert.match(h.el('service-start').querySelector('.gw-empty__text').textContent, /MCP server/);
+  for (const id of ['map-filter', 'map-expand', 'map-services', 'map-list', 'connections-table-wrap',
     'connections-quick-actions', 'add-connection-button', 'check-health-button']) {
     assert.equal(h.el(id).hidden, true, id);
   }
@@ -4411,12 +4476,17 @@ test('empty connections offer the form in both views and hide irrelevant filters
     h.el('tab-' + tab).click();
     const empty = h.el(id);
     assert.equal(empty.hidden, false);
-    assert.equal(empty.querySelector('.gw-empty__title').textContent, 'No connections yet');
+    assert.equal(empty.querySelector('.gw-empty__title').textContent, tab === 'overview' ? 'No services on this endpoint' : 'No connections yet');
     const actions = empty.querySelectorAll('button');
     assert.equal(actions.length, 1);
     assert.equal(actions[0].textContent.trim(), 'Add connection');
     actions[0].click();
   }
+  let handled = false;
+  h.el('grai-home').dispatchEvent(new FakeEvent('click', { preventDefault() { handled = true; } }));
+  assert.ok(handled);
+  assert.equal(h.el('panel-overview').hidden, false);
+  assert.equal(h.el('panel-connections').hidden, true);
   assert.deepEqual(visits, ['/connect', '/connect']);
 });
 
@@ -4425,6 +4495,7 @@ test('a filter with no matches leaves search available and keeps the full connec
   const h = await openOverview(t, { connections });
   h.el('map-filter').value = 'enabled';
   h.el('map-filter').dispatchEvent(new FakeEvent('change'));
+  assert.equal(h.el('service-first').hidden, true);
   assert.equal(h.el('service-start').hidden, true);
   assert.equal(h.el('connections-empty').hidden, true);
   assert.equal(h.el('service-scope').hidden, false);

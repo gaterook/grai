@@ -1579,6 +1579,13 @@ export function mountConsole(win, options = {}) {
     btn?.addEventListener('click', fn);
     return [btn, fn];
   });
+  const onHome = event => {
+    if (transport.mode === 'loopback' && (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)) return;
+    event.preventDefault();
+    selectTab('overview');
+    win.scrollTo?.(0, 0);
+  };
+  byId('grai-home').addEventListener('click', onHome);
 
   const onThemeToggle = () => {
     const { resolved } = transport.theme.get();
@@ -1676,6 +1683,7 @@ export function mountConsole(win, options = {}) {
     byId('contrast-choice').removeEventListener('change', onAppearance);
     transport.destroy();
     for (const [btn, fn] of tabHandlers) btn?.removeEventListener('click', fn);
+    byId('grai-home').removeEventListener('click', onHome);
     byId('integrity-check').removeEventListener('click', openReview);
     byId('integrity-review').removeEventListener('click', openReview);
     byId('integrity-cancel').removeEventListener('click', closeReview);

@@ -401,6 +401,123 @@ export function getDiscoveryOwnedPointers(schema) {
   return owned;
 }
 
+// Optional SSH sections are conditional schemas. Keep the host and its port
+// together even before the host activates the remaining sign-in fields.
+const FH_SSH_START = ['host', 'port', 'username', 'credentials/method'];
+const FH_SSH_LOGIN = ['credentials/privateKeyPath', 'credentials/privateKey', 'credentials/password', 'credentials/vault/store'];
+
+function fhSshPosition(field) {
+  const key = field.path.slice(1).join('/');
+  const index = FH_SSH_START.indexOf(key);
+  if (index >= 0) return index;
+  if (FH_SSH_LOGIN.includes(key) || (field.required && key.startsWith('credentials/'))) return 4;
+  return 5;
+}
+
+// Shared by the wizard and connection editor. Collapsing Advanced only affects
+// presentation. The original controls still own values, errors and validation.
+export function renderSshFields(container, fields, render, errors) {
+  const doc = container.ownerDocument;
+  const parts = [];
+  const groups = new Map();
+  for (const field of fields) {
+    const key = field.optionalSectionRoot;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(field);
+  }
+  for (const [key, group] of groups) {
+    const address = doc.createElement('div');
+    address.className = 'grai-ssh-address';
+    const advanced = doc.createElement('details');
+    advanced.className = 'grai-ssh-advanced';
+    advanced.setAttribute('data-ssh-advanced', key);
+    const summary = doc.createElement('summary');
+    summary.textContent = 'Advanced settings';
+    advanced.appendChild(summary);
+    const content = doc.createElement('div');
+    content.className = 'gw-stack';
+    advanced.appendChild(content);
+    const previous = doc.querySelector('details[data-ssh-advanced="' + key + '"]');
+    advanced.open = Boolean(previous?.open);
+    parts.push(address);
+    for (const field of group) {
+      const position = fhSshPosition(field);
+      if (position < 2) {
+        address.appendChild(render({ ...field, description: '' }));
+      } else if (position < 5) {
+        parts.push(render(field));
+      } else {
+        if (errors[field.pointer]) advanced.open = true;
+        content.appendChild(render(field));
+      }
+    }
+    if (content.childElementCount) parts.push(advanced);
+  }
+  container.replaceChildren(...parts);
+}
+
+export function revealSshErrors(scope, errors) {
+  for (const panel of scope.querySelectorAll('details[data-ssh-advanced]')) {
+    for (const node of panel.querySelectorAll('[data-field-error-for]')) {
+      if (errors[node.getAttribute('data-field-error-for')]) {
+        panel.open = true;
+        break;
+      }
+    }
+  }
+}
+
+// A browser file input cannot provide an absolute path. Ask the signed-in
+// local daemon to show its native dialog. Never read the private key in JS.
+export function appendPathInput(wrap, input, field, transport) {
+  if (field.filePicker !== 'ssh-private-key' || field.readOnly || transport.mode !== 'loopback') {
+    wrap.appendChild(input);
+    return;
+  }
+  const doc = wrap.ownerDocument;
+  const row = doc.createElement('div');
+  row.className = 'grai-ssh-key';
+  input.spellcheck = false;
+  input.autocomplete = 'off';
+  row.appendChild(input);
+  const choose = doc.createElement('button');
+  choose.type = 'button';
+  choose.className = 'gw-btn';
+  choose.textContent = 'Choose file';
+  choose.setAttribute('data-pick-ssh-key', field.pointer);
+  row.appendChild(choose);
+  wrap.appendChild(row);
+  const message = doc.createElement('p');
+  message.className = 'gw-field__error';
+  message.setAttribute('role', 'alert');
+  message.hidden = true;
+  wrap.appendChild(message);
+  input.addEventListener('input', () => { message.hidden = true; });
+  choose.addEventListener('click', async () => {
+    if (choose.disabled) return;
+    const before = input.value;
+    choose.disabled = true;
+    choose.setAttribute('aria-busy', 'true');
+    message.hidden = true;
+    try {
+      const result = await transport.requestHttp('POST', '/api/connections/pick-ssh-key', {}, {}, 130000);
+      // Ignore late results after a method change, navigation or manual edit.
+      if (!result?.path || typeof result.path !== 'string' || input.value !== before ||
+          doc.querySelector('[data-field-pointer="' + field.pointer + '"]') !== input) return;
+      input.value = result.path;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.focus();
+    } catch (error) {
+      message.textContent = error.status === 409 ? 'A file picker is already open. Finish choosing a file there.'
+        : 'Could not open the file picker. Enter the path to the key file manually.';
+      message.hidden = false;
+    } finally {
+      choose.disabled = false;
+      choose.removeAttribute('aria-busy');
+    }
+  });
+}
+
 export function compileFormSchemaFields(schema, env = 'dev', secretFields = [], currentValues = null) {
   const normEnv = String(env || 'dev').toLowerCase();
   const secretSet = new Set(Array.isArray(secretFields) ? secretFields.map(f => (fhIsRecord(f) ? f.pointer : f)) : []);
@@ -413,7 +530,12 @@ export function compileFormSchemaFields(schema, env = 'dev', secretFields = [], 
     if (!fhIsRecord(node) || !fhIsRecord(node.properties)) return;
 
     const reqSet = new Set(Array.isArray(node.required) ? node.required : []);
-    for (const [key, rawProp] of Object.entries(node.properties)) {
+    let properties = node.properties;
+    if (optionalSectionRoot && path.length === 1 && !properties.port && Array.isArray(rawNode.allOf)) {
+      const port = rawNode.allOf.find(branch => branch?.if?.properties?.host && branch.then?.properties?.port)?.then.properties.port;
+      if (fhIsRecord(port)) properties = { ...properties, port };
+    }
+    for (const [key, rawProp] of Object.entries(properties)) {
       if (!fhIsRecord(rawProp)) continue;
       const nextPath = [...path, key];
       const pointer = pointerOfPath(nextPath);
@@ -442,6 +564,7 @@ export function compileFormSchemaFields(schema, env = 'dev', secretFields = [], 
             description: typeof prop.description === 'string' ? prop.description : '',
             collapsed: isCollapsed,
           });
+        const start = fields.length;
         walk(
           rawProp,
           nextPath,
@@ -451,6 +574,11 @@ export function compileFormSchemaFields(schema, env = 'dev', secretFields = [], 
           nextVisited,
           nextOptionalRoot,
         );
+        if (isTopOptionalHost) {
+          // Validation follows the visual order even if the schema was alphabetized.
+          const section = fields.splice(start);
+          fields.push(...section.sort((a, b) => fhSshPosition(a) - fhSshPosition(b)));
+        }
         continue;
       }
 
@@ -3625,6 +3753,9 @@ export const GraiFormHelpers = Object.freeze({
   flattenConfigToMap,
   isSchemaSecretField,
   getDiscoveryOwnedPointers,
+  renderSshFields,
+  revealSshErrors,
+  appendPathInput,
   compileFormSchemaFields,
   parseConnectionString,
   connectionUrlPlaceholder,

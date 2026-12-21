@@ -8,6 +8,9 @@ import {
 } from './transport.js';
 import {
   applyEnvDefaultsToMap,
+  appendPathInput,
+  renderSshFields,
+  revealSshErrors,
   compileFormSchemaFields,
   createDatabasePicker,
   createFileBrowser,
@@ -617,8 +620,11 @@ export function mountConnectionEdit(win, options = {}) {
   const collectOverriddenSecrets = () => {
     const secrets = {};
     const secretSources = {};
-    for (const [ptr, st] of secretUiState.entries()) {
-      if (st.state === 'stored') continue; // Untouched stored secrets MUST stay intact!
+    for (const field of compiledFields) {
+      if (!field.secret) continue;
+      const ptr = field.pointer;
+      const st = secretUiState.get(ptr);
+      if (!st || st.state === 'stored') continue; // Untouched stored secrets MUST stay intact!
       const src = st.source || 'direct';
       if (src === 'direct') {
         if (typeof st.value === 'string' && st.value.length > 0) {
@@ -718,6 +724,7 @@ export function mountConnectionEdit(win, options = {}) {
     }
     syncDisclosures();
     syncEditInlineErrorsDom();
+    revealSshErrors(byId('ssh-tunnel-body'), validationErrors);
 
     const firstMsg = nameErr || valRes?.firstError || 'Fix the highlighted fields before saving.';
     const extraCount = Object.keys(validationErrors).length + (nameErr ? 1 : 0) - 1;
@@ -1537,7 +1544,7 @@ export function mountConnectionEdit(win, options = {}) {
         suggestionCtrl?.applySchemeCompletionOnBlur(field.pointer);
       });
       controlEl = input;
-      wrap.appendChild(input);
+      appendPathInput(wrap, input, field, transport);
     }
 
     const errEl = doc.createElement('p');
@@ -1647,7 +1654,8 @@ export function mountConnectionEdit(win, options = {}) {
     appendPackedFields(byId('credentials-fields'), credList);
     byId('section-credentials').hidden = credList.length === 0;
 
-    appendPackedFields(byId('ssh-tunnel-body'), sshList);
+    renderSshFields(byId('ssh-tunnel-body'), sshList,
+      f => f.secret ? renderSecretControl(f) : renderStandardControl(f), validationErrors);
     byId('section-ssh-tunnel').hidden = sshList.length === 0;
 
     appendPackedFields(byId('advanced-body'), advList);

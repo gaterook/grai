@@ -9,6 +9,9 @@ import {
 } from './transport.js';
 import {
   applyEnvDefaultsToMap,
+  appendPathInput,
+  renderSshFields,
+  revealSshErrors,
   compileFormSchemaFields,
   createDatabasePicker,
   createFileBrowser,
@@ -830,7 +833,10 @@ export function mountConnectionForm(win, options = {}) {
 
   const buildLiveHelperSecrets = () => {
     const out = {};
-    for (const [ptr, entry] of secretState.entries()) {
+    for (const field of compiledFields) {
+      if (!field.secret) continue;
+      const ptr = field.pointer;
+      const entry = secretState.get(ptr);
       if (!entry) continue;
       if (entry.source === 'direct') {
         if (typeof entry.value === 'string' && entry.value.length > 0) out[ptr] = entry.value;
@@ -978,6 +984,7 @@ export function mountConnectionForm(win, options = {}) {
     }
 
     syncInlineErrorsDom();
+    revealSshErrors(byId('dynamic-fields'), validationErrors);
 
     const firstMsg = nameErr || valRes?.firstError || 'Fix the highlighted fields before continuing.';
     const extraCount = Object.keys(validationErrors).length + (nameErr ? 1 : 0) - 1;
@@ -1708,9 +1715,13 @@ export function mountConnectionForm(win, options = {}) {
         suggestionCtrl?.applySchemeCompletionOnBlur(field.pointer);
       });
       controlEl = input;
-      wrap.appendChild(input);
+      appendPathInput(wrap, input, field, transport);
     }
 
+    if (controlEl && field.optionalSectionRoot) {
+      controlEl.id = 'add-' + field.path.join('-');
+      label.setAttribute('for', controlEl.id);
+    }
     const errEl = doc.createElement('p');
     errEl.className = 'gw-field__error';
     errEl.setAttribute('data-field-error-for', field.pointer);
@@ -1812,15 +1823,20 @@ export function mountConnectionForm(win, options = {}) {
 
         const body = doc.createElement('div');
         body.className = 'gw-stack';
-        if (sec.description) {
+        const tunnel = OPTIONAL_HOST_SECTIONS.has(sec.key);
+        if (tunnel ? !isActiveHostSection : sec.description) {
           const desc = doc.createElement('p');
           desc.className = 'grai-muted';
-          desc.textContent = sec.description;
+          desc.textContent = tunnel ? 'Leave the SSH host empty to connect directly.' : sec.description;
           body.appendChild(desc);
         }
-        for (const f of sec.fields) {
-          body.appendChild(f.secret ? renderSecretField(f) : renderStandardField(f));
-        }
+        const render = f => f.secret ? renderSecretField(f) : renderStandardField(f);
+        if (tunnel) {
+          const controls = doc.createElement('div');
+          controls.className = 'gw-stack';
+          renderSshFields(controls, sec.fields, render, validationErrors);
+          body.appendChild(controls);
+        } else for (const f of sec.fields) body.appendChild(render(f));
         details.appendChild(body);
         mainNodes.push(details);
       } else {
@@ -2320,7 +2336,7 @@ export function mountConnectionForm(win, options = {}) {
 
       if (action === 'test') {
         const res = transport.mode === 'loopback'
-          ? await transport.requestHttp('POST', '/api/connections/test', payload)
+          ? await transport.requestHttp('POST', '/api/connections/test', payload, {}, 25000)
           : await transport.callTool('connection_form_test', payload);
         if (res?.isError === true) throw new Error('Connection test failed.');
         const outcome = isRecord(res?.structuredContent) ? res.structuredContent : res;
@@ -2367,6 +2383,8 @@ export function mountConnectionForm(win, options = {}) {
         }
       }
     } catch (failure) {
+      // A test may consume its single-use ticket before the response times out.
+      transport.setTicket('');
       const message = failure?.message || 'Could not complete connection request.';
       if (action === 'test' && step === 3) renderTestResult({ ok: false, message });
       else showError(message);
