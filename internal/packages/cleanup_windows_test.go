@@ -88,3 +88,29 @@ func TestCleanupLockedWorker(t *testing.T) {
 		})
 	}
 }
+
+func TestPublishJavaAfterVersionProbe(t *testing.T) {
+	dir := t.TempDir()
+	stage, dst := filepath.Join(dir, ".jre-123"), filepath.Join(dir, "jre-x64")
+	if err := os.Mkdir(stage, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Hold a Windows handle without FILE_SHARE_DELETE, as the JVM can do.
+	f, err := os.Open(stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := os.Rename(stage, dst); err == nil {
+		t.Fatal("expected a locked JRE")
+	}
+	synctest.Test(t, func(t *testing.T) {
+		time.AfterFunc(500*time.Millisecond, func() { f.Close() })
+		if err := publishJava(t.Context(), stage, dst); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if info, err := os.Stat(dst); err != nil || !info.IsDir() {
+		t.Fatalf("missing private JRE: %v", err)
+	}
+}

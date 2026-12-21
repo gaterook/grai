@@ -169,7 +169,7 @@ func installJava(ctx context.Context, home string, a Asset) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := os.Rename(stage, dst); err != nil {
+	if err := publishJava(ctx, stage, dst); err != nil {
 		if hadPrevious {
 			err = errors.Join(err, os.Rename(backup, dst))
 		}
