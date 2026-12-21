@@ -416,6 +416,7 @@ type ApprovalCardChangeItem struct {
 
 // ApprovalCardView strictly conforms to ui/screens/approval-card.js readApprovalCard().
 type ApprovalCardView struct {
+	Tampered          bool                     `json:"tampered,omitempty"`
 	Kind              string                   `json:"kind"`        // "grai.approval-card"
 	Version           int                      `json:"version"`     // 1
 	RequestKind       string                   `json:"requestKind"` // "tool_approval" | "change_request"

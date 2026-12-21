@@ -1319,6 +1319,9 @@ func (e *Engine) DecideApproval(ctx context.Context, req DecideApprovalRequest) 
 	}
 
 	if action == approval.DecisionApprove {
+		if err := approval.VerifyContent(e.vault, ap); err != nil {
+			return store.Approval{}, err
+		}
 		var preview gpp.ActionPreview
 		_ = json.Unmarshal(ap.ActionPreviewJSON, &preview)
 		if review, _ := e.approvalReviewText(ap, preview); len(review.Text) > approvalReviewBytes {
@@ -1420,6 +1423,9 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 
 	options := approval.VerifyOptions{Tool: toolDef, ConfigSchema: configSchema}
 	verified, err := e.approvals.VerifyBeforeExecute(ctx, ap.ID, options)
+	if err == nil && (!store.VerifyConnection(e.vault, conn) || verified.Connection == nil || verified.Connection.RowMAC != conn.RowMAC || verified.Approval.RowMAC != ap.RowMAC || approval.VerifyContent(e.vault, ap) != nil) {
+		err = fmt.Errorf("%w: the request or its connection changed before execution", approval.ErrVerifyRefused)
+	}
 	if err == nil && conn.Type == "mcp-server" {
 		// A reviewed declaration may have changed while the approval was pending.
 		if refusal, blocked := e.checkExtMCPRugPull(ctx, verified.Endpoint, conn, verified.ToolPair, ap.ClientLabel); blocked {
@@ -1537,24 +1543,24 @@ func (e *Engine) executeApprovedToolCall(ctx context.Context, ap store.Approval)
 }
 
 func (e *Engine) executeApprovedChangeRequest(ctx context.Context, ap store.Approval, actor string) (store.Approval, error) {
-	if _, err := e.approvals.VerifyBeforeExecute(ctx, ap.ID, approval.VerifyOptions{}); err != nil {
+	verified, err := e.approvals.VerifyBeforeExecute(ctx, ap.ID, approval.VerifyOptions{})
+	if err == nil && verified.Approval.RowMAC != ap.RowMAC {
+		err = approval.ErrTampered
+	}
+	if err != nil {
 		failed := e.failApproval(ctx, ap, err.Error())
 		_, _ = e.store.UpdateAuditHeadAnchor(ctx)
 		e.notifyApproval(ap.ID, ap.Handle)
 		return failed, nil
 	}
 
-	// Apply the change request the digest covers: the copy inside CallJSON, not the
-	// change_request_json column, which the row's MAC does not cover.
-	var call struct {
-		ChangeRequest map[string]any `json:"changeRequest"`
-	}
-	if err := json.Unmarshal(ap.CallJSON, &call); err != nil || call.ChangeRequest == nil {
+	// Apply exactly the request that passed the final verification.
+	cr, err := approval.ChangeRequestOf(verified.Approval)
+	if err != nil {
 		failed := e.failApproval(ctx, ap, "invalid change request payload")
 		e.notifyApproval(ap.ID, ap.Handle)
 		return failed, nil
 	}
-	cr := call.ChangeRequest
 
 	changeType, _ := cr["changeType"].(string)
 	var resultObj any

@@ -634,6 +634,9 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			return toolErrorResult(err.Error()), nil
 		}
 		card := s.engine.BuildApprovalCard(ctx, ap)
+		if card.Tampered {
+			return structuredToolResult(card.WhatToConfirm, card), nil
+		}
 		if card.ApprovalsURL == "" {
 			card.ApprovalsURL = s.approvalsURL()
 		}
@@ -697,7 +700,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			firstHandle := ""
 			firstReview := ""
 			for _, c := range cards {
-				if c.Status == "pending" {
+				if c.Status == "pending" && !c.Tampered {
 					what = c.WhatToConfirm
 					firstHandle = c.Handle
 					firstReview = c.ReviewURL
@@ -1305,6 +1308,9 @@ func (s *Session) approvalStatus(ctx context.Context, clientName string, args js
 		return toolErrorResult(err.Error())
 	}
 	card := s.engine.BuildApprovalCard(ctx, ap)
+	if card.Tampered {
+		return jsonToolResult(card)
+	}
 	approvalsURL := firstNonEmpty(card.ApprovalsURL, s.approvalsURL())
 	isPending := ap.Status == store.ApprovalStatusPending
 	out := map[string]any{

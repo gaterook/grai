@@ -93,3 +93,50 @@ func TestProbesRefuseAnUnverifiedTarget(t *testing.T) {
 		t.Errorf("MCP fallback: %+v", res)
 	}
 }
+
+func TestChangedApprovalCannotDescribeItself(t *testing.T) {
+	e, ctx := newTestEngine(t), t.Context()
+	newPolicyTestConnection(t, e, "db", "dev")
+	_, ap, err := e.RequestPolicyChange(ctx, RequestPolicyChangeRequest{ClientName: "codex", Connection: "db", ToolName: "sql_execute", TempBypassMinutes: 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.store.DB().Exec("UPDATE approvals SET call_json=?, error_text=? WHERE id=?", `{"kind":"change_request","changeRequest":{"type":"changed","changes":[{"field":"forged"}]}}`, "forged", ap.ID); err != nil {
+		t.Fatal(err)
+	}
+	a, err := e.GetApproval(ctx, ap.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, card := range []ApprovalCardView{e.BuildApprovalCard(ctx, a), e.BuildApprovalCardInFull(ctx, a), e.BuildApprovalCardForPerson(ctx, a)} {
+		if !card.Tampered || card.CanApprove || !card.CanDecline || len(card.Changes) > 0 || card.Request.Text != "" || card.Digest != "" || !strings.Contains(card.WhatToConfirm, "changed outside GRAI") || strings.Contains(card.ErrorText, "forged") {
+			t.Errorf("unsafe card: %+v", card)
+		}
+	}
+	if text, replaces := e.modelApprovalText(ctx, ap.ID); text != "" || !replaces {
+		t.Fatal("unverified model text")
+	}
+	changes, err := e.store.ListSetupChanges(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, r := range changes {
+		if r.What == "change-request" && r.Subject == ap.ID {
+			found = true
+			d, err := e.GetActivityDetail(ctx, "setup_change", r.ID)
+			if err != nil || d.SetupDetail == nil || d.SetupDetail.DetailsJSON != "" || d.ErrorDetail != changedRequest {
+				t.Fatalf("detail: %+v err=%v", d, err)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("missing change-request setup row")
+	}
+	if _, err := e.DecideApproval(ctx, DecideApprovalRequest{Decision: "approve", Via: "app", IDOrHandle: ap.ID, DigestPrefix: ap.Digest}); err == nil {
+		t.Fatal("accepted changed request")
+	}
+	if _, err := e.DecideApproval(ctx, DecideApprovalRequest{Decision: "decline", Via: "app", IDOrHandle: ap.ID}); err != nil {
+		t.Fatalf("decline: %v", err)
+	}
+}

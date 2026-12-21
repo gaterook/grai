@@ -449,7 +449,7 @@ func (e *Engine) GetActivityDetailForClient(ctx context.Context, clientName, kin
 func (e *Engine) modelApprovalText(ctx context.Context, id string) (string, bool) {
 	ap, err := e.store.GetApproval(ctx, id)
 	var preview gpp.ActionPreview
-	if err != nil || json.Unmarshal(ap.ActionPreviewJSON, &preview) != nil {
+	if err != nil || approval.VerifyContent(e.vault, ap) != nil || json.Unmarshal(ap.ActionPreviewJSON, &preview) != nil {
 		return "", true
 	}
 	if preview.ModelText == "" {
@@ -724,6 +724,10 @@ func (e *Engine) getToolCallActivityDetail(ctx context.Context, id int64, forMod
 		}
 	}
 
+	if linkedAp != nil && approval.VerifyContent(e.vault, *linkedAp) != nil {
+		linkedAp = nil
+		det.ErrorDetail = changedRequest
+	}
 	maskSafe := func(s string) string {
 		s = strings.TrimSpace(s)
 		if s == "" {
@@ -902,7 +906,10 @@ func (e *Engine) getSetupChangeActivityDetail(ctx context.Context, id int64) (Ac
 		apID = row.Subject
 		if ap, aerr := e.store.GetApproval(ctx, row.Subject); aerr == nil {
 			apStatus = strings.ToLower(string(ap.Status))
-			if cr, crErr := approval.ChangeRequestOf(ap); crErr == nil {
+			if approval.VerifyContent(e.vault, ap) != nil {
+				detailsJSON = ""
+				errDetail = changedRequest
+			} else if cr, crErr := approval.ChangeRequestOf(ap); crErr == nil {
 				if t, ok := cr["type"].(string); ok && connType == "" {
 					connType = t
 				}

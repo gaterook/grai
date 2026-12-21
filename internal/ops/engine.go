@@ -1112,7 +1112,24 @@ func maskedParts(o mask.Outcome) int {
 	return n
 }
 
+const changedRequest = "This request was changed outside GRAI. GRAI won't run it."
+
 func (e *Engine) buildApprovalCard(ctx context.Context, a store.Approval, reader cardReader) ApprovalCardView {
+	if err := approval.VerifyContent(e.vault, a); err != nil {
+		// Even the preview, client label, change list and digest may be forged.
+		// Leave just enough to let the person clear a pending request.
+		pending := a.Status == store.ApprovalStatusPending
+		message := changedRequest
+		if pending {
+			message += " Decline it."
+		}
+		return ApprovalCardView{
+			Kind: "grai.approval-card", Version: 1, Tampered: true, Handle: a.ID,
+			Status: strings.ToLower(string(a.Status)), CanDecline: pending,
+			Summary: message, WhatToConfirm: message, UserInstructions: message, ErrorText: message,
+			Changes: []ApprovalCardChangeItem{}, ApprovalsURL: e.ApprovalsURL(),
+		}
+	}
 	var preview gpp.ActionPreview
 	_ = json.Unmarshal(a.ActionPreviewJSON, &preview)
 
