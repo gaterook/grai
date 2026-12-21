@@ -129,19 +129,20 @@ func (s settings) dial(ctx context.Context, w worker.Session) (net.Conn, error) 
 // The Go driver only exposes its own TCP dialer. Give it an authenticated
 // per-call loopback socket, forwarding only after mutual TLS. Each outbound
 // connection still goes through the worker's grant, SSH and upstream TLS.
-func relay(ctx context.Context, s settings, w worker.Session) (string, *tls.Config, func(), error) {
+// What the server sends passes the call's guard on its way to the driver.
+func relay(ctx context.Context, s settings, w worker.Session) (string, *tls.Config, *guard, func(), error) {
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, nil, err
 	}
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, key)
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, nil, err
 	}
 	cert, err := x509.ParseCertificate(der)
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, nil, err
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(cert)
@@ -151,18 +152,23 @@ func relay(ctx context.Context, s settings, w worker.Session) (string, *tls.Conf
 	server.ClientCAs = roots
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, nil, err
 	}
+	g := newGuard()
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
 	wg.Go(func() {
+		defer recoverRelay(g, listener)
 		for {
 			client, err := listener.Accept()
 			if err != nil {
 				return
 			}
 			wg.Go(func() {
+				// A panic here would end the whole worker. Close the
+				// connection instead, so that the driver fails this call.
+				defer recoverRelay(g, client)
 				defer client.Close()
 				stop := context.AfterFunc(ctx, func() { client.Close() })
 				defer stop()
@@ -170,22 +176,77 @@ func relay(ctx context.Context, s settings, w worker.Session) (string, *tls.Conf
 				handshake, done := context.WithTimeout(ctx, 3*time.Second)
 				err := local.HandshakeContext(handshake)
 				done()
-				if err != nil {
+				// After a refusal the call reads nothing more from the server.
+				if err != nil || g.refusal() != nil {
 					return
 				}
 				upstream, err := s.dial(ctx, w)
 				if err != nil {
 					return
 				}
-				defer upstream.Close()
-				closeUpstream := context.AfterFunc(ctx, func() { upstream.Close() })
+				defer closeConn(g, upstream)
+				closeUpstream := context.AfterFunc(ctx, func() { closeConn(g, upstream) })
 				defer closeUpstream()
-				wg.Go(func() { io.Copy(upstream, local); upstream.Close() })
-				io.Copy(local, upstream)
+				drained := make(chan struct{})
+				wg.Go(func() {
+					defer close(drained)
+					defer recoverRelay(g, client)
+					defer closeConn(g, upstream)
+					io.Copy(toServer{g, upstream}, local)
+				})
+				if g.pass(local, upstream) != nil && g.refusal() != nil {
+					// Stop reading the server, end the stream to the driver
+					// after the messages that passed, and give the driver a
+					// moment to read them before the connection closes.
+					closeConn(g, upstream)
+					local.SetWriteDeadline(time.Now().Add(time.Second))
+					local.CloseWrite()
+					wait := time.NewTimer(2 * time.Second)
+					defer wait.Stop()
+					select {
+					case <-drained:
+					case <-wait.C:
+					case <-ctx.Done():
+					}
+				}
 			})
 		}
 	})
-	return "bolt+s://" + listener.Addr().String(), local, func() { cancel(); stop(); listener.Close(); wg.Wait() }, nil
+	return "bolt+s://" + listener.Addr().String(), local, g, func() { cancel(); stop(); listener.Close(); wg.Wait() }, nil
+}
+
+// recoverRelay turns a panic in a relay goroutine into the call's refusal and
+// closes c, so that the driver fails at once rather than the worker crashing.
+func recoverRelay(g *guard, c io.Closer) {
+	if r := recover(); r != nil {
+		g.refuse(errRelay)
+		c.Close()
+	}
+}
+
+// closeConn closes the server's connection, which comes from code outside
+// this package, without letting a panic in it end the worker.
+func closeConn(g *guard, c io.Closer) {
+	defer recoverRelay(g, io.NopCloser(nil))
+	c.Close()
+}
+
+// toServer forwards what the driver sends to the server until the guard
+// refuses an answer, and drops it afterwards, so that the driver can still
+// read the answers that passed.
+type toServer struct {
+	g *guard
+	w io.Writer
+}
+
+func (t toServer) Write(p []byte) (int, error) {
+	if t.g.refusal() == nil {
+		n, err := t.w.Write(p)
+		if err == nil || t.g.refusal() == nil {
+			return n, err
+		}
+	}
+	return len(p), nil
 }
 
 var errConnection = worker.PublicError("Could not connect to Neo4j. Check the URI, TLS and credentials.")
@@ -199,6 +260,16 @@ type client struct {
 	stop   func()
 	limits gpp.Limits
 	callID string
+	guard  *guard
+}
+
+// failed returns the guard's refusal when it refused part of the call: the
+// driver then reports only a broken connection. Otherwise it returns fallback.
+func (c *client) failed(fallback error) error {
+	if err := c.guard.refusal(); err != nil {
+		return err
+	}
+	return fallback
 }
 
 func open(ctx context.Context, w worker.Session, s settings, limits gpp.Limits, callID string) (*client, error) {
@@ -217,7 +288,7 @@ func open(ctx context.Context, w worker.Session, s settings, limits gpp.Limits, 
 		}
 		auth = bolt.BearerAuth(secret)
 	}
-	uri, tlsConfig, stop, err := relay(ctx, s, w)
+	uri, tlsConfig, g, stop, err := relay(ctx, s, w)
 	if err != nil {
 		return nil, errConnection
 	}
@@ -233,7 +304,7 @@ func open(ctx context.Context, w worker.Session, s settings, limits gpp.Limits, 
 		stop()
 		return nil, errConnection
 	}
-	return &client{settings: s, ctx: ctx, driver: driver, stop: stop, limits: limits, callID: callID}, nil
+	return &client{settings: s, ctx: ctx, driver: driver, stop: stop, limits: limits, callID: callID, guard: g}, nil
 }
 func (c *client) close() { defer c.stop(); c.driver.Close(c.ctx) }
 
@@ -262,21 +333,26 @@ func (c *client) transaction(db, purpose string, write bool, fetch int, fn txFun
 	}
 	tx, err := session.BeginTransaction(c.ctx, bolt.WithTxTimeout(timeout), bolt.WithTxMetadata(metadata))
 	if err != nil {
-		return errConnection
+		return c.failed(errConnection)
 	}
 	defer tx.Close(c.ctx)
 	if err := fn(tx); err != nil {
+		// Once the change was sent, a refused answer leaves its outcome
+		// unknown to the worker.
+		if write && c.guard.refusal() != nil {
+			return errCommit
+		}
 		return err
 	}
 	if write && tx.Commit(c.ctx) != nil {
-		return worker.PublicError("Neo4j did not confirm the commit. Verify the graph before retrying.")
+		return errCommit
 	}
 	return nil
 }
 func (c *client) run(tx bolt.ExplicitTransaction, statement string, p object, limit int) ([]object, bolt.ResultSummary, error) {
 	result, err := tx.Run(c.ctx, statement, p)
 	if err != nil {
-		return nil, nil, errQuery
+		return nil, nil, c.failed(errQuery)
 	}
 	var rows []object
 	for len(rows) < limit && result.Next(c.ctx) {
@@ -284,7 +360,7 @@ func (c *client) run(tx bolt.ExplicitTransaction, statement string, p object, li
 	}
 	summary, err := result.Consume(c.ctx)
 	if err != nil {
-		return nil, nil, errQuery
+		return nil, nil, c.failed(errQuery)
 	}
 	if summary.Counters().ContainsUpdates() || summary.Counters().ContainsSystemUpdates() {
 		return nil, nil, errRead

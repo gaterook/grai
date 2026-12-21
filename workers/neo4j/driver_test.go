@@ -73,7 +73,7 @@ func TestValues(t *testing.T) {
 func TestRelayRejectsOtherClients(t *testing.T) {
 	var dials atomic.Int32
 	s, _ := parseSettings(demo())
-	uri, _, stop, err := relay(t.Context(), s, worker.Session{Dial: func(context.Context, string) (net.Conn, error) { dials.Add(1); return nil, io.EOF }})
+	uri, _, _, stop, err := relay(t.Context(), s, worker.Session{Dial: func(context.Context, string) (net.Conn, error) { dials.Add(1); return nil, io.EOF }})
 	if err != nil {
 		t.Fatal(err)
 	}

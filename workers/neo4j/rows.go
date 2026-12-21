@@ -200,11 +200,11 @@ func warnings(summary bolt.ResultSummary) []string {
 func (c *client) rows(tx bolt.ExplicitTransaction, a action, limit int) (gpp.ToolResult, error) {
 	result, err := tx.Run(c.ctx, a.cypher, a.params)
 	if err != nil {
-		return gpp.ToolResult{}, errQuery
+		return gpp.ToolResult{}, c.failed(errQuery)
 	}
 	keys, err := result.Keys()
 	if err != nil {
-		return gpp.ToolResult{}, errQuery
+		return gpp.ToolResult{}, c.failed(errQuery)
 	}
 	table := &gpp.Table{Rows: []any{}, Columns: make([]gpp.Column, len(keys))}
 	for i, k := range keys {
@@ -227,7 +227,7 @@ func (c *client) rows(tx bolt.ExplicitTransaction, a action, limit int) (gpp.Too
 		row := make([]any, len(keys))
 		for i, v := range result.Record().Values {
 			if i >= len(row) {
-				return gpp.ToolResult{}, errQuery
+				return gpp.ToolResult{}, c.failed(errQuery)
 			}
 			converted, kind := b.value(v, 0)
 			row[i] = converted
@@ -241,11 +241,22 @@ func (c *client) rows(tx bolt.ExplicitTransaction, a action, limit int) (gpp.Too
 		}
 		table.Rows = append(table.Rows, row)
 	}
+	facts := object{"database": a.Database}
 	summary, err := result.Consume(c.ctx)
 	if err != nil {
-		return gpp.ToolResult{}, errQuery
+		// A read that the call's read or heap budget ended keeps the rows it
+		// converted, as SQL reads do. Its READ transaction never commits.
+		if a.tool == execute || len(table.Rows) == 0 || !overBudget(c.guard.refusal()) {
+			return gpp.ToolResult{}, c.failed(errQuery)
+		}
+		if cut == "" {
+			cut = "size_limit"
+		}
+		if b.cut {
+			facts["valuesCut"] = true
+		}
+		return gpp.ToolResult{Table: table, StructuredContent: raw(facts), Truncated: true, TruncatedReason: cut}, nil
 	}
-	facts := object{"database": a.Database}
 	if kind := summary.QueryType().String(); kind != "" {
 		facts["queryType"] = kind
 	}
