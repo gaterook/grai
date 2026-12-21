@@ -7,10 +7,12 @@ package daemon
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -32,6 +34,7 @@ import (
 
 // Meta is persisted atomically at <home>/run/daemon.json while the daemon is listening.
 type Meta struct {
+	Instance        string    `json:"instance,omitempty"`
 	PID             int       `json:"pid"`
 	Version         string    `json:"version"`
 	ProtocolVersion int       `json:"protocolVersion"`
@@ -58,6 +61,12 @@ type RunConfig struct {
 	DisableSandbox               bool
 	DisableBackgroundUpdateCheck bool
 	OnReady                      func(Meta)
+	OnHomeBusy                   func(platform.LockHolder)
+
+	testReady                 func(*Daemon)
+	testHookBeforeEngineClose func()
+	testWatchdogExit          func(int)
+	testWatchdogLimit         time.Duration
 }
 
 type handshakeMsg struct {
@@ -92,9 +101,13 @@ type Daemon struct {
 	ln      net.Listener
 	meta    Meta
 
-	stopOnce    sync.Once
-	stopCh      chan struct{}
-	activeCalls sync.WaitGroup
+	mu           sync.Mutex
+	socket       os.FileInfo
+	stopping     bool
+	conns        map[net.Conn]struct{}
+	connWG       sync.WaitGroup
+	backgroundWG sync.WaitGroup
+	stopCh       chan struct{}
 
 	sessMu   sync.Mutex
 	sessions map[*mcp.Session]mcpBridge
@@ -133,6 +146,19 @@ func Run(ctx context.Context, cfg RunConfig) error {
 	if conn, derr := platform.DialDaemon(home, 150*time.Millisecond); derr == nil {
 		_ = conn.Close()
 		return fmt.Errorf("daemon: %w", platform.ErrDaemonAlreadyRunning)
+	} else if err := endpointError(home, derr); err != nil {
+		return err
+	}
+	if err := waitForLegacy(ctx, home); err != nil {
+		return err
+	}
+	var id [16]byte
+	_, _ = rand.Read(id[:])
+	instance := fmt.Sprintf("%x", id)
+	if cfg.OnHomeBusy == nil {
+		cfg.OnHomeBusy = func(h platform.LockHolder) {
+			log.Printf("waiting for GRAI process %d to stop", h.PID)
+		}
 	}
 
 	var webSrv *web.Server
@@ -145,7 +171,11 @@ func Run(ctx context.Context, cfg RunConfig) error {
 		return nil
 	}
 
-	eng, err := ops.Open(ops.Config{
+	eng, err := ops.OpenContext(ctx, ops.Config{
+		HomeLockWait:   engineWait,
+		Instance:       instance,
+		Role:           "daemon",
+		OnHomeBusy:     cfg.OnHomeBusy,
 		HomeDir:        home,
 		RuntimeDir:     cfg.RuntimeDir,
 		JavaPath:       cfg.JavaPath,
@@ -163,109 +193,59 @@ func Run(ctx context.Context, cfg RunConfig) error {
 		return err
 	}
 
-	ln, addr, err := platform.ListenDaemon(home)
-	if err != nil {
-		_ = webSrv.Close(context.Background())
-		_ = eng.Close(context.Background())
-		return fmt.Errorf("daemon: listen: %w", err)
-	}
-
 	d := &Daemon{
 		homeDir: home,
 		engine:  eng,
 		webSrv:  webSrv,
-		ln:      ln,
+		conns:   make(map[net.Conn]struct{}),
 		meta: Meta{
+			Instance:        instance,
 			PID:             os.Getpid(),
 			Version:         version.Version,
 			ProtocolVersion: version.ProtocolVersion,
 			GoWorkers:       cfg.RuntimeDir == "" && hasGoWorkers(packages.Release()),
-			Address:         addr,
+			Address:         platform.DaemonAddress(home),
 			StartedAt:       time.Now().UTC(),
 		},
 		stopCh:   make(chan struct{}),
 		sessions: make(map[*mcp.Session]mcpBridge),
 	}
 
+	if err := d.listen(); err != nil {
+		_ = webSrv.Close(context.Background())
+		_ = eng.Close(context.Background())
+		return fmt.Errorf("daemon: listen: %w", err)
+	}
 	eng.SetApprovalsURLFunc(webSrv.ApprovalsURL)
 	eng.SetToolsChangedCallback(d.broadcastToolsChanged)
 
 	if err := writeMetaAtomic(platform.DaemonMetaPath(home), d.meta); err != nil {
 		_ = webSrv.Close(context.Background())
+		d.unlinkSocketIfOwned()
+		_ = d.ln.Close()
 		_ = eng.Close(context.Background())
-		_ = ln.Close()
 		return fmt.Errorf("daemon: write daemon.json: %w", err)
 	}
 
 	// Listening and daemon.json written — release bind lock so subsequent checks proceed immediately.
 	releaseLock()
 
+	bgCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go d.accept(bgCtx, d.ln)
+	d.backgroundWG.Go(func() { d.backgroundLoops(bgCtx, cfg.DisableBackgroundUpdateCheck) })
+	if cfg.testReady != nil {
+		cfg.testReady(d)
+	}
 	if cfg.OnReady != nil {
 		cfg.OnReady(d.meta)
 	}
-
-	bgCtx, cancelBg := context.WithCancel(ctx)
-	defer cancelBg()
-	go d.backgroundLoops(bgCtx, cfg.DisableBackgroundUpdateCheck)
-
-	go func() {
-		select {
-		case <-ctx.Done():
-			d.initiateShutdown()
-		case <-d.stopCh:
-		}
-	}()
-
-	var connWG sync.WaitGroup
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			select {
-			case <-d.stopCh:
-				goto shutdown
-			default:
-				if errors.Is(err, net.ErrClosed) {
-					goto shutdown
-				}
-				continue
-			}
-		}
-		connWG.Add(1)
-		go func(c net.Conn) {
-			defer connWG.Done()
-			d.handleConn(bgCtx, c)
-		}(conn)
-	}
-
-shutdown:
-	cancelBg()
-	// Wait gracefully for active in-flight calls to complete (bounded to 5s).
-	doneWait := make(chan struct{})
-	go func() {
-		d.activeCalls.Wait()
-		close(doneWait)
-	}()
 	select {
-	case <-doneWait:
-	case <-time.After(5 * time.Second):
+	case <-ctx.Done():
+		d.initiateShutdown()
+	case <-d.stopCh:
 	}
-
-	shutCtx, cancelShut := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancelShut()
-	_ = d.webSrv.Close(shutCtx)
-	_ = d.engine.Close(shutCtx)
-	_ = os.Remove(platform.DaemonMetaPath(home))
-	if runtime.GOOS != "windows" {
-		_ = os.Remove(platform.SocketPath(home))
-	}
-	return nil
-}
-
-func (d *Daemon) initiateShutdown() {
-	d.stopOnce.Do(func() {
-		close(d.stopCh)
-		_ = d.ln.Close()
-	})
+	return d.shutdown(cancel, cfg)
 }
 
 func (d *Daemon) broadcastToolsChanged() {
@@ -281,6 +261,8 @@ func (d *Daemon) broadcastToolsChanged() {
 }
 
 func (d *Daemon) backgroundLoops(ctx context.Context, skipUpdates bool) {
+	repairTicker := time.NewTicker(5 * time.Second)
+	defer repairTicker.Stop()
 	expireTicker := time.NewTicker(15 * time.Second)
 	anchorTicker := time.NewTicker(60 * time.Second)
 	updateTicker := time.NewTicker(updater.DefaultCheckInterval)
@@ -290,11 +272,11 @@ func (d *Daemon) backgroundLoops(ctx context.Context, skipUpdates bool) {
 
 	// Initial background rate-limited update check (only if not disabled).
 	if !skipUpdates && !updater.AutoUpdateDisabled() {
-		go func() {
+		d.backgroundWG.Go(func() {
 			checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
 			_, _ = d.engine.CheckUpdate(checkCtx, false)
-		}()
+		})
 	}
 
 	for {
@@ -303,6 +285,8 @@ func (d *Daemon) backgroundLoops(ctx context.Context, skipUpdates bool) {
 			return
 		case <-d.stopCh:
 			return
+		case <-repairTicker.C:
+			d.repair(ctx)
 		case <-expireTicker.C:
 			_, _ = d.engine.ExpirePendingApprovals(ctx)
 		case <-anchorTicker.C:
@@ -320,12 +304,24 @@ func (d *Daemon) backgroundLoops(ctx context.Context, skipUpdates bool) {
 func (d *Daemon) handleConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
 	br := bufio.NewReaderSize(conn, 64*1024)
+	d.mu.Lock()
+	if d.stopping {
+		d.mu.Unlock()
+		return
+	}
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	d.mu.Unlock()
 	line, err := br.ReadBytes('\n')
 	if err != nil {
 		return
 	}
+	d.mu.Lock()
+	if d.stopping {
+		d.mu.Unlock()
+		return
+	}
 	_ = conn.SetReadDeadline(time.Time{})
+	d.mu.Unlock()
 
 	var hs handshakeMsg
 	if err := json.Unmarshal(line, &hs); err != nil {
@@ -333,6 +329,8 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn) {
 	}
 
 	switch strings.ToLower(strings.TrimSpace(hs.Channel)) {
+	case "hello":
+		_ = json.NewEncoder(conn).Encode(d.meta)
 	case "mcp":
 		_ = mcp.ServeSession(ctx, d.engine, d.webSrv, br, conn, mcp.SessionOptions{
 			ClientName:   hs.Client,
@@ -347,8 +345,6 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn) {
 				delete(d.sessions, s)
 				d.sessMu.Unlock()
 			},
-			OnActiveCallInc: func() { d.activeCalls.Add(1) },
-			OnActiveCallDec: func() { d.activeCalls.Done() },
 		})
 
 	case "cli":
@@ -402,15 +398,13 @@ func (d *Daemon) serveCLIConn(ctx context.Context, br *bufio.Reader, w io.Writer
 				stopped = d.disconnectForUninstall()
 			}
 			_ = enc.Encode(cliResponse{ID: req.ID, OK: true, Result: map[string]any{
-				"stopping": true, "pid": os.Getpid(), "bridgesStopped": stopped,
+				"stopping": true, "pid": os.Getpid(), "instance": d.meta.Instance, "bridgesStopped": stopped,
 			}})
 			go d.initiateShutdown()
 			return
 		}
 
-		d.activeCalls.Add(1)
 		res, callErr := d.dispatchCLI(ctx, req.Method, req.Params)
-		d.activeCalls.Done()
 
 		if callErr != nil {
 			_ = enc.Encode(cliResponse{ID: req.ID, OK: false, Error: callErr.Error()})
@@ -427,7 +421,11 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 
 	switch method {
 	case "status":
-		return d.engine.Status(ctx)
+		report, err := d.engine.Status(ctx)
+		return struct {
+			ops.StatusReport
+			Instance string `json:"instance"`
+		}{report, d.meta.Instance}, err
 
 	case "doctor":
 		return d.engine.Doctor(ctx)
@@ -794,7 +792,15 @@ func writeMetaAtomic(path string, meta Meta) error {
 
 // ReadMeta reads <home>/run/daemon.json if present.
 func ReadMeta(homeDir string) (Meta, error) {
-	raw, err := os.ReadFile(platform.DaemonMetaPath(homeDir))
+	path := platform.DaemonMetaPath(homeDir)
+	info, err := os.Lstat(path)
+	if err != nil {
+		return Meta{}, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > 64<<10 {
+		return Meta{}, errors.New("daemon: invalid daemon.json")
+	}
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return Meta{}, err
 	}
