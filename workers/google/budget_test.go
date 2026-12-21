@@ -96,6 +96,9 @@ func TestSpannerRefusesDenseAnswers(t *testing.T) {
 		t.Fatal("unexpected Spanner request", r.Method, r.URL)
 		return nil
 	})
+	// Streaming can outlast the fixture's 45-second timeout under -race.
+	// An expired context would skip the schema operation poll below.
+	f.ctx = t.Context()
 	metadataFor := func(code string) string {
 		return string(raw(obj{"metadata": obj{"rowType": obj{"fields": []obj{{"name": "id", "type": obj{"code": code}}}}}}))
 	}
