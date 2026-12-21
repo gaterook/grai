@@ -165,6 +165,7 @@ func TestDeleteMasterKeySkipsMissingAndLocalKeys(t *testing.T) {
 }
 
 func TestOSKeystoreCreateAndReopenWithoutPlaintextFile(t *testing.T) {
+	t.Setenv(KeystoreEnvVar, "")
 	home := t.TempDir()
 	fake := newFakeKeyProtector(ProtectionMacOSKeychain, true, "Developer ID test")
 
@@ -230,6 +231,7 @@ func TestOSKeystoreCreateAndReopenWithoutPlaintextFile(t *testing.T) {
 }
 
 func TestAutoFallbackOnInitialCreationWhenOSKeystoreUnavailable(t *testing.T) {
+	t.Setenv(KeystoreEnvVar, "")
 	home := t.TempDir()
 	fake := newFakeKeyProtector(ProtectionLinuxSecretService, false, "headless session without D-Bus")
 
@@ -251,6 +253,7 @@ func TestAutoFallbackOnInitialCreationWhenOSKeystoreUnavailable(t *testing.T) {
 }
 
 func TestLegacyPlaintextVaultSeamlessMigrationPreservesGenerationMAC(t *testing.T) {
+	t.Setenv(KeystoreEnvVar, "")
 	home := t.TempDir()
 	vaultDir := filepath.Join(home, "vault")
 	if err := os.MkdirAll(vaultDir, 0o700); err != nil {
@@ -315,6 +318,7 @@ func TestLegacyPlaintextVaultSeamlessMigrationPreservesGenerationMAC(t *testing.
 }
 
 func TestOSProtectedVaultFailsClosedNeverDowngrades(t *testing.T) {
+	t.Setenv(KeystoreEnvVar, "")
 	home := t.TempDir()
 	fake := newFakeKeyProtector(ProtectionMacOSKeychain, true, "Developer ID test")
 
@@ -363,6 +367,7 @@ func TestOSProtectedVaultFailsClosedNeverDowngrades(t *testing.T) {
 }
 
 func TestStalePlaintextMasterKeyCleanedUpAfterCrashRecovery(t *testing.T) {
+	t.Setenv(KeystoreEnvVar, "")
 	home := t.TempDir()
 	fake := newFakeKeyProtector(ProtectionMacOSKeychain, true, "Developer ID test")
 
