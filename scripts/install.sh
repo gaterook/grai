@@ -4,6 +4,10 @@
 # and any required JRE in the background. Older builds use the full runtime below.
 set -eu
 
+# A repository named with --repo or GRAI_REPO is a custom source, even when
+# it names GRAI's own repository.
+GRAI_REPO_SET=0
+[ -z "${GRAI_REPO:-}" ] || GRAI_REPO_SET=1
 GRAI_REPO="${GRAI_REPO:-gaterook/grai}"
 GRAI_VERSION="${GRAI_VERSION:-}"
 GRAI_BIN_DIR="${GRAI_BIN_DIR:-$HOME/.local/bin}"
@@ -36,7 +40,8 @@ Options:
 
 Environment variables:
   GRAI_VERSION, GRAI_BIN_DIR, GRAI_HOME, GRAI_SKIP_RUNTIME=1, GRAI_REPO
-  GRAI_BASE_URL, GRAI_JAVA_BASE_URL (optional release and JRE mirrors)
+  GRAI_BASE_URL, GRAI_JAVA_BASE_URL (optional release and JRE mirrors: https://,
+  or http:// only for 127.0.0.1, localhost or [::1])
 EOF
 }
 
@@ -64,6 +69,7 @@ while [ "$#" -gt 0 ]; do
     --repo)
       [ "$#" -ge 2 ] || { echo "ERROR: --repo requires a value" >&2; exit 1; }
       GRAI_REPO="$2"
+      GRAI_REPO_SET=1
       shift 2
       ;;
     -h|--help)
@@ -87,40 +93,218 @@ need_cmd() {
   command -v "$1" >/dev/null 2>&1 || fail "Required command not found: $1"
 }
 
-download_file() {
-  url="$1"
-  dest="$2"
+CR="$(printf '\r')"
+NL='
+'
+
+# loopback_authority HOST[:PORT] succeeds for 127.0.0.1, localhost or [::1]
+# with an optional numeric port.
+loopback_authority() {
+  case "$1" in
+    127.0.0.1|localhost|'[::1]') return 0 ;;
+    127.0.0.1:*|localhost:*|'[::1]':*) ;;
+    *) return 1 ;;
+  esac
+  case "${1##*:}" in
+    ''|*[!0123456789]*) return 1 ;;
+  esac
+}
+
+# url_authority URL prints the HOST[:PORT] part of an http(s) URL.
+url_authority() {
+  rest="${1#*://}"
+  printf '%s' "${rest%%[/?#]*}"
+}
+
+is_loopback_http() {
+  case "$1" in
+    http://*) loopback_authority "$(url_authority "$1")" ;;
+    *) return 1 ;;
+  esac
+}
+
+# check_url NAME URL fails unless URL uses https, or http to a loopback
+# host, and carries no user name, password or fragment.
+check_url() {
+  rule="$1 must use https:// (plain http is allowed only for 127.0.0.1, localhost or [::1])."
+  case "$2" in
+    https://*|http://*) ;;
+    *) fail "$rule" ;;
+  esac
+  case "$2" in
+    *[[:space:]]*|*'#'*) fail "$1 must be a URL without spaces or a #fragment." ;;
+  esac
+  authority="$(url_authority "$2")"
+  case "$authority" in
+    '') fail "$1 has no host." ;;
+    *@*) fail "$1 must not include a user name or password." ;;
+  esac
+  case "$2" in
+    http://*) loopback_authority "$authority" || fail "$rule" ;;
+  esac
+}
+
+# check_repo OWNER/NAME: letters, digits, '_', '.' and '-' on each side.
+check_repo() {
+  rule="GRAI_REPO and --repo must be OWNER/NAME (letters, digits, '_', '.' and '-')."
+  case "$1" in
+    */*/*|/*|*/) fail "$rule" ;;
+    */*) ;;
+    *) fail "$rule" ;;
+  esac
+  case "$1" in
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./-]*) fail "$rule" ;;
+  esac
+  case "/$1/" in
+    */./*|*/../*) fail "$rule" ;;
+  esac
+}
+
+# A release version: a digit, then letters, digits, '.', '+' or '-'.
+check_version() {
+  case "$1" in
+    [0123456789]*) ;;
+    *) fail "Invalid GRAI version '$2' (expected e.g. v0.6.0)." ;;
+  esac
+  case "$1" in
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.+-]*) fail "Invalid GRAI version '$2' (expected e.g. v0.6.0)." ;;
+  esac
+}
+
+valid_key_id() {
+  case "$1" in
+    ''|[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*) return 1 ;;
+  esac
+  [ "${#1}" -le 64 ]
+}
+
+# select_downloader picks curl, or GNU wget, which can refuse plain http.
+# BusyBox wget may not check TLS certificates, so it is used only when the
+# release signature is verified.
+select_downloader() {
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 3 --retry-delay 1 -o "$dest" "$url"
+    DOWNLOADER=curl
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$dest" "$url"
+    if wget --version 2>/dev/null | grep -q 'GNU Wget'; then
+      DOWNLOADER=wget
+    elif [ "$VERIFY_SIGNATURE" = 1 ]; then
+      DOWNLOADER=busybox
+    else
+      fail "Install curl to download GRAI securely."
+    fi
   else
     fail "Either curl or wget is required to download GRAI."
   fi
 }
 
+# fetch URL DEST downloads URL. Only https is used, or http for a loopback
+# URL, and a redirect may not leave https.
+fetch() {
+  case "$DOWNLOADER" in
+    curl)
+      proto='=https'
+      if is_loopback_http "$1"; then proto='=http,https'; fi
+      curl --proto "$proto" --proto-redir '=https' --tlsv1.2 --max-redirs 8 -fsSL --retry 3 --retry-delay 1 -o "$2" "$1"
+      ;;
+    wget)
+      # --https-only covers recursive downloads only: check the redirects.
+      if ! wget --https-only --secure-protocol=TLSv1_2 --max-redirect=8 -S -q -O "$2" "$1" 2>"$2.headers"; then
+        rm -f "$2.headers"
+        return 1
+      fi
+      if grep -qi '^[[:space:]]*location:[[:space:]]*http:' "$2.headers"; then
+        rm -f "$2" "$2.headers"
+        echo "ERROR: refused a redirect to plain http while downloading ${1%%\?*}" >&2
+        return 1
+      fi
+      rm -f "$2.headers"
+      ;;
+    busybox)
+      wget -q -O "$2" "$1"
+      ;;
+  esac
+}
+
+download_file() {
+  fetch "$1" "$2" || fail "Could not download ${1%%\?*}."
+}
+
 resolve_latest_version() {
-  latest_url="https://github.com/${GRAI_REPO}/releases/latest"
   tag=""
-  if command -v curl >/dev/null 2>&1; then
-    final_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "$latest_url" 2>/dev/null || true)"
+  if [ "$DOWNLOADER" = curl ]; then
+    final_url="$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 --max-redirs 8 -fsSL -o /dev/null -w '%{url_effective}' \
+      "https://github.com/${GRAI_REPO}/releases/latest" 2>/dev/null || true)"
     case "$final_url" in
       */releases/tag/*)
         tag="${final_url##*/releases/tag/}"
         ;;
     esac
-    if [ -z "$tag" ]; then
-      tag="$(curl -fsSL "https://api.github.com/repos/${GRAI_REPO}/releases/latest" 2>/dev/null \
-        | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-    fi
-  elif command -v wget >/dev/null 2>&1; then
-    tag="$(wget -qO- "https://api.github.com/repos/${GRAI_REPO}/releases/latest" 2>/dev/null \
-      | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-  else
-    fail "Either curl or wget is required to resolve the latest GRAI release."
+  fi
+  if [ -z "$tag" ] && fetch "https://api.github.com/repos/${GRAI_REPO}/releases/latest" "$TMPDIR_WORK/latest.json" 2>/dev/null; then
+    tag="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$TMPDIR_WORK/latest.json" | head -n 1)"
   fi
   [ -n "$tag" ] || fail "Could not determine latest release version for ${GRAI_REPO}. Pass --version v0.6.0 explicitly."
   printf '%s' "$tag"
+}
+
+check_size() {
+  size=$(($(wc -c < "$1")))
+  [ "$size" -le "$2" ] || fail "${1##*/} is larger than $2 bytes."
+}
+
+# verify_signature SUMS SIG succeeds when one line of SIG, from a key in
+# RELEASE_KEYS, verifies the exact bytes of SUMS. Lines of other keys or
+# algorithms are skipped; a malformed file is refused.
+verify_signature() {
+  invalid="GRAI did not install ${TAG}: the signature of checksums.txt does not verify with any GRAI release key. Nothing was changed."
+  keys="$TMPDIR_WORK/keys"
+  mkdir -p "$keys"
+  printf '%s\n' "$RELEASE_KEYS" | awk -v dir="$keys" '
+    /^key / {
+      n++
+      id = substr($0, 5)
+      if (id !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ || length(id) > 64) bad = 1
+      print id, n > (dir "/index")
+      file = dir "/" n ".pem"
+      next
+    }
+    file != "" {
+      print > file
+      if ($0 == "-----END PUBLIC KEY-----") { close(file); file = "" }
+    }
+    END { exit bad || n == 0 }
+  ' || fail "GRAI did not install ${TAG}: this installer's release key list is unusable. Nothing was changed."
+  signer=""
+  line_no=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%"$CR"}"
+    line_no=$((line_no + 1))
+    if [ "$line_no" = 1 ]; then
+      [ "$line" = "grai-signature v1" ] || fail "$invalid"
+      continue
+    fi
+    # Exactly three fields, each separated by one space.
+    case "$line" in
+      *' '*' '*' '*|' '*|*' '|*'  '*) fail "$invalid" ;;
+      *' '*' '*) ;;
+      *) fail "$invalid" ;;
+    esac
+    id="${line%% *}"
+    rest="${line#* }"
+    alg="${rest%% *}"
+    value="${rest#* }"
+    valid_key_id "$id" || fail "$invalid"
+    [ "$alg" = rsa-pkcs1v15-sha256 ] || continue
+    for n in $(awk -v id="$id" '$1 == id { print $2 }' "$keys/index"); do
+      printf '%s' "$value" | openssl base64 -d -A > "$keys/signature" 2>/dev/null || continue
+      if openssl dgst -sha256 -verify "$keys/$n.pem" -signature "$keys/signature" "$1" >/dev/null 2>&1; then
+        signer="$id"
+        break 2
+      fi
+    done
+  done < "$2"
+  [ -n "$signer" ] || fail "$invalid"
+  echo "  ✓ checksums.txt is signed by GRAI release key $signer"
 }
 
 sha256_file() {
@@ -146,12 +330,14 @@ verify_checksum() {
       f = $2
       sub(/^\*/, "", f)
       if (f == name) {
-        print tolower($1)
-        exit
+        count++
+        hash = tolower($1)
       }
     }
+    END { if (count == 1) print hash; else if (count > 1) print "duplicate" }
   ' "$checksums_file")"
 
+  [ "$expected" != duplicate ] || fail "checksums.txt lists ${archive_name} twice."
   [ -n "$expected" ] || fail "Missing SHA-256 entry for ${archive_name} in checksums.txt"
   verify_sha256 "$archive_path" "$expected"
 }
@@ -299,6 +485,7 @@ ensure_java() (
     linux_musl_aarch64) hash=35fd9fa64d06c069a4a6bc5991a08db6fed0b738d3068ddaed5adaf26e2bf56f ;;
   esac
   package="zulu25.38.201-ca-jre25.0.5.1-$target"
+  # GRAI_JAVA_BASE_URL was checked with check_url before any download.
   java_base="${GRAI_JAVA_BASE_URL:-https://cdn.azul.com/zulu/bin}"
   archive="$TMPDIR_WORK/$package.tar.gz"
   echo "  -> No working Java 25+ found. Downloading $package.tar.gz..."
@@ -331,23 +518,76 @@ case "$ARCH_RAW" in
   *)             fail "Unsupported CPU architecture '${ARCH_RAW}' (supported: amd64, arm64)." ;;
 esac
 
-if [ -z "$GRAI_VERSION" ]; then
-  GRAI_VERSION="$(resolve_latest_version)"
+# Every URL and name is checked before the first download.
+check_repo "$GRAI_REPO"
+[ -z "${GRAI_BASE_URL:-}" ] || check_url GRAI_BASE_URL "$GRAI_BASE_URL"
+[ -z "${GRAI_JAVA_BASE_URL:-}" ] || check_url GRAI_JAVA_BASE_URL "$GRAI_JAVA_BASE_URL"
+
+# The keys in use. Tests against a loopback mirror replace them with
+# GRAI_INSTALL_TEST_KEYS, in the format of GRAI_RELEASE_KEYS.
+RELEASE_KEYS="$GRAI_RELEASE_KEYS"
+if [ -n "${GRAI_INSTALL_TEST_KEYS:-}" ]; then
+  case "${GRAI_BASE_URL:-}" in
+    http://*|https://*) loopback_authority "$(url_authority "$GRAI_BASE_URL")" ||
+      fail "GRAI_INSTALL_TEST_KEYS is accepted only with a loopback GRAI_BASE_URL." ;;
+    *) fail "GRAI_INSTALL_TEST_KEYS is accepted only with a loopback GRAI_BASE_URL." ;;
+  esac
+  RELEASE_KEYS="$GRAI_INSTALL_TEST_KEYS"
 fi
-VER="${GRAI_VERSION#v}"
-TAG="v${VER}"
-BASE_URL="${GRAI_BASE_URL:-https://github.com/${GRAI_REPO}/releases/download/${TAG}}"
+HAVE_KEYS=0
+case "$RELEASE_KEYS" in
+  "key "*|*"${NL}key "*) HAVE_KEYS=1 ;;
+esac
+
+# The official source is GRAI's own repository with no GRAI_BASE_URL,
+# --repo or GRAI_REPO. Only there may a computer without openssl install
+# without checking the signature.
+VERIFY_SIGNATURE=0
+if [ "$HAVE_KEYS" = 1 ]; then
+  if command -v openssl >/dev/null 2>&1; then
+    VERIFY_SIGNATURE=1
+  elif [ -n "${GRAI_BASE_URL:-}" ]; then
+    fail "openssl is required to verify releases from GRAI_BASE_URL."
+  elif [ "$GRAI_REPO_SET" = 1 ]; then
+    fail "openssl is required to verify releases from ${GRAI_REPO} (GRAI_REPO or --repo)."
+  else
+    echo "WARNING: openssl is not installed, so the release signature cannot be checked; GRAI is checked against checksums.txt from GitHub only." >&2
+  fi
+fi
+select_downloader
 
 TMPDIR_WORK="$(mktemp -d "${TMPDIR:-/tmp}/grai-install.XXXXXX")"
 TMP_BIN=""
 trap 'rm -rf "$TMPDIR_WORK"; [ -z "$TMP_BIN" ] || rm -f "$TMP_BIN"' EXIT INT TERM
 
+if [ -z "$GRAI_VERSION" ]; then
+  GRAI_VERSION="$(resolve_latest_version)"
+fi
+VER="${GRAI_VERSION#v}"
+check_version "$VER" "$GRAI_VERSION"
+TAG="v${VER}"
+BASE_URL="${GRAI_BASE_URL:-https://github.com/${GRAI_REPO}/releases/download/${TAG}}"
+BASE_URL="${BASE_URL%/}"
+
 BIN_ARCHIVE="grai-${VER}-${OS}-${ARCH}.tar.gz"
 RUNTIME_ARCHIVE="grai-runtime-${VER}.tar.gz"
 
-echo "==> Installing GRAI ${TAG} (${OS}/${ARCH}) from ${GRAI_REPO}"
+SOURCE="$GRAI_REPO"
+[ -z "${GRAI_BASE_URL:-}" ] || SOURCE="${BASE_URL%%\?*}"
+echo "==> Installing GRAI ${TAG} (${OS}/${ARCH}) from ${SOURCE}"
 echo "  -> Downloading checksums.txt..."
 download_file "${BASE_URL}/checksums.txt" "${TMPDIR_WORK}/checksums.txt"
+check_size "${TMPDIR_WORK}/checksums.txt" 1048576
+if [ "$VERIFY_SIGNATURE" = 1 ]; then
+  # Verified before the archive is downloaded or anything runs.
+  echo "  -> Downloading checksums.txt.sig..."
+  fetch "${BASE_URL}/checksums.txt.sig" "${TMPDIR_WORK}/checksums.txt.sig" ||
+    fail "GRAI did not install ${TAG}: checksums.txt is not signed by a GRAI release key (checksums.txt.sig is missing). Nothing was changed."
+  check_size "${TMPDIR_WORK}/checksums.txt.sig" 65536
+  verify_signature "${TMPDIR_WORK}/checksums.txt" "${TMPDIR_WORK}/checksums.txt.sig"
+elif [ "$HAVE_KEYS" = 0 ]; then
+  echo "  -> This installer has no release signing key; GRAI is checked against checksums.txt from the same source only."
+fi
 
 echo "  -> Downloading ${BIN_ARCHIVE}..."
 download_file "${BASE_URL}/${BIN_ARCHIVE}" "${TMPDIR_WORK}/${BIN_ARCHIVE}"

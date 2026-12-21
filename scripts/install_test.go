@@ -210,7 +210,7 @@ func hideSystemJava(t *testing.T) {
 		t.Setenv("PATH", system+";"+filepath.Join(system, "WindowsPowerShell", "v1.0"))
 	} else {
 		dir := t.TempDir()
-		for _, name := range strings.Fields("sandbox-exec sh awk basename cat chmod cp curl gzip mkdir mktemp mv openssl rm sha256sum shasum tar timeout uname wget") {
+		for _, name := range strings.Fields("sandbox-exec sh awk basename cat chmod cp curl grep gzip head mkdir mktemp mv openssl rm sed sha256sum shasum tar timeout tr uname wc wget") {
 			if path, err := exec.LookPath(name); err == nil {
 				if err := os.Symlink(path, filepath.Join(dir, name)); err != nil {
 					t.Fatal(err)

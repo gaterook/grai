@@ -42,6 +42,7 @@ try {
 } catch {
     # PowerShell 7+ manages TLS automatically
 }
+Add-Type -AssemblyName System.Net.Http
 
 if (-not $BinDir) {
     if ($env:LOCALAPPDATA) {
@@ -77,9 +78,111 @@ function Get-WindowsArch {
     }
 }
 
-function Resolve-LatestVersion([string]$RepoSlug) {
-    $headers = @{ "User-Agent" = "grai-installer" }
-    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoSlug/releases/latest" -Headers $headers
+function Test-GraiLoopbackHost([Uri]$Uri) {
+    return @("127.0.0.1", "localhost", "[::1]") -contains $Uri.Host
+}
+
+# A URL GRAI downloads from uses https, or http to 127.0.0.1, localhost or
+# [::1], and carries no user name, password or fragment.
+function Assert-GraiUrl([string]$Name, [string]$Value) {
+    $rule = "$Name must use https:// (plain http is allowed only for 127.0.0.1, localhost or [::1])."
+    $uri = $null
+    if (-not [Uri]::TryCreate($Value, [UriKind]::Absolute, [ref]$uri)) { throw $rule }
+    if ($uri.Scheme -ne "https" -and $uri.Scheme -ne "http") { throw $rule }
+    if ($Value -match '\s' -or $Value.Contains("#")) { throw "$Name must be a URL without spaces or a #fragment." }
+    if ($uri.UserInfo) { throw "$Name must not include a user name or password." }
+    if ($uri.Scheme -eq "http" -and -not (Test-GraiLoopbackHost $uri)) { throw $rule }
+    return $uri
+}
+
+# Every download goes through one HttpClient that follows at most 8
+# redirects itself, checks each with Assert-GraiUrl and refuses one from
+# https to http. Invoke-WebRequest in Windows PowerShell 5.1 cannot refuse it.
+function Invoke-GraiDownload([string]$Url, [string]$OutFile) {
+    $handler = New-Object System.Net.Http.HttpClientHandler
+    $handler.AllowAutoRedirect = $false
+    $client = New-Object System.Net.Http.HttpClient($handler)
+    $client.Timeout = [TimeSpan]::FromMinutes(30)
+    $null = $client.DefaultRequestHeaders.UserAgent.TryParseAdd("grai-installer")
+    try {
+        $uri = Assert-GraiUrl "Download URL" $Url
+        for ($hop = 0; ; $hop++) {
+            $shown = $uri.GetLeftPart([UriPartial]::Path)
+            $response = $client.GetAsync($uri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+            try {
+                $status = [int]$response.StatusCode
+                if ($status -ge 300 -and $status -lt 400 -and $response.Headers.Location) {
+                    if ($hop -ge 8) { throw "Download of $shown stopped after 8 redirects." }
+                    $next = $response.Headers.Location
+                    if (-not $next.IsAbsoluteUri) { $next = New-Object Uri($uri, $next) }
+                    if ($uri.Scheme -eq "https" -and $next.Scheme -ne "https") {
+                        throw "Download of ${shown}: refused a redirect to plain http."
+                    }
+                    $uri = Assert-GraiUrl "A redirect of $shown" $next.AbsoluteUri
+                    continue
+                }
+                if (-not $response.IsSuccessStatusCode) {
+                    throw "Download of $shown failed: HTTP $status."
+                }
+                $source = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                $target = [IO.File]::Create($OutFile)
+                try { $source.CopyTo($target) } finally { $target.Dispose(); $source.Dispose() }
+                return
+            } finally {
+                $response.Dispose()
+            }
+        }
+    } finally {
+        $client.Dispose()
+        $handler.Dispose()
+    }
+}
+
+function Assert-GraiFileSize([string]$Path, [long]$Limit) {
+    if ((Get-Item -LiteralPath $Path).Length -gt $Limit) {
+        throw "$(Split-Path -Leaf $Path) is larger than $Limit bytes."
+    }
+}
+
+# Get-GraiSigner returns the ID of the key whose line in checksums.txt.sig
+# verifies the exact bytes of checksums.txt, or $null. Lines of other keys
+# or algorithms are skipped; a malformed file verifies nothing.
+function Get-GraiSigner([string]$ChecksumsPath, [string]$SignaturePath, $Keys) {
+    $data = [IO.File]::ReadAllBytes($ChecksumsPath)
+    $lines = ([IO.File]::ReadAllText($SignaturePath) -replace "`r`n", "`n").TrimEnd("`n") -split "`n"
+    if ($lines[0] -cne "grai-signature v1") { return $null }
+    for ($i = 1; $i -lt $lines.Length; $i++) {
+        $fields = $lines[$i].Split(" ")
+        if ($fields.Length -ne 3 -or $fields[0] -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z' -or -not $fields[1] -or -not $fields[2]) {
+            return $null
+        }
+        if ($fields[1] -cne "rsa-pkcs1v15-sha256") { continue }
+        try { $signature = [Convert]::FromBase64String($fields[2]) } catch { continue }
+        foreach ($key in $Keys) {
+            if ($key.Id -cne $fields[0]) { continue }
+            $parameters = New-Object Security.Cryptography.RSAParameters
+            $parameters.Modulus = [Convert]::FromBase64String($key.Modulus)
+            $parameters.Exponent = [Convert]::FromBase64String($key.Exponent)
+            $rsa = New-Object Security.Cryptography.RSACng
+            try {
+                $rsa.ImportParameters($parameters)
+                if ($rsa.VerifyData($data, $signature, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)) {
+                    return $key.Id
+                }
+            } catch {
+                continue
+            } finally {
+                $rsa.Dispose()
+            }
+        }
+    }
+    return $null
+}
+
+function Resolve-LatestVersion([string]$RepoSlug, [string]$TmpDir) {
+    $file = Join-Path $TmpDir "latest.json"
+    Invoke-GraiDownload "https://api.github.com/repos/$RepoSlug/releases/latest" $file
+    $release = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
     if (-not $release -or -not $release.tag_name) {
         throw "Could not resolve latest release tag for $RepoSlug. Pass -Version v0.6.0 explicitly."
     }
@@ -88,15 +191,15 @@ function Resolve-LatestVersion([string]$RepoSlug) {
 
 function Assert-Checksum([string]$ChecksumsPath, [string]$ArchivePath, [string]$ArchiveName) {
     $expected = $null
-    foreach ($line in Get-Content -Path $ChecksumsPath) {
+    foreach ($line in Get-Content -LiteralPath $ChecksumsPath) {
         $trimmed = $line.Trim()
         if (-not $trimmed) { continue }
         $parts = $trimmed -split '\s+', 2
         if ($parts.Length -lt 2) { continue }
         $file = $parts[1].TrimStart('*')
-        if ($file -eq $ArchiveName) {
+        if ($file -ceq $ArchiveName) {
+            if ($expected) { throw "checksums.txt lists $ArchiveName twice." }
             $expected = $parts[0].ToLowerInvariant()
-            break
         }
     }
     if (-not $expected) {
@@ -229,10 +332,11 @@ function Install-GraiJava([string]$RuntimeDir, [string]$Arch, [string]$TmpDir) {
         $package = "zulu25.38.201-ca-jre25.0.5.1-win_x64"
         $sha256 = "6c2c84c1541ea2db58bf15387454b21911505ede8d02cfcb7afba2de680ae379"
     }
+    # GRAI_JAVA_BASE_URL was checked with Assert-GraiUrl before any download.
     $url = if ($env:GRAI_JAVA_BASE_URL) { $env:GRAI_JAVA_BASE_URL.TrimEnd('/') } else { "https://cdn.azul.com/zulu/bin" }
     $zip = Join-Path $TmpDir "$package.zip"
     Write-Host "  -> Java 25+ not found. Downloading $package.zip..."
-    Invoke-WebRequest -Uri "$url/$package.zip" -OutFile $zip -UseBasicParsing
+    Invoke-GraiDownload "$url/$package.zip" $zip
     Assert-ArchiveHash $zip "$package.zip" $sha256
 
     # Stage on the same volume for an atomic directory rename. An earlier
@@ -273,34 +377,82 @@ function Install-GraiJava([string]$RuntimeDir, [string]$Arch, [string]$TmpDir) {
     }
 }
 
-$Arch = Get-WindowsArch
-if (-not $Version) {
-    $Version = Resolve-LatestVersion -RepoSlug $Repo
+# Every URL and name is checked before the first download.
+if ($Repo -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z' -or "/$Repo/" -match '/\.\.?/') {
+    throw "GRAI_REPO and -Repo must be OWNER/NAME (letters, digits, '_', '.' and '-')."
 }
-$Ver = $Version.TrimStart("v", "V")
-$Tag = "v$Ver"
-if (-not $BaseUrl) {
-    $BaseUrl = "https://github.com/$Repo/releases/download/$Tag"
+if ($BaseUrl) { $null = Assert-GraiUrl "GRAI_BASE_URL" $BaseUrl }
+if ($env:GRAI_JAVA_BASE_URL) { $null = Assert-GraiUrl "GRAI_JAVA_BASE_URL" $env:GRAI_JAVA_BASE_URL }
+
+# The keys in use. Tests against a loopback mirror replace them with
+# GRAI_INSTALL_TEST_KEYS: one "<id> <modulus base64> <exponent base64>" line
+# per key.
+$Keys = @($GraiReleaseKeys)
+if ($env:GRAI_INSTALL_TEST_KEYS) {
+    $baseUri = $null
+    if (-not $BaseUrl -or -not [Uri]::TryCreate($BaseUrl, [UriKind]::Absolute, [ref]$baseUri) -or -not (Test-GraiLoopbackHost $baseUri)) {
+        throw "GRAI_INSTALL_TEST_KEYS is accepted only with a loopback GRAI_BASE_URL."
+    }
+    $Keys = @($env:GRAI_INSTALL_TEST_KEYS -split "`n" | Where-Object { $_.Trim() } | ForEach-Object {
+        $fields = $_.Trim().Split(" ")
+        if ($fields.Length -ne 3) { throw "GRAI_INSTALL_TEST_KEYS has a malformed line." }
+        @{ Id = $fields[0]; Modulus = $fields[1]; Exponent = $fields[2] }
+    })
 }
 
-$BinArchive = "grai-$Ver-windows-$Arch.zip"
-$RuntimeArchive = "grai-runtime-$Ver.zip"
+$Arch = Get-WindowsArch
 
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("grai-install-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
 
 $previousGraiHome = $env:GRAI_HOME
 try {
+    if (-not $Version) {
+        $Version = Resolve-LatestVersion -RepoSlug $Repo -TmpDir $TmpDir
+    }
+    $Ver = $Version.TrimStart("v", "V")
+    if ($Ver -cnotmatch '^[0-9][0-9A-Za-z.+-]*\z') {
+        throw "Invalid GRAI version '$Version' (expected e.g. v0.6.0)."
+    }
+    $Tag = "v$Ver"
+    if (-not $BaseUrl) {
+        $BaseUrl = "https://github.com/$Repo/releases/download/$Tag"
+    }
+    $BaseUrl = $BaseUrl.TrimEnd("/")
+
+    $BinArchive = "grai-$Ver-windows-$Arch.zip"
+    $RuntimeArchive = "grai-runtime-$Ver.zip"
+
     $env:GRAI_HOME = $GraiHome
-    Write-Host "==> Installing GRAI $Tag (windows/$Arch) from $Repo"
+    $Source = if ($env:GRAI_BASE_URL -or $PSBoundParameters.ContainsKey("BaseUrl")) { ([Uri]$BaseUrl).GetLeftPart([UriPartial]::Path) } else { $Repo }
+    Write-Host "==> Installing GRAI $Tag (windows/$Arch) from $Source"
 
     $ChecksumsFile = Join-Path $TmpDir "checksums.txt"
     Write-Host "  -> Downloading checksums.txt..."
-    Invoke-WebRequest -Uri "$BaseUrl/checksums.txt" -OutFile $ChecksumsFile -UseBasicParsing
+    Invoke-GraiDownload "$BaseUrl/checksums.txt" $ChecksumsFile
+    Assert-GraiFileSize $ChecksumsFile 1048576
+    if ($Keys.Count -gt 0) {
+        # Verified before the archive is downloaded or anything runs.
+        $SignatureFile = Join-Path $TmpDir "checksums.txt.sig"
+        Write-Host "  -> Downloading checksums.txt.sig..."
+        try {
+            Invoke-GraiDownload "$BaseUrl/checksums.txt.sig" $SignatureFile
+        } catch {
+            throw "GRAI did not install ${Tag}: checksums.txt is not signed by a GRAI release key (checksums.txt.sig is missing). Nothing was changed."
+        }
+        Assert-GraiFileSize $SignatureFile 65536
+        $signer = Get-GraiSigner $ChecksumsFile $SignatureFile $Keys
+        if (-not $signer) {
+            throw "GRAI did not install ${Tag}: the signature of checksums.txt does not verify with any GRAI release key. Nothing was changed."
+        }
+        Write-Host "  [ok] checksums.txt is signed by GRAI release key $signer"
+    } else {
+        Write-Host "  -> This installer has no release signing key; GRAI is checked against checksums.txt from the same source only."
+    }
 
     $BinZipPath = Join-Path $TmpDir $BinArchive
     Write-Host "  -> Downloading $BinArchive..."
-    Invoke-WebRequest -Uri "$BaseUrl/$BinArchive" -OutFile $BinZipPath -UseBasicParsing
+    Invoke-GraiDownload "$BaseUrl/$BinArchive" $BinZipPath
     Assert-Checksum -ChecksumsPath $ChecksumsFile -ArchivePath $BinZipPath -ArchiveName $BinArchive
 
     $BinExtract = Join-Path $TmpDir "bin"
@@ -314,7 +466,7 @@ try {
     if (-not $NoRuntime -and -not $packageCli) {
         $RuntimeZipPath = Join-Path $TmpDir $RuntimeArchive
         Write-Host "  -> Downloading $RuntimeArchive..."
-        Invoke-WebRequest -Uri "$BaseUrl/$RuntimeArchive" -OutFile $RuntimeZipPath -UseBasicParsing
+        Invoke-GraiDownload "$BaseUrl/$RuntimeArchive" $RuntimeZipPath
         Assert-Checksum -ChecksumsPath $ChecksumsFile -ArchivePath $RuntimeZipPath -ArchiveName $RuntimeArchive
 
         $RtExtract = Join-Path $TmpDir "rt"
