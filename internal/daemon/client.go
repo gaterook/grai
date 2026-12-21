@@ -46,6 +46,23 @@ func EnsureDaemon(ctx context.Context, homeDir, exePath string) (Meta, error) {
 	} else if alive && !needsRestart(meta) {
 		return meta, nil
 	}
+	return startLocked(ctx, homeDir, exePath, "", false)
+}
+
+// RestartAfterUpdate replaces a running daemon, even for a reinstall of
+// the same version. Leave an idle home idle. The caller supplies the path
+// it just installed, never a path read from installed.json.
+func RestartAfterUpdate(ctx context.Context, homeDir string, installed updater.ApplyResult) error {
+	if installed.NewVersion == "" || installed.TargetPath == "" {
+		return errors.New("daemon: missing installed release or executable")
+	}
+	_, err := startLocked(ctx, homeDir, installed.TargetPath, installed.NewVersion, installed.Downgrade)
+	return err
+}
+
+// Retain the start lock across drain, verified exit and startup. The old
+// CLI is still executing during update, so compare against the new release.
+func startLocked(ctx context.Context, homeDir, exePath, installed string, downgrade bool) (Meta, error) {
 	lock, err := platform.AcquireStartLockContext(ctx, homeDir)
 	if err != nil {
 		return Meta{}, fmt.Errorf("daemon: acquire start lock: %w", err)
@@ -53,8 +70,13 @@ func EnsureDaemon(ctx context.Context, homeDir, exePath string) (Meta, error) {
 	defer lock.Close()
 	if meta, alive, err := probeAfterRepair(ctx, homeDir); err != nil {
 		return Meta{}, err
+	} else if !alive && installed != "" {
+		return Meta{}, nil
 	} else if alive {
-		if !needsRestart(meta) {
+		if installed != "" && !downgrade && updater.CompareSemver(meta.Version, installed) > 0 {
+			return meta, nil
+		}
+		if installed == "" && !needsRestart(meta) {
 			return meta, nil
 		}
 		var old Meta
@@ -70,7 +92,7 @@ func EnsureDaemon(ctx context.Context, homeDir, exePath string) (Meta, error) {
 			return Meta{}, err
 		}
 	}
-	return spawnDaemon(ctx, homeDir, exePath)
+	return spawnDaemon(ctx, homeDir, exePath, installed)
 }
 
 func needsRestart(meta Meta) bool {

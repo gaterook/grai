@@ -163,7 +163,7 @@ func startError(f *os.File) *StartError {
 	return &StartError{Path: f.Name(), LastLine: line[:min(len(line), 1024)]}
 }
 
-func spawnDaemon(ctx context.Context, home, exe string) (Meta, error) {
+func spawnDaemon(ctx context.Context, home, exe, installed string) (Meta, error) {
 	if err := ctx.Err(); err != nil {
 		return Meta{}, err
 	}
@@ -194,7 +194,7 @@ func spawnDaemon(ctx context.Context, home, exe string) (Meta, error) {
 		if err != nil && !errors.Is(err, errMetaMismatch) {
 			return Meta{}, err
 		}
-		if alive && !needsRestart(meta) {
+		if alive && ((installed == "" && !needsRestart(meta)) || (installed != "" && meta.Version == installed)) {
 			return meta, nil
 		}
 		select {

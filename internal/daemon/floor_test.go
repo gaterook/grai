@@ -33,3 +33,18 @@ func TestOldReleaseRefusesBeforeTakingLocks(t *testing.T) {
 		t.Fatalf("startup touched run directory: %v %v", files, err)
 	}
 }
+
+func TestUpdateLeavesStoppedOrNewerDaemonAlone(t *testing.T) {
+	home := testHome(t)
+	older := updater.ApplyResult{TargetPath: filepath.Join(home, "absent"), NewVersion: "0.0.1"}
+	if err := RestartAfterUpdate(t.Context(), home, older); err != nil {
+		t.Fatalf("stopped: %v", err)
+	}
+	live := launchTestDaemon(t, home, RunConfig{}).daemon(t)
+	if err := RestartAfterUpdate(t.Context(), home, older); err != nil {
+		t.Fatalf("newer: %v", err)
+	}
+	if got, alive, err := probeDaemon(t.Context(), home); err != nil || !alive || got.Instance != live.meta.Instance {
+		t.Fatalf("replaced newer daemon: %+v %v", got, err)
+	}
+}
