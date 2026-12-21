@@ -307,9 +307,6 @@ func TestAuditAppendOnlyTriggersAndChainVerification(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UpdateAuditHeadAnchor(ctx); err != nil {
-		t.Fatal(err)
-	}
 
 	rep, err := st.VerifyAuditChain(ctx)
 	if err != nil || !rep.OK || !rep.AnchorValid {

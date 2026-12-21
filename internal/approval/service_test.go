@@ -140,9 +140,6 @@ func TestDedupMaxPendingAndDigestApproval(t *testing.T) {
 	}
 
 	// Verify audit chain integrity!
-	if _, err := st.UpdateAuditHeadAnchor(ctx); err != nil {
-		t.Fatal(err)
-	}
 	rep, err := st.VerifyAuditChain(ctx)
 	if err != nil || !rep.OK || rep.ToolCallsChecked != 4 { // 2 received (orig + dedup) + 1 resolved + 1 completed
 		t.Fatalf("audit chain verification failed: rep=%+v err=%v", rep, err)

@@ -17,6 +17,8 @@ import (
 // install, or a database of an earlier release (design 3.6). It is
 // self-contained so that it can go when earlier releases no longer need it.
 
+const legacyAnchorMetaKey = "audit.head-mac"
+
 func emptyRowsDigest() rowsDigest {
 	sum := sha256.Sum256([]byte("[]"))
 	return rowsDigest{N: 0, SHA: hex.EncodeToString(sum[:])}
@@ -56,7 +58,7 @@ func (s *Store) upgradeIntegrity(ctx context.Context, hold *IntegrityHold, alarm
 		st.head.Base = headBase{At: nowMs, Tool: tool, Setup: setup}
 		st.head.Audit = audit.Heads{Tool: tool, Setup: setup}
 		st.changed = true
-		legacyRaw, err := readMetaBytes(ctx, tx, audit.HeadAnchorMetaKey)
+		legacyRaw, err := readMetaBytes(ctx, tx, legacyAnchorMetaKey)
 		if err != nil {
 			return err
 		}
@@ -121,7 +123,7 @@ func (s *Store) upgradeIntegrity(ctx context.Context, hold *IntegrityHold, alarm
 			}
 		}
 		if legacyRaw != nil {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM meta WHERE key = ?`, audit.HeadAnchorMetaKey); err != nil {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM meta WHERE key = ?`, legacyAnchorMetaKey); err != nil {
 				return err
 			}
 		}
@@ -311,32 +313,6 @@ func (s *Store) legacyAuditProblems(ctx context.Context, q queryer, raw []byte) 
 	if err != nil {
 		return nil, "", err
 	}
-	if raw == nil {
-		if len(calls) == 0 && len(changes) == 0 {
-			return nil, "missing", nil
-		}
-		return audit.VerifyLegacyChain(s.vault, nil, calls, changes).Problems, "missing", nil
-	}
-	var anchor audit.HeadAnchor
-	if err := json.Unmarshal(raw, &anchor); err != nil {
-		problems := []string{"the stored head of the audit chain can't be read"}
-		rep := audit.VerifyLegacyChain(s.vault, nil, calls, changes)
-		return append(problems, withoutNoAnchor(rep.Problems)...), "unreadable", nil
-	}
-	if !audit.VerifyHeadAnchor(s.vault, anchor) {
-		problems := []string{"the stored head of the audit chain didn't verify"}
-		rep := audit.VerifyLegacyChain(s.vault, nil, calls, changes)
-		return append(problems, withoutNoAnchor(rep.Problems)...), "invalid", nil
-	}
-	return audit.VerifyLegacyChain(s.vault, &anchor, calls, changes).Problems, "valid", nil
-}
-
-func withoutNoAnchor(problems []string) []string {
-	out := problems[:0:0]
-	for _, p := range problems {
-		if p != "the audit history has no anchor yet" {
-			out = append(out, p)
-		}
-	}
-	return out
+	rep, state := audit.VerifyLegacyChain(s.vault, raw, calls, changes)
+	return rep.Problems, state, nil
 }

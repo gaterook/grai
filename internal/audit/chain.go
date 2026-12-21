@@ -15,10 +15,6 @@ import (
 // Genesis is the prev_sha256 of the first row in each audit chain ("0" repeated 64 times).
 const Genesis = "0000000000000000000000000000000000000000000000000000000000000000"
 
-// HeadAnchorMetaKey is the meta table key of the audit anchor of earlier releases.
-// GRAI reads it once, when it first protects a database of an earlier release.
-const HeadAnchorMetaKey = "audit.head-mac"
-
 // RowMACPurpose is the vault MAC purpose of an audit row's row_mac.
 const RowMACPurpose = "audit-row/v2"
 
@@ -124,28 +120,13 @@ func RowMACData(table, rowSHA string) []byte {
 	return []byte(table + "\n" + rowSHA)
 }
 
-// ChainHeads captures the (id, sha256) tip or verified start of both audit chains
-// in the anchor of earlier releases.
-type ChainHeads struct {
-	ToolCallID     int64  `json:"toolCall"`
-	ToolCallSHA    string `json:"toolCallSha"`
-	SetupChangeID  int64  `json:"setupChange"`
-	SetupChangeSHA string `json:"setupChangeSha"`
-}
-
-// HeadAnchor is persisted in SQLite meta["audit.head-mac"] and authenticated with the vault's audit-head subkey.
-type HeadAnchor struct {
-	Heads        ChainHeads `json:"heads"`
-	VerifiedFrom ChainHeads `json:"verifiedFrom"`
-	Links        bool       `json:"links"`
-	AtMs         int64      `json:"at"`
-	MAC          string     `json:"mac"`
-}
-
 // VerifyReport summarizes the integrity check of both audit chains. AnchorPresent
 // and AnchorValid describe GRAI's integrity head; Alarms and Hold are the open
 // alarms and the hold the head carries.
 type VerifyReport struct {
+	// Heads is the snapshot checked in this walk. Only the person's activity
+	// view may show a head hash.
+	Heads               Heads    `json:"-"`
 	OK                  bool     `json:"ok"`
 	AnchorPresent       bool     `json:"anchorPresent"`
 	AnchorValid         bool     `json:"anchorValid"`
@@ -254,54 +235,6 @@ func HashSetupChange(prev string, r SetupChangeRow) (string, error) {
 	return canonical.SHA256String(prev + "\n" + canon), nil
 }
 
-// SignHeadAnchor creates an HMAC-authenticated HeadAnchor over heads and verifiedFrom.
-func SignHeadAnchor(v *vault.Vault, heads, verifiedFrom ChainHeads, atMs int64) (HeadAnchor, error) {
-	anchor := HeadAnchor{
-		Heads:        heads,
-		VerifiedFrom: verifiedFrom,
-		Links:        true,
-		AtMs:         atMs,
-	}
-	payload, err := unsignedAnchorBytes(anchor)
-	if err != nil {
-		return HeadAnchor{}, err
-	}
-	anchor.MAC = v.AuditHeadMAC(payload)
-	return anchor, nil
-}
-
-// VerifyHeadAnchor checks the vault HMAC on anchor.
-func VerifyHeadAnchor(v *vault.Vault, anchor HeadAnchor) bool {
-	if v == nil || anchor.MAC == "" {
-		return false
-	}
-	payload, err := unsignedAnchorBytes(anchor)
-	if err != nil {
-		return false
-	}
-	return v.VerifyAuditHeadMAC(payload, anchor.MAC)
-}
-
-func unsignedAnchorBytes(a HeadAnchor) ([]byte, error) {
-	doc := map[string]any{
-		"heads": map[string]any{
-			"toolCall":       a.Heads.ToolCallID,
-			"toolCallSha":    a.Heads.ToolCallSHA,
-			"setupChange":    a.Heads.SetupChangeID,
-			"setupChangeSha": a.Heads.SetupChangeSHA,
-		},
-		"verifiedFrom": map[string]any{
-			"toolCall":       a.VerifiedFrom.ToolCallID,
-			"toolCallSha":    a.VerifiedFrom.ToolCallSHA,
-			"setupChange":    a.VerifiedFrom.SetupChangeID,
-			"setupChangeSha": a.VerifiedFrom.SetupChangeSHA,
-		},
-		"links": a.Links,
-		"at":    a.AtMs,
-	}
-	return canonical.Marshal(doc)
-}
-
 // VerifyChain checks both audit chains, each in ascending id order from Genesis,
 // against GRAI's integrity head. head is the last row of each chain as GRAI
 // wrote it; base is the last row of each chain from before GRAI protected its
@@ -311,7 +244,7 @@ func unsignedAnchorBytes(a HeadAnchor) ([]byte, error) {
 // bucket check); after base, its MAC verifies; after head, it is reported as
 // added. The rows at base and at head must exist with the recorded hashes.
 func VerifyChain(v *vault.Vault, head, base Heads, toolCalls []ToolCallRow, setupChanges []SetupChangeRow) VerifyReport {
-	report := VerifyReport{OK: true}
+	report := VerifyReport{OK: true, Heads: head}
 	calls := make([]chainRow, len(toolCalls))
 	for i, r := range toolCalls {
 		computed, err := HashStoredToolCall(r.PrevSHA256, r)
@@ -389,89 +322,6 @@ func idRange(a, b int64) string {
 		return fmt.Sprintf("%d", a)
 	}
 	return fmt.Sprintf("%d-%d", a, b)
-}
-
-// VerifyLegacyChain checks both hash chains and the anchor of an earlier release
-// (meta "audit.head-mac"). GRAI runs it once, when it first protects such a
-// database, and keeps what it finds as open alarms.
-func VerifyLegacyChain(v *vault.Vault, anchor *HeadAnchor, toolCalls []ToolCallRow, setupChanges []SetupChangeRow) VerifyReport {
-	report := VerifyReport{OK: true}
-	addProblem := func(table string, rowID int64, msg string) {
-		report.OK = false
-		if report.BrokenTable == "" {
-			report.BrokenTable = table
-			report.BrokenRowID = rowID
-		}
-		report.Problems = append(report.Problems, msg)
-	}
-
-	// Verify HMAC head anchor if present (or required when rows exist).
-	if anchor != nil {
-		report.AnchorPresent = true
-		report.AnchorValid = VerifyHeadAnchor(v, *anchor)
-		if !report.AnchorValid {
-			addProblem("meta", 0, "the stored head of the audit chain didn't verify")
-		}
-	} else if len(toolCalls) > 0 || len(setupChanges) > 0 {
-		addProblem("meta", 0, "the audit history has no anchor yet")
-	}
-
-	// Walk audit_tool_calls.
-	expectedPrev := Genesis
-	// verifiedFrom counts only when the anchor's MAC verifies.
-	if anchor != nil && report.AnchorValid && anchor.Links && anchor.VerifiedFrom.ToolCallSHA != "" {
-		expectedPrev = anchor.VerifiedFrom.ToolCallSHA
-	}
-	var anchoredTCFound bool
-	for _, row := range toolCalls {
-		report.ToolCallsChecked++
-		if row.PrevSHA256 != expectedPrev {
-			addProblem("audit_tool_calls", row.ID, fmt.Sprintf("agent call row %d doesn't follow the row before it", row.ID))
-		}
-		computed, err := HashStoredToolCall(row.PrevSHA256, row)
-		if err != nil || computed != row.RowSHA256 {
-			addProblem("audit_tool_calls", row.ID, fmt.Sprintf("agent call row %d was changed", row.ID))
-		}
-		if anchor != nil && anchor.Heads.ToolCallID > 0 && row.ID == anchor.Heads.ToolCallID {
-			anchoredTCFound = true
-			if row.RowSHA256 != anchor.Heads.ToolCallSHA {
-				addProblem("audit_tool_calls", row.ID, fmt.Sprintf("agent call row %d was removed or changed", row.ID))
-			}
-		}
-		expectedPrev = row.RowSHA256
-	}
-	if anchor != nil && anchor.Heads.ToolCallID > 0 && !anchoredTCFound {
-		addProblem("audit_tool_calls", anchor.Heads.ToolCallID, fmt.Sprintf("agent call row %d was removed or changed", anchor.Heads.ToolCallID))
-	}
-
-	// Walk audit_setup_changes.
-	expectedSetupPrev := Genesis
-	if anchor != nil && report.AnchorValid && anchor.Links && anchor.VerifiedFrom.SetupChangeSHA != "" {
-		expectedSetupPrev = anchor.VerifiedFrom.SetupChangeSHA
-	}
-	var anchoredSCFound bool
-	for _, row := range setupChanges {
-		report.SetupChangesChecked++
-		if row.PrevSHA256 != expectedSetupPrev {
-			addProblem("audit_setup_changes", row.ID, fmt.Sprintf("setup change row %d doesn't follow the row before it", row.ID))
-		}
-		computed, err := HashSetupChange(row.PrevSHA256, row)
-		if err != nil || computed != row.RowSHA256 {
-			addProblem("audit_setup_changes", row.ID, fmt.Sprintf("setup change row %d was changed", row.ID))
-		}
-		if anchor != nil && anchor.Heads.SetupChangeID > 0 && row.ID == anchor.Heads.SetupChangeID {
-			anchoredSCFound = true
-			if row.RowSHA256 != anchor.Heads.SetupChangeSHA {
-				addProblem("audit_setup_changes", row.ID, fmt.Sprintf("setup change row %d was removed or changed", row.ID))
-			}
-		}
-		expectedSetupPrev = row.RowSHA256
-	}
-	if anchor != nil && anchor.Heads.SetupChangeID > 0 && !anchoredSCFound {
-		addProblem("audit_setup_changes", anchor.Heads.SetupChangeID, fmt.Sprintf("setup change row %d was removed or changed", anchor.Heads.SetupChangeID))
-	}
-
-	return report
 }
 
 func strOrNil(s string) any {

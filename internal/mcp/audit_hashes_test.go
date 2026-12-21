@@ -60,9 +60,6 @@ func TestModelToolsGiveNoAuditHashToTestGuessesWith(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.engine.Store().UpdateAuditHeadAnchor(ctx); err != nil {
-		t.Fatal(err)
-	}
 
 	// The person's views keep every hash.
 	person, err := s.engine.ListActivity(ctx, 100, true)

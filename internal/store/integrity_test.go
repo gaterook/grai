@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gaterook/grai/internal/audit"
+	"github.com/gaterook/grai/internal/canonical"
 	"github.com/gaterook/grai/internal/vault"
 )
 
@@ -328,29 +329,30 @@ func legacyHome(t *testing.T, calls int) (*testHome, *memRecords) {
 	return h, rec
 }
 
-// signLegacyAnchor writes an anchor of an earlier release over the current
-// rows; tamper can change it before it is signed.
-func signLegacyAnchor(t *testing.T, st *Store, tamper func(*audit.ChainHeads)) {
+// Use the old writer's wire format independently of the upgrade reader.
+func signLegacyAnchor(t *testing.T, st *Store, tamper func(map[string]any)) {
 	t.Helper()
 	calls, _ := st.ListToolCalls(context.Background(), 0)
 	changes, _ := st.ListSetupChanges(context.Background(), 0)
-	heads := audit.ChainHeads{ToolCallSHA: audit.Genesis, SetupChangeSHA: audit.Genesis}
+	heads := map[string]any{"toolCall": 0, "toolCallSha": audit.Genesis, "setupChange": 0, "setupChangeSha": audit.Genesis}
 	if n := len(calls); n > 0 {
-		heads.ToolCallID, heads.ToolCallSHA = calls[n-1].ID, calls[n-1].RowSHA256
+		heads["toolCall"], heads["toolCallSha"] = calls[n-1].ID, calls[n-1].RowSHA256
 	}
 	if n := len(changes); n > 0 {
-		heads.SetupChangeID, heads.SetupChangeSHA = changes[n-1].ID, changes[n-1].RowSHA256
+		heads["setupChange"], heads["setupChangeSha"] = changes[n-1].ID, changes[n-1].RowSHA256
 	}
-	from := audit.ChainHeads{ToolCallID: 1, ToolCallSHA: audit.Genesis, SetupChangeID: 1, SetupChangeSHA: audit.Genesis}
+	from := map[string]any{"toolCall": 1, "toolCallSha": audit.Genesis, "setupChange": 1, "setupChangeSha": audit.Genesis}
 	if tamper != nil {
-		tamper(&from)
+		tamper(from)
 	}
-	anchor, err := audit.SignHeadAnchor(st.Vault(), heads, from, st.now().UnixMilli())
+	anchor := map[string]any{"heads": heads, "verifiedFrom": from, "links": true, "at": st.now().UnixMilli()}
+	payload, err := canonical.Marshal(anchor)
 	if err != nil {
 		t.Fatal(err)
 	}
+	anchor["mac"] = st.Vault().AuditHeadMAC(payload)
 	b, _ := json.Marshal(anchor)
-	rawExec(t, st, `INSERT OR REPLACE INTO meta(key, value, updated_at) VALUES (?, ?, 0)`, audit.HeadAnchorMetaKey, string(b))
+	rawExec(t, st, `INSERT OR REPLACE INTO meta(key, value, updated_at) VALUES (?, ?, 0)`, legacyAnchorMetaKey, string(b))
 }
 
 func TestUpgradePinsLegacyRowsAndSignsNewOnes(t *testing.T) {
@@ -363,7 +365,7 @@ func TestUpgradePinsLegacyRowsAndSignsNewOnes(t *testing.T) {
 	if len(head.Alarms) != 0 || head.Hold != nil {
 		t.Fatalf("a clean upgrade raised problems: %+v", head)
 	}
-	if _, err := st.GetMeta(context.Background(), audit.HeadAnchorMetaKey); !errors.Is(err, ErrNotFound) {
+	if _, err := st.GetMeta(context.Background(), legacyAnchorMetaKey); !errors.Is(err, ErrNotFound) {
 		t.Fatal("the old anchor stayed")
 	}
 	if row, ok := lastSetupChange(t, st, "integrity-upgrade"); !ok || !strings.Contains(string(row.DetailsJSON), `"legacyAnchor":"valid"`) {
@@ -413,16 +415,13 @@ func TestLegacyAnchorWithForgedVerifiedFrom(t *testing.T) {
 	rawExec(t, st, `UPDATE audit_tool_calls SET decision = 'hidden' WHERE id = 1`)
 	// The forged anchor claims verification started after the changed row,
 	// and its MAC doesn't verify.
-	signLegacyAnchor(t, st, func(from *audit.ChainHeads) { from.ToolCallSHA = "f00d" })
+	signLegacyAnchor(t, st, func(from map[string]any) { from["toolCallSha"] = "f00d" })
 	var raw string
-	if err := st.DB().QueryRow(`SELECT value FROM meta WHERE key = ?`, audit.HeadAnchorMetaKey).Scan(&raw); err != nil {
+	if err := st.DB().QueryRow(`SELECT value FROM meta WHERE key = ?`, legacyAnchorMetaKey).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
-	var a audit.HeadAnchor
-	_ = json.Unmarshal([]byte(raw), &a)
-	a.VerifiedFrom.ToolCallSHA = "forged"
-	b, _ := json.Marshal(a)
-	rawExec(t, st, `UPDATE meta SET value = ? WHERE key = ?`, string(b), audit.HeadAnchorMetaKey)
+	forged := strings.Replace(raw, `"toolCallSha":"f00d"`, `"toolCallSha":"forged"`, 1)
+	rawExec(t, st, `UPDATE meta SET value = ? WHERE key = ?`, forged, legacyAnchorMetaKey)
 	h.asEarlierRelease(t, st)
 
 	st = h.open(t)
@@ -454,8 +453,8 @@ func TestDBHeadTamperWhileRunning(t *testing.T) {
 	// alone now looks consistent.
 	rawExec(t, st, `UPDATE meta SET value = ? WHERE key = ?`, string(olderBytes), integrityHeadMetaKey)
 	rawExec(t, st, `DELETE FROM audit_tool_calls WHERE id > ?`, older.Audit.Tool.ID)
-	// The periodic check (the anchor entry point) finds both.
-	if _, err := st.UpdateAuditHeadAnchor(context.Background()); err != nil {
+	// The periodic integrity check finds both.
+	if _, err := st.CheckIntegrity(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if !hasAlarm(st, AlarmHeadChanged) || !hasAlarm(st, AlarmAuditRowsRemoved) {

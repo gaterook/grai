@@ -141,18 +141,36 @@ func TestVerifyChainSetupChanges(t *testing.T) {
 func TestLegacyChainIgnoresUnverifiedStart(t *testing.T) {
 	v := testVault(t)
 	rows := chainOf(t, v, 3, 3)
-	heads := ChainHeads{ToolCallID: 3, ToolCallSHA: rows[2].RowSHA256, SetupChangeSHA: Genesis}
+	heads := legacyPositions{ToolCallID: 3, ToolCallSHA: rows[2].RowSHA256, SetupChangeSHA: Genesis}
 	// A start after row 1, as if it had been verified before.
-	from := ChainHeads{ToolCallID: 2, ToolCallSHA: rows[0].RowSHA256, SetupChangeID: 1, SetupChangeSHA: Genesis}
-	anchor, err := SignHeadAnchor(v, heads, from, 1)
+	from := legacyPositions{ToolCallID: 2, ToolCallSHA: rows[0].RowSHA256, SetupChangeID: 1, SetupChangeSHA: Genesis}
+	anchor, err := signLegacyAnchor(v, heads, from, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep := VerifyLegacyChain(v, &anchor, rows[1:], nil); !rep.OK {
+	if rep, _ := VerifyLegacyChain(v, legacyJSON(t, anchor), rows[1:], nil); !rep.OK {
 		t.Fatalf("a signed start was not used: %+v", rep)
 	}
 	anchor.MAC = "forged"
-	if rep := VerifyLegacyChain(v, &anchor, rows[1:], nil); rep.OK || !has(rep, "agent call row 2 doesn't follow the row before it") {
+	if rep, _ := VerifyLegacyChain(v, legacyJSON(t, anchor), rows[1:], nil); rep.OK || !has(rep, "agent call row 2 doesn't follow the row before it") {
 		t.Fatalf("an unverified start was used: %+v", rep)
+	}
+}
+
+func TestLegacyChainReportsMissingOrUnreadableAnchorOnce(t *testing.T) {
+	v := testVault(t)
+	rows := chainOf(t, v, 1, 1)
+	for _, tc := range []struct {
+		raw         []byte
+		state, want string
+	}{
+		{nil, "missing", "no anchor"},
+		{[]byte("{"), "unreadable", "can't be read"},
+		{[]byte(`{"heads":{"toolCall":1234}}`), "invalid", "didn't verify"},
+	} {
+		rep, state := VerifyLegacyChain(v, tc.raw, rows, nil)
+		if state != tc.state || rep.OK || rep.AnchorValid || len(rep.Problems) != 1 || !strings.Contains(rep.Problems[0], tc.want) || rep.ToolCallsChecked != 1 {
+			t.Errorf("%s: %s, %+v", tc.state, state, rep)
+		}
 	}
 }

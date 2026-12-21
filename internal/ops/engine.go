@@ -1413,13 +1413,12 @@ func (e *Engine) VerifyAuditChain(ctx context.Context) (AuditChainUI, error) {
 		return AuditChainUI{}, err
 	}
 	entries := rep.ToolCallsChecked + rep.SetupChangesChecked
-	headHash := ""
-	if anchor, err := e.store.GetAuditHeadAnchor(ctx); err == nil && anchor != nil {
-		if anchor.Heads.ToolCallSHA != "" && anchor.Heads.ToolCallSHA != audit.Genesis {
-			headHash = anchor.Heads.ToolCallSHA
-		} else if anchor.Heads.SetupChangeSHA != "" && anchor.Heads.SetupChangeSHA != audit.Genesis {
-			headHash = anchor.Heads.SetupChangeSHA
-		}
+	headHash := rep.Heads.Tool.SHA
+	if headHash == "" || headHash == audit.Genesis {
+		headHash = rep.Heads.Setup.SHA
+	}
+	if headHash == audit.Genesis {
+		headHash = ""
 	}
 	var brokenAt *int64
 	if !rep.OK && rep.BrokenRowID > 0 {

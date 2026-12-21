@@ -2173,49 +2173,6 @@ func (s *Store) FindApprovalForToolCall(ctx context.Context, connName, toolName 
 		connName, toolName, createdAtMs-windowMs, createdAtMs+windowMs, createdAtMs))
 }
 
-// UpdateAuditHeadAnchor no longer signs anything: GRAI's integrity head moves
-// with every audit row in the same transaction. It runs CheckIntegrity, which
-// verifies the head in grai.db against the trusted one before anything is
-// written (an alarm when they differ, and GRAI's head is written back), and
-// returns the head's audit positions in the old anchor's shape. Its callers go
-// in the cleanup step.
-func (s *Store) UpdateAuditHeadAnchor(ctx context.Context) (audit.HeadAnchor, error) {
-	_, err := s.CheckIntegrity(ctx)
-	a, _ := s.GetAuditHeadAnchor(ctx)
-	if a == nil {
-		return audit.HeadAnchor{}, err
-	}
-	return *a, err
-}
-
-// GetAuditHeadAnchor returns the trusted head's audit positions in the old
-// anchor's shape (Links and MAC are empty), or nil before GRAI protects the
-// database.
-func (s *Store) GetAuditHeadAnchor(ctx context.Context) (*audit.HeadAnchor, error) {
-	in := s.integ
-	if in.notProtected {
-		return nil, nil
-	}
-	h := in.snapshot()
-	return &audit.HeadAnchor{
-		Heads: audit.ChainHeads{
-			ToolCallID:     h.Audit.Tool.ID,
-			ToolCallSHA:    nonEmptySHA(h.Audit.Tool.SHA),
-			SetupChangeID:  h.Audit.Setup.ID,
-			SetupChangeSHA: nonEmptySHA(h.Audit.Setup.SHA),
-		},
-		VerifiedFrom: audit.ChainHeads{ToolCallSHA: audit.Genesis, SetupChangeSHA: audit.Genesis},
-		AtMs:         h.At,
-	}, nil
-}
-
-func nonEmptySHA(sha string) string {
-	if sha == "" {
-		return audit.Genesis
-	}
-	return sha
-}
-
 // VerifyAuditChain walks both audit chains and checks every link, hash, hour
 // bucket and row MAC against GRAI's trusted head (audit.VerifyChain). The
 // report also carries the open alarms and the hold, and is not OK while any is

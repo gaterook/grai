@@ -60,24 +60,24 @@ func TestHashChainAndAnchorVerification(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	heads := ChainHeads{
+	heads := legacyPositions{
 		ToolCallID:     2,
 		ToolCallSHA:    r2.RowSHA256,
 		SetupChangeID:  1,
 		SetupChangeSHA: sc1.RowSHA256,
 	}
-	from := ChainHeads{
+	from := legacyPositions{
 		ToolCallID:     1,
 		ToolCallSHA:    Genesis,
 		SetupChangeID:  1,
 		SetupChangeSHA: Genesis,
 	}
-	anchor, err := SignHeadAnchor(v, heads, from, ts1)
+	anchor, err := signLegacyAnchor(v, heads, from, ts1)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	rep := VerifyLegacyChain(v, &anchor, []ToolCallRow{r1, r2}, []SetupChangeRow{sc1})
+	rep, _ := VerifyLegacyChain(v, legacyJSON(t, anchor), []ToolCallRow{r1, r2}, []SetupChangeRow{sc1})
 	if !rep.OK || !rep.AnchorValid || rep.ToolCallsChecked != 2 || rep.SetupChangesChecked != 1 {
 		t.Fatalf("expected clean chain report, got %+v", rep)
 	}
@@ -85,7 +85,7 @@ func TestHashChainAndAnchorVerification(t *testing.T) {
 	// Tamper hour_bucket -> must fail!
 	r1BadBucket := r1
 	r1BadBucket.HourBucket++
-	repBadBucket := VerifyLegacyChain(v, &anchor, []ToolCallRow{r1BadBucket, r2}, []SetupChangeRow{sc1})
+	repBadBucket, _ := VerifyLegacyChain(v, legacyJSON(t, anchor), []ToolCallRow{r1BadBucket, r2}, []SetupChangeRow{sc1})
 	if repBadBucket.OK || repBadBucket.BrokenTable != "audit_tool_calls" || repBadBucket.BrokenRowID != 1 {
 		t.Fatalf("expected broken hour_bucket detection, got %+v", repBadBucket)
 	}
@@ -93,14 +93,39 @@ func TestHashChainAndAnchorVerification(t *testing.T) {
 	// Tamper anchor MAC -> must fail!
 	badAnchor := anchor
 	badAnchor.MAC = "tampered"
-	repBadAnchor := VerifyLegacyChain(v, &badAnchor, []ToolCallRow{r1, r2}, []SetupChangeRow{sc1})
+	repBadAnchor, _ := VerifyLegacyChain(v, legacyJSON(t, badAnchor), []ToolCallRow{r1, r2}, []SetupChangeRow{sc1})
 	if repBadAnchor.OK || repBadAnchor.AnchorValid {
 		t.Fatalf("expected invalid anchor detection, got %+v", repBadAnchor)
 	}
 
 	// Delete row 2 (anchored head missing) -> must fail!
-	repDeleted := VerifyLegacyChain(v, &anchor, []ToolCallRow{r1}, []SetupChangeRow{sc1})
+	repDeleted, _ := VerifyLegacyChain(v, legacyJSON(t, anchor), []ToolCallRow{r1}, []SetupChangeRow{sc1})
 	if repDeleted.OK || repDeleted.BrokenRowID != 2 {
 		t.Fatalf("expected missing anchored row detection, got %+v", repDeleted)
 	}
+}
+
+// signLegacyAnchor creates an HMAC-authenticated legacyAnchor over heads and verifiedFrom.
+func signLegacyAnchor(v *vault.Vault, heads, verifiedFrom legacyPositions, atMs int64) (legacyAnchor, error) {
+	anchor := legacyAnchor{
+		Heads:        heads,
+		VerifiedFrom: verifiedFrom,
+		Links:        true,
+		AtMs:         atMs,
+	}
+	payload, err := unsignedAnchorBytes(anchor)
+	if err != nil {
+		return legacyAnchor{}, err
+	}
+	anchor.MAC = v.AuditHeadMAC(payload)
+	return anchor, nil
+}
+
+func legacyJSON(t *testing.T, a legacyAnchor) []byte {
+	t.Helper()
+	b, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
