@@ -228,9 +228,27 @@ func (r *request) planWrite() error {
 	return r.check(fields)
 }
 func (r request) change(ch channel, cell int, budget int64) (obj, error) {
-	v, e := ch.do(r.cmd...)
-	if e != nil {
-		return nil, e
+	// The change goes out on a connection past its handshake, so that a
+	// failure from then on is a failure of the change: the handshake of a new
+	// connection, HELLO and the authentication with it, can fail, or have its
+	// reply refused, before the change is sent. An answer of Redis to PING,
+	// even an error, shows that the connection is past its handshake. After a
+	// refused reply no connection waits, and PING fails with the refusal
+	// without being sent.
+	if !ch.replies.waiting() {
+		if _, e := ch.send("PING"); e != nil && !answer(e) {
+			return nil, ch.failure(e)
+		}
+	}
+	v, e := ch.send(r.cmd...)
+	switch {
+	case answer(e):
+		// Redis answered with an error, so it did not make the change.
+		return nil, refused
+	case e != nil:
+		// The change was sent, and its reply was refused or did not arrive:
+		// Redis may have made it.
+		return nil, r.uncertain()
 	}
 	out := obj{"database": r.Connection.Database}
 	for _, f := range []string{"encoding", "key", "channel", "destination"} {
@@ -293,6 +311,18 @@ func (r request) change(ch channel, cell int, budget int64) (obj, error) {
 		}
 	}
 	return out, nil
+}
+
+// uncertain returns the error for a change that Redis may have made without
+// confirming it, naming what to check before asking for it again.
+func (r request) uncertain() error {
+	switch r.cmd[0] {
+	case "LPOP", "RPOP":
+		return unconfirmedList
+	case "XADD":
+		return unconfirmedStream
+	}
+	return unconfirmed
 }
 
 // share is what popped values may take: bytes of JSON, and bytes of the

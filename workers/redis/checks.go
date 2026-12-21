@@ -89,16 +89,30 @@ func test(ctx context.Context, s worker.Session, p gpp.TestParams) gpp.TestResul
 		_, e = ch.do("PING")
 	}
 	if e != nil {
-		return gpp.TestResult{Error: &gpp.TestError{Code: "redis.connection", Message: missing.Error()}}
+		return gpp.TestResult{Error: failed(ch)}
 	}
 	m := metadata(ch, c)
 	dbs, complete := listing(ch, c.Connection.Database)
 	who, _ := ch.do("ACL", "WHOAMI")
+	if ch.replies.refused() != nil {
+		// A refused reply fails the test even where the test does without
+		// the answer, as with HELLO or ACL WHOAMI.
+		return gpp.TestResult{Error: failed(ch)}
+	}
 	details := obj{"database": c.Connection.Database, "databases": dbs, "discoveryComplete": complete, "modules": m["modules"], "keys": m["keys"], "tls": ch.tls}
 	if c.Connection.TLS == "auto" {
 		details["connectionType"] = "auto"
 	}
 	return gpp.TestResult{OK: true, LatencyMs: time.Since(start).Milliseconds(), Identity: clip(text(who), maxLabel), ServerVersion: text(m["version"]), MetadataUpdate: raw(m), Details: raw(details)}
+}
+
+// failed returns why a test of Redis failed: the limit that a refused reply
+// passed, or that Redis could not be opened.
+func failed(ch channel) *gpp.TestError {
+	if e := ch.replies.refused(); e != nil {
+		return &gpp.TestError{Code: "redis.reply", Message: e.Error()}
+	}
+	return &gpp.TestError{Code: "redis.connection", Message: missing.Error()}
 }
 func discover(ctx context.Context, s worker.Session, p gpp.TestParams) gpp.TestResult {
 	return test(ctx, s, p)
@@ -106,8 +120,8 @@ func discover(ctx context.Context, s worker.Session, p gpp.TestParams) gpp.TestR
 func health(ctx context.Context, s worker.Session, p gpp.TestParams) gpp.HealthResult {
 	start := time.Now()
 	c, e := settings(p.Connection)
+	var ch channel
 	if e == nil {
-		var ch channel
 		ch, e = c.open(ctx, s, p.Connection)
 		if e == nil {
 			defer ch.client.Close()
@@ -115,7 +129,7 @@ func health(ctx context.Context, s worker.Session, p gpp.TestParams) gpp.HealthR
 		}
 	}
 	if e != nil {
-		return gpp.HealthResult{State: "UNREACHABLE", Message: missing.Error()}
+		return gpp.HealthResult{State: "UNREACHABLE", Message: failed(ch).Message}
 	}
 	return gpp.HealthResult{State: "HEALTHY", LatencyMs: time.Since(start).Milliseconds()}
 }
@@ -136,6 +150,9 @@ func suggest(ctx context.Context, s worker.Session, p gpp.SuggestParams) gpp.Sug
 		return gpp.Suggestions{}
 	}
 	dbs, complete := listing(ch, c.Connection.Database)
+	if ch.replies.refused() != nil {
+		return gpp.Suggestions{}
+	}
 	opts := gpp.SuggestedField{Source: "the server", Complete: complete}
 	for _, db := range dbs {
 		opts.Options = append(opts.Options, gpp.SuggestedOption{Value: strconv.Itoa(db)})

@@ -175,6 +175,14 @@ func execute(ctx context.Context, s worker.Session, p gpp.ExecuteParams) (gpp.To
 	default:
 		out, e = r.inspect(ch, cell)
 	}
+	if refusal := ch.replies.refused(); refusal != nil && !r.write {
+		// A read with a refused reply fails with the limit that the reply
+		// passed: also where the read does without the answer, as with the
+		// key count of redis_info, or reports another failure for it, as
+		// FT.INFO does when it cannot tell the version of Redis. A change
+		// reports its own outcome.
+		e = refusal
+	}
 	if e != nil {
 		return empty, e
 	}

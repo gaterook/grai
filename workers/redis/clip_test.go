@@ -3,6 +3,7 @@ package redis
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -93,20 +94,36 @@ func TestClippedNamesReleaseTheirReplies(t *testing.T) {
 }
 
 // fakeRedis answers RESP2 commands on in-memory connections. reply returns the
-// raw answer to a command, or "" for an unknown command.
+// raw answer to a command, or "" for an unknown command. An answer that ends
+// in hangUp closes the connection after the rest of it.
 type fakeRedis struct {
 	reply func(args []string) string
-	// connection replaces the default connection settings when set.
-	connection obj
-	conns      sync.WaitGroup
+	// connection and advanced replace the default connection settings when
+	// set.
+	connection, advanced obj
+	// chunk, when set, is the most bytes the server writes at once, so that a
+	// reply reaches the client in pieces of that size.
+	chunk int
+	// secure, when set, has the server speak TLS with it.
+	secure *tls.Config
+	// tcp has the connections go over loopback TCP sockets instead.
+	tcp   bool
+	conns sync.WaitGroup
 }
+
+// hangUp ends an answer that closes the connection after it.
+const hangUp = "\x00hang up"
 
 func (f *fakeRedis) config() gpp.ConnectionConfig {
 	c := f.connection
 	if c == nil {
 		c = obj{"host": "redis.test", "tls": false}
 	}
-	return gpp.ConnectionConfig{ID: "fake", Type: "redis", Name: "Fake Redis", Config: raw(obj{"connection": c})}
+	settings := obj{"connection": c}
+	if f.advanced != nil {
+		settings["advanced"] = f.advanced
+	}
+	return gpp.ConnectionConfig{ID: "fake", Type: "redis", Name: "Fake Redis", Config: raw(settings)}
 }
 
 // run calls a tool through execute, as the core does, with a change approved
@@ -163,6 +180,9 @@ func (f *fakeRedis) session() worker.Session {
 	sealed := map[string]json.RawMessage{}
 	return worker.Session{
 		Dial: func(context.Context, string) (net.Conn, error) {
+			if f.tcp {
+				return f.loopback()
+			}
 			client, server := net.Pipe()
 			f.conns.Add(1)
 			go f.serve(server)
@@ -182,10 +202,42 @@ func (f *fakeRedis) session() worker.Session {
 		},
 	}
 }
+
+// loopback returns a TCP connection to a server of its own on the loopback
+// interface.
+func (f *fakeRedis) loopback() (net.Conn, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	defer l.Close()
+	client, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		return nil, err
+	}
+	server, err := l.Accept()
+	if err != nil {
+		client.Close()
+		return nil, err
+	}
+	f.conns.Add(1)
+	go f.serve(server)
+	return client, nil
+}
 func (f *fakeRedis) serve(conn net.Conn) {
 	defer f.conns.Done()
 	defer conn.Close()
+	if f.secure != nil {
+		conn = tls.Server(conn, f.secure)
+		defer conn.Close()
+	}
 	r := bufio.NewReader(conn)
+	// Answers go out through a buffer of their own, so that sending one
+	// allocates nothing.
+	buf := make([]byte, 64<<10)
+	if f.chunk > 0 {
+		buf = buf[:min(len(buf), f.chunk)]
+	}
 	for {
 		args, err := readCommand(r)
 		if err != nil {
@@ -196,7 +248,15 @@ func (f *fakeRedis) serve(conn net.Conn) {
 		if out == "" {
 			out = "-ERR unknown command\r\n"
 		}
-		if _, err := io.WriteString(conn, out); err != nil {
+		out, end := strings.CutSuffix(out, hangUp)
+		for len(out) > 0 {
+			n := copy(buf, out)
+			if _, err := conn.Write(buf[:n]); err != nil {
+				return
+			}
+			out = out[n:]
+		}
+		if end {
 			return
 		}
 	}

@@ -327,7 +327,10 @@ func (r request) get(ch channel, s worker.Session, cell int, budget int64) (obj,
 		}
 		names := keys{cell: cell}
 		for i := 0; i < 50 && count < n; i++ {
-			reply, e := ch.do(verb, k, pos, "COUNT", max(1, n-count))
+			// COUNT is a hint, so a batch cut to a tenth of it reads on from
+			// its cursor as any batch does. A small hash or set in a compact
+			// encoding comes whole whatever it says.
+			reply, _, e := ch.sized(max(1, n-count), func(hint int) []any { return []any{verb, k, pos, "COUNT", hint} })
 			if e != nil {
 				return nil, e
 			}
@@ -393,12 +396,14 @@ func (r request) get(ch channel, s worker.Session, cell int, budget int64) (obj,
 				return nil, bad
 			}
 		}
-		cmd := []any{"LRANGE", k, offset, offset + n - 1}
-		if typ == "zset" {
-			cmd[0] = "ZRANGE"
-			cmd = append(cmd, "WITHSCORES")
-		}
-		reply, e := ch.do(cmd...)
+		// A page cut to a tenth of the elements ends with a cursor to the
+		// next one, as any page that does not reach the end of the key does.
+		reply, _, e := ch.sized(n, func(n int) []any {
+			if typ == "zset" {
+				return []any{"ZRANGE", k, offset, offset + n - 1, "WITHSCORES"}
+			}
+			return []any{"LRANGE", k, offset, offset + n - 1}
+		})
 		if e != nil {
 			return nil, e
 		}
@@ -438,10 +443,13 @@ func (r request) get(ch channel, s worker.Session, cell int, budget int64) (obj,
 			}
 			end = "(" + pos
 		}
-		reply, e := ch.do("XREVRANGE", k, end, "-", "COUNT", n+1)
+		// One entry more than the page shows tells whether entries follow. A
+		// page cut to a tenth of the entries is the page of that limit.
+		reply, asked, e := ch.sized(n, func(n int) []any { return []any{"XREVRANGE", k, end, "-", "COUNT", n + 1} })
 		if e != nil {
 			return nil, e
 		}
+		n = asked
 		rows := arr(reply)
 		more, short, wide, full := len(rows) > n, false, false, false
 		// The fields kept on this page. The first entry may hold more than
@@ -705,7 +713,10 @@ func (r request) scan(ch channel, s worker.Session, cell int) (obj, error) {
 	for iterations < 50 && time.Since(start) < 2*time.Second {
 		iterations++
 		r.cmd[1] = pos
-		reply, e := ch.do(r.cmd...)
+		// r.cmd is SCAN cursor MATCH pattern COUNT hint, then TYPE and a type
+		// at times; a batch cut to a tenth of the hint reads on from its
+		// cursor as any batch does.
+		reply, _, e := ch.sized(r.limit, func(hint int) []any { r.cmd[5] = hint; return r.cmd })
 		if e != nil {
 			return nil, e
 		}

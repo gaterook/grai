@@ -66,23 +66,30 @@ func TestScoresKeepNumbersAndInfinities(t *testing.T) {
 }
 
 // Real servers answer the reads of redis_get with strings. Any other element,
-// such as a nested array, an error or a RESP3 type that go-redis reads even
-// on a RESP2 connection, is refused rather than kept whole or lost.
+// such as a nested array or an error, is refused rather than kept whole or
+// lost. RESP3 types, which go-redis would read even on a RESP2 connection, and
+// lines longer than GRAI reads are refused by the guard before go-redis reads
+// them.
 func TestReadsRefuseRepliesOfOtherShapes(t *testing.T) {
-	for _, tc := range []struct{ name, typ, answer string }{
-		{"nested list element", "list", respArray(respBulk("a"), respArray(respBulk("b")))},
-		{"error element", "list", respArray(respBulk("a"), "-ERR "+strings.Repeat("e", 100_000)+"\r\n")},
-		{"double", "list", respArray(",nan\r\n")},
-		{"map", "list", respArray("%1\r\n+a\r\n+b\r\n")},
-		{"boolean", "list", respArray("#t\r\n")},
-		{"big number", "list", respArray("(12345678901234567890\r\n")},
-		{"nested hash value", "hash", respArray(respBulk("0"), respArray(respBulk("f"), respArray(respBulk("v"))))},
-		{"hash field that is a number", "hash", respArray(respBulk("0"), respArray(respInt(5), respBulk("v")))},
-		{"nested set member", "set", respArray(respBulk("0"), respArray(respArray()))},
-		{"score that is NaN", "zset", respArray(respBulk("m"), ",nan\r\n")},
-		{"stream field that is a number", "stream", respArray(respArray(respBulk("1-0"), respArray(respInt(1), respBulk("v"))))},
-		{"nested stream value", "stream", respArray(respArray(respBulk("1-0"), respArray(respBulk("f"), respArray())))},
-		{"nested stream ID", "stream", respArray(respArray(respArray(), respArray(respBulk("f"), respBulk("v"))))},
+	for _, tc := range []struct {
+		name, typ, answer string
+		err               error
+	}{
+		{"nested list element", "list", respArray(respBulk("a"), respArray(respBulk("b"))), mismatch},
+		{"error element", "list", respArray(respBulk("a"), "-ERR "+strings.Repeat("e", 1000)+"\r\n"), mismatch},
+		{"long error element", "list", respArray(respBulk("a"), "-ERR "+strings.Repeat("e", 100_000)+"\r\n"), replyLine},
+		{"double", "list", respArray(",nan\r\n"), replyType},
+		{"map", "list", respArray("%1\r\n+a\r\n+b\r\n"), replyType},
+		{"boolean", "list", respArray("#t\r\n"), replyType},
+		{"big number", "list", respArray("(12345678901234567890\r\n"), replyType},
+		{"nested hash value", "hash", respArray(respBulk("0"), respArray(respBulk("f"), respArray(respBulk("v")))), mismatch},
+		{"hash field that is a number", "hash", respArray(respBulk("0"), respArray(respInt(5), respBulk("v"))), mismatch},
+		{"nested set member", "set", respArray(respBulk("0"), respArray(respArray())), mismatch},
+		{"score that is NaN", "zset", respArray(respBulk("m"), ",nan\r\n"), replyType},
+		{"score that is a double", "zset", respArray(respBulk("m"), ",1.5\r\n"), replyType},
+		{"stream field that is a number", "stream", respArray(respArray(respBulk("1-0"), respArray(respInt(1), respBulk("v")))), mismatch},
+		{"nested stream value", "stream", respArray(respArray(respBulk("1-0"), respArray(respBulk("f"), respArray()))), mismatch},
+		{"nested stream ID", "stream", respArray(respArray(respArray(), respArray(respBulk("f"), respBulk("v")))), mismatch},
 	} {
 		f := &fakeRedis{reply: func(args []string) string {
 			switch args[0] {
@@ -97,12 +104,13 @@ func TestReadsRefuseRepliesOfOtherShapes(t *testing.T) {
 			}
 			return ""
 		}}
-		if _, err := f.run(t, "redis_get", obj{"key": "k"}, gpp.Limits{}); err == nil || err.Error() != "Redis sent a reply that does not match the command." {
+		if _, err := f.run(t, "redis_get", obj{"key": "k"}, gpp.Limits{}); err != tc.err {
 			t.Errorf("%s: %v", tc.name, err)
 		}
 	}
 
-	// Strings, and the doubles of a RESP3 sorted set, are read as before.
+	// Strings, and the scores of a RESP2 sorted set, which are text, are read
+	// as before.
 	f := &fakeRedis{reply: func(args []string) string {
 		switch {
 		case args[0] == "TYPE" && args[1] == "z":
@@ -116,7 +124,7 @@ func TestReadsRefuseRepliesOfOtherShapes(t *testing.T) {
 		case args[0] == "LRANGE":
 			return respArray(respBulk("a"), respBulk("b"), respBulk(""))
 		case args[0] == "ZRANGE":
-			return respArray(respBulk("m1"), ",1.5\r\n", respBulk("m2"), ",inf\r\n", respBulk("m3"), ",-inf\r\n")
+			return respArray(respBulk("m1"), respBulk("1.5"), respBulk("m2"), respBulk("inf"), respBulk("m3"), respBulk("-inf"))
 		}
 		return ""
 	}}
@@ -397,13 +405,17 @@ func TestManyFieldsOfOneNameCostLittle(t *testing.T) {
 // empty field takes in JSON, so the first entry of a page keeps at most
 // maxEntryFields fields. An entry with more shows its first ones, numbered in
 // the order Redis sent them, and says how many it has and that the rest
-// cannot be read.
+// cannot be read. The guard lets an entry hold at most 131,072 fields, the
+// 262,144 elements it accepts ahead of a reply; an entry of 300,000 fields is
+// refused before go-redis reads it.
 func TestStreamEntriesKeepABoundedNumberOfFields(t *testing.T) {
-	rows := make([]string, 0, 600_000)
+	const entryFields = maxReplyAhead / 2
+	rows := make([]string, 0, 2*300_000)
 	for range 300_000 {
 		rows = append(rows, respBulk(""), respBulk(""))
 	}
-	answer := respArray(respArray(respBulk("1-0"), respArray(rows...)))
+	answer := respArray(respArray(respBulk("1-0"), respArray(rows[:2*entryFields]...)))
+	refused := respArray(respArray(respBulk("1-0"), respArray(rows...)))
 	f := &fakeRedis{reply: func(args []string) string {
 		switch args[0] {
 		case "TYPE":
@@ -428,15 +440,20 @@ func TestStreamEntriesKeepABoundedNumberOfFields(t *testing.T) {
 	entries := out["value"].([]any)
 	fields := entries[0].(obj)["fields"].(obj)
 	last := fmt.Sprintf("‹#%d›", maxEntryFields)
-	want := []any{"A stream entry has 300000 fields; only the first 65536 are shown, and redis_get cannot read the rest.", numberedNote}
+	want := []any{fmt.Sprintf("A stream entry has %d fields; only the first 65536 are shown, and redis_get cannot read the rest.", entryFields), numberedNote}
 	if len(entries) != 1 || len(fields) != maxEntryFields || fields[""] != "" || fields[last] != "" || out["truncated"] != true || out["nextCursor"] != nil || fmt.Sprint(out["notes"]) != fmt.Sprint(want) {
 		t.Fatalf("%d entries, %d fields, truncated %v, notes %v", len(entries), len(fields), out["truncated"], out["notes"])
 	}
-	// go-redis keeps the reply of 3.6 MB as 600,000 strings, about 13 MiB,
-	// and the fields kept take about 22 MiB more, 35 MiB with the race
-	// detector; numbering every field allocated 82 MiB.
+	// go-redis keeps the reply of 1.6 MB as 262,144 strings, about 6 MiB,
+	// and the fields kept take about 22 MiB more; numbering every field of
+	// an entry of 300,000 allocated 82 MiB.
 	if n > 64<<20 {
 		t.Fatalf("one call allocated %d MiB", n>>20)
+	}
+	answer = refused
+	n = allocated(func() { _, err = f.run(t, "redis_get", obj{"key": "x"}, limits) })
+	if err != replyAhead || n > 8<<20 {
+		t.Fatalf("an entry of 300,000 fields: %v after %d MiB", err, n>>20)
 	}
 }
 

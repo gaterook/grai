@@ -105,8 +105,9 @@ const (
 	// A result within the byte limit can still be too large for the frame
 	// that carries it to the core, where it travels twice.
 	frameTooLarge = worker.PublicError("The Redis result is too large to send in one answer. Ask for fewer elements.")
-	// A change was sent and Redis answered, so it may have been applied: the
-	// person checks the data before asking for it again.
+	// A change was sent, and Redis answered it in a way GRAI cannot show, or
+	// its answer was refused or never arrived, so it may have been applied:
+	// the person checks the data before asking for it again.
 	unconfirmed       = worker.PublicError("Redis did not confirm the change. Check the data before submitting another request.")
 	unconfirmedList   = worker.PublicError("Redis did not confirm the change. Check the list before submitting another request.")
 	unconfirmedStream = worker.PublicError("Redis did not confirm the change. Check the stream before submitting another request.")
@@ -608,17 +609,69 @@ type channel struct {
 	tls    bool
 	ctx    context.Context
 	client *client.Client
+	// replies is what the commands of the call share with the guards of the
+	// client's connections.
+	replies *replies
 }
 
+// do sends one command and returns its reply. It fails with the limit that a
+// refused reply of the call passed, and with refused after any other failure.
 func (ch channel) do(commands ...any) (any, error) {
+	v, err := ch.send(commands...)
+	return v, ch.failure(err)
+}
+
+// send is do, except that it fails with the error of go-redis, which tells an
+// error reply of Redis from a reply that never came or that the guard refused.
+// Once a reply of the call was refused, it sends nothing and fails with the
+// refusal.
+func (ch channel) send(commands ...any) (any, error) {
+	if e := ch.replies.refused(); e != nil {
+		return nil, e
+	}
 	v, err := ch.client.Do(ch.ctx, commands...).Result()
 	if errors.Is(err, client.Nil) {
-		return nil, nil
+		v, err = nil, nil
 	}
-	if err != nil {
-		return nil, refused
+	ch.replies.answered(err == nil)
+	return v, err
+}
+
+// failure returns the error that a call reports for a failure of send.
+func (ch channel) failure(err error) error {
+	if err == nil {
+		return nil
 	}
-	return v, nil
+	if e := ch.replies.refused(); e != nil {
+		return e
+	}
+	return refused
+}
+
+// answer reports whether err is an error reply of Redis, which read the
+// command and did not run it.
+func answer(err error) bool {
+	var reply client.Error
+	return errors.As(err, &reply)
+}
+
+// sized sends a command whose reply GRAI sizes itself with a count: a range of
+// LRANGE or ZRANGE, or the COUNT of SCAN, HSCAN, SSCAN or XREVRANGE. command
+// returns the command for a count. When the guard refuses the reply for its
+// size, the command is sent again, on a new connection, with a tenth of the
+// count, and the later sized commands of the call ask for a tenth of theirs.
+// That happens once per call. sized returns the count it asked for last.
+func (ch channel) sized(n int, command func(int) []any) (any, int, error) {
+	if e := ch.replies.refused(); e != nil {
+		return nil, n, e
+	}
+	n = ch.replies.scale(n)
+	v, e := ch.do(command(n)...)
+	if ch.replies.shrink(e, n) {
+		n = ch.replies.scale(n)
+		v, e = ch.do(command(n)...)
+	}
+	return v, n, e
 }
 func (c config) open(ctx context.Context, s worker.Session, conn gpp.ConnectionConfig) (channel, error) {
 	t, a := c.Connection, c.Advanced
@@ -628,7 +681,8 @@ func (c config) open(ctx context.Context, s worker.Session, conn gpp.ConnectionC
 	tlsOn := t.TLS == true || t.TLS == "auto"
 	if t.TLS == "auto" && conn.Env != gpp.EnvProd && t.CACertificate == "" {
 		// Probe an anonymous PING only. A failed TLS negotiation must never
-		// cause a second connection carrying cleartext credentials.
+		// cause a second connection carrying cleartext credentials. The probe
+		// reads one buffer of 128 bytes itself, so it needs no guard.
 		plain, e := s.Dial(ctx, addr)
 		if e == nil {
 			plain.SetDeadline(time.Now().Add(timeout))
@@ -680,25 +734,41 @@ func (c config) open(ctx context.Context, s worker.Session, conn gpp.ConnectionC
 		}
 	}
 	cmdTimeout := time.Millisecond * time.Duration(a.CommandTimeoutMs)
+	// Every connection is read through a guard, above the TLS that GRAI runs
+	// itself, so that the reply to the HELLO that go-redis sends first on each
+	// one is checked as well.
+	calls := &replies{}
 	cli := client.NewClient(&client.Options{Addr: addr, Username: c.Credentials.User, Password: password, DB: t.Database, Protocol: 2, PoolSize: 1, MaxRetries: -1, DialerRetries: 1, DialTimeout: timeout, ReadTimeout: cmdTimeout, WriteTimeout: cmdTimeout, ContextTimeoutEnabled: true, DisableIdentity: true,
-		Dialer: func(parent context.Context, _, _ string) (net.Conn, error) {
+		Dialer: func(parent context.Context, _, _ string) (guarded net.Conn, err error) {
+			var socket net.Conn
+			// go-redis dials in goroutines of its own, and after failed dials it
+			// dials again in one that recovers no panic: a panic here would end
+			// the worker and every call it serves.
+			defer func() {
+				if recover() != nil {
+					if socket != nil {
+						socket.Close()
+					}
+					guarded, err = nil, missing
+				}
+			}()
 			call, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
-			socket, err := s.Dial(call, addr)
+			socket, err = s.Dial(call, addr)
 			if err != nil {
 				return nil, missing
 			}
 			if !tlsOn {
-				return socket, nil
+				return calls.wrap(socket), nil
 			}
 			secure := tls.Client(socket, trust)
 			if secure.HandshakeContext(call) != nil {
 				socket.Close()
 				return nil, missing
 			}
-			return secure, nil
+			return calls.wrap(secure), nil
 		}})
-	ch = channel{tlsOn, ctx, cli}
+	ch = channel{tlsOn, ctx, cli, calls}
 	if a.NoTouch {
 		_, _ = ch.do("CLIENT", "NO-TOUCH", "ON")
 	}
