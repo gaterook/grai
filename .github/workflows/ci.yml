@@ -64,6 +64,14 @@ jobs:
           go test -count=1 ./internal/vault/...
           go test -count=1 -run '^TestInstallerJava$' ./scripts
           go test -count=1 -run '^TestMCPB' ./internal/cli ./internal/e2e
+      - name: Exercise database file grants in the macOS sandbox
+        if: matrix.os == 'darwin'
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          go test -count=1 -run '^Test(MacProfile|CommittedFiles|NativeWorkersGet)' ./internal/gpp
+          (cd workers/sql && go test -count=1 -run '^TestNativeHost' .)
+          (cd workers/duckdb && go test -count=1 -run '^TestNativeHost' .)
       - name: Check worker memory caps and disposable workers on macOS and Windows
         if: matrix.os == 'darwin' || (matrix.os == 'windows' && matrix.arch == 'amd64')
         shell: bash
