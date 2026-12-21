@@ -107,12 +107,12 @@ func TestNativeRoutingContract(t *testing.T) {
 		kind, _, tool := strings.Cut(k, "/")
 		if !tool {
 			kinds[kind] = true
-		} else if kind != "h2" && kind != "msaccess" {
+		} else if !jdbc(kind) {
 			pairs++
 		}
 	}
 	selection, e := allNativeTypes(kinds)
-	if e != nil || pairs != 461 {
+	if e != nil || pairs != 457 {
 		t.Fatal(e, pairs)
 	}
 	libraries := map[string]string{}
@@ -126,20 +126,26 @@ func TestNativeRoutingContract(t *testing.T) {
 		}
 		libraries[g.module] = g.library
 	}
-	for _, kind := range []string{"h2", "msaccess", "mcp-server"} {
+	if len(libraries) != 23 {
+		t.Fatalf("expected 23 Go workers, got %d", len(libraries))
+	}
+	for _, kind := range []string{"duckdb", "h2", "msaccess", "mcp-server"} {
 		if _, e := groupFor(kind); e == nil {
 			t.Fatal(kind)
 		}
 	}
-	delete(kinds, "sqlite")
-	if _, err := allNativeTypes(kinds); err == nil {
-		t.Fatal("accepted incomplete routing")
+	for _, kind := range []string{"sqlite", "duckdb", "h2", "msaccess"} {
+		delete(kinds, kind)
+		if _, err := allNativeTypes(kinds); err == nil {
+			t.Fatalf("accepted routing without %s", kind)
+		}
+		kinds[kind] = true
 	}
 }
 
 func TestNativeDescriptorsAndDefaultRoutes(t *testing.T) {
 	data, err := nativeDescriptors("../../workers/descriptors")
-	if err != nil || len(data) != 50 {
+	if err != nil || len(data) != 49 {
 		t.Fatal(len(data), err)
 	}
 	raw, err := os.ReadFile("testdata/contract.json")
@@ -165,7 +171,7 @@ func TestNativeDescriptorsAndDefaultRoutes(t *testing.T) {
 		idx.Assets = append(idx.Assets, packages.Asset{ID: "go-" + name, Platform: target, Manifest: manifest})
 	}
 	got, err := buildContract(idx)
-	if err != nil || len(got) != 50+461 {
+	if err != nil || len(got) != 49+457 {
 		t.Fatal(err, len(got))
 	}
 	for key, digest := range got {
@@ -173,7 +179,7 @@ func TestNativeDescriptorsAndDefaultRoutes(t *testing.T) {
 			t.Errorf("descriptor drift: %s", key)
 		}
 	}
-	for _, id := range []string{"h2", "msaccess"} {
+	for _, id := range []string{"h2", "msaccess", "duckdb"} {
 		idx.Assets = append(idx.Assets, packages.Asset{ID: id, Manifest: json.RawMessage(`{"types":[{"id":"` + id + `"}]}`)})
 	}
 	if err := checkRouting(idx, target); err != nil {
@@ -184,17 +190,16 @@ func TestNativeDescriptorsAndDefaultRoutes(t *testing.T) {
 	}
 	idx.Assets[1].Platform = ""
 	if err := checkRouting(idx, target); err == nil {
-		t.Fatal("accepted a third JVM connector")
+		t.Fatal("accepted an unrecognized JVM connector")
 	}
 	idx.Assets[1].Platform = target
-	idx.Assets[len(idx.Assets)-1] = idx.Assets[len(idx.Assets)-2]
+	duck := &idx.Assets[len(idx.Assets)-1]
+	duck.ID, duck.Platform = "go-duckdb", target
+	if err := checkRouting(idx, target); err == nil {
+		t.Fatal("accepted a native DuckDB worker")
+	}
+	*duck = idx.Assets[len(idx.Assets)-2]
 	if err := checkRouting(idx, target); err == nil {
 		t.Fatal("accepted duplicate JDBC packages")
-	}
-}
-
-func TestDuckDBTarget(t *testing.T) {
-	if duckDBArch("windows", "arm64") != "amd64" || duckDBArch("linux", "arm64") != "arm64" || duckDBArch("darwin", "arm64") != "arm64" {
-		t.Fatal("unexpected DuckDB target")
 	}
 }

@@ -129,7 +129,7 @@ func pack(root, out, version, target string, write bool) error {
 			return err
 		}
 		if !jdbc(m.ID) || m.Version == "" || len(m.Types) != 1 || m.Types[0].ID != m.ID || seen[m.ID] {
-			return fmt.Errorf("expected only H2 and Access JARs, invalid or duplicate module %q", path)
+			return fmt.Errorf("expected only DuckDB, H2 and Access JARs, invalid or duplicate module %q", path)
 		}
 		seen[m.ID] = true
 		if err = add(stage, m.ID, path, manifest, ""); err != nil {

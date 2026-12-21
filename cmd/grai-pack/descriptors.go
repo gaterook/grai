@@ -12,9 +12,9 @@ import (
 
 const descriptorDir = "workers/descriptors"
 
-func jdbc(kind string) bool { return kind == "h2" || kind == "msaccess" }
+func jdbc(kind string) bool { return kind == "duckdb" || kind == "h2" || kind == "msaccess" }
 
-// Only the two retained drivers supply their descriptors from a JAR. All
+// Only JDBC drivers supply their descriptors from a JAR. All
 // other descriptors are reviewed source inputs, pinned by the same hashes as
 // the original plugin manifests.
 func nativeDescriptors(dir string) (map[string]json.RawMessage, error) {
@@ -97,7 +97,7 @@ func exportDescriptors(root string) error {
 // Check the exact routing as well as the contract. A full reference JAR or
 // a wrong-platform worker in the release is a build failure.
 func checkRouting(idx packages.Index, platform string) error {
-	var hosts, java, native int
+	var hosts, java, workers, native int
 	seen := map[string]bool{}
 	for _, a := range idx.Assets {
 		if seen[a.ID] {
@@ -119,6 +119,7 @@ func checkRouting(idx packages.Index, platform string) error {
 			java++
 			continue
 		}
+		workers++
 		for _, t := range m.Types {
 			g, e := groupFor(t.ID)
 			if e != nil || a.ID != "go-"+g.module || a.Platform != platform {
@@ -127,8 +128,8 @@ func checkRouting(idx packages.Index, platform string) error {
 			native++
 		}
 	}
-	if hosts != 1 || java != 2 || native != 50 {
-		return fmt.Errorf("expected 1 host, 2 JDBC and 50 Go types, got %d, %d, %d", hosts, java, native)
+	if hosts != 1 || java != 3 || workers != 23 || native != 49 {
+		return fmt.Errorf("expected 1 host, 3 JDBC modules and 23 workers for 49 Go types, got %d, %d, %d, %d", hosts, java, workers, native)
 	}
 	return nil
 }

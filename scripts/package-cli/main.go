@@ -37,6 +37,11 @@ func main() {
 		if !ok || a.Platform != runtime.GOOS+"-"+*arch || idx.Version == "" {
 			os.Exit(1)
 		}
+		// Older indexes pin a Go DuckDB worker, even when the SQL
+		// package and the target platform still match.
+		if duckdb, ok := idx.Find("duckdb"); !ok || duckdb.Platform != "" {
+			os.Exit(1)
+		}
 		for _, a := range idx.Assets {
 			if info, err := os.Lstat(filepath.Join("dist", "packages", a.File)); err != nil || !info.Mode().IsRegular() || info.Size() != a.Size {
 				os.Exit(1)

@@ -12,7 +12,7 @@ if [[ ! -f "$overlay" || ! -f dist/runtime/plugin-host.jar ]]; then
 fi
 
 # Only the comparison suite needs the original 22 JVM modules. Keep them
-# outside dist and stage identical bytes for the three retained artifacts.
+# outside dist and stage identical bytes for the host and three JDBC modules.
 work="$(mktemp -d "${TMPDIR:-/tmp}/grai-connectors.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
 runtime="$work/runtime"
@@ -41,9 +41,10 @@ CGO_ENABLED=0 verify -overlay "$overlay" ./internal/ops -run '^Test(PackagedConn
 if [[ "${GRAI_TEST_ALL_TOOLS:-0}" == 1 ]]; then
   export GRAI_REDIS_DOCKER=1 GRAI_INFLUX_DOCKER=1 GRAI_CLICKHOUSE_DOCKER=1
 fi
-export CGO_ENABLED=1
+# Production workers and vet run without cgo. Only the race detector needs it.
+export CGO_ENABLED=0
 go vet ./workers/...
-verify -race ./workers/...
+CGO_ENABLED=1 verify -race ./workers/...
 for mod in workers/*/go.mod; do
   (
     cd "$(dirname "$mod")"
@@ -51,14 +52,14 @@ for mod in workers/*/go.mod; do
       export GRAI_SQL_TEST_DOCKER=1
     fi
     go vet ./...
-    verify -race ./...
+    CGO_ENABLED=1 verify -race ./...
   )
 done
 for engine in sqlserver oracle; do
   (
     cd workers/sql
     go vet -tags "$engine" ./...
-    verify -race -tags "$engine" ./...
+    CGO_ENABLED=1 verify -race -tags "$engine" ./...
   )
 done
 if [[ "${GRAI_TEST_ALL_TOOLS:-0}" == 1 ]]; then

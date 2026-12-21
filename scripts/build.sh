@@ -7,9 +7,9 @@ if (( $# > 1 )) || [[ -n "${1:-}" && "$1" != --mcpb ]]; then
   echo "Usage: bash scripts/build.sh [--mcpb]" >&2
   exit 2
 fi
-VERSION="${VERSION:-$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo "0.7.0")}"
+VERSION="${VERSION:-$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo "0.7.1")}"
 VERSION="${VERSION#v}"
-# Convert git-describe post-tag suffixes (e.g. 0.7.0-2-gf3c5cca[-dirty] or 0.7.0-dirty)
+# Convert git-describe post-tag suffixes (e.g. 0.7.1-2-gf3c5cca[-dirty] or 0.7.1-dirty)
 # into valid SemVer 2.0.0 build metadata (+2.gf3c5cca) so builds ahead of a tag are never
 # treated as pre-releases older than that tag.
 if [[ "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)-([0-9]+)-g([0-9a-f]+)(-dirty)?$ ]]; then
@@ -47,16 +47,6 @@ if [[ ! "$VERSION" =~ ^[a-zA-Z0-9][a-zA-Z0-9.+_-]*$ || ! "$ARCH" =~ ^(amd64|arm6
   echo "Invalid CLI version or target architecture" >&2
   exit 1
 fi
-# An Intel build on Apple silicon runs the Go build tools under Rosetta 2, so
-# the cgo DuckDB worker is compiled and validated as on an Intel Mac.
-if [[ "$OS" == darwin && "$ARCH" == amd64 && "$("$GO_BIN" env GOHOSTARCH)" == arm64 ]]; then
-  if ! /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
-    echo "An amd64 build on Apple silicon needs Rosetta 2: softwareupdate --install-rosetta" >&2
-    exit 1
-  fi
-  export GOARCH=amd64
-  echo "==> Running the Go build tools under Rosetta 2 for darwin/amd64..."
-fi
 if [[ "${GRAI_CONNECTOR_BUILD:-go}" != go ]]; then
   echo "Only the Go distribution is supported. Use scripts/check-go-connectors.sh for the JVM comparison." >&2
   exit 1
@@ -70,13 +60,13 @@ if [[ "${1:-}" == --mcpb && -f "$DIST/packages/overlay.json" ]] &&
 else
   if [[ "${SKIP_JVM:-0}" != 1 ]]; then
     source "$ROOT/scripts/jvm-tools.sh"
-    echo "==> Building plugin-host, H2 and Microsoft Access..."
-    (cd "$ROOT/jvm" && "$MVN_BIN" -q -pl plugin-host,modules/h2,modules/msaccess -am -DskipTests package)
+    echo "==> Building plugin-host, DuckDB, H2 and Microsoft Access..."
+    (cd "$ROOT/jvm" && "$MVN_BIN" -q -pl plugin-host,modules/duckdb,modules/h2,modules/msaccess -am -DskipTests package)
     mkdir -p "$DIST/runtime/modules"
     cp "$ROOT/jvm/plugin-host/target/plugin-host.jar" "$DIST/runtime/plugin-host.jar"
     # Clear modules from earlier builds, including the former all-JVM layout.
     rm -f "$DIST/runtime/modules/"*.jar
-    for module in h2 msaccess; do
+    for module in duckdb h2 msaccess; do
       cp "$ROOT/jvm/modules/$module/target/$module-"*.jar "$DIST/runtime/modules/"
     done
   fi

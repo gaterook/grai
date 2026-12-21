@@ -46,7 +46,7 @@ func TestMacProfileLiteralGrantsEnforced(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	spec := HostSpec{ID: "go-duckdb", SandboxMode: SandboxTrustedFirstParty, ReadWriteFiles: []string{file, file + ".wal", secret, vault}}
+	spec := HostSpec{ID: "duckdb", SandboxMode: SandboxTrustedFirstParty, ReadWriteFiles: []string{file, file + ".wal", secret, vault}}
 	profile := BuildMacSandboxProfile(home, user, filepath.Join(home, "data"), spec, nil)
 	child := exec.CommandContext(t.Context(), "/usr/bin/sandbox-exec", "-p", profile, os.Args[0], "-test.run=^TestMacProfileLiteralGrantsEnforced$")
 	child.Env = []string{"GRAI_TEST_LITERAL_FILE=" + file, "GRAI_TEST_SECRET=" + secret, "GRAI_TEST_VAULT=" + vault}

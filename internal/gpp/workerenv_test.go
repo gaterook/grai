@@ -23,32 +23,23 @@ func envMap(entries []string) map[string]string {
 	return m
 }
 
-// homeKey is the variable through which go-duckdb's driver finds the home.
-func homeKey() string {
-	if runtime.GOOS == "windows" {
-		return "USERPROFILE"
-	}
-	return "HOME"
-}
-
-// Every native worker learns the user's home and the sensitive roots, so
-// that "~" in a local path works and its checks hold in every worker. Only
-// go-duckdb, whose driver needs it, also gets HOME.
+// Keep HOME and USERPROFILE out of the environment. Only the worker's
+// explicit path checks should see the home supplied by the core.
 func TestNativePathEnv(t *testing.T) {
 	user, grai := t.TempDir(), t.TempDir()
 	roots := localpath.SensitiveRoots(localpath.Env{GOOS: runtime.GOOS, UserHome: user, GraiHome: grai})
-	for _, id := range []string{"go-sql", "go-kubernetes", "go-ssh", "go-http", "go-fake", "go-duckdb"} {
-		env := envMap(nativePathEnv(id, user, roots))
-		want := map[string]string{EnvWorkerUserHome: user, localpath.ProtectedPathsEnv: roots.Encode()}
-		if id == "go-duckdb" {
-			want[homeKey()] = user
+	for _, native := range []bool{true, false} {
+		env := envMap(workerPathEnv(native, user, roots))
+		want := map[string]string{localpath.ProtectedPathsEnv: roots.Encode()}
+		if native {
+			want[EnvWorkerUserHome] = user
 		}
 		if len(env) != len(want) {
-			t.Errorf("%s: got %v, want %v", id, env, want)
+			t.Errorf("native=%t: got %v, want %v", native, env, want)
 		}
 		for k, v := range want {
 			if env[k] != v {
-				t.Errorf("%s: %s=%q, want %q", id, k, env[k], v)
+				t.Errorf("native=%t: %s=%q, want %q", native, k, env[k], v)
 			}
 		}
 	}
@@ -60,10 +51,10 @@ func TestNativePathEnv(t *testing.T) {
 	// empty then: it refuses database files instead of guessing a home.
 	unknown := localpath.SensitiveRoots(localpath.Env{GOOS: runtime.GOOS, GraiHome: grai})
 	for _, home := range []string{"", "relative/home"} {
-		for _, id := range []string{"go-sql", "go-duckdb"} {
-			env := envMap(nativePathEnv(id, home, unknown))
+		for _, native := range []bool{true, false} {
+			env := envMap(workerPathEnv(native, home, unknown))
 			if len(env) != 1 || env[localpath.ProtectedPathsEnv] != "[]" {
-				t.Errorf("%s with home %q: %v", id, home, env)
+				t.Errorf("native=%t with home %q: %v", native, home, env)
 			}
 		}
 	}
@@ -77,7 +68,7 @@ func TestNativeWorkersGetTheUserHome(t *testing.T) {
 	t.Setenv("USERPROFILE", user)
 	m, spec := newFakeManager(t, HostManagerConfig{})
 	roots := localpath.SensitiveRoots(localpath.EnvFromOS(m.cfg.GraiHome))
-	for _, id := range []string{"go-sql", "go-duckdb"} {
+	for _, id := range []string{"go-sql", "go-ssh"} {
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		s := spec
 		s.ID = id
@@ -88,9 +79,6 @@ func TestNativeWorkersGetTheUserHome(t *testing.T) {
 		}
 		env := fakeOK(t, h).Env
 		want := map[string]string{EnvWorkerUserHome: user, localpath.ProtectedPathsEnv: roots.Encode()}
-		if id == "go-duckdb" {
-			want[homeKey()] = user
-		}
 		if len(env) != len(want) {
 			t.Errorf("%s: got %v, want %v", id, env, want)
 		}

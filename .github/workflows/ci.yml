@@ -22,7 +22,6 @@ jobs:
           - { os: darwin, arch: amd64, runner: macos-15-intel }
           - { os: darwin, arch: arm64, runner: macos-15 }
           - { os: windows, arch: amd64, runner: windows-2025 }
-          # The Arm CLI uses the x64 DuckDB worker under Windows emulation.
           - { os: windows, arch: arm64, runner: windows-2025 }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -47,6 +46,15 @@ jobs:
           GRAI_TEST_CLI_DIST: ${{ github.workspace }}/dist
           GRAI_TARGET_ARCH: ${{ matrix.arch }}
         run: go test -count=1 -run '^TestCLI(Install|Artifacts)$' ./scripts
+      # The Linux amd64 job runs this in check-go-connectors.sh.
+      - name: Exercise the packaged DuckDB JDBC connector
+        if: (matrix.os == 'linux' && matrix.arch == 'arm64') || (matrix.os == 'darwin' && matrix.arch == 'arm64') || (matrix.os == 'windows' && matrix.arch == 'amd64')
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          GRAI_KEYSTORE: file
+          GRAI_TEST_PACKAGE_DIR: ${{ github.workspace }}/dist/packages
+        run: go test -count=1 -overlay dist/packages/overlay.json -run '^TestPackagedConnectorsJDBC$/^duckdb$' ./internal/ops
       - name: Check user PATH setup, installer and uninstall on Windows
         if: matrix.os == 'windows' && matrix.arch == 'amd64'
         env:
@@ -71,7 +79,6 @@ jobs:
         run: |
           go test -count=1 -run '^Test(MacProfile|CommittedFiles|NativeWorkersGet)' ./internal/gpp
           (cd workers/sql && go test -count=1 -run '^TestNativeHost' .)
-          (cd workers/duckdb && go test -count=1 -run '^TestNativeHost' .)
       - name: Check worker memory caps and disposable workers on macOS and Windows
         if: matrix.os == 'darwin' || (matrix.os == 'windows' && matrix.arch == 'amd64')
         shell: bash

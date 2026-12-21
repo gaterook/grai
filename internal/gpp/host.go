@@ -769,7 +769,7 @@ func BuildMacSandboxProfile(graiHome, userHome, dataDir string, spec HostSpec, c
 // databaseDeniedRoots reuses the worker's sensitive roots. SQL tunnels and
 // cloud drivers still need their credential folders. DuckDB needs none.
 func databaseDeniedRoots(id, userHome string) []string {
-	if id != "go-duckdb" && id != "go-sql" {
+	if id != "duckdb" && id != "go-sql" {
 		return nil
 	}
 	roots := localpath.SensitiveRoots(localpath.Env{GOOS: "darwin", UserHome: userHome}).Paths()
@@ -1304,6 +1304,7 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec, disposable b
 		maxInFlight = 16
 	}
 
+	userHome, _ := os.UserHomeDir()
 	jvmArgs := []string{
 		"-Xlog:disable",
 		"-Xlog:all=warning:stderr",
@@ -1332,6 +1333,10 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec, disposable b
 
 	if spec.Native {
 		jvmArgs = nil
+	} else if spec.ID == "duckdb" {
+		// Expand ~/ against the same home that the core validated. The
+		// worker receives an empty protected list if home is unavailable.
+		jvmArgs = append([]string{"-Duser.home=" + userHome}, jvmArgs...)
 	}
 	sandboxKind := ""
 	var cmdName string
@@ -1339,7 +1344,6 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec, disposable b
 	if !m.cfg.DisableSandbox && runtime.GOOS == "darwin" {
 		if fi, err := os.Stat("/usr/bin/sandbox-exec"); err == nil && !fi.IsDir() {
 			sandboxKind = "sandbox-exec"
-			userHome, _ := os.UserHomeDir()
 			var ports []int
 			if m.cfg.CorePorts != nil {
 				ports = m.cfg.CorePorts()
@@ -1358,9 +1362,9 @@ func (m *HostManager) startHost(ctx context.Context, spec HostSpec, disposable b
 	cmd.Dir = dataDir
 	// Minimal cleared environment (preserving required Windows system vars so JVM/Winsock work).
 	cmd.Env = minimalHostEnv(tmpDir, sandboxKind)
-	if spec.Native {
-		userHome, _ := os.UserHomeDir()
-		cmd.Env = append(cmd.Env, nativePathEnv(spec.ID, userHome, localpath.SensitiveRoots(localpath.EnvFromOS(m.cfg.GraiHome)))...)
+	if spec.Native || spec.ID == "duckdb" {
+		roots := localpath.SensitiveRoots(localpath.EnvFromOS(m.cfg.GraiHome))
+		cmd.Env = append(cmd.Env, workerPathEnv(spec.Native, userHome, roots)...)
 	}
 	google := spec.ID == "go-gcp" || spec.ID == "go-logs"
 	if spec.Native && (google || spec.ID == "go-firebase-rtdb") {
@@ -1715,24 +1719,12 @@ func minimalHostEnv(tmpDir, sandboxKind string) []string {
 	return env
 }
 
-// nativePathEnv returns what every native worker needs to check the local
-// paths in its connections' settings (package localpath): the user's home
-// folder, for "~" and for the sensitive roots inside it, and the core's list
-// of sensitive roots. A worker that cannot learn the home refuses every file
-// that needs those checks. Only go-duckdb also gets HOME (USERPROFILE on
-// Windows), as before: drivers in other workers that look in HOME for
-// settings files of their own find none.
-func nativePathEnv(id, userHome string, roots localpath.Roots) []string {
+// Go workers receive a private variable for ~ expansion. The DuckDB JVM
+// uses user.home. Both validate paths against the core's protected roots.
+func workerPathEnv(native bool, userHome string, roots localpath.Roots) []string {
 	var env []string
-	if filepath.IsAbs(userHome) {
+	if native && filepath.IsAbs(userHome) {
 		env = append(env, EnvWorkerUserHome+"="+userHome)
-		if id == "go-duckdb" {
-			key := "HOME"
-			if runtime.GOOS == "windows" {
-				key = "USERPROFILE"
-			}
-			env = append(env, key+"="+userHome)
-		}
 	}
 	return append(env, localpath.ProtectedPathsEnv+"="+roots.Encode())
 }

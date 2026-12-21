@@ -35,8 +35,8 @@ const memoryCheckInterval = 10 * time.Millisecond
 // When the core asks for a hard limit in gpp.EnvWorkerHardMemoryLimit, the
 // operating system refuses the worker memory beyond it where it can (Linux
 // and Windows). The watchdog sees only memory the Go runtime manages, every
-// 10 ms; the hard limit also counts what C code, such as go-duckdb,
-// allocates, and refuses a large allocation at once.
+// 10 ms. The hard limit also counts memory mapped outside the runtime
+// and refuses a large allocation at once.
 func LimitMemory() int64 {
 	limit := int64(MemoryLimit)
 	capBytes := memoryCap()

@@ -44,7 +44,7 @@ func groupFor(kind string) (nativeGroup, error) {
 		return nativeGroup{"aws-data", "aws"}, nil
 	case "athena", "redshift", "snowflake", "trino", "databricks":
 		return nativeGroup{"warehouses", "warehouses"}, nil
-	case "http", "cloudflare", "kubernetes", "influxdb", "redis", "neo4j", "cassandra", "mongodb", "duckdb", "clickhouse":
+	case "http", "cloudflare", "kubernetes", "influxdb", "redis", "neo4j", "cassandra", "mongodb", "clickhouse":
 		return nativeGroup{kind, kind}, nil
 	case "firebase-rtdb":
 		return nativeGroup{kind, "firebase"}, nil
@@ -68,8 +68,8 @@ func allNativeTypes(kinds map[string]bool) (string, error) {
 		}
 		targets = append(targets, kind)
 	}
-	if len(targets) != 50 || !kinds["h2"] || !kinds["msaccess"] {
-		return "", fmt.Errorf("expected 50 native drivers plus H2 and Access, found %d native drivers in %d types", len(targets), len(kinds))
+	if len(targets) != 49 || !kinds["duckdb"] || !kinds["h2"] || !kinds["msaccess"] {
+		return "", fmt.Errorf("expected 49 native drivers plus DuckDB, H2 and Access, found %d native drivers in %d types", len(targets), len(kinds))
 	}
 	return strings.Join(targets, ","), nil
 }
@@ -114,16 +114,6 @@ func buildNative(idx *packages.Index, out, target, selection string, descriptors
 	return nil
 }
 
-// Upstream supplies an x64 DuckDB library for Windows. Use the Windows
-// x64 emulation layer for this single worker on Arm. The CLI, index and
-// remaining Go workers retain the requested architecture.
-func duckDBArch(goos, arch string) string {
-	if goos == "windows" && arch == "arm64" {
-		return "amd64"
-	}
-	return arch
-}
-
 func compileArchive(g nativeGroup, kinds []string, types []json.RawMessage, target string, save func(string) error) error {
 	goos, arch, ok := strings.Cut(target, "-")
 	if !ok || goos == "" || arch == "" {
@@ -131,14 +121,6 @@ func compileArchive(g nativeGroup, kinds []string, types []json.RawMessage, targ
 	}
 	// Named Go files must be inside this module to import internal/worker.
 	dirRoot := "workers"
-	cgo := "0"
-	if g.library == "duckdb" {
-		arch = duckDBArch(goos, arch)
-		if goos != runtime.GOOS || (arch != runtime.GOARCH && goos != "windows") {
-			return fmt.Errorf("build DuckDB natively on %s", target)
-		}
-		cgo = "1"
-	}
 	if _, err := os.Stat(filepath.Join("workers", g.library, "go.mod")); err == nil {
 		dirRoot = filepath.Join("workers", g.library)
 	}
@@ -182,14 +164,14 @@ func main(){worker.Serve(%s,driver.Drivers())}
 		cmd = exec.Command("go", "build", "-trimpath", "-ldflags", "-s -w", "-o", binary, "main.go")
 		cmd.Dir = dir
 	}
-	cmd.Env = append(os.Environ(), "CGO_ENABLED="+cgo, "GOOS="+goos, "GOARCH="+arch)
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS="+goos, "GOARCH="+arch)
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("build %s for %s: %w", g.module, target, err)
 	}
 	// With stdin closed, the worker checks its complete tool and capability
 	// registrations and exits without starting a connection.
-	if goos == runtime.GOOS && (arch == runtime.GOARCH || g.library == "duckdb") {
+	if goos == runtime.GOOS && arch == runtime.GOARCH {
 		if out, err := exec.Command(binary).CombinedOutput(); err != nil {
 			return fmt.Errorf("validate %s registrations: %w: %s", g.module, err, out)
 		}

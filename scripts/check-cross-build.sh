@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Compile the CLI and all pure Go workers. An index is specific to the
-# distribution target and cannot be reused across platforms. DuckDB is
-# built and exercised on the packaging machine with its native toolchain.
+# Compile the CLI and all Go workers without cgo. An index is specific to
+# the distribution target and cannot be reused across platforms.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export GOWORK=off CGO_ENABLED=0
@@ -14,7 +13,6 @@ for os in "$@"; do
     go build -trimpath ./workers/...
     for mod in workers/*/go.mod; do
       case "$mod" in
-        workers/duckdb/go.mod) continue ;;
         workers/sql/go.mod)
           for tag in '' sqlserver oracle; do
             (cd workers/sql && go build -trimpath -ldflags '-s -w' -tags "$tag" -o /dev/null .)

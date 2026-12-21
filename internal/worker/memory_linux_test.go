@@ -131,7 +131,7 @@ func mapOutsideGo(t *testing.T, env ...string) (mib int, errText string) {
 }
 
 // TestWorkerMemoryCapHardLimitStopsMappings maps memory outside the Go
-// runtime, as C code such as go-duckdb does, which the watchdog cannot see:
+// runtime, which the watchdog cannot see:
 // the hard limit refuses it near the limit, and without the variable nothing
 // does.
 func TestWorkerMemoryCapHardLimitStopsMappings(t *testing.T) {

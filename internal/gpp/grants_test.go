@@ -138,7 +138,7 @@ func TestMacProfileDatabaseReadDenials(t *testing.T) {
 	}
 	user := t.TempDir()
 	home := filepath.Join(user, "grai")
-	for _, id := range []string{"go-duckdb", "go-sql"} {
+	for _, id := range []string{"duckdb", "go-sql"} {
 		spec := HostSpec{ID: id, SandboxMode: SandboxTrustedFirstParty, ReadOnlyPaths: []string{user}}
 		profile := BuildMacSandboxProfile(home, user, filepath.Join(home, "data"), spec, nil)
 		lastDeny := strings.LastIndex(profile, "(deny file-read* file-write*")
@@ -147,7 +147,7 @@ func TestMacProfileDatabaseReadDenials(t *testing.T) {
 		}
 		for _, path := range []string{".ssh", ".aws", ".claude", "Library/Application Support/Google", "Library/LaunchAgents"} {
 			denied := strings.Contains(profile[lastDeny:], sbplQuote(filepath.Join(user, path)))
-			want := id == "go-duckdb" || path != ".ssh" && path != ".aws"
+			want := id == "duckdb" || path != ".ssh" && path != ".aws"
 			if denied != want {
 				t.Errorf("%s: deny %s = %t, want %t", id, path, denied, want)
 			}
