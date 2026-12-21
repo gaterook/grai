@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -242,20 +241,99 @@ func TestRejectBadPayloadAndMetadata(t *testing.T) {
 	}
 }
 
+// countingTransport records every request that reaches the network layer.
+type countingTransport struct {
+	next  http.RoundTripper
+	hosts []string
+}
+
+func (c *countingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.hosts = append(c.hosts, r.URL.Host)
+	return c.next.RoundTrip(r)
+}
+
+func useTransport(t *testing.T, rt http.RoundTripper) *countingTransport {
+	t.Helper()
+	c := &countingTransport{next: rt}
+	old := downloadTransport
+	downloadTransport = c
+	t.Cleanup(func() { downloadTransport = old })
+	return c
+}
+
 func TestPackageMirrors(t *testing.T) {
-	for _, raw := range []string{"http://example.com", "https://user:pass@localhost/a", "ftp://example.com", "https:///path"} {
-		u, err := url.Parse(raw)
-		if err != nil || allowedMirror(u) {
-			t.Fatalf("unexpected mirror acceptance: %v, %v", raw, err)
+	a, archive, _ := testPackage(t)
+	counter := useTransport(t, http.DefaultTransport)
+	// Refused bases never reach the network.
+	for _, raw := range []string{"http://example.com", "https://user:pass@localhost/a", "ftp://example.com", "https:///path", "https://example.com/a?x=1", "https://example.com/a?", "http://192.168.1.10/a", "http://localhost.example.com"} {
+		err := Prefetch(t.Context(), t.TempDir(), raw, a)
+		if err == nil || len(counter.hosts) != 0 {
+			t.Fatalf("unexpected mirror acceptance: %v, %v, %v", raw, err, counter.hosts)
+		}
+		if strings.Contains(err.Error(), "pass") {
+			t.Fatalf("error reveals credentials: %v", err)
 		}
 	}
-	a, _, _ := testPackage(t)
+
+	// A loopback http mirror may not redirect to plain http elsewhere; the
+	// other host is never contacted and its signed query is never printed.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "http://example.com/archive?token=do-not-log", http.StatusFound)
 	}))
 	defer srv.Close()
-	if err := Prefetch(t.Context(), t.TempDir(), srv.URL, a); err == nil || strings.Contains(err.Error(), "do-not-log") {
+	err := Prefetch(t.Context(), t.TempDir(), srv.URL, a)
+	if err == nil || strings.Contains(err.Error(), "do-not-log") || strings.Contains(err.Error(), "example.com") {
 		t.Fatalf("redirect not safely rejected: %v", err)
+	}
+	if len(counter.hosts) != 1 || !strings.Contains(err.Error(), "unsafe location") {
+		t.Fatalf("redirect reached %v: %v", counter.hosts, err)
+	}
+
+	// An https mirror may not downgrade to plain http, even on loopback.
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("downgraded request sent")
+		w.Write(archive)
+	}))
+	defer plain.Close()
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept-Encoding") != "identity" {
+			t.Errorf("Accept-Encoding = %q", r.Header.Get("Accept-Encoding"))
+		}
+		if r.URL.Path == "/next/"+a.File {
+			w.Write(archive)
+			return
+		}
+		target := plain.URL
+		if r.URL.Query().Get("safe") == "1" {
+			target = "/next"
+		}
+		http.Redirect(w, r, target+"/"+a.File, http.StatusFound)
+	}))
+	defer tlsSrv.Close()
+	counter = useTransport(t, tlsSrv.Client().Transport)
+	if err := Prefetch(t.Context(), t.TempDir(), tlsSrv.URL, a); err == nil || len(counter.hosts) != 1 {
+		t.Fatalf("https to http redirect accepted: %v, %v", err, counter.hosts)
+	}
+
+	// Redirects within https are followed, without a Referer.
+	var referer atomic.Value
+	referer.Store("")
+	safe := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/next/"+a.File {
+			referer.Store(r.Header.Get("Referer"))
+			w.Write(archive)
+			return
+		}
+		http.Redirect(w, r, "/next/"+a.File, http.StatusFound)
+	}))
+	defer safe.Close()
+	counter = useTransport(t, safe.Client().Transport)
+	home := t.TempDir()
+	if err := Prefetch(t.Context(), home, safe.URL, a); err != nil || !Cached(home, a) || len(counter.hosts) != 2 {
+		t.Fatalf("https redirect refused: %v, %v", err, counter.hosts)
+	}
+	if got := referer.Load().(string); got != "" {
+		t.Fatalf("Referer sent: %q", got)
 	}
 }
 

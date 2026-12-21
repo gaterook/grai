@@ -45,15 +45,15 @@ const (
 )
 
 var (
-	ErrNoUpdateAvailable   = errors.New("updater: already on latest version")
-	ErrAssetNotFound       = errors.New("updater: no release asset for target os/arch")
-	ErrMissingChecksum     = errors.New("updater: release asset missing valid SHA-256 checksum")
-	ErrChecksumMismatch    = errors.New("updater: downloaded asset SHA-256 mismatch")
-	ErrSignatureMissing    = errors.New("updater: release asset missing required Ed25519 signature")
-	ErrSignatureInvalid    = errors.New("updater: Ed25519 signature verification failed")
-	ErrArchiveUnsafePath   = errors.New("updater: unsafe archive entry path (zip-slip rejected)")
-	ErrBinaryNotInArchive  = errors.New("updater: target binary not found in archive")
-	ErrInvalidManifest     = errors.New("updater: invalid release manifest")
+	ErrNoUpdateAvailable  = errors.New("updater: already on latest version")
+	ErrAssetNotFound      = errors.New("updater: no release asset for target os/arch")
+	ErrMissingChecksum    = errors.New("updater: release asset missing valid SHA-256 checksum")
+	ErrChecksumMismatch   = errors.New("updater: downloaded asset SHA-256 mismatch")
+	ErrSignatureMissing   = errors.New("updater: release asset missing required Ed25519 signature")
+	ErrSignatureInvalid   = errors.New("updater: Ed25519 signature verification failed")
+	ErrArchiveUnsafePath  = errors.New("updater: unsafe archive entry path (zip-slip rejected)")
+	ErrBinaryNotInArchive = errors.New("updater: target binary not found in archive")
+	ErrInvalidManifest    = errors.New("updater: invalid release manifest")
 )
 
 // ReleaseManifest describes one published GRAI release and its platform assets.
@@ -123,10 +123,31 @@ type Options struct {
 // Updater checks for and atomically applies signed/hashed GRAI binary updates.
 type Updater struct {
 	opts Options
+	f    *fetcher
 }
 
 // New creates an Updater with sensible cross-platform defaults.
+//
+// Every request the Updater sends follows netsafe's rules: https (plain http
+// only to a loopback address), no credentials in URLs, and redirects that
+// never downgrade to plain http. The rules apply to an injected HTTPClient
+// too: New copies it and replaces its CheckRedirect. GRAI's default feed
+// (DefaultManifestURL and the release-by-tag URLs) must also stay on
+// GitHub's hosts for every request and redirect.
 func New(opts Options) *Updater {
+	opts = withDefaults(opts)
+	var hostRule func(string) bool
+	if isDefaultFeed(strings.TrimSpace(opts.ManifestURL)) {
+		hostRule = githubHost
+	}
+	return newUpdater(opts, hostRule)
+}
+
+func newUpdater(opts Options, hostRule func(string) bool) *Updater {
+	return &Updater{opts: opts, f: newFetcher(opts.HTTPClient, "grai-updater/"+opts.CurrentVersion, hostRule)}
+}
+
+func withDefaults(opts Options) Options {
 	if opts.ManifestURL == "" {
 		if env := strings.TrimSpace(os.Getenv("GRAI_UPDATE_URL")); env != "" {
 			opts.ManifestURL = env
@@ -136,9 +157,6 @@ func New(opts Options) *Updater {
 	}
 	if opts.CheckInterval <= 0 {
 		opts.CheckInterval = DefaultCheckInterval
-	}
-	if opts.HTTPClient == nil {
-		opts.HTTPClient = &http.Client{Timeout: 30 * time.Second}
 	}
 	if opts.OS == "" {
 		opts.OS = runtime.GOOS
@@ -156,7 +174,7 @@ func New(opts Options) *Updater {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	return &Updater{opts: opts}
+	return opts
 }
 
 // AutoUpdateDisabled reports whether GRAI_NO_AUTO_UPDATE disables automatic checks.
@@ -339,28 +357,9 @@ func (u *Updater) ApplyAsset(ctx context.Context, newVersion string, asset Asset
 // FetchManifest fetches and normalizes either a direct GRAI manifest.json
 // or a GitHub Releases API response (automatically resolving checksums.txt).
 func (u *Updater) FetchManifest(ctx context.Context) (*ReleaseManifest, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.opts.ManifestURL, nil)
+	body, err := u.f.fetchMetadata(ctx, u.opts.ManifestURL, "the release manifest", "application/json", MaxManifestBytes)
 	if err != nil {
-		return nil, fmt.Errorf("updater: build manifest request: %w", err)
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "grai-updater/"+u.opts.CurrentVersion)
-
-	resp, err := u.opts.HTTPClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("updater: fetch manifest: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("updater: manifest server returned HTTP %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxManifestBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("updater: read manifest: %w", err)
-	}
-	if len(body) > MaxManifestBytes {
-		return nil, fmt.Errorf("%w: manifest exceeds %d bytes", ErrInvalidManifest, MaxManifestBytes)
+		return nil, err
 	}
 
 	// Probe whether this is GitHub Releases JSON (has tag_name) or direct GRAI manifest.json.
@@ -411,7 +410,11 @@ func (u *Updater) parseGitHubRelease(ctx context.Context, raw []byte) (*ReleaseM
 	for _, a := range gh.Assets {
 		lower := strings.ToLower(a.Name)
 		if lower == "checksums.txt" || lower == "sha256sums" || lower == "sha256sums.txt" {
-			if body, err := u.fetchSmallText(ctx, a.BrowserDownloadURL); err == nil {
+			body, err := u.fetchSmallText(ctx, a.BrowserDownloadURL)
+			if errors.Is(err, ErrRefusedURL) {
+				return nil, err
+			}
+			if err == nil {
 				parseChecksumsTxt(body, checksums)
 			}
 		}
@@ -432,7 +435,11 @@ func (u *Updater) parseGitHubRelease(ctx context.Context, raw []byte) (*ReleaseM
 		}
 		var sig string
 		if sigURL, hasSig := sigURLs[a.Name]; hasSig {
-			if s, err := u.fetchSmallText(ctx, sigURL); err == nil {
+			s, err := u.fetchSmallText(ctx, sigURL)
+			if errors.Is(err, ErrRefusedURL) {
+				return nil, err
+			}
+			if err == nil {
 				sig = strings.TrimSpace(s)
 			}
 		}
@@ -456,20 +463,7 @@ func (u *Updater) parseGitHubRelease(ctx context.Context, raw []byte) (*ReleaseM
 }
 
 func (u *Updater) fetchSmallText(ctx context.Context, rawURL string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("User-Agent", "grai-updater/"+u.opts.CurrentVersion)
-	resp, err := u.opts.HTTPClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, MaxManifestBytes))
+	b, err := u.f.fetchMetadata(ctx, rawURL, "a release file", "*/*", MaxManifestBytes)
 	if err != nil {
 		return "", err
 	}
@@ -533,28 +527,10 @@ func findMatchingAsset(assets []AssetInfo, targetOS, targetArch string) *AssetIn
 }
 
 func (u *Updater) downloadAndHash(ctx context.Context, assetURL string) ([]byte, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
-	if err != nil {
-		return nil, "", fmt.Errorf("updater: build download request: %w", err)
-	}
-	req.Header.Set("User-Agent", "grai-updater/"+u.opts.CurrentVersion)
-	resp, err := u.opts.HTTPClient.Do(req)
-	if err != nil {
-		return nil, "", fmt.Errorf("updater: download asset: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("updater: download asset returned HTTP %d", resp.StatusCode)
-	}
 	h := sha256.New()
-	limited := io.LimitReader(resp.Body, MaxDownloadBytes+1)
-	data, err := io.ReadAll(io.TeeReader(limited, h))
+	data, err := u.f.download(ctx, assetURL, "the update archive", MaxDownloadBytes, h)
 	if err != nil {
-		return nil, "", fmt.Errorf("updater: read asset body: %w", err)
-	}
-	if len(data) > MaxDownloadBytes {
-		return nil, "", fmt.Errorf("updater: asset exceeds max size %d bytes", MaxDownloadBytes)
+		return nil, "", err
 	}
 	return data, hex.EncodeToString(h.Sum(nil)), nil
 }
