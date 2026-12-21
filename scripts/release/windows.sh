@@ -50,6 +50,9 @@ else
   curl -fsSL --max-time 240 --proto '=https' --retry 2 "https://cdn.azul.com/zulu/bin/$jre" -o "$stage/$jre"
 fi
 (cd "$stage" && echo "$digest  $jre" | shasum -a 256 -c -)
+# Each target removes its own simulated system JDK while the daemon runs.
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c -o "$stage/amd64/host-jdk/bin/java.exe" ./scripts/release/windows
+cp -R "$stage/amd64/host-jdk" "$stage/arm64/"
 GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go test -c -o "$stage/check.exe" ./scripts/release/windows
 COPYFILE_DISABLE=1 tar -C "$stage" -cf "$work/input.tar" .
 hash=$(shasum -a 256 "$work/input.tar" | awk '{print $1}')

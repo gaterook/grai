@@ -5,6 +5,7 @@ package windows
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +17,28 @@ import (
 	"testing"
 	"time"
 )
+
+// The simulated system JDK answers the version probes used by prefetch.
+// Only the real private runtime can start a connector.
+func TestMain(m *testing.M) {
+	exe, err := os.Executable()
+	if err != nil {
+		panic(err)
+	}
+	if strings.EqualFold(filepath.Base(exe), "java.exe") {
+		if err := os.WriteFile(filepath.Join(filepath.Dir(exe), "used"), nil, 0600); err != nil {
+			panic(err)
+		}
+		switch strings.Join(os.Args[1:], " ") {
+		case "-version", "-XshowSettings:properties -version":
+			fmt.Fprintln(os.Stderr, "    os.arch = amd64")
+			fmt.Fprintln(os.Stderr, `openjdk version "25.0.1"`)
+			return
+		}
+		os.Exit(1)
+	}
+	os.Exit(m.Run())
+}
 
 // TestRelease runs only in scripts/release/windows.sh's temporary guest directory.
 func TestRelease(t *testing.T) {
@@ -77,6 +100,11 @@ func TestRelease(t *testing.T) {
 			checkTests("worker", "TestWorkerMemoryCapHardLimitStopsHeap")
 			checkTests("ops", "TestPackagedConnectors")
 
+			host := filepath.Join(dist, "host-jdk")
+			bin := filepath.Join(host, "bin")
+			t.Setenv("JAVA_HOME", host)
+			t.Setenv("PATH", bin+";"+os.Getenv("PATH"))
+
 			var downloads atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/"+filepath.Base(jres[0]) {
@@ -90,15 +118,72 @@ func TestRelease(t *testing.T) {
 			t.Setenv("GRAI_JAVA_BASE_URL", server.URL)
 			t.Log(run(cli, "version", "--json"))
 			run(cli, "packages", "prefetch")
+			if _, err := os.Stat(filepath.Join(bin, "used")); err != nil || downloads.Load() != 0 {
+				t.Fatalf("expected prefetch to probe system Java without downloading it: marker %v, requests %d", err, downloads.Load())
+			}
+			type daemonStatus struct {
+				PID       int
+				JavaPath  string
+				JavaMajor int
+			}
+			getStatus := func() daemonStatus {
+				t.Helper()
+				raw := run(cli, "status", "--json")
+				var st daemonStatus
+				if json.Unmarshal([]byte(raw), &st) != nil || st.PID <= 0 {
+					t.Fatal(raw)
+				}
+				return st
+			}
+			run(cli, "daemon")
+			defer run(cli, "stop")
+			pid := getStatus().PID
+			// Remove the binary itself: the live daemon retains its own PATH.
+			// Windows may hold the executable briefly after a version probe.
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				err := os.Remove(filepath.Join(bin, "java.exe"))
+				if err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal(err)
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			run(cli, "packages", "prepare", "duckdb")
+			server.Close() // Reuse and dispatch must work offline.
+			if downloads.Load() != 1 {
+				t.Fatalf("expected one JRE download after losing system Java, got %d", downloads.Load())
+			}
+			jre := "jre"
+			if arch == "arm64" {
+				jre = "jre-x64"
+			}
+			java := filepath.Join(home, "runtime", jre, "bin", "java.exe")
+			props := run(java, "-XshowSettings:properties", "-version")
+			if !strings.Contains(props, "os.arch = amd64") || !strings.Contains(props, `version "25.`) {
+				t.Fatalf("expected private x64 Java 25 at %s:\n%s", java, props)
+			}
+			// Stat the handle so Windows records the original file ID before
+			// another prepare can replace the launcher at this path.
+			launcher, err := os.Open(java)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := launcher.Stat()
+			launcher.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
 			run(cli, "packages", "prepare", "duckdb")
 			status := run(cli, "packages", "status")
 			assets, err := filepath.Glob(filepath.Join(dist, "packages", "*.gz"))
-			if err != nil || downloads.Load() != 1 || strings.Count(status, "cached")+strings.Count(status, "active") != len(assets) || !strings.Contains(status, "duckdb") {
+			if err != nil || strings.Count(status, "cached")+strings.Count(status, "active") != len(assets) || !strings.Contains(status, "duckdb") {
 				t.Fatalf("JRE requests: %d, packages:\n%s", downloads.Load(), status)
 			}
 
 			t.Log(len(assets), "packages cached, DuckDB prepared with a private x64 JRE")
-			defer run(cli, "stop")
 			for _, kind := range []string{"sqlite", "duckdb"} {
 				cfg := map[string]any{"file": filepath.Join(root, "notes.duckdb")}
 				if kind == "sqlite" {
@@ -129,6 +214,17 @@ func TestRelease(t *testing.T) {
 				t.Fatal(health)
 			}
 			t.Log(run(cli, "activity", "--verify-chain"))
+			st := getStatus()
+			if st.PID != pid || st.JavaMajor != 25 || !strings.EqualFold(st.JavaPath, java) {
+				t.Fatalf("expected daemon %d to start DuckDB with %s, got %+v", pid, java, st)
+			}
+			after, err := os.Stat(st.JavaPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !os.SameFile(before, after) {
+				t.Fatalf("private Java launcher was replaced: %s", java)
+			}
 		})
 	}
 }
