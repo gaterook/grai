@@ -90,7 +90,7 @@ func TestRowLimitAndBinarySearchSizeLimit(t *testing.T) {
 	}
 }
 
-func TestLargestArrayBinarySearchAndUTF8TextCut(t *testing.T) {
+func TestLargestArrayPrefixAndUTF8TextCut(t *testing.T) {
 	items := make([]map[string]any, 4000)
 	for i := range items {
 		items[i] = map[string]any{"name": fmt.Sprintf("pod-%d", i), "spec": strings.Repeat("y", 200)}

@@ -3,7 +3,7 @@
 //     (truncating text cells at 200 chars while keeping structured cells intact)
 //   - Trims table rows by binary search to fit maxResponseBytes (floor 1024)
 //   - Drops largest binary blocks first with descriptive size notes
-//   - Binary-searches the largest top-level JSON array in structuredContent
+//   - Keeps the longest fitting prefix of the largest top-level JSON array
 //   - Truncates text at valid UTF-8 code-point boundaries with a truncation note
 //   - Computes canonical SHA-256 and short text preview for audit rows
 package limit
@@ -36,24 +36,26 @@ func Limit(masked gpp.ToolResult, limits gpp.Limits, elapsedMs int64) gpp.ToolRe
 	if masked.Table != nil {
 		return limitTable(masked, limits, maxBytes, elapsedMs)
 	}
-	if Size(masked) <= maxBytes {
+	decoded, structuredBytes := measureJSON(masked.StructuredContent)
+	size := contentSize(masked.Content) + structuredBytes
+	if size <= maxBytes {
 		return masked
 	}
-	cut := withoutLargeBinaries(masked, maxBytes)
-	if Size(cut) <= maxBytes {
-		cut.Truncated = true
-		cut.TruncatedReason = "size_limit"
+	cut := withoutLargeBinaries(masked, maxBytes, size)
+	contentBytes := contentSize(cut.Content)
+	if contentBytes+structuredBytes <= maxBytes {
 		return cut
 	}
-	if len(cut.StructuredContent) > 0 {
-		cut = cutLargestArray(cut, maxBytes)
+	if obj, ok := decoded.(map[string]any); ok {
+		if data, changed := cutLargestArray(obj, maxBytes, contentBytes); changed {
+			cut.StructuredContent = data
+			structuredBytes = int64(len(data))
+			cut.Truncated = true
+			cut.TruncatedReason = "size_limit"
+		}
 	}
-	if Size(cut) > maxBytes {
-		cut = cutText(cut, maxBytes)
-	}
-	if !cut.Truncated {
-		cut.Truncated = true
-		cut.TruncatedReason = "size_limit"
+	if contentBytes+structuredBytes > maxBytes {
+		return cutText(cut, maxBytes, structuredBytes)
 	}
 	return cut
 }
@@ -354,9 +356,8 @@ func cellString(v any) string {
 
 // ── Binary Dropping, Array Trimming & Text Truncation ───────────────────────────────────────────
 
-func withoutLargeBinaries(r gpp.ToolResult, maxBytes int64) gpp.ToolResult {
+func withoutLargeBinaries(r gpp.ToolResult, maxBytes, curSize int64) gpp.ToolResult {
 	content := append([]gpp.Content(nil), r.Content...)
-	curSize := Size(r)
 	changed := false
 	for curSize > maxBytes {
 		largest := -1
@@ -420,69 +421,51 @@ func binaryNote(c gpp.Content, more string) string {
 	return b.String()
 }
 
-func cutLargestArray(r gpp.ToolResult, maxBytes int64) gpp.ToolResult {
-	dec, err := canonical.DecodeValue(r.StructuredContent)
-	if err != nil {
-		return r
-	}
-	obj, ok := dec.(map[string]any)
-	if !ok {
-		return r
-	}
-	largestKey := ""
-	var largestBytes int64 = -1
-	for k, v := range obj {
-		if arr, isArr := v.([]any); isArr {
-			if b, err := canonical.Marshal(arr); err == nil && int64(len(b)) > largestBytes {
-				largestKey = k
-				largestBytes = int64(len(b))
+// The decoded object belongs to Limit. Measure array elements rather
+// than encoding the entire object for every candidate prefix. Only the
+// object that fits will be serialized.
+func cutLargestArray(obj map[string]any, maxBytes, contentBytes int64) (json.RawMessage, bool) {
+	var key string
+	var largest int64
+	for k, value := range obj {
+		if arr, ok := value.([]any); ok && k != "truncated" {
+			n := canonical.DecodedSize(arr)
+			if n > largest || (n == largest && k < key) {
+				key, largest = k, n
 			}
 		}
 	}
-	if largestKey == "" {
-		return r
+	if largest == 0 {
+		return nil, false
 	}
-
-	all := obj[largestKey].([]any)
-	var contentBytes int64
-	for _, c := range r.Content {
-		contentBytes += contentCost(c)
-	}
-	fullStructured, _ := canonical.Marshal(obj)
-	// Account for adding `"truncated":true` (~17 bytes) safely during binary search by building exact object.
-	lo, hi := 0, len(all)
-	for lo < hi {
-		mid := (lo + hi + 1) / 2
-		obj[largestKey] = all[:mid]
-		obj["truncated"] = true
-		cand, _ := canonical.Marshal(obj)
-		if contentBytes+int64(len(cand)) <= maxBytes {
-			lo = mid
-		} else {
-			hi = mid - 1
-		}
-	}
-	_ = fullStructured
-	obj[largestKey] = all[:lo]
+	all := obj[key].([]any)
+	obj[key] = all[:0]
 	obj["truncated"] = true
-	finalBytes, _ := canonical.Marshal(obj)
-
-	out := r
-	out.StructuredContent = json.RawMessage(finalBytes)
-	out.Truncated = true
-	out.TruncatedReason = "size_limit"
-	return out
+	base := canonical.DecodedSize(obj)
+	if base > maxBytes {
+		// Even the empty array and its siblings cannot fit. Leave the
+		// original in place for cutText to discard without serializing it.
+		return nil, false
+	}
+	budget := maxBytes - contentBytes - base
+	keep := 0
+	for _, item := range all {
+		n := canonical.DecodedSize(item)
+		if keep != 0 {
+			n++ // comma between elements
+		}
+		if n > budget {
+			break
+		}
+		budget -= n
+		keep++
+	}
+	obj[key] = all[:keep]
+	data, err := canonical.Marshal(obj)
+	return data, err == nil
 }
 
-func cutText(r gpp.ToolResult, maxBytes int64) gpp.ToolResult {
-	var structuredBytes int64
-	if len(r.StructuredContent) > 0 {
-		if canon, err := canonical.MarshalJSONRaw(r.StructuredContent); err == nil {
-			structuredBytes = int64(len(canon))
-		} else {
-			structuredBytes = int64(len(r.StructuredContent))
-		}
-	}
+func cutText(r gpp.ToolResult, maxBytes, structuredBytes int64) gpp.ToolResult {
 	budget := maxBytes - structuredBytes
 	if budget < 0 {
 		budget = 0
