@@ -275,6 +275,23 @@ func (e *Engine) RevokeOwnClientGrant(ctx context.Context, clientName, endpointS
 	return n, nil
 }
 
+// ConsoleSnapshotForEndpoint marks the grants this app can revoke. RevokeOwnClientGrant
+// repeats the check at the time of the action, independent of the widget.
+func (e *Engine) ConsoleSnapshotForEndpoint(ctx context.Context, clientName, slug string) (ConsoleSnapshot, error) {
+	snap, err := e.ConsoleSnapshotForClient(ctx, clientName)
+	if err != nil {
+		return ConsoleSnapshot{}, err
+	}
+	if strings.TrimSpace(slug) == "" {
+		slug = store.DefaultEndpointSlug
+	}
+	for i := range snap.Clients {
+		g := &snap.Clients[i]
+		g.Own = g.Endpoint == slug && sameLabel(g.Name, clientName)
+	}
+	return snap, nil
+}
+
 // RestoreClientGrant restores one verified grant by ID from the signed-in console.
 // The store records the person's action in the same transaction.
 func (e *Engine) RestoreClientGrant(ctx context.Context, id string) error {

@@ -552,6 +552,7 @@ type AuditChainUI struct {
 
 // ClientSummary matches ui/screens/console.js renderClients().
 type ClientSummary struct {
+	Own        bool   `json:"own,omitempty"`
 	ID         string `json:"id"`
 	GrantID    string `json:"grantId"`
 	Name       string `json:"name"`

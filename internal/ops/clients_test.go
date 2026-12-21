@@ -223,6 +223,15 @@ func TestRevokeOwnClientGrant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	snap, err := eng.ConsoleSnapshotForEndpoint(ctx, "Codex\u200B", "")
+	if err != nil || len(snap.Clients) != 3 {
+		t.Fatalf("client snapshot: %v, %v", snap.Clients, err)
+	}
+	for _, grant := range snap.Clients {
+		if grant.Own != (grant.ID == codex.ID) {
+			t.Fatalf("incorrect widget access: %+v", grant)
+		}
+	}
 	for _, target := range []string{"cursor", "Cursor", cursor.ID, codexOther.ID, "cg_missing"} {
 		if _, err := eng.RevokeOwnClientGrant(ctx, "codex", "", target, "mcp:codex", "x"); !errors.Is(err, ErrNotOwnClient) || !errors.Is(err, ErrAccessDenied) {
 			t.Fatalf("target %q: expected ErrNotOwnClient, got %v", target, err)

@@ -1182,14 +1182,17 @@ export function mountConsole(win, options = {}) {
 
       const actTd = doc.createElement('td');
       actTd.className = 'gw-table__cell--actions';
-      if (active) {
-        const revokeBtn = doc.createElement('button');
-        revokeBtn.type = 'button';
-        revokeBtn.className = 'gw-btn gw-btn--danger-ghost gw-btn--sm';
-        revokeBtn.textContent = 'Revoke grant';
-        revokeBtn.addEventListener('click', () => void revokeClient(client.grantId || client.id || client.name));
-        actTd.appendChild(revokeBtn);
-      }
+      const id = client.grantId || client.id;
+      const action = transport.mode === 'loopback'
+        ? (active ? 'revoke' : 'restore')
+        : (active && client.own === true ? 'revoke' : 'open');
+      const button = doc.createElement('button');
+      button.type = 'button';
+      button.className = `gw-btn gw-btn--${action === 'revoke' ? 'danger-ghost' : 'secondary'} gw-btn--sm`;
+      button.textContent = { revoke: 'Revoke grant', restore: 'Restore grant', open: 'Open in GRAI' }[action];
+      button.disabled = action !== 'open' && !id;
+      button.addEventListener('click', () => void changeGrant(action, id, button));
+      actTd.appendChild(button);
       tr.appendChild(actTd);
       tbody.appendChild(tr);
     }
@@ -1386,18 +1389,34 @@ export function mountConsole(win, options = {}) {
     }
   };
 
-  const revokeClient = async grantId => {
-    if (!grantId || destroyed) return;
+  const changeGrant = async (action, grantId, button) => {
+    if (button.disabled || destroyed) return;
+    button.disabled = true;
     showError('');
+    showNotice('');
     try {
       if (transport.mode === 'loopback') {
-        await transport.requestHttp('POST', `/api/clients/${encodeURIComponent(grantId)}/revoke`, {});
+        const res = await transport.requestHttp('POST', `/api/clients/${encodeURIComponent(grantId)}/${action}`, {});
+        await loadAll();
+        if (res?.warning) showNotice(res.warning);
+      } else if (action === 'revoke') {
+        const res = await transport.callTool('revoke_grant', { grantId });
+        if (res?.isError) throw new Error(toolErrorText(res) || 'Could not revoke access.');
+        // The app cannot fetch another snapshot after revoking itself.
+        for (const grant of clients) {
+          if (grant.own) grant.status = 'revoked';
+        }
+        renderClients();
+        showNotice('Access revoked. To restore it, open the Clients tab in GRAI.');
       } else {
-        await transport.callTool('revoke_grant', { grantId });
+        const res = await transport.callTool('open_in_grai', { screen: 'console' });
+        if (res?.isError) throw new Error(toolErrorText(res) || 'Could not open GRAI.');
+        showNotice('Choose Clients in the GRAI console to manage access.');
       }
-      await loadAll();
     } catch (err) {
-      showError(err?.message || 'Could not revoke grant.');
+      showError(err?.message || 'Could not manage client access.');
+    } finally {
+      button.disabled = false;
     }
   };
 

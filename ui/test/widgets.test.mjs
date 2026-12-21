@@ -3911,3 +3911,59 @@ test('connection-edit wires Quick-Paste secret safety, discovery picker with exi
 
 
 
+
+test('only the signed-in console restores grants and it sends the grant ID', async t => {
+  const posted = [];
+  const clients = [
+    { name: 'Codex', grantId: 'cg_old', endpoint: 'dev', status: 'revoked' },
+    { name: 'Codex', grantId: 'cg_active', endpoint: 'other', status: 'active' },
+  ];
+  const h = createWindow(consoleHtml, {
+    mode: 'loopback',
+    bootstrap: { mode: 'loopback', csrfToken: 'test-csrf', initialData: { clients } },
+    fetchImpl: async (url, init) => {
+      if (init.method === 'POST') posted.push(url);
+      return { ok: true, status: 200, text: async () => '{}' };
+    },
+  });
+  const app = mountConsole(h.win);
+  t.after(() => app.destroy());
+  await settle();
+  const buttons = [...h.el('clients-tbody').querySelectorAll('button')];
+  assert.deepEqual(buttons.map(b => b.textContent), ['Restore grant', 'Revoke grant']);
+  buttons[0].click();
+  await settle();
+  assert.deepEqual(posted, ['/api/clients/cg_old/restore']);
+});
+
+test('the widget only revokes its own grant and opens the console for other grants', async t => {
+  const h = createWindow(consoleHtml);
+  const app = mountConsole(h.win);
+  t.after(() => app.destroy());
+  await h.initialize();
+  await settle();
+  const snapshot = h.calls().find(c => c.params.name === 'grai_console_snapshot');
+  await h.reply(snapshot, { structuredContent: { clients: [
+    { name: 'Codex', endpoint: 'dev', grantId: 'cg_1', status: 'active', own: true },
+    { name: 'Codex', endpoint: 'other', grantId: 'cg_2', status: 'active' },
+    { name: 'Cursor', endpoint: 'dev', grantId: 'cg_3', status: 'revoked' },
+  ] } });
+  await settle();
+  const buttons = [...h.el('clients-tbody').querySelectorAll('button')];
+  assert.deepEqual(buttons.map(b => b.textContent), ['Revoke grant', 'Open in GRAI', 'Open in GRAI']);
+  buttons[2].click();
+  await settle();
+  const open = h.calls().at(-1);
+  assert.equal(open.params.name, 'open_in_grai');
+  assert.deepEqual(open.params.arguments, { screen: 'console' });
+  await h.reply(open, { structuredContent: { opened: true } });
+  buttons[0].click();
+  await settle();
+  const revoke = h.calls().at(-1);
+  assert.equal(revoke.params.name, 'revoke_grant');
+  assert.deepEqual(revoke.params.arguments, { grantId: 'cg_1' });
+  await h.reply(revoke, { structuredContent: { revoked: true } });
+  await settle();
+  assert.equal(h.calls().at(-1), revoke);
+  assert.match(h.el('console-notice').textContent, /Access revoked/);
+});

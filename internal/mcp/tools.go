@@ -959,7 +959,7 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 		return structuredToolResult("Connection saved", res), nil
 
 	case "console_state", "grai_console_snapshot":
-		snap, err := s.engine.ConsoleSnapshotForClient(ctx, s.clientName)
+		snap, err := s.engine.ConsoleSnapshotForEndpoint(ctx, s.clientName, s.endpointSlug)
 		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
