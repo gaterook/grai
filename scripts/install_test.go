@@ -148,7 +148,15 @@ func TestInstallerJava(t *testing.T) {
 	t.Setenv("GRAI_SKIP_RUNTIME", "0")
 	t.Setenv("GRAI_BASE_URL", server.URL)
 	t.Setenv("GRAI_JAVA_BASE_URL", server.URL+"/java")
-	t.Setenv("PATH", filepath.Join(javaHome, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
+	path := os.Getenv("PATH")
+	if runtime.GOOS == "windows" {
+		// Get-Command can return multiple java.exe entries. The first
+		// one must work independently of later installations.
+		second := filepath.Join(root, "second java", "bin")
+		write(filepath.Join(second, "java.exe"), stub)
+		path = second + string(os.PathListSeparator) + path
+	}
+	t.Setenv("PATH", filepath.Join(javaHome, "bin")+string(os.PathListSeparator)+path)
 	t.Setenv("JAVA_HOME", "")
 	t.Setenv("TEST_JAVA_MAJOR", "21")
 	run := func(wantError string, flags ...string) {

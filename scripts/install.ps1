@@ -299,7 +299,7 @@ function Find-GraiJava([string]$RuntimeDir) {
             if (Test-GraiJava $java) { return $java }
         }
     }
-    $command = Get-Command java.exe -CommandType Application -ErrorAction SilentlyContinue
+    $command = Get-Command java.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($command -and (Test-GraiJava $command.Source)) { return $command.Source }
 }
 
