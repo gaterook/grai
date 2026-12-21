@@ -118,7 +118,22 @@ func TestAutoUpdateCLIE2E(t *testing.T) {
 		}
 		before = live
 	}
+	// Both clients keep an old bridge alive while the installed daemon
+	// drains. They must reconnect without reviving their old release.
+	bridges := []*liveMCPClient{startLiveMCP(t, stale, home, "codex"), startLiveMCP(t, stale, home, "claude-desktop")}
+	bridges[0].Initialize("codex")
+	bridges[1].Initialize("claude-desktop")
 	apply("9.9.9", updater.SourceUpdate)
+	for _, bridge := range bridges {
+		info := toolStructured(t, bridge.CallTool("grai_status", nil))
+		if info["version"] != "9.9.9" {
+			t.Fatalf("reconnected to wrong release: %+v", info)
+		}
+		bridge.Close()
+	}
+	if current, err := daemon.ReadMeta(home); err != nil || current.Instance != before.Instance {
+		t.Fatalf("handoff race: %+v %v", current, err)
+	}
 	if got, _ := os.ReadFile(bin); !bytes.Equal(got, next) {
 		t.Fatal("installed bytes differ")
 	}
