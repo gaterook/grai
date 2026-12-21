@@ -813,16 +813,13 @@ func (e *Engine) ListApprovalsForClient(ctx context.Context, clientName string, 
 
 // clientLabel is the name a client's grant and approvals carry for clientName.
 func clientLabel(clientName string) string {
-	if name := strings.TrimSpace(clientName); name != "" {
-		return name
-	}
-	return "mcp-client"
+	return NormalizeClientLabel(clientName)
 }
 
 // sameClient reports whether label names the client clientName, matched as client grants
-// match names.
+// match names: normalized, then without regard to case.
 func sameClient(label, clientName string) bool {
-	return strings.EqualFold(strings.TrimSpace(label), clientLabel(clientName))
+	return sameLabel(label, clientName)
 }
 
 // GetApprovalForClient returns an approval the client asked for, and ErrNotFound for any
@@ -1130,7 +1127,7 @@ func (e *Engine) buildApprovalCard(ctx context.Context, a store.Approval, reader
 		IconDataURI:    iconDataURI,
 		Environment:    envStr,
 		Endpoint:       a.EndpointSlug,
-		Client:         a.ClientLabel,
+		Client:         cardClientLabel(a.ClientLabel),
 		Status:         statusLower,
 		Digest:         digest,
 		ExpiresAt:      time.UnixMilli(a.ExpiresAt).UTC().Format(time.RFC3339),
@@ -1707,99 +1704,47 @@ func (e *Engine) DisableEndpoint(ctx context.Context, slugOrID, actor, reason st
 	return ep, nil
 }
 
-// RevokeClientGrant immediately revokes an MCP client grant (by ID or client name) and audits it.
+// RevokeClientGrant turns off an app's GRAI access, for the person (the CLI, GRAI's page):
+// a grant by its ID, or by a name every active grant of that label, on every endpoint.
+// Each revocation is audited. Over MCP an app turns off only its own access
+// (RevokeOwnClientGrant).
 func (e *Engine) RevokeClientGrant(ctx context.Context, idOrName, actor, reason string) error {
 	key := strings.TrimSpace(idOrName)
 	if key == "" {
 		return fmt.Errorf("%w: client grant id or name is required", ErrInvalidInput)
 	}
 	grant, err := e.store.GetClientGrant(ctx, key)
-	if errors.Is(err, store.ErrNotFound) {
-		grants, lerr := e.store.ListClientGrants(ctx, "")
-		if lerr != nil {
-			return lerr
-		}
-		found := false
-		for _, g := range grants {
-			if strings.EqualFold(g.ClientName, key) && g.Status == "active" {
-				grant = g
-				found = true
-				break
-			}
-		}
-		if !found {
-			return ErrNotFound
-		}
-	} else if err != nil {
+	if err == nil {
+		return e.revokeClientGrant(ctx, grant, actor, reason)
+	}
+	if !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
-
-	if err := e.store.RevokeClientGrant(ctx, grant.ID); err != nil {
+	grants, err := e.store.ListClientGrants(ctx, "")
+	if err != nil {
 		return err
 	}
-	if actor == "" {
-		actor = "local-user"
+	n := 0
+	for _, g := range grants {
+		if g.Status != "active" || !sameLabel(g.ClientName, key) {
+			continue
+		}
+		if err := e.revokeClientGrant(ctx, g, actor, reason); err != nil {
+			return err
+		}
+		n++
 	}
-	_ = e.store.AppendSetupChange(ctx, &audit.SetupChangeRow{
-		What:       "revoke-client-grant",
-		Subject:    grant.ClientName + " (" + grant.ID + ")",
-		ChangeFrom: "active",
-		ChangeTo:   "revoked",
-		Reason:     reason,
-		ByActor:    actor,
-	})
-	_, _ = e.store.UpdateAuditHeadAnchor(ctx)
+	if n == 0 {
+		return ErrNotFound
+	}
 	return nil
 }
 
-// EnsureClientGrant ensures clientName has an active grant for endpointSlug.
-// Auto-grants on first contact for the unified default endpoint; refuses disabled endpoints and revoked grants.
+// EnsureClientGrant ensures clientName has an active grant for endpointSlug and records
+// that it was seen. Auto-grants on first contact; refuses an endpoint that fails its
+// integrity check or is disabled, and a label with a revoked grant there.
 func (e *Engine) EnsureClientGrant(ctx context.Context, clientName, endpointSlug string) (store.ClientGrant, store.Endpoint, error) {
-	if strings.TrimSpace(endpointSlug) == "" {
-		endpointSlug = store.DefaultEndpointSlug
-	}
-	if strings.TrimSpace(clientName) == "" {
-		clientName = "mcp-client"
-	}
-	ep, err := e.store.GetEndpointBySlug(ctx, endpointSlug)
-	if err != nil {
-		return store.ClientGrant{}, store.Endpoint{}, err
-	}
-	if !store.VerifyEndpoint(e.vault, ep) {
-		return store.ClientGrant{}, store.Endpoint{}, fmt.Errorf("%w: endpoint %s failed integrity check", ErrAccessDenied, ep.Slug)
-	}
-	if !ep.Enabled {
-		return store.ClientGrant{}, store.Endpoint{}, fmt.Errorf("%w: endpoint %s is disabled", ErrAccessDenied, ep.Slug)
-	}
-
-	grants, err := e.store.ListClientGrants(ctx, ep.ID)
-	if err != nil {
-		return store.ClientGrant{}, store.Endpoint{}, err
-	}
-	for _, g := range grants {
-		if strings.EqualFold(g.ClientName, clientName) {
-			if g.Status != "active" || g.RevokedAt != nil {
-				return store.ClientGrant{}, store.Endpoint{}, fmt.Errorf("%w: client %q access to endpoint %q was revoked", ErrAccessDenied, clientName, ep.Slug)
-			}
-			_ = e.store.TouchClientGrant(ctx, g.ID)
-			return g, ep, nil
-		}
-	}
-
-	id, err := randomPrefixedID("cg_")
-	if err != nil {
-		return store.ClientGrant{}, store.Endpoint{}, err
-	}
-	g := store.ClientGrant{
-		ID:         id,
-		ClientName: clientName,
-		EndpointID: ep.ID,
-		Status:     "active",
-	}
-	if err := e.store.CreateClientGrant(ctx, &g); err != nil {
-		return store.ClientGrant{}, store.Endpoint{}, err
-	}
-	return g, ep, nil
+	return e.clientGrant(ctx, clientName, endpointSlug, 0)
 }
 
 // ── Form Tickets & WebCrypto Decryption ─────────────────────────────────────────────────────────

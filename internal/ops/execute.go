@@ -1919,7 +1919,7 @@ func (e *Engine) RequestPolicyChange(ctx context.Context, req RequestPolicyChang
 		EndpointID:    ep.ID,
 		EndpointSlug:  ep.Slug,
 		ClientID:      g.ID,
-		ClientLabel:   clientName,
+		ClientLabel:   g.ClientName,
 		ConnectionID:  conn.ID,
 		Connection:    conn.Name,
 		Env:           gpp.ParseEnv(conn.Env),

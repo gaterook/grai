@@ -251,7 +251,7 @@ func coreTools() []mcpToolDef {
 		},
 		{
 			Name:        "list_clients",
-			Description: "List MCP clients (codex, claude-desktop, claude-code, cursor) and their endpoint grants.",
+			Description: "List the apps that connected to GRAI, by the name each app gave itself, and whether the person turned each off. A name is a label, not a proof of identity.",
 			InputSchema: objSchema(map[string]any{}),
 			Annotations: roAnn(),
 		},
@@ -278,11 +278,11 @@ func coreTools() []mcpToolDef {
 		},
 		{
 			Name:        "revoke_client",
-			Description: "Immediately revoke an MCP client's access grant (tightening operation, audited).",
+			Description: "Turn off GRAI access for this app (the name it connected with). Any program on this computer can connect under any name, so this is an off switch, not a lock. Other apps are turned off or on by the person in GRAI's console.",
 			InputSchema: objSchema(map[string]any{
-				"client": strProp("Client grant ID (cg_...) or client name"),
+				"client": strProp("Optional: this app's own name, or the ID (cg_...) of its grant; another app's name or grant is refused"),
 				"reason": strProp("Optional reason for audit log"),
-			}, "client"),
+			}),
 			Annotations: writeAnn(false),
 		},
 		{
@@ -378,7 +378,7 @@ func coreTools() []mcpToolDef {
 		},
 		{
 			Name:        "revoke_grant",
-			Description: "Widget-only client grant revoke action.",
+			Description: "Widget-only: turn off GRAI access for this app, by the ID of its own grant.",
 			InputSchema: objSchema(map[string]any{"grantId": strProp("Grant ID")}, "grantId"),
 			Meta:        appOnlyMeta(),
 		},
@@ -410,10 +410,29 @@ func parseToolCall(params json.RawMessage) (string, json.RawMessage, error) {
 	return p.Name, args, nil
 }
 
+// refusedClient is the answer to every tool call of an app GRAI does not serve now (its
+// access was turned off, or its endpoint is disabled), and nil for an app it serves.
+// Nothing runs for a refused app; initialize and tools/list still answer, so the app can
+// say why.
+func (s *Session) refusedClient(ctx context.Context, clientName string) any {
+	err := s.engine.CheckClientGrant(ctx, clientName, s.endpointSlug)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, ops.ErrClientRevoked):
+		return toolErrorResult(fmt.Sprintf("GRAI access for this app (%q) was revoked. Nothing ran. Ask the person to restore it in GRAI's console.", clientName))
+	default:
+		return toolErrorResult("GRAI does not serve this app now: " + err.Error() + ". Nothing ran.")
+	}
+}
+
 func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (any, *rpcError) {
 	name, args, err := parseToolCall(params)
 	if err != nil {
 		return nil, &rpcError{Code: -32602, Message: err.Error()}
+	}
+	if refused := s.refusedClient(ctx, s.clientName); refused != nil {
+		return refused, nil
 	}
 	if appOnlyTools[name] && !s.supportsUI {
 		return toolErrorResult("This tool belongs to GRAI's cards and needs a host that shows them. Use approval_card or open_in_grai instead."), nil
@@ -755,10 +774,14 @@ func (s *Session) handleToolsCall(ctx context.Context, params json.RawMessage) (
 			Reason  string `json:"reason"`
 		}
 		_ = json.Unmarshal(args, &a)
-		if err := s.engine.RevokeClientGrant(ctx, firstNonEmpty(a.Client, a.GrantID), "mcp:"+s.clientName, a.Reason); err != nil {
+		n, err := s.engine.RevokeOwnClientGrant(ctx, s.clientName, s.endpointSlug, firstNonEmpty(a.Client, a.GrantID), "mcp:"+s.clientName, a.Reason)
+		if errors.Is(err, ops.ErrNotOwnClient) {
+			return toolErrorResult(`Over MCP an app can turn off only its own access. The person turns other apps off and on in GRAI's console: call open_in_grai with screen "console".`), nil
+		}
+		if err != nil {
 			return toolErrorResult(err.Error()), nil
 		}
-		return jsonToolResult(map[string]any{"revoked": true}), nil
+		return jsonToolResult(map[string]any{"revoked": true, "client": s.clientName, "endpoint": s.endpointSlug, "grants": n}), nil
 
 	case "request_policy_change":
 		var a struct {

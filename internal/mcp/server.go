@@ -256,9 +256,8 @@ type rpcResponse struct {
 
 // ServeSession runs one MCP JSON-RPC 2.0 NDJSON session over r/w until EOF or ctx cancellation.
 func ServeSession(ctx context.Context, engine *ops.Engine, webSrv *web.Server, r io.Reader, w io.Writer, opts SessionOptions) error {
-	if opts.ClientName == "" {
-		opts.ClientName = "mcp-client"
-	}
+	// The app's label: normalized, and never one GRAI's own channels use.
+	opts.ClientName = ops.MCPClientLabel(opts.ClientName)
 	if opts.EndpointSlug == "" {
 		opts.EndpointSlug = store.DefaultEndpointSlug
 	}
@@ -393,7 +392,10 @@ func approvalStatusNow(handle string) json.RawMessage {
 func (s *Session) serveApprovalWait(sessCtx, ctx context.Context, req rpcRequest, key string, running *runningRequest, clientName string, waits *sync.WaitGroup) {
 	defer waits.Done()
 	_, args, _ := parseToolCall(req.Params)
-	res := s.approvalStatus(ctx, clientName, args)
+	res := s.refusedClient(ctx, clientName)
+	if res == nil {
+		res = s.approvalStatus(ctx, clientName, args)
+	}
 	if s.opts.OnActiveCallDec != nil {
 		s.opts.OnActiveCallDec()
 	}
@@ -491,8 +493,8 @@ func (s *Session) handleInitialize(ctx context.Context, params json.RawMessage) 
 	}
 	_ = json.Unmarshal(params, &p)
 
-	if p.ClientInfo.Name != "" && (s.clientName == "" || s.clientName == "mcp-client") {
-		s.clientName = p.ClientInfo.Name
+	if p.ClientInfo.Name != "" && (s.clientName == "" || s.clientName == ops.DefaultClientLabel) {
+		s.clientName = ops.MCPClientLabel(p.ClientInfo.Name)
 	}
 
 	negotiated := ProtocolVersionLatest
