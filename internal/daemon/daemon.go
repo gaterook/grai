@@ -494,8 +494,10 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 			DraftID string `json:"draftId"`
 			Trust   bool   `json:"trust"`
 		}
-		_ = json.Unmarshal(params, &p)
-		return d.engine.TestDraftWithOptions(ctx, p.DraftID, ops.DraftTestOptions{ByPerson: true, ForceTrust: p.Trust})
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		return d.testDraft(ctx, p.DraftID, p.Trust)
 
 	case "drafts/commit":
 		var p struct {
@@ -512,11 +514,21 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 			Name  string `json:"name"`
 			Trust bool   `json:"trust"`
 		}
-		_ = json.Unmarshal(params, &p)
-		if strings.HasPrefix(p.Name, "dr_") {
-			return d.engine.TestDraftWithOptions(ctx, p.Name, ops.DraftTestOptions{ByPerson: true, ForceTrust: p.Trust})
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
 		}
-		return d.engine.TestConnectionWithOptions(ctx, p.Name, p.Trust)
+		p.Name = strings.TrimSpace(p.Name)
+		if strings.HasPrefix(p.Name, "dr_") {
+			return d.testDraft(ctx, p.Name, p.Trust)
+		}
+		if p.Trust {
+			conn, err := d.engine.DescribeConnection(ctx, p.Name)
+			if err != nil {
+				return nil, err
+			}
+			return nil, d.needsPerson(ctx, web.ScreenConnection, conn.ID, trustNeedsPerson)
+		}
+		return d.engine.TestConnection(ctx, p.Name)
 
 	case "connections/health":
 		var p struct {
@@ -546,26 +558,38 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 
 	case "connections/enable":
 		var p struct {
-			Name   string `json:"name"`
-			Reason string `json:"reason"`
-		}
-		_ = json.Unmarshal(params, &p)
-		return d.engine.EnableConnection(ctx, p.Name, "cli-user", p.Reason)
-
-	case "connections/disable":
-		var p struct {
-			Name   string `json:"name"`
-			Reason string `json:"reason"`
-		}
-		_ = json.Unmarshal(params, &p)
-		return d.engine.DisableConnection(ctx, p.Name, "cli-user", p.Reason)
-
-	case "connections/delete":
-		var p struct {
 			Name string `json:"name"`
 		}
-		_ = json.Unmarshal(params, &p)
-		return map[string]any{"deleted": true}, d.engine.DeleteConnection(ctx, p.Name, "cli-user")
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		conn, err := d.engine.DescribeConnection(ctx, p.Name)
+		if err != nil {
+			return nil, err
+		}
+		return nil, d.needsPerson(ctx, web.ScreenConnection, conn.ID,
+			fmt.Sprintf("GRAI did not enable %s. Only the person can turn a connection back on in GRAI's page.", conn.Name))
+
+	case "connections/disable", "connections/delete":
+		var p struct {
+			Name   string `json:"name"`
+			Reason string `json:"reason"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		if method == "connections/delete" {
+			p.Reason = "Deletion requested"
+		}
+		conn, err := d.engine.DisableConnection(ctx, p.Name, "cli-user", p.Reason)
+		if err != nil {
+			return nil, err
+		}
+		if method == "connections/delete" {
+			_, openErr := d.webSrv.OpenInBrowser(ctx, web.ScreenDeleteConnection, conn.ID, "")
+			return map[string]any{"disabled": true, "deleted": false, "opened": openErr == nil}, nil
+		}
+		return map[string]any{"id": conn.ID, "name": conn.Name, "enabled": conn.Enabled}, nil
 
 	case "secret/import":
 		var p struct {

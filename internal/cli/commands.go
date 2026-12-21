@@ -388,7 +388,7 @@ func (a *App) cmdConnections(ctx context.Context, args []string) error {
 
 	case "test":
 		fs := a.newFlagSet("connections test")
-		trust := fs.Bool("trust", false, "Explicitly trust and pin an SSH host key if confirmation is requested")
+		trust := fs.Bool("trust", false, "Open the saved connection for host key confirmation in GRAI's page (exits 1)")
 		asJSON := fs.Bool("json", false, "Output JSON")
 		if err := parseFlags(fs, rest); err != nil {
 			return err
@@ -421,7 +421,7 @@ func (a *App) cmdConnections(ctx context.Context, args []string) error {
 			if json.Unmarshal(res.NeedsConfirmation.Data, &data) == nil && data.Fingerprint != "" {
 				fmt.Fprintf(a.Stdout, "  Host: %s:%d  Type: %s  Fingerprint: %s\n", data.Host, data.Port, data.KeyType, data.Fingerprint)
 			}
-			fmt.Fprintf(a.Stdout, "  Re-run with: grai connections test %s --trust\n", fs.Arg(0))
+			fmt.Fprintln(a.Stdout, "  Run grai open console to review the SSH host key in GRAI's page.")
 			return errors.New("SSH host key confirmation required")
 		}
 		msg := "connection test failed"
@@ -523,7 +523,12 @@ func (a *App) cmdConnections(ctx context.Context, args []string) error {
 		if err := a.callDaemon(ctx, "connections/delete", map[string]string{"name": fs.Arg(0)}, &out); err != nil {
 			return err
 		}
-		fmt.Fprintf(a.Stdout, "Connection %s deleted.\n", fs.Arg(0))
+		fmt.Fprintf(a.Stdout, "Connection %s disabled. ", fs.Arg(0))
+		if out["opened"] == true {
+			fmt.Fprintln(a.Stdout, "Confirm deletion in GRAI's page.")
+		} else {
+			fmt.Fprintln(a.Stdout, "Run grai open console to confirm deletion.")
+		}
 		return nil
 
 	default:

@@ -16,6 +16,15 @@ import (
 
 const needsPersonCode = "needs_person"
 
+const trustNeedsPerson = "GRAI did not trust a new host key. Only the person can confirm a changed host key in GRAI's page."
+
+func (d *Daemon) testDraft(ctx context.Context, id string, trust bool) (any, error) {
+	if trust {
+		return nil, ops.NeedsPersonf(trustNeedsPerson)
+	}
+	return d.engine.TestDraftWithOptions(ctx, id, ops.DraftTestOptions{UsesThisComputer: true})
+}
+
 // Any program that can reach the local socket can speak CLI. It can ask to
 // show a request in the person's browser, but it cannot approve one.
 func (d *Daemon) needsPerson(ctx context.Context, screen, id, what string) error {

@@ -119,6 +119,11 @@ func TestCLIVersionScanClientsAndDaemonLifecycle(t *testing.T) {
 		t.Fatalf("decode draft: %v out=%q", err, out)
 	}
 
+	code, out, stderr = run("", "connections", "test", draft.ID, "--trust")
+	if code != 1 || !strings.Contains(stderr, "Only the person") || strings.Contains(out+stderr, "/t/") {
+		t.Fatalf("trust flag: code=%d out=%q err=%q", code, out, stderr)
+	}
+
 	code, out, stderr = run("", "secret", "import", "--draft", draft.ID, "--from-file", envPath, "--dotenv", "DATABASE_URL", "--parse-dsn", "--apply")
 	if code != 0 || strings.Contains(out+stderr, secretPW) || !strings.Contains(out, "needs your approval") || !strings.Contains(out, "opened request") {
 		t.Fatalf("secret import failed or leaked: code=%d out=%q err=%q", code, out, stderr)
