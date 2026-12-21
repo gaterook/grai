@@ -105,8 +105,6 @@ func TestPackagedConnectorsJDBC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-	t.Cleanup(cancel)
 	password := rand.Text()
 	mirror := httptest.NewServer(http.FileServer(http.Dir(root)))
 	defer mirror.Close()
@@ -121,12 +119,17 @@ func TestPackagedConnectorsJDBC(t *testing.T) {
 		t.Fatal("missing package overlay")
 	}
 	idx := packages.Release()
+	// Keep the fixture process alive until its subtest cleanup closes stdin.
+	parentCtx := t.Context()
 	for _, tc := range []struct{ kind, prefix string }{
 		{"h2", "h2_"},
 		{"msaccess", "access_"},
 		{"duckdb", "duckdb_"},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
+			// Each connector starts fresh JVMs, sometimes under Windows x64 emulation.
+			ctx, cancel := context.WithTimeout(parentCtx, 2*time.Minute)
+			t.Cleanup(cancel)
 			asset, ok := idx.Driver(tc.kind)
 			if !ok || asset.Platform != "" || asset.ID != tc.kind {
 				t.Fatalf("%s must be a JDBC package", tc.kind)
@@ -243,7 +246,7 @@ func TestPackagedConnectorsJDBC(t *testing.T) {
 	if host, ok := idx.Find("plugin-host"); !ok || !packages.Active(home, host) {
 		t.Fatal("plugin host package was not activated")
 	}
-	if audit, err := eng.VerifyAuditChain(ctx); err != nil || !audit.Valid {
+	if audit, err := eng.VerifyAuditChain(parentCtx); err != nil || !audit.Valid {
 		t.Fatalf("audit: %v, %+v", err, audit)
 	}
 }
