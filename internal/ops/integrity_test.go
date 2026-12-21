@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/gaterook/grai/internal/audit"
 	"github.com/gaterook/grai/internal/store"
 )
 
@@ -382,4 +383,50 @@ func TestExternalReviewOnlyAfterCheckingToken(t *testing.T) {
 	if err != nil || len(pairs) != 1 || !store.VerifyToolPair(e.vault, pairs[0]) || !strings.Contains(pairs[0].ReviewedDefinitionJSON, "Read notes") {
 		t.Fatalf("failed to re-review: %v", err)
 	}
+}
+
+func TestActivityMarksChangedValuesAndMissingMACs(t *testing.T) {
+	ctx, e := t.Context(), newTestEngine(t)
+	tool := audit.ToolCallRow{CallID: "call_demo", Phase: "completed", ToolName: "read", Decision: "allowed"}
+	row := audit.SetupChangeRow{What: "example", Subject: "before", ByActor: "test"}
+	if err := e.store.AppendToolCall(ctx, &tool); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.store.AppendSetupChange(ctx, &row); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want bool) {
+		t.Helper()
+		rep, err := e.ListActivity(ctx, 30, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen := 0
+		for _, it := range rep.Items {
+			if it.CallID != "call_demo" && it.Event != "example" {
+				continue
+			}
+			detail, err := e.GetActivityDetail(ctx, it.Kind, it.ID)
+			if it.NotByGrai != want || err != nil || detail.NotByGrai != want {
+				t.Errorf("%s marked %v and %v, want %v: %v", it.Kind, it.NotByGrai, detail.NotByGrai, want, err)
+			}
+			seen++
+		}
+		if seen != 2 {
+			t.Fatal("activity rows missing")
+		}
+	}
+	check(false)
+	for _, trigger := range []string{"trg_audit_setup_changes_no_update", "trg_audit_tool_calls_no_update"} {
+		if _, err := e.store.DB().Exec("DROP TRIGGER " + trigger); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.store.DB().Exec("UPDATE audit_setup_changes SET subject='after' WHERE id=?", row.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.store.DB().Exec("UPDATE audit_tool_calls SET row_mac='' WHERE id=?", tool.ID); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
 }

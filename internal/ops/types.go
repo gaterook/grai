@@ -457,6 +457,7 @@ type ApprovalCardView struct {
 
 // ActivityEntry is a unified activity row rendered by CLI, MCP, and Console UI.
 type ActivityEntry struct {
+	NotByGrai      bool   `json:"notByGrai,omitempty"`
 	ID             int64  `json:"id"`
 	Kind           string `json:"kind"` // "tool_call" | "setup_change"
 	CallID         string `json:"callId,omitempty"`
@@ -499,6 +500,7 @@ type SetupDetailView struct {
 
 // ActivityDetail is returned by GetActivityDetail / GET /api/activity/{id} when expanding an audit row.
 type ActivityDetail struct {
+	NotByGrai      bool             `json:"notByGrai,omitempty"`
 	ID             int64            `json:"id"`
 	Kind           string           `json:"kind"` // "tool_call" | "setup_change"
 	CallID         string           `json:"callId,omitempty"`

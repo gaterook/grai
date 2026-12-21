@@ -671,6 +671,15 @@ func (s *Store) IntegrityStatus() IntegrityStatus {
 	return st
 }
 
+// AuditBaseline returns the last rows accepted from an earlier version
+// or acknowledged by the person. Every later row must have GRAI's MAC.
+func (s *Store) AuditBaseline() audit.Heads {
+	s.integ.stateMu.RLock()
+	defer s.integ.stateMu.RUnlock()
+	b := s.integ.head.Base
+	return audit.Heads{Tool: b.Tool, Setup: b.Setup}
+}
+
 // IntegrityHold returns the hold, or nil.
 func (s *Store) IntegrityHold() *IntegrityHold {
 	h := s.integ.snapshot()

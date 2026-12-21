@@ -478,6 +478,7 @@ func (e *Engine) listActivity(ctx context.Context, limitN int, includeVerify boo
 	}
 	detailsByCall, _ := e.store.ListAuditCallDetails(ctx)
 
+	base := e.store.AuditBaseline()
 	items := make([]ActivityEntry, 0, len(calls)+len(changes))
 	for _, r := range calls {
 		outcome := deriveToolCallOutcome(r)
@@ -536,6 +537,7 @@ func (e *Engine) listActivity(ctx context.Context, limitN int, includeVerify boo
 		items = append(items, ActivityEntry{
 			ID:             r.ID,
 			Kind:           "tool_call",
+			NotByGrai:      e.unverifiedToolRow(base, r),
 			CallID:         r.CallID,
 			Timestamp:      time.UnixMilli(r.CreatedAtMs).UTC().Format(time.RFC3339),
 			CreatedMs:      r.CreatedAtMs,
@@ -585,6 +587,7 @@ func (e *Engine) listActivity(ctx context.Context, limitN int, includeVerify boo
 		items = append(items, ActivityEntry{
 			ID:             r.ID,
 			Kind:           "setup_change",
+			NotByGrai:      e.unverifiedSetupRow(base, r),
 			Timestamp:      time.UnixMilli(r.CreatedAtMs).UTC().Format(time.RFC3339),
 			CreatedMs:      r.CreatedAtMs,
 			Event:          r.What,
@@ -830,6 +833,7 @@ func (e *Engine) getToolCallActivityDetail(ctx context.Context, id int64, forMod
 	clientLabel := firstNonEmptyStr(row.TokenLabel, det.ClientName, row.Client)
 
 	return ActivityDetail{
+		NotByGrai:      e.unverifiedToolRow(e.store.AuditBaseline(), row),
 		ID:             row.ID,
 		Kind:           "tool_call",
 		CallID:         row.CallID,
@@ -936,6 +940,7 @@ func (e *Engine) getSetupChangeActivityDetail(ctx context.Context, id int64) (Ac
 	}
 
 	return ActivityDetail{
+		NotByGrai:      e.unverifiedSetupRow(e.store.AuditBaseline(), row),
 		ID:             row.ID,
 		Kind:           "setup_change",
 		Timestamp:      time.UnixMilli(row.CreatedAtMs).UTC().Format(time.RFC3339),
@@ -974,4 +979,22 @@ func firstNonEmptyStr(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+// Authenticate both the displayed values and their stored hash. A modified
+// row can still carry a valid MAC for its previous hash.
+func (e *Engine) unverifiedToolRow(base audit.Heads, r audit.ToolCallRow) bool {
+	if r.ID <= base.Tool.ID {
+		return false
+	}
+	sha, err := audit.HashStoredToolCall(r.PrevSHA256, r)
+	return err != nil || sha != r.RowSHA256 || !e.vault.VerifyAuditMAC(audit.RowMACPurpose, audit.RowMACData(audit.TableToolCalls, sha), r.RowMAC)
+}
+
+func (e *Engine) unverifiedSetupRow(base audit.Heads, r audit.SetupChangeRow) bool {
+	if r.ID <= base.Setup.ID {
+		return false
+	}
+	sha, err := audit.HashSetupChange(r.PrevSHA256, r)
+	return err != nil || sha != r.RowSHA256 || !e.vault.VerifyAuditMAC(audit.RowMACPurpose, audit.RowMACData(audit.TableSetupChanges, sha), r.RowMAC)
 }
