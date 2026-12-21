@@ -22,8 +22,8 @@ func (q query) tlsConfig() (*tls.Config, error) {
 	}
 	switch opt.SSLMode {
 	case "require":
-		// Explicit encryption-only mode, matching the driver setting. Auto
-		// and verify-full both check the hostname and trust chain.
+		// Explicit encryption-only mode. MySQL Auto is handled separately
+		// once the driver knows whether the destination is local or tunneled.
 		if opt.CACertificate != "" {
 			return nil, errConfig
 		}

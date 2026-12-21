@@ -55,8 +55,11 @@ func TestMySQLDiscoveryOverSSH(t *testing.T) {
 	if r := discover("disable", false); r.OK || r.Error == nil || r.Error.Message != errKeyRetrieval.Error() {
 		t.Errorf("unexpected opt-out result: %+v", r.Error)
 	}
-	if r := discover("auto", true); r.OK || r.Error == nil || r.Error.Code != "MYSQL_NO_TLS" {
+	if r := discover("require", true); r.OK || r.Error == nil || r.Error.Code != "MYSQL_NO_TLS" {
 		t.Errorf("expected TLS diagnostic: %+v", r.Error)
+	}
+	if r := discover("auto", true); !r.OK || !strings.Contains(string(r.Details), `"app"`) {
+		t.Errorf("expected Auto discovery without server TLS: %+v", r.Error)
 	}
 	if r := discover("disable", true); !r.OK || !strings.Contains(string(r.Details), `"app"`) {
 		t.Errorf("expected discovery with TLS off: %+v", r.Error)

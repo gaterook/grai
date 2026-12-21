@@ -74,13 +74,24 @@ func (q query) connect(ip string, port int, user, pw string, timeout time.Durati
 		// per-connection flag to forbid this. Require TLS for an explicit
 		// opt-out before the first network exchange. Omitted defaults to
 		// true, as specified by the connection schema.
-		if allow := q.cfg.Advanced.AllowPublicKeyRetrieval; allow != nil && !*allow && encryption == nil {
+		allow := q.cfg.Advanced.AllowPublicKeyRetrieval
+		if allow != nil && !*allow && encryption == nil {
 			return nil, errKeyRetrieval
 		}
 		cfg := mysql.NewConfig()
 		cfg.ColumnsWithAlias = true
 		cfg.User, cfg.Passwd, cfg.DBName = user, pw, q.database
 		cfg.Net, cfg.Addr, cfg.TLS, cfg.Timeout, cfg.DialFunc = "tcp", addr, encryption, timeout, dial.DialContext
+		// MySQL Auto negotiates from the server greeting on the same socket.
+		// Never retry a failed TLS handshake or login in plaintext. Keep
+		// verification for a supplied CA and for direct non-loopback traffic.
+		opt := q.cfg.Connection
+		local := q.cfg.SSHTunnel.Host != "" || net.ParseIP(ip).IsLoopback()
+		if local && encryption != nil && (opt.SSLMode == "" || opt.SSLMode == "auto") && opt.CACertificate == "" {
+			cfg.TLS = encryption.Clone()
+			cfg.TLS.InsecureSkipVerify = true
+			cfg.AllowFallbackToPlaintext = allow == nil || *allow
+		}
 		connector, err := mysqlConnector(cfg)
 		if err != nil {
 			return nil, err

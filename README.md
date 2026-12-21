@@ -67,7 +67,9 @@ On the map, select a service or app to inspect its access. Each service has its 
 
 Open **Activity → Connection logs** or run `grai logs --limit 5` after **Load databases** or **Test connection**. The daemon holds the last 100 explicit checks in memory until it stops. Entries show the operation, duration and outcome. SQL checks can include database and SSH addresses and ports, SSL mode and the MySQL public key retrieval setting. The log excludes usernames, passwords, keys, database names and raw server replies. It stays out of audit exports and MCP responses.
 
-For MySQL over SSH, enter the database address as seen from the SSH server. Use `127.0.0.1` only if MySQL listens there on that machine. Under **Advanced settings**, **Auto** requires TLS and verifies the certificate and host name. For a trusted development database without TLS, choose **Off** and **Allow public key retrieval** together. If loading names fails, the diagnostic distinguishes SSH setup, MySQL sign-in and database discovery.
+For MySQL over SSH, enter the database address as seen from the SSH server. Use `127.0.0.1` only if MySQL listens there on that machine. Fill in the MySQL and SSH credentials before clicking **Load databases**. If loading names fails, the diagnostic distinguishes SSH setup, MySQL sign-in and database discovery.
+
+On loopback or through SSH, MySQL **Auto** uses TLS when the server offers it, including with self-signed certificates. If the server offers no TLS, Auto can connect without database TLS when **Allow public key retrieval** is on (the default). Use this only with trusted servers. SSH protects the hop to the SSH server. To verify the database certificate and host name, choose **Verify full** or supply a custom CA in Auto. Direct remote connections in Auto always require verified TLS. A failed TLS handshake or rejected login never triggers a plaintext retry.
 
 ### 1. Connect your AI client
 
