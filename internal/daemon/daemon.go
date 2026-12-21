@@ -35,6 +35,7 @@ import (
 // Meta is persisted atomically at <home>/run/daemon.json while the daemon is listening.
 type Meta struct {
 	PageApproval    bool      `json:"pageApproval,omitempty"`
+	GateRookConsole int       `json:"gateRookConsole,omitempty"`
 	Instance        string    `json:"instance,omitempty"`
 	PID             int       `json:"pid"`
 	Version         string    `json:"version"`
@@ -213,6 +214,7 @@ func Run(ctx context.Context, cfg RunConfig) error {
 		conns:   make(map[net.Conn]struct{}),
 		meta: Meta{
 			PageApproval:    true,
+			GateRookConsole: web.GateRookConsoleVersion,
 			Instance:        instance,
 			PID:             os.Getpid(),
 			Version:         version.Version,
@@ -325,7 +327,7 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn) {
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	d.mu.Unlock()
-	line, err := br.ReadBytes('\n')
+	line, err := br.ReadSlice('\n')
 	if err != nil {
 		return
 	}
@@ -343,6 +345,12 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn) {
 	}
 
 	switch strings.ToLower(strings.TrimSpace(hs.Channel)) {
+	case web.GateRookConsoleChannel:
+		// A single bounded handshake on the original socket. Never route
+		// this channel through a CLI request or an agent session.
+		if br.Buffered() == 0 {
+			d.webSrv.ServeGateRookConsole(ctx, conn, d.meta.Instance, line)
+		}
 	case "hello":
 		_ = json.NewEncoder(conn).Encode(d.meta)
 	case "mcp":

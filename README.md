@@ -57,6 +57,8 @@ Choose the CLI archive or Claude Desktop `.mcpb` bundle for your operating syste
 
 Run `grai ui` to open local settings in your browser. The overview shows which services your AI apps can use through the single `default` endpoint. You can also ask a connected assistant to “Open GRAI settings.” It calls `open_in_grai({"screen":"ui"})` and GRAI signs your browser in without sharing the sign-in link with the assistant. The existing `grai open console` command opens the same page.
 
+On macOS, a compatible GateRook workspace can open this console from **GRAI** in the sidebar. GRAI checks the desktop app and its helper before signing in the isolated view. For local development builds, review the helper path in the GRAI dialog and enter the six digits shown in your GateRook window within one minute. Cancel if you did not open the console yourself or do not recognize the build. The console uses its own session. Signing in does not grant the agent access to any service.
+
 Start with **Add connection**. Choose a connector, configure it, test the connection and confirm access on `default`. The catalog runs locally. You can also paste a supported database URL or an HTTP MCP configuration. Enter credentials only in the local form.
 
 On the map, select a service or app to inspect its access. Each service has its own on/off switch, also available under **Connections**. Turning one off preserves its configuration and leaves other services unchanged. **Tools and rules** opens the tool modes for a service. **Read only** blocks changes across all services and **Access** pauses or resumes calls without clearing your rules. You can always reopen the page from the terminal with `grai ui`.

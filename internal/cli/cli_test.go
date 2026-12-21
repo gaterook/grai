@@ -21,6 +21,7 @@ import (
 	"github.com/gaterook/grai/internal/updater"
 	"github.com/gaterook/grai/internal/updater/updatertest"
 	"github.com/gaterook/grai/internal/version"
+	"github.com/gaterook/grai/internal/web"
 )
 
 func shortHomeDir(t *testing.T) string {
@@ -82,6 +83,12 @@ func TestCLIVersionScanClientsAndDaemonLifecycle(t *testing.T) {
 	code, out, stderr := run("", "version", "--json")
 	if code != 0 || !strings.Contains(out, `"version": "`+version.Version+`"`) {
 		t.Fatalf("version failed: code=%d out=%q err=%q", code, out, stderr)
+	}
+	var info struct {
+		Console int `json:"gateRookConsole"`
+	}
+	if json.Unmarshal([]byte(out), &info) != nil || info.Console != web.GateRookConsoleVersion {
+		t.Fatal("version and desktop console capability disagree")
 	}
 
 	// 2. scan repo (zero secret disclosure)

@@ -23,6 +23,7 @@ import (
 	"github.com/gaterook/grai/internal/secretimport"
 	"github.com/gaterook/grai/internal/vault"
 	"github.com/gaterook/grai/internal/version"
+	"github.com/gaterook/grai/internal/web"
 	"golang.org/x/term"
 )
 
@@ -36,7 +37,10 @@ func (a *App) cmdVersion(args []string) error {
 	}
 	info := version.Current()
 	if *asJSON {
-		return a.writeJSON(info)
+		return a.writeJSON(struct {
+			version.Info
+			GateRookConsole int `json:"gateRookConsole,omitempty"`
+		}{info, web.GateRookConsoleVersion})
 	}
 	fmt.Fprintf(a.Stdout, "grai v%s (protocol v%d, commit %s)\n", info.Version, info.ProtocolVersion, info.Commit)
 	return nil

@@ -77,15 +77,16 @@ const (
 
 // Server is a lazily started 127.0.0.1 ephemeral-port HTTP server backed by ops.Engine.
 //
-// A browser gets a session only through a one-time sign-in link that GRAI itself opens
-// in the person's browser (OpenInBrowser, or `grai open` on the command line). Links
-// that GRAI returns anywhere else, including over MCP, carry no credentials. Before
+// GRAI signs in a browser with a single-use link. Only the system opener,
+// the Linux headless fallback and an authorized GateRook desktop receive
+// these links. MCP receives only plain page addresses. Before
 // anything else, a connection that another user of this computer made is refused
 // (peer.go).
 type Server struct {
-	engine      *ops.Engine
-	downloads   *packageDownloads
-	clientSetup sync.Mutex
+	engine          *ops.Engine
+	downloads       *packageDownloads
+	clientSetup     sync.Mutex
+	gateRookPairing gateRookPairing
 
 	sessMu   sync.Mutex
 	sessions map[string]*webSession
@@ -236,7 +237,7 @@ func (s *Server) ApprovalsURL() (string, error) {
 
 // oneTimeSignInURL returns a link that signs one browser in to GRAI and then shows
 // target, a path on this server. The link works once and for two minutes. It is for
-// the person's browser or the Linux fallback after a failed browser launch.
+// the person's browser, the Linux headless fallback or the isolated GateRook console.
 // The link exists only in this server's memory.
 func (s *Server) oneTimeSignInURL(_ context.Context, target string) (string, error) {
 	if !isLocalPath(target) {
@@ -564,6 +565,7 @@ func (s *Server) routes() http.Handler {
 
 	// Entry page routes
 	mux.HandleFunc("GET /t/{ticketId}", s.handleTicketEntry)
+	mux.HandleFunc("GET /desktop-signin", s.handleDesktopSignIn)
 	mux.HandleFunc("GET /console", s.handleConsolePage)
 	mux.HandleFunc("GET /connect", s.handleConnectPage)
 	mux.HandleFunc("GET /connections/{id}", s.handleConnectionEditPage)
