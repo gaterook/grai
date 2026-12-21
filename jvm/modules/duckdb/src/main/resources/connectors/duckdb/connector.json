@@ -15,11 +15,10 @@
         "type": "string",
         "title": "Database file",
         "x-file-picker": "duckdb-database",
-        "x-person-only": true,
         "minLength": 1,
         "maxLength": 4096,
         "pattern": "^[^?;\\u0000-\\u001f]+$",
-        "description": "An absolute path or ~/…, such as ~/projects/analytics/warehouse.duckdb. Only you choose the file: an AI import can't."
+        "description": "An absolute path or ~/…, such as ~/projects/analytics/warehouse.duckdb. An AI app can suggest a local file. Review the path before approving the connection."
       },
       "dataFolders": {
         "type": "array",

@@ -56,14 +56,13 @@
         "description": "GateRook opens the file on this computer: reads through a read-only handle, approved changes through their own. It never creates a file.",
         "properties": {
           "file": {
-            "description": "An absolute path or ~/…, such as ~/projects/shop/db/development.sqlite3. Only you choose the file: an AI import can't.",
+            "description": "An absolute path or ~/…, such as ~/projects/shop/db/development.sqlite3. An AI app can suggest a local file. Review the path before approving the connection.",
             "maxLength": 4096,
             "minLength": 1,
             "pattern": "^[^?\\u0000-\\u001f]+$",
             "title": "Database file",
             "type": "string",
-            "x-file-picker": "sqlite-database",
-            "x-person-only": true
+            "x-file-picker": "sqlite-database"
           }
         },
         "required": [

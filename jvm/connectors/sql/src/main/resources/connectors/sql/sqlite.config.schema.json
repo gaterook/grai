@@ -22,11 +22,10 @@
           "type": "string",
           "title": "Database file",
           "x-file-picker": "sqlite-database",
-          "x-person-only": true,
           "minLength": 1,
           "maxLength": 4096,
           "pattern": "^[^?\\u0000-\\u001f]+$",
-          "description": "An absolute path or ~/…, such as ~/projects/shop/db/development.sqlite3. Only you choose the file: an AI import can't."
+          "description": "An absolute path or ~/…, such as ~/projects/shop/db/development.sqlite3. An AI app can suggest a local file. Review the path before approving the connection."
         }
       }
     },

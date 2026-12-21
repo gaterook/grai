@@ -67,7 +67,7 @@ class SqlConfigSchemaTest {
   }
 
   @Test
-  void sqliteNeedsOnlyItsFileWhichThePersonChooses() {
+  void sqliteNeedsOnlyItsFileWhichAnAppMaySuggest() {
     var schema = SCHEMAS.getSchema(RESOURCES.load("sqlite.config"));
     ObjectNode config = (ObjectNode) JSON.readTree("""
         {"connection":{"file":"~/projects/shop/db/development.sqlite3"},
@@ -80,7 +80,8 @@ class SqlConfigSchemaTest {
     ((ObjectNode) config.path("connection")).remove("file");
     assertThat(schema.validate(config)).isNotEmpty();
     var file = RESOURCES.load("sqlite.config").path("properties").path("connection").path("properties").path("file");
-    assertThat(file.path("x-person-only").asBoolean()).as("an AI import can't choose a local file").isTrue();
+    assertThat(file.has("x-person-only")).isFalse();
+    assertThat(file.path("description").asString()).contains("Review the path");
     assertThat(file.path("x-file-picker").asString()).isEqualTo("sqlite-database");
   }
 

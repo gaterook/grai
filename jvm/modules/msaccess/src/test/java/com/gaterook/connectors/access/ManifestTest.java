@@ -75,7 +75,7 @@ class ManifestTest {
   }
 
   @Test
-  void theFileIsThePersonsAndTheLimitsAreCollapsed() throws Exception {
+  void anAppMaySuggestTheFileAndTheLimitsAreCollapsed() throws Exception {
     PluginManifest manifest = PluginManifest.parse(TestCalls.manifest());
     JsonNode properties = manifest.configSchema().path("properties");
     List<String> shown = new ArrayList<>();
@@ -86,7 +86,8 @@ class ManifestTest {
     }
     assertThat(shown).containsExactly("Database file");
     JsonNode file = properties.path("file");
-    assertThat(file.path("x-person-only").asBoolean()).isTrue();
+    assertThat(file.has("x-person-only")).isFalse();
+    assertThat(file.path("description").asString()).contains("Review the path");
     assertThat(file.path("x-file-picker").asString()).isEqualTo("access-database");
     assertThat(file.path("pattern").asString()).isEqualTo("^[^?;\\u0000-\\u001f]+$");
     assertThat(properties.path("options").path("x-collapsed").asBoolean()).isTrue();

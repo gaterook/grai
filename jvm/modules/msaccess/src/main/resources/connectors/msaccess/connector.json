@@ -19,11 +19,10 @@
         "type": "string",
         "title": "Database file",
         "x-file-picker": "access-database",
-        "x-person-only": true,
         "minLength": 1,
         "maxLength": 4096,
         "pattern": "^[^?;\\u0000-\\u001f]+$",
-        "description": "An absolute path or ~/…, such as ~/Documents/orders.accdb. Only you choose the file: an AI import can't. Password-protected files aren't supported."
+        "description": "An absolute path or ~/…, such as ~/Documents/orders.accdb. An AI app can suggest a local file. Review the path before approving the connection. Password-protected files aren't supported."
       },
       "options": {
         "type": "object",
