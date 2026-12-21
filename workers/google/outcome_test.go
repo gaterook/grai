@@ -118,6 +118,10 @@ func checkUnanswered(t *testing.T, f *fixture, carries func(*http.Request) bool,
 		case <-r.Context().Done():
 		case <-stop:
 		}
+		// A normal handler return lets net/http send an implicit 200 OK.
+		// This fixture must never acknowledge the write, even if the
+		// client is still reading when cancellation reaches the server.
+		panic(http.ErrAbortHandler)
 	})
 	// This runs before the servers close, which waits for their handlers.
 	t.Cleanup(func() { close(stop) })
