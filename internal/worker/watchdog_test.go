@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -102,7 +103,12 @@ func runWatchdogChild(mode string) {
 // capMB (none when empty) and the extra environment entries env.
 func runWatchdog(t *testing.T, mode, capMB string, env ...string) (stdout, stderr string, code int) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	timeout := 30 * time.Second
+	if runtime.GOOS == "windows" && (mode == "block" || mode == "heap") {
+		// A crashing x64 worker can take longer to exit under emulation.
+		timeout = 90 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0])
 	for _, kv := range os.Environ() {
@@ -249,7 +255,7 @@ func checkHeapStoppedByHardLimit(t *testing.T) {
 	if code != 2 || stdout != "" || !hasOutOfMemoryLine(stderr) {
 		t.Fatalf("one large allocation: exit code %d, stdout %q, stderr starts %.300q", code, stdout, stderr)
 	}
-	stdout, stderr, code = runWatchdog(t, "heap", "", hardLimit(128), "GOGC=off")
+	stdout, stderr, code = runWatchdog(t, "heap", "", hardLimit(128), "GOGC=off", "GOMAXPROCS=1")
 	if code == 0 || stdout != "" {
 		t.Fatalf("a heap growing in steps: exit code %d, stdout %q, stderr starts %.300q", code, stdout, stderr)
 	}

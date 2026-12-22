@@ -73,7 +73,7 @@ func TestRelease(t *testing.T) {
 			t.Setenv("GRAI_TEST_PACKAGE_DIR", filepath.Join(dist, "packages"))
 			run := func(exe string, args ...string) string {
 				t.Helper()
-				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Second)
+				ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute+30*time.Second)
 				defer cancel()
 				out, err := exec.CommandContext(ctx, exe, args...).CombinedOutput()
 				if err != nil {
@@ -84,7 +84,7 @@ func TestRelease(t *testing.T) {
 			checkTests := func(pkg string, names ...string) {
 				t.Helper()
 				cmd := filepath.Join(dist, pkg+".test.exe")
-				out := run(cmd, "-test.v", "-test.run=^("+strings.Join(names, "|")+")$", "-test.timeout=90s")
+				out := run(cmd, "-test.v", "-test.run=^("+strings.Join(names, "|")+")$", "-test.timeout=4m")
 				for _, name := range names {
 					if !strings.Contains(out, "--- PASS: "+name+" (") {
 						t.Fatalf("%s missing or skipped:\n%s", name, out)

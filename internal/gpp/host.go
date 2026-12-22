@@ -504,6 +504,8 @@ func javaHomeBinaries(dir string) []string {
 	return []string{filepath.Join(dir, "bin", bin), filepath.Join(dir, "Contents", "Home", "bin", bin)}
 }
 
+const javaProbeTimeout = 5 * time.Second
+
 // LocatePrivateJava probes only the supplied JRE so an installed Java cannot
 // mask a failed package installation.
 func LocatePrivateJava(dir string, needX64 bool) (string, int, error) {
@@ -530,7 +532,13 @@ func LocatePrivateJava(dir string, needX64 bool) (string, int, error) {
 			candidates = append(candidates, filepath.Join(abs, rel))
 		}
 	}
-	return locateJavaCandidates(candidates, needX64)
+	timeout := javaProbeTimeout
+	if runtime.GOOS == "windows" && needX64 {
+		// The first launch of a freshly unpacked x64 JRE can run under
+		// Windows emulation. Keep unrelated system Java probes short.
+		timeout = 20 * time.Second
+	}
+	return locateJavaCandidates(candidates, needX64, timeout)
 }
 
 // LocateJavaFor checks the JVM architecture when a JDBC driver needs it.
@@ -587,10 +595,10 @@ func LocateJavaFor(module, explicitPath, graiHome string) (string, int, error) {
 		candidates = append(candidates, p)
 	}
 
-	return locateJavaCandidates(candidates, needX64)
+	return locateJavaCandidates(candidates, needX64, javaProbeTimeout)
 }
 
-func locateJavaCandidates(candidates []string, needX64 bool) (string, int, error) {
+func locateJavaCandidates(candidates []string, needX64 bool, timeout time.Duration) (string, int, error) {
 	seen := make(map[string]struct{})
 	var lastErr error
 	for _, cand := range candidates {
@@ -617,7 +625,7 @@ func locateJavaCandidates(candidates []string, needX64 bool) (string, int, error
 				continue
 			}
 		}
-		major, err := probeJavaMajor(abs, needX64)
+		major, err := probeJavaMajor(abs, needX64, timeout)
 		if err != nil {
 			lastErr = err
 			continue
@@ -628,7 +636,7 @@ func locateJavaCandidates(candidates []string, needX64 bool) (string, int, error
 		lastErr = fmt.Errorf("%s is Java %d (need Java %d+)", abs, major, MinJavaMajor)
 	}
 	if lastErr != nil {
-		return "", 0, fmt.Errorf("gpp: no Java %d+ runtime found (%v)", MinJavaMajor, lastErr)
+		return "", 0, fmt.Errorf("gpp: no Java %d+ runtime found (%w)", MinJavaMajor, lastErr)
 	}
 	return "", 0, fmt.Errorf("gpp: no Java %d+ runtime found", MinJavaMajor)
 }
@@ -636,8 +644,8 @@ func locateJavaCandidates(candidates []string, needX64 bool) (string, int, error
 var x64JavaArch = regexp.MustCompile(`(?mi)^[ \t]*os\.arch[ \t]*=[ \t]*(amd64|x86_64)[ \t]*\r?$`)
 var javaVersionRe = regexp.MustCompile(`version "(\d+)(?:\.(\d+))?`)
 
-func probeJavaMajor(javaExe string, needX64 bool) (int, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func probeJavaMajor(javaExe string, needX64 bool, timeout time.Duration) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	args := []string{"-version"}
 	if needX64 {
@@ -649,6 +657,9 @@ func probeJavaMajor(javaExe string, needX64 bool) (int, error) {
 	cmd.Env = minimalHostEnv(os.TempDir(), "")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
 		return 0, err
 	}
 	if needX64 && !x64JavaArch.Match(out) {

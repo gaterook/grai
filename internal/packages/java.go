@@ -123,7 +123,7 @@ func activateJava(ctx context.Context, home, javaBase string, a Asset) error {
 			_ = cleanupJavaLeftovers(root, staleJavaAge)
 			root.Close()
 		}
-		if privateJavaReady(filepath.Join(platform.RuntimeDir(home), privateJavaDir(a)), a) {
+		if checkPrivateJava(filepath.Join(platform.RuntimeDir(home), privateJavaDir(a)), a) == nil {
 			return nil
 		}
 		if err := Prefetch(ctx, home, javaBase, a); err != nil {
@@ -135,9 +135,9 @@ func activateJava(ctx context.Context, home, javaBase string, a Asset) error {
 
 // Verify only the staged or installed JVM. An unrelated runtime appearing
 // during installation must not make a broken archive pass validation.
-func privateJavaReady(dir string, a Asset) bool {
+func checkPrivateJava(dir string, a Asset) error {
 	_, _, err := gpp.LocatePrivateJava(dir, a.File == javaPrefix+"win_x64.zip")
-	return err == nil
+	return err
 }
 
 func installJava(ctx context.Context, home string, a Asset) error {
@@ -156,7 +156,10 @@ func installJava(ctx context.Context, home string, a Asset) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !privateJavaReady(stage, a) {
+	if err := checkPrivateJava(stage, a); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("packages: private JRE version check timed out: %w", context.DeadlineExceeded)
+		}
 		return errors.New("packages: private JRE did not pass its Java 25+ version check")
 	}
 	if err := ctx.Err(); err != nil {

@@ -277,6 +277,8 @@ bash scripts/release.sh test 0.7.2
 bash scripts/release.sh publish 0.7.2
 ```
 
+On a busy Mac, run `GRAI_RELEASE_SERIAL=1 bash scripts/release.sh test 0.7.2` to finish the host checks before starting the Windows and Linux guests. The same tests run in both modes.
+
 The build writes to `dist/releases/<version>-<commit>/` and refuses to overwrite a previous build. The tests use Windows 11 ARM and Ubuntu 26.04 ARM64 with Parallels Tools and the shared Mac home directory. Override their names with `GRAI_WINDOWS_VM` and `GRAI_LINUX_VM`, and the Linux account with `GRAI_LINUX_USER` (default `parallels`). Linux x64 runs in Docker. Windows x64 runs under emulation.
 
 Every release requires Apple notarization. `publish` submits the tested macOS code automatically and checks both Apple logs before pushing a tag. Run `bash scripts/release.sh notarize 0.7.2` after `test` to perform this step separately. A retry resumes the existing submissions for identical archives. See [macOS release requirements](docs/release-verification.md#macos-release-requirements).

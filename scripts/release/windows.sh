@@ -64,11 +64,22 @@ case "$state" in
   paused) prlctl resume "$vm"; restore=pause ;;
   *) echo "Unexpected Parallels VM state: $state" >&2; exit 1 ;;
 esac
-for ((i=0; i<60; i++)); do
-  if prlctl exec "$vm" cmd.exe /c ver >/dev/null 2>&1; then break; fi
-  sleep 2
+# Wait for PowerShell and the actual Home share to work on consecutive probes.
+ready=0
+for attempt in {1..90}; do
+  if prlctl exec "$vm" powershell.exe -NoProfile -NonInteractive -Command \
+    "if (!(Test-Path -LiteralPath '\\\\Mac\\Home\\Downloads\\${work##*/}\\input.tar' -PathType Leaf)) { exit 1 }" >/dev/null 2>&1; then
+    ready=$((ready + 1))
+    if ((ready == 2)); then break; fi
+  else
+    ready=0
+  fi
+  sleep 3
 done
-((i < 60)) || { echo "Parallels Tools did not start in $vm" >&2; exit 1; }
+if ((ready < 2)); then
+  echo "$vm failed to become ready after 90 probes. Check Parallels Tools, PowerShell and the Home share under Downloads." >&2
+  exit 1
+fi
 
 # Run as the Tools service with disposable profiles. Verify the local copy
 # before executing anything from the share. Keep policy changes process-local.
@@ -88,7 +99,7 @@ try {
     Set-Item ('Env:' + $key) $root
   }
   $env:GRAI_WINDOWS_CHECK = $root
-  & .\check.exe '-test.v' '-test.timeout=8m'
+  & .\check.exe '-test.v' '-test.timeout=20m'
   if ($LASTEXITCODE) { throw 'Windows release verification failed' }
 } finally {
   Set-Location $env:SystemRoot

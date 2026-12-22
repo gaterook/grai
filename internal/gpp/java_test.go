@@ -56,6 +56,13 @@ func fakeJava(t *testing.T, home, report string) string {
 	return path
 }
 
+func TestJavaProbeDeadline(t *testing.T) {
+	exe := fakeJava(t, t.TempDir(), `openjdk version "25"`)
+	if _, _, err := locateJavaCandidates([]string{exe}, false, 0); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired Java probe deadline: %v", err)
+	}
+}
+
 func TestLocatePrivateJava(t *testing.T) {
 	const valid = "openjdk version \"25.0.1\"\nos.arch = amd64"
 	host := filepath.Join(t.TempDir(), "ambient-java")

@@ -49,12 +49,24 @@ done
     paused) trap 'prlctl pause "$vm"' EXIT; prlctl resume "$vm" ;;
     *) echo "Unexpected VM status: $state" >&2; exit 1 ;;
   esac
-  for attempt in {1..45}; do
-    if prlctl exec "$vm" /usr/bin/test -r "$guest/linux-check.sh" >/dev/null 2>&1; then break; fi
-    sleep 2
+  # After resume, Tools can answer once before the user's share is stable.
+  guest_shell=(prlctl exec "$vm" /usr/sbin/runuser -u "${GRAI_LINUX_USER:-parallels}" --
+    /usr/bin/env -i PATH=/usr/bin:/bin /bin/bash)
+  ready=0
+  for attempt in {1..90}; do
+    if "${guest_shell[@]}" -n "$guest/linux-check.sh" >/dev/null 2>&1; then
+      ready=$((ready + 1))
+      if ((ready == 2)); then break; fi
+    else
+      ready=0
+    fi
+    sleep 3
   done
-  prlctl exec "$vm" /usr/sbin/runuser -u "${GRAI_LINUX_USER:-parallels}" -- /usr/bin/env -i \
-    PATH=/usr/bin:/bin /bin/bash "$guest/linux-check.sh" arm64
+  if ((ready < 2)); then
+    echo "$vm failed to become ready after 90 probes. Check Parallels Tools, runuser, and the Home share." >&2
+    exit 1
+  fi
+  "${guest_shell[@]}" "$guest/linux-check.sh" arm64
 )
 # Rosetta reserves a large address space. Exercise the heap limit only in the native ARM64 guest.
 docker run --rm --network none --platform linux/amd64 --cpus=2 -v "$work:/input:ro" \
