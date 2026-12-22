@@ -1,4 +1,4 @@
-import{I as fh,O as Rv,P as dh,T as PD,V as ni,d as Rr,i as e,j as _c,q as vc}from"./main-WUFNTMML.js";import{t as T}from"./chunk-D6doYj-r.js";var p=class r{version=e;codexCmd=`# Default: local Codex plugin marketplace with built-in skills
+import{E as PD,F as dh,H as ni,J as vc,L as fh,M as _c,f as Rr,i as e,k as Rv}from"./main-NXDCFXM7.js";import{t as T}from"./chunk-Bkl2CXxs.js";var p=class r{version=e;codexCmd=`# Default: local Codex plugin marketplace with built-in skills
 grai clients connect codex
 
 # Alternative: write managed [mcp_servers.grai] block into ~/.codex/config.toml

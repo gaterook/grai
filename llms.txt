@@ -1,13 +1,13 @@
-# GRAI — GateRook AI Development Kit (v0.6.0)
+# GRAI — GateRook AI Development Kit (v0.7.2)
 
 > Connect Codex, Claude Code, Claude Desktop, and Cursor to 53 connector types and 469 built-in tools through a local MCP gateway with zero secrets in chat.
 
-GRAI is an Apache 2.0 open-source pure-Go (CGO_ENABLED=0) + JVM local MCP gateway connecting Codex, Claude Code, Claude Desktop, Cursor, and generic stdio MCP hosts to 53 connector types (469 built-in JVM tools + dynamic native Go external MCP federation) and 71 protocol-compatible managed services (124 catalog cards total) with zero secrets in chat.
+GRAI is an Apache 2.0 open-source local MCP gateway connecting Codex, Claude Code, Claude Desktop, Cursor, and generic stdio MCP hosts to 53 connector types (469 built-in tools + dynamic native Go external MCP federation) and 71 protocol-compatible managed services (124 catalog cards total) with zero secrets in chat.
 
 ## Quick Install
 
-- macOS & Linux: `curl -fsSL https://raw.githubusercontent.com/gaterook/grai/v0.6.0/scripts/install.sh | sh`
-- Windows (PowerShell): `irm https://raw.githubusercontent.com/gaterook/grai/v0.6.0/scripts/install.ps1 | iex`
+- macOS & Linux: `curl -fsSL https://raw.githubusercontent.com/gaterook/grai/v0.7.2/scripts/install.sh | sh`
+- Windows (PowerShell): `irm https://raw.githubusercontent.com/gaterook/grai/v0.7.2/scripts/install.ps1 | iex`
 - Connect client: `grai clients connect codex | claude-code | claude-desktop | cursor`
 - Verify environment: `grai doctor` and `grai status`
 - Zero-secret onboarding: `grai scan .`, `grai connections draft`, `grai secret import --draft <id> ...`, `grai connections test <id>`
@@ -21,8 +21,8 @@ GRAI is an Apache 2.0 open-source pure-Go (CGO_ENABLED=0) + JVM local MCP gatewa
 ## Core Documentation
 
 - [GRAI — Local MCP Gateway & AI Development Kit | GateRook](https://grai.gaterook.com/): Connect Codex, Claude Code, Claude Desktop, and Cursor to 53 connector types and 469 built-in tools through a local MCP gateway with zero secrets in chat.
-- [GRAI Documentation: Quickstart, AI Clients, Security & Connectors](https://grai.gaterook.com/docs/): Official GRAI v0.6.0 documentation covering installation, Codex, Claude Code, Claude Desktop, Cursor, local vault security, policies, and all 53 connectors.
-- [GRAI Quickstart: Install, Verify & Add Your First Connection](https://grai.gaterook.com/docs/quickstart/): Install GRAI v0.6.0 on macOS, Linux, or Windows, verify Java 25+ with grai doctor, scan your repository, import secrets safely, and run a tested query.
+- [GRAI Documentation: Quickstart, AI Clients, Security & Connectors](https://grai.gaterook.com/docs/): Official GRAI documentation covering installation, Codex, Claude Code, Claude Desktop, Cursor, local vault security, policies, and all 53 connectors.
+- [GRAI Quickstart: Install, Verify & Add Your First Connection](https://grai.gaterook.com/docs/quickstart/): Install GRAI on macOS, Linux, or Windows, check your setup with grai doctor, scan your repository, import secrets safely, and run a tested query.
 - [Connect Codex, Claude Code, Claude Desktop & Cursor to GRAI](https://grai.gaterook.com/docs/clients/): One-command setup for Codex, Claude Code, Claude Desktop (.mcpb or JSON), Cursor, generic stdio MCP hosts, loopback Console UI, and inline MCP App widgets.
 - [GRAI Security Model: Vault Cryptography, Policies, Masking & Audit](https://grai.gaterook.com/docs/security/): Deep dive into GRAI XChaCha20-Poly1305 file vault, 7-step policy engine, DEV/STAGE/PROD limits, ActionInspector Unicode checks, 6-stage masking, and audit chains.
 - [GRAI Connectors Catalog: 53 Connector Types & 71 Compatible Services](https://grai.gaterook.com/docs/connectors/): Explore all 53 built-in GRAI connectors, 469 JVM tools, 71 protocol-compatible managed services, and 9 verified external MCP server profiles.
