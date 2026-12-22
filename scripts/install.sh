@@ -31,7 +31,7 @@ Usage:
   install.sh [options]
 
 Options:
-  --version <ver>   Release version to install (e.g. v0.7.1 or 0.7.1). Defaults to latest release.
+  --version <ver>   Release version to install (e.g. v0.7.2 or 0.7.2). Defaults to latest release.
   --bin-dir <dir>   Target directory for the `grai` binary (default: ~/.local/bin).
   --home <dir>      Target GRAI home for packages and Java (default: $GRAI_HOME or ~/.grai).
   --no-runtime      Skip install-time connector downloads and Java setup.
@@ -164,10 +164,10 @@ check_repo() {
 check_version() {
   case "$1" in
     [0123456789]*) ;;
-    *) fail "Invalid GRAI version '$2' (expected e.g. v0.7.1)." ;;
+    *) fail "Invalid GRAI version '$2' (expected e.g. v0.7.2)." ;;
   esac
   case "$1" in
-    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.+-]*) fail "Invalid GRAI version '$2' (expected e.g. v0.7.1)." ;;
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.+-]*) fail "Invalid GRAI version '$2' (expected e.g. v0.7.2)." ;;
   esac
 }
 
@@ -243,7 +243,7 @@ resolve_latest_version() {
   if [ -z "$tag" ] && fetch "https://api.github.com/repos/${GRAI_REPO}/releases/latest" "$TMPDIR_WORK/latest.json" 2>/dev/null; then
     tag="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$TMPDIR_WORK/latest.json" | head -n 1)"
   fi
-  [ -n "$tag" ] || fail "Could not determine latest release version for ${GRAI_REPO}. Pass --version v0.7.1 explicitly."
+  [ -n "$tag" ] || fail "Could not determine latest release version for ${GRAI_REPO}. Pass --version v0.7.2 explicitly."
   printf '%s' "$tag"
 }
 

@@ -295,7 +295,7 @@ export function createTransport(win, options = {}) {
   const bootstrap = options.bootstrap ?? readBootstrap(doc);
   const mode = options.mode
     ?? (bootstrap?.mode === 'loopback' || (bootstrap && win.parent === win) ? 'loopback' : 'mcp-app');
-  const appInfo = options.appInfo ?? { name: 'GRAI', version: '0.7.1' };
+  const appInfo = options.appInfo ?? { name: 'GRAI', version: '0.7.2' };
   const displayModes = options.displayModes ?? ['inline'];
   const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
 
