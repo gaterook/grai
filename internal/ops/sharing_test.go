@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,24 @@ import (
 	"github.com/gaterook/grai/internal/teams/hub"
 )
 
+type sharingMailbox struct {
+	codes       chan string
+	invitations chan hub.Invitation
+}
+
+func (m sharingMailbox) SendCode(_ context.Context, email, code string) error {
+	m.codes <- code
+	return nil
+}
+
+func (m sharingMailbox) SendInvitation(_ context.Context, email string, invitation hub.Invitation) error {
+	if email != "bob@example.org" {
+		return fmt.Errorf("unexpected invitation recipient")
+	}
+	m.invitations <- invitation
+	return nil
+}
+
 // A real GRAI engine on each side, an in-process company service and an
 // upstream MCP server. Only mail delivery and the upstream are simulated.
 func TestCompanySharingAcrossHomes(t *testing.T) {
@@ -33,7 +52,8 @@ func TestCompanySharingAcrossHomes(t *testing.T) {
 	}
 	t.Cleanup(func() { db.Close() })
 	codes := make(chan string, 2)
-	h, err := hub.New(db, func(_ context.Context, email, code string) error { codes <- code; return nil })
+	invitations := make(chan hub.Invitation, 1)
+	h, err := hub.New(db, sharingMailbox{codes, invitations})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,6 +144,14 @@ func TestCompanySharingAcrossHomes(t *testing.T) {
 	must(err)
 	company := status.Companies[0].ID
 	must(host.SharingAction(ctx, teams.Action{Kind: "invite", Company: company, Email: bob.Email, Role: "client"}))
+	select {
+	case msg := <-invitations:
+		if msg != (hub.Invitation{Group: "Acme", Inviter: alice.Email, Role: "client"}) {
+			t.Fatal("wrong invitation details")
+		}
+	default:
+		t.Fatal("missing invitation email")
+	}
 	must(peer.SharingAction(ctx, teams.Action{Kind: "join", Company: company, Device: bob.Device}))
 	offer := teams.Action{Kind: "offer", Company: company, Title: "Reports", Recipient: bob.Email, Endpoint: "grai-dev", Tools: []teams.Tool{{Connection: "reports", Tool: "up_echo", Ceiling: "BYPASS"}}, ExpiresAt: time.Now().Add(time.Hour)}
 	if host.SharingAction(ctx, offer) == nil {

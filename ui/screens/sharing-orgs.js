@@ -110,7 +110,7 @@ export function renderMembers(ui) {
     const address = input('teammate@example.com', 'email', 254);
     const recipient = () => address.value.trim().toLowerCase();
     await ask('Invite to ' + group.name, stack(field('Member email', address), roleField, help,
-      note('They’ll find the invitation in Connection sharing when they sign in with this email.')), 'Create invitation', address, {
+      note('GRAI will email the invitation. They can join in Connection sharing with this address.')), 'Send invitation', address, {
       icon: 'user-plus',
       validate() {
         if (!recipient() || address.validity?.typeMismatch) throw new Error('Enter a valid email address.');
@@ -123,10 +123,12 @@ export function renderMembers(ui) {
     const mine = member.email === email;
     const person = accountRow(avatar(member.email), row(el('strong', 'gw-text-ui', member.email),
       mine && badge('You', 'brand'), member.pending && badge('Invited', 'warning')));
+    const resend = admin && !mine && member.pending && ui.button('Resend email',
+      () => action({ kind: 'resend-invitation', company: group.id, email: member.email }), 'ghost', 'mail', member.email);
     const edit = admin && !mine && (member.pending ?
       ui.dialogButton('Cancel invitation', () => remove(member), 'danger-ghost', '', member.email) :
       ui.dialogButton('Manage', () => manage(member), '', '', member.email));
-    return el('div', 'gw-toolbar', person, el('div', 'gw-toolbar__end', badge(groupRole(member.role)), edit));
+    return el('div', 'gw-toolbar', person, el('div', 'gw-toolbar__end', badge(groupRole(member.role)), resend, edit));
   });
   const ready = members.some(m => !m.pending && m.email !== email);
   const invite = admin && ui.dialogButton('Invite member', () => manage(), ready ? '' : 'primary', 'user-plus');

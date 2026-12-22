@@ -14,25 +14,36 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// Invitation contains only details needed to recognize a pending group invitation.
+type Invitation struct {
+	Group, Inviter, Role string
+}
+
+// Mailer keeps sign-in challenges separate from group notifications.
+type Mailer interface {
+	SendCode(ctx context.Context, email, code string) error
+	SendInvitation(ctx context.Context, email string, invitation Invitation) error
+}
+
 type Server struct {
 	db         *sql.DB
 	relay      relay
-	send       func(context.Context, string, string) error
+	mailer     Mailer
+	invites    invitationLimits
 	now        func() time.Time
 	auth       authState
 	turnSecret []byte
 }
 
-// New uses a caller-owned SQLite database. The sender delivers a one-time
-// code to the given email address. No codes are written to the database.
-func New(db *sql.DB, send func(context.Context, string, string) error) (*Server, error) {
-	return NewWithTURN(db, send, "")
+// New uses a caller-owned SQLite database. Sign-in codes stay in memory.
+func New(db *sql.DB, mailer Mailer) (*Server, error) {
+	return NewWithTURN(db, mailer, "")
 }
 
 // NewWithTURN enables the GateRook relay when the operator provides its
 // coturn shared secret. With no secret, devices can still use direct ICE.
-func NewWithTURN(db *sql.DB, send func(context.Context, string, string) error, secret string) (*Server, error) {
-	if db == nil || send == nil {
+func NewWithTURN(db *sql.DB, mailer Mailer, secret string) (*Server, error) {
+	if db == nil || mailer == nil {
 		return nil, errors.New("company sharing requires a database and an email sender")
 	}
 	if secret != "" && (len(secret) < 32 || strings.ContainsAny(secret, " \t\r\n")) {
@@ -40,7 +51,7 @@ func NewWithTURN(db *sql.DB, send func(context.Context, string, string) error, s
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	s := &Server{db: db, send: send, now: time.Now, turnSecret: []byte(secret)}
+	s := &Server{db: db, mailer: mailer, now: time.Now, turnSecret: []byte(secret)}
 	if err := s.initAuth(); err != nil {
 		return nil, err
 	}

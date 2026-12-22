@@ -175,7 +175,7 @@ func (s *Server) sendCode(w http.ResponseWriter, r *http.Request, email string) 
 	if err == nil {
 		code = fmt.Sprintf("%08d", n)
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-		err = s.send(ctx, email, code)
+		err = s.mailer.SendCode(ctx, email, code)
 		cancel()
 	}
 	a.mu.Lock()

@@ -91,16 +91,16 @@ export function mountSharing(win) {
     box.value = value ?? choices[0]?.[0] ?? '';
     return box;
   };
-  const button = (label, handler, tone = '', glyph = '') => {
+  const button = (label, handler, tone = '', glyph = '', context) => {
     const node = el('button', 'gw-btn gw-btn--sm' + (tone ? ' gw-btn--' + tone : ''), glyph && icon(glyph), label);
     node.type = 'button';
+    if (context) node.setAttribute('aria-label', label + ' · ' + context);
     node.addEventListener('click', () => work(handler));
     return node;
   };
   const dialogButton = (label, handler, tone, glyph, context) => {
-    const node = button(label, handler, tone, glyph);
+    const node = button(label, handler, tone, glyph, context);
     node.setAttribute('aria-haspopup', 'dialog');
-    if (context) node.setAttribute('aria-label', label + ' · ' + context);
     return node;
   };
   function notify(message) {
@@ -218,10 +218,17 @@ export function mountSharing(win) {
 
   async function action(request, title, description) {
     if (title) await ask(title, description);
-    await post('action', request);
+    try {
+      await post('action', request);
+    } catch (failure) {
+      // Delivery can fail after the invitation is saved. Keep the original error even if refresh fails.
+      if (request.kind === 'invite' || request.kind === 'resend-invitation') await navigate().catch(() => {});
+      throw failure;
+    }
     const selected = request.kind === 'join' ? request.company : state.group?.id;
     await navigate(selected, request.kind === 'create-company');
-    return request.kind === 'invite' ? 'Invitation ready. Ask them to sign in to Connection sharing with that email.' : '';
+    if (request.kind === 'resend-invitation') return 'Invitation email sent to ' + request.email + '.';
+    if (request.kind === 'invite') return 'Invitation created for ' + request.email + '. They can join in Connection sharing.';
   }
 
   // One native form per step. Only the JSON requests below carry the credentials.

@@ -48,11 +48,11 @@ func TestICEProvidesTemporaryCoturnLogins(t *testing.T) {
 	}
 	secret := strings.Repeat("test", 8)
 	for _, invalid := range []string{"short", secret + "\n"} {
-		if _, err := NewWithTURN(c.db, c.send, invalid); err == nil || strings.Contains(err.Error(), invalid) {
+		if _, err := NewWithTURN(c.db, c.mailer, invalid); err == nil || strings.Contains(err.Error(), invalid) {
 			t.Fatal("expected a redacted error for an invalid TURN secret")
 		}
 	}
-	server, err := NewWithTURN(c.db, c.send, secret)
+	server, err := NewWithTURN(c.db, c.mailer, secret)
 	if err != nil {
 		t.Fatal(err)
 	}

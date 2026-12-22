@@ -21,10 +21,27 @@ type hubFixture struct {
 	*Server
 	nowTime             time.Time
 	lastEmail, lastCode string
+	failCode            bool
+	onInvite            func(context.Context, string, Invitation) error
 }
 
 type testIdentity struct {
 	Email, Device, Token string
+}
+
+func (f *hubFixture) SendCode(_ context.Context, email, code string) error {
+	f.lastEmail, f.lastCode = email, code
+	if f.failCode {
+		return errors.New("canary smtp failure " + email + " " + code)
+	}
+	return nil
+}
+
+func (f *hubFixture) SendInvitation(ctx context.Context, email string, invitation Invitation) error {
+	if f.onInvite != nil {
+		return f.onInvite(ctx, email, invitation)
+	}
+	return nil
 }
 
 func newHubFixture(t *testing.T) *hubFixture {
@@ -35,10 +52,7 @@ func newHubFixture(t *testing.T) *hubFixture {
 	}
 	t.Cleanup(func() { db.Close() })
 	f := &hubFixture{nowTime: time.Now()}
-	f.Server, err = New(db, func(_ context.Context, email, code string) error {
-		f.lastEmail, f.lastCode = email, code
-		return nil
-	})
+	f.Server, err = New(db, f)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +176,7 @@ func TestServerRestartRetainsSessionsButDiscardsCodes(t *testing.T) {
 	user := f.login(t, "alice@example.com")
 	pending := "pending@example.com"
 	code := f.code(t, pending)
-	restarted, err := New(f.db, f.send)
+	restarted, err := New(f.db, f)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,10 +226,7 @@ func TestSignInRejectsUntrustedInput(t *testing.T) {
 	if w.Code != 403 || f.lastCode != "" {
 		t.Fatal("untrusted request caused an email")
 	}
-	f.send = func(_ context.Context, email, code string) error {
-		f.lastEmail, f.lastCode = email, code
-		return errors.New("canary smtp failure " + email + " " + code)
-	}
+	f.failCode = true
 	body := f.request(t, "/v1/code", "", map[string]string{"email": "alice@example.com"}, 503)
 	for _, secret := range []string{"canary", f.lastEmail, f.lastCode} {
 		if bytes.Contains(body, []byte(secret)) {

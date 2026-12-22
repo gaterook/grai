@@ -117,6 +117,14 @@ func sharingMutation[T any](failure string, apply func(context.Context, T) error
 // A remote error or decoder error could contain credentials or arbitrary
 // server-supplied text. Return only fixed messages to the browser.
 func sharingError(w http.ResponseWriter, err error, fallback string) {
+	if errors.Is(err, teams.ErrInvitationMail) {
+		writeJSONError(w, http.StatusServiceUnavailable, teams.ErrInvitationMail.Error())
+		return
+	}
+	if errors.Is(err, teams.ErrInvitationLimited) {
+		writeJSONError(w, http.StatusTooManyRequests, teams.ErrInvitationLimited.Error())
+		return
+	}
 	if errors.Is(err, teams.ErrNetwork) {
 		writeJSONError(w, http.StatusServiceUnavailable, teams.ErrNetwork.Error())
 		return
