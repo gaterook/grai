@@ -38,7 +38,7 @@ Older clients can still use the encrypted HTTPS relay. A current caller selects 
 
 ## Sign-in and operation
 
-Group invitations appear in **Connection sharing**. Once an admin creates an invitation, the server emails the recipient through the same SMTP relay used for sign-in. The message identifies the inviting admin and role. Group names that could turn into links are shown only in GRAI. Recipients sign in with the invited address and select **Join group** or **Decline**. Connection offers appear only in GRAI.
+Group invitations appear in **Connection sharing**. Once an admin creates an invitation, the server emails the recipient through the same SMTP relay used for sign-in. The message identifies the inviting admin and role. Group names that could turn into links are shown only in GRAI. The message links to the [GRAI setup guide](https://grai.gaterook.com/invite/) and its [quick install instructions](https://grai.gaterook.com/invite/#install). Both links are public and contain no group, account or session data. Opening a link does not accept an invitation. Recipients sign in to GRAI with the invited address and select **Join group** or **Decline**. Connection offers appear only in GRAI.
 
 If the relay rejects an invitation, the pending membership remains available. An admin can select **Resend email** without changing the role or creating another invitation. Existing invitations are never emailed automatically on restart. Wait a minute between resend attempts. Invitation mail has its own limits of five attempts per recipient per hour, 20 per admin per minute and 100 per server per minute. The server keeps these counters in memory.
 

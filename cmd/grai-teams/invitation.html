@@ -1,13 +1,18 @@
-<h1 class="heading" style="margin:24px 0 8px;font-size:26px;line-height:32px;letter-spacing:-0.6px;color:#11141A;">Group invitation</h1>
-<p class="text" style="margin:0 0 24px;font-size:16px;line-height:24px;color:#454C59;overflow-wrap:anywhere;word-break:break-word;">
-  <strong>{{inviter}}</strong> invited you to join <strong>{{group}}</strong> with the <strong>{{role}}</strong> role.
+<h1 class="heading" style="margin:28px 0 12px;font-size:28px;line-height:34px;letter-spacing:-0.8px;color:#11141A;overflow-wrap:anywhere;word-break:break-word;">Join <span dir="auto">{{group}}</span></h1>
+<p class="text" style="margin:0;font-size:16px;line-height:24px;color:#454C59;overflow-wrap:anywhere;word-break:break-word;">
+  <strong class="heading inviter" style="color:#11141A;">{{inviter}}</strong> invited you to join as {{role}}.
 </p>
-<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
+<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin:26px auto 18px;">
   <tr>
-    <td class="panel" align="left" bgcolor="#F1EFFF" style="padding:18px 20px;border:1px solid #DAD4FC;border-radius:12px;">
-      <p class="expiry" style="margin:0 0 12px;font-size:16px;line-height:24px;color:#554B80;">Open <strong>Settings → Connection sharing</strong> in GRAI or run <code>grai open sharing</code>.</p>
-      <p class="expiry" style="margin:0;font-size:16px;line-height:24px;color:#554B80;">Sign in with this email address. Review the invitation and select <strong>Join group</strong> or <strong>Decline</strong>.</p>
+    <td align="center" style="background-color:#5845D8;border-radius:10px;mso-padding-alt:14px 28px;">
+      <a href="{{url}}" style="display:block;padding:14px 28px;font:600 16px/20px Arial,sans-serif;text-decoration:none;color:#FFFFFF;border-radius:10px;">Continue to GRAI&nbsp; &#8594;</a>
     </td>
   </tr>
 </table>
-<p class="text" style="margin:24px 0 0;font-size:14px;line-height:22px;color:#5B6270;">If you don’t recognize the sender, ignore this invitation.</p>
+<p class="text" style="margin:0 0 26px;font-size:14px;line-height:22px;color:#5B6270;">
+  New to GRAI? <a class="install" href="{{url}}#install" style="font-weight:600;text-decoration:underline;color:#4F3CCB;">Install GRAI</a>
+</p>
+<p class="text rule" style="margin:0;padding-top:18px;border-top:1px solid #E5E7ED;font-size:13px;line-height:20px;color:#5B6270;">
+  Sign in with this email address to review the invitation.<br>
+  If you don’t recognize the sender, you can ignore this email.
+</p>
