@@ -1,4 +1,4 @@
-import{E as PD,F as dh,H as ni,J as vc,L as fh,M as _c,f as Rr,k as Rv}from"./main-NXDCFXM7.js";import{t as T}from"./chunk-Bkl2CXxs.js";var c=class a{auditCmd=`# Inspect the latest 50 audit entries and verify the full cryptographic hash chain
+import{E as PD,F as dh,H as ni,J as vc,L as fh,M as _c,f as Rr,k as Rv}from"./main-MYYUPOJY.js";import{t as T}from"./chunk-D9MTNKYH.js";var c=class a{auditCmd=`# Inspect the latest 50 audit entries and verify the full cryptographic hash chain
 grai activity --limit 50 --verify-chain
 
 # Verify via JSON output for CI or workstation compliance scripts

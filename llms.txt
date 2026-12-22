@@ -1,4 +1,4 @@
-# GRAI — GateRook AI Development Kit (v0.7.2)
+# GRAI — GateRook AI Development Kit (v0.7.3)
 
 > Connect Codex, Claude Code, Claude Desktop, and Cursor to 53 connector types and 469 built-in tools through a local MCP gateway with zero secrets in chat.
 
@@ -6,8 +6,10 @@ GRAI is an Apache 2.0 open-source local MCP gateway connecting Codex, Claude Cod
 
 ## Quick Install
 
-- macOS & Linux: `curl -fsSL https://raw.githubusercontent.com/gaterook/grai/v0.7.2/scripts/install.sh | sh`
-- Windows (PowerShell): `irm https://raw.githubusercontent.com/gaterook/grai/v0.7.2/scripts/install.ps1 | iex`
+GRAI installers verify signed checksums on all platforms. The macOS and Linux installer requires OpenSSL.
+
+- macOS & Linux: `curl -fsSL https://raw.githubusercontent.com/gaterook/grai/v0.7.3/scripts/install.sh | sh`
+- Windows (PowerShell): `irm https://raw.githubusercontent.com/gaterook/grai/v0.7.3/scripts/install.ps1 | iex`
 - Connect client: `grai clients connect codex | claude-code | claude-desktop | cursor`
 - Verify environment: `grai doctor` and `grai status`
 - Zero-secret onboarding: `grai scan .`, `grai connections draft`, `grai secret import --draft <id> ...`, `grai connections test <id>`
