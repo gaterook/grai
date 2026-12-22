@@ -504,7 +504,20 @@ func javaHomeBinaries(dir string) []string {
 	return []string{filepath.Join(dir, "bin", bin), filepath.Join(dir, "Contents", "Home", "bin", bin)}
 }
 
-const javaProbeTimeout = 5 * time.Second
+type javaCandidate struct {
+	path    string
+	timeout time.Duration
+}
+
+// A private Windows JRE may cold-start twice under x64 emulation, once
+// during staging and again after the move to its final installation path.
+// Keep explicit and system Java probes short even when DuckDB needs x64.
+func javaProbeTimeout(goos string, private bool) time.Duration {
+	if private && goos == "windows" {
+		return 30 * time.Second
+	}
+	return 5 * time.Second
+}
 
 // LocatePrivateJava probes only the supplied JRE so an installed Java cannot
 // mask a failed package installation.
@@ -526,19 +539,13 @@ func LocatePrivateJava(dir string, needX64 bool) (string, int, error) {
 	defer root.Close()
 	// Stat inside the root so neither the launcher nor a parent directory
 	// can be a link to an unrelated Java installation.
-	var candidates []string
+	var candidates []javaCandidate
 	for _, rel := range javaHomeBinaries(".") {
 		if fi, err := root.Stat(rel); err == nil && fi.Mode().IsRegular() {
-			candidates = append(candidates, filepath.Join(abs, rel))
+			candidates = append(candidates, javaCandidate{filepath.Join(abs, rel), javaProbeTimeout(runtime.GOOS, true)})
 		}
 	}
-	timeout := javaProbeTimeout
-	if runtime.GOOS == "windows" && needX64 {
-		// The first launch of a freshly unpacked x64 JRE can run under
-		// Windows emulation. Keep unrelated system Java probes short.
-		timeout = 20 * time.Second
-	}
-	return locateJavaCandidates(candidates, needX64, timeout)
+	return locateJavaCandidates(candidates, needX64)
 }
 
 // LocateJavaFor checks the JVM architecture when a JDBC driver needs it.
@@ -547,65 +554,67 @@ func LocatePrivateJava(dir string, needX64 bool) (string, int, error) {
 func LocateJavaFor(module, explicitPath, graiHome string) (string, int, error) {
 	needX64 := runtime.GOOS == "windows" && module == "duckdb"
 	userHome, _ := os.UserHomeDir()
-	var candidates []string
+	var candidates []javaCandidate
 
-	addHome := func(dir string) {
+	addHome := func(dir string, private bool) {
 		if dir != "" {
-			candidates = append(candidates, javaHomeBinaries(dir)...)
+			for _, path := range javaHomeBinaries(dir) {
+				candidates = append(candidates, javaCandidate{path, javaProbeTimeout(runtime.GOOS, private)})
+			}
 		}
 	}
 
 	if explicitPath != "" {
 		if fi, err := os.Stat(explicitPath); err == nil && fi.IsDir() {
-			addHome(explicitPath)
+			addHome(explicitPath, false)
 		} else {
-			candidates = append(candidates, explicitPath)
+			candidates = append(candidates, javaCandidate{explicitPath, javaProbeTimeout(runtime.GOOS, false)})
 		}
 	}
 	if graiHome != "" {
-		addHome(filepath.Join(graiHome, "runtime"))
-		addHome(filepath.Join(graiHome, "runtime", "jre"))
+		addHome(filepath.Join(graiHome, "runtime"), false)
+		addHome(filepath.Join(graiHome, "runtime", "jre"), true)
 		if runtime.GOOS == "windows" {
-			addHome(filepath.Join(graiHome, "runtime", "jre-x64"))
+			addHome(filepath.Join(graiHome, "runtime", "jre-x64"), true)
 		}
 	}
 	if runtime.GOOS == "darwin" {
 		if out, err := exec.Command("/usr/libexec/java_home", "-v", "25+").Output(); err == nil {
-			addHome(strings.TrimSpace(string(out)))
+			addHome(strings.TrimSpace(string(out)), false)
 		}
 		if out, err := exec.Command("/usr/libexec/java_home", "-v", "25").Output(); err == nil {
-			addHome(strings.TrimSpace(string(out)))
+			addHome(strings.TrimSpace(string(out)), false)
 		}
 	}
 	if userHome != "" {
 		gaterookJava := filepath.Join(userHome, ".gaterook", "runtimes", "java")
-		addHome(gaterookJava)
+		addHome(gaterookJava, false)
 		if entries, err := os.ReadDir(gaterookJava); err == nil {
 			for _, e := range entries {
 				if e.IsDir() {
-					addHome(filepath.Join(gaterookJava, e.Name()))
+					addHome(filepath.Join(gaterookJava, e.Name()), false)
 				}
 			}
 		}
 	}
 	if jh := os.Getenv("JAVA_HOME"); jh != "" {
-		addHome(jh)
+		addHome(jh, false)
 	}
 	if p, err := exec.LookPath("java"); err == nil {
-		candidates = append(candidates, p)
+		candidates = append(candidates, javaCandidate{p, javaProbeTimeout(runtime.GOOS, false)})
 	}
 
-	return locateJavaCandidates(candidates, needX64, javaProbeTimeout)
+	return locateJavaCandidates(candidates, needX64)
 }
 
-func locateJavaCandidates(candidates []string, needX64 bool, timeout time.Duration) (string, int, error) {
+func locateJavaCandidates(candidates []javaCandidate, needX64 bool) (string, int, error) {
 	seen := make(map[string]struct{})
 	var lastErr error
 	for _, cand := range candidates {
-		if cand == "" {
+		if cand.path == "" {
 			continue
 		}
-		abs, err := filepath.Abs(cand)
+		abs, err := filepath.Abs(cand.path)
 		if err != nil {
 			continue
 		}
@@ -625,7 +634,7 @@ func locateJavaCandidates(candidates []string, needX64 bool, timeout time.Durati
 				continue
 			}
 		}
-		major, err := probeJavaMajor(abs, needX64, timeout)
+		major, err := probeJavaMajor(abs, needX64, cand.timeout)
 		if err != nil {
 			lastErr = err
 			continue

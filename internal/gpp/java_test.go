@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 var javaOptionVars = []string{"JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "JAVA_OPTS", "CLASSPATH"}
@@ -56,9 +57,26 @@ func fakeJava(t *testing.T, home, report string) string {
 	return path
 }
 
+func TestJavaProbeTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		os      string
+		private bool
+		seconds int
+	}{
+		{"windows", true, 30},
+		{"windows", false, 5},
+		{"linux", true, 5},
+		{"darwin", true, 5},
+	} {
+		if got := javaProbeTimeout(tc.os, tc.private); got != time.Duration(tc.seconds)*time.Second {
+			t.Errorf("%s private=%t: got %s, want %ds", tc.os, tc.private, got, tc.seconds)
+		}
+	}
+}
+
 func TestJavaProbeDeadline(t *testing.T) {
 	exe := fakeJava(t, t.TempDir(), `openjdk version "25"`)
-	if _, _, err := locateJavaCandidates([]string{exe}, false, 0); !errors.Is(err, context.DeadlineExceeded) {
+	if _, _, err := locateJavaCandidates([]javaCandidate{{path: exe, timeout: 0}}, false); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expired Java probe deadline: %v", err)
 	}
 }

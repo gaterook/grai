@@ -104,7 +104,7 @@ try {
 } finally {
   Set-Location $env:SystemRoot
   # Windows may keep JVM libraries mapped briefly after the process exits.
-  for ($i=0; $i -lt 10; $i++) {
+  for ($i=0; $i -lt 90; $i++) {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
     if (!(Test-Path -LiteralPath $root)) { break }
     Start-Sleep -Milliseconds 500
