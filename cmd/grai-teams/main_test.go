@@ -72,6 +72,9 @@ func TestSMTPDelivery(t *testing.T) {
 				t.Fatal(err)
 			}
 			plain, page := checkMessage(t, message, "Your GRAI sign-in code")
+			if strings.Contains(page, "href=") || strings.Contains(plain, "://") {
+				t.Fatal("sign-in codes must remain link-free")
+			}
 			for _, body := range []string{plain, page} {
 				if strings.Count(body, code) != 1 || !strings.Contains(body, "10 minutes") || !strings.Contains(body, "Never share this code") {
 					t.Fatal("expected one intact code, its expiry and the security warning")
@@ -85,16 +88,22 @@ func TestSMTPDelivery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			plain, page := checkMessage(t, message, "Your GRAI group invitation")
+			plain, page := checkMessage(t, message, "You're invited to a GRAI group")
 			for _, body := range []string{plain, page} {
-				for _, want := range []string{"Client", "Settings → Connection sharing", "grai open sharing", "Sign in with this email address", "Join group", "Decline"} {
+				for _, want := range []string{"Client", "Continue to GRAI", "Sign in with this email address", "Install GRAI"} {
 					if !strings.Contains(body, want) {
 						t.Fatalf("missing %q in invitation", want)
 					}
 				}
-				if strings.Contains(body, "sign-in code") || strings.Contains(body, code) || strings.Contains(body, "href=") {
-					t.Fatal("unexpected code or link in invitation")
+				if strings.Contains(body, "sign-in code") || strings.Contains(body, code) || strings.Contains(body, "grai open") {
+					t.Fatal("unexpected code or command in invitation")
 				}
+			}
+			const guide = "https://grai.gaterook.com/invite/"
+			if strings.Count(page, "href=") != 2 || !strings.Contains(page, `href="`+guide+`"`) ||
+				!strings.Contains(page, `href="`+guide+`#install"`) || !strings.Contains(plain, guide+"\n") ||
+				!strings.Contains(plain, guide+"#install\n") {
+				t.Fatal("expected fixed invitation and install links in both alternatives")
 			}
 			if !strings.Contains(plain, invite.Group) || !strings.Contains(plain, invite.Inviter) ||
 				!strings.Contains(page, "Atlas &lt;R&amp;D&gt;") || !strings.Contains(page, "dev&amp;ops@example.com") || strings.Contains(page, invite.Group) {
@@ -227,14 +236,18 @@ func checkMessage(t *testing.T, message []byte, subject string) (string, string)
 	logo := next(parts)
 	checkType(logo.Header.Get("Content-Type"), "image/png")
 	id := strings.Trim(logo.Header.Get("Content-ID"), "<>")
-	if id == "" || !strings.Contains(html, `src="cid:`+id+`"`) || strings.Contains(html, "://") {
+	if id == "" || !strings.Contains(html, `src="cid:`+id+`"`) || strings.Contains(strings.ReplaceAll(html, invitationURL, ""), "://") {
 		t.Fatal("expected a self-contained message referencing its inline logo")
 	}
 	if logo.Header.Get("Content-Transfer-Encoding") != "base64" || logo.Header.Get("Content-Disposition") != "inline" {
 		t.Fatal("expected an inline base64 logo")
 	}
-	if _, err := png.Decode(base64.NewDecoder(base64.StdEncoding, logo)); err != nil {
+	mark, err := png.Decode(base64.NewDecoder(base64.StdEncoding, logo))
+	if err != nil {
 		t.Fatal(err)
+	}
+	if mark.Bounds().Dx() != 36 || mark.Bounds().Dy() != 36 || !strings.Contains(html, `width="36" height="36"`) {
+		t.Fatal("the logo must stay small even when a mail reader ignores CSS")
 	}
 	for _, r := range []*multipart.Reader{parts, alternatives} {
 		if _, err := r.NextPart(); err != io.EOF {

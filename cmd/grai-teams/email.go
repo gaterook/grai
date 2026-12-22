@@ -43,25 +43,32 @@ func signInMessage(code string) message {
 	}
 }
 
+// The public guide never receives a group name, address or credential.
+// Only the signed-in client can list or accept invitations.
+const invitationURL = "https://grai.gaterook.com/invite/"
+
 func invitationMessage(invite hub.Invitation) message {
 	// Mail readers auto-link domains and URIs even in plain text. Leave
 	// potentially clickable group names for the signed-in view in GRAI.
-	group := "a group"
+	group := "a GRAI group"
 	if !strings.ContainsAny(invite.Group, "./:@\\。．｡\r\n\u2028\u2029") {
-		group = "“" + invite.Group + "”"
+		group = invite.Group
 	}
-	role := map[string]string{"client": "Client", "host": "Host", "admin": "Admin"}[invite.Role]
+	role := map[string]string{"client": "a Client", "host": "a Host", "admin": "an Admin"}[invite.Role]
 	return message{
-		subject: "Your GRAI group invitation",
-		preview: "Review this invitation in Connection sharing in GRAI.",
-		plain: invite.Inviter + " invited you to join " + group + " with the " + role + " role.\n\n" +
-			"Open Settings → Connection sharing in GRAI or run grai open sharing.\n" +
-			"Sign in with this email address. Review the invitation and select Join group or Decline.\n\n" +
-			"If you don’t recognize the sender, ignore this invitation.\n",
+		subject: "You're invited to a GRAI group",
+		preview: "Open your group invitation or install GRAI to get started.",
+		plain: "Join " + group + "\n\n" +
+			invite.Inviter + " invited you to join as " + role + ".\n" +
+			"Sign in with this email address to review the invitation.\n\n" +
+			"Continue to GRAI: " + invitationURL + "\n" +
+			"Install GRAI: " + invitationURL + "#install\n\n" +
+			"If you don’t recognize the sender, you can ignore this email.\n",
 		body: strings.NewReplacer(
 			"{{inviter}}", html.EscapeString(invite.Inviter),
 			"{{group}}", html.EscapeString(group),
 			"{{role}}", html.EscapeString(role),
+			"{{url}}", invitationURL,
 		).Replace(invitationHTML),
 	}
 }
