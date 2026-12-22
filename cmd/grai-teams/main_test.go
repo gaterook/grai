@@ -1,10 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
+	"image/png"
+	"io"
+	"mime"
+	"mime/multipart"
 	"net"
 	"net/http/httptest"
+	"net/mail"
 	"net/textproto"
 	"path/filepath"
 	"strings"
@@ -68,9 +75,10 @@ func TestSMTPDelivery(t *testing.T) {
 			}
 			defer listener.Close()
 			m.addr = listener.Addr().String()
+			const code = "01234567"
 			delivered := make(chan error, 1)
 			go func() {
-				delivered <- m.send(t.Context(), "recipient@example.com", "12345678")
+				delivered <- m.send(t.Context(), "recipient@example.com", code)
 			}()
 
 			conn, err := listener.Accept()
@@ -107,14 +115,79 @@ func TestSMTPDelivery(t *testing.T) {
 			step("RCPT TO:<recipient@example.com>", "250 OK")
 			step("DATA", "354 Send message")
 			message, err := smtp.ReadDotBytes()
-			if err != nil || !strings.Contains(string(message), "12345678") {
-				t.Fatal("code not delivered to the private SMTP server")
+			if err != nil {
+				t.Fatal(err)
 			}
 			step("", "250 Accepted")
 			if err := <-delivered; err != nil {
 				t.Fatal(err)
 			}
+			checkSignInMessage(t, message, code)
 		})
+	}
+}
+
+func checkSignInMessage(t *testing.T, message []byte, code string) {
+	t.Helper()
+	msg, err := mail.ReadMessage(bytes.NewReader(message))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.Header.Get("From") != "GRAI <sender@example.com>" || msg.Header.Get("To") != "recipient@example.com" ||
+		msg.Header.Get("Subject") != "Your GRAI sign-in code" || msg.Header.Get("MIME-Version") != "1.0" {
+		t.Fatal("unexpected sign-in message headers")
+	}
+	checkType := func(value, want string) string {
+		t.Helper()
+		got, params, err := mime.ParseMediaType(value)
+		if err != nil || got != want {
+			t.Fatalf("expected %s, got %q: %v", want, got, err)
+		}
+		return params["boundary"]
+	}
+	next := func(r *multipart.Reader) *multipart.Part {
+		t.Helper()
+		p, err := r.NextPart()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	checkBody := func(p *multipart.Part, want string) string {
+		t.Helper()
+		checkType(p.Header.Get("Content-Type"), want)
+		data, err := io.ReadAll(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := string(data)
+		if strings.Count(body, code) != 1 || !strings.Contains(body, "10 minutes") || !strings.Contains(body, "Never share this code") {
+			t.Fatalf("%s must contain one intact code, its expiry and the security warning", want)
+		}
+		return body
+	}
+
+	alternatives := multipart.NewReader(msg.Body, checkType(msg.Header.Get("Content-Type"), "multipart/alternative"))
+	checkBody(next(alternatives), "text/plain")
+	related := next(alternatives)
+	parts := multipart.NewReader(related, checkType(related.Header.Get("Content-Type"), "multipart/related"))
+	html := checkBody(next(parts), "text/html")
+	logo := next(parts)
+	checkType(logo.Header.Get("Content-Type"), "image/png")
+	id := strings.Trim(logo.Header.Get("Content-ID"), "<>")
+	if id == "" || !strings.Contains(html, `src="cid:`+id+`"`) || strings.Contains(html, "://") {
+		t.Fatal("expected a self-contained message referencing its inline logo")
+	}
+	if logo.Header.Get("Content-Transfer-Encoding") != "base64" || logo.Header.Get("Content-Disposition") != "inline" {
+		t.Fatal("expected an inline base64 logo")
+	}
+	if _, err := png.Decode(base64.NewDecoder(base64.StdEncoding, logo)); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []*multipart.Reader{parts, alternatives} {
+		if _, err := r.NextPart(); err != io.EOF {
+			t.Fatal("unexpected or incomplete MIME parts")
+		}
 	}
 }
 
