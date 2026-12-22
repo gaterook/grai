@@ -6,7 +6,6 @@ import (
 	"crypto/tls"
 	"database/sql"
 	"errors"
-	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -199,12 +198,7 @@ func (m mailer) send(ctx context.Context, email, code string) error {
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(w, "From: GRAI <%s>\r\nTo: %s\r\nDate: %s\r\nSubject: Your GRAI sign-in code\r\n"+
-		"Content-Type: text/plain; charset=utf-8\r\n\r\n"+
-		"Your GRAI sign-in code is %s. It expires in 10 minutes.\r\n\r\n"+
-		"Never share this code. If you did not request it, ignore this email.\r\n",
-		m.from, email, time.Now().Format(time.RFC1123Z), code)
-	if err != nil {
+	if err := writeSignInMessage(w, m.from, email, code); err != nil {
 		return err
 	}
 	return w.Close()
