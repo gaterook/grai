@@ -21,9 +21,11 @@ import (
 )
 
 var (
-	ErrSession     = errors.New("Sign in to sharing again.")
-	ErrUnavailable = errors.New("The shared connection is unavailable or access has changed.")
-	ErrNetwork     = errors.New("Could not reach the sharing service. Check your connection and try again.")
+	ErrInvitationMail    = errors.New("Invitation saved, but the email could not be sent. Try again in a minute.")
+	ErrInvitationLimited = errors.New("Invitation pending. Wait at least a minute before resending. Each address can receive up to five invitations per hour.")
+	ErrSession           = errors.New("Sign in to sharing again.")
+	ErrUnavailable       = errors.New("The shared connection is unavailable or access has changed.")
+	ErrNetwork           = errors.New("Could not reach the sharing service. Check your connection and try again.")
 )
 
 type Account struct {
@@ -122,8 +124,19 @@ func (a *Account) request(ctx context.Context, op string, in, out any) error {
 		if resp.StatusCode == 401 && a.Token != "" {
 			return ErrSession
 		}
-		var problem struct{ Error string }
+		var problem struct {
+			Error             string
+			InvitationPending bool
+		}
 		if json.Unmarshal(data, &problem) == nil && len(problem.Error) > 0 && len(problem.Error) < 300 {
+			if action, ok := in.(Action); ok && problem.InvitationPending && (action.Kind == "invite" || action.Kind == "resend-invitation") {
+				switch resp.StatusCode {
+				case http.StatusServiceUnavailable:
+					return ErrInvitationMail
+				case http.StatusTooManyRequests:
+					return ErrInvitationLimited
+				}
+			}
 			return errors.New(problem.Error)
 		}
 		return ErrNetwork

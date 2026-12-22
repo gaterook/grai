@@ -13,33 +13,76 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/gaterook/grai/internal/teams/hub"
 )
+
+//go:embed email.html
+var emailHTML string
 
 //go:embed sign-in.html
 var signInHTML string
 
+//go:embed invitation.html
+var invitationHTML string
+
 //go:embed grai-mark.png
 var graiMark []byte
 
-// The HTML alternative carries its own logo so opening a sign-in message
+type message struct {
+	subject, preview, plain, body string
+}
+
+func signInMessage(code string) message {
+	return message{
+		subject: "Your GRAI sign-in code",
+		preview: "Your one-time code expires in 10 minutes. Enter it only in GRAI on the device where you requested it.",
+		plain: "Your GRAI sign-in code is " + code + ". It expires in 10 minutes.\n\n" +
+			"Never share this code. If you did not request it, ignore this email.\n",
+		body: strings.Replace(signInHTML, "{{code}}", html.EscapeString(code), 1),
+	}
+}
+
+func invitationMessage(invite hub.Invitation) message {
+	// Mail readers auto-link domains and URIs even in plain text. Leave
+	// potentially clickable group names for the signed-in view in GRAI.
+	group := "a group"
+	if !strings.ContainsAny(invite.Group, "./:@\\。．｡\r\n\u2028\u2029") {
+		group = "“" + invite.Group + "”"
+	}
+	role := map[string]string{"client": "Client", "host": "Host", "admin": "Admin"}[invite.Role]
+	return message{
+		subject: "Your GRAI group invitation",
+		preview: "Review this invitation in Connection sharing in GRAI.",
+		plain: invite.Inviter + " invited you to join " + group + " with the " + role + " role.\n\n" +
+			"Open Settings → Connection sharing in GRAI or run grai open sharing.\n" +
+			"Sign in with this email address. Review the invitation and select Join group or Decline.\n\n" +
+			"If you don’t recognize the sender, ignore this invitation.\n",
+		body: strings.NewReplacer(
+			"{{inviter}}", html.EscapeString(invite.Inviter),
+			"{{group}}", html.EscapeString(group),
+			"{{role}}", html.EscapeString(role),
+		).Replace(invitationHTML),
+	}
+}
+
+// The HTML alternative carries its own logo so opening a message
 // never needs a request to an external server.
-func writeSignInMessage(w io.Writer, from, to, code string) error {
+func (msg message) writeTo(w io.Writer, from, to string) error {
 	alternatives := multipart.NewWriter(w)
-	_, err := fmt.Fprintf(w, "From: GRAI <%s>\r\nTo: %s\r\nDate: %s\r\nSubject: Your GRAI sign-in code\r\n"+
+	_, err := fmt.Fprintf(w, "From: GRAI <%s>\r\nTo: %s\r\nDate: %s\r\nSubject: %s\r\n"+
 		"MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=%q\r\n\r\n",
-		from, to, time.Now().Format(time.RFC1123Z), alternatives.Boundary())
+		from, to, time.Now().Format(time.RFC1123Z), msg.subject, alternatives.Boundary())
 	if err != nil {
 		return err
 	}
-	plain := "Your GRAI sign-in code is " + code + ". It expires in 10 minutes.\n\n" +
-		"Never share this code. If you did not request it, ignore this email.\n"
-	if err := writeTextPart(alternatives, "text/plain", plain); err != nil {
+	if err := writeTextPart(alternatives, "text/plain", msg.plain); err != nil {
 		return err
 	}
 
 	var body bytes.Buffer
 	related := multipart.NewWriter(&body)
-	page := strings.Replace(signInHTML, "{{code}}", html.EscapeString(code), 1)
+	page := strings.NewReplacer("{{subject}}", msg.subject, "{{preview}}", msg.preview, "{{body}}", msg.body).Replace(emailHTML)
 	if err := writeTextPart(related, "text/html", page); err != nil {
 		return err
 	}

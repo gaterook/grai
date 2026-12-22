@@ -4922,6 +4922,9 @@ async function sharingPage(status = {}, options = {}) {
       if (name === 'code' && options.rateLimited) {
         return { ok: false, status: 429, text: async () => JSON.stringify({ error: 'Try again in a minute.' }) };
       }
+      if (name === 'action' && options.actionError) {
+        return { ok: false, status: 503, text: async () => JSON.stringify({ error: options.actionError }) };
+      }
       if (name === 'status' && options.offline) {
         return { ok: false, status: 503, text: async () => JSON.stringify({ error: 'Company server offline' }) };
       }
@@ -5077,23 +5080,59 @@ test('sharing creates a group and offers all three invitation roles to admins', 
   await h.click('Invite member');
   assert.equal(h.modal.open, true);
   assert.match(h.el('sharing-question').textContent, /Studio/);
+  assert.match(h.el('sharing-description').textContent, /email the invitation.*Connection sharing/);
   const role = h.document.querySelector('[aria-label="Role"]');
   assert.deepEqual(role.children.map(o => o.value), ['client', 'host', 'admin']);
   assert.equal(role.value, 'client');
   role.value = 'host';
   const email = h.modal.querySelector('[aria-label="Member email"]');
   email.value = 'INVITED@example.com';
-  await h.click('Create invitation');
+  await h.click('Send invitation');
   assert.equal(h.el('sharing-validation').hidden, false);
   assert.match(h.el('sharing-validation').textContent, /already belongs/);
   email.value = 'new@example.com';
   assert.equal(h.requests.length, 1);
-  await h.click('Create invitation');
+  await h.click('Send invitation');
   assert.deepEqual(h.requests.at(-1).body, { kind: 'invite', email: 'new@example.com', company: 'co', role: 'host' });
+  assert.match(h.el('sharing-progress').textContent, /new@example\.com/);
   await h.click('Sign out');
   assert.match(h.el('sharing-description').textContent, /revokes this device/);
   await h.click('Cancel');
   assert.equal(h.requests.length, 2);
+});
+
+test('only an admin can resend email and only for a pending invitation', async () => {
+  const h = await sharingPage(sharingStatus);
+  const resend = h.el('sharing-content').querySelectorAll('button').filter(b => b.textContent === 'Resend email');
+  assert.equal(resend.length, 1);
+  await h.click('Resend email · invited@example.com');
+  assert.deepEqual(h.requests, [
+    { name: 'action', body: { kind: 'resend-invitation', company: 'co', email: 'invited@example.com' } },
+  ]);
+  assert.equal(h.el('sharing-progress').hidden, false);
+  assert.match(h.el('sharing-progress').textContent, /sent to invited@example\.com/);
+  const host = await sharingPage({ ...sharingStatus, companies: [{ ...sharingCompany, role: 'host' }] });
+  assert.doesNotMatch(host.el('sharing-content').textContent, /Resend email/);
+});
+
+test('failed invitation email refreshes the pending member and leaves the delivery error visible', async () => {
+  const group = { ...sharingCompany, members: [sharingCompany.members[0]] };
+  const options = { actionError: 'Invitation saved, but the email could not be sent. Try again in a minute.' };
+  const h = await sharingPage({ ...sharingStatus, companies: [group] }, options);
+  await h.click('Invite member');
+  h.modal.querySelector('[aria-label="Member email"]').value = 'new@example.com';
+  group.members.push({ email: 'new@example.com', role: 'client', pending: true });
+  h.el('sharing-confirm').click();
+  await h.done();
+  const error = h.el('sharing-error');
+  assert.equal(error.hidden, false);
+  assert.equal(error.textContent, options.actionError);
+  assert.equal(h.document.activeElement, error);
+  assert.equal(h.el('sharing-progress').hidden, true);
+  options.actionError = '';
+  await h.click('Resend email · new@example.com');
+  assert.equal(error.hidden, true);
+  assert.deepEqual(h.requests.map(r => r.body.kind), ['invite', 'resend-invitation']);
 });
 
 test('a pending invitation can be declined without joining or exposing members', async () => {

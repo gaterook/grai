@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/gaterook/grai/internal/platform"
+	"github.com/gaterook/grai/internal/teams/hub"
 )
 
 func TestListenerRequiresPublicTLS(t *testing.T) {
@@ -60,82 +61,137 @@ func TestSMTPDelivery(t *testing.T) {
 	t.Setenv("GRAI_TEAMS_SMTP_PASSWORD", "secret")
 	t.Setenv("GRAI_TEAMS_SMTP_FROM", "sender@example.com")
 	t.Setenv("GRAI_TEAMS_SMTP_HELO", "teams.example.com")
+	const code = "01234567"
+	invite := hub.Invitation{Inviter: "dev&ops@example.com", Group: "Atlas <R&D>", Role: "client"}
 	for _, port := range []string{"587", "465"} {
-		t.Run(port, func(t *testing.T) {
-			t.Setenv("GRAI_TEAMS_SMTP_ADDR", "127.0.0.1:"+port)
-			m, err := smtpConfig()
+		t.Run(port+"/sign-in", func(t *testing.T) {
+			message, err := captureSMTP(t, server, port, "250 Accepted", func(m mailer) error {
+				return m.SendCode(t.Context(), "recipient@example.com", code)
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			m.tlsConfig.RootCAs = x509.NewCertPool()
-			m.tlsConfig.RootCAs.AddCert(server.Certificate())
-			listener, err := net.Listen("tcp4", "127.0.0.1:0")
+			plain, page := checkMessage(t, message, "Your GRAI sign-in code")
+			for _, body := range []string{plain, page} {
+				if strings.Count(body, code) != 1 || !strings.Contains(body, "10 minutes") || !strings.Contains(body, "Never share this code") {
+					t.Fatal("expected one intact code, its expiry and the security warning")
+				}
+			}
+		})
+		t.Run(port+"/invitation", func(t *testing.T) {
+			message, err := captureSMTP(t, server, port, "250 Accepted", func(m mailer) error {
+				return m.SendInvitation(t.Context(), "recipient@example.com", invite)
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer listener.Close()
-			m.addr = listener.Addr().String()
-			const code = "01234567"
-			delivered := make(chan error, 1)
-			go func() {
-				delivered <- m.send(t.Context(), "recipient@example.com", code)
-			}()
-
-			conn, err := listener.Accept()
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer conn.Close()
-			conn.SetDeadline(time.Now().Add(5 * time.Second))
-			smtp := textproto.NewConn(conn)
-			step := func(expected, response string) {
-				t.Helper()
-				if expected != "" {
-					line, err := smtp.ReadLine()
-					if err != nil || !strings.HasPrefix(line, expected) {
-						t.Fatalf("expected SMTP %s: %v", expected, err)
+			plain, page := checkMessage(t, message, "Your GRAI group invitation")
+			for _, body := range []string{plain, page} {
+				for _, want := range []string{"Client", "Settings → Connection sharing", "grai open sharing", "Sign in with this email address", "Join group", "Decline"} {
+					if !strings.Contains(body, want) {
+						t.Fatalf("missing %q in invitation", want)
 					}
 				}
-				if err := smtp.PrintfLine("%s", response); err != nil {
-					t.Fatal(err)
+				if strings.Contains(body, "sign-in code") || strings.Contains(body, code) || strings.Contains(body, "href=") {
+					t.Fatal("unexpected code or link in invitation")
 				}
 			}
-			if port == "587" {
-				step("", "220 SMTP")
-				step("EHLO teams.example.com", "250-localhost\r\n250 STARTTLS")
-				step("STARTTLS", "220 Ready")
+			if !strings.Contains(plain, invite.Group) || !strings.Contains(plain, invite.Inviter) ||
+				!strings.Contains(page, "Atlas &lt;R&amp;D&gt;") || !strings.Contains(page, "dev&amp;ops@example.com") || strings.Contains(page, invite.Group) {
+				t.Fatal("expected plain and HTML-escaped invitation details")
 			}
-			smtp = textproto.NewConn(tls.Server(conn, server.TLS))
-			if port == "465" {
-				step("", "220 SMTP")
-			}
-			step("EHLO teams.example.com", "250-localhost\r\n250 AUTH PLAIN")
-			step("AUTH PLAIN ", "235 OK")
-			step("MAIL FROM:<sender@example.com>", "250 OK")
-			step("RCPT TO:<recipient@example.com>", "250 OK")
-			step("DATA", "354 Send message")
-			message, err := smtp.ReadDotBytes()
-			if err != nil {
-				t.Fatal(err)
-			}
-			step("", "250 Accepted")
-			if err := <-delivered; err != nil {
-				t.Fatal(err)
-			}
-			checkSignInMessage(t, message, code)
 		})
+	}
+	t.Run("rejected invitation", func(t *testing.T) {
+		_, err := captureSMTP(t, server, "587", "451 Temporary failure", func(m mailer) error {
+			return m.SendInvitation(t.Context(), "recipient@example.com", invite)
+		})
+		if err == nil {
+			t.Fatal("reported success after the relay rejected the message")
+		}
+	})
+}
+
+func captureSMTP(t *testing.T, server *httptest.Server, port, response string, send func(mailer) error) ([]byte, error) {
+	t.Helper()
+	t.Setenv("GRAI_TEAMS_SMTP_ADDR", "127.0.0.1:"+port)
+	m, err := smtpConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.tlsConfig.RootCAs = x509.NewCertPool()
+	m.tlsConfig.RootCAs.AddCert(server.Certificate())
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	listener.SetDeadline(time.Now().Add(5 * time.Second))
+	m.addr = listener.Addr().String()
+
+	delivered := make(chan error, 1)
+	go func() { delivered <- send(m) }()
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	smtp := textproto.NewConn(conn)
+	step := func(expected, response string) {
+		t.Helper()
+		if expected != "" {
+			line, err := smtp.ReadLine()
+			if err != nil || !strings.HasPrefix(line, expected) {
+				t.Fatalf("expected SMTP %s: %v", expected, err)
+			}
+		}
+		if err := smtp.PrintfLine("%s", response); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if port == "587" {
+		step("", "220 SMTP")
+		step("EHLO teams.example.com", "250-localhost\r\n250 STARTTLS")
+		step("STARTTLS", "220 Ready")
+	}
+	smtp = textproto.NewConn(tls.Server(conn, server.TLS))
+	if port == "465" {
+		step("", "220 SMTP")
+	}
+	step("EHLO teams.example.com", "250-localhost\r\n250 AUTH PLAIN")
+	step("AUTH PLAIN ", "235 OK")
+	step("MAIL FROM:<sender@example.com>", "250 OK")
+	step("RCPT TO:<recipient@example.com>", "250 OK")
+	step("DATA", "354 Send message")
+	message, err := smtp.ReadDotBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	step("", response)
+	return message, <-delivered
+}
+
+func TestInvitationOmitsLinkLikeNames(t *testing.T) {
+	for _, name := range []string{"https://example.com", "www.example.org", "example。com", "mailto:someone@example.com"} {
+		msg := invitationMessage(hub.Invitation{Group: name, Inviter: "owner@example.com", Role: "admin"})
+		for _, body := range []string{msg.plain, msg.body} {
+			if strings.Contains(body, name) || !strings.Contains(body, "Admin") {
+				t.Fatalf("expected a neutral invitation for group %q", name)
+			}
+		}
 	}
 }
 
-func checkSignInMessage(t *testing.T, message []byte, code string) {
+func checkMessage(t *testing.T, message []byte, subject string) (string, string) {
 	t.Helper()
 	msg, err := mail.ReadMessage(bytes.NewReader(message))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if msg.Header.Get("From") != "GRAI <sender@example.com>" || msg.Header.Get("To") != "recipient@example.com" ||
-		msg.Header.Get("Subject") != "Your GRAI sign-in code" || msg.Header.Get("MIME-Version") != "1.0" {
-		t.Fatal("unexpected sign-in message headers")
+		msg.Header.Get("Subject") != subject || msg.Header.Get("MIME-Version") != "1.0" {
+		t.Fatal("unexpected message headers")
 	}
 	checkType := func(value, want string) string {
 		t.Helper()
@@ -160,15 +216,11 @@ func checkSignInMessage(t *testing.T, message []byte, code string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		body := string(data)
-		if strings.Count(body, code) != 1 || !strings.Contains(body, "10 minutes") || !strings.Contains(body, "Never share this code") {
-			t.Fatalf("%s must contain one intact code, its expiry and the security warning", want)
-		}
-		return body
+		return string(data)
 	}
 
 	alternatives := multipart.NewReader(msg.Body, checkType(msg.Header.Get("Content-Type"), "multipart/alternative"))
-	checkBody(next(alternatives), "text/plain")
+	plain := checkBody(next(alternatives), "text/plain")
 	related := next(alternatives)
 	parts := multipart.NewReader(related, checkType(related.Header.Get("Content-Type"), "multipart/related"))
 	html := checkBody(next(parts), "text/html")
@@ -189,6 +241,7 @@ func checkSignInMessage(t *testing.T, message []byte, code string) {
 			t.Fatal("unexpected or incomplete MIME parts")
 		}
 	}
+	return plain, html
 }
 
 func TestSMTPRequiresEncryptionBeforeAuthentication(t *testing.T) {
@@ -201,7 +254,7 @@ func TestSMTPRequiresEncryptionBeforeAuthentication(t *testing.T) {
 	m := mailer{addr: listener.Addr().String(), user: "user", password: "secret",
 		from: "sender@example.com", tlsConfig: &tls.Config{ServerName: "127.0.0.1"}}
 	done := make(chan error, 1)
-	go func() { done <- m.send(t.Context(), "recipient@example.com", "12345678") }()
+	go func() { done <- m.SendCode(t.Context(), "recipient@example.com", "12345678") }()
 	conn, err := listener.Accept()
 	if err != nil {
 		t.Fatal(err)

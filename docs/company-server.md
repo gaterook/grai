@@ -38,7 +38,11 @@ Older clients can still use the encrypted HTTPS relay. A current caller selects 
 
 ## Sign-in and operation
 
-Only the eight-digit sign-in code arrives by email. Group invitations and connection offers appear in **Connection sharing**. A code lasts ten minutes and permits five attempts. Each mailbox can receive one code per minute and five per hour. The server allows 20 code requests and 100 login attempts per minute per direct peer IP, with global limits of 100 and 1,000 respectively. A reverse proxy counts as one peer.
+Group invitations appear in **Connection sharing**. Once an admin creates an invitation, the server emails the recipient through the same SMTP relay used for sign-in. The message identifies the inviting admin and role. Group names that could turn into links are shown only in GRAI. Recipients sign in with the invited address and select **Join group** or **Decline**. Connection offers appear only in GRAI.
+
+If the relay rejects an invitation, the pending membership remains available. An admin can select **Resend email** without changing the role or creating another invitation. Existing invitations are never emailed automatically on restart. Wait a minute between resend attempts. Invitation mail has its own limits of five attempts per recipient per hour, 20 per admin per minute and 100 per server per minute. The server keeps these counters in memory.
+
+The eight-digit sign-in code lasts ten minutes and permits five attempts. Each mailbox can receive one code per minute and five per hour. The server allows 20 code requests and 100 login attempts per minute per direct peer IP, with global limits of 100 and 1,000 respectively. A reverse proxy counts as one peer.
 
 Sessions expire after 30 days. Signing out or expiring a session revokes its device's shares. Signing in again creates a new device key. Group membership persists. Keep device clocks synchronized for call validation.
 
@@ -52,4 +56,4 @@ Allow at least 150 seconds for upstream responses. Polls wait up to 20 seconds, 
 CGO_ENABLED=0 go test ./cmd/grai-teams ./internal/teams/...
 ```
 
-Tests use temporary databases and local SMTP fixtures for STARTTLS and implicit TLS. They cover code expiry, device sign-in, group roles, approval, revocation and TURN credential issuance. Peer tests exercise direct connections and a local TURN relay without using the hosted service.
+Tests use temporary databases and local SMTP fixtures for STARTTLS and implicit TLS. They cover code expiry, device sign-in, invitation emails, mail failures and resends, group roles, approval, revocation and TURN credential issuance. Peer tests exercise direct connections and a local TURN relay without using the hosted service.

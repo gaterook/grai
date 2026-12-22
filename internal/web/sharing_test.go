@@ -99,20 +99,28 @@ func TestSharingRequiresLocalSignInAndCSRF(t *testing.T) {
 	}
 }
 
+type sharingMail chan string
+
+func (m sharingMail) SendCode(_ context.Context, email, code string) error {
+	if email != "admin@example.com" {
+		return fmt.Errorf("unexpected recipient")
+	}
+	m <- code
+	return nil
+}
+
+func (m sharingMail) SendInvitation(_ context.Context, email string, invitation hub.Invitation) error {
+	return fmt.Errorf("private SMTP failure for %s", email)
+}
+
 func TestSharingCompanySessionStaysInGRAI(t *testing.T) {
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	codes := make(chan string, 1)
-	company, err := hub.New(db, func(_ context.Context, email, code string) error {
-		if email != "admin@example.com" {
-			return fmt.Errorf("unexpected recipient")
-		}
-		codes <- code
-		return nil
-	})
+	codes := make(sharingMail, 1)
+	company, err := hub.New(db, codes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,6 +148,18 @@ func TestSharingCompanySessionStaysInGRAI(t *testing.T) {
 	}
 	if strings.Contains(raw, `"`+code+`"`) || strings.Contains(strings.ToLower(raw), "token") || strings.Contains(strings.ToLower(raw), "private") {
 		t.Fatal("sharing credentials reached the browser")
+	}
+	invite := fmt.Sprintf(`{"kind":"invite","email":"guest@example.com","role":"host","company":%q}`, status.Companies[0].ID)
+	failed := b.call(t, "action", invite, http.StatusServiceUnavailable)
+	if !strings.Contains(failed, teams.ErrInvitationMail.Error()) || strings.Contains(failed, "SMTP") || strings.Contains(failed, "guest@example.com") {
+		t.Fatal("expected a safe delivery error for the saved invitation")
+	}
+	if !strings.Contains(b.call(t, "status", "", http.StatusOK), "guest@example.com") {
+		t.Fatal("delivery failure lost the pending invitation")
+	}
+	resend := fmt.Sprintf(`{"kind":"resend-invitation","email":"guest@example.com","company":%q}`, status.Companies[0].ID)
+	if !strings.Contains(b.call(t, "action", resend, http.StatusTooManyRequests), teams.ErrInvitationLimited.Error()) {
+		t.Fatal("expected invitation cooldown")
 	}
 	b.call(t, "received-tools", "", http.StatusOK)
 	b.call(t, "logout", "{}", http.StatusOK)

@@ -50,7 +50,7 @@ func run(ctx context.Context) error {
 		return err
 	}
 	defer db.Close()
-	handler, err := hub.NewWithTURN(db, sender.send, os.Getenv("GRAI_TEAMS_TURN_SECRET"))
+	handler, err := hub.NewWithTURN(db, sender, os.Getenv("GRAI_TEAMS_TURN_SECRET"))
 	if err != nil {
 		return err
 	}
@@ -153,7 +153,15 @@ func smtpConfig() (mailer, error) {
 	return m, nil
 }
 
-func (m mailer) send(ctx context.Context, email, code string) error {
+func (m mailer) SendCode(ctx context.Context, email, code string) error {
+	return m.send(ctx, email, signInMessage(code))
+}
+
+func (m mailer) SendInvitation(ctx context.Context, email string, invitation hub.Invitation) error {
+	return m.send(ctx, email, invitationMessage(invitation))
+}
+
+func (m mailer) send(ctx context.Context, email string, msg message) error {
 	conn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", m.addr)
 	if err != nil {
 		return err
@@ -198,7 +206,7 @@ func (m mailer) send(ctx context.Context, email, code string) error {
 	if err != nil {
 		return err
 	}
-	if err := writeSignInMessage(w, m.from, email, code); err != nil {
+	if err := msg.writeTo(w, m.from, email); err != nil {
 		return err
 	}
 	return w.Close()

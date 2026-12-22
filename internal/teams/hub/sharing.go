@@ -57,6 +57,16 @@ func (s *Server) serveSharing(w http.ResponseWriter, r *http.Request, email, dev
 			return
 		}
 		id, err := s.change(r.Context(), email, device, a)
+		if err == teams.ErrInvitationMail || err == teams.ErrInvitationLimited {
+			status := http.StatusServiceUnavailable
+			if err == teams.ErrInvitationLimited {
+				status = http.StatusTooManyRequests
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error(), "invitationPending": true})
+			return
+		}
 		if errors.Is(err, refused) {
 			fail(w, 403, err.Error())
 			return
@@ -227,11 +237,19 @@ func (s *Server) change(ctx context.Context, email, device string, a teams.Actio
 		if err = run("INSERT INTO companies VALUES (?,?)", id, strings.TrimSpace(a.Name)); err == nil {
 			err = run("INSERT INTO members VALUES (?,?,'admin',1)", id, email)
 		}
-	case "invite":
-		if role != "admin" || !validRole || !ValidEmail(a.Email) {
+	case "invite", "resend-invitation":
+		if role != "admin" || !ValidEmail(a.Email) {
 			return "", refused
 		}
-		err = run("INSERT OR IGNORE INTO members VALUES (?,?,?,0)", id, a.Email, a.Role)
+		if a.Kind == "invite" {
+			if !validRole {
+				return "", refused
+			}
+			if err := run("INSERT OR IGNORE INTO members VALUES (?,?,?,0)", id, a.Email, a.Role); err != nil {
+				return "", err
+			}
+		}
+		return id, s.notifyInvitation(ctx, tx, email, a)
 	case "join":
 		err = run("UPDATE members SET joined=1 WHERE company=? AND email=? AND joined=0", id, email)
 	case "decline":
