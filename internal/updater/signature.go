@@ -85,7 +85,11 @@ func loadTrustedKeys(extra []ReleaseKey, ldflagsKey string) ([]trustedKey, error
 		keys []trustedKey
 		errs []error
 	)
-	for _, k := range append(ReleaseKeys(), extra...) {
+	embedded := ReleaseKeys()
+	if len(embedded) == 0 {
+		return nil, errors.New("updater: no embedded release key")
+	}
+	for _, k := range append(embedded, extra...) {
 		pub, err := ParseReleaseKey(k)
 		if err != nil {
 			errs = append(errs, err)

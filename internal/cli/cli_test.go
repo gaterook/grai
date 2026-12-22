@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -359,6 +360,17 @@ func TestCLIUpdateCheckAndApply(t *testing.T) {
 	defer srv.Close()
 	var out bytes.Buffer
 	a := App{HomeDir: home, ExePath: targetBin, Stdout: &out, Stderr: &out}
+	// The ordinary CLI trusts the embedded keys only. The local release
+	// becomes installable only when the test explicitly trusts its signer.
+	for _, mode := range []string{"--check", "--apply"} {
+		err := a.cmdUpdate(ctx, []string{mode, "--url", srv.URL + "/manifest.json"})
+		if !errors.Is(err, updater.ErrSignatureInvalid) {
+			t.Fatalf("%s accepted or misreported an untrusted signer: %v", mode, err)
+		}
+	}
+	if got, err := os.ReadFile(targetBin); err != nil || string(got) != "old-binary" {
+		t.Fatal("untrusted release changed the installed binary")
+	}
 	run := func(flags ...string) error {
 		out.Reset()
 		return a.update(ctx, append(flags, "--url", srv.URL+"/manifest.json", "--json"), keys)

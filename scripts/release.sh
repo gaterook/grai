@@ -20,6 +20,11 @@ base="$PWD/dist/releases"
 out="$base/$version-$commit"
 targets="$out/targets"
 tag="v$version"
+signature="$out/assets/checksums.txt.sig"
+verify_signature() {
+  GOPROXY=off GOTOOLCHAIN=local GOFLAGS= go run ./scripts/release-key verify \
+    -sums "$out/assets/checksums.txt" -sig "$1"
+}
 check_source() {
   [[ $(git rev-parse HEAD) == "$sha" && -z $(git status --porcelain) ]] || {
     echo "Release sources changed or checkout is dirty" >&2; exit 1
@@ -84,6 +89,12 @@ case "$action" in
     scratch=$(mktemp -d "$out/recheck.XXXXXXXX")
     trap 'rm -rf "$scratch"' EXIT
     python3 scripts/release/verify.py --targets "$targets" --out "$scratch/assets" --version "$version" --commit "$commit"
+    # A retry after notarization can already have a detached signature.
+    if [[ -e "$signature" || -L "$signature" ]]; then
+      [[ -f "$signature" && ! -L "$signature" ]]
+      verify_signature "$signature"
+      cp "$signature" "$scratch/assets/"
+    fi
     diff -qr "$scratch/assets" "$out/assets"
     (cd "$out/assets"; shasum -a 256 checksums.txt) > "$out/tested"
     ;;
@@ -96,6 +107,17 @@ case "$action" in
     # Apple must accept the same code that passed the guest and host tests
     # before creating a tag or pushing anything to GitHub.
     (cd "$out/assets"; shasum -a 256 -c ../tested; shasum -a 256 -c checksums.txt)
+    if [[ -e "$signature" || -L "$signature" ]]; then
+      [[ -f "$signature" && ! -L "$signature" ]]
+      verify_signature "$signature"
+    else
+      scratch=$(mktemp -d "$out/sign.XXXXXXXX")
+      trap 'rm -rf "$scratch"' EXIT
+      bash scripts/release/sign-checksums.sh sign "$out/assets/checksums.txt" > "$scratch/signature"
+      verify_signature "$scratch/signature"
+      ln "$scratch/signature" "$signature"
+    fi
+    check_source
     python3 -B scripts/release/notarize.py --assets "$out/assets" --version "$version"
     check_source
     [[ "$action" == publish ]] || exit 0
@@ -116,7 +138,17 @@ case "$action" in
       fi
     fi
     check_source
-    git push --atomic origin "$sha:refs/heads/main" "refs/tags/$tag:refs/tags/$tag"
+    # The first signature-enforcing installer cannot install the previous
+    # latest release. Keep main's installer usable while the draft uploads.
+    if [[ "$version" == 0.7.3 ]]; then
+      git push origin "refs/tags/$tag:refs/tags/$tag"
+    else
+      git push --atomic origin "$sha:refs/heads/main" "refs/tags/$tag:refs/tags/$tag"
+    fi
     python3 scripts/release/publish.py --assets "$out/assets" --version "$version" --commit "$commit" --notes "$notes"
+    if [[ "$version" == 0.7.3 ]]; then
+      check_source
+      git push origin "$sha:refs/heads/main"
+    fi
     ;;
 esac

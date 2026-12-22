@@ -30,8 +30,12 @@ type testRelease struct {
 
 func signTestRelease(t *testing.T, name string, archive []byte) testRelease {
 	t.Helper()
+	return signTestChecksums(t, updatertest.Checksums(map[string][]byte{name: archive}))
+}
+
+func signTestChecksums(t *testing.T, sums []byte) testRelease {
+	t.Helper()
 	key := updatertest.NewKey(t)
-	sums := updatertest.Checksums(map[string][]byte{name: archive})
 	return testRelease{
 		keys: []ReleaseKey{{ID: "fixture", PEM: updatertest.PEM(t, key)}},
 		sums: sums,

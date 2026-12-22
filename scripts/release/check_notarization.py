@@ -14,7 +14,7 @@ from verify import require
 
 def check(assets, version):
     require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version), "invalid release version")
-    local_assets(assets, version)
+    local_assets(assets, version, historical=True)
     teams = set()
     with tempfile.TemporaryDirectory() as work:
         for arch in ("arm64", "amd64"):

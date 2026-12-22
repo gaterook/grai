@@ -17,6 +17,38 @@ import (
 	"github.com/gaterook/grai/internal/updater/updatertest"
 )
 
+// Use the ordinary CLI without a test key injected by the linker. Even a
+// matching checksum list must not allow an unsigned release to be offered.
+func TestAutoUpdateCLIRejectsUnsignedRelease(t *testing.T) {
+	bin, _ := getBuiltBinary(t)
+	home := newIsolatedHome(t, bin)
+	env := map[string]string{"HOME": t.TempDir()}
+	name := updater.AssetName("9.9.9", runtime.GOOS, runtime.GOARCH)
+	sums := updatertest.Checksums(map[string][]byte{name: []byte("unsigned")})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest.json":
+			_ = json.NewEncoder(w).Encode(updater.ReleaseManifest{Version: "9.9.9", Assets: []updater.AssetInfo{
+				{Name: name, URL: "http://" + r.Host + "/" + name},
+			}})
+		case "/checksums.txt":
+			_, _ = w.Write(sums)
+		case "/" + name:
+			t.Error("CLI requested the unsigned archive")
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	for _, mode := range []string{"--check", "--apply"} {
+		code, _, stderr := runCLI(t, bin, home, "", env, "update", mode, "--url", srv.URL+"/manifest.json")
+		if code == 0 || !strings.Contains(stderr, "checksums.txt.sig is missing") {
+			t.Fatalf("%s unsigned release: code %d, %s", mode, code, stderr)
+		}
+	}
+}
+
 func TestAutoUpdateCLIE2E(t *testing.T) {
 	getBuiltBinary(t)
 	key := updatertest.NewKey(t)

@@ -49,12 +49,13 @@ func FromRelease(k updater.ReleaseKey) (Key, error) {
 }
 
 func block(script []byte) ([]string, error) {
-	_, rest, ok := strings.Cut(string(script), "\n"+beginMarker+"\n")
+	text := strings.ReplaceAll(string(script), "\r\n", "\n")
+	_, rest, ok := strings.Cut(text, "\n"+beginMarker+"\n")
 	body, _, ok2 := strings.Cut(rest, "\n"+endMarker+"\n")
 	if !ok || !ok2 {
 		return nil, fmt.Errorf("keylist: no %q section", beginMarker)
 	}
-	return strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n"), nil
+	return strings.Split(body, "\n"), nil
 }
 
 // ParseShell returns the keys of install.sh.

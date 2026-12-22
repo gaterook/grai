@@ -12,7 +12,7 @@ GRAI is a local MCP gateway connecting **53 connector types** (49 downloadable G
 
 ## Quick Install
 
-The installers verify the CLI archive against `checksums.txt`. With a package-enabled release, the CLI is ready immediately after installation. A background process downloads the connector archives and their shared dependencies into `~/.grai/packages/archives`. The CLI pins the SHA-256 hashes. The first explicit use unpacks just the required files under `~/.grai/packages/active`. The connection form can request a selected package while you fill in the fields. Compatible cards share downloads.
+Starting with 0.7.3, the installers and `grai update` verify the [GRAI signature](docs/release-verification.md) on `checksums.txt`, then check the CLI archive against its SHA-256 digest. If your current CLI reports that it has no release key, run the new installer below to verify this upgrade. With a package-enabled release, the CLI is ready immediately after installation. A background process downloads the connector archives and their shared dependencies into `~/.grai/packages/archives`. The CLI pins the SHA-256 hashes. The first explicit use unpacks just the required files under `~/.grai/packages/active`. The connection form can request a selected package while you fill in the fields. Compatible cards share downloads.
 
 **Only DuckDB, H2 and Microsoft Access need Java.** GRAI checks for a compatible Java 25+ at prefetch and before starting each JDBC worker. If it finds one, it skips the Java download. If that installation disappears, the next worker start uses another compatible installation or restores Java from the cache. With neither available, GRAI downloads a verified [Azul Zulu JRE 25](https://www.azul.com/downloads/). It installs the private copy under `~/.grai/runtime/jre` when a JDBC driver first needs it. On Windows ARM64, DuckDB uses an x64 JVM under emulation. GRAI keeps its private x64 runtime in `~/.grai/runtime/jre-x64` alongside any ARM64 Java installation. System Java and `JAVA_HOME` are unchanged. After a JDBC worker starts, `grai status --json` reports its `javaPath` and `javaMajor`. If the last compatible Java is removed before a private JRE is cached, the next JDBC start needs access to the configured Java download source. Older releases without package support still use the synchronous runtime installer.
 
@@ -29,7 +29,7 @@ The installer prints the path to a background log under `$GRAI_HOME/packages`. A
 
 ### macOS & Linux
 
-Use curl or GNU wget. BusyBox wget alone requires a verified release signature, and [this build has no embedded release key yet](docs/release-verification.md).
+The shell installer requires OpenSSL and curl or wget.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.sh | sh
@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.
 To install a specific release with the current installer, use the version flag.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.sh | sh -s -- --version v0.7.2
+curl -fsSL https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.sh | sh -s -- --version v0.7.3
 ```
 
 ### Windows (PowerShell)
@@ -49,7 +49,7 @@ irm https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.ps1 | i
 
 ### Manual Download (GitHub Releases)
 
-Choose the CLI archive or Claude Desktop `.mcpb` bundle for your operating system and CPU from [GRAI v0.7.2](https://github.com/gaterook/grai/releases/tag/v0.7.2). Use `checksums.txt` to verify the download. The CLI downloads individual connector packages as needed. Run `grai packages prefetch` before working offline.
+Choose the CLI archive or Claude Desktop `.mcpb` bundle for your operating system and CPU from [GRAI v0.7.3](https://github.com/gaterook/grai/releases/tag/v0.7.3). [Verify the signature and checksum](docs/release-verification.md#manual-verification) before opening the download. The CLI downloads individual connector packages as needed. Run `grai packages prefetch` before working offline.
 
 **Upgrading from 0.6.0?** Update every installed copy of GRAI and keep the same OS account and GRAI home. The first writable start upgrades the vault. Read the [upgrade and recovery notes](internal/vault/UPGRADE.md) before switching versions.
 
@@ -272,16 +272,16 @@ Use a clean checkout on Apple silicon with Rosetta, a Developer ID Application i
 Save Apple credentials once with `xcrun notarytool store-credentials gaterook-notary`. For a different saved profile, set `GRAI_NOTARY_PROFILE`. For a separate Keychain, set `GRAI_NOTARY_KEYCHAIN` or run `git config --local grai.notaryKeychain /path/to/keychain-db` on the signing Mac. Keep credentials and submission logs private.
 
 ```bash
-bash scripts/release.sh build 0.7.2
-bash scripts/release.sh test 0.7.2
-bash scripts/release.sh publish 0.7.2
+bash scripts/release.sh build 0.7.3
+bash scripts/release.sh test 0.7.3
+bash scripts/release.sh publish 0.7.3
 ```
 
-On a busy Mac, run `GRAI_RELEASE_SERIAL=1 bash scripts/release.sh test 0.7.2` to finish the host checks before starting the Windows and Linux guests. The same tests run in both modes.
+On a busy Mac, run `GRAI_RELEASE_SERIAL=1 bash scripts/release.sh test 0.7.3` to finish the host checks before starting the Windows and Linux guests. The same tests run in both modes.
 
 The build writes to `dist/releases/<version>-<commit>/` and refuses to overwrite a previous build. The tests use Windows 11 ARM and Ubuntu 26.04 ARM64 with Parallels Tools and the shared Mac home directory. Override their names with `GRAI_WINDOWS_VM` and `GRAI_LINUX_VM`, and the Linux account with `GRAI_LINUX_USER` (default `parallels`). Linux x64 runs in Docker. Windows x64 runs under emulation.
 
-Every release requires Apple notarization. `publish` submits the tested macOS code, checks both Apple logs and verifies every notarization ticket locally with `codesign` before pushing a tag. Run `bash scripts/release.sh notarize 0.7.2` after `test` to submit to Apple separately. A retry resumes the existing submissions for identical archives. The additional check on a fresh GitHub Mac is manual. See [macOS release requirements](docs/release-verification.md#macos-release-requirements).
+Every release requires Apple notarization. `publish` submits the tested macOS code, checks both Apple logs and verifies every notarization ticket locally with `codesign` before pushing a tag. Run `bash scripts/release.sh notarize 0.7.3` after `test` to submit to Apple separately. A retry resumes the existing submissions for identical archives. The additional check on a fresh GitHub Mac is manual. See [macOS release requirements](docs/release-verification.md#macos-release-requirements).
 
 Only `publish` writes to GitHub. It requires an authenticated `gh` CLI, pushes `main` and the version tag, uploads a draft, then verifies every remote digest before making it public. Retry the same command to resume a partial draft with the same notes and files. Existing tags and uploaded files are never overwritten. A third argument can specify the notes file.
 

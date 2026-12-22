@@ -71,7 +71,7 @@ func TestMain(m *testing.M) {
 func TestInstallerJava(t *testing.T) {
 	exe, ext := "", ".tar.gz"
 	tar := "tar"
-	installer := []string{"sh", "install.sh"}
+	installer, sign := signedMirrorInstaller(t)
 	skip, homeFlag := "--no-runtime", "--home"
 	switch runtime.GOOS {
 	case "darwin":
@@ -82,7 +82,6 @@ func TestInstallerJava(t *testing.T) {
 		// Git Bash puts GNU tar first on PATH. It treats drive letters as
 		// remote hosts and cannot write ZIPs. Windows ships bsdtar.
 		tar = filepath.Join(os.Getenv("SystemRoot"), "System32", "tar.exe")
-		installer = []string{"powershell.exe", "-NoProfile", "-NonInteractive", "-File", "install.ps1", "-NoPathUpdate"}
 		skip, homeFlag = "-NoRuntime", "-GraiHome"
 	case "linux":
 	default:
@@ -134,7 +133,9 @@ func TestInstallerJava(t *testing.T) {
 		}
 		fmt.Fprintf(&checksums, "%x  %s\n", sha256.Sum256(data), name)
 	}
-	write(filepath.Join(assets, "checksums.txt"), []byte(checksums.String()))
+	sums := []byte(checksums.String())
+	write(filepath.Join(assets, "checksums.txt"), sums)
+	write(filepath.Join(assets, "checksums.txt.sig"), sign(sums))
 	mux := http.NewServeMux()
 	mux.Handle("/", http.FileServer(http.Dir(assets)))
 	mux.HandleFunc("/java/", func(w http.ResponseWriter, r *http.Request) {
@@ -166,7 +167,8 @@ func TestInstallerJava(t *testing.T) {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), installer[0], append(installer[1:], flags...)...)
 		out, err := cmd.CombinedOutput()
-		if (err != nil) != (wantError != "") || !strings.Contains(string(out), wantError) {
+		if (err != nil) != (wantError != "") || !strings.Contains(string(out), wantError) ||
+			!strings.Contains(string(out), "checksums.txt is signed by GRAI release key mirror") {
 			t.Fatalf("installer %v: got %v, expected error %q\n%s", flags, err, wantError, out)
 		}
 	}

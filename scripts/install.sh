@@ -17,9 +17,23 @@ GRAI_SKIP_RUNTIME="${GRAI_SKIP_RUNTIME:-0}"
 # >>> release-keys
 # The keys GRAI trusts to sign checksums.txt: the same list as
 # internal/updater/keys.go and install.ps1 (TestKeyListsMatch). Each key is a
-# line "key <id>" followed by its PEM public key. While the list is empty,
-# releases are checked against checksums.txt from the same source only.
+# line "key <id>" followed by its PEM public key.
 GRAI_RELEASE_KEYS='
+key grai-2026
+-----BEGIN PUBLIC KEY-----
+MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAnxxgZzAR6vfpXAsjZOt9
+aOARlFZufQI+9bHE23B35c2+ZtmdI4p05pu/QWwpzhGGz95ufCJLXCxxUwZOTS/Q
+1r2FnCPJTb+QAiVX6LF1oxylijF+8yLxpHMmoPno//gXW+MOLMzxPnXTD5CVkuOB
+h6q1ejQx9kUBnZwRyFV8eKDnV0q6DLOpfytF7HXzuGEtlVrzeEehYPCLHiHW1yL2
+jVDMI71dj+p92wY/84xyxI16zNBVjjjp4knJtVAvmfzQ/hJR2HL5Ws09JG4syzMu
+GhuNkAOl15F3V6M4YcM0dfqyy2NKIh2vAqasKNwLrwxFStpV2JseJKtdtOjA3r+z
+dyYKqbtnjJHhCr1qhy+4Wwwe2VxH/i5OHvK51gc/Ix5lOufV8k3ozmeGiZtU6dCX
+u1x5hrzXN4b8gon7iy0PnXvQhoAA3m6NAgx8uJsvgD6Po5o2fQuhi8eSPBhZjh8Z
+I56nm6lAQqFvwfI4kdl9g5NskOlalAp2/KaS9jPn+lSpOAWEL2MMWW3Gu3UjJ9/E
+WOjjwpDxKA9wFIMpomUsnKXrTLTZ/liorLqb0aK6d5COKQ1aUeHy39J8IQbw4VAH
+l6dgo+8HToUAQA1hEdR2FU8nCknDFCd+I/hBTaANKmlZ+SweFUcBMPhduAf2dsA/
+/5sJYnUB4uCQvstl4XTXWIUCAwEAAQ==
+-----END PUBLIC KEY-----
 '
 # <<< release-keys
 
@@ -31,7 +45,7 @@ Usage:
   install.sh [options]
 
 Options:
-  --version <ver>   Release version to install (e.g. v0.7.2 or 0.7.2). Defaults to latest release.
+  --version <ver>   Release version to install (e.g. v0.7.3 or 0.7.3). Defaults to latest release.
   --bin-dir <dir>   Target directory for the `grai` binary (default: ~/.local/bin).
   --home <dir>      Target GRAI home for packages and Java (default: $GRAI_HOME or ~/.grai).
   --no-runtime      Skip install-time connector downloads and Java setup.
@@ -164,10 +178,10 @@ check_repo() {
 check_version() {
   case "$1" in
     [0123456789]*) ;;
-    *) fail "Invalid GRAI version '$2' (expected e.g. v0.7.2)." ;;
+    *) fail "Invalid GRAI version '$2' (expected e.g. v0.7.3)." ;;
   esac
   case "$1" in
-    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.+-]*) fail "Invalid GRAI version '$2' (expected e.g. v0.7.2)." ;;
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.+-]*) fail "Invalid GRAI version '$2' (expected e.g. v0.7.3)." ;;
   esac
 }
 
@@ -187,10 +201,8 @@ select_downloader() {
   elif command -v wget >/dev/null 2>&1; then
     if wget --version 2>/dev/null | grep -q 'GNU Wget'; then
       DOWNLOADER=wget
-    elif [ "$VERIFY_SIGNATURE" = 1 ]; then
-      DOWNLOADER=busybox
     else
-      fail "Install curl to download GRAI securely."
+      DOWNLOADER=busybox
     fi
   else
     fail "Either curl or wget is required to download GRAI."
@@ -243,7 +255,7 @@ resolve_latest_version() {
   if [ -z "$tag" ] && fetch "https://api.github.com/repos/${GRAI_REPO}/releases/latest" "$TMPDIR_WORK/latest.json" 2>/dev/null; then
     tag="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$TMPDIR_WORK/latest.json" | head -n 1)"
   fi
-  [ -n "$tag" ] || fail "Could not determine latest release version for ${GRAI_REPO}. Pass --version v0.7.2 explicitly."
+  [ -n "$tag" ] || fail "Could not determine latest release version for ${GRAI_REPO}. Pass --version v0.7.3 explicitly."
   printf '%s' "$tag"
 }
 
@@ -253,13 +265,13 @@ check_size() {
 }
 
 # verify_signature SUMS SIG succeeds when one line of SIG, from a key in
-# RELEASE_KEYS, verifies the exact bytes of SUMS. Lines of other keys or
+# GRAI_RELEASE_KEYS, verifies the exact bytes of SUMS. Lines of other keys or
 # algorithms are skipped; a malformed file is refused.
 verify_signature() {
   invalid="GRAI did not install ${TAG}: the signature of checksums.txt does not verify with any GRAI release key. Nothing was changed."
   keys="$TMPDIR_WORK/keys"
   mkdir -p "$keys"
-  printf '%s\n' "$RELEASE_KEYS" | awk -v dir="$keys" '
+  printf '%s\n' "$GRAI_RELEASE_KEYS" | awk -v dir="$keys" '
     /^key / {
       n++
       id = substr($0, 5)
@@ -523,35 +535,17 @@ check_repo "$GRAI_REPO"
 [ -z "${GRAI_BASE_URL:-}" ] || check_url GRAI_BASE_URL "$GRAI_BASE_URL"
 [ -z "${GRAI_JAVA_BASE_URL:-}" ] || check_url GRAI_JAVA_BASE_URL "$GRAI_JAVA_BASE_URL"
 
-# The keys in use. Tests against a loopback mirror replace them with
-# GRAI_INSTALL_TEST_KEYS, in the format of GRAI_RELEASE_KEYS.
-RELEASE_KEYS="$GRAI_RELEASE_KEYS"
-if [ -n "${GRAI_INSTALL_TEST_KEYS:-}" ]; then
-  case "${GRAI_BASE_URL:-}" in
-    http://*|https://*) loopback_authority "$(url_authority "$GRAI_BASE_URL")" ||
-      fail "GRAI_INSTALL_TEST_KEYS is accepted only with a loopback GRAI_BASE_URL." ;;
-    *) fail "GRAI_INSTALL_TEST_KEYS is accepted only with a loopback GRAI_BASE_URL." ;;
-  esac
-  RELEASE_KEYS="$GRAI_INSTALL_TEST_KEYS"
-fi
-HAVE_KEYS=0
-case "$RELEASE_KEYS" in
-  "key "*|*"${NL}key "*) HAVE_KEYS=1 ;;
+case "$GRAI_RELEASE_KEYS" in
+  "key "*|*"${NL}key "*) ;;
+  *) fail "This installer has no trusted GRAI release key." ;;
 esac
-
-# The official source is GRAI's own repository with no GRAI_BASE_URL,
-# --repo or GRAI_REPO. Only there may a computer without openssl install
-# without checking the signature.
-VERIFY_SIGNATURE=0
-if [ "$HAVE_KEYS" = 1 ]; then
-  if command -v openssl >/dev/null 2>&1; then
-    VERIFY_SIGNATURE=1
-  elif [ -n "${GRAI_BASE_URL:-}" ]; then
+if ! command -v openssl >/dev/null 2>&1; then
+  if [ -n "${GRAI_BASE_URL:-}" ]; then
     fail "openssl is required to verify releases from GRAI_BASE_URL."
   elif [ "$GRAI_REPO_SET" = 1 ]; then
     fail "openssl is required to verify releases from ${GRAI_REPO} (GRAI_REPO or --repo)."
   else
-    echo "WARNING: openssl is not installed, so the release signature cannot be checked; GRAI is checked against checksums.txt from GitHub only." >&2
+    fail "openssl is required to verify the GRAI release signature."
   fi
 fi
 select_downloader
@@ -578,16 +572,12 @@ echo "==> Installing GRAI ${TAG} (${OS}/${ARCH}) from ${SOURCE}"
 echo "  -> Downloading checksums.txt..."
 download_file "${BASE_URL}/checksums.txt" "${TMPDIR_WORK}/checksums.txt"
 check_size "${TMPDIR_WORK}/checksums.txt" 1048576
-if [ "$VERIFY_SIGNATURE" = 1 ]; then
-  # Verified before the archive is downloaded or anything runs.
-  echo "  -> Downloading checksums.txt.sig..."
-  fetch "${BASE_URL}/checksums.txt.sig" "${TMPDIR_WORK}/checksums.txt.sig" ||
-    fail "GRAI did not install ${TAG}: checksums.txt is not signed by a GRAI release key (checksums.txt.sig is missing). Nothing was changed."
-  check_size "${TMPDIR_WORK}/checksums.txt.sig" 65536
-  verify_signature "${TMPDIR_WORK}/checksums.txt" "${TMPDIR_WORK}/checksums.txt.sig"
-elif [ "$HAVE_KEYS" = 0 ]; then
-  echo "  -> This installer has no release signing key; GRAI is checked against checksums.txt from the same source only."
-fi
+# Verified before the archive is downloaded or anything runs.
+echo "  -> Downloading checksums.txt.sig..."
+fetch "${BASE_URL}/checksums.txt.sig" "${TMPDIR_WORK}/checksums.txt.sig" ||
+  fail "GRAI did not install ${TAG}: checksums.txt is not signed by a GRAI release key (checksums.txt.sig is missing). Nothing was changed."
+check_size "${TMPDIR_WORK}/checksums.txt.sig" 65536
+verify_signature "${TMPDIR_WORK}/checksums.txt" "${TMPDIR_WORK}/checksums.txt.sig"
 
 echo "  -> Downloading ${BIN_ARCHIVE}..."
 download_file "${BASE_URL}/${BIN_ARCHIVE}" "${TMPDIR_WORK}/${BIN_ARCHIVE}"

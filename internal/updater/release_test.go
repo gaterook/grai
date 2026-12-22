@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/gaterook/grai/internal/updater/updatertest"
 )
 
 func TestAssetName(t *testing.T) {
@@ -278,30 +280,33 @@ func (rs *releaseServer) fetched(path string) bool {
 	return false
 }
 
-// publish serves a manifest for version v listing the given assets, each a
-// name and its bytes, at /rel/manifest.json, and a checksums.txt that lists
-// every asset unless sums is set.
-func (rs *releaseServer) publish(t *testing.T, v string, assets map[string][]byte, stated map[string]string, sums *string) {
+// publish signs the checksum list for the assets at /rel/manifest.json.
+// An explicit list lets a test sign malformed input or omit both files.
+func (rs *releaseServer) publish(t *testing.T, v string, assets map[string][]byte, stated map[string]string, sums *string) []ReleaseKey {
 	t.Helper()
 	m := ReleaseManifest{Version: v}
-	var lines []string
 	for name, body := range assets {
 		rs.set("/rel/"+name, body)
 		m.Assets = append(m.Assets, AssetInfo{OS: runtime.GOOS, Arch: runtime.GOARCH, Name: name, URL: rs.URL + "/rel/" + name, SHA256: stated[name]})
-		lines = append(lines, sha256Hex(body)+"  "+name)
 	}
 	b, err := json.Marshal(m)
 	if err != nil {
 		t.Fatal(err)
 	}
 	rs.set("/rel/manifest.json", b)
-	if sums == nil {
-		rs.set("/rel/checksums.txt", []byte(strings.Join(lines, "\n")+"\n"))
-	} else if *sums == "" {
+	if sums != nil && *sums == "" {
 		rs.set("/rel/checksums.txt", nil)
-	} else {
-		rs.set("/rel/checksums.txt", []byte(*sums))
+		rs.set("/rel/checksums.txt.sig", nil)
+		return nil
 	}
+	data := updatertest.Checksums(assets)
+	if sums != nil {
+		data = []byte(*sums)
+	}
+	release := signTestChecksums(t, data)
+	rs.set("/rel/checksums.txt", release.sums)
+	rs.set("/rel/checksums.txt.sig", release.sig)
+	return release.keys
 }
 
 func platformArchive(t *testing.T, body string) []byte {
@@ -345,8 +350,9 @@ func TestExactAssetOnly(t *testing.T) {
 		strings.ToUpper(exact):                                          platformArchive(t, "upper"),
 		"grai_9.9.9_" + runtime.GOOS + "_" + runtime.GOARCH + ".tar.gz": platformArchive(t, "underscore"),
 	}
-	rs.publish(t, v, decoys, nil, nil)
-	u := New(Options{CurrentVersion: "1.0.0", ManifestURL: rs.URL + "/rel/manifest.json"})
+	direct := Options{CurrentVersion: "1.0.0", ManifestURL: rs.URL + "/rel/manifest.json"}
+	direct.ExtraKeys = rs.publish(t, v, decoys, nil, nil)
+	u := New(direct)
 	target := writeTarget(t)
 	_, err := u.ApplyRelease(t.Context(), ReleaseRequest{Target: target})
 	want := fmt.Sprintf("Release v9.9.9 has no %s; nothing was changed.", exact)
@@ -362,17 +368,20 @@ func TestExactAssetOnly(t *testing.T) {
 		t.Fatal("binary changed")
 	}
 
-	// Even without a signing key a direct feed cannot promote a decoy
-	// through its OS and architecture fields.
-	if check, err := u.ForceCheck(t.Context()); !errors.Is(err, ErrAssetNotFound) && err != nil || check.UpdateAvailable || check.Asset != nil {
+	// A direct feed cannot promote a decoy through its platform fields.
+	if check, err := u.ForceCheck(t.Context()); !errors.Is(err, ErrAssetNotFound) || check.UpdateAvailable || check.Asset != nil {
 		t.Fatalf("direct decoys: %+v %v", check, err)
+	}
+	if check, err := legacyUpdater(direct).ForceCheck(t.Context()); err != nil || check.UpdateAvailable || check.Asset != nil {
+		t.Fatalf("legacy direct decoys: %+v %v", check, err)
 	}
 
 	// With the exact archive present, only it is downloaded.
 	decoys[exact] = platformArchive(t, "new")
-	rs.publish(t, v, decoys, nil, nil)
+	direct.ExtraKeys = rs.publish(t, v, decoys, nil, nil)
+	u = New(direct)
 	res, err := u.ApplyRelease(t.Context(), ReleaseRequest{Target: target})
-	if err != nil || targetBody(t, target) != "new" || res.NewVersion != v {
+	if err != nil || !res.SignatureVerified || targetBody(t, target) != "new" || res.NewVersion != v {
 		t.Fatalf("exact asset: %+v %v", res, err)
 	}
 	for name := range decoys {
@@ -392,10 +401,13 @@ func TestExactAssetOnly(t *testing.T) {
 	}
 	rel, _ := json.Marshal(map[string]any{"tag_name": "v9.9.9", "assets": ghAssets})
 	fake.routes[DefaultManifestURL] = ok(rel)
-	u = New(Options{CurrentVersion: "1.0.0", HTTPClient: &http.Client{Transport: fake}})
-	check, err := u.ForceCheck(t.Context())
-	if err != nil || check.Asset != nil || check.UpdateAvailable || len(check.Manifest.Assets) != 0 {
+	opts := Options{CurrentVersion: "1.0.0", ManifestURL: DefaultManifestURL, HTTPClient: &http.Client{Transport: fake}}
+	if check, err := New(opts).ForceCheck(t.Context()); !errors.Is(err, ErrAssetNotFound) || check.UpdateAvailable || check.Asset != nil {
 		t.Fatalf("github decoys: %+v %v", check, err)
+	}
+	check, err := legacyUpdater(opts).ForceCheck(t.Context())
+	if err != nil || check.Asset != nil || check.UpdateAvailable || len(check.Manifest.Assets) != 0 {
+		t.Fatalf("legacy github decoys: %+v %v", check, err)
 	}
 }
 
@@ -406,16 +418,15 @@ func TestApplyReleaseChecksums(t *testing.T) {
 	good := sha256Hex(archive)
 	other := strings.Repeat("0", 64)
 	for _, tc := range []struct {
-		name    string
-		sums    *string
-		stated  string
-		body    []byte
-		want    error
-		notice  string
-		refused bool
+		name   string
+		sums   *string
+		stated string
+		body   []byte
+		want   error
+		notice string
 	}{
-		{name: "checksums.txt", notice: "checked against checksums.txt"},
-		{name: "manifest agrees", stated: good, notice: "checked against checksums.txt"},
+		{name: "checksums.txt", notice: "signed by GRAI release key fixture"},
+		{name: "manifest agrees", stated: good, notice: "signed by GRAI release key fixture"},
 		{name: "no checksums.txt, manifest hash", sums: ptr(""), stated: good, notice: "SHA-256 in the release manifest"},
 		{name: "no hash at all", sums: ptr(""), want: ErrMissingChecksum},
 		{name: "manifest disagrees", stated: other, want: ErrChecksumConflict},
@@ -432,12 +443,18 @@ func TestApplyReleaseChecksums(t *testing.T) {
 			if tc.body != nil {
 				body = tc.body
 			}
-			rs.publish(t, v, map[string][]byte{exact: body}, map[string]string{exact: tc.stated}, tc.sums)
-			if tc.sums == nil {
-				rs.set("/rel/checksums.txt", []byte(good+"  "+exact+"\n"))
-			}
-			u := New(Options{CurrentVersion: "1.0.0", ManifestURL: rs.URL + "/rel/manifest.json"})
+			keys := rs.publish(t, v, map[string][]byte{exact: body}, map[string]string{exact: tc.stated}, tc.sums)
+			opts := Options{CurrentVersion: "1.0.0", ManifestURL: rs.URL + "/rel/manifest.json", ExtraKeys: keys}
+			u := New(opts)
 			target := writeTarget(t)
+			hasSums := tc.sums == nil || *tc.sums != ""
+			if !hasSums {
+				// Only older clients may rely on a manifest hash alone.
+				if _, err := u.ApplyRelease(t.Context(), ReleaseRequest{Target: target}); !errors.Is(err, ErrSignatureMissing) || targetBody(t, target) != "old" || rs.fetched("/rel/"+exact) {
+					t.Fatalf("manifest hash cannot replace signed checksums: %v", err)
+				}
+				u = legacyUpdater(opts)
+			}
 			res, err := u.ApplyRelease(t.Context(), ReleaseRequest{Target: target})
 			if tc.want != nil {
 				if !errors.Is(err, tc.want) || targetBody(t, target) != "old" {
@@ -451,7 +468,7 @@ func TestApplyReleaseChecksums(t *testing.T) {
 			if err != nil || targetBody(t, target) != "new" {
 				t.Fatalf("apply: %v", err)
 			}
-			if len(res.Notices) != 1 || !strings.Contains(res.Notices[0], tc.notice) || res.SignatureVerified {
+			if len(res.Notices) != 1 || !strings.Contains(res.Notices[0], tc.notice) || res.SignatureVerified != hasSums {
 				t.Fatalf("notices: %+v", res)
 			}
 		})
@@ -463,14 +480,16 @@ func TestApplyReleaseChecksums(t *testing.T) {
 	m, _ := json.Marshal(ReleaseManifest{Version: v, ChecksumsURL: rs.URL + "/elsewhere/checksums.txt", Assets: []AssetInfo{{Name: exact, URL: rs.URL + "/rel/" + exact, SHA256: good}}})
 	rs.set("/rel/manifest.json", m)
 	rs.set("/rel/"+exact, archive)
-	u := New(Options{CurrentVersion: "1.0.0", ManifestURL: rs.URL + "/rel/manifest.json"})
+	release := signTestRelease(t, exact, archive)
+	u := New(Options{CurrentVersion: "1.0.0", ManifestURL: rs.URL + "/rel/manifest.json", ExtraKeys: release.keys})
 	target := writeTarget(t)
 	var status *StatusError
 	if _, err := u.ApplyRelease(t.Context(), ReleaseRequest{Target: target}); !errors.As(err, &status) || status.Code != 404 {
 		t.Fatalf("explicit checksums URL: %v", err)
 	}
-	rs.set("/elsewhere/checksums.txt", []byte(good+"  "+exact+"\n"))
-	if _, err := u.ApplyRelease(t.Context(), ReleaseRequest{Target: target}); err != nil || targetBody(t, target) != "new" {
+	rs.set("/elsewhere/checksums.txt", release.sums)
+	rs.set("/rel/checksums.txt.sig", release.sig)
+	if res, err := u.ApplyRelease(t.Context(), ReleaseRequest{Target: target}); err != nil || !res.SignatureVerified || targetBody(t, target) != "new" {
 		t.Fatalf("explicit checksums URL served: %v", err)
 	}
 }
@@ -484,8 +503,10 @@ func TestVersionBinding(t *testing.T) {
 	m, _ := json.Marshal(ReleaseManifest{Version: "9.9.9", Assets: []AssetInfo{{Name: older, URL: rs.URL + "/rel/" + older}}})
 	rs.set("/rel/manifest.json", m)
 	rs.set("/rel/"+older, archive)
-	rs.set("/rel/checksums.txt", []byte(sha256Hex(archive)+"  "+older+"\n"))
-	u := New(Options{CurrentVersion: "1.0.0", ManifestURL: rs.URL + "/rel/manifest.json"})
+	release := signTestRelease(t, older, archive)
+	rs.set("/rel/checksums.txt", release.sums)
+	rs.set("/rel/checksums.txt.sig", release.sig)
+	u := New(Options{CurrentVersion: "1.0.0", ManifestURL: rs.URL + "/rel/manifest.json", ExtraKeys: release.keys})
 	target := writeTarget(t)
 	if _, err := u.ApplyRelease(t.Context(), ReleaseRequest{Target: target}); !errors.Is(err, ErrAssetNotFound) {
 		t.Fatalf("mislabelled release: %v", err)
@@ -518,7 +539,7 @@ func TestVersionRules(t *testing.T) {
 	rs := newReleaseServer(t)
 	v := "9.9.9"
 	exact := AssetName(v, runtime.GOOS, runtime.GOARCH)
-	rs.publish(t, v, map[string][]byte{exact: platformArchive(t, "new")}, nil, nil)
+	keys := rs.publish(t, v, map[string][]byte{exact: platformArchive(t, "new")}, nil, nil)
 	for _, tc := range []struct {
 		name    string
 		current string
@@ -537,7 +558,7 @@ func TestVersionRules(t *testing.T) {
 		{name: "requested newer", current: "1.0.0", req: ReleaseRequest{Version: "9.9.9", AllowDowngrade: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			u := New(Options{CurrentVersion: tc.current, ManifestURL: rs.URL + "/rel/manifest.json"})
+			u := New(Options{CurrentVersion: tc.current, ManifestURL: rs.URL + "/rel/manifest.json", ExtraKeys: keys})
 			req := tc.req
 			req.Target = writeTarget(t)
 			res, err := u.ApplyRelease(t.Context(), req)
@@ -547,7 +568,7 @@ func TestVersionRules(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || res.Downgrade != tc.down || targetBody(t, req.Target) != "new" {
+			if err != nil || !res.SignatureVerified || res.Downgrade != tc.down || targetBody(t, req.Target) != "new" {
 				t.Fatalf("got %+v %v", res, err)
 			}
 		})
@@ -558,17 +579,23 @@ func TestGitHubChecksumsStrict(t *testing.T) {
 	archive := platformArchive(t, "new")
 	exact := AssetName("9.9.9", runtime.GOOS, runtime.GOARCH)
 	good := sha256Hex(archive)
-	serve := func(sums string, digest string) *fakeNet {
+	serve := func(t *testing.T, sums string, digest string) Options {
+		t.Helper()
 		assets := []map[string]any{{"name": exact, "browser_download_url": "https://github.com/r/" + exact, "digest": digest}}
+		net := &fakeNet{routes: map[string]func() *http.Response{"https://github.com/r/" + exact: ok(archive)}}
+		opts := Options{CurrentVersion: "1.0.0", ManifestURL: DefaultManifestURL, HTTPClient: &http.Client{Transport: net}}
 		if sums != "" {
-			assets = append(assets, map[string]any{"name": "checksums.txt", "browser_download_url": "https://github.com/r/checksums.txt"})
+			release := signTestChecksums(t, []byte(sums))
+			opts.ExtraKeys = release.keys
+			for name, data := range map[string][]byte{"checksums.txt": release.sums, "checksums.txt.sig": release.sig} {
+				url := "https://github.com/r/" + name
+				assets = append(assets, map[string]any{"name": name, "browser_download_url": url})
+				net.routes[url] = ok(data)
+			}
 		}
 		rel, _ := json.Marshal(map[string]any{"tag_name": "v9.9.9", "assets": assets})
-		return &fakeNet{routes: map[string]func() *http.Response{
-			DefaultManifestURL:                   ok(rel),
-			"https://github.com/r/" + exact:      ok(archive),
-			"https://github.com/r/checksums.txt": ok([]byte(sums)),
-		}}
+		net.routes[DefaultManifestURL] = ok(rel)
+		return opts
 	}
 	for _, tc := range []struct {
 		name, sums, digest string
@@ -583,11 +610,21 @@ func TestGitHubChecksumsStrict(t *testing.T) {
 		{name: "nothing", want: ErrMissingChecksum},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			u := New(Options{CurrentVersion: "1.0.0", HTTPClient: &http.Client{Transport: serve(tc.sums, tc.digest)}})
+			opts := serve(t, tc.sums, tc.digest)
+			u := New(opts)
 			target := writeTarget(t)
-			_, err := u.ApplyRelease(t.Context(), ReleaseRequest{Target: target})
+			if tc.sums == "" {
+				if _, err := u.ApplyRelease(t.Context(), ReleaseRequest{Target: target}); !errors.Is(err, ErrSignatureMissing) || targetBody(t, target) != "old" {
+					t.Fatalf("GitHub digest cannot replace signed checksums: %v", err)
+				}
+				u = legacyUpdater(opts)
+			}
+			res, err := u.ApplyRelease(t.Context(), ReleaseRequest{Target: target})
 			if (tc.want == nil) != (err == nil) || (tc.want != nil && !errors.Is(err, tc.want)) {
 				t.Fatalf("want %v, got %v", tc.want, err)
+			}
+			if err == nil && res.SignatureVerified != (tc.sums != "") {
+				t.Fatalf("incorrect verification status: %+v", res)
 			}
 			if want := map[bool]string{true: "new", false: "old"}[tc.want == nil]; targetBody(t, target) != want {
 				t.Fatalf("binary %q", targetBody(t, target))

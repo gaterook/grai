@@ -97,6 +97,12 @@ class PublicationTests(unittest.TestCase):
             publish.publish(self.args)
         self.assertEqual(self.writes, ["create"])
 
+    def test_verification_is_repeated_before_promoting_the_draft(self):
+        publish.local_assets.side_effect = [publish.local_assets.return_value, ValueError("bad signature")]
+        with self.assertRaisesRegex(ValueError, "bad signature"):
+            publish.publish(self.args)
+        self.assertEqual(self.writes, ["create", "upload"])
+
 
 if __name__ == "__main__":
     unittest.main()

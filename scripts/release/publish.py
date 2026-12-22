@@ -16,6 +16,7 @@ from notarize import notarize
 REPO = "gaterook/grai"
 BATCH = 20
 RETRIES = 4
+SIGNATURE = "checksums.txt.sig"
 
 
 def require(condition, message):
@@ -23,22 +24,41 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def local_assets(folder, version):
+def local_assets(folder, version, *, historical=False):
     require(folder.is_dir() and not folder.is_symlink(), "expected an asset directory")
+    folder = folder.absolute()
     files = {}
     for path in folder.iterdir():
         info = path.lstat()
         require(stat.S_ISREG(info.st_mode) and info.st_size > 0
                 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", path.name),
                 f"invalid local asset: {path.name!r}")
+        if path.name == SIGNATURE:
+            require(info.st_size <= 64 << 10, "oversized checksums.txt.sig")
+        if path.name == "checksums.txt":
+            require(info.st_size <= 1 << 20, "oversized checksums.txt")
         digest = hashlib.sha256()
         with path.open("rb") as stream:
             for chunk in iter(lambda: stream.read(1 << 20), b""):
                 digest.update(chunk)
         files[path.name] = (info.st_size, "sha256:" + digest.hexdigest())
 
+    # Only manual Apple checks of older releases may omit a signature.
+    # Authenticate the final checksum file with the updater's embedded keys.
+    expected = {"checksums.txt", "manifest.json"}
+    require("checksums.txt" in files, "missing checksums.txt")
+    if SIGNATURE in files:
+        subprocess.run(["go", "run", "./scripts/release-key", "verify",
+                        "-sums", str(folder / "checksums.txt"), "-sig", str(folder / SIGNATURE)],
+                       cwd=Path(__file__).resolve().parents[2], check=True, timeout=300,
+                       env=dict(os.environ, GOWORK="off", GOFLAGS="", GOPROXY="off", GOTOOLCHAIN="local"))
+        expected.add(SIGNATURE)
+    else:
+        require(historical and tuple(map(int, version.split("."))) < (0, 7, 3),
+                "missing checksums.txt.sig")
+
     sums = (folder / "checksums.txt").read_bytes()
-    require(sums.endswith(b"\n") and len(sums) <= 1 << 20, "invalid checksums.txt")
+    require(sums.endswith(b"\n"), "invalid checksums.txt")
     names = set()
     for line in sums.decode("ascii").split("\n")[:-1]:
         match = re.fullmatch(r"([a-f0-9]{64})  ([A-Za-z0-9][A-Za-z0-9._-]*)", line)
@@ -47,11 +67,10 @@ def local_assets(folder, version):
         require(name in files and name not in names and files[name][1] == "sha256:" + digest,
                 f"missing, duplicate or changed asset: {name}")
         names.add(name)
-    require(names == set(files) - {"checksums.txt"}, "unexpected files or incomplete checksums")
+    require(names == set(files) - {"checksums.txt", SIGNATURE}, "unexpected files or incomplete checksums")
 
     manifest = json.loads((folder / "manifest.json").read_bytes())
     require(manifest["version"] == version and len(manifest["assets"]) == 6, "wrong manifest")
-    expected = {"checksums.txt", "manifest.json"}
     for system in ("darwin", "linux", "windows"):
         for arch in ("amd64", "arm64"):
             stem = f"grai-{version}-{system}-{arch}"
@@ -158,6 +177,7 @@ def missing(release_id, expected):
 
 
 def publish(args):
+    files = local_assets(args.assets, args.version)
     tag = "v" + args.version
     commit = subprocess.check_output(
         ["git", "rev-parse", "--verify", "--end-of-options", args.commit + "^{commit}"],
@@ -165,7 +185,6 @@ def publish(args):
     require(re.fullmatch("[a-f0-9]{40}", commit) and commit.startswith(args.commit), "invalid commit")
     notes = args.notes.read_text(encoding="utf-8").strip()
     require(notes, "release notes cannot be empty")
-    files = local_assets(args.assets, args.version)
     # Check Apple's current response even when invoked outside release.sh.
     # Only release.sh may submit new code for notarization.
     notarize(args.assets, args.version, submit=False)

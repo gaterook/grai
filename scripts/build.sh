@@ -7,9 +7,9 @@ if (( $# > 1 )) || [[ -n "${1:-}" && "$1" != --mcpb ]]; then
   echo "Usage: bash scripts/build.sh [--mcpb]" >&2
   exit 2
 fi
-VERSION="${VERSION:-$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo "0.7.2")}"
+VERSION="${VERSION:-$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo "0.7.3")}"
 VERSION="${VERSION#v}"
-# Convert git-describe post-tag suffixes (e.g. 0.7.2-2-gf3c5cca[-dirty] or 0.7.2-dirty)
+# Convert git-describe post-tag suffixes (e.g. 0.7.3-2-gf3c5cca[-dirty] or 0.7.3-dirty)
 # into valid SemVer 2.0.0 build metadata (+2.gf3c5cca) so builds ahead of a tag are never
 # treated as pre-releases older than that tag.
 if [[ "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)-([0-9]+)-g([0-9a-f]+)(-dirty)?$ ]]; then

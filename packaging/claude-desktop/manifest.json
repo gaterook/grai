@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "grai",
   "display_name": "GRAI — GateRook AI",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "Local GateRook AI gateway connecting 53 infrastructure connector types and 71 compatible services with 1-click approval-gated actions and zero credentials in chat.",
   "long_description": "GRAI runs one lightweight local daemon (Unix domain socket on macOS/Linux, owner-only Named Pipe on Windows) shared by Claude Desktop, Claude Code, Codex, and Cursor. Connect databases, data warehouses, vector stores, search engines, metrics, logs, Kubernetes, SSH, cloud providers, HTTP APIs, and external MCP servers. Credentials are imported directly by the daemon from local files or encrypted in-browser via WebCrypto and never enter chat history. Mutating actions and configuration changes show the exact inspected action and SHA-256 digest for 1-click approval with no PIN or passphrase prompts.",
   "author": {

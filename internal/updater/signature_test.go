@@ -25,6 +25,9 @@ import (
 
 // validateReleaseKeys is what GRAI's embedded key list must satisfy.
 func validateReleaseKeys(keys []ReleaseKey) error {
+	if len(keys) == 0 {
+		return errors.New("at least one release signing key is required")
+	}
 	seen := map[string]bool{}
 	for _, k := range keys {
 		pub, err := ParseReleaseKey(k)
@@ -76,6 +79,7 @@ func TestReleaseKeysValid(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, keys := range map[string][]ReleaseKey{
+		"no release keys": nil,
 		"below 3072 bits": {{ID: "k", PEM: updatertest.PEM(t, small)}},
 		"below 2048 bits": {{ID: "k", PEM: string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: tinyDER}))}},
 		"not RSA":         {{ID: "k", PEM: string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: ecDER}))}},
@@ -340,17 +344,22 @@ func TestSignedGitHubRelease(t *testing.T) {
 	}
 }
 
+// Model a pre-signing client for backward compatibility tests. Keep the
+// embedded keys intact for every other updater instance.
+func legacyUpdater(opts Options) *Updater {
+	u := New(opts)
+	u.keys = nil
+	return u
+}
+
 // Without keys the release's signature is not consulted and the update
 // says what it was checked against.
 func TestUnsignedTransition(t *testing.T) {
-	if len(ReleaseKeys()) > 0 {
-		t.Skip("this build trusts release keys")
-	}
 	rs := newReleaseServer(t)
 	exact := AssetName("9.9.9", runtime.GOOS, runtime.GOARCH)
 	archive := platformArchive(t, "new")
 	signedRelease(t, rs, archive, updatertest.Checksums(map[string][]byte{exact: archive}), []byte("garbage"), "")
-	u := New(Options{CurrentVersion: "1.0.0", ManifestURL: rs.URL + "/rel/manifest.json"})
+	u := legacyUpdater(Options{CurrentVersion: "1.0.0", ManifestURL: rs.URL + "/rel/manifest.json"})
 	target := writeTarget(t)
 	res, err := u.ApplyRelease(t.Context(), ReleaseRequest{Target: target})
 	if err != nil || res.SignatureVerified || targetBody(t, target) != "new" || rs.fetched("/rel/checksums.txt.sig") {
@@ -428,11 +437,9 @@ func TestCheckVerifiesSignature(t *testing.T) {
 
 	// Without keys a check does not look for a signature.
 	rs.set("/rel/checksums.txt.sig", nil)
-	if len(ReleaseKeys()) == 0 {
-		u = New(Options{CurrentVersion: "1.0.0", ManifestURL: rs.URL + "/rel/manifest.json"})
-		if res, err := u.ForceCheck(t.Context()); err != nil || !res.UpdateAvailable {
-			t.Fatalf("no keys: %+v %v", res, err)
-		}
+	u = legacyUpdater(Options{CurrentVersion: "1.0.0", ManifestURL: rs.URL + "/rel/manifest.json"})
+	if res, err := u.ForceCheck(t.Context()); err != nil || !res.UpdateAvailable {
+		t.Fatalf("no keys: %+v %v", res, err)
 	}
 }
 

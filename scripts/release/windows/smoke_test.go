@@ -94,7 +94,7 @@ func TestRelease(t *testing.T) {
 			}
 			scripts := []string{"TestCLIArtifacts"}
 			if arch == runtime.GOARCH {
-				scripts = append(scripts, "TestCLIInstall", "TestInstallerJava")
+				scripts = append(scripts, "TestCLIInstall", "TestInstallerJava", "TestInstallerRequiresPinnedKey")
 			}
 			checkTests("scripts", scripts...)
 			checkTests("worker", "TestWorkerMemoryCapHardLimitStopsHeap")

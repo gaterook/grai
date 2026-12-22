@@ -1091,7 +1091,7 @@ export function mountApprovalCard(win, options = {}) {
 
   const transport = createTransport(win, {
     ...options,
-    appInfo: { name: 'GRAI approval', version: '0.7.2' },
+    appInfo: { name: 'GRAI approval', version: '0.7.3' },
     displayModes: ['inline'],
     onReady({ mode, serverTools, bootstrap }) {
       const shell = byId('approval-shell');

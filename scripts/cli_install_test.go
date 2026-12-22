@@ -48,10 +48,11 @@ func TestCLIInstall(t *testing.T) {
 		t.Skip("cross-built CLI, validate the archive without executing it")
 	}
 	exe, ext := "grai", ".tar.gz"
-	installer := []string{"sh", "install.sh", "--no-runtime"}
+	installer, sign := signedMirrorInstaller(t)
+	skipRuntime := "--no-runtime"
 	if runtime.GOOS == "windows" {
 		exe, ext = "grai.exe", ".zip"
-		installer = []string{"powershell.exe", "-NoProfile", "-NonInteractive", "-File", "install.ps1", "-NoRuntime", "-NoPathUpdate"}
+		skipRuntime = "-NoRuntime"
 	}
 	one := func(dir, glob string) string {
 		t.Helper()
@@ -65,8 +66,18 @@ func TestCLIInstall(t *testing.T) {
 	archive := one("cli", "grai-*"+suffix)
 	version := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(archive), "grai-"), suffix)
 
+	root := t.TempDir()
+	checksums := filepath.Join(dist, "cli", "checksums.txt")
+	sums, err := os.ReadFile(checksums)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature := filepath.Join(root, "checksums.txt.sig")
+	if err := os.WriteFile(signature, sign(sums), 0600); err != nil {
+		t.Fatal(err)
+	}
 	// Enforce both the release's flat layout and the exact download sequence.
-	files := []string{filepath.Join(dist, "cli", "checksums.txt"), archive, one("packages", "grai-runtime-go-sql-*.gz")}
+	files := []string{checksums, signature, archive, one("packages", "grai-runtime-go-sql-*.gz")}
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		i := int(requests.Add(1)) - 1
@@ -79,7 +90,6 @@ func TestCLIInstall(t *testing.T) {
 	}))
 	defer server.Close()
 
-	root := t.TempDir()
 	home, bin := filepath.Join(root, "grai home"), filepath.Join(root, "bin")
 	for _, key := range []string{"HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TMPDIR", "TMP", "TEMP"} {
 		t.Setenv(key, root)
@@ -105,7 +115,9 @@ func TestCLIInstall(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	run(installer...)
+	if output := run(append(installer, skipRuntime)...); !strings.Contains(output, "checksums.txt is signed by GRAI release key mirror") {
+		t.Fatalf("installer did not verify the local signature:\n%s", output)
+	}
 	for _, key := range []string{"GRAI_BASE_URL", "GRAI_JAVA_BASE_URL"} {
 		if err := os.Unsetenv(key); err != nil {
 			t.Fatal(err)
@@ -123,16 +135,16 @@ func TestCLIInstall(t *testing.T) {
 	if digest(cli) != digest(filepath.Join(dist, exe)) {
 		t.Fatal("installed CLI does not match the release binary")
 	}
-	if got := run(cli, "packages", "supported"); got != "packages-v1" || requests.Load() != 2 {
-		t.Fatalf("capability %q after %d requests, want packages-v1 after 2", got, requests.Load())
+	if got := run(cli, "packages", "supported"); got != "packages-v1" || requests.Load() != 3 {
+		t.Fatalf("capability %q after %d requests, want packages-v1 after 3", got, requests.Load())
 	}
 	// PostgreSQL uses the persisted mirror. MySQL shares its verified Go worker.
 	active := regexp.MustCompile("(?m)^go-sql\\s+active\\s")
 	for _, kind := range []string{"postgres", "mysql"} {
 		run(cli, "packages", "prepare", kind)
 		status := run(cli, "packages", "status")
-		if !active.MatchString(status) || requests.Load() != 3 {
-			t.Fatalf("%s: expected active go-sql after 3 requests, got %d: %v", kind, requests.Load(), status)
+		if !active.MatchString(status) || requests.Load() != 4 {
+			t.Fatalf("%s: expected active go-sql after 4 requests, got %d: %v", kind, requests.Load(), status)
 		}
 	}
 	if _, err := os.Stat(filepath.Join(home, "runtime")); !os.IsNotExist(err) {

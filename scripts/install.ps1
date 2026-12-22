@@ -12,7 +12,7 @@
     irm https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.ps1 | iex
 
 .EXAMPLE
-    .\install.ps1 -Version v0.7.2
+    .\install.ps1 -Version v0.7.3
 #>
 [CmdletBinding()]
 param(
@@ -31,9 +31,9 @@ $ErrorActionPreference = "Stop"
 # The keys GRAI trusts to sign checksums.txt: the same list as
 # internal/updater/keys.go and install.sh (TestKeyListsMatch). Each key is its
 # ID with its RSA modulus and exponent in base64, because .NET Framework
-# cannot import a PEM public key. While the list is empty, releases are
-# checked against checksums.txt from the same source only.
+# cannot import a PEM public key.
 $GraiReleaseKeys = @(
+    @{ Id = "grai-2026"; Modulus = "nxxgZzAR6vfpXAsjZOt9aOARlFZufQI+9bHE23B35c2+ZtmdI4p05pu/QWwpzhGGz95ufCJLXCxxUwZOTS/Q1r2FnCPJTb+QAiVX6LF1oxylijF+8yLxpHMmoPno//gXW+MOLMzxPnXTD5CVkuOBh6q1ejQx9kUBnZwRyFV8eKDnV0q6DLOpfytF7HXzuGEtlVrzeEehYPCLHiHW1yL2jVDMI71dj+p92wY/84xyxI16zNBVjjjp4knJtVAvmfzQ/hJR2HL5Ws09JG4syzMuGhuNkAOl15F3V6M4YcM0dfqyy2NKIh2vAqasKNwLrwxFStpV2JseJKtdtOjA3r+zdyYKqbtnjJHhCr1qhy+4Wwwe2VxH/i5OHvK51gc/Ix5lOufV8k3ozmeGiZtU6dCXu1x5hrzXN4b8gon7iy0PnXvQhoAA3m6NAgx8uJsvgD6Po5o2fQuhi8eSPBhZjh8ZI56nm6lAQqFvwfI4kdl9g5NskOlalAp2/KaS9jPn+lSpOAWEL2MMWW3Gu3UjJ9/EWOjjwpDxKA9wFIMpomUsnKXrTLTZ/liorLqb0aK6d5COKQ1aUeHy39J8IQbw4VAHl6dgo+8HToUAQA1hEdR2FU8nCknDFCd+I/hBTaANKmlZ+SweFUcBMPhduAf2dsA//5sJYnUB4uCQvstl4XTXWIU="; Exponent = "AQAB" }
 )
 # <<< release-keys
 
@@ -184,7 +184,7 @@ function Resolve-LatestVersion([string]$RepoSlug, [string]$TmpDir) {
     Invoke-GraiDownload "https://api.github.com/repos/$RepoSlug/releases/latest" $file
     $release = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
     if (-not $release -or -not $release.tag_name) {
-        throw "Could not resolve latest release tag for $RepoSlug. Pass -Version v0.7.2 explicitly."
+        throw "Could not resolve latest release tag for $RepoSlug. Pass -Version v0.7.3 explicitly."
     }
     return [string]$release.tag_name
 }
@@ -412,20 +412,8 @@ if ($Repo -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z' -or "/$Repo/" -match '
 if ($BaseUrl) { $null = Assert-GraiUrl "GRAI_BASE_URL" $BaseUrl }
 if ($env:GRAI_JAVA_BASE_URL) { $null = Assert-GraiUrl "GRAI_JAVA_BASE_URL" $env:GRAI_JAVA_BASE_URL }
 
-# The keys in use. Tests against a loopback mirror replace them with
-# GRAI_INSTALL_TEST_KEYS: one "<id> <modulus base64> <exponent base64>" line
-# per key.
-$Keys = @($GraiReleaseKeys)
-if ($env:GRAI_INSTALL_TEST_KEYS) {
-    $baseUri = $null
-    if (-not $BaseUrl -or -not [Uri]::TryCreate($BaseUrl, [UriKind]::Absolute, [ref]$baseUri) -or -not (Test-GraiLoopbackHost $baseUri)) {
-        throw "GRAI_INSTALL_TEST_KEYS is accepted only with a loopback GRAI_BASE_URL."
-    }
-    $Keys = @($env:GRAI_INSTALL_TEST_KEYS -split "`n" | Where-Object { $_.Trim() } | ForEach-Object {
-        $fields = $_.Trim().Split(" ")
-        if ($fields.Length -ne 3) { throw "GRAI_INSTALL_TEST_KEYS has a malformed line." }
-        @{ Id = $fields[0]; Modulus = $fields[1]; Exponent = $fields[2] }
-    })
+if ($GraiReleaseKeys.Count -eq 0) {
+    throw "This installer has no trusted GRAI release key."
 }
 
 $Arch = Get-WindowsArch
@@ -440,7 +428,7 @@ try {
     }
     $Ver = $Version.TrimStart("v", "V")
     if ($Ver -cnotmatch '^[0-9][0-9A-Za-z.+-]*\z') {
-        throw "Invalid GRAI version '$Version' (expected e.g. v0.7.2)."
+        throw "Invalid GRAI version '$Version' (expected e.g. v0.7.3)."
     }
     $Tag = "v$Ver"
     if (-not $BaseUrl) {
@@ -459,24 +447,20 @@ try {
     Write-Host "  -> Downloading checksums.txt..."
     Invoke-GraiDownload "$BaseUrl/checksums.txt" $ChecksumsFile
     Assert-GraiFileSize $ChecksumsFile 1048576
-    if ($Keys.Count -gt 0) {
-        # Verified before the archive is downloaded or anything runs.
-        $SignatureFile = Join-Path $TmpDir "checksums.txt.sig"
-        Write-Host "  -> Downloading checksums.txt.sig..."
-        try {
-            Invoke-GraiDownload "$BaseUrl/checksums.txt.sig" $SignatureFile
-        } catch {
-            throw "GRAI did not install ${Tag}: checksums.txt is not signed by a GRAI release key (checksums.txt.sig is missing). Nothing was changed."
-        }
-        Assert-GraiFileSize $SignatureFile 65536
-        $signer = Get-GraiSigner $ChecksumsFile $SignatureFile $Keys
-        if (-not $signer) {
-            throw "GRAI did not install ${Tag}: the signature of checksums.txt does not verify with any GRAI release key. Nothing was changed."
-        }
-        Write-Host "  [ok] checksums.txt is signed by GRAI release key $signer"
-    } else {
-        Write-Host "  -> This installer has no release signing key; GRAI is checked against checksums.txt from the same source only."
+    # Verified before the archive is downloaded or anything runs.
+    $SignatureFile = Join-Path $TmpDir "checksums.txt.sig"
+    Write-Host "  -> Downloading checksums.txt.sig..."
+    try {
+        Invoke-GraiDownload "$BaseUrl/checksums.txt.sig" $SignatureFile
+    } catch {
+        throw "GRAI did not install ${Tag}: checksums.txt is not signed by a GRAI release key (checksums.txt.sig is missing). Nothing was changed."
     }
+    Assert-GraiFileSize $SignatureFile 65536
+    $signer = Get-GraiSigner $ChecksumsFile $SignatureFile $GraiReleaseKeys
+    if (-not $signer) {
+        throw "GRAI did not install ${Tag}: the signature of checksums.txt does not verify with any GRAI release key. Nothing was changed."
+    }
+    Write-Host "  [ok] checksums.txt is signed by GRAI release key $signer"
 
     $BinZipPath = Join-Path $TmpDir $BinArchive
     Write-Host "  -> Downloading $BinArchive..."

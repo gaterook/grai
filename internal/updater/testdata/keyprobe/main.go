@@ -1,6 +1,6 @@
-// Command keyprobe installs a release with an updater that trusts only the
-// key set at build time with -ldflags. TestLdflagsTestKey builds and runs
-// it: keyprobe <manifest URL> <binary to replace>.
+// Command keyprobe installs a release with an updater that also trusts the
+// test key set at build time with -ldflags. TestLdflagsTestKey builds and
+// runs it with a manifest URL and a binary to replace.
 package main
 
 import (

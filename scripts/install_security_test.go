@@ -127,7 +127,7 @@ func (m *mirror) requested(name string) bool {
 	return false
 }
 
-// signedFiles returns the release files: the archive, checksums.txt and,
+// releaseFiles returns the release files: the archive, checksums.txt and,
 // unless sig is nil, checksums.txt.sig.
 func releaseFiles(t *testing.T, sig func(sums []byte) []byte) map[string][]byte {
 	t.Helper()
@@ -140,9 +140,8 @@ func releaseFiles(t *testing.T, sig func(sums []byte) []byte) map[string][]byte 
 	return files
 }
 
-// installerTestKeys returns GRAI_INSTALL_TEST_KEYS for one key: a "key <id>"
-// line and its PEM for install.sh, or "<id> <modulus> <exponent>" for
-// install.ps1.
+// installerTestKeys builds the legacy environment override. It must no
+// longer change which keys an installer trusts, even on loopback.
 func installerTestKeys(t *testing.T, id string, key *rsa.PrivateKey) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -249,7 +248,6 @@ func TestInstallerRefusesInsecureBase(t *testing.T) {
 		writeScript(t, filepath.Join(tools, "curl"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \""+log+"\"\nexit 22\n")
 		in.env["PATH"] = tools
 	}
-	keys := installerTestKeys(t, "test-1", updatertest.NewKey(t))
 	scheme := "must use https:// (plain http is allowed only for 127.0.0.1, localhost or [::1])."
 	for _, tc := range []struct {
 		name  string
@@ -270,8 +268,6 @@ func TestInstallerRefusesInsecureBase(t *testing.T) {
 		{"repository dots", map[string]string{"GRAI_REPO": "../grai"}, nil, "must be OWNER/NAME"},
 		{"repository flag", nil, []string{repoFlag(), "a b/c"}, "must be OWNER/NAME"},
 		{"version path", map[string]string{"GRAI_VERSION": "1.0.0/../../x"}, nil, "Invalid GRAI version"},
-		{"test keys, remote mirror", map[string]string{"GRAI_INSTALL_TEST_KEYS": keys, "GRAI_BASE_URL": "https://mirror.example.com/rel"}, nil, "GRAI_INSTALL_TEST_KEYS is accepted only with a loopback GRAI_BASE_URL."},
-		{"test keys, no mirror", map[string]string{"GRAI_INSTALL_TEST_KEYS": keys}, nil, "GRAI_INSTALL_TEST_KEYS is accepted only with a loopback GRAI_BASE_URL."},
 	} {
 		out, err := in.run(t, tc.env, tc.flags...)
 		if err == nil || !strings.Contains(out, tc.want) {
@@ -374,9 +370,10 @@ func TestInstallerDownloadFlags(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("install.sh")
 	}
-	key := updatertest.NewKey(t)
+	signer := updatertest.Signer{ID: "test-1", Key: updatertest.NewKey(t)}
+	script := fixtureInstaller(t, signer)
 	release := writeRelease(t, releaseFiles(t, func(sums []byte) []byte {
-		return updatertest.Sign(t, sums, updatertest.Signer{ID: "test-1", Key: key})
+		return updatertest.Sign(t, sums, signer)
 	}))
 	for _, tc := range []struct {
 		name, kind, base string
@@ -397,13 +394,12 @@ func TestInstallerDownloadFlags(t *testing.T) {
 			env: map[string]string{"FAKE_LOCATION": "http://objects.example.com/x"}, fail: "refused a redirect to plain http"},
 		{name: "GNU wget, redirect to HTTP", kind: "gnu-wget", base: "https://mirror.example.com/rel",
 			env: map[string]string{"FAKE_LOCATION": "HTTP://objects.example.com/x"}, fail: "refused a redirect to plain http"},
-		{name: "BusyBox wget, unsigned", kind: "busybox-wget", base: "https://mirror.example.com/rel", fail: "Install curl to download GRAI securely."},
-		{name: "BusyBox wget, signed", kind: "busybox-wget", base: "http://127.0.0.1:1/rel",
-			env: map[string]string{"GRAI_INSTALL_TEST_KEYS": installerTestKeys(t, "test-1", key)}, flags: "-q -O "},
+		{name: "BusyBox wget, signed", kind: "busybox-wget", base: "http://127.0.0.1:1/rel", flags: "-q -O "},
 		{name: "no download tool", kind: "", base: "https://mirror.example.com/rel", fail: "Either curl or wget is required to download GRAI."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in := newInstaller(t)
+			in.script = script
 			tools := fakeTools(t, "curl", "wget")
 			if tc.kind != "" {
 				fakeDownloader(t, tools, tc.kind)
@@ -423,7 +419,7 @@ func TestInstallerDownloadFlags(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || !in.installed() {
+			if err != nil || !in.installed() || !strings.Contains(out, "signed by GRAI release key test-1") {
 				t.Fatalf("%v\n%s", err, out)
 			}
 			calls := readLog(t, log)
@@ -440,40 +436,21 @@ func TestInstallerDownloadFlags(t *testing.T) {
 	}
 }
 
-// insertKey returns install.sh with one release key in GRAI_RELEASE_KEYS.
-func insertKey(t *testing.T, id string, key *rsa.PrivateKey) string {
-	t.Helper()
-	script, err := os.ReadFile(installScript)
-	if err != nil {
-		t.Fatal(err)
-	}
-	const list = "GRAI_RELEASE_KEYS='\n"
-	if !bytes.Contains(script, []byte(list)) {
-		t.Fatal("no GRAI_RELEASE_KEYS list")
-	}
-	path := filepath.Join(t.TempDir(), "install.sh")
-	withKey := strings.Replace(string(script), list, list+"key "+id+"\n"+updatertest.PEM(t, key), 1)
-	if err := os.WriteFile(path, []byte(withKey), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return path
-}
-
-// Only GRAI's own repository with no GRAI_BASE_URL, --repo or GRAI_REPO may
-// install without openssl, and then it warns.
+// All sources require signature verification, including the official one.
 func TestInstallerOfficialSource(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("install.sh")
 	}
-	key := updatertest.NewKey(t)
+	signer := updatertest.Signer{ID: "grai-2027", Key: updatertest.NewKey(t)}
 	signed := func(sums []byte) []byte {
-		return updatertest.Sign(t, sums, updatertest.Signer{ID: "grai-2027", Key: key})
+		return updatertest.Sign(t, sums, signer)
 	}
 	good := writeRelease(t, releaseFiles(t, signed))
 	bad := writeRelease(t, releaseFiles(t, func(sums []byte) []byte {
 		return updatertest.Sign(t, sums, updatertest.Signer{ID: "grai-2027", Key: updatertest.NewKey(t)})
 	}))
-	script := insertKey(t, "grai-2027", key)
+	unsigned := writeRelease(t, releaseFiles(t, nil))
+	script := fixtureInstaller(t, signer)
 	official := "https://github.com/gaterook/grai/releases/download/v" + testRelease + "/" + testArchiveName()
 	for _, tc := range []struct {
 		name      string
@@ -487,14 +464,15 @@ func TestInstallerOfficialSource(t *testing.T) {
 	}{
 		{name: "signed", openssl: true, release: good, want: "checksums.txt is signed by GRAI release key grai-2027"},
 		{name: "bad signature", openssl: true, release: bad, fail: true, want: "the signature of checksums.txt does not verify with any GRAI release key"},
-		{name: "no openssl", release: good, want: "WARNING: openssl is not installed"},
+		{name: "no openssl", release: good, fail: true, want: "openssl is required"},
 		{name: "no openssl, GRAI_REPO", release: good, env: map[string]string{"GRAI_REPO": "gaterook/grai"}, fail: true,
 			want: "openssl is required to verify releases from gaterook/grai (GRAI_REPO or --repo)."},
 		{name: "no openssl, --repo", release: good, flags: []string{"--repo", "someone/grai"}, fail: true,
 			want: "openssl is required to verify releases from someone/grai"},
 		{name: "no openssl, mirror", release: good, env: map[string]string{"GRAI_BASE_URL": "https://mirror.example.com/rel"}, fail: true,
 			want: "openssl is required to verify releases from GRAI_BASE_URL."},
-		{name: "no openssl, BusyBox wget", downloads: "busybox-wget", release: good, fail: true, want: "Install curl to download GRAI securely."},
+		{name: "no openssl, BusyBox wget", downloads: "busybox-wget", release: good, fail: true, want: "openssl is required"},
+		{name: "unsigned, BusyBox wget", openssl: true, downloads: "busybox-wget", release: unsigned, fail: true, want: "checksums.txt.sig is missing"},
 		{name: "openssl, BusyBox wget", openssl: true, downloads: "busybox-wget", release: good, want: "signed by GRAI release key grai-2027"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -521,6 +499,9 @@ func TestInstallerOfficialSource(t *testing.T) {
 				if err == nil || !strings.Contains(out, tc.want) || in.installed() || strings.Contains(urls, testArchiveName()) {
 					t.Fatalf("got %v, want %q; downloads %q\n%s", err, tc.want, urls, out)
 				}
+				if !tc.openssl && urls != "" {
+					t.Fatalf("started downloading without openssl: %s", urls)
+				}
 				return
 			}
 			if err != nil || !strings.Contains(out, tc.want) || !in.installed() {
@@ -533,15 +514,54 @@ func TestInstallerOfficialSource(t *testing.T) {
 	}
 }
 
+// An unmodified installer must never trust signatures made with a test key,
+// including when a local mirror sends exactly the archive it signed.
+func TestInstallerRequiresPinnedKey(t *testing.T) {
+	signer := updatertest.Signer{ID: "test-1", Key: updatertest.NewKey(t)}
+	signed := releaseFiles(t, func(sums []byte) []byte { return updatertest.Sign(t, sums, signer) })
+	unsigned := releaseFiles(t, nil)
+	for _, tc := range []struct {
+		name     string
+		files    map[string][]byte
+		override string
+		want     string
+	}{
+		{"unsigned", unsigned, "", "checksums.txt.sig is missing"},
+		{"untrusted", signed, "", "does not verify"},
+		{"environment key", signed, installerTestKeys(t, signer.ID, signer.Key), "does not verify"},
+		{"blank environment key", unsigned, " ", "checksums.txt.sig is missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := newInstaller(t)
+			m := newMirror(t, tc.files)
+			out, err := in.run(t, map[string]string{"GRAI_BASE_URL": m.URL, "GRAI_INSTALL_TEST_KEYS": tc.override})
+			// Windows PowerShell can wrap the error across multiple lines.
+			if err == nil || !strings.Contains(strings.Join(strings.Fields(out), " "), tc.want) ||
+				in.installed() || !m.requested("checksums.txt.sig") || m.requested(testArchiveName()) {
+				t.Fatalf("expected refusal before downloading the archive: %v\n%s", err, out)
+			}
+		})
+	}
+	t.Run("missing embedded keys", func(t *testing.T) {
+		in := newInstaller(t)
+		in.script = fixtureInstaller(t, updatertest.Signer{})
+		m := newMirror(t, unsigned)
+		out, err := in.run(t, map[string]string{"GRAI_BASE_URL": m.URL})
+		if err == nil || !strings.Contains(out, "This installer has no trusted GRAI release key.") || in.installed() || m.requested("checksums.txt") {
+			t.Fatalf("installer with no release keys did not fail closed: %v\n%s", err, out)
+		}
+	})
+}
+
 // With release keys, the installer checks checksums.txt.sig before it
 // downloads the archive, and refuses a release that is not signed.
 func TestInstallerVerifiesSignature(t *testing.T) {
 	key, other := updatertest.NewKey(t), updatertest.NewKey(t)
-	keys := installerTestKeys(t, "test-1", key)
 	sign := func(signers ...updatertest.Signer) func([]byte) []byte {
 		return func(sums []byte) []byte { return updatertest.Sign(t, sums, signers...) }
 	}
 	ours := updatertest.Signer{ID: "test-1", Key: key}
+	script := fixtureInstaller(t, ours)
 	for _, tc := range []struct {
 		name   string
 		files  map[string][]byte
@@ -587,7 +607,8 @@ func TestInstallerVerifiesSignature(t *testing.T) {
 			}
 			m := newMirror(t, tc.files)
 			in := newInstaller(t)
-			out, err := in.run(t, map[string]string{"GRAI_BASE_URL": m.URL, "GRAI_INSTALL_TEST_KEYS": keys})
+			in.script = script
+			out, err := in.run(t, map[string]string{"GRAI_BASE_URL": m.URL})
 			if tc.failed {
 				if err == nil || !strings.Contains(out, tc.want) || in.installed() {
 					t.Fatalf("got %v, want %q\n%s", err, tc.want, out)
@@ -603,14 +624,6 @@ func TestInstallerVerifiesSignature(t *testing.T) {
 		})
 	}
 
-	// Without keys nothing asks for a signature, as before.
-	m := newMirror(t, releaseFiles(t, nil))
-	in := newInstaller(t)
-	out, err := in.run(t, map[string]string{"GRAI_BASE_URL": m.URL})
-	if err != nil || !in.installed() || m.requested("checksums.txt.sig") || !strings.Contains(out, "This installer has no release signing key") {
-		t.Fatalf("unsigned: %v\n%s", err, out)
-	}
-
 	// GNU wget, when it is installed here, works the same way.
 	if runtime.GOOS == "windows" {
 		return
@@ -624,7 +637,8 @@ func TestInstallerVerifiesSignature(t *testing.T) {
 				}
 				m := newMirror(t, files)
 				in := newInstaller(t)
-				out, err := in.run(t, map[string]string{"PATH": fakeTools(t, "curl"), "GRAI_BASE_URL": m.URL, "GRAI_INSTALL_TEST_KEYS": keys})
+				in.script = script
+				out, err := in.run(t, map[string]string{"PATH": fakeTools(t, "curl"), "GRAI_BASE_URL": m.URL})
 				if signed != (err == nil) || signed != in.installed() || signed != m.requested(testArchiveName()) {
 					t.Fatalf("GNU wget, signed %v: %v\n%s", signed, err, out)
 				}
@@ -639,7 +653,9 @@ func TestInstallerRefusesRedirectToHTTP(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("install.sh")
 	}
-	files := releaseFiles(t, nil)
+	signer := updatertest.Signer{ID: "test-1", Key: updatertest.NewKey(t)}
+	script := fixtureInstaller(t, signer)
+	files := releaseFiles(t, func(sums []byte) []byte { return updatertest.Sign(t, sums, signer) })
 	// mirrors returns a plain http mirror and an https mirror that, while
 	// redirect is set, redirects every request to it.
 	mirrors := func(t *testing.T, redirect *atomic.Bool) (*mirror, map[string]string) {
@@ -685,11 +701,13 @@ func TestInstallerRefusesRedirectToHTTP(t *testing.T) {
 			}
 			// The mirror works over https without the redirect.
 			in := newInstaller(t)
+			in.script = script
 			if out, err := in.run(t, env); err != nil || !in.installed() {
 				t.Fatalf("https mirror: %v\n%s", err, out)
 			}
 			redirect.Store(true)
 			in = newInstaller(t)
+			in.script = script
 			out, err := in.run(t, env)
 			if err == nil || in.installed() {
 				t.Fatalf("redirect to http: %v\n%s", err, out)
@@ -712,6 +730,9 @@ func TestWindowsInstallerDownloadRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	ps := string(b)
+	if strings.Contains(ps, "GRAI_INSTALL_TEST_KEYS") {
+		t.Fatal("install.ps1 must use only its embedded release keys")
+	}
 	for _, bypass := range []string{"Invoke-WebRequest -", "Invoke-RestMethod", "Start-BitsTransfer", "Net.WebClient", "DownloadFile("} {
 		if strings.Contains(ps, bypass) {
 			t.Errorf("install.ps1 downloads with %s instead of Invoke-GraiDownload", bypass)
@@ -725,7 +746,7 @@ func TestWindowsInstallerDownloadRules(t *testing.T) {
 		`return @("127.0.0.1", "localhost", "[::1]") -contains $Uri.Host`,
 		"must use https:// (plain http is allowed only for 127.0.0.1, localhost or [::1]).",
 		"[Security.Cryptography.RSASignaturePadding]::Pkcs1",
-		"GRAI_INSTALL_TEST_KEYS is accepted only with a loopback GRAI_BASE_URL.",
+		"This installer has no trusted GRAI release key.",
 		"checksums.txt is not signed by a GRAI release key (checksums.txt.sig is missing). Nothing was changed.",
 		"the signature of checksums.txt does not verify with any GRAI release key. Nothing was changed.",
 		"& $Exe clients refresh --from-installer 2>&1",
@@ -741,7 +762,7 @@ func TestWindowsInstallerDownloadRules(t *testing.T) {
 		`$null = Assert-GraiUrl "GRAI_JAVA_BASE_URL" $env:GRAI_JAVA_BASE_URL`,
 		"$Version = Resolve-LatestVersion",
 		`Invoke-GraiDownload "$BaseUrl/checksums.txt" $ChecksumsFile`,
-		"$signer = Get-GraiSigner $ChecksumsFile $SignatureFile $Keys",
+		"$signer = Get-GraiSigner $ChecksumsFile $SignatureFile $GraiReleaseKeys",
 		`Invoke-GraiDownload "$BaseUrl/$BinArchive" $BinZipPath`,
 		"Assert-Checksum -ChecksumsPath $ChecksumsFile -ArchivePath $BinZipPath",
 		"$packageCli = Test-GraiPackages $ExtractedExe",
@@ -758,7 +779,9 @@ func TestWindowsInstallerDownloadRules(t *testing.T) {
 }
 
 func TestInstallerRefreshesClients(t *testing.T) {
-	m := newMirror(t, releaseFiles(t, nil))
+	signer := updatertest.Signer{ID: "test-1", Key: updatertest.NewKey(t)}
+	script := fixtureInstaller(t, signer)
+	m := newMirror(t, releaseFiles(t, func(sums []byte) []byte { return updatertest.Sign(t, sums, signer) }))
 	for _, tc := range []struct {
 		mode, want, absent string
 	}{
@@ -769,6 +792,7 @@ func TestInstallerRefreshesClients(t *testing.T) {
 	} {
 		t.Run("mode "+tc.mode, func(t *testing.T) {
 			in := newInstaller(t)
+			in.script = script
 			call := filepath.Join(in.root, "refresh-call")
 			out, err := in.run(t, map[string]string{"GRAI_BASE_URL": m.URL, "TEST_GRAI_REFRESH": tc.mode, "TEST_REFRESH_CALL": call})
 			if err != nil || !in.installed() {
