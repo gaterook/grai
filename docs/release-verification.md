@@ -16,7 +16,9 @@ Apple issues [online tickets for standalone binaries](https://developer.apple.co
 codesign --verify --strict --check-notarization -R=notarized "$(command -v grai)"
 ```
 
-The [published release check](../.github/workflows/notarization.yml) runs on a fresh Mac after publication and can be started manually with a release tag. It downloads the release, verifies the checksums and checks the Developer ID team and notarization of every macOS binary without executing them. Apple notarization covers signed code. The update-key and checksum checks below cover the distribution archives.
+After Apple accepts both submissions, `bash scripts/release.sh publish` runs `scripts/release/check_notarization.py` locally before creating the tag or pushing to GitHub. It verifies both architectures, checks the Developer ID team and requires a valid notarization ticket for each executable and native library. A failed check stops publication. The publisher also compares every uploaded asset's size and SHA-256 digest with the tested local files before and after making the release public.
+
+For an independent check on a fresh Mac, open [Verify published macOS notarization](https://github.com/gaterook/grai/actions/workflows/notarization.yml), select **Run workflow** on `main` and enter the published tag, for example `v0.7.2`. Select the Intel option if Apple silicon runners are busy. This manual workflow downloads the published assets and runs the same verification on both architectures without executing the binaries. Publishing a release does not start it.
 
 ## Choosing a source
 

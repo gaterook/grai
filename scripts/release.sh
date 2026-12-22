@@ -99,6 +99,9 @@ case "$action" in
     python3 -B scripts/release/notarize.py --assets "$out/assets" --version "$version"
     check_source
     [[ "$action" == publish ]] || exit 0
+    # Check the tickets with macOS before creating a tag or writing to GitHub.
+    python3 -B scripts/release/check_notarization.py --assets "$out/assets" --version "$version"
+    check_source
     [[ $(gh repo view --json nameWithOwner -q .nameWithOwner) == gaterook/grai ]]
     git fetch origin main
     git merge-base --is-ancestor FETCH_HEAD "$sha"

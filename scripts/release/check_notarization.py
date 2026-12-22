@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify downloaded release binaries on a clean Mac without any signing credentials."""
+"""Verify local or downloaded release binaries on macOS without signing credentials."""
 
 import argparse
 from pathlib import Path
