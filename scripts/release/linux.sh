@@ -6,11 +6,15 @@ targets=${1:?Usage: linux.sh /absolute/path/to/targets}
 [[ "$targets" = /* && -d "$targets" ]] || { echo "Expected an absolute targets directory" >&2; exit 1; }
 cd "$(dirname "$0")/../.."
 vm=${GRAI_LINUX_VM:-Ubuntu 26.04 ARM64}
-cache=${GRAI_LINUX_JDK_CACHE:-$HOME/.cache/grai/linux-jdk-25.0.5.1}
-mkdir -p "$HOME/.cache" "$cache"
+# All worktrees share the JDK cache of the main checkout.
+main=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
+cache=${GRAI_LINUX_JDK_CACHE:-$main/.cache/linux-jdk-25.0.5.1}
 # Parallels shares the Mac home at /media/psf/Home. Only copy the files needed
-# by the tests, so the checkout and targets can also live on another volume.
-work=$(mktemp -d "$HOME/.cache/grai-linux.XXXXXXXX")
+# by the tests. With GRAI_GUEST_WORK the checkout can live on another volume.
+share=${GRAI_GUEST_WORK:-$PWD/build}
+[[ "$share" == "$HOME"/* ]] || { echo "Set GRAI_GUEST_WORK to a folder under $HOME, which the guest can read" >&2; exit 1; }
+mkdir -p "$share" "$cache"
+work=$(mktemp -d "$share/grai-linux.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 cp scripts/release/linux-check.sh scripts/install.sh internal/ops/testdata/JdbcFixtures.java "$work/"
 cp -R "$targets/../runtime" "$work/"

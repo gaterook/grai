@@ -8,12 +8,16 @@ targets=$(cd "${1:?usage: bash scripts/release/windows.sh TARGETS_ROOT}" && pwd)
 cd "$(dirname "$0")/../.."
 vm=${GRAI_WINDOWS_VM:-Windows 11}
 state=$(prlctl status "$vm" | awk '{print $NF}')
-work=$(mktemp -d "$HOME/Downloads/grai-windows.XXXXXXXX")
+mkdir -p build
+work=$(mktemp -d "$PWD/build/grai-windows.XXXXXXXX")
+# Parallels may share only the Desktop, Documents and Downloads folders with
+# the guest. Only the transfer file goes there, until this script ends.
+transfer="$HOME/Downloads/${work##*/}"
 restore=
 cleanup() {
   local result=$?
   trap - EXIT
-  rm -rf "$work" || result=1
+  rm -rf "$work" "$transfer" || result=1
   if [[ -n "$restore" ]]; then
     prlctl "$restore" "$vm" || result=1
   fi
@@ -54,8 +58,9 @@ fi
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c -o "$stage/amd64/host-jdk/bin/java.exe" ./scripts/release/windows
 cp -R "$stage/amd64/host-jdk" "$stage/arm64/"
 GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go test -c -o "$stage/check.exe" ./scripts/release/windows
-COPYFILE_DISABLE=1 tar -C "$stage" -cf "$work/input.tar" .
-hash=$(shasum -a 256 "$work/input.tar" | awk '{print $1}')
+mkdir "$transfer"
+COPYFILE_DISABLE=1 tar -C "$stage" -cf "$transfer/input.tar" .
+hash=$(shasum -a 256 "$transfer/input.tar" | awk '{print $1}')
 
 case "$state" in
   running) ;;
