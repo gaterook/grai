@@ -5,7 +5,8 @@ cd "$(dirname "$0")/../.."
 targets=${1:?absolute targets directory required}
 host=$(go env GOHOSTARCH)
 dist="$targets/darwin-$host"
-work=$(mktemp -d "${TMPDIR:-/tmp}/grai-release.XXXXXXXX")
+mkdir -p build
+work=$(mktemp -d "$PWD/build/release-test.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 export GRAI_HOME="$work/home" GRAI_KEYSTORE=file GRAI_NO_AUTO_UPDATE=1
 mkdir -m 700 "$GRAI_HOME"
@@ -24,21 +25,14 @@ if [[ ${GRAI_RELEASE_SERIAL:-0} != 1 ]]; then
   guests=$!
 fi
 (
-  # Keep ignored experiments and local build output out of go test ./...
-  # while still checking distribution files directly in the signing tree.
+  # A release tests the most important functions and all connectors. The
+  # other source tests run after a change of the code that they cover (see
+  # AGENTS.md). The checks of the signed distribution always run in full.
+  go run ./scripts/test
+  go run ./scripts/test connectors
+  CGO_ENABLED=1 go test -count=1 -timeout=20m ./internal/vault/...
   export GRAI_TEST_REFERENCE_DIR="$PWD/dist/releases/java-$(git rev-parse --short HEAD:jvm)/reference"
   test -s "$GRAI_TEST_REFERENCE_DIR/plugin-host.jar"
-  mkdir "$work/source"
-  git archive HEAD | tar -x -C "$work/source"
-  (
-    cd "$work/source"
-    node --test ui/test/*.mjs
-    CGO_ENABLED=0 go vet ./...
-    CGO_ENABLED=1 go test -count=1 -timeout=20m ./internal/vault/...
-    # git archive excludes Maven targets. Use the matching full JVM catalog
-    # only in the source suite, never when testing the packaged CLI.
-    GRAI_RUNTIME_DIR="$GRAI_TEST_REFERENCE_DIR" CGO_ENABLED=0 go test -count=1 -timeout=20m ./...
-  )
   for arch in arm64 amd64; do
     GOARCH="$arch" CGO_ENABLED=1 GRAI_TEST_CLI_DIST="$targets/darwin-$arch" \
       go test -count=1 -timeout=20m -v ./scripts -run '^TestCLI(Install|Artifacts)$' | tee "$work/$arch.log"

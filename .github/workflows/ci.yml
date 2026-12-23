@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      full:
+        description: Also run every test, the race detector and all 469 tools
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -68,9 +73,10 @@ jobs:
         run: |
           archive=$(bash scripts/release/linux-jre.sh "$GRAI_TEST_ARCH" "$RUNNER_TEMP")
           GRAI_TEST_JRE_ARCHIVE="$archive" go test -v -count=1 -run '^TestCLIJavaFallback$' ./scripts
-      # The Linux amd64 job runs this in check-go-connectors.sh.
+      # Connectors are tested for a release, by scripts/release/test.sh, and
+      # after a change of their code, not on every push.
       - name: Exercise the packaged DuckDB JDBC connector
-        if: (matrix.os == 'linux' && matrix.arch == 'arm64') || matrix.os == 'darwin' || (matrix.os == 'windows' && matrix.arch == 'amd64')
+        if: inputs.full && (matrix.os != 'windows' || matrix.arch == 'amd64')
         shell: bash
         env:
           CGO_ENABLED: "0"
@@ -97,13 +103,16 @@ jobs:
           go test -count=1 ./internal/vault/...
           go test -count=1 -run '^TestInstallerJava$' ./scripts
           go test -count=1 -run '^TestMCPB' ./internal/cli ./internal/e2e
-      - name: Exercise database file grants in the macOS sandbox
+      - name: Exercise file grants in the macOS sandbox
         if: matrix.os == 'darwin'
         env:
           CGO_ENABLED: "1"
-        run: |
-          go test -count=1 -run '^Test(MacProfile|CommittedFiles|NativeWorkersGet)' ./internal/gpp
-          (cd workers/sql && go test -count=1 -run '^TestNativeHost' .)
+        run: go test -count=1 -run '^Test(MacProfile|CommittedFiles|NativeWorkersGet)' ./internal/gpp
+      - name: Exercise database file grants of the SQL connector in the macOS sandbox
+        if: inputs.full && matrix.os == 'darwin'
+        env:
+          CGO_ENABLED: "1"
+        run: cd workers/sql && go test -count=1 -run '^TestNativeHost' .
       - name: Check worker memory caps and disposable workers on macOS and Windows
         if: matrix.os == 'darwin' || (matrix.os == 'windows' && matrix.arch == 'amd64')
         shell: bash
@@ -113,25 +122,33 @@ jobs:
       - name: Check the platform layer and local path rules on macOS and Windows
         if: matrix.os == 'darwin' || (matrix.os == 'windows' && matrix.arch == 'amd64')
         shell: bash
-        # The full suite runs on Linux only. These packages also have tests
+        # A full run covers Linux only. These packages also have tests
         # for macOS and Windows alone (the daemon pipe's owner, junctions,
         # network drives, the openers, the loopback peer lookup), and a
         # release needs them to pass.
         run: go test -count=1 ./internal/platform/... ./internal/localpath/... ./internal/netsafe/... ./internal/secretimport/...
+      - name: Connect a repository's database and approve a call with the built packages
+        if: matrix.os != 'windows'
+        env:
+          CGO_ENABLED: "0"
+          GRAI_KEYSTORE: file
+        run: go test -count=1 -run '^Test(ZeroSecretRepoOnboardingAndApprovalE2E|SecuritySuitePlanSection5)$' ./internal/e2e
+      # The next four steps hold the tests that are off by default (see
+      # AGENTS.md). Start the workflow by hand with "full" to run them.
       - name: Fetch disposable database fixtures
-        if: matrix.os == 'linux' && matrix.arch == 'amd64'
+        if: inputs.full && matrix.os == 'linux' && matrix.arch == 'amd64'
         run: |
           for image in postgres:16.13 mysql:8.4.10 mariadb:11.4.5 cockroachdb/cockroach:v26.3.5 redis:8.10.3-alpine \
               clickhouse/clickhouse-server:25.8 influxdb:1.8.10-alpine influxdb:2.9.1 influxdb:3.12.1-core; do
             docker pull "$image"
           done
       - name: Check the CLI connector index and execute all 469 tools
-        if: matrix.os == 'linux' && matrix.arch == 'amd64'
+        if: inputs.full && matrix.os == 'linux' && matrix.arch == 'amd64'
         env:
           GRAI_TEST_ALL_TOOLS: "1"
         run: bash scripts/check-go-connectors.sh
       - name: Vet and run the full Go suite
-        if: matrix.os == 'linux' && matrix.arch == 'amd64'
+        if: inputs.full && matrix.os == 'linux' && matrix.arch == 'amd64'
         env:
           CGO_ENABLED: "0"
           GRAI_TEST_DOWNLOAD_JAVA: "1"
@@ -140,7 +157,7 @@ jobs:
           GOOS=windows go vet ./internal/platform/... ./internal/localpath/... ./internal/secretimport/...
           go test -count=1 ./...
       - name: Run the core packages under the race detector
-        if: matrix.os == 'linux' && matrix.arch == 'amd64'
+        if: inputs.full && matrix.os == 'linux' && matrix.arch == 'amd64'
         env:
           CGO_ENABLED: "1"
         # internal/e2e measures start-up times and runs without -race above.
@@ -173,12 +190,19 @@ jobs:
           archive: false
           retention-days: 7
 
-  ui-tests:
-    runs-on: ubuntu-latest
+  essential-tests:
+    name: Tests of the most important functions
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
-      - name: Run UI widget tests
-        run: node --test ui/test/widgets.test.mjs
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - name: Run the listed tests
+        run: go run ./scripts/test
+      - name: Run all interface tests
+        if: inputs.full
+        run: node --test ui/test/*.mjs

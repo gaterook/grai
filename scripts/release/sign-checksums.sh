@@ -2,7 +2,9 @@
 # Use a signed, hardened helper with a stable Keychain identity across builds.
 set -euo pipefail
 umask 077
-work=$(mktemp -d "${TMPDIR:-/tmp}/grai-signer.XXXXXXXX")
+build="$(cd "$(dirname "$0")/../.." && pwd)/build"
+mkdir -p "$build"
+work=$(mktemp -d "$build/signer.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 identity=${GRAI_CODESIGN_IDENTITY:-$(security find-identity -v -p codesigning | awk '/"Developer ID Application:/ {print $2}')}
 [[ "$identity" =~ ^[0-9A-Fa-f]{40}$ ]] || { echo 'Select a Developer ID using GRAI_CODESIGN_IDENTITY' >&2; exit 1; }

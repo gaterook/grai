@@ -247,6 +247,23 @@ The running daemon serves the UI embedded in its executable. When testing a rebu
 
 The daemon reads two optional operator settings at startup. HTTP access requires an environment allowlist in addition to the connection's own base URLs. For example, `GRAI_HTTP_ALLOWED_BASE_URLS='{"dev":["https://api.example.test/v1"]}'` grants that prefix only in dev. Production requires HTTPS. SSH shell commands, file writes, Docker actions and service restarts outside runbooks are disabled by default. An operator can set `GRAI_SSH_EXEC_ENVS=dev,stage` to permit those actions in selected environments, subject to connection restrictions, endpoint limits and approvals.
 
+Builds, work folders and caches stay in the ignored folders `dist/`, `build/` and `.cache/` of the checkout.
+
+### Tests
+
+```bash
+# The tests of the most important functions. Needs Go and Node.js 22 or later.
+go run ./scripts/test
+
+# All connectors, for a release or after a change of the code that they share.
+go run ./scripts/test connectors
+
+# Everything: the core, all connectors, the interface and the release scripts.
+go run ./scripts/test all
+```
+
+The first command runs the tests that [`scripts/essential-tests.json`](scripts/essential-tests.json) names, about 110 in under half a minute. They cover the vault, approvals, masking, the audit history, sign-in, sharing, AI app setup and updates. The other tests are off by default: run those of a package when you change it. [AGENTS.md](AGENTS.md#tests) lists the commands. Tests that need Docker stay off in all three runs, and tests of the Java modules are skipped until `scripts/check-go-connectors.sh` or Maven has built them.
+
 ### Build and test a local MCPB
 
 From the repository root, run the following commands on macOS.
@@ -265,7 +282,7 @@ To exercise first launch without touching the current account or opening Claude 
 
 ### Publish a signed and notarized release
 
-GitHub Actions builds and tests all six targets on pushes to `main`, pull requests and manual runs. The signed release uses a separate local build so the Developer ID private key stays on the Mac.
+GitHub Actions builds all six targets on pushes to `main`, pull requests and manual runs. It checks the installers and packages, the parts that differ between systems and the most important functions, but not the connectors. Start the workflow by hand with **full** for the connectors, every other test, the race detector and all 469 tools. The signed release uses a separate local build so the Developer ID private key stays on the Mac.
 
 Use a clean checkout on Apple silicon with Rosetta, a Developer ID Application identity, Go, JDK 25, Maven 3.9+, Node, Python 3.10+, CMake, full Xcode with `notarytool`, Docker and the Parallels CLI. If more than one signing identity is available, set `GRAI_CODESIGN_IDENTITY` to its certificate hash. Set the version in the repository and commit the notes under `docs/releases/vX.Y.Z.md`.
 
@@ -277,7 +294,7 @@ bash scripts/release.sh test 0.7.3
 bash scripts/release.sh publish 0.7.3
 ```
 
-On a busy Mac, run `GRAI_RELEASE_SERIAL=1 bash scripts/release.sh test 0.7.3` to finish the host checks before starting the Windows and Linux guests. The same tests run in both modes.
+On a busy Mac, run `GRAI_RELEASE_SERIAL=1 bash scripts/release.sh test 0.7.3` to finish the host checks before starting the Windows and Linux guests. The same tests run in both modes. They run the usual set of source tests and the tests of all connectors, and check every signed package on all systems.
 
 The build writes to `dist/releases/<version>-<commit>/` and refuses to overwrite a previous build. The tests use Windows 11 ARM and Ubuntu 26.04 ARM64 with Parallels Tools and the shared Mac home directory. Override their names with `GRAI_WINDOWS_VM` and `GRAI_LINUX_VM`, and the Linux account with `GRAI_LINUX_USER` (default `parallels`). Linux x64 runs in Docker. Windows x64 runs under emulation.
 

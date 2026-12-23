@@ -28,8 +28,10 @@ import (
 // sensitive roots then never depend on the real home. A child started as
 // the worker keeps the home it was given.
 func TestMain(m *testing.M) {
-	if os.Getenv("GRAI_SQL_TEST_CHILD") != "" || os.Getenv("GRAI_SQL_TEST_MAIN") != "" {
-		os.Exit(m.Run())
+	for _, child := range []string{"GRAI_SQL_TEST_CHILD", "GRAI_SQL_TEST_MAIN", "GRAI_SQL_TEST_PRINTS"} {
+		if os.Getenv(child) != "" {
+			os.Exit(m.Run())
+		}
 	}
 	home, err := os.MkdirTemp("", "grai-sql-user-")
 	if err != nil {

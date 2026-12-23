@@ -13,7 +13,8 @@ fi
 
 # Only the comparison suite needs the original 22 JVM modules. Keep them
 # outside dist and stage identical bytes for the host and three JDBC modules.
-work="$(mktemp -d "${TMPDIR:-/tmp}/grai-connectors.XXXXXXXX")"
+mkdir -p build
+work="$(mktemp -d "$PWD/build/connectors.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
 runtime="$work/runtime"
 mkdir -p "$runtime/modules"

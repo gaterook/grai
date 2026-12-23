@@ -10,7 +10,8 @@ grep -Fq "<duckdb-jdbc.version>$version</duckdb-jdbc.version>" jvm/pom.xml || {
   echo "Update the pinned Intel DuckDB source to match the JDBC dependency." >&2
   exit 1
 }
-work="$(mktemp -d "${TMPDIR:-/tmp}/grai-duckdb.XXXXXXXX")"
+mkdir -p build
+work="$(mktemp -d "$PWD/build/duckdb.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
 git clone --quiet --depth 1 --no-checkout --branch "v$version" https://github.com/duckdb/duckdb-java.git "$work/src"
 [[ "$(git -C "$work/src" rev-parse HEAD)" == "$revision" ]] || {
