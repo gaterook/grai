@@ -42,6 +42,14 @@ func TestMain(m *testing.M) {
 	if len(os.Args) < 2 || os.Args[1] != "daemon" {
 		os.Exit(m.Run())
 	}
+	if len(os.Args) > 2 && os.Args[2] == "app" {
+		// It answers for itself and stays, like an app, and starts a daemon that has a mark
+		// but did not give up anything.
+		cmd := exec.Command("/bin/sh", "-c", `GRAI_DISCLAIMED=$$ exec "$0" daemon`, os.Args[0])
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		_ = cmd.Run()
+		os.Exit(cmd.ProcessState.ExitCode())
+	}
 	r := report{Args: os.Args, PID: os.Getpid()}
 	if err := Check(); err != nil {
 		r.Refused = err.Error()
@@ -103,8 +111,9 @@ func TestCheckRefusesThePermissionsOfAnotherApp(t *testing.T) {
 	if Check() == nil {
 		t.Error("allowed the test program itself")
 	}
-	r := start(t, exec.Command("/bin/sh", "-c", `GRAI_DISCLAIMED=$$ exec "$0" daemon`, os.Args[0]))
-	if r.Refused == "" || r.Server.Answers == r.PID {
+	cmd := exec.Command(os.Args[0], "daemon", "app")
+	r := start(t, cmd)
+	if r.Refused == "" || r.PID == cmd.Process.Pid || r.Server.Answers != cmd.Process.Pid {
 		t.Errorf("allowed a daemon with a mark alone: %+v", r)
 	}
 }

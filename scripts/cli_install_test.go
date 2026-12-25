@@ -153,8 +153,9 @@ func TestCLIInstall(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		return
 	}
-	// macOS must not count the daemon as a part of the app that started it, here of this
-	// test. With a CLI built without cgo it would. The path of a socket has to be short.
+	// The daemon must not have the macOS permissions of the app that started it. A CLI that
+	// cannot give them up does not start one, or says so if it was built without cgo. The
+	// path of a socket has to be short.
 	short, err := os.MkdirTemp("/private/tmp", "grai-cli-*")
 	if err != nil {
 		t.Fatal(err)
@@ -165,11 +166,8 @@ func TestCLIInstall(t *testing.T) {
 	t.Setenv("GRAI_NO_AUTO_UPDATE", "1")
 	defer run(cli, "stop")
 	run(cli, "daemon")
-	const ask = `import ctypes, json, sys
-pid = json.load(open(sys.argv[1]))["pid"]
-print(ctypes.CDLL(None).responsibility_get_pid_responsible_for_pid(pid) == pid)`
-	if got := run("/usr/bin/python3", "-I", "-c", ask, filepath.Join(short, "run", "daemon.json")); got != "True" {
-		t.Error("the daemon has the macOS permissions of the app that started it")
+	if out := run(cli, "doctor"); strings.Contains(out, "macos_permissions") {
+		t.Errorf("the daemon has the macOS permissions of the app that started it:\n%s", out)
 	}
 }
 

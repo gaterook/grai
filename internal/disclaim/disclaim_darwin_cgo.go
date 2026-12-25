@@ -25,7 +25,9 @@ static int answers_for_itself(void) { return alone; }
 // "grai daemon" starts its own program once more in the same process, whoever started it:
 // an older GRAI during an update, a bridge or a person. The process keeps its number, its
 // files and its session. That happens before Go starts, while there is only one thread.
-// The mark holds the process number, so it means nothing to any other process.
+// Only the mark tells that it is done: macOS names the process itself as the one that
+// answers also when the app has quit, and the process still has the permissions of that
+// app. The mark holds the process number, so it means nothing to any other process.
 static __attribute__((constructor)) void disclaim(int count, char **words) {
 	if (count < 2 || strcasecmp(words[1], "daemon") != 0) return;
 	char self[16], path[4096];
