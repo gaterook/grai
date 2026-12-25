@@ -93,14 +93,14 @@ jobs:
         run: |
           go test -count=1 -run '^TestInstallerJava$' ./scripts
           go test -count=1 -run '^Test(MCPB|Uninstall|WindowsSelfRemoval|ExecutableRemovalRollback)' ./internal/cli
-      - name: Check macOS Keychain, installer and extension launch
+      - name: Check macOS Keychain, permissions, installer and extension launch
         if: matrix.os == 'darwin'
         env:
           CGO_ENABLED: "1"
           GRAI_TEST_DOWNLOAD_JAVA: "1"
         run: |
-          go vet ./internal/vault/...
-          go test -count=1 ./internal/vault/...
+          go vet ./internal/vault/... ./internal/disclaim/...
+          go test -count=1 ./internal/vault/... ./internal/disclaim/...
           go test -count=1 -run '^TestInstallerJava$' ./scripts
           go test -count=1 -run '^TestMCPB' ./internal/cli ./internal/e2e
       - name: Exercise file grants in the macOS sandbox

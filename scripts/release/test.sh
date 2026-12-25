@@ -30,7 +30,7 @@ fi
   # AGENTS.md). The checks of the signed distribution always run in full.
   go run ./scripts/test
   go run ./scripts/test connectors
-  CGO_ENABLED=1 go test -count=1 -timeout=20m ./internal/vault/...
+  CGO_ENABLED=1 go test -count=1 -timeout=20m ./internal/vault/... ./internal/disclaim/...
   export GRAI_TEST_REFERENCE_DIR="$PWD/dist/releases/java-$(git rev-parse --short HEAD:jvm)/reference"
   test -s "$GRAI_TEST_REFERENCE_DIR/plugin-host.jar"
   for arch in arm64 amd64; do

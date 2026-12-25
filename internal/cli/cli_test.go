@@ -16,6 +16,7 @@ import (
 
 	"github.com/gaterook/grai/internal/approval"
 	"github.com/gaterook/grai/internal/daemon"
+	"github.com/gaterook/grai/internal/disclaim"
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/ops"
 	"github.com/gaterook/grai/internal/store"
@@ -142,7 +143,7 @@ func TestCLIVersionScanClientsAndDaemonLifecycle(t *testing.T) {
 		t.Fatalf("missing diagnostics: %s", out)
 	}
 	code, out, stderr = run("", "doctor", "--json")
-	if code != 0 || !strings.Contains(out, `"page_peer_check"`) || !strings.Contains(out, `"browser_opener"`) {
+	if code != 0 || !strings.Contains(out, `"page_peer_check"`) || !strings.Contains(out, `"browser_opener"`) || strings.Contains(out, `"macos_permissions"`) != (disclaim.Warning() != "") {
 		t.Fatalf("doctor: %s %s", out, stderr)
 	}
 

@@ -23,6 +23,7 @@ What to run after a change:
 | --- | --- |
 | A package of the main module | `CGO_ENABLED=0 go test ./internal/store` |
 | The Keychain code in `internal/vault` | `CGO_ENABLED=1 go test ./internal/vault/...` on macOS |
+| How the daemon gives up the macOS permissions of other apps, `internal/disclaim` | `CGO_ENABLED=1 go test ./internal/disclaim` on macOS |
 | A connector in `workers/` | `go test ./workers/vector`, or `go test ./...` in its folder if it has its own `go.mod` |
 | Code that connectors share: `internal/worker`, `internal/gpp`, `workers/internal` | `go run ./scripts/test connectors` |
 | How connectors are packaged, their tools or contracts | `bash scripts/build.sh`, then `bash scripts/check-go-connectors.sh` |
@@ -37,6 +38,7 @@ What else applies:
 - A new test stays out of the list. Add one only if its failure means that data is lost or leaked, that something happens without the person's permission, or that a main function does not work: the start, setting up a connection, a call with its approval, connecting an AI app, sharing, installation or updates. Look first for a listed test that it can replace. The run has to stay under half a minute on an idle computer.
 - A listed test must pass in a clean clone, without Java, Docker, a network or an earlier build. A listed test that is skipped, renamed or removed fails the run, so change the list too.
 - Run `go run ./scripts/test all` only after an upgrade of Go or of a shared dependency, or when the person asks for it. The same goes for the **full** option of a manual GitHub Actions run, which adds the race detector and all 469 tools.
+- On macOS a test must not make the system ask the person for a permission. `CGPreflightPostEventAccess` and `CGPreflightScreenCaptureAccess` answer without a question, accessibility calls do not. Never let a signed `grai` of a test reach the local network: a refusal could count for the installed GRAI. Start it with `GRAI_KEYSTORE=file` and a `GRAI_HOME` of its own.
 - Do not add `-count=1` by habit. It turns off Go's cache of results.
 - Run one full test run at a time on a computer.
 

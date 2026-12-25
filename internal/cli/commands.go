@@ -16,6 +16,7 @@ import (
 
 	"github.com/gaterook/grai/internal/clients"
 	"github.com/gaterook/grai/internal/daemon"
+	"github.com/gaterook/grai/internal/disclaim"
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/ops"
 	"github.com/gaterook/grai/internal/packages"
@@ -79,6 +80,9 @@ func (a *App) cmdDaemon(ctx context.Context, args []string) error {
 			defer log.SetOutput(log.Writer())
 			log.SetOutput(output)
 			a.Stderr = output
+		}
+		if err := disclaim.Check(); err != nil {
+			return err
 		}
 		return daemon.Run(ctx, daemon.RunConfig{
 			HomeDir:    a.HomeDir,

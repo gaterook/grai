@@ -23,6 +23,7 @@ import (
 	"github.com/gaterook/grai/internal/audit"
 	"github.com/gaterook/grai/internal/canonical"
 	"github.com/gaterook/grai/internal/catalog"
+	"github.com/gaterook/grai/internal/disclaim"
 	"github.com/gaterook/grai/internal/extmcp"
 	"github.com/gaterook/grai/internal/gpp"
 	"github.com/gaterook/grai/internal/inspect"
@@ -742,6 +743,9 @@ func (e *Engine) Doctor(ctx context.Context) (DoctorReport, error) {
 	vaultDetail := fmt.Sprintf("%s (protection=%s, id=%s, gen=%d)", e.vault.StatusDescription(), e.vault.Protection(), kr.VaultID, kr.Generation)
 	add("vault", kr.VaultID != "", vaultDetail, "")
 
+	if warning := disclaim.Warning(); warning != "" {
+		add("macos_permissions", true, warning, "")
+	}
 	if len(e.environmentSettings) > 0 {
 		add("environment_settings", true, "These environment variables affect connector access: "+strings.Join(e.environmentSettings, ", "), "")
 	}

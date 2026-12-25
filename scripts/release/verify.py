@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import plistlib
 import re
 import stat
 import subprocess
@@ -20,6 +21,9 @@ JAVA = {"plugin-host", "h2", "msaccess", "duckdb"}
 TARGETS = [(osname, arch) for osname in ("darwin", "linux", "windows")
            for arch in ("arm64", "amd64")]
 LIMIT = 256 << 20
+# The daemon answers to macOS for the MCP servers that it starts. Without this entitlement the
+# hardened runtime makes macOS refuse them the control of other apps without a question.
+CLI_ENTITLEMENTS = {"com.apple.security.automation.apple-events": True}
 
 
 def require(ok, message):
@@ -115,6 +119,12 @@ def check_signature(path, teams):
     digest = re.search(r"^CDHash=([0-9a-f]{40})$", details, re.M)
     require(digest, f"missing CDHash: {path}")
     return digest.group(1)
+
+
+def entitlements(path):
+    data = subprocess.check_output(["/usr/bin/codesign", "-d", "--entitlements", "-", "--xml", path],
+                                   stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
+    return plistlib.loads(data) if data else {}
 
 
 def unzip(data, expected):
@@ -259,6 +269,7 @@ def verify(args, stage, tmp):
                 and (args.commit + "\0").encode() in binary and (args.version + "\0").encode() in binary,
                 f"CLI version or commit mismatch: {platform}")
         if system == "darwin":
+            require(entitlements(target / exe) == CLI_ENTITLEMENTS, f"wrong CLI entitlements: {platform}")
             env = dict(HOME=str(tmp), GRAI_HOME=str(tmp), GRAI_NO_AUTO_UPDATE="1", PATH="/usr/bin:/bin")
             info = load(output(target / exe, "version", "--json", env=env, cwd=tmp))
             require(info["version"] == args.version and info["commit"] == args.commit
