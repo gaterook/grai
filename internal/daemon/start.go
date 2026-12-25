@@ -171,6 +171,8 @@ func spawnDaemon(ctx context.Context, home, exe, installed string) (Meta, error)
 	if err != nil {
 		return Meta{}, fmt.Errorf("daemon: create startup log: %w", err)
 	}
+	// On macOS the daemon gives up the permissions of this process by itself, because an
+	// older GRAI can start it too. See internal/disclaim.
 	cmd := exec.Command(exe, "daemon", "--foreground")
 	platform.ConfigureDetached(cmd)
 	cmd.Stderr = logFile

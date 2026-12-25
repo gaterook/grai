@@ -150,6 +150,25 @@ func TestCLIInstall(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(home, "runtime")); !os.IsNotExist(err) {
 		t.Fatalf("unexpected legacy runtime or JRE directory: %v", err)
 	}
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	// The daemon must not have the macOS permissions of the app that started it. A CLI that
+	// cannot give them up does not start one, or says so if it was built without cgo. The
+	// path of a socket has to be short.
+	short, err := os.MkdirTemp("/private/tmp", "grai-cli-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(short) })
+	t.Setenv("GRAI_HOME", short)
+	t.Setenv("GRAI_KEYSTORE", "file")
+	t.Setenv("GRAI_NO_AUTO_UPDATE", "1")
+	defer run(cli, "stop")
+	run(cli, "daemon")
+	if out := run(cli, "doctor"); strings.Contains(out, "macos_permissions") {
+		t.Errorf("the daemon has the macOS permissions of the app that started it:\n%s", out)
+	}
 }
 
 // Check the two final artifacts even when the runner cannot execute the CLI.

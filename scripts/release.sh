@@ -65,7 +65,8 @@ case "$action" in
           go build -trimpath -overlay "$overlay" -ldflags "$ldflags" -o "$target/grai$suffix" ./cmd/grai
           if [[ "$os" == darwin ]]; then
             ln -s ../../runtime "$target/runtime"
-            codesign --force --sign "$GRAI_CODESIGN_IDENTITY" --identifier com.gaterook.grai --options runtime --timestamp "$target/grai"
+            codesign --force --sign "$GRAI_CODESIGN_IDENTITY" --identifier com.gaterook.grai --options runtime --timestamp \
+              --entitlements scripts/release/grai.entitlements "$target/grai"
             codesign --verify --strict "$target/grai"
           else
             go test -c -overlay "$overlay" -o "$target/ops.test$suffix" ./internal/ops

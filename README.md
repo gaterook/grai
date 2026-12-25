@@ -138,6 +138,23 @@ Your assistant can use `list_shared_tools` and `call_shared_tool`. Keep GRAI run
 
 The host can pause or resume access. Open **Details** to revoke it. **Manage** changes a member's role or removes them. Changing a connection target or tool definition requires a new offer. Signing out revokes that device's shares.
 
+## macOS permissions
+
+macOS normally counts a program as a part of the app that started it and gives it the permissions of that app. GRAI's daemon answers for itself instead. Whether Codex, Claude, Cursor or a terminal started it, the daemon, its connectors and its MCP servers get none of the permissions that you gave that app. When one of them needs something that macOS protects, macOS asks you about **grai**.
+
+| What GRAI needs | What you see | Where to change it in **System Settings → Privacy & Security** |
+| --- | --- | --- |
+| A server, or a device that shares connections, in your local network | “Allow “grai” to find devices on local networks?” Until you allow it, connections to that network fail with `no route to host`. Then test the connection again. | **Local Network** |
+| A file in Documents, Desktop or Downloads, or on a removable or network volume | A question for each of these places | **Files & Folders** |
+| Control of another app, such as Notes, for an MCP server | A question for each app | **Automation** |
+| The screen, the mouse or the keyboard for an MCP server | A notice that leads to System Settings, where you switch on `grai` | **Screen & System Audio Recording** and **Accessibility**, which macOS 27 calls **Device Control and Data Access** |
+
+**A permission of `grai` covers everything that GRAI runs**, for every AI app that uses it. Allow only what all of your MCP servers may have.
+
+- Claude Desktop's extension has its own copy of GRAI. macOS can ask about that copy separately and list `grai` twice.
+- MCP servers cannot use the camera or the microphone, and cannot read Calendar, Contacts, Reminders or Photos directly. macOS refuses that to the signed release without a question. A server can still control these apps if you allow it under **Automation**.
+- GRAI 0.7.3 and earlier have the permissions of the app that started them. After the update macOS can ask you about things that this app was allowed to do.
+
 ## Updates
 
 Run `grai update --check` to check for a newer release and `grai update --apply` to install it. Read any notices after installation. If refreshing a client or restarting the daemon fails, the new CLI is already installed. Check `grai status` and retry client setup with `grai clients refresh`.
@@ -221,6 +238,7 @@ If the page did not open, run `grai open approvals` or `grai ui` in your own ter
 - **Approval boundary.** Terminal agents can ask for review and decline requests. Only GRAI's signed-in page accepts approval. This prevents an agent from approving through CLI or MCP commands. It cannot stop programs running under your OS account, including agents with browser control or access to a sign-in link.
 - **App names are labels.** An app supplies its own name. Check the action and target even when you recognize the label. Revoking a label blocks its grants on the affected endpoint. A program can use another name. Over MCP an app can revoke only its own label on its own endpoint. Restore access in GRAI's console.
 - **Browser access.** GRAI listens on loopback and checks the host and exact port. Requests for page data need a session and a CSRF token. On macOS and Linux GRAI checks the local user where possible. If the system cannot identify the peer, GRAI allows the connection and warns in `grai status` and `grai doctor`.
+- **macOS permissions.** The daemon and everything that it starts get none of the permissions of the app that started GRAI. If macOS does not allow that separation, the daemon does not start. See [macOS permissions](#macos-permissions).
 - **Vault and storage.** GRAI binds each encrypted secret to its connection or draft, field and version. It checks saved connections, endpoint settings, tool policies, grants and draft contents against authenticated records before using them.
 - **Response protection:** 6-stage `Masker` (per-call `Taint` + process-wide `SecretFingerprints` + secret rules + entropy + PII + `‹masked›`) and `ResultLimiter`.
 - **External MCP rug-pull protection:** Canonical definition hash and `_meta.ui` pinning verified before every external MCP call; drift automatically resets the tool to `APPROVAL` and logs an audited setup change.
@@ -229,7 +247,7 @@ If the page did not open, run `grai open approvals` or `grai ui` in your own ter
 
 ## Building from Source
 
-Build on the target platform with Go 1.27.5 or later, JDK 25 and Maven 3.9+. The build enables CGO for the macOS Keychain when Clang is available. The other platforms use a CGO-free CLI. All Go connector workers build with `CGO_ENABLED=0`. DuckDB runs in the Java host with its engine bundled in the JDBC module.
+Build on the target platform with Go 1.27.5 or later, JDK 25 and Maven 3.9+. The build enables CGO for the macOS Keychain and for [permissions of its own](#macos-permissions) when Clang is available. Without CGO a macOS build has the permissions of the app that starts it, and `grai doctor` says so. The other platforms use a CGO-free CLI. All Go connector workers build with `CGO_ENABLED=0`. DuckDB runs in the Java host with its engine bundled in the JDBC module.
 
 ```bash
 bash scripts/build.sh
