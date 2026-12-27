@@ -283,14 +283,22 @@ export function renderShares(ui, recipients) {
   const live = all.filter(s => !ended(s));
   const history = all.filter(ended);
   const firstOffer = !canShare && live.find(s => s.state === 'offered');
-  const empty = !canShare ? 'Connections shared with you will appear here.' : !recipients.length ?
-    'Once another member joins, you can share a connection with them.' :
-    'Choose connections and the people who can use them. Keep GRAI running on the host device.';
+  const invited = (group.members || []).filter(m => m.pending);
+  const empty = el('span', '', !canShare ? 'Connections shared with you will appear here.' : recipients.length ?
+    'Choose connections and the people who can use them. Keep GRAI running on the host device.' : invited.length ?
+    'Waiting for ' + (invited.length === 1 ? invited[0].email : 'an invited member') + ' to join. ' +
+      'They need to open Connection sharing in GRAI, sign in with the invited address and select Join group.' :
+    'Once another member joins, you can share a connection with them.');
+  const share = canShare && ui.dialogButton('Share connections', ui.share, 'primary', 'share-2');
+  if (share && !recipients.length) {
+    empty.id = 'sharing-unavailable';
+    share.setAttribute('aria-disabled', 'true');
+    share.setAttribute('aria-describedby', empty.id);
+  }
   const footer = accountRow(icon('shield-check'), el('span', 'gw-text-caption gw-fg-muted',
     'Credentials stay on the host. GRAI connects directly or uses GateRook TURN automatically.'));
   content.appendChild(panel(canShare ? 'Connections' : 'Shared with you',
-    live.map(s => shareRow(ui, s, s === firstOffer ? 'primary' : '')),
-    canShare && recipients.length > 0 && ui.dialogButton('Share connections', ui.share, 'primary', 'share-2'), empty, footer));
+    live.map(s => shareRow(ui, s, s === firstOffer ? 'primary' : '')), share, empty, footer));
   if (history.length) content.appendChild(details('Past access (' + history.length + ')', ...history.map(s =>
     row(el('strong', '', s.title), note(s.host + ' → ' + s.recipient + ' · ' + s.state)))));
 }
