@@ -5135,6 +5135,39 @@ test('failed invitation email refreshes the pending member and leaves the delive
   assert.deepEqual(h.requests.map(r => r.body.kind), ['invite', 'resend-invitation']);
 });
 
+test('sharing stays unavailable and says why until an invited member joins', async () => {
+  const [host, client, invited] = sharingCompany.members;
+  const group = { ...sharingCompany, members: [host] };
+  const h = await sharingPage({ ...sharingStatus, companies: [group] });
+  const share = () => h.el('sharing-content').querySelectorAll('button').find(b => b.textContent === 'Share connections');
+  const reason = () => h.el(share().getAttribute('aria-describedby')).textContent;
+  const refresh = async members => {
+    group.members = members;
+    await h.advance(15000);
+    await h.done();
+  };
+  assert.equal(share().getAttribute('aria-disabled'), 'true');
+  assert.match(reason(), /another member joins/);
+  await refresh([host, invited]);
+  assert.match(reason(), /invited@example\.com to join.*sign in with the invited address.*Join group/);
+  // The button stays in the tab order. A click must not even clear the last message.
+  await h.click('Resend email · invited@example.com');
+  const message = h.el('sharing-progress').textContent;
+  assert.match(message, /sent to/);
+  await h.click('Share connections');
+  assert.equal(share().disabled, false);
+  assert.ok(!h.modal.open);
+  assert.equal(h.el('sharing-progress').textContent, message);
+  assert.equal(h.requests.length, 1);
+  await refresh([host, invited, { ...invited, email: 'second@example.com' }]);
+  assert.match(reason(), /an invited member to join/);
+  await refresh([host, invited, client]);
+  assert.equal(share().getAttribute('aria-disabled'), null);
+  assert.equal(share().getAttribute('aria-describedby'), null);
+  await h.click('Share connections');
+  assert.equal(h.modal.open, true);
+});
+
 test('a pending invitation can be declined without joining or exposing members', async () => {
   const status = { ...sharingStatus, companies: [], invitations: [{ id: 'co', name: 'Studio', role: 'host' }] };
   const h = await sharingPage(status);

@@ -95,7 +95,10 @@ export function mountSharing(win) {
     const node = el('button', 'gw-btn gw-btn--sm' + (tone ? ' gw-btn--' + tone : ''), glyph && icon(glyph), label);
     node.type = 'button';
     if (context) node.setAttribute('aria-label', label + ' · ' + context);
-    node.addEventListener('click', () => work(handler));
+    // An unavailable action stays focusable so that its reason can be read, but it never runs.
+    node.addEventListener('click', () => {
+      if (node.getAttribute('aria-disabled') !== 'true') void work(handler);
+    });
     return node;
   };
   const dialogButton = (label, handler, tone, glyph, context) => {
