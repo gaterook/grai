@@ -1,5 +1,6 @@
 """Offline checks for the version file on GRAI's site, with a local bare repository."""
 
+import hashlib
 import io
 import json
 import os
@@ -202,13 +203,34 @@ class WaitTests(unittest.TestCase):
         self.assertIn("newer", self.wait(manifest("1.2.4")))
 
 
+class PublicTests(unittest.TestCase):
+    def latest(self, **change):
+        data = manifest("1.2.3")
+        asset = dict(name="manifest.json", size=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest())
+        item = dict(tag_name="v1.2.3", draft=False, prerelease=False, assets=[dict(name="cli", size=1, digest="x"), asset])
+        item.update(change)
+        return patch.object(site_manifest.publish, "api", return_value=item)
+
+    def test_only_the_latest_public_release(self):
+        with self.latest() as api:
+            site_manifest.check_public(manifest("1.2.3"), "1.2.3")
+        api.assert_called_once_with("releases/latest")
+        for change in (dict(tag_name="v1.2.4"), dict(draft=True), dict(prerelease=True)):
+            with self.latest(**change), self.assertRaisesRegex(ValueError, "not the latest public release"):
+                site_manifest.check_public(manifest("1.2.3"), "1.2.3")
+        for data, change in ((b"{}", {}), (manifest("1.2.3"), dict(assets=[]))):
+            with self.latest(**change), self.assertRaisesRegex(ValueError, "another manifest"):
+                site_manifest.check_public(data, "1.2.3")
+
+
 class CommandTests(unittest.TestCase):
     def test_a_failure_says_what_to_do(self):
         result = subprocess.run(["python3", "-B", str(Path(site_manifest.__file__)), "--assets", "missing", "--version", "1.2.3"],
                                 stderr=subprocess.PIPE, text=True)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("The release is public and valid", result.stderr)
+        self.assertIn("The release itself is not affected", result.stderr)
         self.assertIn("Run the same publish command again", result.stderr)
+        self.assertIn("site_manifest.py --assets missing --version 1.2.3", result.stderr)
 
 
 if __name__ == "__main__":

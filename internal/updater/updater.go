@@ -244,7 +244,9 @@ func (u *Updater) Check(ctx context.Context) (CheckResult, error) {
 	}
 
 	if st, err := u.loadState(); err == nil && st != nil {
-		if !st.LastCheckedAt.IsZero() && u.opts.Now().Sub(st.LastCheckedAt) < u.opts.CheckInterval && st.CurrentVersion == u.opts.CurrentVersion && u.usableCache(st) {
+		// A date in the future comes from a clock that was wrong.
+		age := u.opts.Now().Sub(st.LastCheckedAt)
+		if !st.LastCheckedAt.IsZero() && age > -time.Minute && age < u.opts.CheckInterval && st.CurrentVersion == u.opts.CurrentVersion && u.usableCache(st) {
 			return CheckResult{
 				CurrentVersion:  u.opts.CurrentVersion,
 				LatestVersion:   st.LatestVersion,

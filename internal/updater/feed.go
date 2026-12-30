@@ -95,22 +95,22 @@ func (u *Updater) officialRelease(v string) *ReleaseManifest {
 
 // latestRelease finds the newest release through GRAI's site, or through
 // GitHub when the site is silent, broken or names a release that is not there.
-// A site that names an older version than the running one is not an error. Only
-// for a person who asked does GRAI then look at GitHub too.
+// A site that names no newer version than the running one is not an error. It
+// can be behind, though, so for a person who asked GRAI looks at GitHub too.
 func (u *Updater) latestRelease(ctx context.Context) (*ReleaseManifest, error) {
 	var known *ReleaseManifest
 	v, siteErr := u.siteVersion(ctx)
 	if siteErr == nil {
 		known = u.officialRelease(v)
-		switch cmp := CompareSemver(v, u.opts.CurrentVersion); {
-		case cmp > 0:
+		switch {
+		case CompareSemver(v, u.opts.CurrentVersion) > 0:
 			_, err := u.releaseChecksums(ctx, known)
 			var status *StatusError
 			if err == nil || !errors.As(err, &status) || status.Code != http.StatusNotFound {
 				return known, err
 			}
 			known, siteErr = nil, fmt.Errorf("%w: GRAI's site names v%s, which is not published", ErrInvalidManifest, v)
-		case cmp == 0 || !u.opts.Person:
+		case !u.opts.Person:
 			return known, nil
 		}
 	}

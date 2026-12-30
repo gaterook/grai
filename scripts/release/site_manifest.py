@@ -6,15 +6,20 @@ update/manifest.json, without a checkout and without force, and waits until the 
 """
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
+
+import publish
 
 # Published versions of GRAI ask for exactly this address. It never changes.
 URL = "https://grai.gaterook.com/update/manifest.json"
@@ -96,6 +101,16 @@ def put(repo, remote, data, version):
     raise ValueError(f"could not push {PATH} to gh-pages")
 
 
+def check_public(data, version):
+    """Refuse a release that is not public, complete with this manifest and the latest one."""
+    latest = publish.api("releases/latest")
+    require(latest["tag_name"] == "v" + version and latest["draft"] is False and latest["prerelease"] is False,
+            f"v{version} is not the latest public release")
+    digest = "sha256:" + hashlib.sha256(data).hexdigest()
+    require([(a["size"], a["digest"]) for a in latest["assets"] if a["name"] == "manifest.json"] == [(len(data), digest)],
+            f"v{version} was published with another manifest.json")
+
+
 class SameAddress(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None  # Installed copies accept no other host either.
@@ -139,6 +154,7 @@ def main():
     args = parser.parse_args()
     data = (args.assets / "manifest.json").read_bytes()
     require(len(data) <= LIMIT, "manifest.json is too large")
+    check_public(data, args.version)
     if put(args.repo, args.remote, data, args.version):
         wait(data, args.version)
 
@@ -146,8 +162,10 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         raise SystemExit(
-            f"The release is public and valid, but installed copies do not learn about it yet: {exc}.\n"
-            "Run the same publish command again. It repeats only what is missing. "
+            f"Installed copies do not learn about the release yet: {exc}.\n"
+            "The release itself is not affected. Run the same publish command again. It repeats only what is missing.\n"
+            "If main has moved since, run this step alone, from any checkout:\n"
+            f"  python3 -B scripts/release/site_manifest.py {shlex.join(sys.argv[1:])}\n"
             f"Do not edit {PATH} by hand.") from exc

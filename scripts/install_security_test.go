@@ -610,6 +610,10 @@ func TestInstallerFindsTheNewestVersion(t *testing.T) {
 			if asked := strings.Contains(urls, site); asked == tc.skipped {
 				t.Errorf("asked the site: %t\n%s", asked, urls)
 			}
+			// A silent site must not hold up the installation for long.
+			if tc.downloads == "curl" && !tc.skipped && !strings.Contains(readLog(t, log), "--retry 0 --max-time 30 -o ") {
+				t.Errorf("the site has no time limit\n%s", readLog(t, log))
+			}
 			for _, url := range strings.Fields(urls) {
 				if tc.env["GRAI_BASE_URL"] == "" && url != site && url != api && url != page && !strings.HasPrefix(url, "https://github.com/gaterook/grai/releases/download/v") {
 					t.Errorf("downloaded %s", url)

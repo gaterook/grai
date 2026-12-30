@@ -213,14 +213,14 @@ select_downloader() {
   fi
 }
 
-# fetch URL DEST [SECONDS] downloads URL, within SECONDS when given. Only https
-# is used, or http for a loopback URL, and a redirect may not leave https.
+# fetch URL DEST [SECONDS] downloads URL, once and within SECONDS when given.
+# Only https is used, or http for a loopback URL, and a redirect may not leave https.
 fetch() {
   case "$DOWNLOADER" in
     curl)
       proto='=https'
       if is_loopback_http "$1"; then proto='=http,https'; fi
-      curl --proto "$proto" --proto-redir '=https' --tlsv1.2 --max-redirs 8 -fsSL --retry 3 --retry-delay 1 ${3:+--max-time "$3"} -o "$2" "$1"
+      curl --proto "$proto" --proto-redir '=https' --tlsv1.2 --max-redirs 8 -fsSL --retry 3 --retry-delay 1 ${3:+--retry 0 --max-time "$3"} -o "$2" "$1"
       ;;
     wget)
       # --https-only covers recursive downloads only: check the redirects.

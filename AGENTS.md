@@ -60,7 +60,7 @@ Keep everything that a build, a test or an agent writes in the ignored folders o
 Installed copies learn about a new version only from `https://grai.gaterook.com/update/manifest.json`. A release is not finished before the site serves the manifest of the new version there.
 
 - `scripts/release.sh publish` puts it there after the release is public and verified. Check it afterwards over HTTPS: the file has to name the new version.
-- If that step failed, run `publish` again. Never edit the file by hand. Never point it to a version whose release is not public and verified, and never to an older one.
+- If that step failed, run `publish` again, or the command that it printed if `main` has moved. Never edit the file by hand. Never point it to a version whose release is not public and verified, and never to an older one.
 - Only this script and the publishing of the site push to `gh-pages`, and never with force.
 - Publishing needs the person's word, as described under Git.
 

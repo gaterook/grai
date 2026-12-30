@@ -119,13 +119,23 @@ func TestSiteNamesTheNewestVersion(t *testing.T) {
 	if _, err := u.ApplyRelease(t.Context(), ReleaseRequest{Target: target, Version: "9.9.9"}); err != nil || n.asked(DefaultManifestURL) != 0 {
 		t.Fatalf("apply a known version: %v %v", err, n.seen)
 	}
-	// Reinstalling the newest version works too.
-	if _, err := n.updater("9.9.9", true).ApplyRelease(t.Context(), ReleaseRequest{Target: target, Reinstall: true}); err != nil {
-		t.Fatalf("reinstall: %v", err)
-	}
 	for _, seen := range n.seen {
 		if !strings.HasPrefix(seen, "https://github.com/gaterook/grai/") && seen != DefaultManifestURL {
 			t.Errorf("asked %s", seen)
+		}
+	}
+}
+
+// A person can install the running version again, with GitHub or without it.
+func TestReinstallThroughTheSite(t *testing.T) {
+	for _, code := range []int{200, 403} {
+		n := newFeedNet(t, "9.9.9")
+		if code != 200 {
+			n.api = always(code, "")
+		}
+		target := writeTarget(t)
+		if _, err := n.updater("9.9.9", true).ApplyRelease(t.Context(), ReleaseRequest{Target: target, Reinstall: true}); err != nil || targetBody(t, target) != "new" {
+			t.Fatalf("GitHub answers %d: %v", code, err)
 		}
 	}
 }
@@ -226,10 +236,27 @@ func TestStaleSite(t *testing.T) {
 	if got, err := n.updater("2.0.0", true).ForceCheck(t.Context()); err != nil || got.UpdateAvailable {
 		t.Fatalf("person without GitHub: %+v %v", got, err)
 	}
-	// An up-to-date site is enough for a person as well.
-	n.seen = nil
-	if _, err := n.updater("1.0.0", true).ForceCheck(t.Context()); err != nil || n.asked(githubLatestURL) != 0 {
-		t.Fatalf("same version: %v %v", err, n.seen)
+	// A site that names the running version can be behind too.
+	n = newFeedNet(t, "9.9.9")
+	n.site = always(200, siteFile("1.0.0"))
+	if got, err := n.updater("1.0.0", true).ForceCheck(t.Context()); err != nil || !got.UpdateAvailable {
+		t.Fatalf("same version: %+v %v", got, err)
+	}
+	if got, err := n.updater("1.0.0", false).ForceCheck(t.Context()); err != nil || got.UpdateAvailable || n.asked(githubLatestURL) != 1 {
+		t.Fatalf("same version, automatic: %+v %v", got, err)
+	}
+}
+
+// A check while the clock was ahead does not stop the checks until then.
+func TestCheckAfterAWrongClock(t *testing.T) {
+	n := newFeedNet(t, "1.0.0")
+	n.now = n.now.Add(365 * 24 * time.Hour)
+	if _, err := n.updater("1.0.0", false).Check(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	n.now = n.now.Add(-365 * 24 * time.Hour)
+	if got, err := n.updater("1.0.0", false).Check(t.Context()); err != nil || got.Cached {
+		t.Fatalf("%+v %v", got, err)
 	}
 }
 
