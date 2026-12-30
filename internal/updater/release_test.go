@@ -400,8 +400,8 @@ func TestExactAssetOnly(t *testing.T) {
 		ghAssets = append(ghAssets, map[string]any{"name": name, "browser_download_url": "https://github.com/x/" + name})
 	}
 	rel, _ := json.Marshal(map[string]any{"tag_name": "v9.9.9", "assets": ghAssets})
-	fake.routes[DefaultManifestURL] = ok(rel)
-	opts := Options{CurrentVersion: "1.0.0", ManifestURL: DefaultManifestURL, HTTPClient: &http.Client{Transport: fake}}
+	fake.routes[githubLatestURL] = ok(rel)
+	opts := Options{CurrentVersion: "1.0.0", ManifestURL: githubLatestURL, HTTPClient: &http.Client{Transport: fake}}
 	if check, err := New(opts).ForceCheck(t.Context()); !errors.Is(err, ErrAssetNotFound) || check.UpdateAvailable || check.Asset != nil {
 		t.Fatalf("github decoys: %+v %v", check, err)
 	}
@@ -583,7 +583,7 @@ func TestGitHubChecksumsStrict(t *testing.T) {
 		t.Helper()
 		assets := []map[string]any{{"name": exact, "browser_download_url": "https://github.com/r/" + exact, "digest": digest}}
 		net := &fakeNet{routes: map[string]func() *http.Response{"https://github.com/r/" + exact: ok(archive)}}
-		opts := Options{CurrentVersion: "1.0.0", ManifestURL: DefaultManifestURL, HTTPClient: &http.Client{Transport: net}}
+		opts := Options{CurrentVersion: "1.0.0", ManifestURL: githubLatestURL, HTTPClient: &http.Client{Transport: net}}
 		if sums != "" {
 			release := signTestChecksums(t, []byte(sums))
 			opts.ExtraKeys = release.keys
@@ -594,7 +594,7 @@ func TestGitHubChecksumsStrict(t *testing.T) {
 			}
 		}
 		rel, _ := json.Marshal(map[string]any{"tag_name": "v9.9.9", "assets": assets})
-		net.routes[DefaultManifestURL] = ok(rel)
+		net.routes[githubLatestURL] = ok(rel)
 		return opts
 	}
 	for _, tc := range []struct {
@@ -734,7 +734,7 @@ func TestCheckRechecksLegacyOffers(t *testing.T) {
 			UpdateAvailable: true, SignatureVerified: tc.signed,
 			Asset: &AssetInfo{OS: runtime.GOOS, Arch: runtime.GOARCH, Name: tc.name, URL: rs.URL + "/rel/" + tc.name, SHA256: sha256Hex(archive)},
 		}
-		if err := u.saveState(st); err != nil {
+		if err := u.updateState(func(saved *UpdateState) { *saved = st }); err != nil {
 			t.Fatal(err)
 		}
 		got, err := u.Check(t.Context())

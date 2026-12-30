@@ -73,6 +73,27 @@ class PublicationTests(unittest.TestCase):
         publish.publish(self.args)
         self.assertEqual(self.writes, ["edit"])
 
+    def test_published_release_is_checked_again_and_left_alone(self):
+        # A run after a failed later step, such as the version file on the site.
+        self.visible = True
+        self.draft["draft"] = False
+        self.assets = [self.asset]
+        self.reads = ["releases/latest", "releases/tags/v1.2.3"]
+        publish.publish(self.args)
+        self.assertEqual(self.writes, [])
+        self.assertIn("releases/42/assets?per_page=100&page=1", self.reads)
+
+    def test_published_release_must_be_complete_and_the_latest(self):
+        self.visible = True
+        self.draft["draft"] = False
+        with self.assertRaisesRegex(ValueError, "not the complete latest"):
+            publish.publish(self.args)
+        self.assets = [self.asset]
+        self.keep_previous_latest = True
+        with self.assertRaisesRegex(ValueError, "not the complete latest"):
+            publish.publish(self.args)
+        self.assertEqual(self.writes, [])
+
     def test_draft_never_visible(self):
         with patch.object(publish, "lookup", return_value=None):
             with self.assertRaisesRegex(ValueError, "draft is not visible"):

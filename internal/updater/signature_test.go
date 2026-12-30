@@ -325,8 +325,8 @@ func TestSignedGitHubRelease(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		net.routes[DefaultManifestURL] = ok(rel)
-		u := New(Options{CurrentVersion: "1.0.0", HTTPClient: &http.Client{Transport: net}, ExtraKeys: trusted})
+		net.routes[githubLatestURL] = ok(rel)
+		u := New(Options{CurrentVersion: "1.0.0", ManifestURL: githubLatestURL, HTTPClient: &http.Client{Transport: net}, ExtraKeys: trusted})
 		target := writeTarget(t)
 		res, err := u.ApplyRelease(t.Context(), ReleaseRequest{Target: target})
 		if signed && (err != nil || !res.SignatureVerified || targetBody(t, target) != "new") {
@@ -337,7 +337,7 @@ func TestSignedGitHubRelease(t *testing.T) {
 		}
 		// Only the release's own assets are fetched: no guessed .sig URL.
 		for _, seen := range net.seen {
-			if _, listed := net.routes[seen]; !listed && seen != DefaultManifestURL {
+			if _, listed := net.routes[seen]; !listed && seen != githubLatestURL {
 				t.Fatalf("fetched %s", seen)
 			}
 		}

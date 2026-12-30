@@ -171,6 +171,8 @@ The first writable start upgrades the vault. Keep the same OS account and GRAI h
 
 Use HTTPS for release and Java mirrors (`GRAI_BASE_URL`, `GRAI_JAVA_BASE_URL`) and custom update feeds (`grai update --url`). Plain HTTP is allowed only on loopback. To choose another GitHub repository, set `GRAI_REPO` to `OWNER/NAME`. See [release verification](docs/release-verification.md) for the current trust model and manual checks.
 
+GRAI and its installers read the newest version from [`grai.gaterook.com/update/manifest.json`](https://grai.gaterook.com/update/manifest.json). They ask GitHub's API only if this file is missing or damaged. The file names a version and nothing else counts: GRAI downloads the release from its GitHub repository and checks its signature. The request contains GRAI's version and no data about you. With `GRAI_REPO`, `GRAI_BASE_URL` or `--url` GRAI does not ask the site.
+
 ## Uninstall
 
 Run **one** of the following commands with the same `GRAI_HOME` as the installation (default `~/.grai`). Both commands automatically stop GRAI and disconnect its MCP bridges. You can leave Codex, Claude and Grok Build open. Finish any active tool calls before uninstalling.
@@ -320,6 +322,8 @@ The build writes to `dist/releases/<version>-<commit>/` and refuses to overwrite
 Every release requires Apple notarization. `publish` submits the tested macOS code, checks both Apple logs and verifies every notarization ticket locally with `codesign` before pushing a tag. Run `bash scripts/release.sh notarize 0.7.5` after `test` to submit to Apple separately. A retry resumes the existing submissions for identical archives. The additional check on a fresh GitHub Mac is manual. See [macOS release requirements](docs/release-verification.md#macos-release-requirements).
 
 Only `publish` writes to GitHub. It requires an authenticated `gh` CLI, pushes `main` and the version tag, uploads a draft, then verifies every remote digest before making it public. Retry the same command to resume a partial draft with the same notes and files. Existing tags and uploaded files are never overwritten. A third argument can specify the notes file.
+
+Installed copies learn about a release only from [`update/manifest.json`](docs/release-verification.md#where-the-newest-version-comes-from) on GRAI's site. When the release is public and verified, `publish` puts its `manifest.json` there with one commit on `gh-pages` and waits until the site serves it. If this step fails, the release stays valid. Run the same command again to complete it.
 
 ### Check the connector release
 

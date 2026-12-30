@@ -320,7 +320,7 @@ func TestDefaultFeedHostRule(t *testing.T) {
 		return fake, err
 	}
 
-	for _, feed := range []string{DefaultManifestURL, TagFeedURL("v9.9.9"), "https://api.github.com/repos/gaterook/grai/releases/tags/v9.9.9"} {
+	for _, feed := range []string{githubLatestURL, TagFeedURL("v9.9.9"), "https://api.github.com/repos/gaterook/grai/releases/tags/v9.9.9"} {
 		// GitHub's own hosts and redirects are accepted.
 		if _, err := apply(t, feed, github+name, github+"checksums.txt"); err != nil {
 			t.Fatalf("%s: %v", feed, err)

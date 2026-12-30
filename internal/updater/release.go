@@ -184,7 +184,7 @@ func (u *Updater) ApplyRelease(ctx context.Context, req ReleaseRequest) (ApplyRe
 	if strings.TrimSpace(req.Target) == "" {
 		return ApplyResult{}, errors.New("updater: the binary to replace is required")
 	}
-	manifest, err := u.FetchManifest(ctx)
+	manifest, err := u.requestedManifest(ctx, req.Version)
 	if err != nil {
 		return ApplyResult{}, err
 	}

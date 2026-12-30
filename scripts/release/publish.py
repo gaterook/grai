@@ -194,9 +194,29 @@ def publish(args):
         gh("release", "create", tag, "--repo", REPO, "--verify-tag", "--draft",
            "--target", commit, "--title", tag, "--notes-file", args.notes.absolute(), timeout=120)
         release = wait_for_visibility(lambda: lookup(tag), f"created {tag} but the draft is not visible")
-    require(release and release["draft"] is True, f"missing draft or already published: {tag}")
+    require(release and type(release["draft"]) is bool, f"missing draft: {tag}")
     release_id = release["id"]
     require(type(release_id) is int and release_id > 0, "invalid release ID")
+
+    def published():
+        check_tag(tag, commit)
+        if api("releases/latest")["id"] != release_id:
+            return None
+        item = api(f"releases/tags/{tag}")
+        if item["draft"] is True:
+            check_release(item, tag, commit, release_id, True, notes)
+            return None
+        check_release(item, tag, commit, release_id, False, notes)
+        if missing(release_id, files):
+            return None
+        return item
+
+    if release["draft"] is False:
+        # An earlier run published it and a later step can still be missing.
+        # Check everything again, and write nothing.
+        wait_for_visibility(published, f"{tag} is public but is not the complete latest release")
+        print(f"{tag} is already published and verified")
+        return
     check_release(release, tag, commit, release_id, True, notes)
 
     # A failed batch may already have uploaded some files. Reconcile by
@@ -223,20 +243,6 @@ def publish(args):
     check_tag(tag, commit)
     check_release(lookup(tag), tag, commit, release_id, True, notes)
     gh("release", "edit", tag, "--repo", REPO, "--draft=false", "--latest", timeout=120)
-
-    def published():
-        check_tag(tag, commit)
-        if api("releases/latest")["id"] != release_id:
-            return None
-        item = api(f"releases/tags/{tag}")
-        if item["draft"] is True:
-            check_release(item, tag, commit, release_id, True, notes)
-            return None
-        check_release(item, tag, commit, release_id, False, notes)
-        if missing(release_id, files):
-            return None
-        return item
-
     wait_for_visibility(published, f"published {tag} but could not verify the complete latest release")
     print(f"Published and verified https://github.com/{REPO}/releases/tag/{tag}")
 

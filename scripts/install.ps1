@@ -37,6 +37,11 @@ $GraiReleaseKeys = @(
 )
 # <<< release-keys
 
+# The file on GRAI's site that names the newest release, and the release this
+# installer came with. The site may not name an older one.
+$GraiSiteManifest = "https://grai.gaterook.com/update/manifest.json"
+$GraiLeastVersion = "0.7.5"
+
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {
@@ -98,11 +103,11 @@ function Assert-GraiUrl([string]$Name, [string]$Value) {
 # Every download goes through one HttpClient that follows at most 8
 # redirects itself, checks each with Assert-GraiUrl and refuses one from
 # https to http. Invoke-WebRequest in Windows PowerShell 5.1 cannot refuse it.
-function Invoke-GraiDownload([string]$Url, [string]$OutFile) {
+function Invoke-GraiDownload([string]$Url, [string]$OutFile, [int]$Seconds = 1800) {
     $handler = New-Object System.Net.Http.HttpClientHandler
     $handler.AllowAutoRedirect = $false
     $client = New-Object System.Net.Http.HttpClient($handler)
-    $client.Timeout = [TimeSpan]::FromMinutes(30)
+    $client.Timeout = [TimeSpan]::FromSeconds($Seconds)
     $null = $client.DefaultRequestHeaders.UserAgent.TryParseAdd("grai-installer")
     try {
         $uri = Assert-GraiUrl "Download URL" $Url
@@ -179,7 +184,37 @@ function Get-GraiSigner([string]$ChecksumsPath, [string]$SignaturePath, $Keys) {
     return $null
 }
 
-function Resolve-LatestVersion([string]$RepoSlug, [string]$TmpDir) {
+# Get-GraiSiteVersion returns the version that GRAI's site names as the newest,
+# or $null. It is only a hint: a published release X.Y.Z, not older than this
+# installer or the installed GRAI. Its files come from GitHub, and the
+# signature decides.
+function Get-GraiSiteVersion([string]$InstalledHome, [string]$TmpDir) {
+    try {
+        $file = Join-Path $TmpDir "site.json"
+        Invoke-GraiDownload $GraiSiteManifest $file 30
+        Assert-GraiFileSize $file 4194304
+        $found = [string](Get-Content -LiteralPath $file -Raw | ConvertFrom-Json).version
+        if ($found -cnotmatch '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}\z') { return $null }
+        if ([Version]$found -lt [Version]$GraiLeastVersion) { return $null }
+        $record = Join-Path $InstalledHome "run\installed.json"
+        if (Test-Path -LiteralPath $record) {
+            $installed = [string](Get-Content -LiteralPath $record -Raw | ConvertFrom-Json).version
+            if ($installed -cmatch '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}' -and [Version]$found -lt [Version]$Matches[0]) { return $null }
+        }
+        Invoke-GraiDownload "https://github.com/gaterook/grai/releases/download/v$found/checksums.txt" (Join-Path $TmpDir "site-checksums.txt") 30
+        return "v$found"
+    } catch {
+        return $null
+    }
+}
+
+# The site answers without a limit. GitHub's API allows 60 requests per hour
+# and address, so it is only the fallback.
+function Resolve-LatestVersion([string]$RepoSlug, [string]$TmpDir, [string]$InstalledHome, [bool]$AskSite) {
+    if ($AskSite) {
+        $named = Get-GraiSiteVersion $InstalledHome $TmpDir
+        if ($named) { return $named }
+    }
     $file = Join-Path $TmpDir "latest.json"
     Invoke-GraiDownload "https://api.github.com/repos/$RepoSlug/releases/latest" $file
     $release = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
@@ -424,7 +459,9 @@ New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
 $previousGraiHome = $env:GRAI_HOME
 try {
     if (-not $Version) {
-        $Version = Resolve-LatestVersion -RepoSlug $Repo -TmpDir $TmpDir
+        # A custom source keeps its own newest release.
+        $askSite = -not ($env:GRAI_REPO -or $PSBoundParameters.ContainsKey("Repo") -or $BaseUrl)
+        $Version = Resolve-LatestVersion -RepoSlug $Repo -TmpDir $TmpDir -InstalledHome $GraiHome -AskSite $askSite
     }
     $Ver = $Version.TrimStart("v", "V")
     if ($Ver -cnotmatch '^[0-9][0-9A-Za-z.+-]*\z') {

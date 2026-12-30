@@ -23,7 +23,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gaterook/grai/internal/updater"
 	"github.com/gaterook/grai/internal/updater/updatertest"
+	"github.com/gaterook/grai/internal/version"
 )
 
 const testRelease = "1.0.0"
@@ -514,6 +516,131 @@ func TestInstallerOfficialSource(t *testing.T) {
 	}
 }
 
+// Without a version the installer asks GRAI's site and falls back to GitHub.
+// The site is a hint: it chooses neither the source nor an older release.
+func TestInstallerFindsTheNewestVersion(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("install.sh")
+	}
+	signer := updatertest.Signer{ID: "test-1", Key: updatertest.NewKey(t)}
+	script := fixtureInstaller(t, signer)
+	const (
+		site = "https://grai.gaterook.com/update/manifest.json"
+		api  = "https://api.github.com/repos/gaterook/grai/releases/latest"
+		page = "https://github.com/gaterook/grai/releases/latest"
+	)
+	folder := "https://github.com/gaterook/grai/releases/download/v" + testRelease + "/"
+	manifest := func(v string) string {
+		return "{\n  \"version\": \"" + v + "\",\n  \"assets\": [{\"url\": \"https://evil.example/" + testArchiveName() + "\"}]\n}\n"
+	}
+	for _, tc := range []struct {
+		name      string
+		downloads string
+		site      string // the site's file, or "" for none
+		installed string // the version in run/installed.json
+		unsigned  bool
+		env       map[string]string
+		flags     []string
+		fallback  bool // GitHub was asked
+		skipped   bool // the site was not asked
+		fail      string
+	}{
+		{name: "site", site: manifest(testRelease)},
+		{name: "site, wget", downloads: "gnu-wget", site: manifest(testRelease)},
+		{name: "site, BusyBox wget", downloads: "busybox-wget", site: manifest(testRelease)},
+		{name: "one line", site: `{"version":"` + testRelease + `","assets":[]}`},
+		{name: "same as installed", site: manifest(testRelease), installed: testRelease},
+		{name: "no site", fallback: true},
+		{name: "HTML", site: "<!doctype html><title>404</title>", fallback: true},
+		{name: "pre-release", site: manifest(testRelease + "-beta.1"), fallback: true},
+		{name: "path", site: manifest("1.0.0/../../../evil"), fallback: true},
+		{name: "shell", site: manifest("1.0.0$(touch pwned)"), fallback: true},
+		{name: "older than this installer", site: manifest("0.7.4"), fallback: true},
+		{name: "older than the installed GRAI", site: manifest("0.9.9"), installed: "0.10.0", fallback: true},
+		{name: "installed one is broken", site: manifest(testRelease), installed: `"`},
+		{name: "unsigned", site: manifest(testRelease), unsigned: true, fail: "checksums.txt.sig is missing"},
+		{name: "GRAI_REPO", site: manifest("9.9.9"), env: map[string]string{"GRAI_REPO": "gaterook/grai"}, fallback: true, skipped: true},
+		{name: "--repo", site: manifest("9.9.9"), flags: []string{"--repo", "gaterook/grai"}, fallback: true, skipped: true},
+		{name: "GRAI_BASE_URL", site: manifest("9.9.9"), env: map[string]string{"GRAI_BASE_URL": "https://mirror.example.com/rel"}, fallback: true, skipped: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sign := func(sums []byte) []byte { return updatertest.Sign(t, sums, signer) }
+			if tc.unsigned {
+				sign = nil
+			}
+			files := releaseFiles(t, sign)
+			files["latest"] = []byte(`{"tag_name": "v` + testRelease + `"}`)
+			if tc.site != "" {
+				files["manifest.json"] = []byte(tc.site)
+			}
+			in := newInstaller(t)
+			in.script = script
+			if tc.installed != "" {
+				if err := os.MkdirAll(filepath.Join(in.home, "run"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(in.home, "run", "installed.json"), []byte("{\n  \"version\": \""+tc.installed+"\"\n}\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tools := fakeTools(t, "curl", "wget")
+			if tc.downloads == "" {
+				tc.downloads = "curl"
+			}
+			fakeDownloader(t, tools, tc.downloads)
+			log := filepath.Join(in.root, "downloads.log")
+			env := map[string]string{"PATH": tools, "FAKE_LOG": log, "FAKE_RELEASE": writeRelease(t, files), "GRAI_VERSION": ""}
+			for k, v := range tc.env {
+				env[k] = v
+			}
+			out, err := in.run(t, env, tc.flags...)
+			urls := readLog(t, log+".urls")
+			if tc.fail != "" {
+				if err == nil || !strings.Contains(out, tc.fail) || in.installed() {
+					t.Fatalf("got %v, want %q\n%s", err, tc.fail, out)
+				}
+				return
+			}
+			if err != nil || !in.installed() || !strings.Contains(out, "Installing GRAI v"+testRelease) {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if asked := strings.Contains(urls, api) || strings.Contains(urls, page); asked != tc.fallback {
+				t.Errorf("asked GitHub for the version: %t\n%s", asked, urls)
+			}
+			if asked := strings.Contains(urls, site); asked == tc.skipped {
+				t.Errorf("asked the site: %t\n%s", asked, urls)
+			}
+			for _, url := range strings.Fields(urls) {
+				if tc.env["GRAI_BASE_URL"] == "" && url != site && url != api && url != page && !strings.HasPrefix(url, "https://github.com/gaterook/grai/releases/download/v") {
+					t.Errorf("downloaded %s", url)
+				}
+			}
+			if tc.env["GRAI_BASE_URL"] == "" && !strings.Contains(urls, folder+testArchiveName()) {
+				t.Errorf("no archive from %s\n%s", folder, urls)
+			}
+			if strings.Contains(tc.name, "older") && strings.Contains(urls, "/v0.") {
+				t.Errorf("looked at the older release\n%s", urls)
+			}
+		})
+	}
+}
+
+// The installers refuse a site that names an older release than their own.
+func TestInstallersKnowThisRelease(t *testing.T) {
+	for path, want := range map[string]string{
+		installScript:    `GRAI_LEAST_VERSION="` + version.Version + `"`,
+		powershellScript: `$GraiLeastVersion = "` + version.Version + `"`,
+	} {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(b), want) || !strings.Contains(string(b), `"`+updater.DefaultManifestURL+`"`) {
+			t.Errorf("%s lacks %s or the address of the site's file", path, want)
+		}
+	}
+}
+
 // An unmodified installer must never trust signatures made with a test key,
 // including when a local mirror sends exactly the archive it signed.
 func TestInstallerRequiresPinnedKey(t *testing.T) {
@@ -750,6 +877,9 @@ func TestWindowsInstallerDownloadRules(t *testing.T) {
 		"checksums.txt is not signed by a GRAI release key (checksums.txt.sig is missing). Nothing was changed.",
 		"the signature of checksums.txt does not verify with any GRAI release key. Nothing was changed.",
 		"& $Exe clients refresh --from-installer 2>&1",
+		`$found -cnotmatch '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}\z'`,
+		"[Version]$found -lt [Version]$GraiLeastVersion",
+		`$askSite = -not ($env:GRAI_REPO -or $PSBoundParameters.ContainsKey("Repo") -or $BaseUrl)`,
 	} {
 		if !strings.Contains(ps, want) {
 			t.Errorf("install.ps1 lacks %q", want)

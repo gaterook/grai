@@ -13,6 +13,10 @@ GRAI_VERSION="${GRAI_VERSION:-}"
 GRAI_BIN_DIR="${GRAI_BIN_DIR:-$HOME/.local/bin}"
 GRAI_HOME="${GRAI_HOME:-$HOME/.grai}"
 GRAI_SKIP_RUNTIME="${GRAI_SKIP_RUNTIME:-0}"
+# The file on GRAI's site that names the newest release, and the release this
+# installer came with. The site may not name an older one.
+GRAI_SITE_MANIFEST="https://grai.gaterook.com/update/manifest.json"
+GRAI_LEAST_VERSION="0.7.5"
 
 # >>> release-keys
 # The keys GRAI trusts to sign checksums.txt: the same list as
@@ -209,18 +213,18 @@ select_downloader() {
   fi
 }
 
-# fetch URL DEST downloads URL. Only https is used, or http for a loopback
-# URL, and a redirect may not leave https.
+# fetch URL DEST [SECONDS] downloads URL, within SECONDS when given. Only https
+# is used, or http for a loopback URL, and a redirect may not leave https.
 fetch() {
   case "$DOWNLOADER" in
     curl)
       proto='=https'
       if is_loopback_http "$1"; then proto='=http,https'; fi
-      curl --proto "$proto" --proto-redir '=https' --tlsv1.2 --max-redirs 8 -fsSL --retry 3 --retry-delay 1 -o "$2" "$1"
+      curl --proto "$proto" --proto-redir '=https' --tlsv1.2 --max-redirs 8 -fsSL --retry 3 --retry-delay 1 ${3:+--max-time "$3"} -o "$2" "$1"
       ;;
     wget)
       # --https-only covers recursive downloads only: check the redirects.
-      if ! wget --https-only --secure-protocol=TLSv1_2 --max-redirect=8 -S -q -O "$2" "$1" 2>"$2.headers"; then
+      if ! wget --https-only --secure-protocol=TLSv1_2 --max-redirect=8 -S -q ${3:+--tries=1 --timeout="$3"} -O "$2" "$1" 2>"$2.headers"; then
         rm -f "$2.headers"
         return 1
       fi
@@ -232,7 +236,7 @@ fetch() {
       rm -f "$2.headers"
       ;;
     busybox)
-      wget -q -O "$2" "$1"
+      wget -q ${3:+-T "$3"} -O "$2" "$1"
       ;;
   esac
 }
@@ -241,7 +245,41 @@ download_file() {
   fetch "$1" "$2" || fail "Could not download ${1%%\?*}."
 }
 
+# older_version A B succeeds when version A (X.Y.Z) is older than B.
+older_version() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    split(a, x, "."); split(b, y, ".")
+    for (i = 1; i <= 3; i++) {
+      if (x[i] + 0 < y[i] + 0) exit 0
+      if (x[i] + 0 > y[i] + 0) exit 1
+    }
+    exit 1
+  }'
+}
+
+# site_version prints the version that GRAI's site names as the newest. It is
+# only a hint: a published release X.Y.Z, not older than this installer or the
+# installed GRAI. Its files come from GitHub, and the signature decides.
+site_version() {
+  if [ "$GRAI_REPO_SET" = 1 ] || [ -n "${GRAI_BASE_URL:-}" ]; then return 1; fi
+  fetch "$GRAI_SITE_MANIFEST" "$TMPDIR_WORK/site.json" 30 2>/dev/null || return 1
+  [ "$(($(wc -c < "$TMPDIR_WORK/site.json")))" -le 4194304 ] || return 1
+  json_version='s/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+  found="$(sed -n "$json_version" "$TMPDIR_WORK/site.json" | head -n 1)"
+  printf '%s\n' "$found" | grep -Eq '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$' || return 1
+  if older_version "$found" "$GRAI_LEAST_VERSION"; then return 1; fi
+  if [ -f "$GRAI_HOME/run/installed.json" ]; then
+    installed="$(sed -n "$json_version" "$GRAI_HOME/run/installed.json" 2>/dev/null | head -n 1)"
+    if older_version "$found" "${installed%%[-+]*}"; then return 1; fi
+  fi
+  fetch "https://github.com/gaterook/grai/releases/download/v${found}/checksums.txt" "$TMPDIR_WORK/site-checksums.txt" 30 2>/dev/null || return 1
+  printf 'v%s' "$found"
+}
+
+# The site answers without a limit. GitHub's API allows 60 requests per hour
+# and address, so it is only the fallback.
 resolve_latest_version() {
+  if site_version; then return; fi
   tag=""
   if [ "$DOWNLOADER" = curl ]; then
     final_url="$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 --max-redirs 8 -fsSL -o /dev/null -w '%{url_effective}' \

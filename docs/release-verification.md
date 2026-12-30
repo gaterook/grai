@@ -22,6 +22,18 @@ After Apple accepts both submissions, `bash scripts/release.sh publish` runs `sc
 
 For an independent check on a fresh Mac, open [Verify published macOS notarization](https://github.com/gaterook/grai/actions/workflows/notarization.yml), select **Run workflow** on `main` and enter the published tag, for example `v0.7.5`. Select the Intel option if Apple silicon runners are busy. This manual workflow downloads the published assets and runs the same verification on both architectures without executing the binaries. Publishing a release does not start it.
 
+## Where the newest version comes from
+
+GRAI and its installers read the newest version from `https://grai.gaterook.com/update/manifest.json`. It is a copy of the `manifest.json` of the newest release, a static file on GitHub Pages. GitHub's API would answer the same question, but only 60 times per hour and address.
+
+The site is a hint and is not trusted. GRAI takes only the version from it, in the form `X.Y.Z`. It builds the addresses of the release files itself, always in `github.com/gaterook/grai`, and installs nothing without a valid signature on `checksums.txt`. A stale or broken site, an error page or someone else in control of it can at worst hide an update, or name another published release that is newer than the running one. An installer also refuses a version older than the installer itself or than the installed GRAI.
+
+If the site does not answer, its file is not valid, or it names a release that does not exist, GRAI asks GitHub's API. It does so at most every six hours and waits twice as long after each failure, up to a week. It respects `Retry-After` and GitHub's rate limit. `grai update --check` may ask GitHub sooner, also when the site names an older version than the running one.
+
+Requests contain GRAI's version in `User-Agent` and, for the site, the `ETag` of its last answer. GRAI does not ask the site if `GRAI_REPO`, `GRAI_BASE_URL`, `GRAI_UPDATE_URL` or `--url` chooses another source.
+
+After a release is public and verified, `scripts/release.sh publish` puts its `manifest.json` on the site. It adds one commit to `gh-pages` that changes only this file, never replaces a newer version and never forces a push. Then it waits up to 20 minutes until the site serves the file.
+
 ## Choosing a source
 
 - For a mirror, use an HTTPS release directory in `GRAI_BASE_URL` and an HTTPS Java mirror in `GRAI_JAVA_BASE_URL`. For a GitHub repository, use `GRAI_REPO=OWNER/NAME`. For a custom update feed, pass an HTTPS manifest or GitHub Releases API URL to `grai update --url`.

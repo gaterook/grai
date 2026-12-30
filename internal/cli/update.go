@@ -45,6 +45,7 @@ func (a *App) update(ctx context.Context, args []string, extraKeys []updater.Rel
 		CurrentVersion: version.Version,
 		GraiHome:       a.HomeDir,
 		ManifestURL:    feedURL,
+		Person:         true,
 	})
 
 	if !*apply || *checkOnly {

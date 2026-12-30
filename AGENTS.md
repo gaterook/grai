@@ -55,6 +55,15 @@ Keep everything that a build, a test or an agent writes in the ignored folders o
 - Create worktrees inside the repository, in `.claude/worktrees/` or `ai/`. When the commits of a worktree you created are merged and nothing runs in it, remove it with `git worktree remove`. Its branch stays.
 - A release in `dist/releases/` takes about 2.6 GB. Ask the person before you delete one.
 
+## Releases
+
+Installed copies learn about a new version only from `https://grai.gaterook.com/update/manifest.json`. A release is not finished before the site serves the manifest of the new version there.
+
+- `scripts/release.sh publish` puts it there after the release is public and verified. Check it afterwards over HTTPS: the file has to name the new version.
+- If that step failed, run `publish` again. Never edit the file by hand. Never point it to a version whose release is not public and verified, and never to an older one.
+- Only this script and the publishing of the site push to `gh-pages`, and never with force.
+- Publishing needs the person's word, as described under Git.
+
 ## Git
 
 Keep the person's changes. Do not rewrite history or clean unrelated files. A request to merge covers the named local branch. Push, tag or publish only when the person asks for it.
