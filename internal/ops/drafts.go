@@ -66,6 +66,7 @@ func (e *Engine) CreateDraft(ctx context.Context, req CreateDraftRequest) (Draft
 		if err := refusePersonOnlyChanges(nil, cfgMap); err != nil {
 			return DraftSummary{}, err
 		}
+		e.fillTLSMode(connType, env, cfgMap)
 	}
 
 	if err := e.checkLocalPathSettings(connType, cfgMap); err != nil {
@@ -210,9 +211,14 @@ func (e *Engine) ImportDraftSecret(ctx context.Context, req ImportDraftSecretReq
 	imported := []string{}
 	secrets := map[string][]byte{}
 	if req.ParseDSN && res.DSN != nil {
+		_, known := cfgMap["connection"]
 		mergeConfigMaps(cfgMap, res.DSN.NonSecretConfig)
 		if d.Type == "" && res.DSN.Type != "" {
 			d.Type = res.DSN.Type
+		}
+		if !known {
+			// The string has the first address of this draft.
+			e.fillTLSMode(d.Type, d.Env, cfgMap)
 		}
 		if err := e.checkLocalPathSettings(d.Type, cfgMap); err != nil {
 			return ImportDraftSecretResult{}, err
