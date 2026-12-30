@@ -1,0 +1,54 @@
+{
+  "version": "0.7.6",
+  "assets": [
+    {
+      "os": "darwin",
+      "arch": "arm64",
+      "name": "grai-0.7.6-darwin-arm64.tar.gz",
+      "size": 10003209,
+      "sha256": "d6bc9ade606970176271194076b81a2c57d24eb5f6f20e5bd37c99fe27a631b7",
+      "url": "https://github.com/gaterook/grai/releases/download/v0.7.6/grai-0.7.6-darwin-arm64.tar.gz"
+    },
+    {
+      "os": "darwin",
+      "arch": "amd64",
+      "name": "grai-0.7.6-darwin-amd64.tar.gz",
+      "size": 11006538,
+      "sha256": "98fa70dcbc0987415763d10e9b02c9b6ffe80d5b02f05ed034e964de9b5963f0",
+      "url": "https://github.com/gaterook/grai/releases/download/v0.7.6/grai-0.7.6-darwin-amd64.tar.gz"
+    },
+    {
+      "os": "linux",
+      "arch": "arm64",
+      "name": "grai-0.7.6-linux-arm64.tar.gz",
+      "size": 10007852,
+      "sha256": "3f391cd9e7dce0b6aa1a742f12816c2cd8dba41b999b291e7c654322c574ee97",
+      "url": "https://github.com/gaterook/grai/releases/download/v0.7.6/grai-0.7.6-linux-arm64.tar.gz"
+    },
+    {
+      "os": "linux",
+      "arch": "amd64",
+      "name": "grai-0.7.6-linux-amd64.tar.gz",
+      "size": 10883356,
+      "sha256": "19667af35362e2a9cc19495cacfb9c22f187c4d5864320177c2ef97ca3cdb40b",
+      "url": "https://github.com/gaterook/grai/releases/download/v0.7.6/grai-0.7.6-linux-amd64.tar.gz"
+    },
+    {
+      "os": "windows",
+      "arch": "arm64",
+      "name": "grai-0.7.6-windows-arm64.zip",
+      "size": 10003115,
+      "sha256": "2fb141648d094dc0c29224c0cc1798376b64b027e8fb501df7f7f5dfc59dd88e",
+      "url": "https://github.com/gaterook/grai/releases/download/v0.7.6/grai-0.7.6-windows-arm64.zip"
+    },
+    {
+      "os": "windows",
+      "arch": "amd64",
+      "name": "grai-0.7.6-windows-amd64.zip",
+      "size": 10997781,
+      "sha256": "b2d21cee553c7ef33b90db75ca0f46d879205fed7a0acc67b6461e1bd335dc63",
+      "url": "https://github.com/gaterook/grai/releases/download/v0.7.6/grai-0.7.6-windows-amd64.zip"
+    }
+  ],
+  "releasedAt": "2026-12-30T19:21:47Z"
+}
