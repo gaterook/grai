@@ -105,7 +105,8 @@ func TestPublishJavaAfterVersionProbe(t *testing.T) {
 		t.Fatal("expected a locked JRE")
 	}
 	synctest.Test(t, func(t *testing.T) {
-		time.AfterFunc(500*time.Millisecond, func() { f.Close() })
+		// As long as a virus scanner on a busy computer. The time is not real here.
+		time.AfterFunc(20*time.Second, func() { f.Close() })
 		if err := publishJava(t.Context(), stage, dst); err != nil {
 			t.Fatal(err)
 		}
