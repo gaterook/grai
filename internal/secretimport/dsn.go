@@ -167,7 +167,7 @@ func ParseDSN(raw string) (*ParsedDSN, error) {
 		}
 		if dbPath != "" {
 			if idx, err := strconv.Atoi(dbPath); err == nil && idx >= 0 {
-				connCfg["db"] = idx
+				connCfg["database"] = idx
 			}
 		}
 
