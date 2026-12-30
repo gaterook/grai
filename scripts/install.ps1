@@ -12,7 +12,7 @@
     irm https://raw.githubusercontent.com/gaterook/grai/main/scripts/install.ps1 | iex
 
 .EXAMPLE
-    .\install.ps1 -Version v0.7.6
+    .\install.ps1 -Version v0.7.7
 #>
 [CmdletBinding()]
 param(
@@ -40,7 +40,7 @@ $GraiReleaseKeys = @(
 # The file on GRAI's site that names the newest release, and the release this
 # installer came with. The site may not name an older one.
 $GraiSiteManifest = "https://grai.gaterook.com/update/manifest.json"
-$GraiLeastVersion = "0.7.6"
+$GraiLeastVersion = "0.7.7"
 
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -219,7 +219,7 @@ function Resolve-LatestVersion([string]$RepoSlug, [string]$TmpDir, [string]$Inst
     Invoke-GraiDownload "https://api.github.com/repos/$RepoSlug/releases/latest" $file
     $release = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
     if (-not $release -or -not $release.tag_name) {
-        throw "Could not resolve latest release tag for $RepoSlug. Pass -Version v0.7.6 explicitly."
+        throw "Could not resolve latest release tag for $RepoSlug. Pass -Version v0.7.7 explicitly."
     }
     return [string]$release.tag_name
 }
@@ -465,7 +465,7 @@ try {
     }
     $Ver = $Version.TrimStart("v", "V")
     if ($Ver -cnotmatch '^[0-9][0-9A-Za-z.+-]*\z') {
-        throw "Invalid GRAI version '$Version' (expected e.g. v0.7.6)."
+        throw "Invalid GRAI version '$Version' (expected e.g. v0.7.7)."
     }
     $Tag = "v$Ver"
     if (-not $BaseUrl) {
