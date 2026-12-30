@@ -76,7 +76,7 @@ func TestExpiredDraftRefusedOnRead(t *testing.T) {
 	if ok, err := st.UpdateTestedConnectionDraft(ctx, d.ID, json.RawMessage(`{"connection":{"host":"db.example.com"}}`), d.ConfigJSON, "tested"); ok || err != nil {
 		t.Fatalf("an expired draft was marked tested: %v %v", ok, err)
 	}
-	if ok, err := st.UpdateImportedConnectionDraft(ctx, d.ID, json.RawMessage(`{"connection":{"host":"db.example.com"}}`), d.ConfigJSON, "postgres", json.RawMessage(`[]`)); ok || err != nil {
+	if _, _, ok, err := st.ImportDraftSecrets(ctx, DraftImport{DraftID: d.ID, Expected: json.RawMessage(`{"connection":{"host":"db.example.com"}}`), Config: d.ConfigJSON, Type: "postgres", Secrets: map[string][]byte{"/credentials/password": []byte("late")}}); ok || err != nil {
 		t.Fatalf("an import was recorded in an expired draft: %v %v", ok, err)
 	}
 	drafts, err := st.ListConnectionDrafts(ctx)

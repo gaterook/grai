@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -203,7 +204,7 @@ func TestParseDSNFormatsAndZeroDisclosure(t *testing.T) {
 		{
 			name:     "redis-tls",
 			dsn:      "rediss://default:red-pass-9@cache.local:6380/2",
-			wantType: "redis", wantHost: "cache.local", wantPort: 6380, wantUser: "default", wantPass: "red-pass-9",
+			wantType: "redis", wantHost: "cache.local", wantPort: 6380, wantDB: "2", wantUser: "default", wantPass: "red-pass-9",
 		},
 		{
 			name:     "mongodb-srv",
@@ -253,7 +254,7 @@ func TestParseDSNFormatsAndZeroDisclosure(t *testing.T) {
 			if tc.wantPort > 0 && conn["port"] != tc.wantPort {
 				t.Fatalf("port = %v, want %d", conn["port"], tc.wantPort)
 			}
-			if tc.wantDB != "" && conn["database"] != tc.wantDB {
+			if tc.wantDB != "" && fmt.Sprint(conn["database"]) != tc.wantDB {
 				t.Fatalf("database = %v, want %q", conn["database"], tc.wantDB)
 			}
 			if tc.wantUser != "" {

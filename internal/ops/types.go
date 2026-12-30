@@ -302,6 +302,7 @@ type ImportDraftSecretResult struct {
 	Source          string         `json:"source"`
 	NonSecretConfig map[string]any `json:"nonSecretConfig,omitempty"`
 	SecretFieldsSet []string       `json:"secretFieldsSet"`
+	Notice          string         `json:"notice,omitempty"`
 }
 
 // CommitDraftRequest commits a tested draft either directly (the person) or via 1-click

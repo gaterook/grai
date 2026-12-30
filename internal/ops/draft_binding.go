@@ -24,10 +24,11 @@ import (
 //     change nor test the draft. A change by the person declines the request instead,
 //     so the person sees a new one when the draft is committed again. While a request
 //     is being carried out, nobody can change the draft.
-//   - When the model changes a setting that can decide where the connection goes or as
-//     whom it signs in, the secrets the person imported into the draft are removed (see
-//     settingsOutsideScope). A test or an import writes only over the settings it
-//     started from, so it never pairs secrets with settings they were not meant for.
+//   - When the model, or a connection string that is imported, changes a setting that can
+//     decide where the connection goes or as whom it signs in, the secrets imported into
+//     the draft before are removed (see settingsOutsideScope). A test or an import writes
+//     only over the settings it started from, and an import saves its secrets and settings
+//     in one step, so neither pairs secrets with settings they were not meant for.
 //   - A draft never replaces an existing connection: the person changes a connection
 //     on its page in GRAI, where its stored secrets and tool modes are shown.
 
@@ -251,11 +252,7 @@ func scalarKind(k reflect.Kind) bool {
 // before the new settings are saved, so a failure never leaves the old secrets with
 // the new settings.
 func (e *Engine) dropSecretsOnRetarget(ctx context.Context, d *store.ConnectionDraft, before, after map[string]any) (string, error) {
-	var schema map[string]any
-	if resp, err := e.GetConnectorSchema(d.Type); err == nil {
-		schema = resp.Schema
-	}
-	moved := settingsOutsideScope(schema, before, after)
+	moved := e.retargetedSettings(d.Type, before, after)
 	if len(moved) == 0 {
 		return "", nil
 	}
@@ -267,26 +264,75 @@ func (e *Engine) dropSecretsOnRetarget(ctx context.Context, d *store.ConnectionD
 		return "", nil
 	}
 	d.SecretFieldsJSON = json.RawMessage(`[]`)
-	shown := moved
-	if len(shown) > 5 {
-		shown = append(append([]string{}, moved[:5]...), fmt.Sprintf("%d more", len(moved)-5))
-	}
-	return fmt.Sprintf("GRAI removed the %d secret(s) the person imported into this draft: %s can change where the connection goes, and the secrets were imported for the earlier settings. Ask the person to import them again.", n, strings.Join(shown, ", ")), nil
+	return fmt.Sprintf("GRAI removed the %d secret(s) the person imported into this draft: %s can change where the connection goes, and the secrets were imported for the earlier settings. Ask the person to import them again.", n, shortList(moved)), nil
 }
 
-// recordDraftSecrets records a secret import over the settings it started from. If the
-// draft's settings changed while the secret was imported, the secrets belong to settings
-// the draft no longer has: GRAI removes them and asks for the import again.
-func (e *Engine) recordDraftSecrets(ctx context.Context, d store.ConnectionDraft, startConfig, config, secretFields json.RawMessage) error {
-	ok, err := e.store.UpdateImportedConnectionDraft(ctx, d.ID, startConfig, config, d.Type, secretFields)
+// saveDraftSecrets saves imported secrets together with config, the settings they belong to,
+// over the settings of d that the import started from. If config goes elsewhere, the secrets
+// the draft had before are removed in the same step, and notice names them. If the draft's
+// settings changed meanwhile, the secrets belong to settings the draft no longer has: GRAI
+// saves nothing and asks for the import again. fields lists the secrets the draft has now.
+func (e *Engine) saveDraftSecrets(ctx context.Context, d store.ConnectionDraft, config json.RawMessage, secrets map[string][]byte, source string, metadata json.RawMessage) (fields []string, notice string, err error) {
+	// Both sides are read from JSON, where a port is the same number wherever it came from.
+	var before, after map[string]any
+	_ = json.Unmarshal(d.ConfigJSON, &before)
+	if err := json.Unmarshal(config, &after); err != nil {
+		return nil, "", err
+	}
+	fillDefaultPort(d.Type, before)
+	fillDefaultPort(d.Type, after)
+	moved := e.retargetedSettings(d.Type, before, after)
+	fields, removed, ok, err := e.store.ImportDraftSecrets(ctx, store.DraftImport{
+		DraftID:  d.ID,
+		Expected: d.ConfigJSON,
+		Config:   config,
+		Type:     d.Type,
+		Secrets:  secrets,
+		Source:   source,
+		Metadata: metadata,
+		Replace:  len(moved) > 0,
+	})
 	if writeFailure(err) != nil {
-		return err
+		return nil, "", err
 	}
-	if ok {
-		return nil
+	if !ok {
+		if _, err := e.store.GetConnectionDraft(ctx, d.ID); err != nil {
+			return nil, "", err
+		}
+		return nil, "", fmt.Errorf("%w: connection draft %s changed while the secret was imported, so GRAI did not save the secret; check the draft and import it again", ErrDraftAwaitingApproval, d.ID)
 	}
-	if _, err := e.store.DeleteDraftSecrets(ctx, d.ID); writeFailure(err) != nil {
-		return err
+	if len(removed) > 0 {
+		notice = fmt.Sprintf("GRAI removed %s from this draft: the connection string changed %s, which can change where the connection goes, and the removed secrets were imported for the earlier settings. If the connection still needs them, ask the person to import them again.", strings.Join(removed, ", "), shortList(moved))
 	}
-	return fmt.Errorf("%w: connection draft %s changed while the secret was imported, so GRAI kept none of its secrets; check the draft and import them again", ErrDraftAwaitingApproval, d.ID)
+	return fields, notice, nil
+}
+
+// defaultPorts are the ports the connectors use for a connection that names none.
+var defaultPorts = map[string]any{"postgres": 5432.0, "mysql": 3306.0, "redis": 6379.0, "mongodb": 27017.0, "sqlserver": 1433.0}
+
+// fillDefaultPort names the port of a connection to a host that names none, for a
+// comparison: every connection string that GRAI reads fills in the port.
+func fillDefaultPort(connType string, cfg map[string]any) {
+	conn, _ := cfg["connection"].(map[string]any)
+	if port, ok := defaultPorts[connType]; ok && conn["host"] != nil && conn["port"] == nil {
+		conn["port"] = port
+	}
+}
+
+// retargetedSettings lists the settings outside scope that differ between two
+// configurations of a connector.
+func (e *Engine) retargetedSettings(connType string, before, after map[string]any) []string {
+	var schema map[string]any
+	if resp, err := e.GetConnectorSchema(connType); err == nil {
+		schema = resp.Schema
+	}
+	return settingsOutsideScope(schema, before, after)
+}
+
+// shortList names at most five settings.
+func shortList(settings []string) string {
+	if len(settings) > 5 {
+		return strings.Join(settings[:5], ", ") + fmt.Sprintf(", %d more", len(settings)-5)
+	}
+	return strings.Join(settings, ", ")
 }

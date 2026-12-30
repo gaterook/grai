@@ -208,6 +208,16 @@ func TestCLIVersionScanClientsAndDaemonLifecycle(t *testing.T) {
 		t.Fatalf("secret set failed: code=%d out=%q err=%q", code, out, stderr)
 	}
 
+	// A connection string for another server removes that password and says so.
+	redisEnv := filepath.Join(t.TempDir(), ".env")
+	if err := os.WriteFile(redisEnv, []byte("REDIS_URL=redis://cache.example.com:6380/0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, stderr = run("", "secret", "import", "--draft", draft2.ID, "--from-file", redisEnv, "--dotenv", "REDIS_URL", "--parse-dsn")
+	if code != 0 || !strings.Contains(out, "GRAI removed /credentials/password from this draft") {
+		t.Fatalf("import for another server: code=%d out=%q err=%q", code, out, stderr)
+	}
+
 	// activity --verify-chain
 	code, out, stderr = run("", "activity", "--verify-chain")
 	if code != 0 || !strings.Contains(out, "Audit hash chain: VALID") {

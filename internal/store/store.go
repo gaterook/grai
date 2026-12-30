@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -2462,21 +2463,82 @@ func (s *Store) DeleteConnectionDraft(ctx context.Context, id string) error {
 // made while the test ran wins over what the test would write. A draft changed outside
 // GRAI is refused with a DraftChangedError.
 func (s *Store) UpdateTestedConnectionDraft(ctx context.Context, id string, expected, config json.RawMessage, status string) (bool, error) {
-	return s.updateDraftIf(ctx, id, expected, func(d *ConnectionDraft) {
+	return s.updateDraftIf(ctx, id, expected, func(_ *sql.Tx, _ *integStage, d *ConnectionDraft) error {
 		d.ConfigJSON, d.Status = config, status
+		return nil
 	})
 }
 
-// UpdateImportedConnectionDraft records a secret import (the settings a DSN filled in,
-// the type and the list of secret fields) only while the draft still has the expected
-// settings, those the import started from, and says whether it did.
-func (s *Store) UpdateImportedConnectionDraft(ctx context.Context, id string, expected, config json.RawMessage, connType string, secretFields json.RawMessage) (bool, error) {
-	return s.updateDraftIf(ctx, id, expected, func(d *ConnectionDraft) {
-		d.ConfigJSON, d.Type, d.SecretFieldsJSON = config, connType, secretFields
-	})
+// DraftImport is an import of secrets into a connection draft.
+type DraftImport struct {
+	DraftID string
+	// Expected are the settings the import started from, Config and Type those that its
+	// secrets belong to: a DSN fills in settings.
+	Expected, Config json.RawMessage
+	Type             string
+	// Secrets are the plaintext values by field. Source and Metadata say where they came from.
+	Secrets  map[string][]byte
+	Source   string
+	Metadata json.RawMessage
+	// Replace removes the secrets that the draft already has: they don't belong to Config.
+	Replace bool
 }
 
-func (s *Store) updateDraftIf(ctx context.Context, id string, expected json.RawMessage, change func(*ConnectionDraft)) (bool, error) {
+// ImportDraftSecrets saves secrets in one step with the settings they belong to, so that no
+// reader finds them with other settings. It does so only while the draft still has the
+// expected settings, and says whether it did. removed lists the fields that Replace emptied,
+// fields those that have a secret now.
+func (s *Store) ImportDraftSecrets(ctx context.Context, imp DraftImport) (fields, removed []string, ok bool, err error) {
+	ok, err = s.updateDraftIf(ctx, imp.DraftID, imp.Expected, func(tx *sql.Tx, st *integStage, d *ConnectionDraft) error {
+		before, err := draftSecretFieldsTx(ctx, tx, d.ID)
+		if err != nil {
+			return err
+		}
+		if imp.Replace {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM draft_secrets WHERE draft_id=?`, d.ID); err != nil {
+				return err
+			}
+			st.delDraftRows(d.ID, false)
+			d.Status = "draft"
+		}
+		for field, plaintext := range imp.Secrets {
+			if _, err := s.putDraftSecretTx(ctx, tx, st, d.ID, field, plaintext, imp.Source, imp.Metadata); err != nil {
+				return err
+			}
+		}
+		if fields, err = draftSecretFieldsTx(ctx, tx, d.ID); err != nil {
+			return err
+		}
+		for _, field := range before {
+			if !slices.Contains(fields, field) {
+				removed = append(removed, field)
+			}
+		}
+		d.ConfigJSON, d.Type = imp.Config, imp.Type
+		d.SecretFieldsJSON, err = json.Marshal(fields)
+		return err
+	})
+	return fields, removed, ok, err
+}
+
+func draftSecretFieldsTx(ctx context.Context, tx *sql.Tx, draftID string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT field FROM draft_secrets WHERE draft_id=? ORDER BY field ASC`, draftID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	fields := []string{}
+	for rows.Next() {
+		var field string
+		if err := rows.Scan(&field); err != nil {
+			return nil, err
+		}
+		fields = append(fields, field)
+	}
+	return fields, rows.Err()
+}
+
+func (s *Store) updateDraftIf(ctx context.Context, id string, expected json.RawMessage, change func(*sql.Tx, *integStage, *ConnectionDraft) error) (bool, error) {
 	nowMs := s.now().UnixMilli()
 	updated := false
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
@@ -2492,7 +2554,9 @@ func (s *Store) updateDraftIf(ctx context.Context, id string, expected json.RawM
 			return nil
 		}
 		next := cur
-		change(&next)
+		if err := change(tx, st, &next); err != nil {
+			return err
+		}
 		next.UpdatedAt = nowMs
 		if err := s.writeDraftTx(ctx, tx, st, cur, &next); err != nil {
 			return err
@@ -2549,6 +2613,22 @@ func (s *Store) ListConnectionDrafts(ctx context.Context) ([]ConnectionDraft, er
 // ── Draft Secrets (encrypted via Vault XChaCha20-Poly1305, CASCADE deleted with draft) ──────────
 
 func (s *Store) PutDraftSecret(ctx context.Context, draftID, field string, plaintext []byte, source string, metadata json.RawMessage) (SecretMeta, error) {
+	var meta SecretMeta
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		st := s.integ.cur
+		// A secret goes only into a live draft that GRAI wrote.
+		if _, err := s.liveDraftTx(ctx, tx, st, draftID, s.now().UnixMilli()); err != nil {
+			return err
+		}
+		var err error
+		meta, err = s.putDraftSecretTx(ctx, tx, st, draftID, field, plaintext, source, metadata)
+		return err
+	})
+	return meta, err
+}
+
+// putDraftSecretTx writes a secret of a draft that the caller read with liveDraftTx.
+func (s *Store) putDraftSecretTx(ctx context.Context, tx *sql.Tx, st *integStage, draftID, field string, plaintext []byte, source string, metadata json.RawMessage) (SecretMeta, error) {
 	if source == "" {
 		source = "local"
 	}
@@ -2556,66 +2636,75 @@ func (s *Store) PutDraftSecret(ctx context.Context, draftID, field string, plain
 		metadata = json.RawMessage(`{}`)
 	}
 	nowMs := s.now().UnixMilli()
-	var meta SecretMeta
-	err := s.WithTx(ctx, func(tx *sql.Tx) error {
-		st := s.integ.cur
-		// A secret goes only into a live draft that GRAI wrote.
-		if _, err := s.liveDraftTx(ctx, tx, st, draftID, nowMs); err != nil {
-			return err
-		}
-		var existingID string
-		var existingVer int
-		err := tx.QueryRowContext(ctx,
-			`SELECT id, version FROM draft_secrets WHERE draft_id=? AND field=?`, draftID, field).Scan(&existingID, &existingVer)
-		if errors.Is(err, sql.ErrNoRows) {
-			id := "draft:" + draftID + ":" + field
-			ver := 1
-			ct, err := s.vault.EncryptSecretFor(vault.DraftSecret(draftID), field, ver, plaintext)
-			if err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO draft_secrets(id, draft_id, field, version, ciphertext, source, metadata_json, updated_at)
-				 VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
-				id, draftID, field, ver, ct, source, string(metadata), nowMs); err != nil {
-				return err
-			}
-			st.put(draftSecretKey(draftID, field), secretTag(ver, ct), secretOwner(draftID))
-			meta = SecretMeta{ID: id, ConnectionID: draftID, Field: field, Version: ver, Source: source, MetadataJSON: metadata, UpdatedAt: nowMs}
-			return nil
-		}
+	var existingID string
+	var existingVer int
+	err := tx.QueryRowContext(ctx,
+		`SELECT id, version FROM draft_secrets WHERE draft_id=? AND field=?`, draftID, field).Scan(&existingID, &existingVer)
+	if errors.Is(err, sql.ErrNoRows) {
+		id := "draft:" + draftID + ":" + field
+		ver := 1
+		ct, err := s.vault.EncryptSecretFor(vault.DraftSecret(draftID), field, ver, plaintext)
 		if err != nil {
-			return err
-		}
-		newVer := existingVer + 1
-		ct, err := s.vault.EncryptSecretFor(vault.DraftSecret(draftID), field, newVer, plaintext)
-		if err != nil {
-			return err
+			return SecretMeta{}, err
 		}
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE draft_secrets SET version=?, ciphertext=?, source=?, metadata_json=?, updated_at=? WHERE id=?`,
-			newVer, ct, source, string(metadata), nowMs, existingID); err != nil {
-			return err
+			`INSERT INTO draft_secrets(id, draft_id, field, version, ciphertext, source, metadata_json, updated_at)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+			id, draftID, field, ver, ct, source, string(metadata), nowMs); err != nil {
+			return SecretMeta{}, err
 		}
-		st.put(draftSecretKey(draftID, field), secretTag(newVer, ct), secretOwner(draftID))
-		meta = SecretMeta{ID: existingID, ConnectionID: draftID, Field: field, Version: newVer, Source: source, MetadataJSON: metadata, UpdatedAt: nowMs}
-		return nil
-	})
-	return meta, err
+		st.put(draftSecretKey(draftID, field), secretTag(ver, ct), secretOwner(draftID))
+		return SecretMeta{ID: id, ConnectionID: draftID, Field: field, Version: ver, Source: source, MetadataJSON: metadata, UpdatedAt: nowMs}, nil
+	}
+	if err != nil {
+		return SecretMeta{}, err
+	}
+	newVer := existingVer + 1
+	ct, err := s.vault.EncryptSecretFor(vault.DraftSecret(draftID), field, newVer, plaintext)
+	if err != nil {
+		return SecretMeta{}, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE draft_secrets SET version=?, ciphertext=?, source=?, metadata_json=?, updated_at=? WHERE id=?`,
+		newVer, ct, source, string(metadata), nowMs, existingID); err != nil {
+		return SecretMeta{}, err
+	}
+	st.put(draftSecretKey(draftID, field), secretTag(newVer, ct), secretOwner(draftID))
+	return SecretMeta{ID: existingID, ConnectionID: draftID, Field: field, Version: newVer, Source: source, MetadataJSON: metadata, UpdatedAt: nowMs}, nil
 }
 
 // GetDraftSecret decrypts a secret of a draft that has not expired and is the
 // draft row GRAI wrote last. The secret of an expired or changed draft is never
 // decrypted; neither is a secret that isn't the one GRAI stored last.
 func (s *Store) GetDraftSecret(ctx context.Context, draftID, field string) ([]byte, SecretMeta, error) {
+	return s.draftSecret(ctx, draftID, field, func(ConnectionDraft) error { return nil })
+}
+
+// GetTestedDraftSecret is GetDraftSecret for a running test of the draft. It refuses with
+// ErrConflict once the draft no longer has the tested settings, config: its secrets may
+// belong to another server by then.
+func (s *Store) GetTestedDraftSecret(ctx context.Context, draftID, field string, config json.RawMessage) ([]byte, SecretMeta, error) {
+	return s.draftSecret(ctx, draftID, field, func(d ConnectionDraft) error {
+		if string(d.ConfigJSON) != string(config) {
+			return fmt.Errorf("%w: connection draft %s changed while it was tested; test it again", ErrConflict, draftID)
+		}
+		return nil
+	})
+}
+
+func (s *Store) draftSecret(ctx context.Context, draftID, field string, check func(ConnectionDraft) error) ([]byte, SecretMeta, error) {
 	var m SecretMeta
 	var ct []byte
 	err := s.view(ctx, func(q queryer, v regView) error {
-		if _, err := s.liveDraftTx(ctx, q, v, draftID, s.now().UnixMilli()); err != nil {
+		d, err := s.liveDraftTx(ctx, q, v, draftID, s.now().UnixMilli())
+		if err != nil {
+			return err
+		}
+		if err := check(d); err != nil {
 			return err
 		}
 		var metaStr string
-		err := q.QueryRowContext(ctx,
+		err = q.QueryRowContext(ctx,
 			`SELECT id, draft_id, field, version, ciphertext, source, metadata_json, updated_at
 			 FROM draft_secrets WHERE draft_id=? AND field=?`, draftID, field).
 			Scan(&m.ID, &m.ConnectionID, &m.Field, &m.Version, &ct, &m.Source, &metaStr, &m.UpdatedAt)
