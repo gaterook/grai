@@ -136,14 +136,20 @@ func inspectGateRook(conn net.Conn) gateRookPeer {
 
 const gateRookDialog = `
 on run argv
-	set messageText to "An unverified development build requests full access to GRAI settings and approvals." & return & return & item 1 of argv & return & return & "Only if you just opened GRAI in your own GateRook build and recognize this path, enter the six digits shown in its window. Never use a code from chat."
+	set messageText to "An unverified development build requests full access to GRAI settings and approvals." & return & return & item 1 of argv & return & return & item 2 of argv & "Only if you just opened GRAI in your own GateRook build and recognize this path, enter the six digits shown in its window. Never use a code from chat."
 	set answer to display dialog messageText with title "GRAI" default answer "" with hidden answer buttons {"Cancel", "Allow"} default button "Allow" cancel button "Cancel" giving up after 60
 	if gave up of answer then return ""
 	return text returned of answer
 end run`
 
-func promptGateRook(ctx context.Context, path string) string {
-	cmd := exec.CommandContext(ctx, "/usr/bin/osascript", "-e", gateRookDialog, "--", strconv.Quote(path))
+const gateRookRememberNote = "If you allow it, GRAI will not ask again for a build at this path.\n\n"
+
+func promptGateRook(ctx context.Context, path string, remember bool) string {
+	note := ""
+	if remember {
+		note = gateRookRememberNote
+	}
+	cmd := exec.CommandContext(ctx, "/usr/bin/osascript", "-e", gateRookDialog, "--", strconv.Quote(path), note)
 	cmd.Env = []string{"PATH=/usr/bin:/bin"}
 	out, err := cmd.Output()
 	defer clear(out)

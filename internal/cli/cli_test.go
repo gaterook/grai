@@ -87,9 +87,10 @@ func TestCLIVersionScanClientsAndDaemonLifecycle(t *testing.T) {
 		t.Fatalf("version failed: code=%d out=%q err=%q", code, out, stderr)
 	}
 	var info struct {
-		Console int `json:"gateRookConsole"`
+		Console int  `json:"gateRookConsole"`
+		Keys    bool `json:"gateRookKeys"`
 	}
-	if json.Unmarshal([]byte(out), &info) != nil || info.Console != web.GateRookConsoleVersion {
+	if json.Unmarshal([]byte(out), &info) != nil || info.Console != web.GateRookConsoleVersion || info.Keys != web.GateRookConsoleKeys {
 		t.Fatal("version and desktop console capability disagree")
 	}
 
@@ -145,6 +146,13 @@ func TestCLIVersionScanClientsAndDaemonLifecycle(t *testing.T) {
 	code, out, stderr = run("", "doctor", "--json")
 	if code != 0 || !strings.Contains(out, `"page_peer_check"`) || !strings.Contains(out, `"browser_opener"`) || strings.Contains(out, `"macos_permissions"`) != (disclaim.Warning() != "") {
 		t.Fatalf("doctor: %s %s", out, stderr)
+	}
+
+	if code, out, stderr = run("", "clients", "forget-gaterook"); code != 0 || !strings.Contains(out, "remembers no GateRook") {
+		t.Fatalf("forget-gaterook: code=%d out=%q err=%q", code, out, stderr)
+	}
+	if code, _, _ = run("", "clients", "forget-gaterook", "extra"); code != 1 {
+		t.Fatalf("forget-gaterook with an argument: code=%d", code)
 	}
 
 	// connections draft -> secret import --parse-dsn --apply -> connections list -> activity --verify-chain

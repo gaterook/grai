@@ -40,8 +40,9 @@ func (a *App) cmdVersion(args []string) error {
 	if *asJSON {
 		return a.writeJSON(struct {
 			version.Info
-			GateRookConsole int `json:"gateRookConsole,omitempty"`
-		}{info, web.GateRookConsoleVersion})
+			GateRookConsole int  `json:"gateRookConsole,omitempty"`
+			GateRookKeys    bool `json:"gateRookKeys,omitempty"`
+		}{info, web.GateRookConsoleVersion, web.GateRookConsoleKeys})
 	}
 	fmt.Fprintf(a.Stdout, "grai v%s (protocol v%d, commit %s)\n", info.Version, info.ProtocolVersion, info.Commit)
 	return nil
@@ -977,7 +978,7 @@ func (a *App) cmdActivity(ctx context.Context, args []string) error {
 
 func (a *App) cmdClients(ctx context.Context, args []string) error {
 	if len(args) == 0 || isHelpArg(args[0]) {
-		fmt.Fprintln(a.Stdout, "Usage: grai clients <list|refresh|connect <codex|claude-desktop|claude-code|cursor>|revoke <id>> [flags]")
+		fmt.Fprintln(a.Stdout, "Usage: grai clients <list|refresh|connect <codex|claude-desktop|claude-code|cursor>|revoke <id>|forget-gaterook> [flags]")
 		return nil
 	}
 	sub := strings.ToLower(args[0])
@@ -1020,6 +1021,27 @@ func (a *App) cmdClients(ctx context.Context, args []string) error {
 			return err
 		}
 		fmt.Fprintf(a.Stdout, "Client grant %s revoked.\n", fs.Arg(0))
+		return nil
+
+	case "forget-gaterook":
+		fs := a.newFlagSet("clients forget-gaterook")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 {
+			return errors.New("usage: grai clients forget-gaterook")
+		}
+		var out struct {
+			Forgotten bool `json:"forgotten"`
+		}
+		if err := a.callDaemon(ctx, "clients/forget-gaterook", nil, &out); err != nil {
+			return err
+		}
+		if !out.Forgotten {
+			fmt.Fprintln(a.Stdout, "GRAI remembers no GateRook development build.")
+			return nil
+		}
+		fmt.Fprintln(a.Stdout, "GateRook development builds forgotten. GRAI asks for the code at the next sign-in.")
 		return nil
 
 	case "refresh":

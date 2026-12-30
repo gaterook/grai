@@ -36,6 +36,7 @@ import (
 type Meta struct {
 	PageApproval    bool      `json:"pageApproval,omitempty"`
 	GateRookConsole int       `json:"gateRookConsole,omitempty"`
+	GateRookKeys    bool      `json:"gateRookKeys,omitempty"`
 	Instance        string    `json:"instance,omitempty"`
 	PID             int       `json:"pid"`
 	Version         string    `json:"version"`
@@ -215,6 +216,7 @@ func Run(ctx context.Context, cfg RunConfig) error {
 		meta: Meta{
 			PageApproval:    true,
 			GateRookConsole: web.GateRookConsoleVersion,
+			GateRookKeys:    web.GateRookConsoleKeys,
 			Instance:        instance,
 			PID:             os.Getpid(),
 			Version:         version.Version,
@@ -769,6 +771,13 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 		}
 		_ = json.Unmarshal(params, &p)
 		return map[string]any{"revoked": true}, d.engine.RevokeClientGrant(ctx, p.ID, "cli-user", p.Reason)
+
+	case "clients/forget-gaterook":
+		forgotten, err := d.engine.Store().ForgetGateRookBuilds(ctx)
+		if errors.Is(err, store.ErrRecordNotSaved) {
+			err = nil
+		}
+		return map[string]any{"forgotten": forgotten}, err
 
 	case "open":
 		var p struct {

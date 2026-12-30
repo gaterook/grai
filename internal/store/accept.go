@@ -462,6 +462,11 @@ func (s *Store) AcceptIntegrity(ctx context.Context, req AcceptRequest) (AcceptR
 			}
 		}
 		st.replaceRegistry(reg)
+		if !rev.Localized {
+			// The remembered GateRook builds may be ones the person removed:
+			// GRAI asks for the code again.
+			st.head.GateRook = ""
+		}
 
 		st.head.Hold = nil
 		st.head.Alarms = []IntegrityAlarm{}

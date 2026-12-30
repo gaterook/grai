@@ -125,6 +125,9 @@ type integrityHead struct {
 	// Audit is the last row of each chain as GRAI wrote it.
 	Audit audit.Heads `json:"audit"`
 	Rows  rowsDigest  `json:"rows"`
+	// GateRook is the SHA-256 of the list of remembered GateRook builds
+	// (gaterook.go), empty when there is none.
+	GateRook string `json:"gateRook,omitempty"`
 	// Confirmed is the last outside record write known to have succeeded.
 	Confirmed     *recordPointer   `json:"confirmed"`
 	Hold          *IntegrityHold   `json:"hold"`

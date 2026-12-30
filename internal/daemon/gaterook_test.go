@@ -3,6 +3,7 @@ package daemon
 import (
 	"encoding/json"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,7 +15,7 @@ func TestGateRookConsoleRejectsOrdinaryCallers(t *testing.T) {
 	home := testHome(t)
 	d := launchTestDaemon(t, home, RunConfig{}).daemon(t)
 	meta, err := ReadMeta(home)
-	if err != nil || meta.GateRookConsole != web.GateRookConsoleVersion {
+	if err != nil || meta.GateRookConsole != web.GateRookConsoleVersion || meta.GateRookKeys != (web.GateRookConsoleVersion == 1) {
 		t.Fatal("missing console capability")
 	}
 	req := map[string]string{"channel": web.GateRookConsoleChannel, "instance": d.meta.Instance, "pairing": "123456"}
@@ -33,5 +34,32 @@ func TestGateRookConsoleRejectsOrdinaryCallers(t *testing.T) {
 	data, err := io.ReadAll(io.LimitReader(conn, 512))
 	if err != nil || string(data) != "{\"error\":\"DENIED\"}\n" || d.webSrv.Port() != 0 {
 		t.Fatal("same-user caller received more than a rejection")
+	}
+}
+
+func TestForgetGateRookBuildsOverCLI(t *testing.T) {
+	home := testHome(t)
+	d := launchTestDaemon(t, home, RunConfig{}).daemon(t)
+	st := d.engine.Store()
+	const path = "/example/desktop/dist/workspace/gaterook-core"
+	if err := st.RememberGateRookBuild(t.Context(), path, "hash"); err != nil {
+		t.Fatal(err)
+	}
+	// AI apps get the same view of the activity as this command.
+	var activity json.RawMessage
+	if err := CallCLIIfRunning(t.Context(), home, "activity/list", map[string]any{"limit": 50}, &activity); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(activity), "remember-gaterook-build") || strings.Contains(string(activity), path) {
+		t.Fatalf("activity: %s", activity)
+	}
+	for _, want := range []bool{true, false} {
+		var out struct{ Forgotten bool }
+		if err := CallCLIIfRunning(t.Context(), home, "clients/forget-gaterook", nil, &out); err != nil || out.Forgotten != want {
+			t.Fatalf("forgotten %t, %v", out.Forgotten, err)
+		}
+		if key, err := st.GateRookBuildKey(t.Context(), path); err != nil || key != "" {
+			t.Fatalf("the build is still remembered: %v", err)
+		}
 	}
 }
