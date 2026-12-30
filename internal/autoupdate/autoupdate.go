@@ -67,7 +67,7 @@ func Check(home string, self updater.Build, next string) error {
 		strings.TrimSuffix(source, "/") != "https://github.com/gaterook/grai/releases/download/v"+self.Version {
 		return off("GRAI was installed from another source.")
 	}
-	if inBundle(self.Path) {
+	if InBundle(self.Path) {
 		return off("This GRAI is a part of Claude Desktop's extension. Update it there.")
 	}
 	rec, err := updater.ReadInstallRecord(home)
@@ -97,9 +97,9 @@ func Check(home string, self updater.Build, next string) error {
 	return nil
 }
 
-// inBundle recognizes the executable of a .mcpb, server/grai next to the
+// InBundle recognizes the executable of a .mcpb, server/grai next to the
 // extension's manifest.json, wherever Claude Desktop unpacked it.
-func inBundle(exe string) bool {
+func InBundle(exe string) bool {
 	dir := filepath.Dir(exe)
 	if !strings.EqualFold(filepath.Base(dir), "server") {
 		return false
@@ -112,10 +112,11 @@ func inBundle(exe string) bool {
 // without a GRAI of its own to start. A copy that is older than the installed
 // release refuses to start a daemon (updater.CheckFloor). After the next login
 // GRAI would then not work in Claude Desktop until another app or the person
-// starts the installed one. A copy that is behind already is no reason to wait.
+// starts the installed one. A copy that is behind already is no reason to wait,
+// and neither is one that starts the installed GRAI itself.
 func stranded(current, next string) bool {
 	for _, c := range clients.ClientCopies() {
-		if c.Client == "claude-desktop" && updater.CompareSemver(c.Version, current) >= 0 &&
+		if c.Client == "claude-desktop" && !c.StartsInstalled() && updater.CompareSemver(c.Version, current) >= 0 &&
 			(next == "" || updater.CompareSemver(c.Version, next) < 0) {
 			return true
 		}

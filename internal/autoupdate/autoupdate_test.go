@@ -48,7 +48,7 @@ func write(t *testing.T, path, text string, mode os.FileMode) {
 
 func (in installed) record(t *testing.T, source string) {
 	t.Helper()
-	if _, err := updater.RecordInstallation(in.home, updater.RecordRequest{Path: in.exe, Version: "1.0.0", Source: source, Lower: true}); err != nil {
+	if _, err := updater.RecordInstallation(in.home, updater.RecordRequest{Path: in.exe, Version: in.self.Version, Source: source, Lower: true}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -145,7 +145,11 @@ func TestNeverUpdates(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = os.Chmod(filepath.Dir(in.exe), 0o755) })
 		}, "you cannot write to"},
-		{"Claude Desktop would need the old one", func(t *testing.T, _ *installed) { extension(t, "1.0.0") }, "only you can update"},
+		{"Claude Desktop would need the old one", func(t *testing.T, in *installed) {
+			in.self.Version = "0.7.6"
+			in.record(t, updater.SourceInstall)
+			extension(t, "0.7.6")
+		}, "only you can update"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in := install(t)
@@ -172,6 +176,21 @@ func TestExtensionThatDoesNotMatter(t *testing.T) {
 		extension(t, v)
 		if err := Check(in.home, in.self, "1.1.0"); err != nil {
 			t.Errorf("%s: %v", v, err)
+		}
+	}
+}
+
+// From 0.7.7 on the extension starts the installed GRAI, where it can check it.
+func TestExtensionThatStartsTheInstalledGRAI(t *testing.T) {
+	for _, v := range []string{"0.7.7", "1.0.0"} {
+		in := install(t)
+		in.self.Version = v
+		in.record(t, updater.SourceInstall)
+		extension(t, v)
+		for _, next := range []string{"", "1.1.0"} {
+			if err := Check(in.home, in.self, next); (err == nil) != (runtime.GOOS == "darwin") {
+				t.Errorf("%s to %q: %v", v, next, err)
+			}
 		}
 	}
 }

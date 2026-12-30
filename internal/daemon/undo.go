@@ -94,6 +94,10 @@ var errStopsEarly = errors.New("GRAI stopped several times within minutes of its
 // its daemon does not work, it goes back to the previous release and starts
 // that one. The caller holds the start lock.
 func spawnOrUndo(ctx context.Context, home, exe, installed string) (Meta, error) {
+	caller := exe
+	if installed == "" {
+		exe = daemonExecutable(ctx, home, caller)
+	}
 	undo := autoupdate.LoadUndo(home)
 	if undo == nil || installed != "" {
 		return spawnDaemon(ctx, home, exe, installed)
@@ -119,6 +123,9 @@ func spawnOrUndo(ctx context.Context, home, exe, installed string) (Meta, error)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
 	back := undoUpdate(ctx, home, exe, failure)
+	if back {
+		exe = daemonExecutable(ctx, home, caller) // Another file is in place now.
+	}
 	meta, err := spawnDaemon(ctx, home, exe, "")
 	if back && IsVerdict(err) {
 		// Neither release starts, which says nothing against the new one.

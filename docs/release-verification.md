@@ -50,6 +50,16 @@ If the new daemon does not, the process puts the previous executable back. The c
 
 Before it goes back, GRAI compares the layout of the database and the vault with the state before the update. An earlier GRAI never opens data that a newer one has converted. In that case the new version stays installed and `grai status` says what happened. If neither version starts, for example because the keystore is locked, or if something else stopped the new daemon, GRAI does not hold it against the new one and tries again later. The result is in `$GRAI_HOME/run/auto-update.json` and the output in `$GRAI_HOME/run/auto-update.log`.
 
+### Claude Desktop's extension
+
+The extension contains a whole GRAI that only the person can update. On macOS it starts the installed GRAI instead, so that this one can update itself, if all of this is true:
+
+- `$GRAI_HOME/run/installed.json` names a GRAI that is not older than the extension.
+- The file is in place with the recorded SHA-256.
+- `codesign` confirms GateRook's Developer ID Application certificate, the identifier `com.gaterook.grai` and that debuggers may not attach.
+
+Otherwise the extension starts its own copy, which refuses to run a daemon while a newer GRAI is installed. After GRAI went back from an update, the extension checks the previous executable in the same way before it starts it. Windows and Linux programs carry no signature of their own, so the extension always starts its own copy there.
+
 ## Choosing a source
 
 - For a mirror, use an HTTPS release directory in `GRAI_BASE_URL` and an HTTPS Java mirror in `GRAI_JAVA_BASE_URL`. For a GitHub repository, use `GRAI_REPO=OWNER/NAME`. For a custom update feed, pass an HTTPS manifest or GitHub Releases API URL to `grai update --url`.

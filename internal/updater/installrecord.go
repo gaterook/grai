@@ -24,7 +24,8 @@ import (
 // cannot bring an old daemon back after an update.
 //
 // The record stops accidental reversion only. Any program that can write
-// GRAI's home can rewrite it, so GRAI never runs a binary on its word.
+// GRAI's home can rewrite it, so GRAI never runs a binary on its word alone.
+// Claude Desktop's extension starts the recorded CLI only after CheckInstalled.
 
 // Sources of an installation record.
 const (

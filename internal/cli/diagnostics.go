@@ -53,6 +53,9 @@ func (i installationInfo) checks() []ops.DoctorCheck {
 		fix := "Run grai clients refresh."
 		if copy.Client == "claude-desktop" {
 			fix = "Update the GRAI extension in Claude Desktop."
+			if copy.StartsInstalled() {
+				fix = "It starts the installed GRAI, so you can leave it as it is."
+			}
 		}
 		checks = append(checks, ops.DoctorCheck{Name: "client_copy", OK: true, Detail: fmt.Sprintf("%s keeps GRAI v%s at %s. %s", copy.Client, copy.Version, copy.Path, fix)})
 	}
