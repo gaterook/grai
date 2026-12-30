@@ -30,8 +30,9 @@ const programRequirement = `identifier "com.gaterook.grai" and anchor apple gene
 // It returns errors.ErrUnsupported except on macOS. Elsewhere only the archive
 // of a release is signed, not the program in it.
 //
-// The check cannot hold the file until it runs. Another program of this user that
-// may write to its folder could still replace it in between.
+// The check cannot hold the file until it runs. Whoever writes the record also
+// chooses the path, so a program that can write GRAI's home and the folder it
+// names could replace the file in between.
 func CheckInstalled(ctx context.Context, rec InstallRecord) error {
 	if runtime.GOOS != "darwin" {
 		return errors.ErrUnsupported
