@@ -59,6 +59,7 @@ func TestNextUseGoesBackAfterAKilledUpdate(t *testing.T) {
 				t.Fatalf("%+v %v", m, err)
 			}
 			in.inPlace(version.Version, false)
+			in.noneHangs()
 			if st := in.state(); st.Outcome != autoupdate.Returned || !st.Bad(nextVersion) || st.Reason == "" {
 				t.Fatalf("%+v", st)
 			}

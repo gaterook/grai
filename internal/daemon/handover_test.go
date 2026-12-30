@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -88,6 +89,7 @@ func init() {
 				time.AfterFunc(300*time.Millisecond, func() { d.fail(platform.ErrEngineLockMoved) })
 			}
 		case "hang":
+			_ = os.WriteFile(filepath.Join(home, "hang.pid"), []byte(strconv.Itoa(os.Getpid())), 0o600)
 			time.Sleep(time.Hour)
 		case "migrate", "migrate-hang":
 			db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(home, "grai.db")))
@@ -241,6 +243,26 @@ func (in *installation) live() Meta {
 	return m
 }
 
+// noneHangs checks that a release that hung is not left behind as a process.
+func (in *installation) noneHangs() {
+	in.t.Helper()
+	raw, err := os.ReadFile(filepath.Join(in.Home, "hang.pid"))
+	if err != nil {
+		return // This release does not hang.
+	}
+	pid, err := strconv.Atoi(string(raw))
+	if err != nil {
+		in.t.Fatal(err)
+	}
+	for range 100 {
+		if platform.ProcessExited(pid) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	in.t.Fatalf("process %d still hangs", pid)
+}
+
 func (in *installation) engineFree() {
 	in.t.Helper()
 	if h, held, err := platform.EngineLockHolder(in.Home); err != nil || held {
@@ -279,6 +301,7 @@ func TestHandoverGoesBackOnce(t *testing.T) {
 				t.Fatalf("%+v, went back %d times", m, in.backs)
 			}
 			in.inPlace(version.Version, false)
+			in.noneHangs()
 		})
 	}
 }
