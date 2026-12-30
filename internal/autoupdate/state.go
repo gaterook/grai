@@ -105,12 +105,18 @@ func Load(home string) (State, error) {
 }
 
 // Save writes the state atomically, readable only by this user.
-func Save(home string, st State) error {
+func Save(home string, st State) error { return writeJSON(home, StatePath(home), st) }
+
+func writeJSON(home, path string, v any) error {
+	// Do not bring back a home that is being removed.
+	if _, err := os.Lstat(platform.UninstallMarker(home)); err == nil {
+		return errors.New("GRAI is being uninstalled")
+	}
 	dir := platform.RunDir(home)
 	if err := platform.EnsureOwnerDir(dir); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(st, "", "  ")
+	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -130,7 +136,7 @@ func Save(home string, st State) error {
 		err = platform.SetOwnerOnlyACL(tmp.Name(), false)
 	}
 	if err == nil {
-		err = os.Rename(tmp.Name(), StatePath(home))
+		err = os.Rename(tmp.Name(), path)
 	}
 	return err
 }
@@ -211,7 +217,14 @@ func (st State) Text(current string, running bool, now time.Time) string {
 		if st.To != current {
 			return ""
 		}
-	case Installing, Failed, Returned:
+	case Installing:
+		if !running {
+			return "The update to " + st.To + " did not finish."
+		}
+		if !newer {
+			return ""
+		}
+	case Failed, Returned:
 		if !newer {
 			return ""
 		}

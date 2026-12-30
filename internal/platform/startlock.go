@@ -37,7 +37,11 @@ func AcquireUpdateLock(ctx context.Context, home string) (io.Closer, error) {
 	return acquireFileLock(ctx, home, UpdateLockPath(home))
 }
 
-// TryUpdateLock takes the update lock and fails at once when it is held.
+// ErrLockBusy means that another process holds the lock.
+var ErrLockBusy = errLockBusy
+
+// TryUpdateLock takes the update lock and fails with ErrLockBusy when it is
+// held.
 func TryUpdateLock(home string) (io.Closer, error) {
 	return tryFileLock(home, UpdateLockPath(home))
 }
@@ -52,7 +56,7 @@ func tryFileLock(home, lockPath string) (io.Closer, error) {
 	}
 	ok, err := tryLockStart(f)
 	if err == nil && !ok {
-		err = errLockBusy
+		err = ErrLockBusy
 	}
 	if err != nil {
 		_ = f.Close()

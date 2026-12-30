@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
+	"github.com/gaterook/grai/internal/autoupdate"
 	"github.com/gaterook/grai/internal/clients"
 	"github.com/gaterook/grai/internal/daemon"
 	"github.com/gaterook/grai/internal/packages"
@@ -122,6 +124,13 @@ func (a *App) uninstall(ctx context.Context, root *os.Root, purge bool, info os.
 		if err := stopForUninstall(ctx, home); err != nil {
 			return err
 		}
+		// An automatic update sees the marker and ends.
+		update, err := platform.AcquireUpdateLock(ctx, home)
+		if err != nil {
+			return err
+		}
+		defer update.Close()
+		autoupdate.ForgetUndo(home)
 		engine, err := platform.AcquireEngineLock(ctx, home, platform.EngineLockOptions{Role: "uninstall"})
 		if err != nil {
 			return err
@@ -297,8 +306,14 @@ func removeInstallation(root *os.Root, purge bool) error {
 // os.ErrExist matches non-empty directories on all three platforms.
 func finishCleanup(root *os.Root, purge bool) error {
 	for _, lock := range []string{"run/daemon.lock", "run/daemon-bind.lock", "run/engine.lock", "run/daemon-start.log", "run/installed.json", "run/daemon.json", "run/uninstalling",
-		"run/update.lock", "run/auto-update.json", "run/auto-update.log"} {
-		if err := root.Remove(lock); err != nil && !errors.Is(err, os.ErrNotExist) {
+		"run/update.lock", "run/auto-update.json", "run/auto-update-undo.json", "run/auto-update.log"} {
+		err := root.Remove(lock)
+		for try := 0; err != nil && !errors.Is(err, os.ErrNotExist) && try < 20; try++ {
+			// A process that ends still has its log open on Windows.
+			time.Sleep(100 * time.Millisecond)
+			err = root.Remove(lock)
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}

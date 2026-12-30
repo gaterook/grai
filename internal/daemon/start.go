@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gaterook/grai/internal/autoupdate"
 	"github.com/gaterook/grai/internal/platform"
 )
 
@@ -163,6 +164,9 @@ func startError(f *os.File) *StartError {
 	return &StartError{Path: f.Name(), LastLine: line[:min(len(line), 1024)]}
 }
 
+// undoPatience is a variable for tests.
+var undoPatience = autoupdate.DefaultTiming().Start
+
 func spawnDaemon(ctx context.Context, home, exe, installed string) (Meta, error) {
 	if err := ctx.Err(); err != nil {
 		return Meta{}, err
@@ -174,7 +178,15 @@ func spawnDaemon(ctx context.Context, home, exe, installed string) (Meta, error)
 	// The child holds its own descriptor. Drop ours as soon as startup
 	// finishes so a long-lived bridge cannot keep the log open on Windows.
 	defer d.log.Close()
-	wait, cancel := context.WithTimeout(ctx, 20*time.Second)
+	limit := 20 * time.Second
+	// A daemon that hangs after an automatic update would keep the data open and
+	// GRAI from going back, so it gets more time and is then stopped. Any other
+	// one may just be slow.
+	undo := autoupdate.LoadUndo(home)
+	if undo != nil {
+		limit, ctx = undoPatience, context.WithoutCancel(ctx)
+	}
+	wait, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	for {
 		meta, alive, err := probeDaemon(wait, home)
@@ -191,7 +203,11 @@ func spawnDaemon(ctx context.Context, home, exe, installed string) (Meta, error)
 			}
 			return Meta{}, startError(d.log)
 		case <-wait.Done():
-			return Meta{}, fmt.Errorf("daemon: waiting for GRAI at %s: %w", platform.DaemonAddress(home), wait.Err())
+			err := fmt.Errorf("daemon: waiting for GRAI at %s: %w", platform.DaemonAddress(home), wait.Err())
+			if undo != nil {
+				err = errors.Join(err, d.stop())
+			}
+			return Meta{}, err
 		case <-time.After(30 * time.Millisecond):
 		}
 	}

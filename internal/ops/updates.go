@@ -15,6 +15,18 @@ import (
 // normal uninstall. It is missing until the person changes it, which means on.
 const automaticUpdatesKey = "updates.automatic"
 
+// The setup changes in Activity about automatic updates.
+const (
+	changeAutomaticUpdates = "automatic-updates" // the setting
+	changeAutomaticUpdate  = "automatic-update"  // a result
+)
+
+// aboutUpdates reports whether a setup change is one that no model sees. Its
+// reason can quote the output of a daemon that did not start.
+func aboutUpdates(event string) bool {
+	return event == changeAutomaticUpdates || event == changeAutomaticUpdate
+}
+
 // signInCodeWait is how long a person may look for the code in their email.
 const signInCodeWait = 15 * time.Minute
 
@@ -64,7 +76,7 @@ func (e *Engine) SetAutomaticUpdates(ctx context.Context, on bool, actor string)
 	}
 	current.On = on
 	err = e.store.AppendSetupChange(ctx, &audit.SetupChangeRow{
-		What: "automatic-updates", Subject: "GRAI", ChangeFrom: name[!on], ChangeTo: name[on], ByActor: actor,
+		What: changeAutomaticUpdates, Subject: "GRAI", ChangeFrom: name[!on], ChangeTo: name[on], ByActor: actor,
 	})
 	return current, writeFailure(err)
 }
@@ -82,7 +94,7 @@ func (e *Engine) LogAutomaticUpdate(ctx context.Context, st autoupdate.State) er
 		to = st.From
 	}
 	return writeFailure(e.store.AppendSetupChange(ctx, &audit.SetupChangeRow{
-		What: "automatic-update", Subject: "GRAI " + st.To, ChangeFrom: st.From, ChangeTo: to,
+		What: changeAutomaticUpdate, Subject: "GRAI " + st.To, ChangeFrom: st.From, ChangeTo: to,
 		Reason: st.Reason, ByActor: "grai",
 	}))
 }

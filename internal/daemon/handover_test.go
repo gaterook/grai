@@ -3,7 +3,9 @@ package daemon
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,14 +19,39 @@ import (
 	"github.com/gaterook/grai/internal/autoupdate"
 	"github.com/gaterook/grai/internal/ops"
 	"github.com/gaterook/grai/internal/platform"
+	"github.com/gaterook/grai/internal/updater"
 	"github.com/gaterook/grai/internal/version"
 )
 
 // fakeRelease says what a copy of this test executable is when it starts as
-// `grai daemon --foreground`. It lies next to the copy.
+// `grai daemon --foreground`. It is written behind the executable, so that a
+// release is one file with bytes of its own.
 type fakeRelease struct{ Version, Mode string }
 
-const nextVersion = "99.0.0"
+const (
+	nextVersion = "99.0.0"
+	standInMark = "\nGRAI STAND-IN "
+)
+
+func readStandIn(exe string) (rel fakeRelease, err error) {
+	f, err := os.Open(exe)
+	if err != nil {
+		return rel, err
+	}
+	defer f.Close()
+	if _, err = f.Seek(-256, io.SeekEnd); err != nil {
+		return rel, err
+	}
+	tail, err := io.ReadAll(f)
+	if err != nil {
+		return rel, err
+	}
+	_, raw, ok := strings.Cut(string(tail), standInMark)
+	if !ok {
+		return rel, errors.New("no stand-in")
+	}
+	return rel, json.Unmarshal([]byte(strings.TrimSpace(raw)), &rel)
+}
 
 func init() {
 	standIns = append(standIns, func() bool {
@@ -35,10 +62,9 @@ func init() {
 		if err != nil {
 			os.Exit(9)
 		}
-		raw, err := os.ReadFile(exe + ".release")
-		var rel fakeRelease
-		if err != nil || json.Unmarshal(raw, &rel) != nil {
-			fmt.Fprintln(os.Stderr, "no release", err)
+		rel, err := readStandIn(exe)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
 			os.Exit(9)
 		}
 		home := os.Getenv("GRAI_HOME")
@@ -73,66 +99,91 @@ func init() {
 	})
 }
 
-// installation is a home with a stand-in executable whose daemon runs.
+func writeRelease(t *testing.T, path, v, mode string) {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(fakeRelease{v, mode})
+	b = append(b, (standInMark + string(raw) + strings.Repeat(" ", 100))...)
+	if err := os.WriteFile(path, b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func sha(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// installation is a home with an installed stand-in, which runs, and the next
+// release beside it.
 type installation struct {
 	Handover
 	t          *testing.T
-	next       string // the mode of the new release
+	record     updater.InstallRecord
+	undo       *autoupdate.Undo
 	backs      int
 	installErr error
 	backErr    error
 	onInstall  func()
 }
 
-func (in *installation) release(v, mode string) {
-	in.t.Helper()
-	raw, _ := json.Marshal(fakeRelease{v, mode})
-	if err := os.WriteFile(in.Target+".release", raw, 0o600); err != nil {
-		in.t.Fatal(err)
-	}
-}
-
-func newInstallation(t *testing.T, next string) *installation {
+func newInstallation(t *testing.T, mode string) *installation {
 	t.Helper()
 	home := testHome(t)
-	self, err := os.Executable()
+	in := &installation{t: t}
+	target := filepath.Join(t.TempDir(), "grai.exe")
+	staged := filepath.Join(filepath.Dir(target), ".grai-update-1.exe")
+	previous := filepath.Join(filepath.Dir(target), ".grai-previous-1.exe")
+	writeRelease(t, target, version.Version, "ok")
+	writeRelease(t, previous, version.Version, "ok")
+	writeRelease(t, staged, nextVersion, mode)
+	rec, err := updater.RecordInstallation(home, updater.RecordRequest{Path: target, Version: version.Version, Source: updater.SourceInstall})
 	if err != nil {
 		t.Fatal(err)
 	}
-	target := filepath.Join(t.TempDir(), filepath.Base(self))
-	if err := os.Link(self, target); err != nil {
-		b, err := os.ReadFile(self)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(target, b, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	in := &installation{t: t, next: next}
+	in.record = rec
+	in.undo = &autoupdate.Undo{From: version.Version, To: nextVersion, NewSum: sha(t, staged), Previous: previous, Installed: rec}
 	in.Handover = Handover{
 		Home: home, Target: target, From: version.Version, To: nextVersion,
-		Timing: autoupdate.Timing{Start: 5 * time.Second, Watch: 700 * time.Millisecond},
-		Install: func() error {
+		Timing: autoupdate.Timing{Start: 5 * time.Second, Watch: 700 * time.Millisecond, Silence: 3 * time.Second},
+		Check:  func() error { return nil },
+		Install: func(format string) error {
 			if in.onInstall != nil {
 				in.onInstall()
 			}
 			if in.installErr != nil {
 				return in.installErr
 			}
-			in.release(nextVersion, in.next)
-			return nil
+			in.undo.DataFormat = format
+			if err := in.undo.Save(home); err != nil {
+				return err
+			}
+			if err := updater.PutBinary(staged, in.undo.NewSum, target, rec.SHA256); err != nil {
+				return err
+			}
+			_, err := updater.RecordInstallation(home, updater.RecordRequest{Path: target, Version: nextVersion, Source: updater.SourceUpdate})
+			return err
 		},
-		GoBack: func() error {
+		GoBack: func(error) error {
 			in.backs++
 			if in.backErr != nil {
 				return in.backErr
 			}
-			in.release(version.Version, "ok")
-			return nil
+			return in.undo.GoBack(home)
 		},
 	}
-	in.release(version.Version, "ok")
 	if err := in.start(t.Context(), version.Version); err != nil {
 		t.Fatal(err)
 	}
@@ -142,6 +193,21 @@ func newInstallation(t *testing.T, next string) *installation {
 		}
 	})
 	return in
+}
+
+// inPlace checks the executable, its record and the way back.
+func (in *installation) inPlace(v string, undo bool) {
+	in.t.Helper()
+	rel, err := readStandIn(in.Target)
+	if err != nil || rel.Version != v {
+		in.t.Fatalf("in place: %+v %v, want %s", rel, err, v)
+	}
+	if st := updater.InspectInstallation(in.Home); !st.InPlace || st.Record.Version != v {
+		in.t.Fatalf("record: %+v, want %s", st, v)
+	}
+	if got := autoupdate.LoadUndo(in.Home) != nil; got != undo {
+		in.t.Fatalf("a way back: %t, want %t", got, undo)
+	}
 }
 
 // live returns the running daemon, or an empty Meta.
@@ -173,6 +239,7 @@ func TestHandoverToAWorkingRelease(t *testing.T) {
 	if m := in.live(); m.Version != nextVersion || m.Instance == before.Instance || in.backs != 0 {
 		t.Fatalf("%+v, went back %d times", m, in.backs)
 	}
+	in.inPlace(nextVersion, true) // the way back stays for a while
 }
 
 // A release whose daemon does not become healthy is replaced by the previous
@@ -193,26 +260,79 @@ func TestHandoverGoesBackOnce(t *testing.T) {
 			if m := in.live(); m.Version != version.Version || in.backs != 1 {
 				t.Fatalf("%+v, went back %d times", m, in.backs)
 			}
+			in.inPlace(version.Version, false)
 		})
 	}
 }
 
-// An answering daemon of the wrong version is no success either.
-func TestHandoverRefusesAnotherVersion(t *testing.T) {
+// Somebody installs another GRAI at the same moment. It works, so it stays, and
+// the update neither stops it nor goes back over it.
+func TestHandoverLeavesAnotherInstallationAlone(t *testing.T) {
 	in := newInstallation(t, "ok")
-	in.Timing.Start = 3 * time.Second
 	install := in.Install
-	in.Install = func() error {
-		err := install()
-		in.release("98.0.0", "ok")
+	in.Install = func(format string) error {
+		err := install(format)
+		writeRelease(t, in.Target, "98.0.0", "ok")
 		return err
 	}
-	if res, err := in.Run(t.Context()); res != WentBack || err == nil || !strings.Contains(err.Error(), "did not answer") {
+	res, err := in.Run(t.Context())
+	if res != NotNow || err == nil || err.Error() != "GRAI 98.0.0 was installed meanwhile" || in.backs != 0 {
 		t.Fatalf("%v %v", res, err)
 	}
-	if m := in.live(); m.Version != version.Version {
+	if m := in.live(); m.Version != "98.0.0" {
 		t.Fatalf("%+v", m)
 	}
+
+	// The same before the swap: the update cannot replace a changed file, and
+	// what it starts again is the other GRAI.
+	in = newInstallation(t, "ok")
+	in.onInstall = func() { writeRelease(t, in.Target, "98.0.0", "ok") }
+	if res, err := in.Run(t.Context()); res != NotInstalled || err == nil || !strings.Contains(err.Error(), "has changed") {
+		t.Fatalf("%v %v", res, err)
+	}
+	if m := in.live(); m.Version != "98.0.0" {
+		t.Fatalf("%+v", m)
+	}
+}
+
+// The check comes before the daemon stops.
+func TestHandoverChecksFirst(t *testing.T) {
+	in := newInstallation(t, "ok")
+	before := in.live()
+	in.Check = func() error { return errors.New("the installed GRAI has changed") }
+	if res, err := in.Run(t.Context()); res != NotInstalled || err == nil {
+		t.Fatalf("%v %v", res, err)
+	}
+	if m := in.live(); m.Instance != before.Instance {
+		t.Fatal("stopped the daemon for nothing")
+	}
+}
+
+func (in *installation) waitFor(v string) Meta {
+	for range 300 {
+		if m, alive, err := probeDaemon(context.Background(), in.Home); err == nil && alive && m.Version == v {
+			return m
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	in.t.Errorf("%s did not start", v)
+	return Meta{}
+}
+
+// If neither release starts, that says nothing against the new one.
+func TestHandoverBlamesNobodyWhenBothFail(t *testing.T) {
+	in := newInstallation(t, "exit")
+	goBack := in.GoBack
+	in.GoBack = func(failure error) error {
+		err := goBack(failure)
+		writeRelease(t, in.Target, version.Version, "exit")
+		return err
+	}
+	res, err := in.Run(t.Context())
+	if res != NotInstalled || err == nil || !strings.Contains(err.Error(), "GRAI "+version.Version+" does not start at the moment either") {
+		t.Fatalf("%v %v", res, err)
+	}
+	in.engineFree()
 }
 
 // Data that the new release converted never goes back to the previous one.

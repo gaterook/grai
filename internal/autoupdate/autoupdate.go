@@ -9,14 +9,20 @@
 // release's code when the new one does not start. It
 //
 //  1. downloads and checks the release while the daemon goes on working,
-//  2. runs the new executable once, to see that this computer accepts it,
+//  2. runs the new executable once as `grai update --trial`, which opens the
+//     vault and the database without changing them. Every later release has to
+//     keep this command,
 //  3. asks the daemon to stop, which the daemon refuses unless it is idle,
-//  4. swaps the executables and starts the new daemon, and
+//  4. writes down the way back (Undo), swaps the executables and starts the new
+//     daemon, and
 //  5. puts the previous executable back if the new daemon does not become
 //     healthy, unless the new one has already changed the layout of GRAI's data.
 //
 // It holds the start lock from step 3 on, so the bridges of the AI apps wait
-// and nothing else starts a daemon in between. Its result is in State.
+// and nothing else starts a daemon in between. Its result is in State. The way
+// back stays until the new daemon has worked for Timing.Probation. When it fails
+// before, or the update process was killed, the next GRAI that needs a daemon
+// goes back.
 //
 // Automatic installation is off with every override of the source: a feed, a
 // repository or a mirror is a choice of the person for a command they run.

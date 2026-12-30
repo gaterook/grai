@@ -63,9 +63,12 @@ func RestartAfterUpdate(ctx context.Context, homeDir string, installed updater.A
 // Retain the start lock across drain, verified exit and startup. The old
 // CLI is still executing during update, so compare against the new release.
 func startLocked(ctx context.Context, homeDir, exePath, installed string, downgrade bool) (Meta, error) {
-	lock, err := platform.AcquireStartLockContext(ctx, homeDir)
+	lock, found, err := lockOrFind(ctx, homeDir, exePath, installed)
 	if err != nil {
 		return Meta{}, fmt.Errorf("daemon: acquire start lock: %w", err)
+	}
+	if lock == nil {
+		return found, nil
 	}
 	defer lock.Close()
 	if meta, alive, err := probeAfterRepair(ctx, homeDir); err != nil {
@@ -92,7 +95,27 @@ func startLocked(ctx context.Context, homeDir, exePath, installed string, downgr
 			return Meta{}, err
 		}
 	}
-	return spawnDaemon(ctx, homeDir, exePath, installed)
+	return spawnOrUndo(ctx, homeDir, exePath, installed)
+}
+
+// lockOrFind takes the start lock, or returns the daemon that works meanwhile.
+// An automatic update holds the lock while it watches the new daemon, which
+// answers already.
+func lockOrFind(ctx context.Context, homeDir, exePath, installed string) (io.Closer, Meta, error) {
+	for {
+		step, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		lock, err := platform.AcquireStartLockContext(step, homeDir)
+		cancel()
+		if err == nil || ctx.Err() != nil || !errors.Is(err, context.DeadlineExceeded) {
+			return lock, Meta{}, err
+		}
+		if installed != "" {
+			continue
+		}
+		if meta, alive, err := probeDaemon(ctx, homeDir); err == nil && alive && !outdated(homeDir, exePath, meta) {
+			return nil, meta, nil
+		}
+	}
 }
 
 // outdated reports whether this process should replace the running daemon with
@@ -108,9 +131,7 @@ func wentBack(home, exe string) bool {
 	if err != nil || updater.CompareSemver(rec.Version, version.Version) >= 0 {
 		return false
 	}
-	a, errA := os.Stat(rec.Path)
-	b, errB := os.Stat(exe)
-	return errA == nil && errB == nil && os.SameFile(a, b)
+	return sameFile(rec.Path, exe)
 }
 
 func needsRestart(meta Meta) bool {

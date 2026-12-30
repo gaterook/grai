@@ -42,6 +42,7 @@ type schedule struct {
 	started  []string
 	finish   chan struct{}
 	locked   bool
+	altered  string
 }
 
 func newSchedule(t *testing.T) *schedule {
@@ -71,7 +72,8 @@ func newSchedule(t *testing.T) *schedule {
 			s.started = append(s.started, next)
 			return func() error { <-s.finish; return nil }, nil
 		},
-		lock: func() (func(), bool) { return func() {}, !s.locked },
+		changed: func() string { return s.altered },
+		lock:    func() (func(), bool) { return func() {}, !s.locked },
 	}
 	return s
 }
@@ -236,21 +238,14 @@ func refusedRelease(t *testing.T) error {
 // An update process that was killed leaves "installing". The next daemon says
 // what became of it.
 func TestKilledUpdateIsSettled(t *testing.T) {
-	exe := filepath.Join(t.TempDir(), "grai")
-	if err := os.WriteFile(exe, []byte("old"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	for _, tc := range []struct {
 		runs string
 		want autoupdate.Outcome
 	}{{"1.0.0", autoupdate.Failed}, {"1.1.0", autoupdate.Updated}} {
 		s := newSchedule(t)
 		s.latest = "1.0.0"
-		if _, err := updater.RecordInstallation(s.home, updater.RecordRequest{Path: exe, Version: "1.0.0", Source: updater.SourceInstall}); err != nil {
-			t.Fatal(err)
-		}
 		s.save(autoupdate.State{}.Begin("1.0.0", "1.1.0", s.clock))
-		s.self.Version, s.self.Path = tc.runs, exe
+		s.self.Version = tc.runs
 		s.locked = true
 		s.after(0).after(time.Hour)
 		if st, _ := autoupdate.Load(s.home); st.Outcome != autoupdate.Installing || s.checks != 0 {
@@ -261,10 +256,22 @@ func TestKilledUpdateIsSettled(t *testing.T) {
 		if st, _ := autoupdate.Load(s.home); st.Outcome != tc.want || !st.Logged || len(s.logged) != 1 {
 			t.Fatalf("%s: %+v", tc.runs, st)
 		}
-		if rec, err := updater.ReadInstallRecord(s.home); err != nil || rec.Version != tc.runs {
-			t.Fatalf("%s: record %+v %v", tc.runs, rec, err)
-		}
 	}
+}
+
+// An executable that is not the recorded one starts no process, and the person
+// sees why.
+func TestChangedExecutableStartsNothing(t *testing.T) {
+	s := newSchedule(t)
+	s.altered = "The installed GRAI has changed."
+	s.after(0).after(10 * time.Minute)
+	if s.wantStarts(0); s.shown != s.altered {
+		t.Fatalf("%q", s.shown)
+	}
+	s.after(time.Hour).wantStarts(0)
+	s.altered = ""
+	s.after(updater.DefaultCheckInterval).wantStarts(1)
+	s.ended()
 }
 
 // idleDaemon is a daemon that nobody used for a long time.

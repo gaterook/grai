@@ -20,15 +20,15 @@ import (
 type HandoverResult int
 
 const (
-	// NotNow: GRAI is in use or not running. Nothing changed.
+	// NotNow: GRAI is in use or does not run, or somebody else installed a GRAI
+	// at the same time. This update changed nothing that stays.
 	NotNow HandoverResult = iota
-	// NotInstalled: the new release could not be put in place. The previous one
-	// goes on.
+	// NotInstalled: the previous executable is in place. Nothing shows that the
+	// new release is at fault, so it may be tried again.
 	NotInstalled
 	// HandedOver: the new daemon works.
 	HandedOver
-	// WentBack: the new daemon did not work, and the previous executable is in
-	// place again. Its daemon runs, or starts with the next use.
+	// WentBack: the new daemon did not work, and the previous one works again.
 	WentBack
 	// NoWayBack: the new daemon does not work, and its executable stays, because
 	// going back is not safe or failed.
@@ -41,10 +41,15 @@ const (
 type Handover struct {
 	Home, Target string
 	From, To     string // versions
-	// Install puts the new executable in place and records it. It changes
-	// nothing when it fails. GoBack does the reverse.
-	Install, GoBack func() error
-	Timing          autoupdate.Timing
+	// Check refuses the update as long as the daemon still runs, for example
+	// because the executable is not the recorded one any more.
+	Check func() error
+	// Install puts the new executable in place and records it. dataFormat is the
+	// format of the data that the previous release left. Install changes nothing
+	// when it fails. GoBack does the reverse after the new release failed.
+	Install func(dataFormat string) error
+	GoBack  func(failure error) error
+	Timing  autoupdate.Timing
 }
 
 // Run returns a sentence without a full stop as the error of every result but
@@ -64,6 +69,9 @@ func (h Handover) Run(ctx context.Context) (HandoverResult, error) {
 	if !alive || old.Version != h.From {
 		return NotNow, errors.New("the GRAI to replace does not run any more")
 	}
+	if err := h.Check(); err != nil {
+		return NotInstalled, err
+	}
 	var stopping Meta
 	if err := CallCLIIfRunning(waiting, h.Home, "drain_restart", map[string]bool{"whenIdle": true}, &stopping); err != nil {
 		return NotNow, err
@@ -77,59 +85,82 @@ func (h Handover) Run(ctx context.Context) (HandoverResult, error) {
 	if err := waitUntilStopped(ctx, h.Home, stopping, engineWait, systemControl()); err != nil {
 		return NotInstalled, h.resume(ctx, fmt.Errorf("the running GRAI did not stop: %w", err))
 	}
-	before, err := h.dataFormat(ctx)
+	before, err := dataFormat(ctx, h.Home)
 	if err != nil {
 		return NotInstalled, h.resume(ctx, fmt.Errorf("GRAI could not check its data: %w", err))
 	}
-	if err := h.Install(); err != nil {
+	if err := h.Install(before); err != nil {
 		return NotInstalled, h.resume(ctx, err)
 	}
 	failure := h.start(ctx, h.To)
-	if failure == nil {
+	var other *otherGRAI
+	switch {
+	case failure == nil:
 		return HandedOver, nil
+	case errors.As(failure, &other):
+		return NotNow, failure
 	}
-	after, err := h.dataFormat(ctx)
+	after, err := dataFormat(ctx, h.Home)
 	switch {
 	case err != nil:
 		return NoWayBack, fmt.Errorf("%w. GRAI could not check its data and did not go back to %s: %w", failure, h.From, err)
 	case after != before:
-		// An older GRAI must never open data that a newer one has converted.
-		return NoWayBack, fmt.Errorf("%w. It has already converted GRAI's data, so GRAI did not go back to %s", failure, h.From)
+		return NoWayBack, convertedError(failure, h.From)
 	}
-	if err := h.GoBack(); err != nil {
+	if err := h.GoBack(failure); err != nil {
 		return NoWayBack, fmt.Errorf("%w. GRAI could not put %s back: %w", failure, h.From, err)
 	}
-	return WentBack, h.resume(ctx, failure)
+	if err := h.start(ctx, ""); err != nil {
+		// The same trouble with both releases, such as a locked keystore or a full
+		// disk, says nothing against the new one.
+		return NotInstalled, fmt.Errorf("%w. GRAI %s does not start at the moment either: %w", failure, h.From, err)
+	}
+	return WentBack, failure
 }
 
-// resume starts the previous release again after a failure.
+// convertedError refuses the way back: an older GRAI must never open data that
+// a newer one has converted.
+func convertedError(failure error, from string) error {
+	return fmt.Errorf("%w. It has already converted GRAI's data, so GRAI did not go back to %s", failure, from)
+}
+
+// resume starts the executable in place again after a failure. Any GRAI that
+// works is right: somebody can have installed another one meanwhile.
 func (h Handover) resume(ctx context.Context, failure error) error {
-	if err := h.start(ctx, h.From); err != nil {
+	if err := h.start(ctx, ""); err != nil {
 		return fmt.Errorf("%w. GRAI stopped and tries to start with the next use: %w", failure, err)
 	}
 	return failure
 }
 
-func (h Handover) dataFormat(ctx context.Context) (string, error) {
-	lock, err := platform.AcquireEngineLock(ctx, h.Home, platform.EngineLockOptions{Wait: engineWait, Role: "update"})
+func dataFormat(ctx context.Context, home string) (string, error) {
+	lock, err := platform.AcquireEngineLock(ctx, home, platform.EngineLockOptions{Wait: engineWait, Role: "update"})
 	if err != nil {
 		return "", err
 	}
 	defer lock.Close()
-	return store.DataFormat(ctx, h.Home)
+	return store.DataFormat(ctx, home)
 }
 
+// otherGRAI means that a daemon of another version works where this update
+// expected its own. Somebody installed it meanwhile.
+type otherGRAI struct{ version string }
+
+func (e *otherGRAI) Error() string { return "GRAI " + e.version + " was installed meanwhile" }
+
 // start starts the daemon of the executable in place and waits until it works:
-// it answers as version, its vault and database are open, and it stays that way
-// for a moment. A daemon that does not is stopped.
+// it answers as version (or as any version for ""), its vault and database are
+// open, and it stays that way for a moment. A daemon that does not is stopped.
+// One that answers never is, whoever started it.
 func (h Handover) start(ctx context.Context, version string) error {
 	d, err := launchDaemon(h.Home, h.Target)
 	if err != nil {
 		return err
 	}
 	defer d.log.Close()
-	err = h.healthy(ctx, d, version)
-	if err != nil {
+	err = h.watch(ctx, d, version)
+	var other *otherGRAI
+	if err != nil && !errors.As(err, &other) {
 		if stopErr := d.stop(); stopErr != nil {
 			return fmt.Errorf("%w. It also did not stop: %w", err, stopErr)
 		}
@@ -137,45 +168,60 @@ func (h Handover) start(ctx context.Context, version string) error {
 	return err
 }
 
-func (h Handover) healthy(ctx context.Context, d *launched, version string) error {
-	// The margin is for the last question to a daemon that answered late.
-	ctx, cancel := context.WithTimeout(ctx, h.Timing.Start+h.Timing.Watch+15*time.Second)
-	defer cancel()
-	var instance string
-	var worksSince time.Time
-	for deadline := time.Now().Add(h.Timing.Start); ; {
+func (h Handover) watch(ctx context.Context, d *launched, version string) error {
+	name := "GRAI " + version
+	if version == "" {
+		name = "GRAI " + h.From
+	}
+	var instance string // the daemon that worked
+	var since, heard time.Time
+	for deadline := time.Now().Add(h.Timing.Start); ; time.Sleep(100 * time.Millisecond) {
+		ended := d.ended()
 		meta, alive, err := probeDaemon(ctx, h.Home)
-		if err != nil && !errors.Is(err, errMetaMismatch) && ctx.Err() == nil {
+		if ConnectionRefused(err) {
 			return err
 		}
-		works := alive && meta.Version == version && (instance == "" || meta.Instance == instance)
-		if works && instance == "" {
-			var st Status
-			rpc, stop := context.WithTimeout(ctx, 10*time.Second)
-			err := CallCLIIfRunning(rpc, h.Home, "status", nil, &st)
-			stop()
-			if works = err == nil && st.Running && st.Version == version; works {
-				instance, worksSince = meta.Instance, time.Now()
-			}
-		}
+		// Every other error is an answer that came too late or not at all.
+		alive = alive && err == nil
+		now := time.Now()
 		switch {
-		case instance != "" && !works:
-			return fmt.Errorf("GRAI %s stopped right after its start", version)
-		case works && time.Since(worksSince) >= h.Timing.Watch:
-			return nil
-		}
-		if d.ended() && !works {
+		case alive && instance == "" && h.answers(ctx, meta.Version):
+			if version != "" && meta.Version != version {
+				return &otherGRAI{meta.Version}
+			}
+			instance, since, heard = meta.Instance, now, now
+		case alive && instance != "" && meta.Instance != instance:
+			return nil // Somebody restarted it, and it works.
+		case alive && instance != "":
+			heard = now
+		case instance != "" && ended && d.cmd.ProcessState.Success():
+			return nil // grai stop, a new installation or the end of the session
+		case ended && instance != "":
+			return fmt.Errorf("%s stopped right after its start", name)
+		case ended:
 			// Only the person sees this text. It can hold a path.
 			if e := startError(d.log); e.LastLine != "" {
-				return fmt.Errorf("GRAI %s stopped at its start: %s", version, e.LastLine)
+				return fmt.Errorf("%s stopped at its start: %s", name, e.LastLine)
 			}
-			return fmt.Errorf("GRAI %s stopped at its start", version)
+			return fmt.Errorf("%s stopped at its start", name)
+		case instance == "" && now.After(deadline):
+			return fmt.Errorf("%s did not answer within %s", name, h.Timing.Start)
+		case instance != "" && now.Sub(heard) > h.Timing.Silence:
+			return fmt.Errorf("%s stopped answering right after its start", name)
 		}
-		if ctx.Err() != nil || instance == "" && time.Now().After(deadline) {
-			return fmt.Errorf("GRAI %s did not answer within %s", version, h.Timing.Start)
+		if instance != "" && heard.Equal(now) && now.Sub(since) >= h.Timing.Watch {
+			return nil
 		}
-		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// answers asks for the status, which needs the vault and the database.
+func (h Handover) answers(ctx context.Context, version string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var st Status
+	err := CallCLIIfRunning(ctx, h.Home, "status", nil, &st)
+	return err == nil && st.Running && st.Version == version
 }
 
 // launched is a daemon process that this process started.

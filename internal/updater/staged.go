@@ -3,7 +3,6 @@ package updater
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,14 +14,13 @@ import (
 // StagedBinary is a checked executable next to the one it replaces. The manual
 // update installs at once and leaves a failed start to the person. An automatic
 // update has nobody to help it, so it keeps the previous executable until the
-// new one runs.
+// new one has proved itself (see autoupdate.Undo).
 type StagedBinary struct {
 	// Path is the new executable. It can run from there before Commit.
-	Path     string
-	target   string
-	sum      string // SHA-256 of the new executable
-	previous string // the copy of the previous one, once Commit made it
-	oldSum   string
+	Path string
+	// Sum is its SHA-256.
+	Sum    string
+	target string
 }
 
 // Stage writes the checked executable next to its target, which stays as it is.
@@ -36,59 +34,49 @@ func (p *Prepared) Stage() (*StagedBinary, error) {
 		return nil, err
 	}
 	sum := sha256.Sum256(p.bin)
-	return &StagedBinary{Path: path, target: target, sum: hex.EncodeToString(sum[:])}, nil
+	return &StagedBinary{Path: path, Sum: hex.EncodeToString(sum[:]), target: target}, nil
 }
 
-// Commit puts the new executable in place if the target still is the one with
-// the SHA-256 oldSum. It first writes a copy of it, so that going back needs no
-// room on the disk later. On an error the target is unchanged.
-func (s *StagedBinary) Commit(oldSum string) error {
+// KeepPrevious writes a copy of the target, which must have the SHA-256 oldSum,
+// next to it and returns its path. Going back then needs no room on the disk.
+func (s *StagedBinary) KeepPrevious(oldSum string) (string, error) {
 	old, err := readBinary(s.target, oldSum)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if _, err := readBinary(s.Path, s.sum); err != nil {
-		return err
-	}
-	if s.previous, err = writeBeside(s.target, previousPrefix, old); err != nil {
-		return err
-	}
-	s.oldSum = oldSum
-	return swap(s.Path, s.target)
+	return writeBeside(s.target, previousPrefix, old)
 }
 
-// Committed reports whether the target may be the new executable.
-func (s *StagedBinary) Committed() bool {
-	sum, err := fileSHA256(s.target)
-	return err != nil || sum != s.oldSum
-}
+// Commit puts the new executable in place of the one with the SHA-256 oldSum.
+// On an error the target is unchanged.
+func (s *StagedBinary) Commit(oldSum string) error { return PutBinary(s.Path, s.Sum, s.target, oldSum) }
 
-// GoBack puts the previous executable back.
-func (s *StagedBinary) GoBack() error {
-	if s.previous == "" {
-		return errors.New("updater: there is no previous executable")
-	}
-	if _, err := readBinary(s.previous, s.oldSum); err != nil {
-		return err
-	}
-	if err := swap(s.previous, s.target); err != nil {
-		return err
-	}
-	s.previous = ""
-	return nil
-}
+// Close removes the new executable if it was not put in place.
+func (s *StagedBinary) Close() { _ = os.Remove(s.Path) }
 
-// Previous is the copy of the previous executable, or "".
-func (s *StagedBinary) Previous() string { return s.previous }
-
-// Close removes the files that Stage and Commit left next to the target.
-func (s *StagedBinary) Close() {
-	for _, path := range []string{s.Path, s.previous} {
-		if path != "" {
-			_ = os.Remove(path)
+// PutBinary moves the executable from, which must have the SHA-256 sum, to
+// target, which must still have the SHA-256 oldSum. Another one there was put
+// there by somebody else and stays.
+func PutBinary(from, sum, target, oldSum string) error {
+	for _, f := range []struct{ path, sum string }{{target, oldSum}, {from, sum}} {
+		if _, err := readBinary(f.path, f.sum); err != nil {
+			return err
 		}
 	}
-	s.previous = ""
+	return swap(from, target)
+}
+
+// HasSum reports whether path is an executable with this SHA-256.
+func HasSum(path, sum string) bool {
+	got, err := fileSHA256(path)
+	return err == nil && got == sum
+}
+
+// IsPrevious reports whether path has the form of a copy that KeepPrevious made
+// for target. Whoever can write there can replace target itself.
+func IsPrevious(path, target string) bool {
+	return filepath.IsAbs(path) && filepath.Clean(path) == path && filepath.Dir(path) == filepath.Dir(target) &&
+		strings.HasPrefix(filepath.Base(path), previousPrefix)
 }
 
 // readBinary reads path and refuses other contents than those with the
@@ -150,12 +138,16 @@ func Replaceable(path string) error {
 	return nil
 }
 
-// CleanupStaged removes the files of an automatic update that was killed. The
-// caller holds the update lock, so none is in use.
+// CleanupStaged removes what killed updates left next to target. A home of
+// GRAI does not know the updates of another one with the same executable, so
+// files of the last day stay.
 func CleanupStaged(target string) {
 	entries, _ := os.ReadDir(filepath.Dir(target))
 	for _, e := range entries {
-		if e.Type().IsRegular() && (strings.HasPrefix(e.Name(), stagedPrefix) || strings.HasPrefix(e.Name(), previousPrefix)) {
+		if !strings.HasPrefix(e.Name(), stagedPrefix) && !strings.HasPrefix(e.Name(), previousPrefix) {
+			continue
+		}
+		if info, err := e.Info(); err == nil && info.Mode().IsRegular() && time.Since(info.ModTime()) > 24*time.Hour {
 			_ = os.Remove(filepath.Join(filepath.Dir(target), e.Name()))
 		}
 	}

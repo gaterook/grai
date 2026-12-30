@@ -161,7 +161,7 @@ GRAI updates itself when it was installed from a signed release. It waits until 
 
 **Settings → Updates** and `grai status` show the version and what happened last. **Activity** has an entry for each automatic update. Turn it off in Settings or with `grai update --automatic off` in your terminal. AI apps cannot change this. `GRAI_NO_AUTO_UPDATE=1` in the environment of GRAI turns off automatic updates and the checks for them.
 
-If an update cannot be installed, GRAI keeps the current version and waits longer after each try, from an hour up to a week. If the new version does not start, GRAI goes back to the previous one and does not try that version again by itself. It does not go back if the new version has already converted GRAI's data. `grai status` then says so. Install a later release with `grai update --apply`.
+If an update cannot be installed, GRAI keeps the current version and waits longer after each try, from an hour up to a week. If the new version does not start, or stops several times in its first minutes, GRAI goes back to the previous one and does not try that version again by itself. It does not go back if the new version has already converted GRAI's data. `grai status` then says so. Install a later release with `grai update --apply`.
 
 GRAI leaves the update to you in these cases, and says why:
 
@@ -190,7 +190,7 @@ The first writable start upgrades the vault. Keep the same OS account and GRAI h
 
 Use HTTPS for release and Java mirrors (`GRAI_BASE_URL`, `GRAI_JAVA_BASE_URL`) and custom update feeds (`grai update --url`). Plain HTTP is allowed only on loopback. To choose another GitHub repository, set `GRAI_REPO` to `OWNER/NAME`. See [release verification](docs/release-verification.md) for the current trust model and manual checks.
 
-GRAI and its installers read the newest version from [`grai.gaterook.com/update/manifest.json`](https://grai.gaterook.com/update/manifest.json). They ask GitHub's API only if this file is missing or damaged. The file names a version and nothing else counts: GRAI downloads the release from its GitHub repository and checks its signature. The request contains GRAI's version and no data about you. With `GRAI_REPO`, `GRAI_BASE_URL` or `--url` GRAI does not ask the site.
+GRAI and its installers read the newest version from [`grai.gaterook.com/update/manifest.json`](https://grai.gaterook.com/update/manifest.json). They ask GitHub's API only if this file is missing or damaged, or if you run `grai update` and the file names nothing newer. The file names a version and nothing else counts: GRAI downloads the release from its GitHub repository and checks its signature. The request contains GRAI's version and no data about you. With `GRAI_REPO`, `GRAI_BASE_URL` or `--url` GRAI does not ask the site.
 
 ## Uninstall
 
@@ -343,7 +343,7 @@ Every release requires Apple notarization. `publish` submits the tested macOS co
 
 Only `publish` writes to GitHub. It requires an authenticated `gh` CLI, pushes `main` and the version tag, uploads a draft, then verifies every remote digest before making it public. Retry the same command to resume a partial draft with the same notes and files. Existing tags and uploaded files are never overwritten. A third argument can specify the notes file.
 
-Installed copies learn about a release only from [`update/manifest.json`](docs/release-verification.md#where-the-newest-version-comes-from) on GRAI's site. When the release is public and verified, `publish` puts its `manifest.json` there with one commit on `gh-pages` and waits until the site serves it. If this step fails, the release stays valid. Run the same command again to complete it.
+Installed copies learn about a release only from [`update/manifest.json`](docs/release-verification.md#where-the-newest-version-comes-from) on GRAI's site. When the release is public and verified, `publish` puts its `manifest.json` there with one commit on `gh-pages` and waits until the site serves it. If this step fails, the release stays valid. Run the same command again, or the one that it prints if `main` has moved since.
 
 ### Check the connector release
 

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gaterook/grai/internal/autoupdate"
 	"github.com/gaterook/grai/internal/daemon"
 	"github.com/gaterook/grai/internal/platform"
 	"github.com/gaterook/grai/internal/updater"
@@ -24,6 +25,9 @@ func (a *App) cmdUpdate(ctx context.Context, args []string) error {
 func (a *App) update(ctx context.Context, args []string, extraKeys []updater.ReleaseKey) error {
 	if len(args) == 2 && args[0] == "--unattended" {
 		return a.unattendedUpdate(ctx, args[1])
+	}
+	if len(args) == 1 && args[0] == "--trial" {
+		return a.trial(ctx)
 	}
 	fs := a.newFlagSet("update")
 	checkOnly := fs.Bool("check", false, "Check for updates without installing")
@@ -83,8 +87,11 @@ func (a *App) update(ctx context.Context, args []string, extraKeys []updater.Rel
 		return nil
 	}
 
-	// An automatic update can be at work.
-	lock, err := platform.AcquireUpdateLock(ctx, a.HomeDir)
+	lock, err := platform.TryUpdateLock(a.HomeDir)
+	if errors.Is(err, platform.ErrLockBusy) {
+		fmt.Fprintln(a.Stderr, "Waiting for an automatic update to finish.")
+		lock, err = platform.AcquireUpdateLock(ctx, a.HomeDir)
+	}
 	if err != nil {
 		return err
 	}
@@ -102,6 +109,10 @@ func (a *App) update(ctx context.Context, args []string, extraKeys []updater.Rel
 	if err != nil {
 		return err
 	}
+
+	// The person chose this release. An earlier automatic update does not lead
+	// back from it.
+	autoupdate.ForgetUndo(a.HomeDir)
 
 	// The replacement is already committed. Post-install failures must not
 	// look like an install failure or cause a second installation attempt.

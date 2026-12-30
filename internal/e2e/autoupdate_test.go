@@ -3,6 +3,7 @@ package e2e
 import (
 	"bytes"
 	"crypto/rsa"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -30,6 +31,7 @@ type releaseServer struct {
 	mu       sync.Mutex
 	files    map[string][]byte
 	manifest []byte
+	delay    time.Duration
 }
 
 func newReleaseServer(t *testing.T, key *rsa.PrivateKey) *releaseServer {
@@ -37,10 +39,14 @@ func newReleaseServer(t *testing.T, key *rsa.PrivateKey) *releaseServer {
 	s := &releaseServer{key: key, files: map[string][]byte{}}
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		b, ok := s.files[strings.TrimPrefix(r.URL.Path, "/")]
 		if r.URL.Path == "/manifest.json" {
 			b, ok = s.manifest, s.manifest != nil
+		}
+		delay := s.delay
+		s.mu.Unlock()
+		if strings.Contains(r.URL.Path, "/grai-") {
+			time.Sleep(delay)
 		}
 		if !ok {
 			http.NotFound(w, r)
@@ -70,6 +76,13 @@ func (s *releaseServer) publish(t *testing.T, v string, bin []byte, key *rsa.Pri
 	s.files[v+"/"+name], s.files[v+"/checksums.txt"] = archive, sums
 	s.files[v+"/checksums.txt.sig"] = updatertest.Sign(t, sums, updatertest.Signer{ID: updatertest.TestKeyID, Key: key})
 	s.manifest = manifest
+}
+
+// slow delays every archive.
+func (s *releaseServer) slow(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.delay = d
 }
 
 // computer is a person's computer with GRAI 1.0.0 as an installer leaves it.
@@ -132,6 +145,15 @@ func (c *computer) version(app *liveMCPClient) any {
 	return toolStructured(c.t, app.CallTool("grai_status", nil))["version"]
 }
 
+// recheck makes the next look at the releases ask the server, as if hours had
+// passed.
+func (c *computer) recheck() {
+	c.t.Helper()
+	if err := os.Remove(filepath.Join(c.home, "run", "update-state.json")); err != nil && !os.IsNotExist(err) {
+		c.t.Fatal(err)
+	}
+}
+
 func (c *computer) live() daemon.Meta {
 	c.t.Helper()
 	m, err := daemon.ReadMeta(c.home)
@@ -160,22 +182,44 @@ func (c *computer) wait(outcome autoupdate.Outcome, to string) autoupdate.State 
 	return st
 }
 
-// activity returns the version after each automatic update, newest last.
-func (c *computer) activity() (entries []string) {
+// activity returns the version after each automatic update, newest last. Only
+// GRAI's page shows these entries, so this reads the database.
+func (c *computer) activity() (versions []string) {
 	c.t.Helper()
-	var report struct {
-		Items []struct{ Event, Outcome string }
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(c.home, "grai.db"))+"?mode=ro&_pragma=busy_timeout(5000)")
+	if err != nil {
+		c.t.Fatal(err)
 	}
-	out := c.run("activity", "--json")
-	if err := json.Unmarshal([]byte(out), &report); err != nil {
-		c.t.Fatalf("%v %s", err, out)
+	defer db.Close()
+	rows, err := db.Query(`SELECT change_to FROM audit_setup_changes WHERE what = 'automatic-update' ORDER BY id`)
+	if err != nil {
+		c.t.Fatal(err)
 	}
-	for _, item := range report.Items {
-		if item.Event == "automatic-update" {
-			entries = append([]string{item.Outcome}, entries...)
+	defer rows.Close()
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			c.t.Fatal(err)
 		}
+		versions = append(versions, v)
 	}
-	return entries
+	if err := rows.Err(); err != nil {
+		c.t.Fatal(err)
+	}
+	return versions
+}
+
+// proved waits until the new release has worked long enough to delete the
+// previous executable.
+func (c *computer) proved() {
+	c.t.Helper()
+	for range 200 {
+		if autoupdate.LoadUndo(c.home) == nil {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	c.t.Fatal("the way back stays")
 }
 
 func (c *computer) installed(v, source string, bin []byte) {
@@ -243,6 +287,7 @@ func TestAutomaticUpdateE2E(t *testing.T) {
 		if v := c.version(app); v != "9.9.9" {
 			t.Fatalf("the app reached GRAI %v", v)
 		}
+		c.proved()
 		c.installed("9.9.9", updater.SourceUpdate, next)
 		if out := c.run("status"); !strings.Contains(out, "Automatic updates are on. Updated to 9.9.9 today.") {
 			t.Fatal(out)
@@ -280,9 +325,7 @@ func TestAutomaticUpdateE2E(t *testing.T) {
 		// cached check is old.
 		c.releases.publish(t, "9.9.9", next, key)
 		c.run("stop")
-		if err := os.Remove(filepath.Join(c.home, "run", "update-state.json")); err != nil {
-			t.Fatal(err)
-		}
+		c.recheck()
 		if v := c.version(app); v != "1.0.0" {
 			t.Fatalf("the app started GRAI %v", v)
 		}
@@ -290,7 +333,57 @@ func TestAutomaticUpdateE2E(t *testing.T) {
 		if v := c.version(app); v != "9.9.9" {
 			t.Fatalf("the app reached GRAI %v", v)
 		}
+		c.proved()
 		c.installed("9.9.9", updater.SourceUpdate, next)
+	})
+
+	t.Run("locked vault", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("permissions")
+		}
+		c := newComputer(t, old, key)
+		c.releases.publish(t, "9.9.9", next, key)
+		app := c.app()
+		before := c.live()
+		// The running GRAI has its key in memory. A new one could not read it now.
+		// The update starts a little later, when GRAI is idle.
+		vaultKey := filepath.Join(c.home, "vault", "master.key")
+		if err := os.Chmod(vaultKey, 0); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(vaultKey, 0o600)
+		st := c.wait(autoupdate.Failed, "9.9.9")
+		if !strings.Contains(st.Reason, "GRAI 9.9.9 does not work on this computer now") || st.Bad("9.9.9") {
+			t.Fatalf("%+v", st)
+		}
+		if now := c.live(); now.Instance != before.Instance || c.version(app) != "1.0.0" {
+			t.Fatalf("stopped a GRAI that worked: %+v", now)
+		}
+		c.installed("1.0.0", updater.SourceInstall, old)
+	})
+
+	t.Run("uninstall", func(t *testing.T) {
+		c := newComputer(t, old, key)
+		c.releases.publish(t, "9.9.9", next, key)
+		c.releases.slow(2 * time.Second)
+		app := c.app()
+		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			if st, _ := autoupdate.Load(c.home); st.Outcome == autoupdate.Installing {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("no update started")
+			}
+		}
+		c.run("uninstall", "--purge")
+		app.Close()
+		time.Sleep(3 * time.Second)
+		if entries, err := os.ReadDir(c.home); err == nil && len(entries) != 0 && (len(entries) != 1 || entries[0].Name() != "browser.log") {
+			t.Fatalf("the update brought back %v", entries)
+		}
+		if entries, err := os.ReadDir(filepath.Dir(c.bin)); err != nil || len(entries) != 0 {
+			t.Fatalf("the update left %v %v", entries, err)
+		}
 	})
 
 	t.Run("refuses", func(t *testing.T) {
@@ -316,7 +409,7 @@ func TestAutomaticUpdateE2E(t *testing.T) {
 		}
 		c.releases.publish(t, "9.9.9", next, key)
 		c.run("stop")
-		_ = os.Remove(filepath.Join(c.home, "run", "update-state.json"))
+		c.recheck()
 		if v := c.version(app); v != "1.0.0" {
 			t.Fatalf("GRAI %v", v)
 		}

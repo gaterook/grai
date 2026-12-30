@@ -259,6 +259,7 @@ func Run(ctx context.Context, cfg RunConfig) error {
 
 	// Listening and daemon.json written — release bind lock so subsequent checks proceed immediately.
 	releaseLock()
+	probationEnded := d.probation()
 
 	bgCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -279,7 +280,9 @@ func Run(ctx context.Context, cfg RunConfig) error {
 		d.initiateShutdown()
 	case <-d.stopCh:
 	}
-	return d.shutdown(cancel, cfg)
+	err = d.shutdown(cancel, cfg)
+	probationEnded()
+	return err
 }
 
 func (d *Daemon) broadcastToolsChanged() {

@@ -10,7 +10,7 @@ import (
 var version string // set with -ldflags
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "version" {
+	if len(os.Args) == 3 && os.Args[1] == "update" && os.Args[2] == "--trial" {
 		fmt.Printf("{\"version\": %q, \"protocolVersion\": 1, \"commit\": \"release\"}\n", version)
 		return
 	}

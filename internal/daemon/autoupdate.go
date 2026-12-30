@@ -21,9 +21,6 @@ const (
 	// firstRecheck is the wait after a check that failed. It doubles up to the
 	// normal interval.
 	firstRecheck = 30 * time.Minute
-	// abandonedAfter is when an update process that left no result counts as
-	// killed.
-	abandonedAfter = time.Minute
 )
 
 // automatic looks for new releases and starts the update process when GRAI is
@@ -43,14 +40,17 @@ type automatic struct {
 	busy    func(context.Context) string                  // Daemon.busy
 	setOff  func(string)                                  // for the status
 	record  func(context.Context, autoupdate.State) error // to Activity
+	changed func() string                                 // why the installed executable is not the recorded one
 	start   func(next string) (wait func() error, err error)
 	lock    func() (release func(), ok bool) // the update lock
 
 	nextCheck   time.Time
 	checkErrors int
-	latest      string // a newer release, or ""
-	since       string // the release that readyAt belongs to
+	started     time.Time // of this daemon
+	latest      string    // a newer release, or ""
+	since       string    // the release that readyAt belongs to
 	readyAt     time.Time
+	altered     string // the last answer of changed
 
 	mu      sync.Mutex // guards the fields below
 	running bool
@@ -61,7 +61,7 @@ func newAutomatic(d *Daemon) *automatic {
 	self := updater.CurrentBuild()
 	timing := autoupdate.DefaultTiming()
 	return &automatic{
-		home: d.homeDir, self: self, timing: timing, now: time.Now,
+		home: d.homeDir, self: self, timing: timing, now: time.Now, started: time.Now(),
 		spread: func() time.Duration { return rand.N(timing.Spread + 1) },
 		check: func(ctx context.Context) (updater.CheckResult, error) {
 			return d.engine.CheckUpdate(ctx, false)
@@ -75,7 +75,14 @@ func newAutomatic(d *Daemon) *automatic {
 		busy:   d.busy,
 		setOff: d.engine.SetUpdatesOff,
 		record: d.engine.LogAutomaticUpdate,
-		start:  func(next string) (func() error, error) { return startUpdate(d.homeDir, self.Path, next) },
+		changed: func() string {
+			st := updater.InspectInstallation(d.homeDir)
+			if st.InPlace {
+				return ""
+			}
+			return "The installed GRAI has changed. " + st.Problem
+		},
+		start: func(next string) (func() error, error) { return startUpdate(d.homeDir, self.Path, next) },
 		lock: func() (func(), bool) {
 			l, err := platform.TryUpdateLock(d.homeDir)
 			if err != nil {
@@ -110,6 +117,7 @@ func (a *automatic) tick(ctx context.Context) {
 	if works {
 		return
 	}
+	a.settleUndo()
 	if updater.AutoUpdateDisabled() {
 		a.setOff("GRAI_NO_AUTO_UPDATE is set.")
 		return
@@ -120,7 +128,7 @@ func (a *automatic) tick(ctx context.Context) {
 		a.setOff(err.Error())
 		return
 	}
-	a.setOff("")
+	a.setOff(a.altered)
 	now := a.now()
 	if a.latest != "" && a.since != a.latest {
 		a.since, a.readyAt = a.latest, now.Add(a.spread())
@@ -149,6 +157,13 @@ func (a *automatic) busyUpdating() bool {
 func (a *automatic) launch(next string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	// Reading the whole executable is too much for every look, but the process
+	// would refuse a changed one, again and again.
+	if a.altered = a.changed(); a.altered != "" {
+		a.setOff(a.altered)
+		a.retryAt = a.now().Add(updater.DefaultCheckInterval)
+		return
+	}
 	wait, err := a.start(next)
 	if err != nil {
 		log.Printf("daemon: could not start the automatic update: %v", err)
@@ -209,60 +224,68 @@ func trimVersion(v string) string {
 // settle finishes what an earlier update left: the entry in Activity, and the
 // result of an update process that was killed. works is true while an update
 // process of an earlier daemon still does its work. It alone writes the state
-// then.
+// then, also a verdict that is not the last word.
 func (a *automatic) settle(ctx context.Context) (st autoupdate.State, works bool) {
 	st, err := autoupdate.Load(a.home)
 	if err != nil {
 		log.Printf("daemon: cannot read the state of automatic updates: %v", err)
 		return st, false
 	}
+	if st.Outcome == "" || st.Logged && st.Outcome != autoupdate.Installing {
+		return st, false
+	}
+	release, ok := a.lock()
+	if !ok {
+		return st, true
+	}
+	defer release()
+	// The process can have written its result just before it let go.
+	if st, err = autoupdate.Load(a.home); err != nil || st.Outcome == "" || st.Logged {
+		return st, false
+	}
 	if st.Outcome == autoupdate.Installing {
-		if age := a.now().Sub(st.At); age >= 0 && age < abandonedAfter {
-			return st, true
-		}
-		release, ok := a.lock()
-		if !ok {
-			return st, true
-		}
-		if again, err := autoupdate.Load(a.home); err == nil && again.Outcome == autoupdate.Installing {
-			if a.self.Version == st.To {
-				a.adopt(st.To)
-				st = st.Succeed(a.now())
-			} else {
-				st = st.Fail(st, st.From, st.To, "the update stopped before it finished", a.now())
-			}
-			a.save(st)
+		if a.self.Version == st.To {
+			st = st.Succeed(a.now())
 		} else {
-			st = again
-		}
-		release()
-	}
-	if st.Outcome != "" && st.Outcome != autoupdate.Installing && !st.Logged {
-		if a.record(ctx, st) == nil {
-			st.Logged = true
-			a.save(st)
+			st = st.Fail(st, st.From, st.To, "the update stopped before it finished", a.now())
 		}
 	}
+	if a.record(ctx, st) == nil {
+		st.Logged = true
+	}
+	a.save(st)
 	return st, false
 }
 
-// adopt records this executable as the installed one if the killed process
-// replaced it and did not get to that.
-func (a *automatic) adopt(v string) {
-	rec, err := updater.ReadInstallRecord(a.home)
-	if err != nil || rec.Version == v {
+// settleUndo ends the way back from an automatic update once the new release has
+// worked for a while, and finishes one that was interrupted.
+func (a *automatic) settleUndo() {
+	undo := autoupdate.LoadUndo(a.home)
+	if undo == nil {
 		return
 	}
-	mine, err := os.Stat(a.self.Path)
-	if err != nil {
+	ours := a.self.Version == undo.To && sameFile(a.self.Path, undo.Installed.Path)
+	if ours && a.now().Sub(a.started) < a.timing.Probation {
 		return
 	}
-	if installed, err := os.Stat(rec.Path); err != nil || !os.SameFile(mine, installed) {
+	release, ok := a.lock()
+	if !ok {
 		return
 	}
-	if _, err := updater.RecordInstallation(a.home, updater.RecordRequest{Path: rec.Path, Version: v, Source: updater.SourceUpdate}); err != nil {
-		log.Printf("daemon: could not record the automatic update: %v", err)
+	defer release()
+	if rec, err := updater.ReadInstallRecord(a.home); err == nil && ours && undo.Applies() && rec.Version != undo.To {
+		// The update process was killed before it could write that.
+		if _, err := updater.RecordInstallation(a.home, updater.RecordRequest{Path: undo.Installed.Path, Version: undo.To, Source: updater.SourceUpdate}); err != nil {
+			log.Printf("daemon: could not record the automatic update: %v", err)
+			return
+		}
+	} else if updater.HasSum(undo.Installed.Path, undo.Installed.SHA256) {
+		if err := updater.RestoreInstallation(a.home, undo.Installed); err != nil {
+			log.Printf("daemon: could not record the previous release: %v", err)
+			return
+		}
 	}
+	undo.Forget(a.home)
 }
 
 func (a *automatic) save(st autoupdate.State) {

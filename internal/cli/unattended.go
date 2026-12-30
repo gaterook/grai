@@ -32,6 +32,7 @@ const (
 func (a *App) unattendedUpdate(ctx context.Context, v string) error {
 	ctx, cancel := context.WithTimeout(ctx, unattendedLimit)
 	defer cancel()
+	go a.endWithUninstall(ctx, cancel)
 	self := updater.CurrentBuild()
 	if !updater.ReleaseVersion(v) || updater.CompareSemver(v, self.Version) <= 0 {
 		return fmt.Errorf("%q is not a newer release", v)
@@ -41,6 +42,9 @@ func (a *App) unattendedUpdate(ctx context.Context, v string) error {
 		return fmt.Errorf("another update runs: %w", err)
 	}
 	defer lock.Close()
+	if autoupdate.LoadUndo(a.HomeDir) != nil {
+		return errors.New("the last update has not proved itself yet")
+	}
 	if err := autoupdate.Check(a.HomeDir, self, v); err != nil {
 		return err
 	}
@@ -62,7 +66,7 @@ func (a *App) unattendedUpdate(ctx context.Context, v string) error {
 	if err := autoupdate.Save(a.HomeDir, st); err != nil {
 		return err // Without a state nobody would learn about a failure.
 	}
-	result, err := a.replaceUnattended(ctx, *installed.Record, v)
+	result, err := a.replaceUnattended(ctx, st, *installed.Record, v)
 	switch result {
 	case daemon.NotNow:
 		// Nothing happened. The daemon tries again when GRAI is idle.
@@ -81,7 +85,7 @@ func (a *App) unattendedUpdate(ctx context.Context, v string) error {
 		return err
 	}
 	fmt.Fprintf(a.Stdout, "Updated GRAI %s to %s\n", self.Version, v)
-	a.finishUnattended(ctx, installed.Record.Path)
+	a.finishUnattended(ctx, installed.Record.Path, func() { _ = lock.Close() })
 	return nil
 }
 
@@ -98,7 +102,7 @@ func failureText(err error) string {
 	return text
 }
 
-func (a *App) replaceUnattended(ctx context.Context, installed updater.InstallRecord, v string) (daemon.HandoverResult, error) {
+func (a *App) replaceUnattended(ctx context.Context, st autoupdate.State, installed updater.InstallRecord, v string) (daemon.HandoverResult, error) {
 	upd := updater.New(updater.Options{CurrentVersion: version.Version, GraiHome: a.HomeDir})
 	prepared, err := upd.PrepareRelease(ctx, updater.ReleaseRequest{Target: installed.Path, Version: v})
 	if err != nil {
@@ -111,53 +115,89 @@ func (a *App) replaceUnattended(ctx context.Context, installed updater.InstallRe
 	if err != nil {
 		return daemon.NotInstalled, err
 	}
-	keep := false
-	defer func() {
-		if !keep {
-			staged.Close()
-		}
-	}()
-	if err := tryBinary(ctx, staged.Path, v); err != nil {
+	defer staged.Close()
+	if err := a.tryBinary(ctx, staged.Path, v); err != nil {
 		return daemon.NotInstalled, err
 	}
-	result, err := daemon.Handover{
+	undo := &autoupdate.Undo{From: installed.Version, To: v, NewSum: staged.Sum, Installed: installed}
+	return daemon.Handover{
 		Home: a.HomeDir, Target: installed.Path, From: installed.Version, To: v,
-		Install: func() error {
-			err := staged.Commit(installed.SHA256)
-			if err == nil {
-				_, err = updater.RecordInstallation(a.HomeDir, updater.RecordRequest{Path: installed.Path, Version: v, Source: updater.SourceUpdate})
+		Check: func() error {
+			if !updater.HasSum(installed.Path, installed.SHA256) {
+				return errors.New("the installed GRAI has changed")
 			}
-			if err != nil && staged.Previous() != "" && staged.Committed() {
-				err = errors.Join(err, staged.GoBack())
-			}
-			return err
+			return ctx.Err()
 		},
-		GoBack: func() error {
-			if err := staged.GoBack(); err != nil {
-				// The copy is the person's way back.
-				if keep = staged.Previous() != ""; keep {
-					return fmt.Errorf("%w (its copy is %s)", err, staged.Previous())
-				}
+		Install: func(dataFormat string) error {
+			undo.DataFormat = dataFormat
+			var err error
+			if undo.Previous, err = staged.KeepPrevious(installed.SHA256); err != nil {
 				return err
 			}
-			return updater.RestoreInstallation(a.HomeDir, installed)
+			// The way back is on the disk before anything changes.
+			if err := undo.Save(a.HomeDir); err != nil {
+				undo.Forget(a.HomeDir)
+				return err
+			}
+			if err := staged.Commit(installed.SHA256); err != nil {
+				undo.Forget(a.HomeDir)
+				return err
+			}
+			if _, err := updater.RecordInstallation(a.HomeDir, updater.RecordRequest{Path: installed.Path, Version: v, Source: updater.SourceUpdate}); err != nil {
+				return errors.Join(err, undo.GoBack(a.HomeDir))
+			}
+			return nil
+		},
+		GoBack: func(failure error) error {
+			// Write the verdict first. A loss of power must not lead to another
+			// try of this release.
+			if err := autoupdate.Save(a.HomeDir, st.Return(true, failureText(failure), time.Now())); err != nil {
+				return err
+			}
+			return undo.GoBack(a.HomeDir)
 		},
 		Timing: autoupdate.DefaultTiming(),
 	}.Run(ctx)
-	return result, err
+}
+
+// endWithUninstall stops an update when the person removes GRAI meanwhile.
+func (a *App) endWithUninstall(ctx context.Context, cancel context.CancelFunc) {
+	tick := time.NewTicker(200 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			_, marker := os.Lstat(platform.UninstallMarker(a.HomeDir))
+			_, home := os.Lstat(platform.BindLockPath(a.HomeDir))
+			if marker == nil || errors.Is(home, os.ErrNotExist) {
+				cancel()
+				return
+			}
+		}
+	}
 }
 
 // tryBinary runs the new executable once before anything changes. It shows that
-// this computer runs it at all: its processor, system version and signature.
-func tryBinary(ctx context.Context, path, v string) error {
+// this computer runs it at all, with its processor, system version and
+// signature, and that it can open the vault right now. A locked keystore would
+// otherwise stop both releases after the daemon ended.
+func (a *App) tryBinary(ctx context.Context, path, v string) error {
 	ctx, cancel := context.WithTimeout(ctx, trialLimit)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, path, "version", "--json")
+	cmd := exec.CommandContext(ctx, path, "update", "--trial")
+	cmd.Env = append(os.Environ(), "GRAI_HOME="+a.HomeDir)
 	cmd.WaitDelay = 5 * time.Second
 	platform.ConfigureDetached(cmd)
 	out, err := cmd.Output()
 	if err != nil {
-		return fmt.Errorf("this computer cannot run GRAI %s: %w", v, err)
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && len(exit.Stderr) > 0 {
+			lines := strings.Split(strings.TrimSpace(string(exit.Stderr)), "\n")
+			err = errors.New(strings.TrimPrefix(lines[len(lines)-1], "Error: "))
+		}
+		return fmt.Errorf("GRAI %s does not work on this computer now: %w", v, err)
 	}
 	var info version.Info
 	if err := json.Unmarshal(out, &info); err != nil || info.Version != v {
@@ -166,11 +206,25 @@ func tryBinary(ctx context.Context, path, v string) error {
 	return nil
 }
 
+// trial is what an update runs of a release that is not installed yet. It opens
+// the vault and the database without changing them, also while a daemon runs.
+// Earlier releases rely on this command and its answer.
+func (a *App) trial(ctx context.Context) error {
+	eng, err := ops.OpenContext(ctx, ops.Config{HomeDir: a.HomeDir, ReadOnly: true, Role: "trial"})
+	if err != nil {
+		return err
+	}
+	if err := eng.Close(context.Background()); err != nil {
+		return err
+	}
+	return a.writeJSON(version.Current())
+}
+
 // finishUnattended does what follows an update and may fail without harm. It
 // starts no program of an AI app: on macOS such a program could ask for a
 // permission in the name of GRAI, with nobody at the computer. The plugins of
 // the apps start the installed GRAI by its path and need no refresh for that.
-func (a *App) finishUnattended(ctx context.Context, exe string) {
+func (a *App) finishUnattended(ctx context.Context, exe string, unlock func()) {
 	run := func(limit time.Duration, args ...string) {
 		ctx, cancel := context.WithTimeout(ctx, limit)
 		defer cancel()
@@ -184,6 +238,8 @@ func (a *App) finishUnattended(ctx context.Context, exe string) {
 		}
 	}
 	run(2*time.Minute, "clients", "refresh", "--no-cli")
+	// The downloads take their time and must not keep a person from updating.
+	unlock()
 	// A connector that was on this computer should work without the network
 	// after the update too. Fetch the new archive of each one now.
 	for _, asset := range packages.Release().Assets {

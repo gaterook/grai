@@ -3,6 +3,7 @@ package ops
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -56,7 +57,28 @@ func TestAutomaticUpdatesSettingAndResult(t *testing.T) {
 		t.Fatalf("Activity: %+v %v", rows, err)
 	}
 
+	// The person reads both in the page.
+	person, err := e.ListActivity(ctx, 10, false)
+	if err != nil || len(person.Items) != 2 {
+		t.Fatalf("%+v %v", person.Items, err)
+	}
 	// The model sees neither the setting nor the result.
+	for _, item := range person.Items {
+		if det, err := e.GetActivityDetail(ctx, item.Kind, item.ID); err != nil || det.Event != item.Event {
+			t.Fatalf("%+v %v", det, err)
+		}
+		if det, err := e.GetActivityDetailForClient(ctx, "codex", item.Kind, item.ID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("detail for the model: %+v %v", det, err)
+		}
+	}
+	for _, list := range []func() (ActivityReport, error){
+		func() (ActivityReport, error) { return e.ListActivityForClient(ctx, "codex", 10, false) },
+		func() (ActivityReport, error) { return e.ListActivityModelView(ctx, 10, false) },
+	} {
+		if rep, err := list(); err != nil || len(rep.Items) != 0 {
+			t.Fatalf("activity for the model: %+v %v", rep.Items, err)
+		}
+	}
 	model, err := e.ModelStatus(ctx)
 	if err != nil {
 		t.Fatal(err)
