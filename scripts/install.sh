@@ -16,7 +16,7 @@ GRAI_SKIP_RUNTIME="${GRAI_SKIP_RUNTIME:-0}"
 # The file on GRAI's site that names the newest release, and the release this
 # installer came with. The site may not name an older one.
 GRAI_SITE_MANIFEST="https://grai.gaterook.com/update/manifest.json"
-GRAI_LEAST_VERSION="0.7.5"
+GRAI_LEAST_VERSION="0.7.6"
 
 # >>> release-keys
 # The keys GRAI trusts to sign checksums.txt: the same list as
@@ -49,7 +49,7 @@ Usage:
   install.sh [options]
 
 Options:
-  --version <ver>   Release version to install (e.g. v0.7.5 or 0.7.5). Defaults to latest release.
+  --version <ver>   Release version to install (e.g. v0.7.6 or 0.7.6). Defaults to latest release.
   --bin-dir <dir>   Target directory for the `grai` binary (default: ~/.local/bin).
   --home <dir>      Target GRAI home for packages and Java (default: $GRAI_HOME or ~/.grai).
   --no-runtime      Skip install-time connector downloads and Java setup.
@@ -182,10 +182,10 @@ check_repo() {
 check_version() {
   case "$1" in
     [0123456789]*) ;;
-    *) fail "Invalid GRAI version '$2' (expected e.g. v0.7.5)." ;;
+    *) fail "Invalid GRAI version '$2' (expected e.g. v0.7.6)." ;;
   esac
   case "$1" in
-    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.+-]*) fail "Invalid GRAI version '$2' (expected e.g. v0.7.5)." ;;
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.+-]*) fail "Invalid GRAI version '$2' (expected e.g. v0.7.6)." ;;
   esac
 }
 
@@ -293,7 +293,7 @@ resolve_latest_version() {
   if [ -z "$tag" ] && fetch "https://api.github.com/repos/${GRAI_REPO}/releases/latest" "$TMPDIR_WORK/latest.json" 2>/dev/null; then
     tag="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$TMPDIR_WORK/latest.json" | head -n 1)"
   fi
-  [ -n "$tag" ] || fail "Could not determine latest release version for ${GRAI_REPO}. Pass --version v0.7.5 explicitly."
+  [ -n "$tag" ] || fail "Could not determine latest release version for ${GRAI_REPO}. Pass --version v0.7.6 explicitly."
   printf '%s' "$tag"
 }
 

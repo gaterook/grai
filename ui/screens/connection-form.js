@@ -2486,7 +2486,7 @@ export function mountConnectionForm(win, options = {}) {
 
   const transport = createTransport(win, {
     ...options,
-    appInfo: { name: 'GRAI connection form', version: '0.7.5' },
+    appInfo: { name: 'GRAI connection form', version: '0.7.6' },
     displayModes: ['inline', 'fullscreen'],
     onReady({ mode, bootstrap }) {
       updateSecurityBadge();
