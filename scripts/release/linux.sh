@@ -56,9 +56,16 @@ done
   # After resume, Tools can answer once before the user's share is stable.
   guest_shell=(prlctl exec "$vm" /usr/sbin/runuser -u "${GRAI_LINUX_USER:-parallels}" --
     /usr/bin/env -i PATH=/usr/bin:/bin /bin/bash)
+  # Its clock is behind until Parallels sets it, about half a minute after the resume. A request that a
+  # test made before that would have expired.
+  same_clock() {
+    local now
+    now=$(prlctl exec "$vm" /usr/bin/date +%s 2>/dev/null | tr -d '\r')
+    [[ "$now" =~ ^[0-9]+$ ]] && ((now - $(date +%s) <= 2 && now - $(date +%s) >= -2))
+  }
   ready=0
   for attempt in {1..90}; do
-    if "${guest_shell[@]}" -n "$guest/linux-check.sh" >/dev/null 2>&1; then
+    if "${guest_shell[@]}" -n "$guest/linux-check.sh" >/dev/null 2>&1 && same_clock; then
       ready=$((ready + 1))
       if ((ready == 2)); then break; fi
     else
