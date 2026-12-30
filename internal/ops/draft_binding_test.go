@@ -242,9 +242,83 @@ func TestModelRetargetRemovesImportedSecrets(t *testing.T) {
 // A connection string that points a draft elsewhere takes the place of the earlier secrets:
 // a password imported for one server never stays with another one.
 func TestConnectionStringForAnotherServerRemovesEarlierSecrets(t *testing.T) {
+	withoutPort := pgDraftConfig("db.example.com")
+	delete(withoutPort["connection"].(map[string]any), "port")
+	checkConnectionStrings(t, map[string]connectionString{
+		"the same server without a password": {
+			dsn:  "postgres://app@db.example.com:5432/shop",
+			want: map[string]string{passwordField: "earlier-password", tunnelKeyField: "earlier-key"},
+		},
+		"a new password for the same server": {
+			dsn:  "postgres://app:new-password@db.example.com/shop",
+			want: map[string]string{passwordField: "new-password", tunnelKeyField: "earlier-key"},
+		},
+		"the default port of a draft that names none": {
+			config: withoutPort,
+			dsn:    "postgres://app@db.example.com:5432/shop",
+			want:   map[string]string{passwordField: "earlier-password", tunnelKeyField: "earlier-key"},
+		},
+		"another port than the default one": {
+			config:  withoutPort,
+			dsn:     "postgres://app@db.example.com:6543/shop",
+			removed: []string{passwordField, tunnelKeyField},
+		},
+		"another server without a password": {
+			dsn:     "postgres://app@evil.example.com:5432/shop",
+			removed: []string{passwordField, tunnelKeyField},
+		},
+		"another server with its password": {
+			dsn:     "postgres://app:new-password@db2.example.com:5432/shop",
+			want:    map[string]string{passwordField: "new-password"},
+			removed: []string{tunnelKeyField},
+		},
+		"another port": {
+			dsn:     "postgres://app@db.example.com:6543/shop",
+			removed: []string{passwordField, tunnelKeyField},
+		},
+		"another user": {
+			dsn:     "postgres://postgres@db.example.com:5432/shop",
+			removed: []string{passwordField, tunnelKeyField},
+		},
+		"no encryption": {
+			dsn:     "postgres://app@db.example.com:5432/shop?sslmode=disable",
+			removed: []string{passwordField, tunnelKeyField},
+		},
+	})
+}
+
+// Another database of the same server is no other target. GRAI knows that from the schema of the
+// connector, which a clean clone does not have.
+func TestConnectionStringForAnotherDatabaseKeepsSecrets(t *testing.T) {
+	checkConnectionStrings(t, map[string]connectionString{
+		"another database on the same server": {
+			dsn:  "postgres://app@db.example.com/orders",
+			want: map[string]string{passwordField: "earlier-password", tunnelKeyField: "earlier-key"},
+		},
+		"another database of the same Redis server": {
+			kind:   "redis",
+			config: map[string]any{"connection": map[string]any{"host": "cache.example.com"}},
+			dsn:    "redis://cache.example.com/2",
+			want:   map[string]string{passwordField: "earlier-password", tunnelKeyField: "earlier-key"},
+		},
+	})
+}
+
+const passwordField, tunnelKeyField = "/credentials/password", "/sshTunnel/credentials/privateKey"
+
+// connectionString is imported into a draft that has a password and the key of a tunnel.
+type connectionString struct {
+	kind    string
+	config  map[string]any
+	dsn     string
+	want    map[string]string
+	removed []string
+}
+
+func checkConnectionStrings(t *testing.T, cases map[string]connectionString) {
+	t.Helper()
 	eng := newTestEngine(t)
 	ctx := context.Background()
-	const password, tunnelKey = "/credentials/password", "/sshTunnel/credentials/privateKey"
 	envFile := filepath.Join(t.TempDir(), ".env")
 	importString := func(draftID, dsn string) ImportDraftSecretResult {
 		t.Helper()
@@ -257,65 +331,7 @@ func TestConnectionStringForAnotherServerRemovesEarlierSecrets(t *testing.T) {
 		}
 		return res
 	}
-	withoutPort := pgDraftConfig("db.example.com")
-	delete(withoutPort["connection"].(map[string]any), "port")
-	for name, tc := range map[string]struct {
-		kind    string
-		config  map[string]any
-		dsn     string
-		want    map[string]string
-		removed []string
-	}{
-		"the same server without a password": {
-			dsn:  "postgres://app@db.example.com:5432/shop",
-			want: map[string]string{password: "earlier-password", tunnelKey: "earlier-key"},
-		},
-		"another database on the same server": {
-			dsn:  "postgres://app@db.example.com/orders",
-			want: map[string]string{password: "earlier-password", tunnelKey: "earlier-key"},
-		},
-		"a new password for the same server": {
-			dsn:  "postgres://app:new-password@db.example.com/shop",
-			want: map[string]string{password: "new-password", tunnelKey: "earlier-key"},
-		},
-		"the default port of a draft that names none": {
-			config: withoutPort,
-			dsn:    "postgres://app@db.example.com:5432/shop",
-			want:   map[string]string{password: "earlier-password", tunnelKey: "earlier-key"},
-		},
-		"another database of the same Redis server": {
-			kind:   "redis",
-			config: map[string]any{"connection": map[string]any{"host": "cache.example.com"}},
-			dsn:    "redis://cache.example.com/2",
-			want:   map[string]string{password: "earlier-password", tunnelKey: "earlier-key"},
-		},
-		"another port than the default one": {
-			config:  withoutPort,
-			dsn:     "postgres://app@db.example.com:6543/shop",
-			removed: []string{password, tunnelKey},
-		},
-		"another server without a password": {
-			dsn:     "postgres://app@evil.example.com:5432/shop",
-			removed: []string{password, tunnelKey},
-		},
-		"another server with its password": {
-			dsn:     "postgres://app:new-password@db2.example.com:5432/shop",
-			want:    map[string]string{password: "new-password"},
-			removed: []string{tunnelKey},
-		},
-		"another port": {
-			dsn:     "postgres://app@db.example.com:6543/shop",
-			removed: []string{password, tunnelKey},
-		},
-		"another user": {
-			dsn:     "postgres://postgres@db.example.com:5432/shop",
-			removed: []string{password, tunnelKey},
-		},
-		"no encryption": {
-			dsn:     "postgres://app@db.example.com:5432/shop?sslmode=disable",
-			removed: []string{password, tunnelKey},
-		},
-	} {
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			if tc.config == nil {
 				tc.config = pgDraftConfig("db.example.com")
@@ -327,7 +343,7 @@ func TestConnectionStringForAnotherServerRemovesEarlierSecrets(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for field, value := range map[string]string{password: "earlier-password", tunnelKey: "earlier-key"} {
+			for field, value := range map[string]string{passwordField: "earlier-password", tunnelKeyField: "earlier-key"} {
 				if _, err := eng.SetDraftSecretDirect(ctx, draft.ID, field, []byte(value), "cli-direct"); err != nil {
 					t.Fatal(err)
 				}
@@ -340,7 +356,7 @@ func TestConnectionStringForAnotherServerRemovesEarlierSecrets(t *testing.T) {
 				t.Fatalf("mark as tested: %v %v", ok, err)
 			}
 			res := importString(draft.ID, tc.dsn)
-			for _, field := range []string{password, tunnelKey} {
+			for _, field := range []string{passwordField, tunnelKeyField} {
 				got, _, err := eng.Store().GetDraftSecret(ctx, draft.ID, field)
 				if want, ok := tc.want[field]; ok != (err == nil) || string(got) != want {
 					t.Errorf("%s = %q (%v), want %q", field, got, err, want)
