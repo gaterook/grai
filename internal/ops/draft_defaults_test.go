@@ -32,7 +32,9 @@ func TestDraftOfAnAINamesTheTLSModeOfTheForm(t *testing.T) {
 		"MongoDB":                {"mongodb", "dev", "tls", host(nil), false, "auto"},
 		"a mode that was chosen": {"mysql", "dev", "sslMode", host(map[string]any{"sslMode": "verify-full"}), false, "verify-full"},
 		"no TLS that was chosen": {"redis", "dev", "tls", host(map[string]any{"tls": false}), false, false},
-		"prod":                   {"mysql", "prod", "sslMode", host(nil), false, nil},
+		"MySQL in prod":          {"mysql", "prod", "sslMode", host(nil), false, "auto"},
+		"PostgreSQL in prod":     {"postgres", "prod", "sslMode", host(nil), false, "auto"},
+		"Redis in prod":          {"redis", "prod", "tls", host(nil), false, "auto"},
 		"the person's own draft": {"mysql", "dev", "sslMode", host(nil), true, nil},
 		"SQL Server is strict":   {"sqlserver", "dev", "sslMode", host(nil), false, nil},
 	} {

@@ -1,16 +1,16 @@
 package ops
 
-import "github.com/gaterook/grai/internal/gpp"
-
 // fillTLSMode names the TLS mode of a draft that says nothing about it. The schemas offer
 // "auto", and GRAI's form fills it in. A connector takes a missing mode for a connection
 // from before that default: MySQL then insists on a certificate that a development server
 // rarely has, and Redis and MongoDB do not try TLS at all. An AI app cannot know that. The
-// person sees the mode in the request for the connection. For prod nothing is filled in, so
-// there the strict reading stays.
-func (e *Engine) fillTLSMode(connType, env string, cfg map[string]any) {
+// person sees the mode in the request for the connection.
+//
+// It is the same for prod. The connectors decide what "auto" means there: MySQL
+// and Redis on another computer still insist on TLS with a certificate they can verify.
+func (e *Engine) fillTLSMode(connType string, cfg map[string]any) {
 	conn, _ := cfg["connection"].(map[string]any)
-	if gpp.ParseEnv(env) == gpp.EnvProd || conn["host"] == nil {
+	if conn["host"] == nil {
 		return
 	}
 	resp, err := e.GetConnectorSchema(connType)
