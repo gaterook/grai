@@ -1018,6 +1018,24 @@ export function pickIconSrc(mode, iconUrl, iconDataUri) {
   return mode === 'loopback' ? (safeUrl || safeData) : (safeData || safeUrl);
 }
 
+const CLIENT_APPS = {
+  gaterook: ['GateRook', 'logo-mark.svg'],
+  codex: ['Codex', 'codex.png'],
+  'claude-desktop': ['Claude Desktop', 'claude-desktop.png'],
+  'claude-code': ['Claude Code', 'claude-desktop.png'],
+  // Cursor calls itself Grok Build now. Its command, its files and its icon are the same.
+  cursor: ['Grok Build', 'cursor.png'],
+  'grok-build': ['Grok Build', 'cursor.png'],
+};
+
+/** The name of an AI app and its logo, for the names that GRAI gives when it connects one. */
+export function clientApp(name) {
+  const id = String(name ?? '').trim().toLowerCase().replace(/ /g, '-');
+  if (!Object.hasOwn(CLIENT_APPS, id)) return null;
+  const [title, file] = CLIENT_APPS[id];
+  return { title, iconUrl: '/assets/integrations/' + file };
+}
+
 export function createLogoBadge(doc, src, sizeClass = '') {
   const safe = safeIconSrc(src);
   if (!safe) return null;

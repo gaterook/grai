@@ -422,7 +422,7 @@ func ConnectCursor(opts Options) (Result, error) {
 			return res, err
 		}
 	}
-	res.Notes = append(res.Notes, "Reload MCP servers in Cursor to activate GRAI.")
+	res.Notes = append(res.Notes, "Reload the MCP servers in Grok Build (formerly Cursor) to activate GRAI.")
 	return res, nil
 }
 

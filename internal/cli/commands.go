@@ -1094,7 +1094,7 @@ func (a *App) cmdClients(ctx context.Context, args []string) error {
 			res, err = clients.ConnectCodex(opts)
 		case "claude-code":
 			res, err = clients.ConnectClaudeCode(opts)
-		case "cursor":
+		case "cursor", "grok-build": // Cursor calls itself Grok Build now.
 			res, err = clients.ConnectCursor(opts)
 		default:
 			return fmt.Errorf("unsupported client %q (supported: codex, claude-desktop, claude-code, cursor)", target)

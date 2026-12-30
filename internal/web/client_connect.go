@@ -57,7 +57,7 @@ func clientSetupMessage(res clients.Result) (state, message string) {
 	case "mcpb":
 		return "bundle-created", "Open " + res.ArtifactPath + " in Claude Desktop and confirm installation."
 	case "mcp-json":
-		return "configured", "GRAI is configured for Cursor. Reload MCP servers in Cursor to connect."
+		return "configured", "GRAI is configured for Grok Build. Reload its MCP servers to connect."
 	case "toml":
 		return "configured", "GRAI is configured in config.toml. Restart Codex to connect."
 	default:

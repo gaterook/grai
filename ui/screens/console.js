@@ -1,10 +1,11 @@
 import {
+  clientApp,
   createLogoBadge,
   createTransport,
   fallbackIconUrlForType,
   inspectionWarning,
-  maskedNotice,
   isRecord,
+  maskedNotice,
   pickIconSrc,
   renderInspectedText,
   requestTextNotice,
@@ -1082,7 +1083,20 @@ export function mountConsole(win, options = {}) {
 
     for (const client of clients) {
       const tr = doc.createElement('tr');
-      tr.appendChild(makeCell(doc, client.name || client.client || '—', 'gw-table__cell--mono'));
+      const name = client.name || client.client || '—';
+      const app = clientApp(name);
+      const nameTd = makeCell(doc, app ? '' : name, app ? '' : 'gw-table__cell--mono');
+      if (app) {
+        const line = doc.createElement('span');
+        line.className = 'grai-log-app';
+        line.title = name;
+        line.appendChild(createLogoBadge(doc, app.iconUrl, 'grai-logo-badge--sm'));
+        const title = doc.createElement('span');
+        title.textContent = app.title;
+        line.appendChild(title);
+        nameTd.appendChild(line);
+      }
+      tr.appendChild(nameTd);
       tr.appendChild(makeCell(doc, client.endpoint || 'default', 'gw-table__cell--mono'));
 
       const statusTd = doc.createElement('td');

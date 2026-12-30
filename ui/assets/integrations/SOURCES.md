@@ -880,7 +880,16 @@ the connector-card record above; it was not downloaded again.
   2025-08-20). No logo or trademark policy is published; the site footer states that Typesense® is a registered
   trademark of Typesense, Inc.
 
-The PNG files are the downloaded or extracted bytes, unmodified, and passed a decode check. The SVGs retain their
+The logos of AI apps come from the vendors' macOS apps and identify the app that uses GRAI, without endorsement or a
+transfer of rights:
+
+| File | Owner and source |
+| --- | --- |
+| `claude-desktop.png` | 2025 Anthropic PBC. Claude 19.39161.4, `electron.icns`, 128 × 128 rendition. |
+| `codex.png` | OpenAI. ChatGPT 26.1215.41732, `icon-codex-light.png`, scaled to 128 × 128. |
+| `cursor.png` | Copyright © 2026 Anysphere. All rights reserved. Cursor 3.35.11, `Cursor.icns`, 128 × 128 rendition. |
+
+The other PNG files are the downloaded or extracted bytes, unmodified, and passed a decode check. The SVGs retain their
 original geometry, colours, proportions and metadata, with no scripts, event handlers, embedded foreign content,
 embedded raster images or remote references. Cards show each one with the service's plain name on a light plate in
 every theme, never recoloured.
