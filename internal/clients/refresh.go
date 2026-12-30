@@ -351,6 +351,14 @@ type ClientCopy struct {
 	Binary bool `json:"binary"`
 }
 
+// StartsInstalled reports whether the copy leaves the work to the installed GRAI,
+// so that it may stay behind when GRAI updates itself. Claude Desktop's extension
+// does so from GRAI 0.7.7 on, and only on macOS, where it can check who signed the
+// installed one (daemon.daemonExecutable).
+func (c ClientCopy) StartsInstalled() bool {
+	return c.Client == "claude-desktop" && runtime.GOOS == "darwin" && updater.CompareSemver(c.Version, "0.7.7") >= 0
+}
+
 // claudeDesktopExtensionID is the folder Claude Desktop installs GRAI's
 // .mcpb into: local.mcpb.<author>.<name>.
 const claudeDesktopExtensionID = "local.mcpb.gaterook.grai"

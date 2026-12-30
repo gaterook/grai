@@ -1,0 +1,123 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/gaterook/grai/internal/platform"
+	"github.com/gaterook/grai/internal/updater"
+	"github.com/gaterook/grai/internal/version"
+)
+
+// asExtension makes this process a release in Claude Desktop's extension. It
+// returns the extension's executable, a stand-in that works.
+func asExtension(t *testing.T, check func(updater.InstallRecord) error) string {
+	t.Helper()
+	commit, real := version.Commit, checkInstalled
+	version.Commit = "release"
+	checkInstalled = func(_ context.Context, rec updater.InstallRecord) error { return check(rec) }
+	t.Cleanup(func() { version.Commit, checkInstalled = commit, real })
+	root := t.TempDir()
+	exe := filepath.Join(root, "server", "grai.exe")
+	if err := os.Mkdir(filepath.Dir(exe), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "manifest.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeRelease(t, exe, version.Version, "ok")
+	return exe
+}
+
+func signed(updater.InstallRecord) error { return nil }
+
+func TestExtensionStartsTheInstalledGRAI(t *testing.T) {
+	refuse := func(updater.InstallRecord) error { return errors.New("not signed") }
+	for _, tc := range []struct {
+		name, installed string
+		check           func(updater.InstallRecord) error
+		change          func(home string, exe *string)
+		own             bool
+	}{
+		{name: "the same release", installed: version.Version, check: signed},
+		{name: "a newer release", installed: nextVersion, check: signed},
+		{name: "an older release", installed: "0.0.1", check: signed, own: true},
+		{name: "a program that GateRook did not sign", installed: nextVersion, check: refuse, own: true},
+		{name: "a system without signed programs", installed: nextVersion, own: true,
+			check: func(updater.InstallRecord) error { return errors.ErrUnsupported }},
+		{name: "no installed GRAI", installed: nextVersion, check: signed, own: true,
+			change: func(home string, _ *string) { _ = os.Remove(updater.InstallRecordPath(home)) }},
+		{name: "a development build of the extension", installed: nextVersion, check: signed, own: true,
+			change: func(string, *string) { version.Commit = "dev" }},
+		{name: "not the extension", installed: nextVersion, check: signed, own: true,
+			change: func(_ string, exe *string) { *exe = filepath.Join(filepath.Dir(filepath.Dir(*exe)), "grai.exe") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := testHome(t)
+			exe := asExtension(t, tc.check)
+			installed := filepath.Join(t.TempDir(), "grai.exe")
+			writeRelease(t, installed, tc.installed, "ok")
+			if _, err := updater.RecordInstallation(home, updater.RecordRequest{Path: installed, Version: tc.installed, Source: updater.SourceInstall}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.change != nil {
+				tc.change(home, &exe)
+			}
+			want := installed
+			if tc.own {
+				want = exe
+			}
+			if got := daemonExecutable(t.Context(), home, exe); got != want {
+				t.Fatalf("starts %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+// After an update the extension's copy may no longer start a daemon of its own.
+func TestOldExtensionWorksAfterAnUpdate(t *testing.T) {
+	in := killed(t, "ok")
+	exe := asExtension(t, signed)
+	m, err := EnsureDaemon(t.Context(), in.Home, exe)
+	if err != nil || m.Version != nextVersion {
+		t.Fatalf("%+v %v", m, err)
+	}
+	// The newer daemon stays when the extension connects again.
+	again, err := EnsureDaemon(t.Context(), in.Home, exe)
+	if err != nil || again.Instance != m.Instance {
+		t.Fatalf("%+v %v", again, err)
+	}
+}
+
+// The way back puts another program in place, which needs a check of its own.
+func TestExtensionChecksWhatItGoesBackTo(t *testing.T) {
+	for _, trusted := range []bool{true, false} {
+		in := killed(t, "exit")
+		var checked []string
+		exe := asExtension(t, func(rec updater.InstallRecord) error {
+			checked = append(checked, rec.Version)
+			if rec.Version != nextVersion && !trusted {
+				return errors.New("not signed")
+			}
+			return nil
+		})
+		m, err := EnsureDaemon(t.Context(), in.Home, exe)
+		if err != nil || m.Version != version.Version {
+			t.Fatalf("%+v %v", m, err)
+		}
+		if len(checked) != 2 || checked[0] != nextVersion || checked[1] != version.Version {
+			t.Fatalf("checked %v", checked)
+		}
+		in.inPlace(version.Version, false)
+		want := in.Target
+		if !trusted {
+			want = exe
+		}
+		if got, _, _, err := platform.ProcessCommand(m.PID); err != nil || !sameFile(got, want) {
+			t.Fatalf("trusted %t: runs %s, want %s: %v", trusted, got, want, err)
+		}
+	}
+}

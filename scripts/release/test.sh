@@ -40,6 +40,12 @@ fi
       grep -q "^--- PASS: $check " "$work/$arch.log"
     done
   done
+  # Claude Desktop's extension starts the installed GRAI only with this signature.
+  for arch in arm64 amd64; do
+    GRAI_TEST_SIGNED_CLI="$targets/darwin-$arch/grai" \
+      go test -count=1 -v ./internal/updater -run '^TestReleaseIsSignedForTheExtension$' | tee "$work/signed.log"
+    grep -q '^--- PASS: TestReleaseIsSignedForTheExtension ' "$work/signed.log"
+  done
   export GRAI_TEST_PACKAGE_DIR="$dist/packages"
   CGO_ENABLED=0 go test -count=1 -timeout=20m -v -overlay "$dist/packages/overlay.json" ./internal/ops \
     -run '^Test(PackagedConnectors.*|PackageParity|PackageAccess)$' | tee "$work/ops.log"

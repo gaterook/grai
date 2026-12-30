@@ -151,7 +151,7 @@ macOS normally counts a program as a part of the app that started it and gives i
 
 **A permission of `grai` covers everything that GRAI runs**, for every AI app that uses it. Allow only what all of your MCP servers may have.
 
-- Claude Desktop's extension has its own copy of GRAI. macOS can ask about that copy separately and list `grai` twice.
+- Claude Desktop's extension has its own copy of GRAI. macOS can ask about that copy separately and list `grai` twice. From GRAI 0.7.7 on, the extension starts the installed GRAI instead, if that one is not older and has GateRook's signature.
 - MCP servers cannot use the camera or the microphone, and cannot read Calendar, Contacts, Reminders or Photos directly. macOS refuses that to the signed release without a question. A server can still control these apps if you allow it under **Automation**.
 - GRAI 0.7.3 and earlier have the permissions of the app that started them. After the update macOS can ask you about things that this app was allowed to do.
 
@@ -169,7 +169,7 @@ GRAI leaves the update to you in these cases, and says why:
 - You cannot replace its executable, for example because it belongs to an administrator or a package manager.
 - `GRAI_UPDATE_URL`, `GRAI_REPO` or `GRAI_BASE_URL` is set, or GRAI was installed from a mirror.
 - You went back to an earlier version on purpose. The next `grai update --apply` ends this.
-- Claude Desktop's extension has the same version as the installed GRAI. Its copy would no longer start GRAI after the update, and only you can update it.
+- Claude Desktop's extension has the same version as the installed GRAI, and it is older than 0.7.7 or you use Windows. Its copy would no longer start GRAI after the update, and only you can update it.
 - GRAI's records need your review.
 
 An automatic update does not run the programs of Codex and Claude Code. Their plugins use the installed CLI and work with the new version. Run `grai clients refresh` to give them the plugin files of the new version too.
@@ -179,10 +179,10 @@ An automatic update does not run the programs of Codex and Claude Code. Their pl
 Run `grai update --check` to check for a newer release and `grai update --apply` to install it. Read any notices after installation. If refreshing a client or restarting the daemon fails, the new CLI is already installed. Check `grai status` and retry client setup with `grai clients refresh`.
 
 - **Codex and Claude Code** plugins use the installed CLI's absolute path. Restart the app after updating and follow any printed instructions if it still runs an older copy. To print client commands without running them, use `grai clients refresh --no-cli`. This still updates GRAI's plugin files and managed configuration entries.
-- **Claude Desktop's extension** runs its own copy. Open the rebuilt `$GRAI_HOME/clients/claude-desktop/grai.mcpb` and confirm the update in Claude Desktop. If the bundle is missing or you use a custom output path, rebuild it with `grai clients connect claude-desktop` and your original options.
+- **Claude Desktop's extension** on macOS starts the installed GRAI from version 0.7.7 on, unless that one is older or was not signed by GateRook. Update the extension to 0.7.7 once. After that it may stay behind. An older extension, and any extension on Windows, runs its own copy. To update the extension, open the rebuilt `$GRAI_HOME/clients/claude-desktop/grai.mcpb` and confirm the update in Claude Desktop. If the bundle is missing or you use a custom output path, rebuild it with `grai clients connect claude-desktop` and your original options.
 - **Custom setups** may still point to a different executable. Check custom configuration files and any hand-edited server entries separately.
 
-GRAI records the installed CLI in `$GRAI_HOME/run/installed.json`. A client with an older copy can still connect to a running newer daemon. Copies that support the record refuse to start an older daemon while the recorded installation can be verified. This guards against an accidental rollback. Any program that can write to GRAI's home can change the record.
+GRAI records the installed CLI in `$GRAI_HOME/run/installed.json`. A client with an older copy can still connect to a running newer daemon. Copies that support the record refuse to start an older daemon while the recorded installation can be verified. This guards against an accidental rollback. Any program that can write to GRAI's home can change the record. Claude Desktop's extension therefore starts the recorded CLI only if macOS confirms that GateRook signed it and it reports the recorded version. Otherwise it uses its own copy.
 
 For an intentional rollback, run `grai update --apply --version vX.Y.Z --allow-downgrade` with the exact version you want. The `--force` option allows reinstalling the same version. It cannot authorize a downgrade. **Check vault compatibility first.** A binary rollback leaves the upgraded database and keyring in place. Older releases that only understand vault format 1 cannot open format 2. From the first release with automatic updates on, GRAI refuses a database that a later release has converted and changes nothing in it.
 
