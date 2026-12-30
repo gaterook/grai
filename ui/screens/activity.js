@@ -1,3 +1,4 @@
+import { clientApp, createLogoBadge } from './transport.js';
 import { activityTime, activityMatches, activityOutcome, activityBuckets, activityTraces, activityExport } from './activity-data.js';
 
 // The host owns the transport and the masked detail drawer. Only summary rows
@@ -297,11 +298,12 @@ export function mountActivity(win, actions) {
       if (['prod', 'stage', 'dev'].includes(env)) add(connection, 'span', 'gw-env gw-env--' + env, env.toUpperCase());
       const app = add(tr, 'td');
       const client = String(row.client || 'Unknown');
-      const mark = /codex/i.test(client) ? 'codex' : /claude/i.test(client) ? 'claude' : '';
+      const known = clientApp(client);
       const line = add(app, 'div', 'grai-log-app');
-      add(line, 'span', 'gw-client-mark gw-client-mark--sm' + (mark ? ' gw-client-mark--' + mark : ''),
-        mark === 'codex' ? 'Cx' : mark ? 'Cl' : client.charAt(0).toUpperCase());
-      add(line, 'span', 'grai-log-value', client).title = client;
+      const logo = createLogoBadge(doc, known?.iconUrl, 'grai-logo-badge--sm');
+      if (logo) line.appendChild(logo);
+      else add(line, 'span', 'gw-client-mark gw-client-mark--sm', client.charAt(0).toUpperCase());
+      add(line, 'span', 'grai-log-value', known?.title || client).title = client;
       const endpoint = add(app, 'div', 'grai-log-app gw-text-caption gw-mono');
       icon(endpoint, 'route');
       add(endpoint, 'span', '', row.endpoint || 'default');

@@ -1,10 +1,10 @@
-import { createLogoBadge, fallbackIconUrlForType, pickIconSrc } from './transport.js';
+import { clientApp, createLogoBadge, fallbackIconUrlForType, pickIconSrc } from './transport.js';
 
 const GRAI_APPS = [
-  { id: 'codex', name: 'Codex', mark: 'Cx', tone: 'codex', review: 'Stage the local GRAI plugin and register it using the Codex CLI.' },
-  { id: 'claude-desktop', name: 'Claude Desktop', mark: 'CD', tone: 'claude', review: 'Build the GRAI extension on this computer. Open the bundle in Claude Desktop to finish installing it.' },
-  { id: 'cursor', name: 'Cursor', mark: 'Cu', tone: 'cursor', review: 'Add the GRAI MCP server to your Cursor configuration.' },
-  { id: 'claude-code', name: 'Claude Code', mark: 'CC', tone: 'claude', review: 'Stage the local GRAI plugin and register it using the Claude CLI.' },
+  { id: 'codex', name: 'Codex', review: 'Stage the local GRAI plugin and register it using the Codex CLI.' },
+  { id: 'claude-desktop', name: 'Claude Desktop', review: 'Build the GRAI extension on this computer. Open the bundle in Claude Desktop to finish installing it.' },
+  { id: 'cursor', name: 'Grok Build', review: 'Add the GRAI MCP server to the configuration of Grok Build, formerly Cursor.' },
+  { id: 'claude-code', name: 'Claude Code', review: 'Stage the local GRAI plugin and register it using the Claude CLI.' },
 ];
 function mapElement(doc, tag, className, text) {
   const el = doc.createElement(tag);
@@ -101,8 +101,8 @@ export function mountOverview(win, actions) {
   const keyOf = conn => conn.id || conn.name;
   // Match display names as well as the labels written by grai clients connect.
   // Authorization and grant changes always use the original grant ID.
-  const presetFor = client => GRAI_APPS.find(app => app.id === client.name?.toLowerCase().replace(/ /g, '-'));
-  const titleFor = client => presetFor(client)?.name || client.name || client.client || 'Unknown app';
+  const presetFor = client => GRAI_APPS.find(app => app.name === clientApp(client.name)?.title);
+  const titleFor = client => clientApp(client.name)?.title || client.name || client.client || 'Unknown app';
   function status(text, tone = 'neutral') {
     const line = el('span', 'gw-status gw-status--' + tone);
     line.appendChild(el('span', 'gw-status__dot'));
@@ -114,6 +114,11 @@ export function mountOverview(win, actions) {
     const tile = createLogoBadge(doc, src) || el('span', '', (conn.typeName || conn.type || 'DB').slice(0, 2).toUpperCase());
     tile.className = 'gw-icon-tile gw-icon-tile--lg ' + (src ? 'gw-icon-tile--mark' : 'gw-icon-tile--neutral');
     return tile;
+  }
+  function appMark(id, name) {
+    const tile = createLogoBadge(doc, clientApp(id)?.iconUrl);
+    if (tile) tile.className = 'gw-icon-tile gw-icon-tile--lg gw-icon-tile--mark';
+    return tile || el('span', 'gw-icon-tile gw-icon-tile--lg gw-icon-tile--neutral', name.slice(0, 2).toUpperCase());
   }
   function iconButton(text, source, fn) {
     const b = button('', fn, 'gw-btn gw-btn--icon gw-btn--ghost gw-btn--sm ' + network('settings'));
@@ -381,10 +386,9 @@ export function mountOverview(win, actions) {
       const unconfigured = missing.includes(item);
       const preset = unconfigured ? item : presetFor(item);
       const name = unconfigured ? preset.name : titleFor(item);
-      const logo = el('span', 'gw-client-mark gw-client-mark--' + (preset?.tone || 'generic'), preset?.mark || name.slice(0, 2).toUpperCase());
       const li = el('li');
       const active = !unconfigured && granted(item);
-      const { card, label } = cardNode('app', item, active, logo, name, unconfigured);
+      const { card, label } = cardNode('app', item, active, appMark(unconfigured ? preset.id : item.name, name), name, unconfigured);
       label.appendChild(status(unconfigured ? 'Not connected' : !active ? 'Revoked' : endpoint?.enabled === false ? 'Endpoint paused' : 'Grant active', active && endpoint?.enabled ? 'success' : 'neutral'));
       card.appendChild(button(unconfigured ? 'Connect' : 'Manage', () => unconfigured ? setupApp(preset) : manageApp(item)));
       li.appendChild(card);

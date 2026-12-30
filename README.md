@@ -1,13 +1,13 @@
 # GRAI — GateRook AI Development Kit
 
-GRAI is a local MCP gateway connecting **53 connector types** (49 downloadable Go drivers, three JDBC drivers and the built-in Go `mcp-server`) and **71 compatible service cards** (124 total) to **Codex**, **Claude Desktop**, **Claude Code**, and **Cursor** across **macOS**, **Linux**, and **Windows** (`amd64` and `arm64`).
+GRAI is a local MCP gateway connecting **53 connector types** (49 downloadable Go drivers, three JDBC drivers and the built-in Go `mcp-server`) and **71 compatible service cards** (124 total) to **Codex**, **Claude Desktop**, **Claude Code**, and **Grok Build** (formerly Cursor) across **macOS**, **Linux**, and **Windows** (`amd64` and `arm64`).
 
 ## Key Capabilities
 
 - **Zero credentials in chat:** Secrets are imported directly by the local daemon from local files (`--dotenv`, `--properties`, `--yaml`, `--json`, `--pgpass`, `--whole`, `--parse-dsn`), environment variables, secret stores (`vault://`, `aws-sm://`, `gcp-sm://`, `azure-kv://`), or submitted via browser WebCrypto (`ECDH P-256 + HKDF-SHA256 + AES-256-GCM`).
 - **Zero-prompt OS-protected master key (no PIN, TouchID, Windows Hello, or root):** On supported platforms, GRAI stores its 256-bit vault master key automatically in the OS keystore without interactive prompts or elevation — **Windows DPAPI** (`CRYPTPROTECT_UI_FORBIDDEN` + owner-only NTFS DACL), **Developer-ID-signed macOS Keychain** (`Security.framework` with user interaction disabled), or an **unlocked Linux Freedesktop Secret Service** (`org.freedesktop.secrets` over pure-Go D-Bus, never invoking `Unlock()`). When no OS keystore is available on initial creation (for example, headless Linux, SSH, containers, or unsigned local development builds), GRAI falls back to a hardened owner-only `~/.grai/vault/master.key` (`0600`, `O_NOFOLLOW`, owner UID check on Unix; owner-only NTFS DACL on Windows). Only the person approves, in GRAI's own page (a card in the chat can decline a request or open it in GRAI), with exact action previews, `ActionInspector` hidden/confusable Unicode detection, canonical SHA-256 digest verification (`digestPrefix >= 8`), live pre-execution re-verification, and a tamper-evident hash-chained SQLite audit log.
 - **Single unified endpoint:** One `default` endpoint serves all `DEV`, `STAGE`, and `PROD` connections together — no separate endpoints to create or switch between. Policies, tool modes, row/timeout limits, secret/PII masking, and approval badges are separated cleanly per connection (`name`, connector `type`, and `env`).
-- **Single shared local daemon:** Multiple MCP hosts (Codex + Claude Desktop + Claude Code + Cursor) multiplex cleanly onto one lightweight daemon (`~/.grai/run/daemon.sock` on macOS/Linux; owner-only Named Pipe on Windows). Go workers start on demand. Only DuckDB, H2 and Microsoft Access start the shared JVM host. Idle workers shut down automatically.
+- **Single shared local daemon:** Multiple MCP hosts (Codex + Claude Desktop + Claude Code + Grok Build, formerly Cursor) multiplex cleanly onto one lightweight daemon (`~/.grai/run/daemon.sock` on macOS/Linux; owner-only Named Pipe on Windows). Go workers start on demand. Only DuckDB, H2 and Microsoft Access start the shared JVM host. Idle workers shut down automatically.
 - **Self-updates.** Check with `grai update --check`. Applying an update checks the archive's SHA-256, replaces the executable, refreshes client setups and restarts the daemon. See [how GRAI verifies releases](docs/release-verification.md).
 
 ## Quick Install
@@ -89,7 +89,7 @@ grai clients connect claude-desktop --config-json
 # Claude Code (local plugin marketplace)
 grai clients connect claude-code
 
-# Cursor (merges ~/.cursor/mcp.json preserving existing servers)
+# Grok Build, formerly Cursor (merges ~/.cursor/mcp.json preserving existing servers)
 grai clients connect cursor
 ```
 
@@ -140,7 +140,7 @@ The host can pause or resume access. Open **Details** to revoke it. **Manage** c
 
 ## macOS permissions
 
-macOS normally counts a program as a part of the app that started it and gives it the permissions of that app. GRAI's daemon answers for itself instead. Whether Codex, Claude, Cursor or a terminal started it, the daemon, its connectors and its MCP servers get none of the permissions that you gave that app. When one of them needs something that macOS protects, macOS asks you about **grai**.
+macOS normally counts a program as a part of the app that started it and gives it the permissions of that app. GRAI's daemon answers for itself instead. Whether Codex, Claude, Grok Build or a terminal started it, the daemon, its connectors and its MCP servers get none of the permissions that you gave that app. When one of them needs something that macOS protects, macOS asks you about **grai**.
 
 | What GRAI needs | What you see | Where to change it in **System Settings → Privacy & Security** |
 | --- | --- | --- |
@@ -173,7 +173,7 @@ Use HTTPS for release and Java mirrors (`GRAI_BASE_URL`, `GRAI_JAVA_BASE_URL`) a
 
 ## Uninstall
 
-Run **one** of the following commands with the same `GRAI_HOME` as the installation (default `~/.grai`). Both commands automatically stop GRAI and disconnect its MCP bridges. You can leave Codex, Claude and Cursor open. Finish any active tool calls before uninstalling.
+Run **one** of the following commands with the same `GRAI_HOME` as the installation (default `~/.grai`). Both commands automatically stop GRAI and disconnect its MCP bridges. You can leave Codex, Claude and Grok Build open. Finish any active tool calls before uninstalling.
 
 | Command | What happens |
 | --- | --- |
@@ -184,7 +184,7 @@ After a normal uninstall, reinstall with the same home and reconnect each client
 
 **Before purging**, check whether backups depend on the same master key. Removing it from macOS Keychain or Linux Secret Service makes those backups unreadable. If GRAI cannot access the keystore, it keeps the vault and database so you can retry from a session with access.
 
-Both commands remove matching GRAI entries from the default Codex, Cursor and Claude Desktop configuration files. GRAI uses the Codex and Claude Code CLIs to unregister its dedicated local plugin marketplaces when available. Review any manual cleanup notices. Remove extensions installed from a `.mcpb` in Claude Desktop itself and check any custom `--config` or `--output` locations separately.
+Both commands remove matching GRAI entries from the default Codex, Grok Build and Claude Desktop configuration files. GRAI uses the Codex and Claude Code CLIs to unregister its dedicated local plugin marketplaces when available. Review any manual cleanup notices. Remove extensions installed from a `.mcpb` in Claude Desktop itself and check any custom `--config` or `--output` locations separately.
 
 System Java, shared `PATH` entries, external secret sources and unrelated files in `GRAI_HOME` are preserved. On Windows the executable is renamed and a PowerShell helper deletes it after the command exits.
 

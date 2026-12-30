@@ -16,6 +16,7 @@ import {
   maskedNotice,
   renderInspectedText,
   requestTextNotice,
+  clientApp,
 } from '../screens/transport.js';
 import { mountApprovalCard, readApprovalCard } from '../screens/approval-card.js';
 import {
@@ -490,7 +491,7 @@ test('all single-file templates obey strict CSP placeholders, zero inline handle
     if (name === 'console') {
       for (const src of [overviewSrc, insightsSrc, activityDataSrc, activitySrc]) {
         assert.doesNotMatch(src, /\.innerHTML|\beval\(|new Function\(/);
-        parts.push(src.replace(/^import\s+\{[^}]*\}\s+from\s+['"]\.\/(transport|activity-data)\.js['"];?\s*\n?/ms, '').replace(/^export\s+/gm, ''));
+        parts.push(src.replace(/^import\s+\{[^}]*\}\s+from\s+['"]\.\/(transport|activity-data)\.js['"];?\s*\n?/gm, '').replace(/^export\s+/gm, ''));
       }
     }
     parts.push(screenInline.trim());
@@ -1196,6 +1197,21 @@ test('credentials follow the username in flat and conditional connector schemas'
     const pointers = fields.map(f => f.pointer).filter(p => p.startsWith('/auth/') || expected.includes(p));
     assert.deepEqual(pointers, expected, name);
   }
+});
+
+test('AI apps have the name and the logo that people know them by', async () => {
+  for (const [name, title, file] of [
+    ['gaterook', 'GateRook', 'logo-mark.svg'],
+    ['codex', 'Codex', 'codex.png'],
+    ['Claude Desktop', 'Claude Desktop', 'claude-desktop.png'],
+    ['claude-code', 'Claude Code', 'claude-desktop.png'],
+    ['cursor', 'Grok Build', 'cursor.png'],
+  ]) {
+    assert.deepEqual(clientApp(name), { title, iconUrl: '/assets/integrations/' + file });
+    await readFile(new URL('../assets/' + (file === 'logo-mark.svg' ? '' : 'integrations/') + file, import.meta.url));
+  }
+  // An app chooses its own name, so nothing that only looks like a known one gets its logo.
+  for (const name of ['codex-helper', 'my codex', 'constructor', '', undefined]) assert.equal(clientApp(name), null);
 });
 
 // ── 6. Console Screen Tests ──
@@ -4484,7 +4500,8 @@ test('overview maps real services and grants to default, filters locally and dee
   h.win.location.assign = url => { destination = url; };
   assert.equal(h.el('endpoint-counts').textContent, '1 enabled service · 1 active grant');
   assert.match(h.el('map-apps').textContent, /CodexGrant active/);
-  assert.match(h.el('map-apps').textContent, /CursorRevoked/);
+  assert.match(h.el('map-apps').textContent, /Grok BuildRevoked/);
+  assert.doesNotMatch(h.el('map-apps').textContent, /Cursor|GRGrok/, 'the renamed app keeps its logo');
   const services = h.el('map-services');
   assert.equal(services.querySelectorAll('[data-service]').length, 2);
   services.querySelector('button').click();
