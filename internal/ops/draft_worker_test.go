@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -593,5 +594,21 @@ func TestDraftWorkerFailure(t *testing.T) {
 	}
 	if got := draftStartFailure(errors.New("no worker")); got.Code != "RUNTIME_UNAVAILABLE" {
 		t.Fatalf("no worker: %+v", got)
+	}
+}
+
+// GRAI's page must not give up before the core knows how a test ended.
+func TestPageWaitsLongerThanAConnectorTest(t *testing.T) {
+	js, err := os.ReadFile("../../ui/screens/transport.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^export const TEST_TIMEOUT_MS = ([0-9_]+);$`).FindSubmatch(js)
+	if m == nil {
+		t.Fatal("TEST_TIMEOUT_MS is missing")
+	}
+	ms, err := strconv.Atoi(strings.ReplaceAll(string(m[1]), "_", ""))
+	if page, core := time.Duration(ms)*time.Millisecond, connectorTestTimeout+draftCallGrace; err != nil || page <= core {
+		t.Fatalf("the page waits %s for a test that may take %s", page, core)
 	}
 }

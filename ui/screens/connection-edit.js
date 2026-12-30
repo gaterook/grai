@@ -5,6 +5,7 @@ import {
   isNonEmptyString,
   isRecord,
   pickIconSrc,
+  TEST_TIMEOUT_MS,
 } from './transport.js';
 import {
   applyEnvDefaultsToMap,
@@ -28,7 +29,6 @@ import {
 } from './form-helpers.js';
 
 const EDIT_OPTIONAL_HOST_SECTIONS = new Set(['sshTunnel', 'jump']);
-const EDIT_TEST_TIMEOUT_MS = 25_000;
 const EDIT_HEALTH_TIMEOUT_MS = 20_000;
 
 const MODE_META = Object.freeze({
@@ -1975,7 +1975,7 @@ export function mountConnectionEdit(win, options = {}) {
           trustHostKey,
         },
         {},
-        EDIT_TEST_TIMEOUT_MS,
+        TEST_TIMEOUT_MS,
       );
       if (destroyed) return;
 

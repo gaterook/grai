@@ -31,8 +31,9 @@ const (
 
 // Variables for tests.
 var (
-	// connectorTestTimeout is the time a worker has for connector/test.
-	connectorTestTimeout = 15 * time.Second
+	// connectorTestTimeout is the time a worker has for connector/test. GRAI's page
+	// (TEST_TIMEOUT_MS in ui/screens) and the CLI (daemon.CallCLIIfRunning) wait longer.
+	connectorTestTimeout = 30 * time.Second
 	// draftCallGrace is how much longer the core waits for a disposable
 	// worker than the worker's own deadline before it stops the worker.
 	draftCallGrace = 5 * time.Second

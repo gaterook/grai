@@ -791,7 +791,7 @@ func CallCLIIfRunning(ctx context.Context, homeDir, method string, params any, o
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	} else {
-		_ = conn.SetDeadline(time.Now().Add(60 * time.Second))
+		_ = conn.SetDeadline(time.Now().Add(90 * time.Second))
 	}
 
 	hs, _ := json.Marshal(handshakeMsg{Channel: "cli"})

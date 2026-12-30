@@ -6,6 +6,7 @@ import {
   isNonEmptyString,
   isRecord,
   pickIconSrc,
+  TEST_TIMEOUT_MS,
 } from './transport.js';
 import {
   applyEnvDefaultsToMap,
@@ -2362,8 +2363,8 @@ export function mountConnectionForm(win, options = {}) {
 
       if (action === 'test') {
         const res = transport.mode === 'loopback'
-          ? await transport.requestHttp('POST', '/api/connections/test', payload, {}, 25000)
-          : await transport.callTool('connection_form_test', payload);
+          ? await transport.requestHttp('POST', '/api/connections/test', payload, {}, TEST_TIMEOUT_MS)
+          : await transport.callTool('connection_form_test', payload, TEST_TIMEOUT_MS);
         if (res?.isError === true) throw new Error('Connection test failed.');
         const outcome = isRecord(res?.structuredContent) ? res.structuredContent : res;
         // One-time ticket consumed; clear local ticket so Save fetches a fresh one unless server sent nextTicket.

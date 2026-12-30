@@ -8,6 +8,8 @@
 
 export const PROTOCOL_VERSION = '2026-01-26';
 export const REQUEST_TIMEOUT_MS = 10_000;
+// GRAI gives a connector 30 s for a test and needs a moment to start it.
+export const TEST_TIMEOUT_MS = 55_000;
 export const POLL_INTERVAL_MS = 5_000;
 
 export const WIDGET_SECRET_ALG = 'ECDH-P256-HKDF-AES256GCM';
