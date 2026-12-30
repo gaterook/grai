@@ -38,6 +38,10 @@ type sharingRuntime struct {
 	cancel    context.CancelFunc
 	workers   sync.WaitGroup
 	closed    bool
+	// active counts the shared calls and data channels in progress. codeSent is
+	// when a person last asked for a sign-in code they have not used yet.
+	active   atomic.Int64
+	codeSent atomic.Pointer[time.Time]
 }
 
 const sharingKey = "sharing.session.v1"
@@ -106,7 +110,12 @@ func (e *Engine) SharingCode(ctx context.Context, in teams.SignIn) error {
 	if e.SharingActive() {
 		return ErrAccessDenied
 	}
-	return teams.SendCode(ctx, in)
+	if err := teams.SendCode(ctx, in); err != nil {
+		return err
+	}
+	now := time.Now()
+	e.sharing.codeSent.Store(&now)
+	return nil
 }
 
 func (e *Engine) SharingLogin(ctx context.Context, in teams.SignIn) error {
@@ -124,6 +133,7 @@ func (e *Engine) SharingLogin(ctx context.Context, in teams.SignIn) error {
 		_ = a.Logout(ctx)
 		return err
 	}
+	r.codeSent.Store(nil)
 	e.listenSharing(a)
 	e.emitToolsChanged()
 	return nil

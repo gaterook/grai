@@ -43,7 +43,7 @@ func EnsureDaemon(ctx context.Context, homeDir, exePath string) (Meta, error) {
 
 	if meta, alive, err := probeAfterRepair(ctx, homeDir); err != nil {
 		return Meta{}, err
-	} else if alive && !needsRestart(meta) {
+	} else if alive && !outdated(homeDir, exePath, meta) {
 		return meta, nil
 	}
 	return startLocked(ctx, homeDir, exePath, "", false)
@@ -76,7 +76,7 @@ func startLocked(ctx context.Context, homeDir, exePath, installed string, downgr
 		if installed != "" && !downgrade && updater.CompareSemver(meta.Version, installed) > 0 {
 			return meta, nil
 		}
-		if installed == "" && !needsRestart(meta) {
+		if installed == "" && !outdated(homeDir, exePath, meta) {
 			return meta, nil
 		}
 		var old Meta
@@ -93,6 +93,24 @@ func startLocked(ctx context.Context, homeDir, exePath, installed string, downgr
 		}
 	}
 	return spawnDaemon(ctx, homeDir, exePath, installed)
+}
+
+// outdated reports whether this process should replace the running daemon with
+// one of exe. That is never so after GRAI went back to an earlier release: a
+// bridge that started before still runs the newer code, but its executable is
+// the earlier release now. It would stop the good daemon again and again.
+func outdated(home, exe string, meta Meta) bool {
+	return needsRestart(meta) && !wentBack(home, exe)
+}
+
+func wentBack(home, exe string) bool {
+	rec, err := updater.ReadInstallRecord(home)
+	if err != nil || updater.CompareSemver(rec.Version, version.Version) >= 0 {
+		return false
+	}
+	a, errA := os.Stat(rec.Path)
+	b, errB := os.Stat(exe)
+	return errA == nil && errB == nil && os.SameFile(a, b)
 }
 
 func needsRestart(meta Meta) bool {

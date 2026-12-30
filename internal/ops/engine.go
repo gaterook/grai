@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -91,6 +92,8 @@ type Config struct {
 // Engine is the single typed control-plane & execution engine behind MCP, CLI, and Web UI.
 type Engine struct {
 	sharing             sharingRuntime
+	updatesOff          atomic.Value // string, see SetUpdatesOff
+	callGate            atomic.Pointer[func() (func(), bool)]
 	environmentSettings []string
 
 	auditCheck  sync.WaitGroup
@@ -687,8 +690,13 @@ func (e *Engine) Status(ctx context.Context) (StatusReport, error) {
 	upd := e.lastUpdate
 	e.mu.RUnlock()
 
+	automatic, err := e.AutomaticUpdates(ctx)
+	if err != nil {
+		return StatusReport{}, err
+	}
 	javaPath, javaMajor := e.javaRuntime()
 	rep := StatusReport{
+		AutomaticUpdates:    &automatic,
 		EnvironmentSettings: append([]string(nil), e.environmentSettings...),
 		Integrity:           e.store.IntegrityStatus(),
 		Running:             true,
@@ -1709,6 +1717,7 @@ func (e *Engine) consoleSnapshot(ctx context.Context, clientName string, forPers
 		}
 	}
 	if !forPerson {
+		st.AutomaticUpdates = nil // The person's setting, not the model's.
 		// The widget gets no alarm identifiers, paths or system errors.
 		st.Integrity = store.IntegrityStatus{OK: st.Integrity.OK, AlarmsDropped: st.Integrity.AlarmsDropped}
 		if e.store.IntegrityHold() != nil {

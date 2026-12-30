@@ -1,5 +1,8 @@
 package store
 
+// Automatic updates go back to the previous release only while the layout of the
+// data is the same (DataFormat). A change that an earlier release cannot read
+// needs a new number in schema_migrations.
 const schemaV1SQL = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
 	version    INTEGER PRIMARY KEY,

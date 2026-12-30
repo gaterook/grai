@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/gaterook/grai/internal/autoupdate"
 	"github.com/gaterook/grai/internal/clients"
 	"github.com/gaterook/grai/internal/daemon"
 	"github.com/gaterook/grai/internal/ops"
@@ -19,6 +20,9 @@ type installationInfo struct {
 	Installation      updater.InstallStatus `json:"installation"`
 	OlderClientCopies []clients.ClientCopy  `json:"olderClientCopies,omitempty"`
 	KeptJavaRuntimes  []string              `json:"keptJavaRuntimes,omitempty"`
+	// LastAutomaticUpdate is for a GRAI that does not run, above all one that an
+	// automatic update left like that.
+	LastAutomaticUpdate string `json:"lastAutomaticUpdate,omitempty"`
 }
 
 func inspectCLI(home string) installationInfo {
@@ -27,7 +31,11 @@ func inspectCLI(home string) installationInfo {
 	if ins.InPlace {
 		v = ins.Record.Version
 	}
-	return installationInfo{Installation: ins, OlderClientCopies: clients.OlderClientCopies(v), KeptJavaRuntimes: packages.KeptJavaRuntimes(home)}
+	info := installationInfo{Installation: ins, OlderClientCopies: clients.OlderClientCopies(v), KeptJavaRuntimes: packages.KeptJavaRuntimes(home)}
+	if st, err := autoupdate.Load(home); err == nil {
+		info.LastAutomaticUpdate = st.Text(v, false, time.Now())
+	}
+	return info
 }
 
 func (i installationInfo) checks() []ops.DoctorCheck {

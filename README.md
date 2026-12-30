@@ -8,7 +8,7 @@ GRAI is a local MCP gateway connecting **53 connector types** (49 downloadable G
 - **Zero-prompt OS-protected master key (no PIN, TouchID, Windows Hello, or root):** On supported platforms, GRAI stores its 256-bit vault master key automatically in the OS keystore without interactive prompts or elevation — **Windows DPAPI** (`CRYPTPROTECT_UI_FORBIDDEN` + owner-only NTFS DACL), **Developer-ID-signed macOS Keychain** (`Security.framework` with user interaction disabled), or an **unlocked Linux Freedesktop Secret Service** (`org.freedesktop.secrets` over pure-Go D-Bus, never invoking `Unlock()`). When no OS keystore is available on initial creation (for example, headless Linux, SSH, containers, or unsigned local development builds), GRAI falls back to a hardened owner-only `~/.grai/vault/master.key` (`0600`, `O_NOFOLLOW`, owner UID check on Unix; owner-only NTFS DACL on Windows). Only the person approves, in GRAI's own page (a card in the chat can decline a request or open it in GRAI), with exact action previews, `ActionInspector` hidden/confusable Unicode detection, canonical SHA-256 digest verification (`digestPrefix >= 8`), live pre-execution re-verification, and a tamper-evident hash-chained SQLite audit log.
 - **Single unified endpoint:** One `default` endpoint serves all `DEV`, `STAGE`, and `PROD` connections together — no separate endpoints to create or switch between. Policies, tool modes, row/timeout limits, secret/PII masking, and approval badges are separated cleanly per connection (`name`, connector `type`, and `env`).
 - **Single shared local daemon:** Multiple MCP hosts (Codex + Claude Desktop + Claude Code + Grok Build, formerly Cursor) multiplex cleanly onto one lightweight daemon (`~/.grai/run/daemon.sock` on macOS/Linux; owner-only Named Pipe on Windows). Go workers start on demand. Only DuckDB, H2 and Microsoft Access start the shared JVM host. Idle workers shut down automatically.
-- **Self-updates.** Check with `grai update --check`. Applying an update checks the archive's SHA-256, replaces the executable, refreshes client setups and restarts the daemon. See [how GRAI verifies releases](docs/release-verification.md).
+- **Self-updates.** An installed release updates itself while nobody uses it. It installs only releases with GRAI's signature and goes back if the new one does not start. See [Updates](#updates) and [how GRAI verifies releases](docs/release-verification.md).
 
 ## Quick Install
 
@@ -157,6 +157,25 @@ macOS normally counts a program as a part of the app that started it and gives i
 
 ## Updates
 
+GRAI updates itself when it was installed from a signed release. It waits until it is idle: no call or shared call runs, no request waits for you, no connection is being prepared, and nobody used GRAI for 10 minutes or its page for 30. Your AI apps stay connected. What they ask during the restart, which takes a few seconds, waits or fails with a message that nothing ran.
+
+**Settings → Updates** and `grai status` show the version and what happened last. **Activity** has an entry for each automatic update. Turn it off in Settings or with `grai update --automatic off` in your terminal. AI apps cannot change this. `GRAI_NO_AUTO_UPDATE=1` in the environment of GRAI turns off automatic updates and the checks for them.
+
+If an update cannot be installed, GRAI keeps the current version and waits longer after each try, from an hour up to a week. If the new version does not start, GRAI goes back to the previous one and does not try that version again by itself. It does not go back if the new version has already converted GRAI's data. `grai status` then says so. Install a later release with `grai update --apply`.
+
+GRAI leaves the update to you in these cases, and says why:
+
+- It is a development build, or it runs from Claude Desktop's extension or another place than the recorded installation.
+- You cannot replace its executable, for example because it belongs to an administrator or a package manager.
+- `GRAI_UPDATE_URL`, `GRAI_REPO` or `GRAI_BASE_URL` is set, or GRAI was installed from a mirror.
+- You went back to an earlier version on purpose. The next `grai update --apply` ends this.
+- Claude Desktop's extension has the same version as the installed GRAI. Its copy would no longer start GRAI after the update, and only you can update it.
+- GRAI's records need your review.
+
+An automatic update does not run the programs of Codex and Claude Code. Their plugins use the installed CLI and work with the new version. Run `grai clients refresh` to give them the plugin files of the new version too.
+
+### Update by hand
+
 Run `grai update --check` to check for a newer release and `grai update --apply` to install it. Read any notices after installation. If refreshing a client or restarting the daemon fails, the new CLI is already installed. Check `grai status` and retry client setup with `grai clients refresh`.
 
 - **Codex and Claude Code** plugins use the installed CLI's absolute path. Restart the app after updating and follow any printed instructions if it still runs an older copy. To print client commands without running them, use `grai clients refresh --no-cli`. This still updates GRAI's plugin files and managed configuration entries.
@@ -215,6 +234,7 @@ grai clients connect <codex|claude-desktop|claude-code|cursor>
 grai clients refresh [--no-cli] [--json]
 grai clients forget-gaterook    # Sign out GateRook development builds and ask for the code again
 grai update [--check|--apply] [--version vX.Y.Z] [--url <manifest-or-release-url>] [--force] [--allow-downgrade]
+grai update --automatic on|off  # Let GRAI update itself, only in your terminal
 grai uninstall                  # Remove GRAI and keep local data for reinstall
 grai uninstall --purge          # Also permanently delete local data and the vault key
 grai version [--json]

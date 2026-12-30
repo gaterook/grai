@@ -115,6 +115,7 @@ type Server struct {
 	openBrowser func(string) error
 	lastOpened  map[string]time.Time
 	openTimes   map[bool][]time.Time // keyed by "is an approval page"
+	gate        func() (leave func(), ok bool)
 	// openFailed records when OpenInBrowser last could not open a page, by openKey.
 	openFailed         map[string]time.Time
 	lastTerminalSignIn time.Time
@@ -646,6 +647,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/audit/verify", s.apiGuard(s.apiVerifyAudit))
 	mux.HandleFunc("GET /api/audit/{id}", s.apiGuard(s.apiActivityDetail))
 
+	mux.HandleFunc("POST /api/updates/automatic", s.apiGuard(s.apiAutomaticUpdates))
+
 	mux.HandleFunc("GET /api/integrity", s.apiGuard(s.apiIntegrity))
 	mux.HandleFunc("POST /api/integrity/accept", s.apiGuard(s.apiAcceptIntegrity))
 
@@ -814,7 +817,49 @@ func (s *Server) authenticatePage(w http.ResponseWriter, r *http.Request) bool {
 		s.signInRequired(w)
 		return false
 	}
+	leave, ok := s.enter()
+	if !ok {
+		http.Error(w, restartingText, http.StatusServiceUnavailable)
+		return false
+	}
+	leave()
 	return true
+}
+
+const restartingText = "GRAI is restarting to update itself. Open it again in a few seconds."
+
+// SetGate tells the daemon about each request of a signed-in browser. An
+// automatic update waits until nobody uses the page, and refuses requests that
+// arrive after it began. Set it before the page starts.
+func (s *Server) SetGate(gate func() (leave func(), ok bool)) { s.gate = gate }
+
+func (s *Server) enter() (leave func(), ok bool) {
+	if s.gate == nil {
+		return func() {}, true
+	}
+	return s.gate()
+}
+
+// Busy says what a restart would interrupt besides requests, or "".
+func (s *Server) Busy() string {
+	s.linkMu.Lock()
+	now := time.Now()
+	for _, link := range s.signInLinks {
+		if !link.used && now.Before(link.expires) {
+			s.linkMu.Unlock()
+			return "a browser is signing in"
+		}
+	}
+	s.linkMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cancelPicker != nil {
+		return "a file dialog is open"
+	}
+	if s.downloads != nil && s.downloads.busy() {
+		return "a connector is being downloaded"
+	}
+	return ""
 }
 
 // signInScript stores the session's CSRF token in the storage of GRAI's origin, which
@@ -1015,6 +1060,12 @@ func (s *Server) apiGuard(next http.HandlerFunc) http.HandlerFunc {
 			writeJSONError(w, http.StatusForbidden, "Missing or invalid X-GRAI-CSRF token. Sign in again: run `grai open` in a terminal.")
 			return
 		}
+		leave, ok := s.enter()
+		if !ok {
+			writeJSONError(w, http.StatusServiceUnavailable, restartingText)
+			return
+		}
+		defer leave()
 		next(w, r)
 	}
 }
@@ -1037,6 +1088,22 @@ func (s *Server) apiStatus(w http.ResponseWriter, r *http.Request) {
 		ActivityCount int `json:"activityCount"`
 		ClientCount   int `json:"clientCount"`
 	}{st, activity, clients})
+}
+
+func (s *Server) apiAutomaticUpdates(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		On *bool `json:"on"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil || body.On == nil {
+		writeJSONError(w, http.StatusBadRequest, "Choose on or off.")
+		return
+	}
+	setting, err := s.engine.SetAutomaticUpdates(r.Context(), *body.On, "loopback-user")
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "GRAI could not save this setting.")
+		return
+	}
+	writeJSON(w, http.StatusOK, setting)
 }
 
 func (s *Server) apiCatalog(w http.ResponseWriter, r *http.Request) {

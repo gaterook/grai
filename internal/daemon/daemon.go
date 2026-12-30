@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gaterook/grai/internal/autoupdate"
 	"github.com/gaterook/grai/internal/mcp"
 	"github.com/gaterook/grai/internal/ops"
 	"github.com/gaterook/grai/internal/packages"
@@ -112,6 +113,7 @@ type Daemon struct {
 	webSrv  *web.Server
 	ln      net.Listener
 	meta    Meta
+	gate    *gate
 
 	mu           sync.Mutex
 	socket       os.FileInfo
@@ -234,7 +236,10 @@ func Run(ctx context.Context, cfg RunConfig) error {
 		},
 		stopCh:   make(chan struct{}),
 		sessions: make(map[*mcp.Session]mcpBridge),
+		gate:     newGate(autoupdate.DefaultTiming(), time.Now),
 	}
+	webSrv.SetGate(d.gate.enterPage)
+	eng.SetCallGate(d.gate.enterCall)
 
 	if err := d.listen(); err != nil {
 		_ = webSrv.Close(context.Background())
@@ -258,7 +263,11 @@ func Run(ctx context.Context, cfg RunConfig) error {
 	bgCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go d.accept(bgCtx, d.ln)
-	d.backgroundWG.Go(func() { d.backgroundLoops(bgCtx, cfg.DisableBackgroundUpdateCheck) })
+	d.backgroundWG.Go(func() { d.backgroundLoops(bgCtx) })
+	if !cfg.DisableBackgroundUpdateCheck {
+		auto := newAutomatic(d)
+		d.backgroundWG.Go(func() { auto.loop(bgCtx, d.stopCh) })
+	}
 	if cfg.testReady != nil {
 		cfg.testReady(d)
 	}
@@ -285,24 +294,13 @@ func (d *Daemon) broadcastToolsChanged() {
 	}
 }
 
-func (d *Daemon) backgroundLoops(ctx context.Context, skipUpdates bool) {
+func (d *Daemon) backgroundLoops(ctx context.Context) {
 	repairTicker := time.NewTicker(5 * time.Second)
 	defer repairTicker.Stop()
 	expireTicker := time.NewTicker(15 * time.Second)
 	anchorTicker := time.NewTicker(60 * time.Second)
-	updateTicker := time.NewTicker(updater.DefaultCheckInterval)
 	defer expireTicker.Stop()
 	defer anchorTicker.Stop()
-	defer updateTicker.Stop()
-
-	// Initial background rate-limited update check (only if not disabled).
-	if !skipUpdates && !updater.AutoUpdateDisabled() {
-		d.backgroundWG.Go(func() {
-			checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
-			_, _ = d.engine.CheckUpdate(checkCtx, false)
-		})
-	}
 
 	for {
 		select {
@@ -316,12 +314,6 @@ func (d *Daemon) backgroundLoops(ctx context.Context, skipUpdates bool) {
 			_, _ = d.engine.ExpirePendingApprovals(ctx)
 		case <-anchorTicker.C:
 			_ = d.engine.AnchorAuditHead(ctx)
-		case <-updateTicker.C:
-			if !skipUpdates && !updater.AutoUpdateDisabled() {
-				checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-				_, _ = d.engine.CheckUpdate(checkCtx, false)
-				cancel()
-			}
 		}
 	}
 }
@@ -355,6 +347,11 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn) {
 
 	switch strings.ToLower(strings.TrimSpace(hs.Channel)) {
 	case web.GateRookConsoleChannel:
+		leave, ok := d.gate.enterPage()
+		if !ok {
+			return
+		}
+		defer leave()
 		// A single bounded handshake on the original socket. Never route
 		// this channel through a CLI request or an agent session.
 		if br.Buffered() == 0 {
@@ -366,6 +363,8 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn) {
 		_ = mcp.ServeSession(ctx, d.engine, d.webSrv, br, conn, mcp.SessionOptions{
 			ClientName:   hs.Client,
 			EndpointSlug: hs.Endpoint,
+			Gate:         d.gate.enterCall,
+			Restarting:   restartingMessage,
 			OnSessionStart: func(s *mcp.Session) {
 				d.sessMu.Lock()
 				d.sessions[s] = mcpBridge{conn: conn, exitOnUninstall: hs.ExitOnUninstall}
@@ -423,8 +422,14 @@ func (d *Daemon) serveCLIConn(ctx context.Context, br *bufio.Reader, w io.Writer
 		}
 
 		if req.Method == "shutdown" || req.Method == "drain_restart" {
-			var options struct{ Uninstall bool }
+			var options struct{ Uninstall, WhenIdle bool }
 			stopped := false
+			if req.Method == "drain_restart" && json.Unmarshal(req.Params, &options) == nil && options.WhenIdle {
+				if why := d.closeWhenIdle(ctx); why != "" {
+					_ = enc.Encode(cliResponse{ID: req.ID, OK: false, Error: why})
+					continue
+				}
+			}
 			if req.Method == "shutdown" && json.Unmarshal(req.Params, &options) == nil && options.Uninstall && uninstalling(d.homeDir) {
 				stopped = d.disconnectForUninstall()
 			}
@@ -435,7 +440,7 @@ func (d *Daemon) serveCLIConn(ctx context.Context, br *bufio.Reader, w io.Writer
 			return
 		}
 
-		res, callErr := d.dispatchCLI(ctx, req.Method, req.Params)
+		res, callErr := d.runCLI(ctx, req.Method, req.Params)
 
 		if callErr != nil {
 			resp := cliResponse{ID: req.ID, OK: false, Error: callErr.Error()}
@@ -804,6 +809,16 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 		}
 		_ = json.Unmarshal(params, &p)
 		return d.engine.CheckUpdate(ctx, p.Force)
+
+	case "update/automatic":
+		// grai update --automatic, which asks for a terminal.
+		var p struct {
+			On *bool `json:"on"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil || p.On == nil {
+			return nil, errors.New("choose on or off")
+		}
+		return d.engine.SetAutomaticUpdates(ctx, *p.On, "cli-user")
 
 	default:
 		return nil, fmt.Errorf("unknown daemon CLI method: %s", method)

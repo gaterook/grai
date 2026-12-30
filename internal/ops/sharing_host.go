@@ -86,7 +86,9 @@ func (e *Engine) listenSharing(account *teams.Account) {
 				return
 			case slots <- struct{}{}:
 			}
+			r.active.Add(1)
 			r.workers.Go(func() {
+				defer r.active.Add(-1)
 				defer func() { <-slots }()
 				run, stop := context.WithTimeout(ctx, 115*time.Second)
 				defer stop()
@@ -166,6 +168,11 @@ func sharedFailure(text string) json.RawMessage {
 
 func (e *Engine) serveSharedCall(ctx context.Context, msg teams.Message) json.RawMessage {
 	denied := sharedFailure("The host declined this call or access has changed.")
+	leave, ok := e.enterCall()
+	if !ok {
+		return sharedFailure("GRAI on the host is restarting to update itself. The call did not run. Try again in a minute.")
+	}
+	defer leave()
 	key := [2]string{msg.Share, msg.ID}
 	if _, exists := e.sharing.hostCalls.LoadOrStore(key, ctx); exists {
 		return denied

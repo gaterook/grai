@@ -34,6 +34,20 @@ Requests contain GRAI's version in `User-Agent` and, for the site, the `ETag` of
 
 After a release is public and verified, `scripts/release.sh publish` puts its `manifest.json` on the site. It adds one commit to `gh-pages` that changes only this file, never replaces a newer version and never forces a push. Then it waits up to 20 minutes until the site serves the file.
 
+## Automatic updates
+
+An automatic update uses the same code as `grai update --apply` for the signature, the digests and the version, and it refuses more. It installs only a signed release that is newer than the running one, in place of the recorded executable with the recorded SHA-256. Another source turns it off. The [README](../README.md#updates) lists all conditions.
+
+The idle daemon starts its own executable as a separate process. This process
+
+1. downloads and checks the release while GRAI goes on working,
+2. runs the new executable once with `version --json`, so that a release for another processor or system changes nothing,
+3. asks the daemon to stop, which refuses if somebody uses GRAI again,
+4. keeps a copy of the previous executable next to the new one and starts the new daemon, and
+5. deletes the copy after the new daemon answered with its version and an open vault and database for 10 seconds.
+
+Otherwise it puts the previous executable back. It first compares the layout of the database and the vault with the state before the update. An earlier GRAI never opens data that a newer one has converted. In that case the new version stays installed and `grai status` says what happened. The result is in `$GRAI_HOME/run/auto-update.json` and the output in `$GRAI_HOME/run/auto-update.log`.
+
 ## Choosing a source
 
 - For a mirror, use an HTTPS release directory in `GRAI_BASE_URL` and an HTTPS Java mirror in `GRAI_JAVA_BASE_URL`. For a GitHub repository, use `GRAI_REPO=OWNER/NAME`. For a custom update feed, pass an HTTPS manifest or GitHub Releases API URL to `grai update --url`.

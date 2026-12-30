@@ -246,9 +246,14 @@ type liveMCPClient struct {
 
 func startLiveMCP(t *testing.T, binPath, graiHome, clientName string) *liveMCPClient {
 	t.Helper()
+	return startLiveMCPWith(t, isolatedEnv(graiHome, ""), binPath, clientName)
+}
+
+func startLiveMCPWith(t *testing.T, env []string, binPath, clientName string) *liveMCPClient {
+	t.Helper()
 	cmd := exec.Command(binPath, "mcp", "--client", clientName)
 	cmd.Dir = repoRootDir
-	cmd.Env = isolatedEnv(graiHome, "")
+	cmd.Env = env
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatalf("mcp stdin pipe: %v", err)

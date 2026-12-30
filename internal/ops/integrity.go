@@ -40,6 +40,7 @@ func (e *Engine) ModelStatus(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	st.AutomaticUpdates = nil // The person's setting, not the model's.
 	i := st.Integrity
 	first := ""
 	if !i.OK || i.RecordProblem != "" {

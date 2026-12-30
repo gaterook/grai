@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -82,11 +81,12 @@ func startLogPath(home string) string {
 
 // Create a fresh file rather than following or truncating an existing link.
 // The caller holds the start lock.
-func newStartLog(home string) (*os.File, error) {
+func newStartLog(home string) (*os.File, error) { return newLog(home, startLogPath(home)) }
+
+func newLog(home, path string) (*os.File, error) {
 	if err := platform.EnsureOwnerDir(platform.RunDir(home)); err != nil {
 		return nil, err
 	}
-	path := startLogPath(home)
 	if info, err := os.Lstat(path); err == nil {
 		if !info.Mode().IsRegular() {
 			return nil, fmt.Errorf("daemon: %s is not a regular file", path)
@@ -167,28 +167,13 @@ func spawnDaemon(ctx context.Context, home, exe, installed string) (Meta, error)
 	if err := ctx.Err(); err != nil {
 		return Meta{}, err
 	}
-	logFile, err := newStartLog(home)
+	d, err := launchDaemon(home, exe)
 	if err != nil {
-		return Meta{}, fmt.Errorf("daemon: create startup log: %w", err)
-	}
-	// On macOS the daemon gives up the permissions of this process by itself, because an
-	// older GRAI can start it too. See internal/disclaim.
-	cmd := exec.Command(exe, "daemon", "--foreground")
-	platform.ConfigureDetached(cmd)
-	cmd.Stderr = logFile
-	cmd.Env = setEnvVar(os.Environ(), "GRAI_HOME", home)
-	if err := cmd.Start(); err != nil {
-		_ = logFile.Close()
-		return Meta{}, fmt.Errorf("daemon: spawn detached daemon (%s): %w", exe, err)
+		return Meta{}, err
 	}
 	// The child holds its own descriptor. Drop ours as soon as startup
 	// finishes so a long-lived bridge cannot keep the log open on Windows.
-	defer logFile.Close()
-	exited := make(chan struct{})
-	go func() {
-		_ = cmd.Wait()
-		close(exited)
-	}()
+	defer d.log.Close()
 	wait, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	for {
@@ -196,15 +181,15 @@ func spawnDaemon(ctx context.Context, home, exe, installed string) (Meta, error)
 		if err != nil && !errors.Is(err, errMetaMismatch) {
 			return Meta{}, err
 		}
-		if alive && ((installed == "" && !needsRestart(meta)) || (installed != "" && meta.Version == installed)) {
+		if alive && ((installed == "" && !outdated(home, exe, meta)) || (installed != "" && meta.Version == installed)) {
 			return meta, nil
 		}
 		select {
-		case <-exited:
-			if stat, err := logFile.Stat(); err == nil && stat.Size() > startLogLimit {
-				_ = logFile.Truncate(startLogLimit)
+		case <-d.exited:
+			if stat, err := d.log.Stat(); err == nil && stat.Size() > startLogLimit {
+				_ = d.log.Truncate(startLogLimit)
 			}
-			return Meta{}, startError(logFile)
+			return Meta{}, startError(d.log)
 		case <-wait.Done():
 			return Meta{}, fmt.Errorf("daemon: waiting for GRAI at %s: %w", platform.DaemonAddress(home), wait.Err())
 		case <-time.After(30 * time.Millisecond):

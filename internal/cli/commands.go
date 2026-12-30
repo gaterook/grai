@@ -110,7 +110,9 @@ func (a *App) cmdStatus(ctx context.Context, args []string) error {
 	}
 	st.installationInfo = inspectCLI(a.HomeDir)
 	err := daemon.CallCLIIfRunning(ctx, a.HomeDir, "status", nil, &st)
-	if err != nil {
+	if err == nil {
+		st.LastAutomaticUpdate = "" // The daemon says it in AutomaticUpdates.
+	} else {
 		if daemon.ConnectionRefused(err) {
 			return err
 		}
@@ -136,6 +138,9 @@ func (a *App) cmdStatus(ctx context.Context, args []string) error {
 		}
 		fmt.Fprintf(a.Stdout, "GRAI daemon: stopped (v%s, home %s)\n", version.Version, a.HomeDir)
 		fmt.Fprintf(a.Stdout, "Start it automatically via any command or `grai daemon`.\n")
+		if st.LastAutomaticUpdate != "" {
+			fmt.Fprintln(a.Stdout, "Updates:     "+terminalText(st.LastAutomaticUpdate))
+		}
 		a.printDiagnostics(st.installationInfo.checks())
 		return nil
 	}
@@ -155,6 +160,9 @@ func (a *App) cmdStatus(ctx context.Context, args []string) error {
 		fmt.Fprintln(a.Stdout, "Environment: "+strings.Join(st.EnvironmentSettings, ", "))
 	}
 	a.printDiagnostics(append(pageChecks(st.PageStatus), st.installationInfo.checks()...))
+	if st.AutomaticUpdates != nil {
+		fmt.Fprintln(a.Stdout, "Updates:     "+terminalText(automaticLine(*st.AutomaticUpdates)))
+	}
 	if st.Update != nil && st.Update.UpdateAvailable {
 		fmt.Fprintf(a.Stdout, "Update:      v%s available — run `grai update --apply`\n", st.Update.LatestVersion)
 	}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 )
 
@@ -27,7 +28,40 @@ func AcquireBindLock(home string) (io.Closer, error) {
 	return acquireFileLock(context.Background(), home, BindLockPath(home))
 }
 
-// fileLock is a held start or bind lock.
+// UpdateLockPath returns the lock that one update at a time holds
+// (<home>/run/update.lock).
+func UpdateLockPath(home string) string { return filepath.Join(RunDir(home), "update.lock") }
+
+// AcquireUpdateLock waits until no other process installs an update.
+func AcquireUpdateLock(ctx context.Context, home string) (io.Closer, error) {
+	return acquireFileLock(ctx, home, UpdateLockPath(home))
+}
+
+// TryUpdateLock takes the update lock and fails at once when it is held.
+func TryUpdateLock(home string) (io.Closer, error) {
+	return tryFileLock(home, UpdateLockPath(home))
+}
+
+func tryFileLock(home, lockPath string) (io.Closer, error) {
+	if err := EnsureOwnerDir(RunDir(home)); err != nil {
+		return nil, err
+	}
+	f, err := openLockFile(lockPath, true)
+	if err != nil {
+		return nil, fmt.Errorf("platform: open lock file %s: %w", lockPath, err)
+	}
+	ok, err := tryLockStart(f)
+	if err == nil && !ok {
+		err = errLockBusy
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("platform: lock %s: %w", lockPath, err)
+	}
+	return &fileLock{f: f}, nil
+}
+
+// fileLock is a held start, bind or update lock.
 type fileLock struct {
 	mu sync.Mutex
 	f  *os.File
