@@ -1260,7 +1260,7 @@ export function mountConsole(win, options = {}) {
     byId('status-state').textContent = running
       ? `Running${statusInfo.pid ? ` (PID ${statusInfo.pid})` : ''}`
       : 'Stopped';
-    byId('status-version').textContent = statusInfo.version || '0.7.4';
+    byId('status-version').textContent = statusInfo.version || '0.7.5';
     byId('status-socket').textContent = statusInfo.socketPath || '~/.grai/run/daemon.sock';
     byId('status-vault').textContent = statusInfo.vaultStatus || 'Vault active (no unlock prompt)';
     byId('status-jvm').textContent = statusInfo.jvmHostStatus || 'Idle (starts on first connector call)';
@@ -1546,7 +1546,7 @@ export function mountConsole(win, options = {}) {
 
   const transport = createTransport(win, {
     ...options,
-    appInfo: { name: 'GRAI console', version: '0.7.4' },
+    appInfo: { name: 'GRAI console', version: '0.7.5' },
     displayModes: ['fullscreen', 'inline'],
     onReady() {
       syncThemeButtons();
