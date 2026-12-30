@@ -111,7 +111,12 @@ func writeRelease(t *testing.T, path, v, mode string) {
 	}
 	raw, _ := json.Marshal(fakeRelease{v, mode})
 	b = append(b, (standInMark + string(raw) + strings.Repeat(" ", 100))...)
-	if err := os.WriteFile(path, b, 0o755); err != nil {
+	// Like an installer, never write into an executable that ran. macOS would
+	// end the next process with it, because it remembers the old signature.
+	if err := os.WriteFile(path+".new", b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".new", path); err != nil {
 		t.Fatal(err)
 	}
 }
