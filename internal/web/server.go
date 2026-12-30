@@ -54,6 +54,8 @@ type webSession struct {
 	csrf     string
 	created  time.Time
 	lastSeen time.Time
+	// development: a development build of GateRook got it (ForgetGateRook).
+	development bool
 }
 
 // signInLink is a one-time sign-in link. It lives only in this server's memory, never
@@ -65,6 +67,8 @@ type signInLink struct {
 	created time.Time
 	expires time.Time
 	used    bool
+	// development: a development build of GateRook got it (ForgetGateRook).
+	development bool
 }
 
 type signInLinkState int
@@ -249,6 +253,10 @@ func (s *Server) ApprovalsURL() (string, error) {
 // the person's browser, the Linux headless fallback or the isolated GateRook console.
 // The link exists only in this server's memory.
 func (s *Server) oneTimeSignInURL(_ context.Context, target string) (string, error) {
+	return s.newSignInURL(target, false)
+}
+
+func (s *Server) newSignInURL(target string, development bool) (string, error) {
 	if !isLocalPath(target) {
 		return "", fmt.Errorf("%w: sign-in target must be a path on GRAI's page, got %q", ops.ErrInvalidInput, target)
 	}
@@ -259,13 +267,13 @@ func (s *Server) oneTimeSignInURL(_ context.Context, target string) (string, err
 	if err != nil {
 		return "", err
 	}
-	s.addSignInLink(id, target, time.Now())
+	s.addSignInLink(id, target, time.Now(), development)
 	return s.ticketURL(id)
 }
 
 // addSignInLink remembers a new sign-in link. It first forgets links that expired
 // long ago and, when the server still remembers too many, the oldest ones.
-func (s *Server) addSignInLink(id, target string, now time.Time) {
+func (s *Server) addSignInLink(id, target string, now time.Time, development bool) {
 	s.linkMu.Lock()
 	defer s.linkMu.Unlock()
 	if s.signInLinks == nil {
@@ -285,7 +293,7 @@ func (s *Server) addSignInLink(id, target string, now time.Time) {
 		}
 		delete(s.signInLinks, oldest)
 	}
-	s.signInLinks[id] = &signInLink{target: target, created: now, expires: now.Add(signInTicketTTL)}
+	s.signInLinks[id] = &signInLink{target: target, created: now, expires: now.Add(signInTicketTTL), development: development}
 }
 
 // useSignInLink uses a sign-in link: a fresh link becomes used and gives its target
@@ -681,7 +689,8 @@ func (s *Server) handleTicketEntry(w http.ResponseWriter, r *http.Request) {
 	// server's memory: grai.db is never asked, so no row in it signs a browser in
 	// (store M1). GRAI's pages carry no data, and a connection-form ticket is used only
 	// through the API.
-	target, state := s.useSignInLink(strings.TrimSpace(r.PathValue("ticketId")), time.Now())
+	ticket := strings.TrimSpace(r.PathValue("ticketId"))
+	target, state := s.useSignInLink(ticket, time.Now())
 	switch state {
 	case signInLinkUnknown:
 		http.Error(w, "Invalid or unknown ticket.", http.StatusNotFound)
@@ -705,7 +714,7 @@ func (s *Server) handleTicketEntry(w http.ResponseWriter, r *http.Request) {
 	// stop working (rotation).
 	s.endRequestSession(r)
 	id, csrf, err := s.newSession()
-	if err != nil {
+	if err != nil || !s.bindSessionToLink(id, ticket) {
 		http.Error(w, "Could not sign in.", http.StatusInternalServerError)
 		return
 	}

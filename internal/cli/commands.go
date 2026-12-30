@@ -976,6 +976,18 @@ func (a *App) cmdActivity(ctx context.Context, args []string) error {
 
 // ── clients ─────────────────────────────────────────────────────────────────────────────────────
 
+func (a *App) reportForgetGateRook(out daemon.ForgetGateRookResult) error {
+	if out.Forgotten {
+		fmt.Fprintln(a.Stdout, "GateRook development builds forgotten and signed out. GRAI asks for the code at the next sign-in.")
+	} else {
+		fmt.Fprintln(a.Stdout, "GRAI remembers no GateRook development build.")
+	}
+	if out.Warning != "" {
+		return fmt.Errorf("a forgotten build could come back. %s. Check grai status, then run grai clients forget-gaterook again", out.Warning)
+	}
+	return nil
+}
+
 func (a *App) cmdClients(ctx context.Context, args []string) error {
 	if len(args) == 0 || isHelpArg(args[0]) {
 		fmt.Fprintln(a.Stdout, "Usage: grai clients <list|refresh|connect <codex|claude-desktop|claude-code|cursor>|revoke <id>|forget-gaterook> [flags]")
@@ -1031,18 +1043,11 @@ func (a *App) cmdClients(ctx context.Context, args []string) error {
 		if fs.NArg() != 0 {
 			return errors.New("usage: grai clients forget-gaterook")
 		}
-		var out struct {
-			Forgotten bool `json:"forgotten"`
-		}
+		var out daemon.ForgetGateRookResult
 		if err := a.callDaemon(ctx, "clients/forget-gaterook", nil, &out); err != nil {
 			return err
 		}
-		if !out.Forgotten {
-			fmt.Fprintln(a.Stdout, "GRAI remembers no GateRook development build.")
-			return nil
-		}
-		fmt.Fprintln(a.Stdout, "GateRook development builds forgotten. GRAI asks for the code at the next sign-in.")
-		return nil
+		return a.reportForgetGateRook(out)
 
 	case "refresh":
 		return a.refreshClients(ctx, rest)

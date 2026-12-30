@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -90,32 +91,64 @@ func (s *Store) RememberGateRookBuild(ctx context.Context, path, keySHA256 strin
 			return err
 		}
 		st.head.GateRook = recordSHA(raw)
-		return s.auditGateRookTx(ctx, tx, "remember-gaterook-build", "remembered")
+		return s.AppendSetupChangeTx(ctx, tx, gateRookChange("remember-gaterook-build", "remembered"))
+	})
+}
+
+// SignInGateRookBuild records that the build at path signs in with its
+// remembered key, without a dialog. It returns ErrNotFound when GRAI doesn't
+// remember that key for that path. Like a tool call, the row reaches the outside
+// record in the background, so that a sign-in doesn't wait for the Keychain.
+func (s *Store) SignInGateRookBuild(ctx context.Context, path, keySHA256 string) error {
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		st := s.integ.cur
+		builds, err := readGateRookBuilds(ctx, tx, st.head)
+		if err != nil {
+			return err
+		}
+		known := slices.ContainsFunc(builds, func(b gateRookBuild) bool {
+			return b.Path == path && subtle.ConstantTimeCompare([]byte(b.KeySHA256), []byte(keySHA256)) == 1
+		})
+		if !known {
+			return ErrNotFound
+		}
+		return s.appendSetupChangeStaged(ctx, tx, st, gateRookChange("gaterook-build-sign-in", "signed in"))
 	})
 }
 
 // ForgetGateRookBuilds removes every remembered build and reports whether there
-// was one. It only takes trust away, so it also works in a hold.
+// was one. It only takes trust away, so it also works in a hold. A
+// RecordNotSavedError means that the builds are gone from grai.db, but that a copy
+// of grai.db from before could still bring them back. Calling it again tries to
+// write the outside record again, also when there is no build left.
 func (s *Store) ForgetGateRookBuilds(ctx context.Context) (bool, error) {
 	forgot := false
+	var stage *integStage
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM meta WHERE key = ?`, gateRookBuildsMetaKey); err != nil {
 			return err
 		}
 		st := s.integ.cur
+		stage = st
+		st.changed, st.sync = true, true
 		if st.head.GateRook == "" {
 			return nil
 		}
 		st.head.GateRook, forgot = "", true
-		return s.auditGateRookTx(ctx, tx, "forget-gaterook-builds", "forgotten")
+		return s.AppendSetupChangeTx(ctx, tx, gateRookChange("forget-gaterook-builds", "forgotten"))
 	})
-	return forgot, err
+	if err != nil {
+		return forgot && errors.Is(err, ErrRecordNotSaved), err
+	}
+	// A recorder that a hold paused writes nothing and reports no error.
+	if rec := s.integ.rec.status(); rec.Seq < stage.head.Seq {
+		return forgot, &RecordNotSavedError{Where: rec.Where, Err: errors.New("GRAI doesn't write it until its integrity problem is resolved")}
+	}
+	return forgot, nil
 }
 
-// auditGateRookTx also makes WithTx write the new head to grai.db and to the
-// outside record. AI apps can list setup changes, so the row has no path.
-func (s *Store) auditGateRookTx(ctx context.Context, tx *sql.Tx, what, to string) error {
-	return s.AppendSetupChangeTx(ctx, tx, &audit.SetupChangeRow{
-		What: what, Subject: "GateRook development build", ChangeTo: to, ByActor: "local-user",
-	})
+// gateRookChange is the audit row of a change or a sign-in. AI apps can list
+// setup changes, so it names no path.
+func gateRookChange(what, to string) *audit.SetupChangeRow {
+	return &audit.SetupChangeRow{What: what, Subject: "GateRook development build", ChangeTo: to, ByActor: "local-user"}
 }

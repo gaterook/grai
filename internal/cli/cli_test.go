@@ -437,3 +437,21 @@ func TestTerminalTextEscapesControlSequences(t *testing.T) {
 		}
 	}
 }
+
+func TestForgetGateRookFailsWhenTheRecordIsOld(t *testing.T) {
+	for _, tc := range []struct {
+		result    daemon.ForgetGateRookResult
+		out, fail string
+	}{
+		{daemon.ForgetGateRookResult{Forgotten: true}, "forgotten and signed out", ""},
+		{daemon.ForgetGateRookResult{}, "remembers no", ""},
+		{daemon.ForgetGateRookResult{Forgotten: true, Warning: "no record"}, "forgotten and signed out", "could come back"},
+		{daemon.ForgetGateRookResult{Warning: "no record"}, "remembers no", "no record"},
+	} {
+		var out bytes.Buffer
+		err := (&App{Stdout: &out}).reportForgetGateRook(tc.result)
+		if (err != nil) != (tc.fail != "") || !strings.Contains(out.String(), tc.out) || err != nil && !strings.Contains(err.Error(), tc.fail) {
+			t.Fatalf("%+v: %q %v", tc.result, out.String(), err)
+		}
+	}
+}

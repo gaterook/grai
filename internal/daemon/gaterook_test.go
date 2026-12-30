@@ -3,6 +3,8 @@ package daemon
 import (
 	"encoding/json"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -53,10 +55,24 @@ func TestForgetGateRookBuildsOverCLI(t *testing.T) {
 	if !strings.Contains(string(activity), "remember-gaterook-build") || strings.Contains(string(activity), path) {
 		t.Fatalf("activity: %s", activity)
 	}
-	for _, want := range []bool{true, false} {
-		var out struct{ Forgotten bool }
-		if err := CallCLIIfRunning(t.Context(), home, "clients/forget-gaterook", nil, &out); err != nil || out.Forgotten != want {
-			t.Fatalf("forgotten %t, %v", out.Forgotten, err)
+	// A folder in its place keeps GRAI from writing its outside record.
+	record := filepath.Join(home, "vault", "integrity-record.json")
+	if err := os.Remove(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(record, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []struct{ forgotten, warning bool }{{true, true}, {false, true}, {false, false}} {
+		if !want.warning {
+			if err := os.RemoveAll(record); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var out ForgetGateRookResult
+		if err := CallCLIIfRunning(t.Context(), home, "clients/forget-gaterook", nil, &out); err != nil ||
+			out.Forgotten != want.forgotten || strings.Contains(out.Warning, "outside record") != want.warning {
+			t.Fatalf("%+v, %v, want %+v", out, err, want)
 		}
 		if key, err := st.GateRookBuildKey(t.Context(), path); err != nil || key != "" {
 			t.Fatalf("the build is still remembered: %v", err)

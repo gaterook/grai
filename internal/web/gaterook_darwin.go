@@ -142,7 +142,7 @@ on run argv
 	return text returned of answer
 end run`
 
-const gateRookRememberNote = "If you allow it, GRAI will not ask again for a build at this path.\n\n"
+const gateRookRememberNote = "If you allow it, GRAI will not ask again. Any program that can change or start this build then has full access to GRAI.\n\n"
 
 func promptGateRook(ctx context.Context, path string, remember bool) string {
 	note := ""

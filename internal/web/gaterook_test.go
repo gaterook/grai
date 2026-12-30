@@ -158,6 +158,22 @@ func TestGateRookRemembersConfirmedBuild(t *testing.T) {
 			s.gateRookPairing.next = time.Time{}
 		}
 	}
+	signIns := func(want int) {
+		t.Helper()
+		rows, err := eng.Store().ListSetupChanges(t.Context(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, row := range rows {
+			if row.What == "gaterook-build-sign-in" {
+				n++
+			}
+		}
+		if n != want {
+			t.Fatalf("%d sign-ins without a dialog in the audit, want %d", n, want)
+		}
+	}
 	known := withKey(workspaceRequest, testBuildKey)
 	pair := withKey(developmentRequest, testBuildKey)
 
@@ -169,7 +185,9 @@ func TestGateRookRemembersConfirmedBuild(t *testing.T) {
 	ask("PAIRING", known, "", dev)
 
 	ask("", pair, "001234", dev)
+	signIns(0)
 	ask("", known, "", dev)
+	signIns(1)
 	other := dev
 	other.devPath = "/example/other" + dev.devPath
 	ask("PAIRING", known, "", other)
@@ -179,6 +197,16 @@ func TestGateRookRemembersConfirmedBuild(t *testing.T) {
 	ask("DENIED", known, "", dev, gateRookPeer{})
 	ask("DENIED", known, "", dev, gateRookPeer{pid: 15, parent: 13, devPath: dev.devPath})
 	ask("DENIED", known, "", gateRookPeer{pid: 12, parent: 11})
+	signIns(1)
+
+	// No link without its audit row.
+	if _, err := eng.Store().DB().ExecContext(t.Context(), `CREATE TRIGGER no_audit BEFORE INSERT ON audit_setup_changes BEGIN SELECT RAISE(ABORT, 'full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	ask("DENIED", known, "", dev)
+	if _, err := eng.Store().DB().ExecContext(t.Context(), `DROP TRIGGER no_audit`); err != nil {
+		t.Fatal(err)
+	}
 
 	// Neither key waits for a pairing in progress or delays the next one.
 	s.gateRookPairing.mu.Lock()
@@ -197,7 +225,7 @@ func TestGateRookRemembersConfirmedBuild(t *testing.T) {
 	ask("PAIRING", known, "", dev)
 	ask("", withKey(workspaceRequest, otherBuildKey), "", dev)
 
-	if forgot, err := eng.Store().ForgetGateRookBuilds(t.Context()); err != nil || !forgot {
+	if forgot, err := s.ForgetGateRook(t.Context()); err != nil || !forgot {
 		t.Fatalf("forget: %t %v", forgot, err)
 	}
 	ask("PAIRING", withKey(workspaceRequest, otherBuildKey), "", dev)
@@ -220,6 +248,146 @@ func TestGateRookRemembersConfirmedBuild(t *testing.T) {
 	})
 	if err != nil || bytes.Contains(logs.Bytes(), keys[0]) || bytes.Contains(logs.Bytes(), keys[1]) {
 		t.Fatalf("a key is in the log, or %v", err)
+	}
+}
+
+func TestForgetGateRookEndsOnlyDevelopmentAccess(t *testing.T) {
+	_, s, base := newSignInTestServer(t)
+	link := func(request string, peer gateRookPeer) string {
+		t.Helper()
+		s.gateRookPairing.next = time.Time{}
+		r := s.gateRookConsole(t.Context(), "current", []byte(request), func() gateRookPeer { return peer },
+			func(context.Context, string, bool) string { return "001234" })
+		if r.URL == "" {
+			t.Fatalf("no link: %s", r.Error)
+		}
+		return r.URL
+	}
+	browser := func() string {
+		t.Helper()
+		url, err := s.oneTimeSignInURL(t.Context(), "/console")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return url
+	}
+	release := gateRookPeer{pid: 12, parent: 11}
+	dev := gateRookPeer{pid: 14, parent: 13, devPath: "/example/desktop/dist/workspace/gaterook-core"}
+	pair := withKey(developmentRequest, testBuildKey)
+	known := withKey(workspaceRequest, testBuildKey)
+
+	type access struct {
+		name   string
+		client *http.Client
+		csrf   string
+		unused string
+		ends   bool
+	}
+	var all []access
+	for _, tc := range []struct {
+		name string
+		link func() string
+		ends bool
+	}{
+		{"browser", browser, false},
+		{"signed GateRook", func() string { return link(workspaceRequest, release) }, false},
+		{"build without a key", func() string { return link(developmentRequest, dev) }, true},
+		{"build with a new key", func() string { return link(pair, dev) }, true},
+		{"build with a known key", func() string { return link(known, dev) }, true},
+	} {
+		jar, _ := cookiejar.New(nil)
+		a := access{name: tc.name, client: &http.Client{Jar: jar}, ends: tc.ends}
+		a.csrf, _ = openSignInPage(t, a.client, tc.link())
+		a.unused = tc.link()
+		all = append(all, a)
+	}
+	check := func(forgotten bool) {
+		t.Helper()
+		for _, a := range all {
+			ended := forgotten && a.ends
+			if res := getAPI(t, a.client, base+"/api/status", a.csrf); (res.StatusCode == http.StatusOK) == ended {
+				t.Errorf("%s: the session answers %d", a.name, res.StatusCode)
+			}
+		}
+	}
+	check(false)
+	if forgot, err := s.ForgetGateRook(t.Context()); err != nil || !forgot {
+		t.Fatalf("forget: %t %v", forgot, err)
+	}
+	check(true)
+	for _, a := range all {
+		status, cookies := getNoSession(t, a.unused)
+		if a.ends && (status != http.StatusNotFound || cookies != 0) || !a.ends && (status != http.StatusOK || cookies == 0) {
+			t.Errorf("%s: the unused link answers %d", a.name, status)
+		}
+	}
+	if forgot, err := s.ForgetGateRook(t.Context()); err != nil || forgot {
+		t.Fatalf("forget again: %t %v", forgot, err)
+	}
+
+	// Access without a remembered key counts too, and a link that is being used
+	// at that moment starts no session.
+	link(developmentRequest, dev)
+	if forgot, err := s.ForgetGateRook(t.Context()); err != nil || !forgot {
+		t.Fatalf("forget an unused link: %t %v", forgot, err)
+	}
+	ticket := signInLinkID(t, link(developmentRequest, dev))
+	if _, state := s.useSignInLink(ticket, time.Now()); state != signInLinkFresh {
+		t.Fatal("the link is not fresh")
+	}
+	session, _, err := s.newSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ForgetGateRook(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if s.bindSessionToLink(session, ticket) || s.sessions[session] != nil {
+		t.Fatal("a link in use outlived ForgetGateRook")
+	}
+}
+
+// In a hold GRAI can't remember a build: the dialog doesn't promise it, and a
+// remembered key counts for nothing.
+func TestGateRookDialogInAnIntegrityHold(t *testing.T) {
+	t.Setenv("GRAI_KEYSTORE", "file")
+	home := t.TempDir()
+	dev := gateRookPeer{pid: 14, parent: 13, devPath: "/example/desktop/dist/workspace/gaterook-core"}
+	for _, hold := range []bool{false, true} {
+		eng, err := ops.Open(ops.Config{HomeDir: home, DisableSandbox: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := New(eng)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (eng.Store().IntegrityHold() != nil) != hold {
+			t.Fatalf("hold: %+v", eng.Store().IntegrityHold())
+		}
+		ask := func(request string) (consoleReply, []bool) {
+			var promises []bool
+			r := s.gateRookConsole(t.Context(), "current", []byte(request), func() gateRookPeer { return dev },
+				func(_ context.Context, _ string, remember bool) string {
+					promises = append(promises, remember)
+					return "001234"
+				})
+			return r, promises
+		}
+		if r, promises := ask(withKey(developmentRequest, testBuildKey)); r.URL == "" || len(promises) != 1 || promises[0] == hold {
+			t.Fatalf("hold %t: error %q, promises %v", hold, r.Error, promises)
+		}
+		if r, promises := ask(withKey(workspaceRequest, testBuildKey)); (r.Error == "PAIRING") != hold || len(promises) != 0 {
+			t.Fatalf("hold %t: error %q, promises %v", hold, r.Error, promises)
+		}
+		_ = s.Close(context.Background())
+		_ = eng.Close(context.Background())
+		if !hold {
+			// GRAI holds when its outside record is gone.
+			if err := os.Remove(filepath.Join(home, "vault", "integrity-record.json")); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }
 

@@ -33,6 +33,9 @@ type gateRookPeer struct {
 type gateRookPairing struct {
 	mu   sync.Mutex
 	next time.Time
+	// trust is held while a development build gets its link and while
+	// ForgetGateRook runs, so that no link slips past it.
+	trust sync.Mutex
 }
 
 type consoleReply struct {
@@ -104,7 +107,9 @@ func (s *Server) gateRookConsole(ctx context.Context, instance string, line []by
 			return consoleReply{Error: "PAIRING"}
 		}
 	} else {
-		remember = req.Key != nil
+		// In an integrity hold GRAI can't remember a build, so the dialog must
+		// not promise it.
+		remember = req.Key != nil && s.engine.Store().IntegrityHold() == nil
 		if len(req.Pairing) != 6 {
 			return denied
 		}
@@ -138,17 +143,81 @@ func (s *Server) gateRookConsole(ctx context.Context, instance string, line []by
 	if inspect() != peer || ctx.Err() != nil {
 		return denied
 	}
+	if peer.devPath != "" {
+		s.gateRookPairing.trust.Lock()
+		defer s.gateRookPairing.trust.Unlock()
+	}
+	if req.Pairing == "" && req.Key != nil {
+		// No link without its audit row, or for a build forgotten meanwhile.
+		if err := s.engine.Store().SignInGateRookBuild(ctx, peer.devPath, keySHA256); err != nil {
+			if !errors.Is(err, store.ErrNotFound) {
+				log.Printf("GRAI refused a GateRook build because it could not record the sign-in: %v", err)
+			}
+			return denied
+		}
+	}
 	if remember {
 		// The person confirmed this sign-in, so it goes on without the record.
 		if err := s.engine.Store().RememberGateRookBuild(ctx, peer.devPath, keySHA256); err != nil && !errors.Is(err, store.ErrRecordNotSaved) {
 			log.Printf("GRAI could not remember the GateRook build and will ask again: %v", err)
 		}
 	}
-	link, err := s.oneTimeSignInURL(ctx, "/console")
+	link, err := s.newSignInURL("/console", peer.devPath != "")
 	if err != nil || ctx.Err() != nil {
 		return denied
 	}
 	return consoleReply{Instance: instance, URL: link}
+}
+
+// ForgetGateRook takes back what GRAI gave to development builds of GateRook: the
+// remembered builds, their unused links and their sessions. It reports whether
+// there was any. The access ends even when the store returns an error.
+func (s *Server) ForgetGateRook(ctx context.Context) (bool, error) {
+	s.gateRookPairing.trust.Lock()
+	defer s.gateRookPairing.trust.Unlock()
+	forgot, err := s.engine.Store().ForgetGateRookBuilds(ctx)
+	return s.endDevelopmentAccess() || forgot, err
+}
+
+// endDevelopmentAccess holds both locks, like bindSessionToLink: a link that is
+// being used ends here or finds its session refused there.
+func (s *Server) endDevelopmentAccess() bool {
+	s.linkMu.Lock()
+	defer s.linkMu.Unlock()
+	s.sessMu.Lock()
+	defer s.sessMu.Unlock()
+	ended := false
+	for id, link := range s.signInLinks {
+		if link.development {
+			ended = ended || !link.used
+			delete(s.signInLinks, id)
+		}
+	}
+	for id, sess := range s.sessions {
+		if sess.development {
+			ended = true
+			delete(s.sessions, id)
+		}
+	}
+	return ended
+}
+
+// bindSessionToLink marks the new session of a development build's link. When
+// ForgetGateRook removed the link after it was used, the session ends.
+func (s *Server) bindSessionToLink(session, ticket string) bool {
+	s.linkMu.Lock()
+	defer s.linkMu.Unlock()
+	s.sessMu.Lock()
+	defer s.sessMu.Unlock()
+	link, ok := s.signInLinks[ticket]
+	if !ok {
+		delete(s.sessions, session)
+		return false
+	}
+	if sess := s.sessions[session]; sess != nil {
+		sess.development = link.development
+	}
+	return true
 }
 
 // hexSecret is 256 random bits, as in a desktop ticket or the key of a build.

@@ -94,6 +94,13 @@ type cliResponse struct {
 	Error  string `json:"error,omitempty"`
 }
 
+// ForgetGateRookResult answers clients/forget-gaterook. With a warning the access
+// is gone, but an older copy of grai.db could still bring it back.
+type ForgetGateRookResult struct {
+	Forgotten bool   `json:"forgotten"`
+	Warning   string `json:"warning,omitempty"`
+}
+
 type mcpBridge struct {
 	conn            net.Conn
 	exitOnUninstall bool
@@ -773,11 +780,13 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 		return map[string]any{"revoked": true}, d.engine.RevokeClientGrant(ctx, p.ID, "cli-user", p.Reason)
 
 	case "clients/forget-gaterook":
-		forgotten, err := d.engine.Store().ForgetGateRookBuilds(ctx)
+		var out ForgetGateRookResult
+		var err error
+		out.Forgotten, err = d.webSrv.ForgetGateRook(ctx)
 		if errors.Is(err, store.ErrRecordNotSaved) {
-			err = nil
+			out.Warning, err = err.Error(), nil
 		}
-		return map[string]any{"forgotten": forgotten}, err
+		return out, err
 
 	case "open":
 		var p struct {

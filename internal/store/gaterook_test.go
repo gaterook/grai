@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -75,11 +76,22 @@ func TestGateRookBuildsKeepOneKeyPerPath(t *testing.T) {
 	if buildKey(t, st, "/example/0") != "k" || holdKind(st) != "" || len(headOf(st).Alarms) != 0 {
 		t.Fatalf("after a restart: %+v", headOf(st))
 	}
+	for path, key := range map[string]string{"/example/0": "other", testBuild: "second", "": ""} {
+		if err := st.SignInGateRookBuild(context.Background(), path, key); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("sign-in of an unknown build: %v", err)
+		}
+	}
+	if err := st.SignInGateRookBuild(context.Background(), "/example/0", "k"); err != nil {
+		t.Fatal(err)
+	}
+	if n := countSetupChanges(t, st, "gaterook-build-sign-in"); n != 1 {
+		t.Fatalf("%d audit rows for one sign-in", n)
+	}
 	if !forgetBuilds(t, st) || buildKey(t, st, "/example/0") != "" || forgetBuilds(t, st) {
 		t.Fatal("a build stayed after it was forgotten")
 	}
 	// AI apps can read setup changes, so they name no path and no key.
-	for _, what := range []string{"remember-gaterook-build", "forget-gaterook-builds"} {
+	for _, what := range []string{"remember-gaterook-build", "gaterook-build-sign-in", "forget-gaterook-builds"} {
 		row, ok := lastSetupChange(t, st, what)
 		if raw, err := json.Marshal(row); !ok || err != nil || strings.Contains(string(raw), "/example") {
 			t.Fatalf("audit row %s: %v %s", what, ok, raw)
@@ -212,4 +224,53 @@ func TestForgottenGateRookBuildStaysForgotten(t *testing.T) {
 	if buildKey(t, st, testBuild) != "new" {
 		t.Fatal("no build can be remembered after Accept")
 	}
+}
+
+// As long as the outside record still names the build, an older grai.db could
+// bring it back. The person must learn of it, and a second try must tell the truth.
+func TestForgettingGateRookBuildsNeedsTheRecord(t *testing.T) {
+	ctx := context.Background()
+	unsaved := func(t *testing.T, st *Store, want bool) {
+		t.Helper()
+		forgot, err := st.ForgetGateRookBuilds(ctx)
+		if forgot != want || !errors.Is(err, ErrRecordNotSaved) || !strings.Contains(err.Error(), "the test record") {
+			t.Fatalf("forgot %t, %v", forgot, err)
+		}
+		if buildKey(t, st, testBuild) != "" {
+			t.Fatal("the build is still remembered")
+		}
+	}
+	t.Run("failed write", func(t *testing.T) {
+		h, rec := memHome(t)
+		st := h.open(t)
+		rememberBuild(t, st, testBuild, "good")
+		rec.failStores(errors.New("keychain locked"))
+		unsaved(t, st, true)
+		unsaved(t, st, false)
+		rec.failStores(nil)
+		if forgetBuilds(t, st) || mustDecode(t, h.vault, rec.get()).GateRook != "" {
+			t.Fatal("the second try didn't update the record")
+		}
+	})
+	t.Run("paused by a hold", func(t *testing.T) {
+		h, rec := memHome(t)
+		st := h.open(t)
+		rememberBuild(t, st, testBuild, "good")
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+		rec.failLoads(errors.New("keychain locked"))
+		st = h.open(t)
+		if holdKind(st) != HoldRecordUnavailable || !st.integ.rec.status().Paused {
+			t.Fatalf("hold %q", holdKind(st))
+		}
+		unsaved(t, st, true)
+		rec.failLoads(nil)
+		if checkIntegrity(t, st); holdKind(st) != "" {
+			t.Fatalf("hold %q", holdKind(st))
+		}
+		if forgetBuilds(t, st) || buildKey(t, st, testBuild) != "" || mustDecode(t, h.vault, rec.get()).GateRook != "" {
+			t.Fatal("the build came back with the record")
+		}
+	})
 }

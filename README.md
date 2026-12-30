@@ -57,7 +57,7 @@ Choose the CLI archive or Claude Desktop `.mcpb` bundle for your operating syste
 
 Run `grai ui` to open local settings in your browser. The overview shows which services your AI apps can use through the single `default` endpoint. You can also ask a connected assistant to “Open GRAI settings.” It calls `open_in_grai({"screen":"ui"})` and GRAI signs your browser in without sharing the sign-in link with the assistant. The existing `grai open console` command opens the same page.
 
-On macOS, a compatible GateRook workspace can open this console from **GRAI** in the sidebar. GRAI checks the desktop app and its helper before signing in the isolated view. For local development builds, review the helper path in the GRAI dialog and enter the six digits shown in your GateRook window within one minute. Cancel if you did not open the console yourself or do not recognize the build. If your GateRook version supports it, GRAI asks only once for each build path, and later builds there open the console without the code. To be asked again, run `grai clients forget-gaterook`. The console uses its own session. Signing in does not grant the agent access to any service.
+On macOS, a compatible GateRook workspace can open this console from **GRAI** in the sidebar. GRAI checks the desktop app and its helper before signing in the isolated view. For local development builds, review the helper path in the GRAI dialog and enter the six digits shown in your GateRook window within one minute. Cancel if you did not open the console yourself or do not recognize the build. If your GateRook version supports it, GRAI asks only once for each build path. Any program that can change or start a build there then has full access to GRAI. To take the access back, run `grai clients forget-gaterook`. It also ends the GRAI sessions of these builds, and GRAI asks for the code again. The console uses its own session. Signing in does not grant the agent access to any service.
 
 Start with **Add connection**. Choose a connector, configure it, test the connection and confirm access on `default`. The catalog runs locally. You can also paste a supported database URL or an HTTP MCP configuration. Enter credentials only in the local form.
 
@@ -211,7 +211,7 @@ grai logs [--limit 1-100] [--json]  # Recent connection checks in this daemon se
 grai clients list|revoke <id>
 grai clients connect <codex|claude-desktop|claude-code|cursor>
 grai clients refresh [--no-cli] [--json]
-grai clients forget-gaterook    # Ask for the code again when a GateRook development build opens GRAI
+grai clients forget-gaterook    # Sign out GateRook development builds and ask for the code again
 grai update [--check|--apply] [--version vX.Y.Z] [--url <manifest-or-release-url>] [--force] [--allow-downgrade]
 grai uninstall                  # Remove GRAI and keep local data for reinstall
 grai uninstall --purge          # Also permanently delete local data and the vault key
