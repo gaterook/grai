@@ -53,7 +53,7 @@ func (i installationInfo) checks() []ops.DoctorCheck {
 		fix := "Run grai clients refresh."
 		if copy.Client == "claude-desktop" {
 			fix = "Update the GRAI extension in Claude Desktop."
-			if copy.StartsInstalled() {
+			if i.Installation.InPlace && copy.StartsInstalled() && updater.CompareSemver(copy.Version, i.Installation.Record.Version) < 0 {
 				fix = "It starts the installed GRAI, so you can leave it as it is."
 			}
 		}

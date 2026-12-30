@@ -21,8 +21,9 @@ var checkInstalled = updater.CheckInstalled
 // that one is older.
 //
 // Every program of this user can write the record that names the installed GRAI.
-// The extension therefore starts only a program that GateRook signed. Where it
-// cannot check that, it starts its own copy as before.
+// The extension therefore starts only a program that GateRook signed and that has
+// the recorded version. Where it cannot check that, it starts its own copy as
+// before.
 func daemonExecutable(ctx context.Context, home, exe string) string {
 	self := updater.CurrentBuild()
 	if !autoupdate.InBundle(exe) || !updater.ReleaseBuild(self.Version, self.Commit) {

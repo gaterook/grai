@@ -57,8 +57,9 @@ The extension contains a whole GRAI that only the person can update. On macOS it
 - `$GRAI_HOME/run/installed.json` names a GRAI that is not older than the extension.
 - The file is in place with the recorded SHA-256.
 - `codesign` confirms GateRook's Developer ID Application certificate, the identifier `com.gaterook.grai` and that debuggers may not attach.
+- The program reports the recorded version. GRAI asks it only after the signature is confirmed.
 
-Otherwise the extension starts its own copy, which refuses to run a daemon while a newer GRAI is installed. After GRAI went back from an update, the extension checks the previous executable in the same way before it starts it. Windows and Linux programs carry no signature of their own, so the extension always starts its own copy there.
+Otherwise the extension starts its own copy, which refuses to run a daemon while a newer GRAI is installed. After GRAI tried to go back from an update, the extension checks the executable again before it starts it. Windows and Linux programs carry no signature of their own, so the extension always starts its own copy there.
 
 ## Choosing a source
 

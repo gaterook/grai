@@ -1,11 +1,13 @@
 package updater
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -52,9 +54,14 @@ func TestOnlyGateRooksProgramCounts(t *testing.T) {
 		t.Fatalf("%v: %s", err, out)
 	}
 	for name, path := range map[string]string{"script": script, "local build": self, "same name": named, "a program of Apple": "/usr/bin/true"} {
-		if err := CheckInstalled(t.Context(), recordOf(t, path)); err == nil {
-			t.Errorf("accepted: %s", name)
+		if err := CheckInstalled(t.Context(), recordOf(t, path)); err == nil || !strings.Contains(err.Error(), "signature") {
+			t.Errorf("%s: %v", name, err)
 		}
+	}
+	rec := recordOf(t, self)
+	rec.SHA256 = strings.Repeat("0", 64)
+	if err := CheckInstalled(t.Context(), rec); err == nil || !strings.Contains(err.Error(), "has changed") {
+		t.Errorf("another file than the recorded one: %v", err)
 	}
 }
 
@@ -66,6 +73,16 @@ func TestReleaseIsSignedForTheExtension(t *testing.T) {
 	}
 	path := copyOf(t, cli)
 	rec := recordOf(t, path)
+	if err := CheckInstalled(t.Context(), rec); err == nil || !strings.Contains(err.Error(), "not the recorded 9.9.9") {
+		t.Fatalf("an old release under the version of a new one: %v", err)
+	}
+	out, err := exec.CommandContext(t.Context(), path, "version", "--json").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(out, &rec); err != nil {
+		t.Fatal(err)
+	}
 	if err := CheckInstalled(t.Context(), rec); err != nil {
 		t.Fatal(err)
 	}

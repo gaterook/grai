@@ -3,11 +3,14 @@ package updater
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
 	"runtime"
 	"time"
+
+	"github.com/gaterook/grai/internal/version"
 )
 
 // programRequirement describes the CLI of a GRAI release in the requirement
@@ -20,13 +23,15 @@ const programRequirement = `identifier "com.gaterook.grai" and anchor apple gene
 	` and !(entitlement["com.apple.security.get-task-allow"] exists)`
 
 // CheckInstalled returns nil if the CLI that rec names is in place and is a
-// release that GateRook signed, so that another copy of GRAI may start it.
+// release that GateRook signed, so that another copy of GRAI may start it. The
+// signature does not say which release it is. An old one can lack protection
+// that this one relies on, so the program itself has to confirm the version.
 //
 // It returns errors.ErrUnsupported except on macOS. Elsewhere only the archive
 // of a release is signed, not the program in it.
 //
-// The check cannot hold the file until it runs. A program that can replace the
-// file in between can also replace the copy of GRAI that asks.
+// The check cannot hold the file until it runs. Another program of this user that
+// may write to its folder could still replace it in between.
 func CheckInstalled(ctx context.Context, rec InstallRecord) error {
 	if runtime.GOOS != "darwin" {
 		return errors.ErrUnsupported
@@ -40,6 +45,19 @@ func CheckInstalled(ctx context.Context, rec InstallRecord) error {
 	cmd.Env = []string{"PATH=/usr/bin:/bin"}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("GateRook's signature of %s cannot be confirmed: %w: %s", rec.Path, err, bytes.TrimSpace(out))
+	}
+	cmd = exec.CommandContext(ctx, rec.Path, "version", "--json")
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	var info version.Info
+	if err == nil {
+		err = json.Unmarshal(out, &info)
+	}
+	if err != nil {
+		return fmt.Errorf("%s does not say its version: %w", rec.Path, err)
+	}
+	if info.Version != rec.Version {
+		return fmt.Errorf("%s is GRAI %q, not the recorded %s", rec.Path, info.Version, rec.Version)
 	}
 	return nil
 }
