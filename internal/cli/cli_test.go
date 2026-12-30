@@ -87,9 +87,10 @@ func TestCLIVersionScanClientsAndDaemonLifecycle(t *testing.T) {
 		t.Fatalf("version failed: code=%d out=%q err=%q", code, out, stderr)
 	}
 	var info struct {
-		Console int `json:"gateRookConsole"`
+		Console int  `json:"gateRookConsole"`
+		Keys    bool `json:"gateRookKeys"`
 	}
-	if json.Unmarshal([]byte(out), &info) != nil || info.Console != web.GateRookConsoleVersion {
+	if json.Unmarshal([]byte(out), &info) != nil || info.Console != web.GateRookConsoleVersion || info.Keys != web.GateRookConsoleKeys {
 		t.Fatal("version and desktop console capability disagree")
 	}
 
@@ -145,6 +146,13 @@ func TestCLIVersionScanClientsAndDaemonLifecycle(t *testing.T) {
 	code, out, stderr = run("", "doctor", "--json")
 	if code != 0 || !strings.Contains(out, `"page_peer_check"`) || !strings.Contains(out, `"browser_opener"`) || strings.Contains(out, `"macos_permissions"`) != (disclaim.Warning() != "") {
 		t.Fatalf("doctor: %s %s", out, stderr)
+	}
+
+	if code, out, stderr = run("", "clients", "forget-gaterook"); code != 0 || !strings.Contains(out, "remembers no GateRook") {
+		t.Fatalf("forget-gaterook: code=%d out=%q err=%q", code, out, stderr)
+	}
+	if code, _, _ = run("", "clients", "forget-gaterook", "extra"); code != 1 {
+		t.Fatalf("forget-gaterook with an argument: code=%d", code)
 	}
 
 	// connections draft -> secret import --parse-dsn --apply -> connections list -> activity --verify-chain
@@ -426,6 +434,24 @@ func TestTerminalTextEscapesControlSequences(t *testing.T) {
 	} {
 		if got := terminalText(in); got != want {
 			t.Errorf("terminalText(%q) = %s, want %s", in, got, want)
+		}
+	}
+}
+
+func TestForgetGateRookFailsWhenTheRecordIsOld(t *testing.T) {
+	for _, tc := range []struct {
+		result    daemon.ForgetGateRookResult
+		out, fail string
+	}{
+		{daemon.ForgetGateRookResult{Forgotten: true}, "forgotten and signed out", ""},
+		{daemon.ForgetGateRookResult{}, "remembers no", ""},
+		{daemon.ForgetGateRookResult{Forgotten: true, Warning: "no record"}, "forgotten and signed out", "could come back"},
+		{daemon.ForgetGateRookResult{Warning: "no record"}, "remembers no", "no record"},
+	} {
+		var out bytes.Buffer
+		err := (&App{Stdout: &out}).reportForgetGateRook(tc.result)
+		if (err != nil) != (tc.fail != "") || !strings.Contains(out.String(), tc.out) || err != nil && !strings.Contains(err.Error(), tc.fail) {
+			t.Fatalf("%+v: %q %v", tc.result, out.String(), err)
 		}
 	}
 }

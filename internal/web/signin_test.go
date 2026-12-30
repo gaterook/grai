@@ -592,9 +592,9 @@ func TestSignInLinksLiveOnlyInMemory(t *testing.T) {
 func TestSignInLinksAreBounded(t *testing.T) {
 	srv := &Server{}
 	now := time.Now()
-	srv.addSignInLink("first", "/console", now)
+	srv.addSignInLink("first", "/console", now, false)
 	for i := 0; i < maxSignInLinks+10; i++ {
-		srv.addSignInLink(fmt.Sprintf("link-%d", i), "/console", now.Add(time.Duration(i+1)*time.Millisecond))
+		srv.addSignInLink(fmt.Sprintf("link-%d", i), "/console", now.Add(time.Duration(i+1)*time.Millisecond), false)
 	}
 	if len(srv.signInLinks) != maxSignInLinks {
 		t.Fatalf("the server remembers %d links, want at most %d", len(srv.signInLinks), maxSignInLinks)
@@ -612,11 +612,11 @@ func TestSignInLinksAreBounded(t *testing.T) {
 
 	// A link is spent when it expires, and forgotten a while after.
 	srv = &Server{}
-	srv.addSignInLink("old", "/console", now)
+	srv.addSignInLink("old", "/console", now, false)
 	if _, state := srv.useSignInLink("old", now.Add(signInTicketTTL)); state != signInLinkSpent {
 		t.Fatal("a link must expire after its time")
 	}
-	srv.addSignInLink("new", "/console", now.Add(signInTicketTTL+spentSignInLinkMemory+time.Second))
+	srv.addSignInLink("new", "/console", now.Add(signInTicketTTL+spentSignInLinkMemory+time.Second), false)
 	if _, state := srv.useSignInLink("old", now); state != signInLinkUnknown || len(srv.signInLinks) != 1 {
 		t.Fatalf("a link long expired must be forgotten: %d links", len(srv.signInLinks))
 	}

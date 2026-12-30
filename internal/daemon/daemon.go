@@ -36,6 +36,7 @@ import (
 type Meta struct {
 	PageApproval    bool      `json:"pageApproval,omitempty"`
 	GateRookConsole int       `json:"gateRookConsole,omitempty"`
+	GateRookKeys    bool      `json:"gateRookKeys,omitempty"`
 	Instance        string    `json:"instance,omitempty"`
 	PID             int       `json:"pid"`
 	Version         string    `json:"version"`
@@ -91,6 +92,13 @@ type cliResponse struct {
 	OK     bool   `json:"ok"`
 	Result any    `json:"result,omitempty"`
 	Error  string `json:"error,omitempty"`
+}
+
+// ForgetGateRookResult answers clients/forget-gaterook. With a warning the access
+// is gone, but an older copy of grai.db could still bring it back.
+type ForgetGateRookResult struct {
+	Forgotten bool   `json:"forgotten"`
+	Warning   string `json:"warning,omitempty"`
 }
 
 type mcpBridge struct {
@@ -215,6 +223,7 @@ func Run(ctx context.Context, cfg RunConfig) error {
 		meta: Meta{
 			PageApproval:    true,
 			GateRookConsole: web.GateRookConsoleVersion,
+			GateRookKeys:    web.GateRookConsoleKeys,
 			Instance:        instance,
 			PID:             os.Getpid(),
 			Version:         version.Version,
@@ -769,6 +778,15 @@ func (d *Daemon) dispatchCLI(ctx context.Context, method string, params json.Raw
 		}
 		_ = json.Unmarshal(params, &p)
 		return map[string]any{"revoked": true}, d.engine.RevokeClientGrant(ctx, p.ID, "cli-user", p.Reason)
+
+	case "clients/forget-gaterook":
+		var out ForgetGateRookResult
+		var err error
+		out.Forgotten, err = d.webSrv.ForgetGateRook(ctx)
+		if errors.Is(err, store.ErrRecordNotSaved) {
+			out.Warning, err = err.Error(), nil
+		}
+		return out, err
 
 	case "open":
 		var p struct {
