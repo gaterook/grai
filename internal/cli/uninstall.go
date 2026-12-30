@@ -124,8 +124,17 @@ func (a *App) uninstall(ctx context.Context, root *os.Root, purge bool, info os.
 		if err := stopForUninstall(ctx, home); err != nil {
 			return err
 		}
-		// An automatic update sees the marker and ends.
-		update, err := platform.AcquireUpdateLock(ctx, home)
+		// An update that is at work sees the marker and ends.
+		update, err := platform.TryUpdateLock(home)
+		if errors.Is(err, platform.ErrLockBusy) {
+			fmt.Fprintln(a.Stdout, "Waiting for an update to end.")
+			wait, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			update, err = platform.AcquireUpdateLock(wait, home)
+			cancel()
+			if errors.Is(err, context.DeadlineExceeded) {
+				return errors.New("an update is still at work, so GRAI was not removed. Try again when it has ended")
+			}
+		}
 		if err != nil {
 			return err
 		}

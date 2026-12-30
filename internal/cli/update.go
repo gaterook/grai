@@ -87,6 +87,9 @@ func (a *App) update(ctx context.Context, args []string, extraKeys []updater.Rel
 		return nil
 	}
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go a.endWithUninstall(ctx, cancel)
 	lock, err := platform.TryUpdateLock(a.HomeDir)
 	if errors.Is(err, platform.ErrLockBusy) {
 		fmt.Fprintln(a.Stderr, "Waiting for an automatic update to finish.")
@@ -128,20 +131,22 @@ func (a *App) update(ctx context.Context, args []string, extraKeys []updater.Rel
 		}
 	}
 	// Only the new executable embeds the new version and client templates.
-	refresh, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	refresh, stopRefresh := context.WithTimeout(ctx, 2*time.Minute)
 	cmd := exec.CommandContext(refresh, res.TargetPath, "clients", "refresh")
 	cmd.Env = append(os.Environ(), "GRAI_HOME="+a.HomeDir)
 	cmd.WaitDelay = 5 * time.Second
 	var output refreshOutput
 	cmd.Stdout, cmd.Stderr = &output, &output
 	err = cmd.Run()
-	cancel()
+	stopRefresh()
 	if text := strings.TrimSpace(output.String()); text != "" {
 		res.Notices = append(res.Notices, text)
 	}
 	if err != nil {
 		res.Notices = append(res.Notices, fmt.Sprintf("Could not refresh clients (%v). Run grai clients refresh.", err))
 	}
+	// The restart waits for the start lock, whose holder can wait for this one.
+	_ = lock.Close()
 	if err := daemon.RestartAfterUpdate(ctx, a.HomeDir, res); err != nil {
 		res.Notices = append(res.Notices, fmt.Sprintf("Installed v%s but could not restart GRAI: %v. Check grai status.", res.NewVersion, err))
 	} else {

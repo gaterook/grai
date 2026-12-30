@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -62,6 +63,101 @@ func TestNextUseGoesBackAfterAKilledUpdate(t *testing.T) {
 				t.Fatalf("%+v", st)
 			}
 		})
+	}
+}
+
+// Only the release's own failure leads back at once.
+func TestNextUseNeedsAVerdict(t *testing.T) {
+	in := killed(t, "asked")
+	for i := range maxTries {
+		if _, err := EnsureDaemon(t.Context(), in.Home, in.Target); err == nil {
+			t.Fatal("started")
+		}
+		in.inPlace(nextVersion, true)
+		if n := autoupdate.LoadUndo(in.Home).Starts; n != i+1 {
+			t.Fatalf("%d starts counted, want %d", n, i+1)
+		}
+	}
+	// It never works, so in the end GRAI goes back.
+	if m, err := EnsureDaemon(t.Context(), in.Home, in.Target); err != nil || m.Version != version.Version {
+		t.Fatalf("%+v %v", m, err)
+	}
+
+	in = killed(t, "exit")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := spawnOrUndo(ctx, in.Home, in.Target, ""); err == nil {
+		t.Fatal("started")
+	}
+	in.inPlace(nextVersion, true)
+}
+
+const maxTries = 3
+
+// If the previous release fails too, the new one may be tried again.
+func TestNextUseBlamesNobodyWhenBothFail(t *testing.T) {
+	in := killed(t, "exit")
+	writeRelease(t, in.undo.Previous, version.Version, "exit")
+	in.undo.Installed.SHA256 = sha(t, in.undo.Previous)
+	if err := in.undo.Save(in.Home); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EnsureDaemon(t.Context(), in.Home, in.Target); err == nil {
+		t.Fatal("started")
+	}
+	if st := in.state(); st.Outcome != autoupdate.Failed || st.Bad(nextVersion) || st.Wait(time.Now()) == 0 {
+		t.Fatalf("%+v", st)
+	}
+}
+
+// A daemon that hangs with the data open, left by an app that gave up, does not
+// keep GRAI from going back.
+func TestNextUseStopsAHangingDaemon(t *testing.T) {
+	in := killed(t, "hold")
+	d, err := launchDaemon(in.Home, in.Target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.log.Close()
+	defer d.stop()
+	for range 300 {
+		if _, held, _ := platform.EngineLockHolder(in.Home); held {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	undo := autoupdate.LoadUndo(in.Home)
+	undo.Starts = maxTries
+	if err := undo.Save(in.Home); err != nil {
+		t.Fatal(err)
+	}
+	old := orphanControl
+	orphanControl = func() processControl {
+		return processControl{verify: func(pid int) bool { return pid == d.cmd.Process.Pid }, signal: (*os.Process).Signal}
+	}
+	defer func() { orphanControl = old }()
+	if m, err := EnsureDaemon(t.Context(), in.Home, in.Target); err != nil || m.Version != version.Version {
+		t.Fatalf("%+v %v", m, err)
+	}
+	in.inPlace(version.Version, false)
+}
+
+// A daemon that loses its exclusive access ends with an error, and that start
+// counts. A stop on purpose does not.
+func TestInternalStopCounts(t *testing.T) {
+	in := killed(t, "unlock")
+	d, err := launchDaemon(in.Home, in.Target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.log.Close()
+	select {
+	case <-d.exited:
+	case <-time.After(15 * time.Second):
+		t.Fatal("still runs")
+	}
+	if n := autoupdate.LoadUndo(in.Home).Starts; n != 1 || d.cmd.ProcessState.ExitCode() == 0 {
+		t.Fatalf("%d starts, exit code %d", n, d.cmd.ProcessState.ExitCode())
 	}
 }
 

@@ -48,7 +48,7 @@ The idle daemon starts its own executable as a separate process. This process
 
 If the new daemon does not, the process puts the previous executable back. The copy stays until the new daemon has worked for five minutes. If the update process was killed, or the new daemon stops three times before that, the next `grai` that needs a daemon goes back in the same way. It uses only a copy in the folder of the executable whose SHA-256 is the recorded one.
 
-Before it goes back, GRAI compares the layout of the database and the vault with the state before the update. An earlier GRAI never opens data that a newer one has converted. In that case the new version stays installed and `grai status` says what happened. If neither version starts, for example because the keystore is locked, GRAI does not hold it against the new one. The result is in `$GRAI_HOME/run/auto-update.json` and the output in `$GRAI_HOME/run/auto-update.log`.
+Before it goes back, GRAI compares the layout of the database and the vault with the state before the update. An earlier GRAI never opens data that a newer one has converted. In that case the new version stays installed and `grai status` says what happened. If neither version starts, for example because the keystore is locked, or if something else stopped the new daemon, GRAI does not hold it against the new one and tries again later. The result is in `$GRAI_HOME/run/auto-update.json` and the output in `$GRAI_HOME/run/auto-update.log`.
 
 ## Choosing a source
 

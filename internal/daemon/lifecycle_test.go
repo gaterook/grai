@@ -216,7 +216,16 @@ func TestRepairStopsOnMovedLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.repair(t.Context())
-	r.wait(t)
+	select {
+	case <-r.done:
+	case <-time.After(6 * time.Second):
+		t.Fatal("daemon did not stop")
+	}
+	// It ends with an error, so nobody takes it for a stop on purpose.
+	if !errors.Is(r.err, platform.ErrEngineLockMoved) {
+		t.Fatalf("ended with %v", r.err)
+	}
+	r.err = nil
 }
 
 func TestWatchdogBoundsShutdown(t *testing.T) {

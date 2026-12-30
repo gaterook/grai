@@ -19,6 +19,7 @@ import (
 
 	"github.com/gaterook/grai/internal/autoupdate"
 	"github.com/gaterook/grai/internal/daemon"
+	"github.com/gaterook/grai/internal/platform"
 	"github.com/gaterook/grai/internal/updater"
 	"github.com/gaterook/grai/internal/updater/updatertest"
 )
@@ -383,6 +384,35 @@ func TestAutomaticUpdateE2E(t *testing.T) {
 		}
 		if entries, err := os.ReadDir(filepath.Dir(c.bin)); err != nil || len(entries) != 0 {
 			t.Fatalf("the update left %v %v", entries, err)
+		}
+	})
+
+	t.Run("uninstall during a manual update", func(t *testing.T) {
+		c := newComputer(t, old, key)
+		c.releases.publish(t, "9.9.9", next, key)
+		c.releases.slow(3 * time.Second)
+		c.run("daemon")
+		done := make(chan string, 1)
+		go func() {
+			code, out, stderr := runCLI(t, c.bin, c.home, "", c.extra, "update", "--apply")
+			done <- fmt.Sprintf("%d %s%s", code, out, stderr)
+		}()
+		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			if l, err := platform.TryUpdateLock(c.home); err != nil {
+				break
+			} else if l.Close(); time.Now().After(deadline) {
+				t.Fatal("the update did not begin")
+			}
+		}
+		// Neither command waits for the other for long.
+		c.run("uninstall")
+		select {
+		case out := <-done:
+			if strings.HasPrefix(out, "0 ") {
+				t.Fatalf("installed while GRAI was being removed: %s", out)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("the update still waits")
 		}
 	})
 

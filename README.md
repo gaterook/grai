@@ -184,7 +184,7 @@ Run `grai update --check` to check for a newer release and `grai update --apply`
 
 GRAI records the installed CLI in `$GRAI_HOME/run/installed.json`. A client with an older copy can still connect to a running newer daemon. Copies that support the record refuse to start an older daemon while the recorded installation can be verified. This guards against an accidental rollback. Any program that can write to GRAI's home can change the record.
 
-For an intentional rollback, run `grai update --apply --version vX.Y.Z --allow-downgrade` with the exact version you want. The `--force` option allows reinstalling the same version. It cannot authorize a downgrade. **Check vault compatibility first.** A binary rollback leaves the upgraded database and keyring in place. Older releases that only understand vault format 1 cannot open format 2.
+For an intentional rollback, run `grai update --apply --version vX.Y.Z --allow-downgrade` with the exact version you want. The `--force` option allows reinstalling the same version. It cannot authorize a downgrade. **Check vault compatibility first.** A binary rollback leaves the upgraded database and keyring in place. Older releases that only understand vault format 1 cannot open format 2. From the first release with automatic updates on, GRAI refuses a database that a later release has converted and changes nothing in it.
 
 The first writable start upgrades the vault. Keep the same OS account and GRAI home path. On macOS Keychain and Linux Secret Service the new key is tied to the resolved home path. If the upgrade stops partway through, unlock the original keystore and restart the updated GRAI at the original path. See [Vault upgrade and recovery](internal/vault/UPGRADE.md).
 

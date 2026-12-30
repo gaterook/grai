@@ -115,7 +115,31 @@ func (h Handover) Run(ctx context.Context) (HandoverResult, error) {
 		// disk, says nothing against the new one.
 		return NotInstalled, fmt.Errorf("%w. GRAI %s does not start at the moment either: %w", failure, h.From, err)
 	}
+	if !IsVerdict(failure) {
+		return NotInstalled, failure
+	}
 	return WentBack, failure
+}
+
+// verdict is a failure that is the fault of the release: its daemon ended by
+// itself with an error, or gave no answer for all the time it had. A signal, a
+// cancelled caller or a file that cannot be written says nothing about it.
+type verdict struct{ error }
+
+func (v *verdict) Unwrap() error { return v.error }
+
+// IsVerdict reports whether err speaks against the release that did not start.
+func IsVerdict(err error) bool {
+	var v *verdict
+	return errors.As(err, &v)
+}
+
+// blame makes the end of the daemon a verdict if it ended by itself.
+func (d *launched) blame(err error) error {
+	if d.cmd.ProcessState.ExitCode() > 0 {
+		return &verdict{err}
+	}
+	return err
 }
 
 // convertedError refuses the way back: an older GRAI must never open data that
@@ -197,17 +221,17 @@ func (h Handover) watch(ctx context.Context, d *launched, version string) error 
 		case instance != "" && ended && d.cmd.ProcessState.Success():
 			return nil // grai stop, a new installation or the end of the session
 		case ended && instance != "":
-			return fmt.Errorf("%s stopped right after its start", name)
+			return d.blame(fmt.Errorf("%s stopped right after its start", name))
 		case ended:
 			// Only the person sees this text. It can hold a path.
 			if e := startError(d.log); e.LastLine != "" {
-				return fmt.Errorf("%s stopped at its start: %s", name, e.LastLine)
+				return d.blame(fmt.Errorf("%s stopped at its start: %s", name, e.LastLine))
 			}
-			return fmt.Errorf("%s stopped at its start", name)
+			return d.blame(fmt.Errorf("%s stopped at its start", name))
 		case instance == "" && now.After(deadline):
-			return fmt.Errorf("%s did not answer within %s", name, h.Timing.Start)
+			return &verdict{fmt.Errorf("%s did not answer within %s", name, h.Timing.Start)}
 		case instance != "" && now.Sub(heard) > h.Timing.Silence:
-			return fmt.Errorf("%s stopped answering right after its start", name)
+			return &verdict{fmt.Errorf("%s stopped answering right after its start", name)}
 		}
 		if instance != "" && heard.Equal(now) && now.Sub(since) >= h.Timing.Watch {
 			return nil
@@ -242,6 +266,7 @@ func launchDaemon(home, exe string) (*launched, error) {
 	platform.ConfigureDetached(cmd)
 	cmd.Stderr = logFile
 	cmd.Env = setEnvVar(os.Environ(), "GRAI_HOME", home)
+	countStart(home, exe, 1)
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
 		return nil, fmt.Errorf("daemon: spawn detached daemon (%s): %w", exe, err)

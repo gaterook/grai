@@ -74,6 +74,19 @@ func init() {
 		case "exit":
 			fmt.Fprintln(os.Stderr, "starting\nthe vault does not open")
 			os.Exit(1)
+		case "hold":
+			if _, err := platform.AcquireEngineLock(context.Background(), home, platform.EngineLockOptions{Role: "daemon", Instance: "deadcafe"}); err != nil {
+				os.Exit(1)
+			}
+			time.Sleep(time.Hour)
+		case "asked":
+			os.Exit(0) // as after a signal during the start
+		case "unlock":
+			// It works, but loses its exclusive access again and again.
+			cfg.testReady = func(d *Daemon) {
+				d.gate.timing = autoupdate.Timing{}
+				time.AfterFunc(300*time.Millisecond, func() { d.fail(platform.ErrEngineLockMoved) })
+			}
 		case "hang":
 			time.Sleep(time.Hour)
 		case "migrate", "migrate-hang":
@@ -338,6 +351,25 @@ func TestHandoverBlamesNobodyWhenBothFail(t *testing.T) {
 		t.Fatalf("%v %v", res, err)
 	}
 	in.engineFree()
+}
+
+// The end of a session can stop the new daemon while it starts. That says
+// nothing about the release.
+func TestHandoverNeedsAVerdict(t *testing.T) {
+	in := newInstallation(t, "asked")
+	res, err := in.Run(t.Context())
+	if res != NotInstalled || err == nil || IsVerdict(err) {
+		t.Fatalf("%v %v", res, err)
+	}
+	if m := in.live(); m.Version != version.Version {
+		t.Fatalf("%+v", m)
+	}
+	in.inPlace(version.Version, false)
+
+	in = newInstallation(t, "unlock")
+	if res, err := in.Run(t.Context()); res != WentBack || !IsVerdict(err) || !strings.Contains(err.Error(), "stopped right after its start") {
+		t.Fatalf("a daemon that ends itself: %v %v", res, err)
+	}
 }
 
 // Data that the new release converted never goes back to the previous one.

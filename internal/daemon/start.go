@@ -164,8 +164,11 @@ func startError(f *os.File) *StartError {
 	return &StartError{Path: f.Name(), LastLine: line[:min(len(line), 1024)]}
 }
 
-// undoPatience is a variable for tests.
-var undoPatience = autoupdate.DefaultTiming().Start
+// undoPatience is how long the daemon of an automatic update that nobody watches
+// may take to answer. Codex gives a bridge 60 seconds. The end of a daemon that
+// hangs and the start of the previous release have to fit in there too. It is a
+// variable for tests.
+var undoPatience = 30 * time.Second
 
 func spawnDaemon(ctx context.Context, home, exe, installed string) (Meta, error) {
 	if err := ctx.Err(); err != nil {
@@ -180,8 +183,8 @@ func spawnDaemon(ctx context.Context, home, exe, installed string) (Meta, error)
 	defer d.log.Close()
 	limit := 20 * time.Second
 	// A daemon that hangs after an automatic update would keep the data open and
-	// GRAI from going back, so it gets more time and is then stopped. Any other
-	// one may just be slow.
+	// GRAI from going back, so it gets its time whatever the caller does, and is
+	// then stopped. Any other one may just be slow.
 	undo := autoupdate.LoadUndo(home)
 	if undo != nil {
 		limit, ctx = undoPatience, context.WithoutCancel(ctx)
@@ -190,10 +193,11 @@ func spawnDaemon(ctx context.Context, home, exe, installed string) (Meta, error)
 	defer cancel()
 	for {
 		meta, alive, err := probeDaemon(wait, home)
-		if err != nil && !errors.Is(err, errMetaMismatch) {
+		if ConnectionRefused(err) {
 			return Meta{}, err
 		}
-		if alive && ((installed == "" && !outdated(home, exe, meta)) || (installed != "" && meta.Version == installed)) {
+		// Every other error is an answer that came too late or not at all.
+		if err == nil && alive && ((installed == "" && !outdated(home, exe, meta)) || (installed != "" && meta.Version == installed)) {
 			return meta, nil
 		}
 		select {
@@ -201,11 +205,11 @@ func spawnDaemon(ctx context.Context, home, exe, installed string) (Meta, error)
 			if stat, err := d.log.Stat(); err == nil && stat.Size() > startLogLimit {
 				_ = d.log.Truncate(startLogLimit)
 			}
-			return Meta{}, startError(d.log)
+			return Meta{}, d.blame(startError(d.log))
 		case <-wait.Done():
 			err := fmt.Errorf("daemon: waiting for GRAI at %s: %w", platform.DaemonAddress(home), wait.Err())
 			if undo != nil {
-				err = errors.Join(err, d.stop())
+				err = &verdict{errors.Join(err, d.stop())}
 			}
 			return Meta{}, err
 		case <-time.After(30 * time.Millisecond):

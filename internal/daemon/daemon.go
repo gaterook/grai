@@ -118,6 +118,7 @@ type Daemon struct {
 	mu           sync.Mutex
 	socket       os.FileInfo
 	stopping     bool
+	fault        error // why the daemon stops by itself
 	conns        map[net.Conn]struct{}
 	connWG       sync.WaitGroup
 	backgroundWG sync.WaitGroup
@@ -281,6 +282,9 @@ func Run(ctx context.Context, cfg RunConfig) error {
 	case <-d.stopCh:
 	}
 	err = d.shutdown(cancel, cfg)
+	if fault := d.failed(); fault != nil {
+		return errors.Join(fault, err)
+	}
 	probationEnded()
 	return err
 }

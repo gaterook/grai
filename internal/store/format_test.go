@@ -1,6 +1,8 @@
 package store
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -74,4 +76,42 @@ func TestDataFormatFollowsMigrationsOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	differs("an unfinished move of the key")
+}
+
+// An earlier GRAI leaves data alone that a later one has converted, whichever
+// way it got there: an update of another home, a manual downgrade or an old
+// copy in an app.
+func TestNewerDataIsRefusedUntouched(t *testing.T) {
+	h := newTestHome(t)
+	s := h.open(t)
+	if _, err := s.DB().Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES (?, 0)`, schemaVersion+1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(h.dir, "grai.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.tryOpen(); !errors.Is(err, ErrNewerData) {
+		t.Fatalf("opened: %v", err)
+	}
+	opts := h.options()
+	opts.ReadOnly = true
+	if _, err := OpenWithOptions(h.dir, h.vault, opts); !errors.Is(err, ErrNewerData) {
+		t.Fatalf("opened read-only: %v", err)
+	}
+	if after, err := os.ReadFile(filepath.Join(h.dir, "grai.db")); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("changed the data: %v", err)
+	}
+}
+
+// The number that this release refuses to exceed is the one that it writes.
+func TestSchemaVersionIsTheNewestMigration(t *testing.T) {
+	s, _ := openTestStore(t)
+	var newest int
+	if err := s.DB().QueryRow(`SELECT max(version) FROM schema_migrations`).Scan(&newest); err != nil || newest != schemaVersion {
+		t.Fatalf("%d %v, want %d", newest, err, schemaVersion)
+	}
 }

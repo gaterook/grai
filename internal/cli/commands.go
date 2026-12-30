@@ -85,10 +85,14 @@ func (a *App) cmdDaemon(ctx context.Context, args []string) error {
 		if err := disclaim.Check(); err != nil {
 			return err
 		}
-		return daemon.Run(ctx, daemon.RunConfig{
+		err := daemon.Run(ctx, daemon.RunConfig{
 			HomeDir:    a.HomeDir,
 			RuntimeDir: *runtimeDir,
 		})
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			return nil // It was asked to stop before it was ready.
+		}
+		return err
 	}
 	meta, err := daemon.EnsureDaemon(ctx, a.HomeDir, a.ExePath)
 	if err != nil {

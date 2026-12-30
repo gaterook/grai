@@ -150,8 +150,12 @@ func (a *App) replaceUnattended(ctx context.Context, st autoupdate.State, instal
 		},
 		GoBack: func(failure error) error {
 			// Write the verdict first. A loss of power must not lead to another
-			// try of this release.
-			if err := autoupdate.Save(a.HomeDir, st.Return(true, failureText(failure), time.Now())); err != nil {
+			// try of a release that does not work.
+			verdict := st.Return(true, failureText(failure), time.Now())
+			if !daemon.IsVerdict(failure) {
+				verdict = st.Fail(st, st.From, st.To, failureText(failure), time.Now())
+			}
+			if err := autoupdate.Save(a.HomeDir, verdict); err != nil {
 				return err
 			}
 			return undo.GoBack(a.HomeDir)
@@ -169,9 +173,7 @@ func (a *App) endWithUninstall(ctx context.Context, cancel context.CancelFunc) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			_, marker := os.Lstat(platform.UninstallMarker(a.HomeDir))
-			_, home := os.Lstat(platform.BindLockPath(a.HomeDir))
-			if marker == nil || errors.Is(home, os.ErrNotExist) {
+			if _, err := os.Lstat(platform.UninstallMarker(a.HomeDir)); err == nil {
 				cancel()
 				return
 			}

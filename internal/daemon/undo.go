@@ -23,6 +23,11 @@ func undoUpdate(ctx context.Context, home, exe string, failure error) bool {
 	if undo == nil || !sameFile(exe, undo.Installed.Path) {
 		return false
 	}
+	// A daemon that answers is no reason to go back, whoever started it. One that
+	// gives no answer in time does not count as such.
+	if _, alive, err := hello(ctx, home); alive && err == nil || ConnectionRefused(err) {
+		return false
+	}
 	// The process that works on the update decides itself.
 	lock, err := platform.TryUpdateLock(home)
 	if err != nil {
@@ -44,6 +49,12 @@ func undoUpdate(ctx context.Context, home, exe string, failure error) bool {
 		v.Close()
 	}
 	st.From, st.To = undo.From, undo.To
+	// An earlier try can have left a daemon that hangs with the data open.
+	if holder, held, err := platform.EngineLockHolder(home); err != nil {
+		return false
+	} else if held && orphanControl().stopOrphan(ctx, home, holder) != nil {
+		return false
+	}
 	format, err := dataFormat(ctx, home)
 	if err != nil {
 		return false // Another process has the data open.
@@ -68,6 +79,9 @@ func undoUpdate(ctx context.Context, home, exe string, failure error) bool {
 	return true
 }
 
+// orphanControl is a variable for tests, whose daemons have another name.
+var orphanControl = systemControl
+
 func sameFile(a, b string) bool {
 	x, errX := os.Stat(a)
 	y, errY := os.Stat(b)
@@ -80,42 +94,58 @@ var errStopsEarly = errors.New("GRAI stopped several times within minutes of its
 // its daemon does not work, it goes back to the previous release and starts
 // that one. The caller holds the start lock.
 func spawnOrUndo(ctx context.Context, home, exe, installed string) (Meta, error) {
-	if undo := autoupdate.LoadUndo(home); installed == "" && undo != nil && undo.StopsEarly() {
-		undoUpdate(ctx, home, exe, errStopsEarly)
+	undo := autoupdate.LoadUndo(home)
+	if undo == nil || installed != "" {
+		return spawnDaemon(ctx, home, exe, installed)
 	}
-	meta, err := spawnDaemon(ctx, home, exe, installed)
-	if err == nil || installed != "" || autoupdate.LoadUndo(home) == nil {
-		return meta, err
+	before, err := autoupdate.Load(home)
+	if err != nil {
+		return spawnDaemon(ctx, home, exe, installed)
+	}
+	failure := errStopsEarly
+	if !undo.StopsEarly() {
+		meta, err := spawnDaemon(ctx, home, exe, installed)
+		if err == nil || !IsVerdict(err) {
+			// Without a verdict the count of its starts decides later.
+			return meta, err
+		}
+		failure = fmt.Errorf("GRAI did not start: %w", err)
+		var start *StartError
+		if errors.As(err, &start) && start.LastLine != "" {
+			failure = errors.New("GRAI stopped at its start: " + start.LastLine)
+		}
 	}
 	// Going back must not end half way because an app stopped waiting.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
-	failure := fmt.Errorf("GRAI did not start: %w", err)
-	var start *StartError
-	if errors.As(err, &start) && start.LastLine != "" {
-		failure = errors.New("GRAI stopped at its start: " + start.LastLine)
+	back := undoUpdate(ctx, home, exe, failure)
+	meta, err := spawnDaemon(ctx, home, exe, "")
+	if back && IsVerdict(err) {
+		// Neither release starts, which says nothing against the new one.
+		_ = autoupdate.Save(home, before.Fail(before, undo.From, undo.To, failure.Error(), time.Now()))
 	}
-	if !undoUpdate(ctx, home, exe, failure) {
-		return meta, err
-	}
-	return spawnDaemon(ctx, home, exe, "")
+	return meta, err
 }
 
-// probation is what a daemon of an automatic update does about its way back. It
-// counts its start, and takes that back when it ends on purpose.
+// countStart counts a start of the release that an automatic update brought.
+// Whoever starts the daemon counts it, because a daemon that hangs cannot.
+func countStart(home, exe string, n int) {
+	undo := autoupdate.LoadUndo(home)
+	if undo == nil || !sameFile(exe, undo.Installed.Path) {
+		return
+	}
+	undo.Starts = max(0, undo.Starts+n)
+	if err := undo.Save(home); err != nil {
+		log.Printf("daemon: could not count the start after an update: %v", err)
+	}
+}
+
+// probation returns what a daemon of an automatic update does when it ends on
+// purpose: that start does not count.
 func (d *Daemon) probation() (ended func()) {
-	if undo := autoupdate.LoadUndo(d.homeDir); undo == nil || undo.To != d.meta.Version {
+	exe, err := os.Executable()
+	if undo := autoupdate.LoadUndo(d.homeDir); err != nil || undo == nil || undo.To != d.meta.Version {
 		return func() {}
 	}
-	count := func(n int) {
-		// The way back can be gone by now, because GRAI proved itself.
-		if undo := autoupdate.LoadUndo(d.homeDir); undo != nil {
-			undo.Starts = max(0, undo.Starts+n)
-			if err := undo.Save(d.homeDir); err != nil {
-				log.Printf("daemon: could not count the start after an update: %v", err)
-			}
-		}
-	}
-	count(1)
-	return func() { count(-1) }
+	return func() { countStart(d.homeDir, exe, -1) }
 }

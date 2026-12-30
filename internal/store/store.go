@@ -31,6 +31,9 @@ var (
 	ErrKeyringRollback = errors.New("store: vault keyring generation MAC mismatch (possible rollback or wrong master.key)")
 	ErrTicketInvalid   = errors.New("store: form ticket invalid, expired, or already consumed")
 	ErrAuditTampered   = errors.New("store: audit chain verification failed")
+	// ErrNewerData refuses a grai.db that a later release converted. This one
+	// would misread it.
+	ErrNewerData = errors.New("store: a newer GRAI has converted the data in this home. Update this copy of GRAI")
 )
 
 // Store wraps the SQLite database and local Vault.
@@ -182,6 +185,9 @@ func openReadOnly(homeDir string, v *vault.Vault, opts OpenOptions, clock func()
 // initReadOnly checks what init would write, without writing.
 func (s *Store) initReadOnly(opts OpenOptions) error {
 	ctx := context.Background()
+	if err := s.checkSchema(ctx); err != nil {
+		return err
+	}
 	var one int
 	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'integrity_rows'`).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -247,8 +253,28 @@ func hasColumn(ctx context.Context, q queryer, table, column string) (bool, erro
 	return false, rows.Err()
 }
 
+// checkSchema refuses data with a migration that this release does not know,
+// before anything is written.
+func (s *Store) checkSchema(ctx context.Context) error {
+	var known, newest int
+	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'`).Scan(&known)
+	if err == nil && known > 0 {
+		err = s.db.QueryRowContext(ctx, `SELECT coalesce(max(version), 0) FROM schema_migrations`).Scan(&newest)
+	}
+	if err != nil {
+		return fmt.Errorf("store: read schema: %w", err)
+	}
+	if newest > schemaVersion {
+		return ErrNewerData
+	}
+	return nil
+}
+
 func (s *Store) init(opts OpenOptions) error {
 	ctx := context.Background()
+	if err := s.checkSchema(ctx); err != nil {
+		return err
+	}
 	if _, err := s.db.ExecContext(ctx, schemaV1SQL); err != nil {
 		return fmt.Errorf("store: apply schema: %w", err)
 	}
