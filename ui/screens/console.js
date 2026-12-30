@@ -1262,6 +1262,7 @@ export function mountConsole(win, options = {}) {
 
   const renderStatus = () => {
     integrityBanner(statusInfo?.integrity);
+    renderUpdates();
     const badge = byId('daemon-status-badge');
     if (!statusInfo) {
       badge.textContent = 'Status unknown';
@@ -1278,6 +1279,47 @@ export function mountConsole(win, options = {}) {
     byId('status-socket').textContent = statusInfo.socketPath || '~/.grai/run/daemon.sock';
     byId('status-vault').textContent = statusInfo.vaultStatus || 'Vault active (no unlock prompt)';
     byId('status-jvm').textContent = statusInfo.jvmHostStatus || 'Idle (starts on first connector call)';
+  };
+
+  // Only the signed-in page shows and changes how GRAI updates itself.
+  let changingUpdates = false;
+  const renderUpdates = () => {
+    const automatic = transport.mode === 'loopback' ? statusInfo?.automaticUpdates : null;
+    byId('setup-updates').hidden = !automatic;
+    if (!automatic) return;
+    const input = byId('update-automatic');
+    input.checked = automatic.on === true;
+    input.disabled = changingUpdates;
+    // The switch would change nothing for a GRAI that cannot update itself.
+    byId('update-automatic-switch').hidden = !!automatic.off;
+    const { update, version } = statusInfo;
+    const parts = [`GRAI ${version}.`, automatic.text];
+    // The last result can already name the release that waits.
+    if (update?.updateAvailable && !automatic.text?.includes(update.latestVersion)) parts.push(`${update.latestVersion} is available.`);
+    if (automatic.off) parts.push('GRAI does not update itself. ' + automatic.off);
+    const text = parts.filter(Boolean).join(' ');
+    // It is announced, so touch it only for something new.
+    if (byId('update-state').textContent !== text) renderInspectedText(doc, byId('update-state'), text);
+  };
+  const changeUpdates = async () => {
+    const input = byId('update-automatic');
+    const on = input.checked;
+    changingUpdates = input.disabled = true;
+    showError('');
+    try {
+      const automaticUpdates = await transport.requestHttp('POST', '/api/updates/automatic', { on });
+      if (destroyed) return;
+      if (automaticUpdates?.on !== on) throw new Error('Could not confirm the change. Refresh to check it.');
+      statusInfo = { ...statusInfo, automaticUpdates };
+    } catch (err) {
+      showError(err?.message || 'Could not change automatic updates.');
+    } finally {
+      changingUpdates = false;
+      if (!destroyed) {
+        renderUpdates();
+        if (activeTab === 'setup' && doc.activeElement === doc.body) input.focus({ preventScroll: true });
+      }
+    }
   };
 
   const canFetchLoopback = () => transport.mode !== 'loopback' || typeof (win.fetch ?? globalThis.fetch) === 'function';
@@ -1687,6 +1729,7 @@ export function mountConsole(win, options = {}) {
   byId('console-tabs').addEventListener('keydown', onTabKey);
   byId('theme-choice').addEventListener('change', onAppearance);
   byId('contrast-choice').addEventListener('change', onAppearance);
+  byId('update-automatic').addEventListener('change', changeUpdates);
   win.addEventListener?.('resize', revealTab);
   win.addEventListener?.('hashchange', onHashChange);
   win.addEventListener?.('pageshow', onPageShow);
@@ -1702,6 +1745,7 @@ export function mountConsole(win, options = {}) {
     byId('console-tabs').removeEventListener('keydown', onTabKey);
     byId('theme-choice').removeEventListener('change', onAppearance);
     byId('contrast-choice').removeEventListener('change', onAppearance);
+    byId('update-automatic').removeEventListener('change', changeUpdates);
     transport.destroy();
     for (const [btn, fn] of tabHandlers) btn?.removeEventListener('click', fn);
     byId('grai-home').removeEventListener('click', onHome);

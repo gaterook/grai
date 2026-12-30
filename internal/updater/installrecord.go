@@ -83,12 +83,14 @@ type Build struct {
 	Version string
 	Commit  string
 	Path    string // its executable, or "" when unknown
+	// TestKey means that the build trusts an update key besides GRAI's own.
+	TestKey bool
 }
 
 // CurrentBuild describes the running binary.
 func CurrentBuild() Build {
 	exe, _ := os.Executable()
-	return Build{Version: version.Version, Commit: version.Commit, Path: exe}
+	return Build{Version: version.Version, Commit: version.Commit, Path: exe, TestKey: version.ExtraUpdateKey() != ""}
 }
 
 // InvalidRecordError means run/installed.json exists but GRAI cannot use it.
@@ -271,6 +273,15 @@ func RecordInstallation(home string, req RecordRequest) (InstallRecord, error) {
 		Source:    req.Source,
 	}
 	return rec, writeInstallRecord(home, rec)
+}
+
+// RestoreInstallation writes back the record of an installation that is in
+// place again, with its source and date. The next update builds on it.
+func RestoreInstallation(home string, rec InstallRecord) error {
+	if err := recordInPlace(rec, Build{}); err != nil {
+		return err
+	}
+	return writeInstallRecord(home, rec)
 }
 
 func writeInstallRecord(home string, rec InstallRecord) error {

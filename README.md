@@ -8,7 +8,7 @@ GRAI is a local MCP gateway connecting **53 connector types** (49 downloadable G
 - **Zero-prompt OS-protected master key (no PIN, TouchID, Windows Hello, or root):** On supported platforms, GRAI stores its 256-bit vault master key automatically in the OS keystore without interactive prompts or elevation — **Windows DPAPI** (`CRYPTPROTECT_UI_FORBIDDEN` + owner-only NTFS DACL), **Developer-ID-signed macOS Keychain** (`Security.framework` with user interaction disabled), or an **unlocked Linux Freedesktop Secret Service** (`org.freedesktop.secrets` over pure-Go D-Bus, never invoking `Unlock()`). When no OS keystore is available on initial creation (for example, headless Linux, SSH, containers, or unsigned local development builds), GRAI falls back to a hardened owner-only `~/.grai/vault/master.key` (`0600`, `O_NOFOLLOW`, owner UID check on Unix; owner-only NTFS DACL on Windows). Only the person approves, in GRAI's own page (a card in the chat can decline a request or open it in GRAI), with exact action previews, `ActionInspector` hidden/confusable Unicode detection, canonical SHA-256 digest verification (`digestPrefix >= 8`), live pre-execution re-verification, and a tamper-evident hash-chained SQLite audit log.
 - **Single unified endpoint:** One `default` endpoint serves all `DEV`, `STAGE`, and `PROD` connections together — no separate endpoints to create or switch between. Policies, tool modes, row/timeout limits, secret/PII masking, and approval badges are separated cleanly per connection (`name`, connector `type`, and `env`).
 - **Single shared local daemon:** Multiple MCP hosts (Codex + Claude Desktop + Claude Code + Grok Build, formerly Cursor) multiplex cleanly onto one lightweight daemon (`~/.grai/run/daemon.sock` on macOS/Linux; owner-only Named Pipe on Windows). Go workers start on demand. Only DuckDB, H2 and Microsoft Access start the shared JVM host. Idle workers shut down automatically.
-- **Self-updates.** Check with `grai update --check`. Applying an update checks the archive's SHA-256, replaces the executable, refreshes client setups and restarts the daemon. See [how GRAI verifies releases](docs/release-verification.md).
+- **Self-updates.** An installed release updates itself while nobody uses it. It installs only releases with GRAI's signature and goes back if the new one does not start. See [Updates](#updates) and [how GRAI verifies releases](docs/release-verification.md).
 
 ## Quick Install
 
@@ -157,6 +157,25 @@ macOS normally counts a program as a part of the app that started it and gives i
 
 ## Updates
 
+GRAI updates itself when it was installed from a signed release. It waits until it is idle: no call or shared call runs, no request waits for you, no connection is being prepared, and nobody used GRAI for 10 minutes or its page for 30. Your AI apps stay connected. What they ask during the restart, which takes a few seconds, waits or fails with a message that nothing ran.
+
+**Settings → Updates** and `grai status` show the version and what happened last. **Activity** has an entry for each automatic update. Turn it off in Settings or with `grai update --automatic off` in your terminal. AI apps cannot change this. `GRAI_NO_AUTO_UPDATE=1` in the environment of GRAI turns off automatic updates and the checks for them.
+
+If an update cannot be installed, GRAI keeps the current version and waits longer after each try, from an hour up to a week. If the new version does not start, or stops several times in its first minutes, GRAI goes back to the previous one and does not try that version again by itself. It does not go back if the new version has already converted GRAI's data. `grai status` then says so. Install a later release with `grai update --apply`.
+
+GRAI leaves the update to you in these cases, and says why:
+
+- It is a development build, or it runs from Claude Desktop's extension or another place than the recorded installation.
+- You cannot replace its executable, for example because it belongs to an administrator or a package manager.
+- `GRAI_UPDATE_URL`, `GRAI_REPO` or `GRAI_BASE_URL` is set, or GRAI was installed from a mirror.
+- You went back to an earlier version on purpose. The next `grai update --apply` ends this.
+- Claude Desktop's extension has the same version as the installed GRAI. Its copy would no longer start GRAI after the update, and only you can update it.
+- GRAI's records need your review.
+
+An automatic update does not run the programs of Codex and Claude Code. Their plugins use the installed CLI and work with the new version. Run `grai clients refresh` to give them the plugin files of the new version too.
+
+### Update by hand
+
 Run `grai update --check` to check for a newer release and `grai update --apply` to install it. Read any notices after installation. If refreshing a client or restarting the daemon fails, the new CLI is already installed. Check `grai status` and retry client setup with `grai clients refresh`.
 
 - **Codex and Claude Code** plugins use the installed CLI's absolute path. Restart the app after updating and follow any printed instructions if it still runs an older copy. To print client commands without running them, use `grai clients refresh --no-cli`. This still updates GRAI's plugin files and managed configuration entries.
@@ -165,11 +184,13 @@ Run `grai update --check` to check for a newer release and `grai update --apply`
 
 GRAI records the installed CLI in `$GRAI_HOME/run/installed.json`. A client with an older copy can still connect to a running newer daemon. Copies that support the record refuse to start an older daemon while the recorded installation can be verified. This guards against an accidental rollback. Any program that can write to GRAI's home can change the record.
 
-For an intentional rollback, run `grai update --apply --version vX.Y.Z --allow-downgrade` with the exact version you want. The `--force` option allows reinstalling the same version. It cannot authorize a downgrade. **Check vault compatibility first.** A binary rollback leaves the upgraded database and keyring in place. Older releases that only understand vault format 1 cannot open format 2.
+For an intentional rollback, run `grai update --apply --version vX.Y.Z --allow-downgrade` with the exact version you want. The `--force` option allows reinstalling the same version. It cannot authorize a downgrade. **Check vault compatibility first.** A binary rollback leaves the upgraded database and keyring in place. Older releases that only understand vault format 1 cannot open format 2. From the first release with automatic updates on, GRAI refuses a database that a later release has converted and changes nothing in it.
 
 The first writable start upgrades the vault. Keep the same OS account and GRAI home path. On macOS Keychain and Linux Secret Service the new key is tied to the resolved home path. If the upgrade stops partway through, unlock the original keystore and restart the updated GRAI at the original path. See [Vault upgrade and recovery](internal/vault/UPGRADE.md).
 
 Use HTTPS for release and Java mirrors (`GRAI_BASE_URL`, `GRAI_JAVA_BASE_URL`) and custom update feeds (`grai update --url`). Plain HTTP is allowed only on loopback. To choose another GitHub repository, set `GRAI_REPO` to `OWNER/NAME`. See [release verification](docs/release-verification.md) for the current trust model and manual checks.
+
+GRAI and its installers read the newest version from [`grai.gaterook.com/update/manifest.json`](https://grai.gaterook.com/update/manifest.json). They ask GitHub's API only if this file is missing or damaged, or if you run `grai update` and the file names nothing newer. The file names a version and nothing else counts: GRAI downloads the release from its GitHub repository and checks its signature. The request contains GRAI's version and no data about you. With `GRAI_REPO`, `GRAI_BASE_URL` or `--url` GRAI does not ask the site.
 
 ## Uninstall
 
@@ -213,6 +234,7 @@ grai clients connect <codex|claude-desktop|claude-code|cursor>
 grai clients refresh [--no-cli] [--json]
 grai clients forget-gaterook    # Sign out GateRook development builds and ask for the code again
 grai update [--check|--apply] [--version vX.Y.Z] [--url <manifest-or-release-url>] [--force] [--allow-downgrade]
+grai update --automatic on|off  # Let GRAI update itself, only in your terminal
 grai uninstall                  # Remove GRAI and keep local data for reinstall
 grai uninstall --purge          # Also permanently delete local data and the vault key
 grai version [--json]
@@ -320,6 +342,8 @@ The build writes to `dist/releases/<version>-<commit>/` and refuses to overwrite
 Every release requires Apple notarization. `publish` submits the tested macOS code, checks both Apple logs and verifies every notarization ticket locally with `codesign` before pushing a tag. Run `bash scripts/release.sh notarize 0.7.5` after `test` to submit to Apple separately. A retry resumes the existing submissions for identical archives. The additional check on a fresh GitHub Mac is manual. See [macOS release requirements](docs/release-verification.md#macos-release-requirements).
 
 Only `publish` writes to GitHub. It requires an authenticated `gh` CLI, pushes `main` and the version tag, uploads a draft, then verifies every remote digest before making it public. Retry the same command to resume a partial draft with the same notes and files. Existing tags and uploaded files are never overwritten. A third argument can specify the notes file.
+
+Installed copies learn about a release only from [`update/manifest.json`](docs/release-verification.md#where-the-newest-version-comes-from) on GRAI's site. When the release is public and verified, `publish` puts its `manifest.json` there with one commit on `gh-pages` and waits until the site serves it. If this step fails, the release stays valid. Run the same command again, or the one that it prints if `main` has moved since.
 
 ### Check the connector release
 

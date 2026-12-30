@@ -1,5 +1,6 @@
-// Package updater implements GRAI's self-updater. It reads direct GRAI
-// manifest.json feeds and the GitHub Releases API, installs only the exact
+// Package updater implements GRAI's self-updater. It learns the newest version
+// from GRAI's site, a direct GRAI manifest.json feed or the GitHub Releases
+// API, installs only the exact
 // archive AssetName names, checks it against a strict checksums.txt (signed
 // by a release key once the build trusts one), takes the binary from the
 // archive root, caches check state, and replaces the binary atomically.
@@ -25,8 +26,10 @@ import (
 )
 
 const (
-	// DefaultManifestURL is the default GitHub Releases latest endpoint for GRAI.
-	DefaultManifestURL = "https://api.github.com/repos/gaterook/grai/releases/latest"
+	// DefaultManifestURL is the file on GRAI's site that names the newest
+	// release (see feed.go). Published versions ask for exactly this address,
+	// so it never changes.
+	DefaultManifestURL = "https://grai.gaterook.com/update/manifest.json"
 
 	// DefaultCheckInterval is the default background check cache TTL (6 hours).
 	DefaultCheckInterval = 6 * time.Hour
@@ -84,6 +87,15 @@ type UpdateState struct {
 	UpdateAvailable   bool       `json:"updateAvailable"`
 	Asset             *AssetInfo `json:"asset,omitempty"`
 	SignatureVerified bool       `json:"signatureVerified,omitempty"`
+
+	// SiteVersion and SiteETag are the last answer of GRAI's site.
+	SiteVersion string `json:"siteVersion,omitempty"`
+	SiteETag    string `json:"siteETag,omitempty"`
+	// GRAI does not ask GitHub's API before GitHubRefusedUntil, which GitHub
+	// chose, nor without a person before GitHubPausedUntil, which GRAI chose.
+	GitHubRefusedUntil time.Time `json:"githubRefusedUntil,omitzero"`
+	GitHubPausedUntil  time.Time `json:"githubPausedUntil,omitzero"`
+	GitHubFailures     int       `json:"githubFailures,omitempty"`
 }
 
 // CheckResult reports the result of an update check.
@@ -126,13 +138,19 @@ type Options struct {
 	// ExtraKeys are trusted besides GRAI's release keys. Tests inject
 	// generated keys here; a release build passes none.
 	ExtraKeys []ReleaseKey
-	Now       func() time.Time
+	// Person means that a person asked for this check or update. It then runs
+	// despite GRAI_NO_AUTO_UPDATE and may ask GitHub sooner (see feed.go).
+	Person bool
+	Now    func() time.Time
 }
 
 // Updater checks for and atomically applies signed/hashed GRAI binary updates.
 type Updater struct {
 	opts Options
 	f    *fetcher
+	// site reads DefaultManifestURL and nothing else. It is nil for any other
+	// feed.
+	site *fetcher
 	// keys are the trusted release keys. When there are any, or keyErr is
 	// set, every release must carry a valid checksums.txt.sig.
 	keys   []trustedKey
@@ -144,16 +162,21 @@ type Updater struct {
 // Every request the Updater sends follows netsafe's rules: https (plain http
 // only to a loopback address), no credentials in URLs, and redirects that
 // never downgrade to plain http. The rules apply to an injected HTTPClient
-// too: New copies it and replaces its CheckRedirect. GRAI's default feed
-// (DefaultManifestURL and the release-by-tag URLs) must also stay on
-// GitHub's hosts for every request and redirect.
+// too: New copies it and replaces its CheckRedirect. The files of GRAI's own
+// releases must also stay on GitHub's hosts, and DefaultManifestURL on GRAI's
+// site, for every request and redirect.
 func New(opts Options) *Updater {
 	opts = withDefaults(opts)
 	var hostRule func(string) bool
-	if isDefaultFeed(strings.TrimSpace(opts.ManifestURL)) {
+	if isDefaultFeed(opts.ManifestURL) {
 		hostRule = githubHost
 	}
-	return newUpdater(opts, hostRule)
+	u := newUpdater(opts, hostRule)
+	if opts.ManifestURL == DefaultManifestURL {
+		u.site = newFetcher(opts.HTTPClient, u.f.userAgent, siteHost)
+		u.site.hosts = siteHostName
+	}
+	return u
 }
 
 func newUpdater(opts Options, hostRule func(string) bool) *Updater {
@@ -162,9 +185,11 @@ func newUpdater(opts Options, hostRule func(string) bool) *Updater {
 }
 
 func withDefaults(opts Options) Options {
-	if opts.ManifestURL == "" {
+	if opts.ManifestURL = strings.TrimSpace(opts.ManifestURL); opts.ManifestURL == "" {
 		if env := strings.TrimSpace(os.Getenv("GRAI_UPDATE_URL")); env != "" {
 			opts.ManifestURL = env
+		} else if customSource() {
+			opts.ManifestURL = githubLatestURL
 		} else {
 			opts.ManifestURL = DefaultManifestURL
 		}
@@ -206,11 +231,11 @@ func (u *Updater) StatePath() string {
 }
 
 // Check performs an automatic update check:
-//   - returns Skipped=true when GRAI_NO_AUTO_UPDATE=1
+//   - returns Skipped=true when GRAI_NO_AUTO_UPDATE=1, unless a person asked
 //   - returns cached state from <home>/run/update-state.json if within CheckInterval
 //   - otherwise fetches the release manifest, compares semver, and updates state on disk
 func (u *Updater) Check(ctx context.Context) (CheckResult, error) {
-	if AutoUpdateDisabled() {
+	if AutoUpdateDisabled() && !u.opts.Person {
 		return CheckResult{
 			CurrentVersion: u.opts.CurrentVersion,
 			LatestVersion:  u.opts.CurrentVersion,
@@ -219,7 +244,9 @@ func (u *Updater) Check(ctx context.Context) (CheckResult, error) {
 	}
 
 	if st, err := u.loadState(); err == nil && st != nil {
-		if !st.LastCheckedAt.IsZero() && u.opts.Now().Sub(st.LastCheckedAt) < u.opts.CheckInterval && st.CurrentVersion == u.opts.CurrentVersion && u.usableCache(st) {
+		// A date in the future comes from a clock that was wrong.
+		age := u.opts.Now().Sub(st.LastCheckedAt)
+		if !st.LastCheckedAt.IsZero() && age > -time.Minute && age < u.opts.CheckInterval && st.CurrentVersion == u.opts.CurrentVersion && u.usableCache(st) {
 			return CheckResult{
 				CurrentVersion:  u.opts.CurrentVersion,
 				LatestVersion:   st.LatestVersion,
@@ -272,11 +299,7 @@ func (u *Updater) ForceCheck(ctx context.Context) (CheckResult, error) {
 		default:
 			var r *refusal
 			if errors.As(err, &r) {
-				_ = u.saveState(UpdateState{
-					LastCheckedAt:  u.opts.Now().UTC(),
-					CurrentVersion: u.opts.CurrentVersion,
-					LatestVersion:  manifest.Version,
-				})
+				u.recordCheck(manifest.Version, nil, false)
 			}
 			return CheckResult{}, asCheck(err)
 		}
@@ -291,20 +314,29 @@ func (u *Updater) ForceCheck(ctx context.Context) (CheckResult, error) {
 		Asset:           asset,
 	}
 
-	_ = u.saveState(UpdateState{
-		LastCheckedAt:     u.opts.Now().UTC(),
-		CurrentVersion:    u.opts.CurrentVersion,
-		LatestVersion:     manifest.Version,
-		UpdateAvailable:   available,
-		Asset:             asset,
-		SignatureVerified: signed,
-	})
+	u.recordCheck(manifest.Version, asset, signed)
 	return res, nil
 }
 
-// FetchManifest fetches and normalizes either a direct GRAI manifest.json
-// or a GitHub Releases API response (automatically resolving checksums.txt).
+// recordCheck caches the result of a check. asset is nil without an update.
+func (u *Updater) recordCheck(latest string, asset *AssetInfo, signed bool) {
+	_ = u.updateState(func(st *UpdateState) {
+		st.LastCheckedAt = u.opts.Now().UTC()
+		st.CurrentVersion, st.LatestVersion = u.opts.CurrentVersion, latest
+		st.UpdateAvailable, st.Asset, st.SignatureVerified = asset != nil, asset, signed
+	})
+}
+
+// FetchManifest finds the newest release of the feed: through GRAI's site by
+// default, or from a direct GRAI manifest.json or a GitHub Releases API
+// response (automatically resolving checksums.txt).
 func (u *Updater) FetchManifest(ctx context.Context) (*ReleaseManifest, error) {
+	switch {
+	case u.site != nil:
+		return u.latestRelease(ctx)
+	case u.opts.ManifestURL == githubLatestURL:
+		return u.askGitHub(ctx)
+	}
 	body, err := u.f.fetchMetadata(ctx, u.opts.ManifestURL, "the release manifest", "application/json", MaxManifestBytes)
 	if err != nil {
 		return nil, err
@@ -459,11 +491,21 @@ func (u *Updater) loadState() (*UpdateState, error) {
 	return &st, nil
 }
 
-func (u *Updater) saveState(st UpdateState) error {
+// state is the saved state, or an empty one when GRAI cannot read it.
+func (u *Updater) state() UpdateState {
+	if st, err := u.loadState(); err == nil && st != nil {
+		return *st
+	}
+	return UpdateState{}
+}
+
+func (u *Updater) updateState(change func(*UpdateState)) error {
 	p := u.StatePath()
 	if p == "" {
 		return nil
 	}
+	st := u.state()
+	change(&st)
 	dir := filepath.Dir(p)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err

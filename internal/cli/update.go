@@ -9,7 +9,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gaterook/grai/internal/autoupdate"
 	"github.com/gaterook/grai/internal/daemon"
+	"github.com/gaterook/grai/internal/platform"
 	"github.com/gaterook/grai/internal/updater"
 	"github.com/gaterook/grai/internal/version"
 )
@@ -21,6 +23,12 @@ func (a *App) cmdUpdate(ctx context.Context, args []string) error {
 }
 
 func (a *App) update(ctx context.Context, args []string, extraKeys []updater.ReleaseKey) error {
+	if len(args) == 2 && args[0] == "--unattended" {
+		return a.unattendedUpdate(ctx, args[1])
+	}
+	if len(args) == 1 && args[0] == "--trial" {
+		return a.trial(ctx)
+	}
 	fs := a.newFlagSet("update")
 	checkOnly := fs.Bool("check", false, "Check for updates without installing")
 	apply := fs.Bool("apply", false, "Verify and install the release for this platform")
@@ -29,8 +37,15 @@ func (a *App) update(ctx context.Context, args []string, extraKeys []updater.Rel
 	allowDowngrade := fs.Bool("allow-downgrade", false, "Allow installing an older release named by --version")
 	force := fs.Bool("force", false, "Bypass cache / force install even if version is equal")
 	asJSON := fs.Bool("json", false, "Output JSON")
+	automatic := fs.String("automatic", "", "Turn automatic updates on or off")
 	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	if *automatic != "" {
+		if fs.NFlag() != 1 || fs.NArg() != 0 {
+			return errors.New("usage: grai update --automatic on|off")
+		}
+		return a.setAutomaticUpdates(ctx, *automatic)
 	}
 
 	if *allowDowngrade && (!*apply || *checkOnly || strings.TrimSpace(*targetVer) == "") {
@@ -45,6 +60,7 @@ func (a *App) update(ctx context.Context, args []string, extraKeys []updater.Rel
 		CurrentVersion: version.Version,
 		GraiHome:       a.HomeDir,
 		ManifestURL:    feedURL,
+		Person:         true,
 	})
 
 	if !*apply || *checkOnly {
@@ -71,6 +87,18 @@ func (a *App) update(ctx context.Context, args []string, extraKeys []updater.Rel
 		return nil
 	}
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go a.endWithUninstall(ctx, cancel)
+	lock, err := platform.TryUpdateLock(a.HomeDir)
+	if errors.Is(err, platform.ErrLockBusy) {
+		fmt.Fprintln(a.Stderr, "Waiting for an automatic update to finish.")
+		lock, err = platform.AcquireUpdateLock(ctx, a.HomeDir)
+	}
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	res, err := upd.ApplyRelease(ctx, updater.ReleaseRequest{
 		Target: a.ExePath, Version: *targetVer, Reinstall: *force, AllowDowngrade: *allowDowngrade,
 	})
@@ -84,6 +112,10 @@ func (a *App) update(ctx context.Context, args []string, extraKeys []updater.Rel
 	if err != nil {
 		return err
 	}
+
+	// The person chose this release. An earlier automatic update does not lead
+	// back from it.
+	autoupdate.ForgetUndo(a.HomeDir)
 
 	// The replacement is already committed. Post-install failures must not
 	// look like an install failure or cause a second installation attempt.
@@ -99,20 +131,22 @@ func (a *App) update(ctx context.Context, args []string, extraKeys []updater.Rel
 		}
 	}
 	// Only the new executable embeds the new version and client templates.
-	refresh, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	refresh, stopRefresh := context.WithTimeout(ctx, 2*time.Minute)
 	cmd := exec.CommandContext(refresh, res.TargetPath, "clients", "refresh")
 	cmd.Env = append(os.Environ(), "GRAI_HOME="+a.HomeDir)
 	cmd.WaitDelay = 5 * time.Second
 	var output refreshOutput
 	cmd.Stdout, cmd.Stderr = &output, &output
 	err = cmd.Run()
-	cancel()
+	stopRefresh()
 	if text := strings.TrimSpace(output.String()); text != "" {
 		res.Notices = append(res.Notices, text)
 	}
 	if err != nil {
 		res.Notices = append(res.Notices, fmt.Sprintf("Could not refresh clients (%v). Run grai clients refresh.", err))
 	}
+	// The restart waits for the start lock, whose holder can wait for this one.
+	_ = lock.Close()
 	if err := daemon.RestartAfterUpdate(ctx, a.HomeDir, res); err != nil {
 		res.Notices = append(res.Notices, fmt.Sprintf("Installed v%s but could not restart GRAI: %v. Check grai status.", res.NewVersion, err))
 	} else {

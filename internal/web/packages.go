@@ -66,6 +66,17 @@ func (d *packageDownloads) handle(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, code, status)
 }
 
+func (d *packageDownloads) busy() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, state := range d.jobs {
+		if state != "failed" {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *packageDownloads) run(kind string) {
 	select {
 	case <-d.ctx.Done():

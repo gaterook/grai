@@ -16,17 +16,20 @@ import (
 
 // A copy of this test executable stands in for an old bridge. It connects
 // only to the test listener, with no GRAI service or real client involved.
-func TestMain(m *testing.M) {
-	if sock := os.Getenv("GRAI_TEST_LEGACY_SOCKET"); sock != "" && len(os.Args) == 4 && os.Args[1] == "mcp" {
+func init() {
+	standIns = append(standIns, func() bool {
+		sock := os.Getenv("GRAI_TEST_LEGACY_SOCKET")
+		if sock == "" || len(os.Args) != 4 || os.Args[1] != "mcp" {
+			return false
+		}
 		c, err := net.DialTimeout("unix", sock, 5*time.Second)
 		if err != nil {
 			os.Exit(2)
 		}
 		_, _ = io.Copy(io.Discard, c)
 		_ = c.Close()
-		return
-	}
-	os.Exit(m.Run())
+		return true
+	})
 }
 
 func TestLegacyBridgeIdentification(t *testing.T) {

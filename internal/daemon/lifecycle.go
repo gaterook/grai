@@ -119,7 +119,7 @@ func (d *Daemon) accept(ctx context.Context, ln net.Listener) {
 		if err != nil {
 			d.mu.Unlock()
 			log.Printf("daemon: accept: %v", err)
-			d.initiateShutdown()
+			d.fail(fmt.Errorf("daemon: accept: %w", err))
 			return
 		}
 		d.conns[c] = struct{}{}
@@ -141,7 +141,7 @@ func (d *Daemon) repair(ctx context.Context) {
 	d.mu.Unlock()
 	if err != nil {
 		log.Printf("daemon: cannot maintain exclusive access, shutting down: %v", err)
-		d.initiateShutdown()
+		d.fail(fmt.Errorf("daemon: cannot maintain exclusive access: %w", err))
 	}
 }
 
@@ -175,6 +175,23 @@ func (d *Daemon) repairLocked(ctx context.Context) error {
 		log.Printf("daemon: another file owns %s, leaving it alone", path)
 	}
 	return err
+}
+
+// fail stops the daemon because it cannot go on. Its process then ends with an
+// error, unlike after a request to stop.
+func (d *Daemon) fail(why error) {
+	d.mu.Lock()
+	if !d.stopping {
+		d.fault = why
+	}
+	d.mu.Unlock()
+	d.initiateShutdown()
+}
+
+func (d *Daemon) failed() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.fault
 }
 
 func (d *Daemon) initiateShutdown() {

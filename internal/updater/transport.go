@@ -25,8 +25,8 @@ const (
 	stallTimeout    = 60 * time.Second
 )
 
-// defaultFeedPrefix covers DefaultManifestURL and the release-by-tag URLs
-// that `grai update --version` builds: both are GRAI's own default feed.
+// defaultFeedPrefix covers the newest release and the release-by-tag URLs that
+// `grai update --version` builds: both are GRAI's own releases on GitHub.
 const defaultFeedPrefix = "https://api.github.com/repos/gaterook/grai/releases/"
 
 // ErrRefusedURL is wrapped by every URL the updater refuses before it sends a
@@ -38,6 +38,7 @@ type StatusError struct {
 	What   string
 	Origin string
 	Code   int
+	header http.Header
 }
 
 func (e *StatusError) Error() string {
@@ -55,8 +56,8 @@ func TagFeedURL(tag string) string {
 	return defaultFeedPrefix + "tags/" + url.PathEscape(tag)
 }
 
-// isDefaultFeed reports whether raw is GRAI's own release feed, the latest
-// release or a release by tag.
+// isDefaultFeed reports whether raw leads to GRAI's own releases: the file on
+// GRAI's site, or the latest release or one by tag in GitHub's API.
 func isDefaultFeed(raw string) bool {
 	return raw == DefaultManifestURL || strings.HasPrefix(raw, defaultFeedPrefix)
 }
@@ -80,6 +81,8 @@ type fetcher struct {
 	// feed (a mirror chosen with --url or GRAI_UPDATE_URL), which gets the
 	// scheme rules only.
 	hostAllowed func(host string) bool
+	// hosts names the allowed hosts in the refusal of another one.
+	hosts string
 
 	metadataTimeout time.Duration
 	headerTimeout   time.Duration
@@ -103,6 +106,7 @@ func newFetcher(base *http.Client, userAgent string, hostAllowed func(string) bo
 		client:          client,
 		userAgent:       userAgent,
 		hostAllowed:     hostAllowed,
+		hosts:           "github.com and githubusercontent.com",
 		metadataTimeout: metadataTimeout,
 		headerTimeout:   headerTimeout,
 		stallTimeout:    stallTimeout,
@@ -120,7 +124,7 @@ func (f *fetcher) checkURL(raw string) (*url.URL, error) {
 		return nil, fmt.Errorf("%w: GRAI update URLs must use https:// (plain http only for 127.0.0.1, localhost or [::1]) and carry no user name, password or fragment; refused %s", ErrRefusedURL, describeOrigin(u))
 	}
 	if f.hostAllowed != nil && !f.hostAllowed(u.Hostname()) {
-		return nil, fmt.Errorf("%w: GRAI's default update feed downloads only from github.com and githubusercontent.com; refused %s", ErrRefusedURL, describeOrigin(u))
+		return nil, fmt.Errorf("%w: GRAI's default update feed downloads only from %s; refused %s", ErrRefusedURL, f.hosts, describeOrigin(u))
 	}
 	return u, nil
 }
@@ -138,28 +142,45 @@ func describeOrigin(u *url.URL) string {
 // fetchMetadata fetches a small document with one total deadline. A body
 // over limit bytes is refused.
 func (f *fetcher) fetchMetadata(ctx context.Context, raw, what, accept string, limit int64) ([]byte, error) {
+	doc, err := f.fetchIfChanged(ctx, raw, what, accept, limit, "")
+	return doc.body, err
+}
+
+// document is a fetched body with its ETag. unchanged means that the server
+// still has the version whose ETag the request named, and sent no body.
+type document struct {
+	body      []byte
+	etag      string
+	unchanged bool
+}
+
+// fetchIfChanged is fetchMetadata with an ETag of an earlier answer, or "".
+func (f *fetcher) fetchIfChanged(ctx context.Context, raw, what, accept string, limit int64, etag string) (document, error) {
 	u, err := f.checkURL(raw)
 	if err != nil {
-		return nil, err
+		return document{}, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, f.metadataTimeout)
 	defer cancel()
-	resp, err := f.send(ctx, u, accept)
+	resp, err := f.send(ctx, u, accept, etag)
 	if err != nil {
-		return nil, f.requestError(ctx, what, u, err, false)
+		return document{}, f.requestError(ctx, what, u, err, false)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotModified && etag != "" {
+		return document{etag: etag, unchanged: true}, nil
+	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, &StatusError{What: what, Origin: netsafe.Origin(u), Code: resp.StatusCode}
+		return document{}, &StatusError{What: what, Origin: netsafe.Origin(u), Code: resp.StatusCode, header: resp.Header}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return nil, f.requestError(ctx, what, u, err, false)
+		return document{}, f.requestError(ctx, what, u, err, false)
 	}
 	if int64(len(body)) > limit {
-		return nil, fmt.Errorf("%w: %s from %s exceeds %d bytes", ErrInvalidManifest, what, netsafe.Origin(u), limit)
+		return document{}, fmt.Errorf("%w: %s from %s exceeds %d bytes", ErrInvalidManifest, what, netsafe.Origin(u), limit)
 	}
-	return body, nil
+	return document{body: body, etag: resp.Header.Get("ETag")}, nil
 }
 
 // download fetches an archive. Its response headers must arrive within the
@@ -180,7 +201,7 @@ func (f *fetcher) download(ctx context.Context, raw, what string, limit int64, s
 	})
 	defer watchdog.Stop()
 
-	resp, err := f.send(ctx, u, "application/octet-stream")
+	resp, err := f.send(ctx, u, "application/octet-stream", "")
 	if err != nil {
 		return nil, f.requestError(ctx, what, u, err, expired.Load())
 	}
@@ -214,7 +235,7 @@ func (f *fetcher) download(ctx context.Context, raw, what string, limit int64, s
 // send builds and sends one GET request. Accept-Encoding: identity keeps
 // Go's transport from decoding a body that a mirror labels with a content
 // encoding: the updater hashes exactly the bytes the release lists.
-func (f *fetcher) send(ctx context.Context, u *url.URL, accept string) (*http.Response, error) {
+func (f *fetcher) send(ctx context.Context, u *url.URL, accept, etag string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, err
@@ -222,6 +243,9 @@ func (f *fetcher) send(ctx context.Context, u *url.URL, accept string) (*http.Re
 	req.Header.Set("Accept", accept)
 	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Set("User-Agent", f.userAgent)
+	if etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
 	resp, err := f.client.Do(req)
 	if err != nil {
 		// A refused redirect returns the response too; its body is closed.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from a clean macOS checkout. Only publish modifies GitHub.
+# Run from a clean macOS checkout. Only publish modifies GitHub and GRAI's site.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 action=${1:-}
@@ -151,5 +151,8 @@ case "$action" in
       check_source
       git push origin "$sha:refs/heads/main"
     fi
+    # Installed copies learn about the release only from this file. It names
+    # the release after it is public and verified, never before.
+    python3 -B scripts/release/site_manifest.py --assets "$out/assets" --version "$version"
     ;;
 esac

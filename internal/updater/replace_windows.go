@@ -57,3 +57,23 @@ func replaceBinary(stagedPath, targetPath string) error {
 	_ = os.Remove(oldPath)
 	return nil
 }
+
+// ownedByUser has no simple answer on Windows, where an administrator's group
+// often owns the files of a user.
+func ownedByUser(os.FileInfo) error { return nil }
+
+// writable opens the folder with the right to add files. That asks the access
+// control list and writes nothing.
+func writable(dir string) error {
+	name, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return err
+	}
+	const addFile = 0x2 // FILE_ADD_FILE
+	h, err := windows.CreateFile(name, addFile, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return err
+	}
+	return windows.CloseHandle(h)
+}

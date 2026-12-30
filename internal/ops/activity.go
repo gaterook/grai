@@ -383,7 +383,9 @@ func (e *Engine) ListActivityModelView(ctx context.Context, limitN int, includeV
 // listModelActivity lists the activity rows keep allows (all for nil) as a model reads
 // them.
 func (e *Engine) listModelActivity(ctx context.Context, limitN int, includeVerify bool, keep func(ActivityEntry) bool) (ActivityReport, error) {
-	rep, err := e.listActivity(ctx, limitN, includeVerify, keep)
+	rep, err := e.listActivity(ctx, limitN, includeVerify, func(it ActivityEntry) bool {
+		return !aboutUpdates(it.Event) && (keep == nil || keep(it))
+	})
 	if err != nil {
 		return rep, err
 	}
@@ -434,7 +436,7 @@ func (e *Engine) GetActivityDetailForClient(ctx context.Context, clientName, kin
 	if err != nil {
 		return ActivityDetail{}, err
 	}
-	if det.Kind == "tool_call" && !sameClient(det.Client, clientName) {
+	if det.Kind == "tool_call" && !sameClient(det.Client, clientName) || det.Kind != "tool_call" && aboutUpdates(det.Event) {
 		return ActivityDetail{}, ErrNotFound
 	}
 	// See modelChain.

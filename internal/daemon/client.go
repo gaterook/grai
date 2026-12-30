@@ -43,7 +43,7 @@ func EnsureDaemon(ctx context.Context, homeDir, exePath string) (Meta, error) {
 
 	if meta, alive, err := probeAfterRepair(ctx, homeDir); err != nil {
 		return Meta{}, err
-	} else if alive && !needsRestart(meta) {
+	} else if alive && !outdated(homeDir, exePath, meta) {
 		return meta, nil
 	}
 	return startLocked(ctx, homeDir, exePath, "", false)
@@ -63,9 +63,12 @@ func RestartAfterUpdate(ctx context.Context, homeDir string, installed updater.A
 // Retain the start lock across drain, verified exit and startup. The old
 // CLI is still executing during update, so compare against the new release.
 func startLocked(ctx context.Context, homeDir, exePath, installed string, downgrade bool) (Meta, error) {
-	lock, err := platform.AcquireStartLockContext(ctx, homeDir)
+	lock, found, err := lockOrFind(ctx, homeDir, exePath, installed)
 	if err != nil {
 		return Meta{}, fmt.Errorf("daemon: acquire start lock: %w", err)
+	}
+	if lock == nil {
+		return found, nil
 	}
 	defer lock.Close()
 	if meta, alive, err := probeAfterRepair(ctx, homeDir); err != nil {
@@ -76,7 +79,7 @@ func startLocked(ctx context.Context, homeDir, exePath, installed string, downgr
 		if installed != "" && !downgrade && updater.CompareSemver(meta.Version, installed) > 0 {
 			return meta, nil
 		}
-		if installed == "" && !needsRestart(meta) {
+		if installed == "" && !outdated(homeDir, exePath, meta) {
 			return meta, nil
 		}
 		var old Meta
@@ -92,7 +95,43 @@ func startLocked(ctx context.Context, homeDir, exePath, installed string, downgr
 			return Meta{}, err
 		}
 	}
-	return spawnDaemon(ctx, homeDir, exePath, installed)
+	return spawnOrUndo(ctx, homeDir, exePath, installed)
+}
+
+// lockOrFind takes the start lock, or returns the daemon that works meanwhile.
+// An automatic update holds the lock while it watches the new daemon, which
+// answers already.
+func lockOrFind(ctx context.Context, homeDir, exePath, installed string) (io.Closer, Meta, error) {
+	for {
+		step, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		lock, err := platform.AcquireStartLockContext(step, homeDir)
+		cancel()
+		if err == nil || ctx.Err() != nil || !errors.Is(err, context.DeadlineExceeded) {
+			return lock, Meta{}, err
+		}
+		if installed != "" {
+			continue
+		}
+		if meta, alive, err := probeDaemon(ctx, homeDir); err == nil && alive && !outdated(homeDir, exePath, meta) {
+			return nil, meta, nil
+		}
+	}
+}
+
+// outdated reports whether this process should replace the running daemon with
+// one of exe. That is never so after GRAI went back to an earlier release: a
+// bridge that started before still runs the newer code, but its executable is
+// the earlier release now. It would stop the good daemon again and again.
+func outdated(home, exe string, meta Meta) bool {
+	return needsRestart(meta) && !wentBack(home, exe)
+}
+
+func wentBack(home, exe string) bool {
+	rec, err := updater.ReadInstallRecord(home)
+	if err != nil || updater.CompareSemver(rec.Version, version.Version) >= 0 {
+		return false
+	}
+	return sameFile(rec.Path, exe)
 }
 
 func needsRestart(meta Meta) bool {

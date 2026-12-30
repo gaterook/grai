@@ -85,6 +85,10 @@ type SessionOptions struct {
 	OnSessionEnd    func(s *Session)
 	OnActiveCallInc func()
 	OnActiveCallDec func()
+	// Gate, when set, admits each tools/call and is told when it ended. A call
+	// it refuses does not run, and its answer is the error Restarting.
+	Gate       func() (leave func(), ok bool)
+	Restarting string
 }
 
 // Session represents one live NDJSON JSON-RPC 2.0 MCP session.
@@ -333,13 +337,26 @@ func ServeSession(ctx context.Context, engine *ops.Engine, webSrv *web.Server, r
 		if !run {
 			continue // cancelled while it waited: MCP asks for no answer
 		}
+		leave := func() {}
+		if opts.Gate != nil && req.Method == "tools/call" {
+			if leave, run = opts.Gate(); !run {
+				sess.cancels.finish(key, running)
+				if err := sess.send(rpcAnswer(req.ID, nil, &rpcError{Code: -32000, Message: opts.Restarting})); err != nil {
+					return err
+				}
+				continue
+			}
+		}
 		if opts.OnActiveCallInc != nil {
 			opts.OnActiveCallInc()
 		}
 		if handle, ok := approvalWaitCall(req); ok {
 			if sess.waitsBeside.Add(1) <= maxWaitsBeside {
 				waits.Add(1)
-				go sess.serveApprovalWait(sessCtx, reqCtx, req, key, running, sess.clientName, &waits)
+				go func() {
+					defer leave()
+					sess.serveApprovalWait(sessCtx, reqCtx, req, key, running, sess.clientName, &waits)
+				}()
 				continue
 			}
 			// Too many waits run beside the loop already: this one gives the status at once.
@@ -351,9 +368,13 @@ func ServeSession(ctx context.Context, engine *ops.Engine, webSrv *web.Server, r
 			opts.OnActiveCallDec()
 		}
 		if sess.cancels.finish(key, running) {
+			leave()
 			continue // the client cancelled it and expects no answer
 		}
-		if err := sess.send(rpcAnswer(req.ID, res, rpcErr)); err != nil {
+		// The call counts until its answer is written.
+		err := sess.send(rpcAnswer(req.ID, res, rpcErr))
+		leave()
+		if err != nil {
 			return err
 		}
 	}

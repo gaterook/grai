@@ -49,6 +49,9 @@ type refusal struct {
 	msg  string
 	// checkMsg is the sentence an update check reports instead, if any.
 	checkMsg string
+	// version and reason name the refused release and why, without a sentence
+	// around them. They are empty for other refusals.
+	version, reason string
 }
 
 func (r *refusal) Error() string { return r.msg }
@@ -67,14 +70,27 @@ func refuseRelease(kind error, v, format string, args ...any) error {
 		kind:     kind,
 		msg:      fmt.Sprintf("GRAI did not install v%s: %s. Nothing was changed.", v, reason),
 		checkMsg: fmt.Sprintf("GRAI will not install v%s: %s.", v, reason),
+		version:  v,
+		reason:   reason,
 	}
+}
+
+// RefusedRelease returns the version and the reason when err means that GRAI
+// refused one release, for example because of its signature. It is false for a
+// failed request and other errors that say nothing about a release.
+func RefusedRelease(err error) (version, reason string, ok bool) {
+	var r *refusal
+	if errors.As(err, &r) && r.version != "" {
+		return r.version, r.reason, true
+	}
+	return "", "", false
 }
 
 // asCheck returns err as an update check reports it.
 func asCheck(err error) error {
 	var r *refusal
 	if errors.As(err, &r) && r.checkMsg != "" {
-		return &refusal{kind: r.kind, msg: r.checkMsg}
+		return &refusal{kind: r.kind, msg: r.checkMsg, version: r.version, reason: r.reason}
 	}
 	return err
 }
@@ -181,51 +197,67 @@ type resolved struct {
 // with it), the version the person asked for, and a binary that is the one
 // root entry grai or grai.exe of the archive. Nothing changes on any refusal.
 func (u *Updater) ApplyRelease(ctx context.Context, req ReleaseRequest) (ApplyResult, error) {
-	if strings.TrimSpace(req.Target) == "" {
-		return ApplyResult{}, errors.New("updater: the binary to replace is required")
-	}
-	manifest, err := u.FetchManifest(ctx)
+	p, err := u.PrepareRelease(ctx, req)
 	if err != nil {
 		return ApplyResult{}, err
+	}
+	if p.Result.TargetPath, err = installBinary(p.bin, req.Target); err != nil {
+		return ApplyResult{}, err
+	}
+	return p.Result, nil
+}
+
+// Prepared is a release that passed every check of ApplyRelease and is not
+// installed yet.
+type Prepared struct {
+	Result ApplyResult
+	bin    []byte
+}
+
+// PrepareRelease downloads and checks a release as ApplyRelease does, and
+// changes nothing. An automatic update installs it later (see StagedBinary).
+func (u *Updater) PrepareRelease(ctx context.Context, req ReleaseRequest) (*Prepared, error) {
+	if strings.TrimSpace(req.Target) == "" {
+		return nil, errors.New("updater: the binary to replace is required")
+	}
+	manifest, err := u.requestedManifest(ctx, req.Version)
+	if err != nil {
+		return nil, err
 	}
 	v, err := releaseVersion(manifest.Version)
 	if err != nil {
-		return ApplyResult{}, err
+		return nil, err
 	}
 	downgrade, err := u.checkVersion(v, req)
 	if err != nil {
-		return ApplyResult{}, err
+		return nil, err
 	}
 	rel, err := u.resolveRelease(ctx, manifest, v)
 	if err != nil {
-		return ApplyResult{}, err
+		return nil, err
 	}
 	data, sum, err := u.downloadAndHash(ctx, rel.asset.URL)
 	if err != nil {
-		return ApplyResult{}, err
+		return nil, err
 	}
 	if sum != rel.asset.SHA256 {
-		return ApplyResult{}, refuseRelease(ErrChecksumMismatch, v, "%s does not match its SHA-256 (got %s, want %s)", rel.asset.Name, sum, rel.asset.SHA256)
+		return nil, refuseRelease(ErrChecksumMismatch, v, "%s does not match its SHA-256 (got %s, want %s)", rel.asset.Name, sum, rel.asset.SHA256)
 	}
 	bin, err := extractRootBinary(data, rel.asset.Name, u.opts.BinaryName, u.opts.OS == "windows")
 	if err != nil {
-		return ApplyResult{}, fmt.Errorf("GRAI did not install v%s: %w", v, err)
+		return nil, fmt.Errorf("GRAI did not install v%s: %w", v, err)
 	}
-	target, err := installBinary(bin, req.Target)
-	if err != nil {
-		return ApplyResult{}, err
-	}
-	return ApplyResult{
+	return &Prepared{bin: bin, Result: ApplyResult{
 		PreviousVersion:   u.opts.CurrentVersion,
 		NewVersion:        v,
-		TargetPath:        target,
+		TargetPath:        req.Target,
 		AssetURL:          rel.asset.URL,
 		SHA256:            sum,
 		SignatureVerified: rel.signed,
 		RestartRequired:   true,
 		Downgrade:         downgrade,
 		Notices:           rel.notices,
-	}, nil
+	}}, nil
 }
 
 // checkVersion applies the version rules: without a requested version only
@@ -271,6 +303,8 @@ func (u *Updater) resolveRelease(ctx context.Context, m *ReleaseManifest, v stri
 			kind:     ErrAssetNotFound,
 			msg:      fmt.Sprintf("Release v%s has no %s; nothing was changed.", v, name),
 			checkMsg: fmt.Sprintf("GRAI will not install v%s: the release has no %s.", v, name),
+			version:  v,
+			reason:   "the release has no " + name,
 		}
 	}
 	rel := resolved{asset: *asset}
@@ -471,16 +505,39 @@ func installBinary(bin []byte, target string) (string, error) {
 	}
 	_ = CleanupOldBinaries(targetAbs) // best effort: files still in use stay
 
-	tmp, err := os.CreateTemp(targetDir, ".grai-update-*")
+	staged, err := writeBeside(targetAbs, stagedPrefix, bin)
+	if err != nil {
+		return "", err
+	}
+	if err := replaceBinary(staged, targetAbs); err != nil {
+		_ = os.Remove(staged)
+		return "", fmt.Errorf("updater: replace binary %s: %w", targetAbs, err)
+	}
+	return targetAbs, nil
+}
+
+const (
+	stagedPrefix   = ".grai-update-"
+	previousPrefix = ".grai-previous-"
+)
+
+// writeBeside writes an executable with a name of its own next to target, so
+// that a rename can put it there.
+func writeBeside(target, prefix string, bin []byte) (string, error) {
+	pattern := prefix + "*"
+	if runtime.GOOS == "windows" {
+		pattern += ".exe" // Windows runs nothing without it.
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(target), pattern)
 	if err != nil {
 		return "", fmt.Errorf("updater: create staging binary: %w", err)
 	}
-	tmpPath := tmp.Name()
-	committed := false
+	path := tmp.Name()
+	written := false
 	defer func() {
-		if !committed {
+		if !written {
 			_ = tmp.Close()
-			_ = os.Remove(tmpPath)
+			_ = os.Remove(path)
 		}
 	}()
 	if _, err := tmp.Write(bin); err != nil {
@@ -497,9 +554,6 @@ func installBinary(bin []byte, target string) (string, error) {
 	if err := tmp.Close(); err != nil {
 		return "", fmt.Errorf("updater: close staging binary: %w", err)
 	}
-	if err := replaceBinary(tmpPath, targetAbs); err != nil {
-		return "", fmt.Errorf("updater: replace binary %s: %w", targetAbs, err)
-	}
-	committed = true
-	return targetAbs, nil
+	written = true
+	return path, nil
 }

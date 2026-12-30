@@ -41,6 +41,7 @@ type StatusReport struct {
 	PendingApprovals    int                   `json:"pendingApprovals"`
 	ActiveClients       int                   `json:"activeClients"`
 	Update              *updater.CheckResult  `json:"update,omitempty"`
+	AutomaticUpdates    *AutomaticUpdates     `json:"automaticUpdates,omitempty"`
 	QuickActions        []QuickAction         `json:"quickActions,omitempty"`
 }
 

@@ -223,25 +223,25 @@ func TestCheckFloor(t *testing.T) {
 		refuse  bool
 		warning string
 	}{
-		{name: "older release", self: Build{"0.7.0", "abc1234", self}, refuse: true},
-		{name: "older prerelease", self: Build{"0.8.0-rc.1", "abc1234", self}, refuse: true},
-		{name: "same version", self: Build{"0.8.0", "abc1234", self}},
-		{name: "newer", self: Build{"0.9.0", "abc1234", self}},
-		{name: "unversioned build", self: Build{"0.7.0", "dev", self}},
-		{name: "local build", self: Build{"0.7.0+5.gabc1234", "abc1234", self}},
-		{name: "no record", self: Build{"0.7.0", "abc1234", self}, record: func(string) {}},
-		{name: "unusable record", self: Build{"0.7.0", "abc1234", self}, record: func(home string) { writeRecordBytes(t, home, []byte("{"), 0o600) }, warning: "is not valid JSON"},
-		{name: "CLI missing", self: Build{"0.7.0", "abc1234", self}, record: func(home string) {
+		{name: "older release", self: Build{Version: "0.7.0", Commit: "abc1234", Path: self}, refuse: true},
+		{name: "older prerelease", self: Build{Version: "0.8.0-rc.1", Commit: "abc1234", Path: self}, refuse: true},
+		{name: "same version", self: Build{Version: "0.8.0", Commit: "abc1234", Path: self}},
+		{name: "newer", self: Build{Version: "0.9.0", Commit: "abc1234", Path: self}},
+		{name: "unversioned build", self: Build{Version: "0.7.0", Commit: "dev", Path: self}},
+		{name: "local build", self: Build{Version: "0.7.0+5.gabc1234", Commit: "abc1234", Path: self}},
+		{name: "no record", self: Build{Version: "0.7.0", Commit: "abc1234", Path: self}, record: func(string) {}},
+		{name: "unusable record", self: Build{Version: "0.7.0", Commit: "abc1234", Path: self}, record: func(home string) { writeRecordBytes(t, home, []byte("{"), 0o600) }, warning: "is not valid JSON"},
+		{name: "CLI missing", self: Build{Version: "0.7.0", Commit: "abc1234", Path: self}, record: func(home string) {
 			r := rec
 			r.Path = filepath.Join(t.TempDir(), "grai")
 			writeRecord(t, home, r)
 		}, warning: "is missing"},
-		{name: "CLI changed", self: Build{"0.7.0", "abc1234", self}, record: func(home string) {
+		{name: "CLI changed", self: Build{Version: "0.7.0", Commit: "abc1234", Path: self}, record: func(home string) {
 			r := rec
 			r.SHA256 = strings.Repeat("0", 64)
 			writeRecord(t, home, r)
 		}, warning: "has changed since GRAI 0.8.0 was recorded there"},
-		{name: "record names this binary", self: Build{"0.7.0", "abc1234", cli}, warning: "is this GRAI, which is 0.7.0, not 0.8.0"},
+		{name: "record names this binary", self: Build{Version: "0.7.0", Commit: "abc1234", Path: cli}, warning: "is this GRAI, which is 0.7.0, not 0.8.0"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

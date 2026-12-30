@@ -4290,6 +4290,69 @@ test('connection-edit wires Quick-Paste secret safety, discovery picker with exi
 
 
 
+test('Settings shows what happened to updates and saves the choice of the person', async t => {
+  const posted = [];
+  let fail = false;
+  const status = (automaticUpdates, update) => ({ running: true, version: '0.7.5', automaticUpdates, update });
+  const h = createWindow(consoleHtml, {
+    mode: 'loopback',
+    bootstrap: { mode: 'loopback', csrfToken: 'test-csrf', initialData: { status: status({ on: true, text: 'Updated to 0.7.5 today.' }) } },
+    fetchImpl: async (url, init) => {
+      if (init.method === 'POST') posted.push([url, init.body]);
+      if (fail) return { ok: false, status: 500, text: async () => '{"error":"GRAI could not save this setting."}' };
+      return { ok: true, status: 200, text: async () => JSON.stringify({ on: JSON.parse(init.body).on }) };
+    },
+  });
+  const app = mountConsole(h.win);
+  t.after(() => app.destroy());
+  await settle();
+  const input = h.el('update-automatic');
+  assert.equal(h.el('setup-updates').hidden, false);
+  assert.equal(h.el('update-state').textContent, 'GRAI 0.7.5. Updated to 0.7.5 today.');
+  assert.equal(input.checked, true);
+  assert.equal(input.getAttribute('role'), 'switch');
+
+  const change = async on => {
+    input.checked = on;
+    input.dispatchEvent(new FakeEvent('change'));
+    await settle();
+  };
+  await change(false);
+  assert.deepEqual(posted, [['/api/updates/automatic', '{"on":false}']]);
+  assert.equal(input.checked, false);
+  assert.equal(input.disabled, false);
+  // A choice that was not saved is not shown as if it were.
+  fail = true;
+  await change(true);
+  assert.equal(input.checked, false);
+
+  const show = (automatic, update) => {
+    app.applySnapshot({ status: status(automatic, update) });
+    return h.el('update-state').textContent;
+  };
+  assert.equal(show({ on: true }, { updateAvailable: true, latestVersion: '0.7.6' }), 'GRAI 0.7.5. 0.7.6 is available.');
+  assert.equal(show({ on: true, text: '0.7.6 could not be installed: the disk is full.' }, { updateAvailable: true, latestVersion: '0.7.6' }),
+    'GRAI 0.7.5. 0.7.6 could not be installed: the disk is full.');
+  // A switch that changes nothing is not there.
+  assert.equal(h.el('update-automatic-switch').hidden, false);
+  assert.equal(show({ on: true, off: 'GRAI_REPO is set.' }), 'GRAI 0.7.5. GRAI does not update itself. GRAI_REPO is set.');
+  assert.equal(h.el('update-automatic-switch').hidden, true);
+  show({ on: true, text: 'x\u202Ey' });
+  assert.ok(h.el('update-state').querySelector('.gw-tok-invisible'));
+});
+
+test('a console in an AI app shows no setting for updates', async t => {
+  const h = createWindow(consoleHtml);
+  const app = mountConsole(h.win);
+  t.after(() => app.destroy());
+  await h.initialize();
+  await settle();
+  const snapshot = h.calls().find(c => c.params.name === 'grai_console_snapshot');
+  await h.reply(snapshot, { structuredContent: { status: { running: true, version: '0.7.5', automaticUpdates: { on: true } } } });
+  await settle();
+  assert.equal(h.el('setup-updates').hidden, true);
+});
+
 test('only the signed-in console restores grants and it sends the grant ID', async t => {
   const posted = [];
   const clients = [
