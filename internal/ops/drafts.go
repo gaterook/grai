@@ -160,16 +160,6 @@ func (e *Engine) PatchDraft(ctx context.Context, draftID string, configPatch map
 	if err := e.store.UpdateConnectionDraft(ctx, &d); writeFailure(err) != nil {
 		return DraftSummary{}, err
 	}
-	if !byPerson {
-		// A secret imported while the settings were saved was imported for the earlier ones.
-		again, err := e.dropSecretsOnRetarget(ctx, &d, cfgMap, merged)
-		if err != nil {
-			return DraftSummary{}, err
-		}
-		if notice == "" {
-			notice = again
-		}
-	}
 	sum := e.summarizeDraft(ctx, d)
 	sum.Notice = notice
 	return sum, nil
@@ -178,6 +168,8 @@ func (e *Engine) PatchDraft(ctx context.Context, draftID string, configPatch map
 // ImportDraftSecret reads a secret directly in the daemon from a local file, env var,
 // or external secret store ref, optionally parsing a DSN to merge non-secret fields,
 // encrypts the secret(s) into SQLite draft_secrets, zeroes all plaintext, and returns metadata only.
+// A DSN that changes where the connection goes also removes the secrets the draft had before (see
+// draft_binding.go).
 func (e *Engine) ImportDraftSecret(ctx context.Context, req ImportDraftSecretRequest) (ImportDraftSecretResult, error) {
 	d, err := e.store.GetConnectionDraft(ctx, strings.TrimSpace(req.DraftID))
 	if err != nil {
@@ -199,7 +191,6 @@ func (e *Engine) ImportDraftSecret(ctx context.Context, req ImportDraftSecretReq
 	if err := e.holdDraft(ctx, d, true, "import a secret into the draft"); err != nil {
 		return ImportDraftSecretResult{}, err
 	}
-	startConfig := d.ConfigJSON
 
 	var cfgMap map[string]any
 	_ = json.Unmarshal(d.ConfigJSON, &cfgMap)
@@ -216,7 +207,8 @@ func (e *Engine) ImportDraftSecret(ctx context.Context, req ImportDraftSecretReq
 		"parseDsn":     req.ParseDSN,
 	})
 
-	var imported []string
+	imported := []string{}
+	secrets := map[string][]byte{}
 	if req.ParseDSN && res.DSN != nil {
 		mergeConfigMaps(cfgMap, res.DSN.NonSecretConfig)
 		if d.Type == "" && res.DSN.Type != "" {
@@ -230,9 +222,7 @@ func (e *Engine) ImportDraftSecret(ctx context.Context, req ImportDraftSecretReq
 			if req.Field != "" && len(res.DSN.Secrets) == 1 {
 				fieldPtr = normalizePointer(req.Field)
 			}
-			if _, err := e.store.PutDraftSecret(ctx, d.ID, fieldPtr, secBytes, res.Source, metaJSON); writeFailure(err) != nil {
-				return ImportDraftSecretResult{}, err
-			}
+			secrets[fieldPtr] = secBytes
 			imported = append(imported, fieldPtr)
 		}
 		if len(res.DSN.Secrets) == 0 && req.Field != "" && len(res.Value) > 0 {
@@ -244,26 +234,19 @@ func (e *Engine) ImportDraftSecret(ctx context.Context, req ImportDraftSecretReq
 		if fieldPtr == "" {
 			fieldPtr = defaultSecretPointer(d.Type)
 		}
-		if _, err := e.store.PutDraftSecret(ctx, d.ID, fieldPtr, res.Value, res.Source, metaJSON); writeFailure(err) != nil {
-			return ImportDraftSecretResult{}, err
-		}
+		secrets[fieldPtr] = res.Value
 		imported = append(imported, fieldPtr)
 	}
 
 	sort.Strings(imported)
-	metas, _ := e.store.ListDraftSecretMetas(ctx, d.ID)
-	fieldsSet := make([]string, 0, len(metas))
-	for _, m := range metas {
-		fieldsSet = append(fieldsSet, m.Field)
-	}
-
-	cfgBytes, _ := json.Marshal(cfgMap)
-	sfBytes, _ := json.Marshal(fieldsSet)
-	if err := e.recordDraftSecrets(ctx, d, startConfig, cfgBytes, sfBytes); err != nil {
+	cfgBytes, err := json.Marshal(cfgMap)
+	if err != nil {
 		return ImportDraftSecretResult{}, err
 	}
-	d.ConfigJSON = json.RawMessage(cfgBytes)
-	d.SecretFieldsJSON = json.RawMessage(sfBytes)
+	fieldsSet, notice, err := e.saveDraftSecrets(ctx, d, cfgBytes, secrets, res.Source, metaJSON)
+	if err != nil {
+		return ImportDraftSecretResult{}, err
+	}
 
 	return ImportDraftSecretResult{
 		DraftID:         d.ID,
@@ -272,6 +255,7 @@ func (e *Engine) ImportDraftSecret(ctx context.Context, req ImportDraftSecretReq
 		Source:          res.Source,
 		NonSecretConfig: cfgMap,
 		SecretFieldsSet: fieldsSet,
+		Notice:          notice,
 	}, nil
 }
 
@@ -294,19 +278,11 @@ func (e *Engine) SetDraftSecretDirect(ctx context.Context, draftID, field string
 	if source == "" {
 		source = "direct"
 	}
-	if _, err := e.store.PutDraftSecret(ctx, d.ID, fieldPtr, plaintext, source, nil); writeFailure(err) != nil {
+	fieldsSet, _, err := e.saveDraftSecrets(ctx, d, d.ConfigJSON, map[string][]byte{fieldPtr: plaintext}, source, nil)
+	if err != nil {
 		return DraftSummary{}, err
 	}
-	metas, _ := e.store.ListDraftSecretMetas(ctx, d.ID)
-	fieldsSet := make([]string, 0, len(metas))
-	for _, m := range metas {
-		fieldsSet = append(fieldsSet, m.Field)
-	}
-	sfBytes, _ := json.Marshal(fieldsSet)
-	if err := e.recordDraftSecrets(ctx, d, d.ConfigJSON, d.ConfigJSON, sfBytes); err != nil {
-		return DraftSummary{}, err
-	}
-	d.SecretFieldsJSON = json.RawMessage(sfBytes)
+	d.SecretFieldsJSON, _ = json.Marshal(fieldsSet)
 	return e.summarizeDraft(ctx, d), nil
 }
 
@@ -344,7 +320,6 @@ func (e *Engine) TestDraftWithOptions(ctx context.Context, draftID string, opts 
 	for _, m := range metas {
 		storedFields = append(storedFields, m.Field)
 	}
-	provider := &draftSecretProvider{store: e.store, draftID: d.ID}
 
 	var trustedKeys []gpp.AutoTrustedHostKey
 	var mergedPatch map[string]any
@@ -367,6 +342,7 @@ func (e *Engine) TestDraftWithOptions(ctx context.Context, draftID string, opts 
 		if opts.ByPerson {
 			caller = draftByPerson
 		}
+		provider := &draftSecretProvider{store: e.store, draftID: d.ID, config: d.ConfigJSON}
 		res, err = e.runConnectorTest(ctx, connCfg, provider, caller, diagnostic)
 		if err != nil {
 			return res, err
@@ -1380,13 +1356,16 @@ func (p *connSecretProvider) GetMeta(ctx context.Context, connID, field string) 
 	}, nil
 }
 
+// draftSecretProvider gives a running test the secrets of a draft while the draft still has
+// the tested settings, config.
 type draftSecretProvider struct {
 	store   *store.Store
 	draftID string
+	config  json.RawMessage
 }
 
 func (p *draftSecretProvider) GetSecret(ctx context.Context, _ string, field string) (gpp.ResolvedSecret, error) {
-	pt, meta, err := p.store.GetDraftSecret(ctx, p.draftID, field)
+	pt, meta, err := p.store.GetTestedDraftSecret(ctx, p.draftID, field, p.config)
 	if err != nil {
 		return gpp.ResolvedSecret{}, err
 	}
@@ -1397,12 +1376,12 @@ func (p *draftSecretProvider) GetSecret(ctx context.Context, _ string, field str
 }
 
 func (p *draftSecretProvider) GetLogin(ctx context.Context, _ string, field string) (gpp.ResolvedLogin, error) {
-	pt, meta, err := p.store.GetDraftSecret(ctx, p.draftID, field)
+	pt, meta, err := p.store.GetTestedDraftSecret(ctx, p.draftID, field, p.config)
 	if err != nil {
 		return gpp.ResolvedLogin{}, err
 	}
 	user := ""
-	if uBytes, _, uerr := p.store.GetDraftSecret(ctx, p.draftID, "/credentials/user"); uerr == nil {
+	if uBytes, _, uerr := p.store.GetTestedDraftSecret(ctx, p.draftID, "/credentials/user", p.config); uerr == nil {
 		user = string(uBytes)
 		vault.ZeroBytes(uBytes)
 	} else {
@@ -1410,12 +1389,7 @@ func (p *draftSecretProvider) GetLogin(ctx context.Context, _ string, field stri
 			vault.ZeroBytes(pt)
 			return gpp.ResolvedLogin{}, uerr
 		}
-		d, err := p.store.GetConnectionDraft(ctx, p.draftID)
-		if err != nil {
-			vault.ZeroBytes(pt)
-			return gpp.ResolvedLogin{}, err
-		}
-		user = extractConfigUsername(d.ConfigJSON)
+		user = extractConfigUsername(p.config)
 	}
 	return gpp.ResolvedLogin{
 		Username: user,

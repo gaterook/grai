@@ -647,6 +647,9 @@ func (a *App) cmdSecret(ctx context.Context, args []string) error {
 			return a.writeJSON(resp)
 		}
 		fmt.Fprintf(a.Stdout, "Secret imported into draft %s and encrypted in the vault.\n", *draftID)
+		if imported, _ := resp["import"].(map[string]any); imported["notice"] != nil {
+			fmt.Fprintln(a.Stdout, imported["notice"])
+		}
 		if *apply {
 			commit, _ := resp["commit"].(map[string]any)
 			fmt.Fprintf(a.Stdout, "Saving the connection needs your approval. ")

@@ -36,7 +36,7 @@ Whenever the user asks to analyze a repository — or whenever you notice databa
      grai secret import --draft <draft_id> --from-file /abs/path/.env --dotenv DATABASE_URL --parse-dsn
      grai secret import --draft <draft_id> --field /sshTunnel/credentials/privateKey --from-file ~/.ssh/id_ed25519 --whole
      ```
-     (`--parse-dsn` merges host/port/db/user into the draft and encrypts the password directly into `~/.grai/vault`; `~/` paths are expanded cleanly inside the daemon!)
+     (`--parse-dsn` merges host/port/db/user into the draft and encrypts the password directly into `~/.grai/vault`; `~/` paths are expanded cleanly inside the daemon! Import the connection string first: one that changes where the connection goes or as whom it signs in removes the secrets imported before it, and the result says which.)
    - **Interactive widget / loopback form:** or call `open_connection_import(type)` so the human enters or picks secrets via WebCrypto ECDH P-256 + AES-256-GCM encryption (with collapsible **SSH tunnel** section!).
    - **Hidden terminal entry:** or have the human run `grai secret set --draft <draft_id> --field /credentials/password`.
 5. **Test before activating (TOFU SSH auto-trust by default):** call `test_connection_draft(draft_id)` to verify reachability, TLS, and permissions.

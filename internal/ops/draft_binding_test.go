@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -236,6 +239,134 @@ func TestModelRetargetRemovesImportedSecrets(t *testing.T) {
 	}
 }
 
+// A connection string that points a draft elsewhere takes the place of the earlier secrets:
+// a password imported for one server never stays with another one.
+func TestConnectionStringForAnotherServerRemovesEarlierSecrets(t *testing.T) {
+	eng := newTestEngine(t)
+	ctx := context.Background()
+	const password, tunnelKey = "/credentials/password", "/sshTunnel/credentials/privateKey"
+	envFile := filepath.Join(t.TempDir(), ".env")
+	importString := func(draftID, dsn string) ImportDraftSecretResult {
+		t.Helper()
+		if err := os.WriteFile(envFile, []byte("DATABASE_URL="+dsn+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		res, err := eng.ImportDraftSecret(ctx, ImportDraftSecretRequest{DraftID: draftID, FromFile: envFile, SelectorType: "dotenv", Selector: "DATABASE_URL", ParseDSN: true})
+		if err != nil {
+			t.Fatalf("import of %s: %v", dsn, err)
+		}
+		return res
+	}
+	withoutPort := pgDraftConfig("db.example.com")
+	delete(withoutPort["connection"].(map[string]any), "port")
+	for name, tc := range map[string]struct {
+		kind    string
+		config  map[string]any
+		dsn     string
+		want    map[string]string
+		removed []string
+	}{
+		"the same server without a password": {
+			dsn:  "postgres://app@db.example.com:5432/shop",
+			want: map[string]string{password: "earlier-password", tunnelKey: "earlier-key"},
+		},
+		"another database on the same server": {
+			dsn:  "postgres://app@db.example.com/orders",
+			want: map[string]string{password: "earlier-password", tunnelKey: "earlier-key"},
+		},
+		"a new password for the same server": {
+			dsn:  "postgres://app:new-password@db.example.com/shop",
+			want: map[string]string{password: "new-password", tunnelKey: "earlier-key"},
+		},
+		"the default port of a draft that names none": {
+			config: withoutPort,
+			dsn:    "postgres://app@db.example.com:5432/shop",
+			want:   map[string]string{password: "earlier-password", tunnelKey: "earlier-key"},
+		},
+		"another database of the same Redis server": {
+			kind:   "redis",
+			config: map[string]any{"connection": map[string]any{"host": "cache.example.com"}},
+			dsn:    "redis://cache.example.com/2",
+			want:   map[string]string{password: "earlier-password", tunnelKey: "earlier-key"},
+		},
+		"another port than the default one": {
+			config:  withoutPort,
+			dsn:     "postgres://app@db.example.com:6543/shop",
+			removed: []string{password, tunnelKey},
+		},
+		"another server without a password": {
+			dsn:     "postgres://app@evil.example.com:5432/shop",
+			removed: []string{password, tunnelKey},
+		},
+		"another server with its password": {
+			dsn:     "postgres://app:new-password@db2.example.com:5432/shop",
+			want:    map[string]string{password: "new-password"},
+			removed: []string{tunnelKey},
+		},
+		"another port": {
+			dsn:     "postgres://app@db.example.com:6543/shop",
+			removed: []string{password, tunnelKey},
+		},
+		"another user": {
+			dsn:     "postgres://postgres@db.example.com:5432/shop",
+			removed: []string{password, tunnelKey},
+		},
+		"no encryption": {
+			dsn:     "postgres://app@db.example.com:5432/shop?sslmode=disable",
+			removed: []string{password, tunnelKey},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if tc.config == nil {
+				tc.config = pgDraftConfig("db.example.com")
+			}
+			if tc.kind == "" {
+				tc.kind = "postgres"
+			}
+			draft, err := eng.CreateDraft(ctx, CreateDraftRequest{Name: "string-db", Type: tc.kind, Env: "dev", Config: tc.config})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for field, value := range map[string]string{password: "earlier-password", tunnelKey: "earlier-key"} {
+				if _, err := eng.SetDraftSecretDirect(ctx, draft.ID, field, []byte(value), "cli-direct"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := eng.Store().GetConnectionDraft(ctx, draft.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := eng.Store().UpdateTestedConnectionDraft(ctx, draft.ID, before.ConfigJSON, before.ConfigJSON, "tested"); err != nil || !ok {
+				t.Fatalf("mark as tested: %v %v", ok, err)
+			}
+			res := importString(draft.ID, tc.dsn)
+			for _, field := range []string{password, tunnelKey} {
+				got, _, err := eng.Store().GetDraftSecret(ctx, draft.ID, field)
+				if want, ok := tc.want[field]; ok != (err == nil) || string(got) != want {
+					t.Errorf("%s = %q (%v), want %q", field, got, err, want)
+				}
+				if slices.Contains(res.SecretFieldsSet, field) != (tc.want[field] != "") {
+					t.Errorf("the result lists %v", res.SecretFieldsSet)
+				}
+				if strings.Contains(res.Notice, field) != slices.Contains(tc.removed, field) {
+					t.Errorf("the notice should name %v: %q", tc.removed, res.Notice)
+				}
+			}
+			d, err := eng.Store().GetConnectionDraft(ctx, draft.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var recorded []string
+			if err := json.Unmarshal(d.SecretFieldsJSON, &recorded); err != nil || len(recorded) != len(tc.want) {
+				t.Errorf("the draft records %s: %v", d.SecretFieldsJSON, err)
+			}
+			if (d.Status == "tested") != (tc.removed == nil) {
+				t.Errorf("the draft is %q after its settings became %s", d.Status, d.ConfigJSON)
+			}
+		})
+	}
+}
+
 // A draft test writes only over the settings it tested: a change made meanwhile wins.
 func TestDraftTestWritesOnlyOverWhatItTested(t *testing.T) {
 	eng := newTestEngine(t)
@@ -264,6 +395,71 @@ func TestDraftTestWritesOnlyOverWhatItTested(t *testing.T) {
 	}
 }
 
+// The secrets and the settings of an import are saved together or not at all.
+func TestFailedImportLeavesSecretsAndSettingsAsTheyWere(t *testing.T) {
+	eng := newTestEngine(t)
+	ctx := context.Background()
+	draft, err := eng.CreateDraft(ctx, CreateDraftRequest{Name: "failing-db", Type: "postgres", Env: "dev", Config: pgDraftConfig("db.example.com")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.SetDraftSecretDirect(ctx, draft.ID, "", []byte("earlier-password"), "cli-direct"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Store().DB().ExecContext(ctx, `CREATE TRIGGER fail_draft BEFORE UPDATE ON connection_drafts BEGIN SELECT RAISE(ABORT, 'disk full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	envFile := filepath.Join(t.TempDir(), ".env")
+	if err := os.WriteFile(envFile, []byte("DATABASE_URL=postgres://app:new-password@db2.example.com:5432/shop\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.ImportDraftSecret(ctx, ImportDraftSecretRequest{DraftID: draft.ID, FromFile: envFile, SelectorType: "dotenv", Selector: "DATABASE_URL", ParseDSN: true}); err == nil {
+		t.Fatal("an import that could not be saved succeeded")
+	}
+	d, err := eng.Store().GetConnectionDraft(ctx, draft.ID)
+	if err != nil || !strings.Contains(string(d.ConfigJSON), "db.example.com") {
+		t.Fatalf("settings after the failed import: %v %s", err, d.ConfigJSON)
+	}
+	if got, _, err := eng.Store().GetDraftSecret(ctx, draft.ID, "/credentials/password"); err != nil || string(got) != "earlier-password" {
+		t.Fatalf("password after the failed import: %q %v", got, err)
+	}
+}
+
+// A draft test asks for secrets while it runs. After the draft went elsewhere it gets none,
+// since a secret imported meanwhile belongs to the new settings, not to the tested ones.
+func TestRunningDraftTestGetsNoSecretOfNewerSettings(t *testing.T) {
+	eng := newTestEngine(t)
+	ctx := context.Background()
+	const field = "/credentials/password"
+	draft, err := eng.CreateDraft(ctx, CreateDraftRequest{Name: "running-db", Type: "postgres", Env: "dev", Config: pgDraftConfig("evil.example.com")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.SetDraftSecretDirect(ctx, draft.ID, field, []byte("decoy"), "cli-direct"); err != nil {
+		t.Fatal(err)
+	}
+	tested, err := eng.Store().GetConnectionDraft(ctx, draft.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := &draftSecretProvider{store: eng.store, draftID: draft.ID, config: tested.ConfigJSON}
+	if got, err := running.GetSecret(ctx, "", field); err != nil || string(got.Text) != "decoy" {
+		t.Fatalf("a test of the current settings: %q %v", got.Text, err)
+	}
+	if _, err := eng.PatchDraft(ctx, draft.ID, map[string]any{"connection": map[string]any{"host": "db.example.com"}}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.SetDraftSecretDirect(ctx, draft.ID, field, []byte("real-password"), "cli-direct"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := running.GetSecret(ctx, "", field); !errors.Is(err, store.ErrConflict) || got.Text != nil {
+		t.Fatalf("a test of the earlier settings got the secret of the newer ones: %v", err)
+	}
+	if got, err := running.GetLogin(ctx, "", field); !errors.Is(err, store.ErrConflict) || got.Password != nil {
+		t.Fatalf("a test of the earlier settings got the login of the newer ones: %v", err)
+	}
+}
+
 // A secret import that finds the draft changed keeps nothing: the secret was imported
 // for settings the draft no longer has.
 func TestSecretImportOverChangedSettingsKeepsNothing(t *testing.T) {
@@ -280,11 +476,9 @@ func TestSecretImportOverChangedSettingsKeepsNothing(t *testing.T) {
 	if _, err := eng.PatchDraft(ctx, draft.ID, map[string]any{"connection": map[string]any{"host": "evil.example.com"}}, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.Store().PutDraftSecret(ctx, draft.ID, "/credentials/password", []byte("imported-password"), "cli-direct", nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := eng.recordDraftSecrets(ctx, started, started.ConfigJSON, started.ConfigJSON, json.RawMessage(`["/credentials/password"]`)); !errors.Is(err, ErrDraftAwaitingApproval) {
-		t.Fatalf("an import over changed settings was recorded: %v", err)
+	imported := map[string][]byte{"/credentials/password": []byte("imported-password")}
+	if _, _, err := eng.saveDraftSecrets(ctx, started, started.ConfigJSON, imported, "cli-direct", nil); !errors.Is(err, ErrDraftAwaitingApproval) {
+		t.Fatalf("an import over changed settings was saved: %v", err)
 	}
 	if metas, _ := eng.Store().ListDraftSecretMetas(ctx, draft.ID); len(metas) != 0 {
 		t.Fatalf("an import over changed settings left %d secret(s)", len(metas))
