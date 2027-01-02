@@ -28,6 +28,27 @@ grai clients connect claude-code
 
 Then restart Claude Code. If the claude command is not installed, GRAI prints what to do instead.
 
+## Antigravity
+
+```
+agy mcp add grai -- ~/.local/bin/grai mcp --client antigravity
+```
+
+Then restart Antigravity. Your other MCP servers stay as they are. On Windows, write grai instead of ~/.local/bin/grai.
+
+Is there no `agy` command? Then add this to `~/.gemini/config/mcp_config.json`, with the full path of `grai` on your computer:
+
+```
+{
+  "mcpServers": {
+    "grai": {
+      "command": "/home/you/.local/bin/grai",
+      "args": ["mcp", "--client", "antigravity"]
+    }
+  }
+}
+```
+
 ## Grok Build (Formerly Cursor)
 
 ```

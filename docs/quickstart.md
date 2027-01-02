@@ -8,7 +8,7 @@ Three steps to the first answer.
 curl -fsSL https://raw.githubusercontent.com/gaterook/grai/v0.7.7/scripts/install.sh | sh
 ```
 
-Then [add GRAI to the MCP settings](https://grai.gaterook.com/docs/clients/#other) of your app.
+Then [connect your app](https://grai.gaterook.com/docs/clients/), such as Claude Code.
 
 ([Read the script](https://raw.githubusercontent.com/gaterook/grai/v0.7.7/scripts/install.sh) first if you like. It checks the signature of GRAI and needs no admin rights.)
 
@@ -16,7 +16,7 @@ Then [add GRAI to the MCP settings](https://grai.gaterook.com/docs/clients/#othe
 irm https://raw.githubusercontent.com/gaterook/grai/v0.7.7/scripts/install.ps1 | iex
 ```
 
-Then [add GRAI to the MCP settings](https://grai.gaterook.com/docs/clients/#other) of your app.
+Then [connect your app](https://grai.gaterook.com/docs/clients/), such as Claude Code.
 
 ([Read the script](https://raw.githubusercontent.com/gaterook/grai/v0.7.7/scripts/install.ps1) first if you like. It checks the signature of GRAI and needs no admin rights.)
 

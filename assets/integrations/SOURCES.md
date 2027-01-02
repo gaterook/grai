@@ -893,3 +893,5 @@ The other PNG files are the downloaded or extracted bytes, unmodified, and passe
 original geometry, colours, proportions and metadata, with no scripts, event handlers, embedded foreign content,
 embedded raster images or remote references. Cards show each one with the service's plain name on a light plate in
 every theme, never recoloured.
+
+`antigravity.png`: Copyright © 2026 Google. Antigravity 2.42.0, `icon.icns`, 128 × 128 rendition.

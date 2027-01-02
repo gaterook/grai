@@ -8,11 +8,11 @@ Version 0.7.7. Passwords belong into GRAI's own page or the terminal, never into
 
 - macOS and Linux: `curl -fsSL https://raw.githubusercontent.com/gaterook/grai/v0.7.7/scripts/install.sh | sh`
 - Windows: `irm https://raw.githubusercontent.com/gaterook/grai/v0.7.7/scripts/install.ps1 | iex`
-- Connect an AI app: `grai clients connect codex`, or claude-desktop, claude-code, grok-build
+- Connect an AI app: `grai clients connect codex`, or claude-desktop, claude-code, grok-build. Antigravity: `agy mcp add grai -- ~/.local/bin/grai mcp --client antigravity`
 
 ## Guides
 
-- [AI apps](https://grai.gaterook.com/docs/clients.md): One command connects Codex, Claude Desktop, Claude Code or Grok Build to GRAI. Settings for any other MCP app, and how to take access back.
+- [AI apps](https://grai.gaterook.com/docs/clients.md): One command connects Codex, Claude, Antigravity or Grok Build to GRAI. Settings for any other MCP app, and how to take access back.
 - [Commands](https://grai.gaterook.com/docs/commands.md): The commands of grai for connections, tools, approvals, AI apps, sharing, updates and removal on one page.
 - [Connectors](https://grai.gaterook.com/docs/connectors.md): Databases, warehouses, clouds, logs, Kubernetes, SSH, HTTP APIs and MCP servers: 53 connectors with 469 tools for Codex, Claude and Grok Build.
 - [Documentation](https://grai.gaterook.com/docs.md): Install GRAI, connect AI apps and services, set approvals, share connections, update and uninstall.
