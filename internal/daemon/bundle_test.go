@@ -1,10 +1,13 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gaterook/grai/internal/platform"
@@ -35,6 +38,7 @@ func asExtension(t *testing.T, check func(updater.InstallRecord) error) string {
 func signed(updater.InstallRecord) error { return nil }
 
 func TestExtensionStartsTheInstalledGRAI(t *testing.T) {
+	asRelease(t, "0.8.0")
 	refuse := func(updater.InstallRecord) error { return errors.New("not signed") }
 	for _, tc := range []struct {
 		name, installed string
@@ -45,7 +49,7 @@ func TestExtensionStartsTheInstalledGRAI(t *testing.T) {
 		{name: "the same release", installed: version.Version, check: signed},
 		{name: "a newer release", installed: nextVersion, check: signed},
 		{name: "an older release that updates itself", installed: olderVersion, check: signed},
-		{name: "a release that does not update itself", installed: "0.7.5", check: signed, own: true},
+		{name: "a release that does not update itself", installed: "0.7.6", check: signed, own: true},
 		{name: "a program that GateRook did not sign", installed: nextVersion, check: refuse, own: true},
 		{name: "a system without signed programs", installed: nextVersion, own: true,
 			check: func(updater.InstallRecord) error { return errors.ErrUnsupported }},
@@ -71,7 +75,7 @@ func TestExtensionStartsTheInstalledGRAI(t *testing.T) {
 			if tc.own {
 				want = exe
 			}
-			if got := daemonExecutable(t.Context(), home, exe); got != want {
+			if got := daemonExecutable(t.Context(), home, exe, ""); got != want {
 				t.Fatalf("starts %s, want %s", got, want)
 			}
 		})
@@ -93,7 +97,17 @@ func TestOldExtensionWorksAfterAnUpdate(t *testing.T) {
 	}
 }
 
-const olderVersion = "0.7.6"
+const (
+	olderVersion   = "0.7.7"
+	betweenVersion = "0.7.9"
+)
+
+// asRelease gives this process the version v.
+func asRelease(t *testing.T, v string) {
+	old := version.Version
+	version.Version = v
+	t.Cleanup(func() { version.Version = old })
+}
 
 // installOlder puts a GRAI that is older than the extension in place.
 func installOlder(t *testing.T, home, mode string) string {
@@ -114,6 +128,7 @@ func installOlder(t *testing.T, home, mode string) string {
 // The installed GRAI updates itself only while its own daemon runs, so a newer
 // extension starts that one and leaves it alone.
 func TestNewerExtensionKeepsTheInstalledGRAI(t *testing.T) {
+	asRelease(t, "0.8.0")
 	home := testHome(t)
 	installOlder(t, home, "ok")
 	exe := asExtension(t, signed)
@@ -130,7 +145,7 @@ func TestNewerExtensionKeepsTheInstalledGRAI(t *testing.T) {
 	}
 	// So does the extension where the daemon is not the installed one.
 	other := first
-	other.Version = "0.7.5"
+	other.Version = "0.7.6"
 	if !outdated(home, exe, other) {
 		t.Fatal("the extension accepts any older daemon")
 	}
@@ -140,7 +155,44 @@ func TestNewerExtensionKeepsTheInstalledGRAI(t *testing.T) {
 	}
 }
 
+// Another copy of GRAI runs a daemon between the two versions. If the extension
+// stopped that one for the older installed GRAI, the two would take turns forever.
+func TestExtensionNeverGoesBelowTheDaemonItStops(t *testing.T) {
+	asRelease(t, "0.8.0")
+	home := testHome(t)
+	installOlder(t, home, "ok")
+	other := filepath.Join(t.TempDir(), "grai.exe")
+	writeRelease(t, other, betweenVersion, "ok")
+	if m, err := spawnDaemon(t.Context(), home, other, betweenVersion); err != nil || m.Version != betweenVersion {
+		t.Fatalf("%+v %v", m, err)
+	}
+	exe := asExtension(t, signed)
+	m, err := EnsureDaemon(t.Context(), home, exe)
+	if err != nil || m.Version != version.Version {
+		t.Fatalf("%+v %v", m, err)
+	}
+}
+
+// The extension's own copy is not tried twice, and nobody blames the installed one.
+func TestExtensionTriesItsOwnCopyOnce(t *testing.T) {
+	asRelease(t, "0.8.0")
+	home := testHome(t)
+	installOlder(t, home, "ok")
+	exe := asExtension(t, func(updater.InstallRecord) error { return errors.New("not signed") })
+	writeRelease(t, exe, version.Version, "exit")
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	defer log.SetOutput(os.Stderr)
+	if _, err := EnsureDaemon(t.Context(), home, exe); err == nil {
+		t.Fatal("started")
+	}
+	if strings.Contains(out.String(), "does not start") {
+		t.Fatal(out.String())
+	}
+}
+
 func TestNewerExtensionHelpsItselfWhenTheInstalledGRAIDoesNotStart(t *testing.T) {
+	asRelease(t, "0.8.0")
 	home := testHome(t)
 	installOlder(t, home, "exit")
 	exe := asExtension(t, signed)

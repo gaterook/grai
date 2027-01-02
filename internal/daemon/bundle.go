@@ -11,8 +11,9 @@ import (
 	"github.com/gaterook/grai/internal/version"
 )
 
-// selfUpdating is the first release that updates itself.
-const selfUpdating = "0.7.6"
+// selfUpdating is the first release that updates itself also beside an older or
+// newer extension (clients.ClientCopy.StartsInstalled).
+const selfUpdating = "0.7.7"
 
 // Variables for tests, whose programs nobody signed.
 var (
@@ -27,15 +28,17 @@ var (
 // at all (updater.CheckFloor). So the extension starts the installed GRAI.
 //
 // That one may also be older. It gets the version of the extension by itself,
-// which the extension could not do for it.
+// which the extension could not do for it. But it may not be older than replaced,
+// the daemon that the caller has just stopped, or "". A bridge of that release
+// would stop the older one and start its own again, and so on.
 //
 // Every program of this user can write the record that names the installed GRAI.
 // The extension therefore starts only a program that GateRook signed and that has
 // the recorded version. Where it cannot check that, it starts its own copy as
 // before.
-func daemonExecutable(ctx context.Context, home, exe string) string {
+func daemonExecutable(ctx context.Context, home, exe, replaced string) string {
 	rec, ok := installedFor(home, exe)
-	if !ok {
+	if !ok || replaced != "" && updater.CompareSemver(rec.Version, replaced) < 0 {
 		return exe
 	}
 	if err := checkInstalled(ctx, rec); err != nil {
@@ -70,16 +73,16 @@ func ofInstalled(home, exe string, meta Meta) bool {
 
 // spawnForCaller starts the daemon for a program exe that needs one, or the
 // daemon of a release that was just installed.
-func spawnForCaller(ctx context.Context, home, exe, installed string) (Meta, error) {
-	meta, err := spawnOrUndo(ctx, home, exe, installed)
+func spawnForCaller(ctx context.Context, home, exe, installed, replaced string) (Meta, error) {
+	meta, err := spawnOrUndo(ctx, home, exe, installed, replaced)
 	var stopped *StartError
-	if installed != "" || !errors.As(err, &stopped) {
+	if installed != "" || !errors.As(err, &stopped) || stopped.exe == exe {
 		return meta, err
 	}
-	// The installed GRAI may not work, for example because a newer one has
+	// The installed GRAI may end at its start, for example because a newer one has
 	// converted the data. The extension still has its own, unless that is older.
-	rec, ok := installedFor(home, exe)
-	if !ok || !canCheckInstalled || updater.CompareSemver(rec.Version, version.Version) >= 0 {
+	rec, readErr := updater.ReadInstallRecord(home)
+	if readErr != nil || updater.CompareSemver(rec.Version, version.Version) >= 0 {
 		return meta, err
 	}
 	log.Printf("daemon: the installed GRAI %s does not start, so the extension starts its own: %v", rec.Version, err)

@@ -71,6 +71,7 @@ func startLocked(ctx context.Context, homeDir, exePath, installed string, downgr
 		return found, nil
 	}
 	defer lock.Close()
+	replaced := ""
 	if meta, alive, err := probeAfterRepair(ctx, homeDir); err != nil {
 		return Meta{}, err
 	} else if !alive && installed != "" {
@@ -94,8 +95,9 @@ func startLocked(ctx context.Context, homeDir, exePath, installed string, downgr
 		if err := waitUntilStopped(ctx, homeDir, old, engineWait, systemControl()); err != nil {
 			return Meta{}, err
 		}
+		replaced = meta.Version
 	}
-	return spawnForCaller(ctx, homeDir, exePath, installed)
+	return spawnForCaller(ctx, homeDir, exePath, installed, replaced)
 }
 
 // lockOrFind takes the start lock, or returns the daemon that works meanwhile.
