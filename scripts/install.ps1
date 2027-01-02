@@ -619,6 +619,7 @@ try {
     Write-Host "  grai clients connect codex            # Codex plugin marketplace (or add --mode toml)"
     Write-Host "  grai clients connect claude-desktop   # Builds & opens grai.mcpb (or add --config-json)"
     Write-Host "  grai clients connect claude-code      # Claude Code local plugin marketplace"
+    Write-Host "  grai clients connect antigravity      # Merges into ~/.gemini/config/mcp_config.json"
     Write-Host "  grai clients connect cursor           # Merges into ~/.cursor/mcp.json"
     Write-Host "  grai doctor                           # Check this installation"
 } finally {

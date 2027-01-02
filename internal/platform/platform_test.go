@@ -261,7 +261,8 @@ func TestConfigureDetachedAndClientPathsAndBrowserValidation(t *testing.T) {
 	if paths.CodexConfig != filepath.Join(customCodex, "config.toml") {
 		t.Fatalf("CodexConfig = %q", paths.CodexConfig)
 	}
-	if paths.ClaudeDesktopConfig == "" || paths.ClaudeDesktopExtensionsDir == "" || paths.ClaudeCodeDir == "" || paths.CursorConfig == "" {
+	if paths.ClaudeDesktopConfig == "" || paths.ClaudeDesktopExtensionsDir == "" || paths.ClaudeCodeDir == "" || paths.CursorConfig == "" ||
+		paths.AntigravityConfig == "" || paths.AntigravityOldConfig == "" {
 		t.Fatalf("incomplete ClientPaths: %+v", paths)
 	}
 

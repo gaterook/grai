@@ -273,7 +273,7 @@
     ],
     "type": "object",
     "x-card": {
-      "description": "Read and search selected log files over SSH with bounded server-side commands."
+      "description": "Read and search selected log files over SSH, within set limits and with secrets masked."
     },
     "x-file-selection": {
       "path": "/logs/allowedFiles",
@@ -281,7 +281,7 @@
       "rootPath": "/logs/root"
     }
   },
-  "description": "Read and search selected log files over SSH with bounded server-side commands.",
+  "description": "Read and search selected log files over SSH, within set limits and with secrets masked.",
   "group": "Logs",
   "icon": "file-text",
   "id": "ssh-logs",
@@ -534,7 +534,7 @@
           },
           "scanBytes": {
             "default": 67108864,
-            "description": "Advanced optional source-work limit, independent of response size and SSH transfer volume. Omit for normal queries: GateRook chooses server-side commands and scans up to 64 MiB per call. Do not set 1 MiB merely to request a small answer; use maxLines. A capped scan returns scanComplete=false and nextCursor.",
+            "description": "Advanced optional limit on how much of the logs a call reads from the server, independent of response size. Omit for normal queries: a call reads up to 64 MiB. Do not set 1 MiB merely to request a small answer; use maxLines. A capped scan returns scanComplete=false and nextCursor.",
             "maximum": 67108864,
             "minimum": 1048576,
             "type": "integer"
@@ -551,7 +551,7 @@
             "type": "boolean"
           },
           "to": {
-            "description": "Exclusive event timestamp in ISO-8601 or relative form. With only to, from is the maximum allowed range before to. Omit both to disable time filtering. Lines with missing/invalid timestamps are excluded when filtering by time. Diagnostic counts may be unknown when server-side filtering is used.",
+            "description": "Exclusive event timestamp in ISO-8601 or relative form. With only to, from is the maximum allowed range before to. Omit both to disable time filtering. Lines with missing/invalid timestamps are excluded when filtering by time.",
             "maxLength": 80,
             "minLength": 1,
             "type": "string"
@@ -578,7 +578,7 @@
             "type": "integer"
           },
           "diagnosticCountsComplete": {
-            "description": "False when server-side filtering omits records from diagnostic accounting; skippedLines and unparsedLines are then null, never evidence of zero excluded records.",
+            "description": "Always true: skippedLines and unparsedLines count every record that this page scanned.",
             "type": "boolean"
           },
           "entries": {
@@ -676,7 +676,7 @@
             "type": "integer"
           },
           "skippedLines": {
-            "description": "Physical lines skipped because they exceed 256 KiB, or null when server-side filtering prevents a complete count.",
+            "description": "Physical lines skipped because they exceed 256 KiB.",
             "minimum": 0,
             "type": [
               "integer",
@@ -703,7 +703,7 @@
             ]
           },
           "unparsedLines": {
-            "description": "Lines excluded by the time filter because their timestamp cannot be parsed, or null when server-side filtering prevents a complete count. Zero without a time filter when diagnosticCountsComplete is true.",
+            "description": "Lines excluded by the time filter because their timestamp cannot be parsed. Zero without a time filter.",
             "minimum": 0,
             "type": [
               "integer",
@@ -758,7 +758,7 @@
         "readOnlyHint": true
       },
       "defaultMode": "READ_ONLY",
-      "description": "Search selected text or JSONL logs by literal text or a safe regular expression, time range and level. GateRook selects server-side grep/head/tail commands, including for tail and level filters. Omit scanBytes for normal searches; use maxLines to bound the answer. Follow nextCursor with the same filters until scanComplete.",
+      "description": "Search selected text or JSONL logs by literal text or a safe regular expression, time range and level. Secrets are masked before the search, so a query cannot match them. Omit scanBytes for normal searches; use maxLines to bound the answer. Follow nextCursor with the same filters until scanComplete.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -854,7 +854,7 @@
           },
           "scanBytes": {
             "default": 67108864,
-            "description": "Advanced optional source-work limit, independent of response size and SSH transfer volume. Omit for normal queries: GateRook chooses server-side commands and scans up to 64 MiB per call. Do not set 1 MiB merely to request a small answer; use maxLines. A capped scan returns scanComplete=false and nextCursor.",
+            "description": "Advanced optional limit on how much of the logs a call reads from the server, independent of response size. Omit for normal queries: a call reads up to 64 MiB. Do not set 1 MiB merely to request a small answer; use maxLines. A capped scan returns scanComplete=false and nextCursor.",
             "maximum": 67108864,
             "minimum": 1048576,
             "type": "integer"
@@ -871,7 +871,7 @@
             "type": "boolean"
           },
           "to": {
-            "description": "Exclusive event timestamp in ISO-8601 or relative form. With only to, from is the maximum allowed range before to. Omit both to disable time filtering. Lines with missing/invalid timestamps are excluded when filtering by time. Diagnostic counts may be unknown when server-side filtering is used.",
+            "description": "Exclusive event timestamp in ISO-8601 or relative form. With only to, from is the maximum allowed range before to. Omit both to disable time filtering. Lines with missing/invalid timestamps are excluded when filtering by time.",
             "maxLength": 80,
             "minLength": 1,
             "type": "string"
@@ -897,7 +897,7 @@
             "type": "integer"
           },
           "diagnosticCountsComplete": {
-            "description": "False when server-side filtering omits records from diagnostic accounting; skippedLines and unparsedLines are then null, never evidence of zero excluded records.",
+            "description": "Always true: skippedLines and unparsedLines count every record that this page scanned.",
             "type": "boolean"
           },
           "entries": {
@@ -995,7 +995,7 @@
             "type": "integer"
           },
           "skippedLines": {
-            "description": "Physical lines skipped because they exceed 256 KiB, or null when server-side filtering prevents a complete count.",
+            "description": "Physical lines skipped because they exceed 256 KiB.",
             "minimum": 0,
             "type": [
               "integer",
@@ -1022,7 +1022,7 @@
             ]
           },
           "unparsedLines": {
-            "description": "Lines excluded by the time filter because their timestamp cannot be parsed, or null when server-side filtering prevents a complete count. Zero without a time filter when diagnosticCountsComplete is true.",
+            "description": "Lines excluded by the time filter because their timestamp cannot be parsed. Zero without a time filter.",
             "minimum": 0,
             "type": [
               "integer",

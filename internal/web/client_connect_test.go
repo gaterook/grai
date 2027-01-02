@@ -55,6 +55,12 @@ func TestConsoleClientSetupGuardAndPrivacy(t *testing.T) {
 	if raw, err := os.ReadFile(cfg); err != nil || !strings.Contains(string(raw), "[mcp_servers.grai]") || !strings.Contains(string(raw), "private-token") {
 		t.Fatalf("did not merge configuration: %s %v", raw, err)
 	}
+	if !strings.Contains(post(token, `{"target":"antigravity"}`, http.StatusOK), "Restart Antigravity") {
+		t.Fatal("configured Antigravity without explaining the restart")
+	}
+	if raw, err := os.ReadFile(filepath.Join(home, ".gemini", "config", "mcp_config.json")); err != nil || !strings.Contains(string(raw), `"grai"`) {
+		t.Fatalf("did not configure Antigravity: %s %v", raw, err)
+	}
 	if !strings.Contains(post(token, `{"target":"codex"}`, http.StatusOK), "unconfirmed") {
 		t.Fatal("a missing CLI should leave only the staged plugin")
 	}
@@ -62,7 +68,7 @@ func TestConsoleClientSetupGuardAndPrivacy(t *testing.T) {
 		t.Fatalf("setup must not create grants: %+v %v", grants, err)
 	}
 	rows, err := eng.Store().ListSetupChanges(t.Context(), 10)
-	if err != nil || len(rows) < 2 || rows[1].What != "client-setup" || rows[1].ChangeTo != "staged" || rows[0].Subject != "codex-toml" {
+	if err != nil || len(rows) < 3 || rows[2].What != "client-setup" || rows[2].ChangeTo != "staged" || rows[1].Subject != "antigravity" || rows[0].Subject != "codex-toml" {
 		t.Fatalf("missing setup audit: %+v %v", rows, err)
 	}
 }

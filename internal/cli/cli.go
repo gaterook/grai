@@ -150,7 +150,7 @@ Core commands:
   approvals     List or decline requests, or open one in GRAI for approval
   activity      Inspect audit activity & verify cryptographic hash chain
   logs          Show this daemon's recent connection tests and database discovery
-  clients       Manage & connect MCP clients (list|refresh|connect <codex|claude-desktop|claude-code|cursor>|revoke|forget-gaterook)
+  clients       Manage & connect MCP clients (list|refresh|connect <codex|claude-desktop|claude-code|antigravity|cursor>|revoke|forget-gaterook)
   ui            Open the local settings overview in your browser
   open          Open the authenticated local Web UI (console|connect|approvals|sharing)
   update        Check for or apply verified GRAI binary updates

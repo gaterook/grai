@@ -48,6 +48,9 @@ type ClientConfigPaths struct {
 	ClaudeCodeDir              string `json:"claudeCodeDir"`
 	ClaudeCodeConfig           string `json:"claudeCodeConfig"`
 	CursorConfig               string `json:"cursorConfig"`
+	AntigravityConfig          string `json:"antigravityConfig"`
+	// AntigravityOldConfig is where earlier versions of Antigravity keep their MCP servers.
+	AntigravityOldConfig string `json:"antigravityOldConfig"`
 }
 
 // GraiHome returns the GRAI home directory.
@@ -171,10 +174,16 @@ func EnsureOwnerDir(dir string) error {
 	return CheckOwnerOnly(dir, true)
 }
 
-// ClientPaths returns OS-appropriate paths for Claude Desktop, Codex, Claude Code, and Cursor.
+// ClientPaths returns OS-appropriate paths for Claude Desktop, Codex, Claude Code, Cursor, and Antigravity.
 func ClientPaths() ClientConfigPaths {
 	userHome, _ := os.UserHomeDir()
-	return clientPathsForHome(userHome)
+	paths := clientPathsForHome(userHome)
+	if userHome != "" {
+		// The same on macOS, Linux and Windows.
+		paths.AntigravityConfig = filepath.Join(userHome, ".gemini", "config", "mcp_config.json")
+		paths.AntigravityOldConfig = filepath.Join(userHome, ".gemini", "antigravity", "mcp_config.json")
+	}
+	return paths
 }
 
 func commonClientPaths(userHome string) (codexHome, codexCfg, claudeCodeDir, claudeCodeCfg, cursorCfg string) {

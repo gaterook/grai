@@ -1205,6 +1205,7 @@ test('AI apps have the name and the logo that people know them by', async () => 
     ['codex', 'Codex', 'codex.png'],
     ['Claude Desktop', 'Claude Desktop', 'claude-desktop.png'],
     ['claude-code', 'Claude Code', 'claude-desktop.png'],
+    ['antigravity', 'Antigravity', 'antigravity.png'],
     ['cursor', 'Grok Build', 'cursor.png'],
   ]) {
     assert.deepEqual(clientApp(name), { title, iconUrl: '/assets/integrations/' + file });

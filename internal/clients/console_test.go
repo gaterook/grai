@@ -62,7 +62,7 @@ func TestConsolePluginSetup(t *testing.T) {
 func TestConsoleClientConfigAndBundle(t *testing.T) {
 	opts := isolatedClients(t)
 	paths := platform.ClientPaths()
-	for target, path := range map[string]string{"codex-toml": paths.CodexConfig, "cursor": paths.CursorConfig} {
+	for target, path := range map[string]string{"codex-toml": paths.CodexConfig, "cursor": paths.CursorConfig, "antigravity": paths.AntigravityConfig} {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			t.Fatal(err)
 		}

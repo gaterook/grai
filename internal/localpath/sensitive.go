@@ -82,7 +82,7 @@ var homeRoots = []string{
 	"snap/firefox/common/.mozilla", "snap/chromium/common/chromium", "snap/thunderbird/common/.thunderbird",
 	".var/app/org.mozilla.firefox", ".var/app/com.google.Chrome", ".var/app/org.chromium.Chromium",
 	".var/app/com.brave.Browser", ".var/app/com.microsoft.Edge",
-	".codex", ".cursor", ".claude", ".claude.json", ".gaterook", ".mcp-gateway",
+	".codex", ".cursor", ".gemini", ".claude", ".claude.json", ".gaterook", ".mcp-gateway",
 	".netrc", ".git-credentials", ".pgpass", ".vault-token",
 }
 
@@ -109,6 +109,7 @@ var macHomeRoots = []string{
 	"Library/Application Support/com.operasoftware.Opera", "Library/Application Support/com.operasoftware.OperaGX",
 	"Library/Application Support/Firefox", "Library/Application Support/1Password",
 	"Library/Application Support/Claude", "Library/Application Support/Cursor",
+	"Library/Application Support/Antigravity",
 	"Library/Group Containers/2BUA8C4S2C.com.1password",
 }
 
@@ -119,7 +120,7 @@ var macSystemRoots = []string{"/Library/LaunchAgents", "/Library/LaunchDaemons"}
 var appDataRoots = []string{
 	"Microsoft/Credentials", "Microsoft/Protect", "Microsoft/Crypto", "Microsoft/SystemCertificates",
 	"Microsoft/Windows/Start Menu/Programs/Startup",
-	"gcloud", "gnupg", "Mozilla", "Thunderbird", "Opera Software", "Claude", "Cursor",
+	"gcloud", "gnupg", "Mozilla", "Thunderbird", "Opera Software", "Claude", "Cursor", "Antigravity",
 }
 
 // localAppDataRoots lie in %LOCALAPPDATA% on Windows.
