@@ -1,54 +1,54 @@
 {
-  "version": "0.7.7",
+  "version": "0.7.8",
   "assets": [
     {
       "os": "darwin",
       "arch": "arm64",
-      "name": "grai-0.7.7-darwin-arm64.tar.gz",
-      "size": 10004101,
-      "sha256": "a4c2a3b0e424ecb32b1a12a1dd7618e23df51d380196d4f8d4ef3731c59fa08c",
-      "url": "https://github.com/gaterook/grai/releases/download/v0.7.7/grai-0.7.7-darwin-arm64.tar.gz"
+      "name": "grai-0.7.8-darwin-arm64.tar.gz",
+      "size": 10014540,
+      "sha256": "ae06bd084937407621691632dad1c1470bafbc95929fac1fb691e5fee73e5379",
+      "url": "https://github.com/gaterook/grai/releases/download/v0.7.8/grai-0.7.8-darwin-arm64.tar.gz"
     },
     {
       "os": "darwin",
       "arch": "amd64",
-      "name": "grai-0.7.7-darwin-amd64.tar.gz",
-      "size": 11000223,
-      "sha256": "49c1689c0a32586ba8aa22c6873a0f1c5ea40a7eadfbaf5a5b0c49e4cb6aa15d",
-      "url": "https://github.com/gaterook/grai/releases/download/v0.7.7/grai-0.7.7-darwin-amd64.tar.gz"
+      "name": "grai-0.7.8-darwin-amd64.tar.gz",
+      "size": 11001772,
+      "sha256": "ee1bfbbcd523bbd1c5663fdef36513d9ec8e7be7e678a7fd6e9bcb30ff89639d",
+      "url": "https://github.com/gaterook/grai/releases/download/v0.7.8/grai-0.7.8-darwin-amd64.tar.gz"
     },
     {
       "os": "linux",
       "arch": "arm64",
-      "name": "grai-0.7.7-linux-arm64.tar.gz",
-      "size": 10006398,
-      "sha256": "7b50f3118ab45aad45f105eb870fe638e2fe2e51565f813d357e677cb4db042c",
-      "url": "https://github.com/gaterook/grai/releases/download/v0.7.7/grai-0.7.7-linux-arm64.tar.gz"
+      "name": "grai-0.7.8-linux-arm64.tar.gz",
+      "size": 10022093,
+      "sha256": "0cb414eede3b8060aa2177d3d968dae4afacbd5fff464a301d47b8a0f6f42e9c",
+      "url": "https://github.com/gaterook/grai/releases/download/v0.7.8/grai-0.7.8-linux-arm64.tar.gz"
     },
     {
       "os": "linux",
       "arch": "amd64",
-      "name": "grai-0.7.7-linux-amd64.tar.gz",
-      "size": 10888353,
-      "sha256": "1289990ab8fa829a8887cb6dcfa23818a80f60732711f16ac45b47dd36c1da6d",
-      "url": "https://github.com/gaterook/grai/releases/download/v0.7.7/grai-0.7.7-linux-amd64.tar.gz"
+      "name": "grai-0.7.8-linux-amd64.tar.gz",
+      "size": 10919209,
+      "sha256": "d015eefbe3261a3b97fa072ce68eef5c092297c579f1383c880d6372759374ae",
+      "url": "https://github.com/gaterook/grai/releases/download/v0.7.8/grai-0.7.8-linux-amd64.tar.gz"
     },
     {
       "os": "windows",
       "arch": "arm64",
-      "name": "grai-0.7.7-windows-arm64.zip",
-      "size": 10023002,
-      "sha256": "5589eb7b7de51817f0266ffc54d41a9aba998487f34929ce27f2d998a1c2e7cf",
-      "url": "https://github.com/gaterook/grai/releases/download/v0.7.7/grai-0.7.7-windows-arm64.zip"
+      "name": "grai-0.7.8-windows-arm64.zip",
+      "size": 10028574,
+      "sha256": "93c4b035e8ca176d3dfc5e11d870684832b38266e35faeaf18f70b5445b6ab69",
+      "url": "https://github.com/gaterook/grai/releases/download/v0.7.8/grai-0.7.8-windows-arm64.zip"
     },
     {
       "os": "windows",
       "arch": "amd64",
-      "name": "grai-0.7.7-windows-amd64.zip",
-      "size": 11007507,
-      "sha256": "c91da9a42bdc4fb20858998761e81514c73bef94122b5c0f83de3c8a339d40b5",
-      "url": "https://github.com/gaterook/grai/releases/download/v0.7.7/grai-0.7.7-windows-amd64.zip"
+      "name": "grai-0.7.8-windows-amd64.zip",
+      "size": 11013655,
+      "sha256": "e6e3d1c19e9a335a1f3187261cf26e3a33b755d01d51ca3d569ab9ed02c90424",
+      "url": "https://github.com/gaterook/grai/releases/download/v0.7.8/grai-0.7.8-windows-amd64.zip"
     }
   ],
-  "releasedAt": "2026-12-30T23:23:08Z"
+  "releasedAt": "2027-01-02T13:21:06Z"
 }
