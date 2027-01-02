@@ -53,8 +53,14 @@ func (i installationInfo) checks() []ops.DoctorCheck {
 		fix := "Run grai clients refresh."
 		if copy.Client == "claude-desktop" {
 			fix = "Update the GRAI extension in Claude Desktop."
-			if i.Installation.InPlace && copy.StartsInstalled() && updater.CompareSemver(copy.Version, i.Installation.Record.Version) < 0 {
-				fix = "It starts the installed GRAI, so you can leave it as it is."
+			if i.Installation.InPlace {
+				newer := updater.CompareSemver(copy.Version, i.Installation.Record.Version) > 0
+				switch {
+				case newer && (!copy.StartsInstalled() || updater.CompareSemver(copy.Version, "0.7.8") < 0):
+					fix = "It is newer than the installed GRAI. Run grai update --apply."
+				case copy.StartsInstalled():
+					fix = "It starts the installed GRAI, so you can leave it as it is."
+				}
 			}
 		}
 		checks = append(checks, ops.DoctorCheck{Name: "client_copy", OK: true, Detail: fmt.Sprintf("%s keeps GRAI v%s at %s. %s", copy.Client, copy.Version, copy.Path, fix)})

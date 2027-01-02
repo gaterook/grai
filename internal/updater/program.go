@@ -40,7 +40,9 @@ func CheckInstalled(ctx context.Context, rec InstallRecord) error {
 	if err := recordInPlace(rec, Build{}); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	// The first start of a program can take seconds, when macOS looks at it or
+	// translates it for another processor.
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/usr/bin/codesign", "--verify", "--strict", "--all-architectures", "-R="+programRequirement, rec.Path)
 	cmd.Env = []string{"PATH=/usr/bin:/bin"}
@@ -59,6 +61,9 @@ func CheckInstalled(ctx context.Context, rec InstallRecord) error {
 	}
 	if info.Version != rec.Version {
 		return fmt.Errorf("%s is GRAI %q, not the recorded %s", rec.Path, info.Version, rec.Version)
+	}
+	if info.ProtocolVersion < version.ProtocolVersion {
+		return fmt.Errorf("%s does not understand this GRAI", rec.Path)
 	}
 	return nil
 }

@@ -87,7 +87,7 @@ func TestNextUseNeedsAVerdict(t *testing.T) {
 	in = killed(t, "exit")
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := spawnOrUndo(ctx, in.Home, in.Target, ""); err == nil {
+	if _, err := spawnOrUndo(ctx, in.Home, in.Target, "", ""); err == nil {
 		t.Fatal("started")
 	}
 	in.inPlace(nextVersion, true)

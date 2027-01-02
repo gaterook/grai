@@ -47,12 +47,24 @@ func (g *gate) enter(last *time.Time) (leave func(), ok bool) {
 		g.mu.Lock()
 		defer g.mu.Unlock()
 		g.running--
-		*last = g.now()
+		if last != nil {
+			*last = g.now()
+		}
 	}), true
 }
 
 func (g *gate) enterCall() (leave func(), ok bool) { return g.enter(&g.lastCall) }
 func (g *gate) enterPage() (leave func(), ok bool) { return g.enter(&g.lastPage) }
+
+// enterTool admits a tools/call of an AI app. A restart waits for each of them, but
+// only one that uses GRAI starts the quiet time again. An app that refreshes its
+// list of connections every minute would otherwise keep GRAI from ever updating.
+func (g *gate) enterTool(use bool) (leave func(), ok bool) {
+	if use {
+		return g.enterCall()
+	}
+	return g.enter(nil)
+}
 
 // busy says why GRAI is not idle, or "".
 func (g *gate) busy() string {

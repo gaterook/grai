@@ -150,6 +150,7 @@ func StartLogWriter(home string, stderr *os.File) io.Writer {
 type StartError struct {
 	Path     string
 	LastLine string
+	exe      string // what was started
 }
 
 func (e *StartError) Error() string {
@@ -205,7 +206,9 @@ func spawnDaemon(ctx context.Context, home, exe, installed string) (Meta, error)
 			if stat, err := d.log.Stat(); err == nil && stat.Size() > startLogLimit {
 				_ = d.log.Truncate(startLogLimit)
 			}
-			return Meta{}, d.blame(startError(d.log))
+			failed := startError(d.log)
+			failed.exe = exe
+			return Meta{}, d.blame(failed)
 		case <-wait.Done():
 			err := fmt.Errorf("daemon: waiting for GRAI at %s: %w", platform.DaemonAddress(home), wait.Err())
 			if undo != nil {

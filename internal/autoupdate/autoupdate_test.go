@@ -117,6 +117,12 @@ func TestNeverUpdates(t *testing.T) {
 			in.self.Path = filepath.Join(root, "server", "grai")
 			write(t, in.self.Path, "GRAI 1.0.0", 0o755)
 		}, "part of Claude Desktop's extension"},
+		{"a bundle newer than the installed GRAI", func(t *testing.T, in *installed) {
+			root := t.TempDir()
+			write(t, filepath.Join(root, "manifest.json"), "{}", 0o644)
+			in.self = updater.Build{Version: "1.0.1", Commit: "abc1234", Path: filepath.Join(root, "server", "grai")}
+			write(t, in.self.Path, "GRAI 1.0.1", 0o755)
+		}, "newer than the installed GRAI 1.0.0. Run grai update --apply"},
 		{"a recorded bundle", func(t *testing.T, in *installed) {
 			root := t.TempDir()
 			write(t, filepath.Join(root, "manifest.json"), "{}", 0o644)
