@@ -176,6 +176,10 @@ func before(fs *sftp.Client, target, mode string) ([]byte, os.FileInfo, error) {
 	}
 	return b, info, nil
 }
+
+// hiddenInWrite stands above the diff of a write whose new text holds hidden values.
+const hiddenInWrite = "Some values in the new text are hidden as ‹masked›. The file gets them as the AI app sent them, so they may differ from the current ones.\n"
+
 func (r request) prepareWrite(ctx context.Context, s worker.Session, x *session) (gpp.PreparedAction, error) {
 	fs, e := x.sftp()
 	if e != nil {
@@ -206,15 +210,23 @@ func (r request) prepareWrite(ctx context.Context, s worker.Session, x *session)
 	if e != nil {
 		return gpp.PreparedAction{}, e
 	}
-	// The person approves this text, so the policy's masking of personal data
-	// must not hide any of it. The daemon still masks the secrets in a preview.
-	newText := sanitized(r.Content)
-	head := "--- " + r.Path + "\n+++ " + r.Path + "\n"
+	// The policy hides personal data in the new text too, for the person as for
+	// the model. Two different addresses then look the same in the diff, so the
+	// text says when it hides anything. The payload's digest is of the real text.
+	newText, e := maskText(ctx, s, r.Content)
+	if e != nil {
+		return gpp.PreparedAction{}, e
+	}
+	names := "--- " + r.Path + "\n+++ " + r.Path + "\n"
+	head := names
+	if newText != sanitized(r.Content) {
+		head += hiddenInWrite
+	}
 	switch {
 	case info == nil:
 		v.Text = head + diffLines("+", newText)
 	case bytes.Equal(data, []byte(r.Content)):
-		v.Text = head + "The file already holds the requested text, so the write would not change its content.\n"
+		v.Text = names + "The file already holds the requested text, so the write would not change its content.\n"
 	default:
 		v.Text = head + diffLines("-", oldText) + diffLines("+", newText)
 	}
