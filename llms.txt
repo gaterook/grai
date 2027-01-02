@@ -1,6 +1,6 @@
 # GRAI
 
-> GRAI runs on your computer and keeps the sign-ins to your databases, clouds and servers. Codex, Claude and Grok Build work with them through GRAI. Changes wait for your approval.
+> Connect Codex, Claude and Grok Build to databases, AWS, Google Cloud, Azure, Kubernetes and logs over SSH. GRAI keeps the passwords, and changes wait for you.
 
 Version 0.7.7. Passwords belong into GRAI's own page or the terminal, never into a chat. Only the person can approve a change, on GRAI's page.
 
@@ -21,7 +21,7 @@ Version 0.7.7. Passwords belong into GRAI's own page or the terminal, never into
 - [Sharing](https://grai.gaterook.com/docs/sharing.md): Let people in your group use a database or a server of your computer in their AI app. The password stays with you, and you can end access at any time.
 - [Tools and approvals](https://grai.gaterook.com/docs/tools.md): Which tools of GRAI run at once, which wait for your approval, and the limits for development, stage and production.
 - [Updates and removal](https://grai.gaterook.com/docs/updates.md): How GRAI updates itself, what macOS asks about grai, how to go back to an earlier version and how to remove GRAI with or without its data.
-- [Give AI apps your databases, not your passwords](https://grai.gaterook.com/index.md): GRAI runs on your computer and keeps the sign-ins to your databases, clouds and servers. Codex, Claude and Grok Build work with them through GRAI. Changes wait for your approval.
+- [The ultra-fast gateway from AI to all your infrastructure](https://grai.gaterook.com/index.md): Connect Codex, Claude and Grok Build to databases, AWS, Google Cloud, Azure, Kubernetes and logs over SSH. GRAI keeps the passwords, and changes wait for you.
 
 ## Connectors
 

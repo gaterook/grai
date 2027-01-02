@@ -7,6 +7,10 @@ Read and search selected log files over SSH with bounded server-side commands.
 - “Which requests ended with 502 today?” Runs at once
 - “Show the last 200 lines of the log of nginx.” Runs at once
 
+## Use a key in production
+
+A production connection signs in with a private key, never with a password. In a big log file, ask for the newest entries first, because a search through the whole file takes time. For Docker containers, services and disks, add the SSH connector as well.
+
 ## Connect
 
 1. Ask your AI app: **“Connect SSH log files through GRAI.”** GRAI opens a form. You can also open it yourself:
