@@ -149,7 +149,7 @@ var connectorTypes = []ConnectorType{
 	{Type: "azure-monitor", Module: "logs", Delivery: "bundled", Kind: "built-in", Name: "Azure Monitor Logs", Icon: "scroll-text", Group: "Logs",
 		Description: "Search Log Analytics workspaces and Application Insights with KQL and Entra ID sign-in, and list their tables, columns and values."},
 	{Type: "ssh-logs", Module: "ssh", Delivery: "bundled", Kind: "built-in", Name: "SSH log files", Icon: "file-text", Group: "Logs",
-		Description: "Read and search selected log files over SSH with bounded server-side commands."},
+		Description: "Read and search selected log files over SSH, within set limits and with secrets masked."},
 
 	// Remote Access
 	{Type: "ssh", Module: "ssh", Delivery: "bundled", Kind: "built-in", Name: "SSH", Icon: "terminal", Group: "Remote access",

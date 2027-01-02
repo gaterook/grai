@@ -60,7 +60,23 @@ var settingsDivergence = map[string]settingsChange{
 		why:     "bucket entries may name the account that owns them",
 		changed: []string{"/properties/buckets/description", "/properties/buckets/items/pattern"},
 	},
+	"ssh-logs": {
+		why:     "the Go driver reads the files over SFTP and runs no commands on the server",
+		changed: []string{"/x-card/description"},
+	},
 }
+
+// logToolTexts turns the texts of the JVM reference's log tools into those of
+// the Go driver. The reference filters with commands on the server, so it may
+// not know how many records they left out. The Go driver reads every record.
+var logToolTexts = strings.NewReplacer(
+	"GateRook selects server-side grep/head/tail commands, including for tail and level filters.", "Secrets are masked before the search, so a query cannot match them.",
+	"Advanced optional source-work limit, independent of response size and SSH transfer volume. Omit for normal queries: GateRook chooses server-side commands and scans up to 64 MiB per call.", "Advanced optional limit on how much of the logs a call reads from the server, independent of response size. Omit for normal queries: a call reads up to 64 MiB.",
+	" Diagnostic counts may be unknown when server-side filtering is used.", "",
+	"False when server-side filtering omits records from diagnostic accounting; skippedLines and unparsedLines are then null, never evidence of zero excluded records.", "Always true: skippedLines and unparsedLines count every record that this page scanned.",
+	", or null when server-side filtering prevents a complete count. Zero without a time filter when diagnosticCountsComplete is true.", ". Zero without a time filter.",
+	", or null when server-side filtering prevents a complete count.", ".",
+)
 
 // withoutSettingsChanges returns copies of the JVM reference's settings and the
 // Go settings without the parts change names, and what is wrong with those
@@ -394,6 +410,16 @@ func comparePackageTools(t *testing.T, source string, want, got []gpp.ToolDefini
 	for _, td := range want {
 		if _, ok := expected[td.Name]; ok || td.Name == "" {
 			t.Fatalf("%s: invalid source tool %q", source, td.Name)
+		}
+		if strings.HasPrefix(td.Name, "ssh_logs_") {
+			b, err := json.Marshal(td)
+			if err != nil {
+				t.Fatal(err)
+			}
+			td = gpp.ToolDefinition{}
+			if err := json.Unmarshal([]byte(logToolTexts.Replace(string(b))), &td); err != nil {
+				t.Fatal(err)
+			}
 		}
 		expected[td.Name] = td
 	}

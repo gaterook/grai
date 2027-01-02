@@ -446,3 +446,45 @@ func TestCompanySharingAcrossHomes(t *testing.T) {
 		t.Fatal("session survived logout")
 	}
 }
+
+// Tools that a person shared stay shared when only their texts were corrected. A tool that
+// changed in any other way does not.
+func TestToolsStaySharedWhenReworded(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "workers", "descriptors", "ssh-logs.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var desc struct{ Tools []gpp.ToolDefinition }
+	if err := json.Unmarshal(raw, &desc); err != nil {
+		t.Fatal(err)
+	}
+	// Hashes that 0.7.7 saved with the tools of a new connection.
+	kept := map[string]string{
+		"ssh_logs_list":   "3f8d5ca1b8c440601ce95412ed8959340ec409272c34841ae8d2eff5f58a0bc3",
+		"ssh_logs_read":   "0b596e7930d92280759bb11473d1404c0aa70a46153a44f16073b2b8bd8e207a",
+		"ssh_logs_search": "2e467c8e580773a8a72497caea2ae2bea6e77121146aec6c9bb9cba038c8a153",
+	}
+	for _, td := range desc.Tools {
+		now, err := gpp.DefinitionHash(td)
+		if err != nil || !sameDefinition(td, now) || !sameDefinition(td, kept[td.Name]) {
+			t.Errorf("%s left the shares: %v", td.Name, err)
+		}
+		for name, hash := range kept {
+			if name != td.Name && sameDefinition(td, hash) {
+				t.Errorf("%s counts as %s", td.Name, name)
+			}
+		}
+		text, schema, nature := td, td, td
+		text.Description += " It also deletes."
+		schema.InputSchema = json.RawMessage(`{"type":"object"}`)
+		nature.Nature = gpp.NatureMutation
+		for _, other := range []gpp.ToolDefinition{text, schema, nature, {}} {
+			if sameDefinition(other, now) || sameDefinition(other, kept[td.Name]) || sameDefinition(other, "") {
+				t.Errorf("%s: accepted another definition", td.Name)
+			}
+		}
+		if sameDefinition(td, "") {
+			t.Errorf("%s: accepted without a kept hash", td.Name)
+		}
+	}
+}

@@ -59,7 +59,7 @@ func (e *Engine) sharingCatalog(ctx context.Context) ([]teams.Endpoint, map[stri
 			if !ok || !snap.UI.ModelVisible() {
 				continue
 			}
-		} else if hash, err := gpp.DefinitionHash(td); err != nil || hash != p.DefinitionHash {
+		} else if !sameDefinition(td, p.DefinitionHash) {
 			continue
 		}
 		if ep.ReadOnly && policy.ClampReadOnly(td, gpp.Mode(p.Mode)) == gpp.ModeOff {
@@ -87,6 +87,24 @@ func (e *Engine) sharingCatalog(ctx context.Context) ([]teams.Endpoint, map[stri
 		}
 	}
 	return out, bindings, nil
+}
+
+// rewordedTools maps the hash of a definition that GRAI 0.7.7 and older kept with a
+// connection to the hash of the definition that replaced it. Only texts changed between the
+// two: what the tool does, takes and returns is the same. GRAI keeps a hash when a
+// connection is added and never renews it, so without this the tool would leave every share.
+// Both ends are pinned: any later change of the tool takes it out of the shares again.
+var rewordedTools = map[string]string{
+	// ssh_logs_read and ssh_logs_search promised grep, head and tail commands on the server.
+	"0b596e7930d92280759bb11473d1404c0aa70a46153a44f16073b2b8bd8e207a": "71e47fd18a0dd5aa839724b0db3d803eb47f5a7ef54b70d92fbdb371623f18ba",
+	"2e467c8e580773a8a72497caea2ae2bea6e77121146aec6c9bb9cba038c8a153": "9ad955de29894f154043c010323ec91564b4a17a0a3fdbee0e2d14eaf9be2bcd",
+}
+
+// sameDefinition reports whether td is the definition whose hash GRAI kept when the person
+// added the connection, or the one that replaced only its texts.
+func sameDefinition(td gpp.ToolDefinition, kept string) bool {
+	hash, err := gpp.DefinitionHash(td)
+	return err == nil && (hash == kept || hash == rewordedTools[kept])
 }
 
 func binding(c store.Connection, p store.ToolPair) string {
