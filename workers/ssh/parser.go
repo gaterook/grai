@@ -87,19 +87,26 @@ func (l logSettings) timestamp(v any) time.Time {
 	return time.Time{}
 }
 
-// hiddenTime returns the time of a record whose masked form has none. value is
-// what the record says, in the field of that name or, without a name, in a line
-// of text. A time written without separators can pass for a card number, and a
-// zone with the digits after it for a phone number: a search by time on a PROD
+// hiddenTime returns the time of a record whose masked form has none, given the
+// record itself. A time written without separators can pass for a card number, and
+// a zone with the digits after it for a phone number: a search by time on a PROD
 // connection would miss such records. A time is no personal data, but the policy
 // can name its field, so the daemon says whether that field may be shown. Digits
 // that give a time in the future may be a real card number and stay hidden.
-func (l logSettings) hiddenTime(ctx context.Context, s worker.Session, name string, value any) (time.Time, error) {
+func (l logSettings) hiddenTime(ctx context.Context, s worker.Session, line string, object bool) (time.Time, error) {
+	name, value := "", any(line)
+	if object {
+		var m obj
+		if decode([]byte(line), &m) != nil {
+			return time.Time{}, refused
+		}
+		name, value = findField(m, l.TimestampField, timeFields...)
+	}
 	stamp := l.timestamp(value)
 	if stamp.IsZero() || stamp.After(time.Now().AddDate(0, 0, 2)) {
 		return time.Time{}, nil
 	}
-	if name == "" {
+	if !object {
 		return stamp, nil
 	}
 	var probe any = stamp.UTC().Format(time.RFC3339Nano)
@@ -143,14 +150,13 @@ func (l logSettings) parse(ctx context.Context, s worker.Session, line string) (
 	if l.Format == "jsonl" || l.Format == "auto" && strings.HasPrefix(strings.TrimSpace(line), "{") {
 		var m obj
 		if decode([]byte(line), &m) == nil && m != nil {
-			name, given := findField(m, l.TimestampField, timeFields...)
 			b, e := s.Mask(ctx, json.RawMessage(line))
 			m = nil
 			if e != nil || decode(b, &m) != nil {
 				return "", "", stamp, refused
 			}
-			if stamp = l.timestamp(getField(m, l.TimestampField, timeFields...)); stamp.IsZero() && name != "" {
-				if stamp, e = l.hiddenTime(ctx, s, name, given); e != nil {
+			if stamp = l.timestamp(getField(m, l.TimestampField, timeFields...)); stamp.IsZero() {
+				if stamp, e = l.hiddenTime(ctx, s, line, true); e != nil {
 					return "", "", stamp, e
 				}
 			}
@@ -165,8 +171,8 @@ func (l logSettings) parse(ctx context.Context, s worker.Session, line string) (
 	if l.Format == "jsonl" {
 		return masked, "", stamp, nil
 	}
-	if stamp = l.timestamp(masked); stamp.IsZero() && masked != line {
-		stamp, e = l.hiddenTime(ctx, s, "", line)
+	if stamp = l.timestamp(masked); stamp.IsZero() {
+		stamp, e = l.hiddenTime(ctx, s, line, false)
 	}
 	return masked, level(severityPattern.FindString(masked)), stamp, e
 }

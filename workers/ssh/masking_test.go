@@ -76,48 +76,63 @@ func TestLogSearchFindsOnlyWhatItShows(t *testing.T) {
 // The digits of a time can pass for a card or a phone number. The record keeps its
 // time then, but not if the policy names the field or the digits may be a card.
 func TestLogTimesSurviveTheMasking(t *testing.T) {
-	compact := logSettings{Format: "auto", TimestampField: "at.time", TimestampPattern: "yyyyMMddHHmmss"}
-	zoned := logSettings{Format: "text", TimestampPattern: "yyyy-MM-dd HH:mm:ss XX"}
-	const hidden = "2026-11-12T10:15:00Z" // 20261112101500 passes the check of a card number
+	compact := obj{"format": "auto", "timestampField": "at.time", "timestampPattern": "yyyyMMddHHmmss"}
+	zoned := obj{"format": "text", "timestampPattern": "yyyy-MM-dd HH:mm:ss XX"}
+	const ten15 = "2026-11-12T10:15:00Z" // 20261112101500 passes the check of a card number
 	for _, c := range []struct {
 		name     string
-		settings logSettings
+		settings obj
 		line     string
 		fields   []string
-		masked   bool
+		masked   bool // on PROD
 		want     string
 	}{
-		{"a time in text", compact, "20261112101500 ERROR failed", nil, true, hidden},
-		{"a time in a field", compact, `{"at":{"time":"20261112101500"},"msg":"failed"}`, nil, true, hidden},
+		{"a time in text", compact, "20261112101500 ERROR failed", nil, true, ten15},
+		{"a time in a field", compact, `{"at":{"time":"20261112101500"},"msg":"failed"}`, nil, true, ten15},
 		{"an ordinary time", compact, "20261112101501 ERROR failed", nil, false, "2026-11-12T10:15:01Z"},
 		{"a zone before digits", zoned, "2026-11-12 10:15:00 +0200 48213 ERROR failed", nil, true, "2026-11-12T08:15:00Z"},
 		{"a time that the policy names", compact, `{"at":{"time":"20261112101500"},"msg":"failed"}`, []string{"at.time"}, true, ""},
 		{"a field above it that the policy names", compact, `{"at":{"time":"20261112101501"},"msg":"failed"}`, []string{"at"}, true, ""},
+		{"no time", compact, `{"msg":"failed"}`, nil, false, ""},
 		{"a card number", compact, "55010101010109 ERROR failed", nil, true, ""},
 	} {
-		t.Run(c.name, func(t *testing.T) {
-			f := server(t, nil)
-			if e := c.settings.init(); e != nil {
-				t.Fatal(e)
+		for _, env := range []gpp.Env{gpp.EnvProd, gpp.EnvDev} {
+			if env == gpp.EnvDev && c.name == "a card number" {
+				continue // DEV shows such digits
 			}
-			for _, env := range []gpp.Env{gpp.EnvProd, gpp.EnvDev} {
-				if env == gpp.EnvDev && c.fields == nil && c.want == "" {
-					continue // DEV shows such digits
-				}
+			t.Run(c.name+" on "+string(env), func(t *testing.T) {
+				f := server(t, nil)
 				f.session.Mask = workertest.Mask(env, c.fields...)
-				text, _, stamp, e := c.settings.parse(t.Context(), f.session, c.line)
-				got := ""
-				if !stamp.IsZero() {
-					got = stamp.UTC().Format("2006-01-02T15:04:05.999Z07:00")
+				settings := obj{"root": f.root, "allowedFiles": []string{"a.log"}}
+				for k, v := range c.settings {
+					settings[k] = v
 				}
-				if e != nil || got != c.want {
-					t.Errorf("%s: time %q, want %q: %v", env, got, c.want, e)
+				f.cfg["logs"] = settings
+				f.conn.Config = raw(f.cfg)
+				if e := os.WriteFile(filepath.Join(f.root, "a.log"), []byte(c.line+"\n"), 0600); e != nil {
+					t.Fatal(e)
 				}
-				if env == gpp.EnvProd && strings.Contains(text, "‹masked›") != c.masked {
-					t.Errorf("the line shows %s", text)
+				search := func(args obj) []obj {
+					t.Helper()
+					v, e := Drivers()["ssh-logs"].Execute(t.Context(), f.session, gpp.ExecuteParams{Connection: f.conn, Tool: logSearch, Arguments: raw(args)})
+					var out struct{ Entries []obj }
+					if e != nil || json.Unmarshal(v.StructuredContent, &out) != nil {
+						t.Fatal(e)
+					}
+					return out.Entries
 				}
-			}
-		})
+				all := search(obj{})
+				if len(all) != 1 || text(all[0]["timestamp"]) != c.want {
+					t.Fatalf("got %v, want the time %q", all, c.want)
+				}
+				if env == gpp.EnvProd && strings.Contains(text(all[0]["text"]), "‹masked›") != c.masked {
+					t.Errorf("the line shows %s", all[0]["text"])
+				}
+				if got := search(obj{"from": "2026-11-12T00:00:00Z", "to": "2026-11-13T00:00:00Z"}); (len(got) == 1) != (c.want != "") {
+					t.Errorf("a search by time found %v", got)
+				}
+			})
+		}
 	}
 }
 
