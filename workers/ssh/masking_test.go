@@ -220,24 +220,49 @@ func TestDockerLabelFilterFindsOnlyWhatInspectShows(t *testing.T) {
 	}
 }
 
-// The person reads all of the text that they approve. Of the file's own text
-// they see what the policy shows.
-func TestWritePreviewShowsTheWholeNewText(t *testing.T) {
+// The approval of a file write hides personal data in both texts on PROD, and says
+// so when it hides a part of the new one: an address that only changes its owner
+// would otherwise look unchanged. The approved digest stays that of the real text.
+func TestWritePreviewHidesPersonalData(t *testing.T) {
 	f := server(t, nil)
-	f.conn.Type = "ssh"
-	target := filepath.Join(f.root, "contact.txt")
+	target := filepath.Join(f.root, "a.conf")
 	if e := os.WriteFile(target, []byte("owner: anna@shop.example\n"), 0600); e != nil {
 		t.Fatal(e)
 	}
-	f.session.Mask = workertest.Mask(gpp.EnvProd)
-	prep, e := Drivers()["ssh"].Prepare(context.Background(), f.session, gpp.PrepareParams{Connection: f.conn, Call: gpp.ToolCall{Tool: writeTool, Arguments: raw(obj{"path": target, "content": "owner: eve@other.example\n", "mode": "replace", "note": "test"})}})
-	if e != nil || prep.Preview == nil {
-		t.Fatal(e, prep.Message)
-	}
-	if text := prep.Preview.Text; !strings.Contains(text, "+owner: eve@other.example") || !strings.Contains(text, "-owner: ‹masked›") {
-		t.Errorf("the person sees %s", text)
-	}
-	if text := prep.Preview.ModelText; strings.Contains(text, "anna") || strings.Contains(text, "-owner") {
-		t.Errorf("the model sees %s", text)
+	for _, c := range []struct {
+		env                    gpp.Env
+		mode, path, content    string
+		shown, hidden, missing []string
+	}{
+		{gpp.EnvProd, "replace", target, "owner: eve@other.example\n", []string{"-owner: ‹masked›", "+owner: ‹masked›", hiddenInWrite}, []string{"-owner"}, []string{"eve@", "anna@"}},
+		{gpp.EnvProd, "create", target + ".new", "owner: eve@other.example\n", []string{"+owner: ‹masked›", hiddenInWrite}, nil, []string{"eve@"}},
+		{gpp.EnvProd, "replace", target, "workers: 4\n", []string{"-owner: ‹masked›", "+workers: 4"}, []string{"-owner"}, []string{"anna@", hiddenInWrite}},
+		{gpp.EnvProd, "replace", target, "owner: anna@shop.example\n", []string{"already holds"}, []string{"already holds"}, []string{"anna@"}},
+		{gpp.EnvDev, "replace", target, "owner: eve@other.example\n", []string{"-owner: anna@shop.example", "+owner: eve@other.example"}, []string{"-owner"}, []string{hiddenInWrite}},
+	} {
+		f.session.Mask = workertest.Mask(c.env)
+		prep, e := Drivers()["ssh"].Prepare(t.Context(), f.session, gpp.PrepareParams{Connection: f.conn, Call: gpp.ToolCall{Tool: writeTool, Arguments: raw(obj{"path": c.path, "content": c.content, "mode": c.mode, "note": "test"})}})
+		if e != nil || prep.Preview == nil {
+			t.Fatal(e, prep.Message)
+		}
+		for _, s := range c.shown {
+			if !strings.Contains(prep.Preview.Text, s) {
+				t.Errorf("%s %s %q: the person does not see %q in %s", c.env, c.mode, c.content, s, prep.Preview.Text)
+			}
+		}
+		for _, s := range c.missing {
+			if strings.Contains(prep.Preview.Text, s) {
+				t.Errorf("%s %s %q: the person sees %q in %s", c.env, c.mode, c.content, s, prep.Preview.Text)
+			}
+		}
+		for _, s := range append(c.hidden, "anna@") {
+			if strings.Contains(prep.Preview.ModelText, s) {
+				t.Errorf("%s %s %q: the model sees %q in %s", c.env, c.mode, c.content, s, prep.Preview.ModelText)
+			}
+		}
+		var payload obj
+		if e := json.Unmarshal(prep.Preview.Payload, &payload); e != nil || payload["sha256"] != digest([]byte(c.content)) {
+			t.Errorf("%s %s %q: the payload holds %v", c.env, c.mode, c.content, payload["sha256"])
+		}
 	}
 }

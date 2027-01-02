@@ -1130,7 +1130,9 @@ func (e *Engine) BuildApprovalCardForPerson(ctx context.Context, a store.Approva
 
 // BuildApprovalCardInFull returns the card the person reviews in GRAI's page: all of the
 // action up to approvalReviewBytes, with only the secrets GRAI holds masked, so nothing
-// the model wrote can hide behind ‹masked›. Only GRAI's own signed-in page reads it.
+// the model wrote can hide behind ‹masked›. The one exception is the text of
+// ssh_write_file, where the connector hides what the policy hides, and says so above the
+// diff. Only GRAI's own signed-in page reads it.
 func (e *Engine) BuildApprovalCardInFull(ctx context.Context, a store.Approval) ApprovalCardView {
 	return e.buildApprovalCard(ctx, a, personReviewReader)
 }
