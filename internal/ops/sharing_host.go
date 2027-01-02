@@ -134,11 +134,8 @@ func (e *Engine) hostPermission(ctx context.Context, id, callID, connection, too
 		if err != nil || !store.VerifyToolPair(e.vault, p) || teams.Rank(p.Mode) == 0 || key != binding(c, p) {
 			return nil, teams.ErrUnavailable
 		}
-		if c.Type != "mcp-server" {
-			hash, err := gpp.DefinitionHash(e.lookupToolDef(c.Type, tool))
-			if err != nil || hash != p.DefinitionHash {
-				return nil, teams.ErrUnavailable
-			}
+		if c.Type != "mcp-server" && !sameDefinition(e.lookupToolDef(c.Type, tool), p.DefinitionHash) {
+			return nil, teams.ErrUnavailable
 		}
 		return &sharedHost{id, callID, key, gpp.Mode(t.Ceiling), x.Recipient}, nil
 	}
