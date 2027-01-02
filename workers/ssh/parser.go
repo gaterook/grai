@@ -1,12 +1,18 @@
 package ssh
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/gaterook/grai/internal/worker"
+	"log"
 	"regexp"
+	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/gaterook/grai/internal/worker"
+	"github.com/gaterook/grai/workers/internal/jsonbudget"
 )
 
 var severityPattern = regexp.MustCompile("(?i)\\b(TRACE|DEBUG|INFO|NOTICE|WARN(?:ING)?|ERROR|ERR|SEVERE|FATAL|CRITICAL|CRIT|ALERT|EMERGENCY|EMERG)\\b")
@@ -77,6 +83,13 @@ func (l logSettings) timestamp(v any) time.Time {
 	return time.Time{}
 }
 func sanitized(s string) string {
+	plain := true
+	for i := 0; i < len(s) && plain; i++ {
+		plain = s[i] >= ' ' && s[i] < 0x7f || s[i] == '\t' || s[i] == '\n' || s[i] == '\r'
+	}
+	if plain {
+		return s
+	}
 	return strings.Map(func(r rune) rune {
 		if control(r) && r != '\t' && r != '\n' && r != '\r' {
 			return -1
@@ -84,6 +97,7 @@ func sanitized(s string) string {
 		return r
 	}, s)
 }
+
 func maskText(ctx context.Context, s worker.Session, line string) (string, error) {
 	data, e := s.Mask(ctx, raw(line))
 	if e != nil {
@@ -96,29 +110,94 @@ func maskText(ctx context.Context, s worker.Session, line string) (string, error
 	return sanitized(masked), nil
 }
 
-// Only masked values participate in filtering. A match count or search
-// result must not disclose a secret through a side channel.
-func (l logSettings) parse(ctx context.Context, s worker.Session, line string) (string, string, time.Time, error) {
-	var stamp time.Time
-	if l.Format == "jsonl" || l.Format == "auto" && strings.HasPrefix(strings.TrimSpace(line), "{") {
-		var m obj
-		if decode([]byte(line), &m) == nil && m != nil {
-			b, e := s.Mask(ctx, json.RawMessage(line))
-			m = nil
-			if e != nil || decode(b, &m) != nil {
-				return "", "", stamp, refused
-			}
-			stamp = l.timestamp(getField(m, l.TimestampField, "@timestamp", "timestamp", "time", "ts"))
-			lev := level(text(getField(m, l.LevelField, "level", "severity", "log.level")))
-			return sanitized(string(b)), lev, stamp, nil
+// object reports whether a line is to be read as a JSON object. Any other line
+// is text, one that holds too many values to decode included.
+func (l logSettings) object(line []byte) bool {
+	line = bytes.TrimLeft(line, " \t\r\n")
+	return l.Format != "text" && len(line) > 0 && line[0] == '{' && json.Valid(line) && jsonbudget.Check(line) == nil
+}
+
+// read fills in what the lines of a batch say. It masks every line, in one call
+// to the daemon, before anything looks at it: only masked values take part in
+// filtering. A match, a count, or the time a search takes must not disclose a
+// secret, so no line is left out of the masking because its raw text does not
+// match either.
+func (l logSettings) read(ctx context.Context, s worker.Session, q *logQuery, batch []record) error {
+	var lines []*record
+	var trees [][]byte
+	for i := range batch {
+		r := &batch[i]
+		if !r.wanted {
+			continue
+		}
+		line := bytes.TrimSuffix(r.data, []byte{'\r'})
+		r.object = l.object(line)
+		if !r.object {
+			line = raw(string(line))
+		}
+		lines, trees = append(lines, r), append(trees, line)
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+	data, e := s.Mask(ctx, slices.Concat([]byte{'['}, bytes.Join(trees, []byte{','}), []byte{']'}))
+	if e != nil {
+		return refused
+	}
+	var masked []json.RawMessage
+	if json.Unmarshal(data, &masked) != nil || len(masked) != len(lines) {
+		return refused
+	}
+	for i, r := range lines {
+		if e := l.judge(q, r, masked[i]); e != nil {
+			return e
 		}
 	}
-	masked, e := maskText(ctx, s, line)
-	if e != nil {
-		return "", "", stamp, e
+	return nil
+}
+
+// readSafely is read for a goroutine of its own. The protocol keeps a panic in a
+// call from ending the worker and the calls beside it, but only on the
+// goroutine of the call, and it is a server that chooses what a log holds.
+func (l logSettings) readSafely(ctx context.Context, s worker.Session, q *logQuery, batch []record) (e error) {
+	defer func() {
+		if v := recover(); v != nil {
+			log.Printf("ssh-logs: reading a batch panicked (%T)\n%s", v, debug.Stack())
+			e = refused
+		}
+	}()
+	return l.read(ctx, s, q, batch)
+}
+
+// judge reads a masked line and applies the filters to it.
+func (l logSettings) judge(q *logQuery, r *record, masked json.RawMessage) error {
+	if r.object {
+		r.text = string(masked)
+	} else if json.Unmarshal(masked, &r.text) != nil {
+		return refused
 	}
-	if l.Format == "jsonl" {
-		return masked, "", stamp, nil
+	r.text = sanitized(r.text)
+	matches, timed := q.filter == nil || q.filter.MatchString(r.text), !q.to.IsZero()
+	if !matches && !timed {
+		return nil
 	}
-	return masked, level(severityPattern.FindString(masked)), l.timestamp(masked), nil
+	var fields obj
+	if r.object {
+		if decode(masked, &fields) != nil {
+			return refused
+		}
+		r.stamp = l.timestamp(getField(fields, l.TimestampField, "@timestamp", "timestamp", "time", "ts"))
+	} else if l.Format != "jsonl" {
+		r.stamp = l.timestamp(r.text)
+	}
+	if r.undated = timed && r.stamp.IsZero(); r.undated || timed && (r.stamp.Before(q.from) || !r.stamp.Before(q.to)) || !matches {
+		return nil
+	}
+	if r.object {
+		r.level = level(text(getField(fields, l.LevelField, "level", "severity", "log.level")))
+	} else if l.Format != "jsonl" {
+		r.level = level(severityPattern.FindString(r.text))
+	}
+	r.found = len(q.Levels) == 0 || slices.Contains(q.Levels, r.level)
+	return nil
 }

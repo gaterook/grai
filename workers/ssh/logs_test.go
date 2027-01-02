@@ -44,7 +44,7 @@ type fixture struct {
 	delay    time.Duration
 }
 
-func server(t *testing.T, command func(string, crypto.Channel) uint32, options ...func(*fixture)) *fixture {
+func server(t testing.TB, command func(string, crypto.Channel) uint32, options ...func(*fixture)) *fixture {
 	t.Helper()
 	dir := t.TempDir()
 	root, e := filepath.EvalSymlinks(dir)
