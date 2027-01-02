@@ -1,7 +1,8 @@
 // Package clients implements GRAI's cross-platform MCP client connectors for
 // Claude Desktop (.mcpb + claude_desktop_config.json), Codex (local plugin
-// marketplace + config.toml), Claude Code (local plugin marketplace), and Cursor
-// (~/.cursor/mcp.json) across macOS, Linux, and Windows.
+// marketplace + config.toml), Claude Code (local plugin marketplace), Cursor
+// (~/.cursor/mcp.json), and Antigravity (~/.gemini/config/mcp_config.json) across
+// macOS, Linux, and Windows.
 package clients
 
 import (
@@ -398,20 +399,41 @@ func ConnectClaudeCode(opts Options) (Result, error) {
 
 // ConnectCursor previews or safely merges mcpServers.grai into ~/.cursor/mcp.json with atomic 0600 write.
 func ConnectCursor(opts Options) (Result, error) {
+	return connectJSON(opts, "cursor", platform.ClientPaths().CursorConfig, "Reload the MCP servers in Grok Build (formerly Cursor) to activate GRAI.")
+}
+
+// ── Antigravity (~/.gemini/config/mcp_config.json) ──────────────────────────────────────────────
+
+// ConnectAntigravity previews or safely merges mcpServers.grai into Antigravity's mcp_config.json.
+func ConnectAntigravity(opts Options) (Result, error) {
+	return connectJSON(opts, "antigravity", antigravityConfig(platform.ClientPaths()), "Restart Antigravity to activate GRAI.")
+}
+
+// antigravityConfig is the file that Antigravity reads: the older one only when
+// it is there and the newer one is not.
+func antigravityConfig(paths platform.ClientConfigPaths) string {
+	if _, err := os.Lstat(paths.AntigravityConfig); errors.Is(err, os.ErrNotExist) && exists(paths.AntigravityOldConfig) {
+		return paths.AntigravityOldConfig
+	}
+	return paths.AntigravityConfig
+}
+
+// connectJSON merges mcpServers.grai into a client's JSON configuration, at
+// opts.ConfigPath when the person names a file. next tells how the client loads it.
+func connectJSON(opts Options, client, cfgPath, next string) (Result, error) {
 	opts, err := resolveOpts(opts)
 	if err != nil {
 		return Result{}, err
 	}
-	cfgPath := strings.TrimSpace(opts.ConfigPath)
-	if cfgPath == "" {
-		cfgPath = platform.ClientPaths().CursorConfig
+	if custom := strings.TrimSpace(opts.ConfigPath); custom != "" {
+		cfgPath = custom
 	}
-	preview, err := mergeMCPServersJSON(cfgPath, opts, "cursor")
+	preview, err := mergeMCPServersJSON(cfgPath, opts, client)
 	if err != nil {
-		return Result{Client: "cursor", Mode: "mcp-json", DryRun: opts.DryRun, ConfigPath: cfgPath}, err
+		return Result{Client: client, Mode: "mcp-json", DryRun: opts.DryRun, ConfigPath: cfgPath}, err
 	}
 	res := Result{
-		Client:     "cursor",
+		Client:     client,
 		Mode:       "mcp-json",
 		DryRun:     opts.DryRun,
 		ConfigPath: cfgPath,
@@ -422,7 +444,7 @@ func ConnectCursor(opts Options) (Result, error) {
 			return res, err
 		}
 	}
-	res.Notes = append(res.Notes, "Reload the MCP servers in Grok Build (formerly Cursor) to activate GRAI.")
+	res.Notes = append(res.Notes, next)
 	return res, nil
 }
 

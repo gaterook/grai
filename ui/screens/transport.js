@@ -1023,6 +1023,7 @@ const CLIENT_APPS = {
   codex: ['Codex', 'codex.png'],
   'claude-desktop': ['Claude Desktop', 'claude-desktop.png'],
   'claude-code': ['Claude Code', 'claude-desktop.png'],
+  antigravity: ['Antigravity', 'antigravity.png'],
   // Cursor calls itself Grok Build now. Its command, its files and its icon are the same.
   cursor: ['Grok Build', 'cursor.png'],
   'grok-build': ['Grok Build', 'cursor.png'],

@@ -34,12 +34,15 @@ func TestDisconnectDefaults(t *testing.T) {
 	if _, err := ConnectCursor(opts); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := ConnectAntigravity(opts); err != nil {
+		t.Fatal(err)
+	}
 	opts.ConfigJSON = true
 	if _, err := ConnectClaudeDesktop(opts); err != nil {
 		t.Fatal(err)
 	}
 	const other = `{"command":"keep","id":9876543210987654321}`
-	for _, path := range []string{paths.CursorConfig, paths.ClaudeDesktopConfig} {
+	for _, path := range []string{paths.CursorConfig, paths.AntigravityConfig, paths.ClaudeDesktopConfig} {
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
@@ -61,16 +64,16 @@ func TestDisconnectDefaults(t *testing.T) {
 
 	otherInstall := opts
 	otherInstall.BinaryPath += ".elsewhere"
-	if notes, err := Disconnect(t.Context(), otherInstall); err != nil || len(notes) != 3 {
+	if notes, err := Disconnect(t.Context(), otherInstall); err != nil || len(notes) != 4 {
 		t.Fatalf("foreign install: %v %v", notes, err)
 	}
-	if notes, err := Disconnect(t.Context(), opts); err != nil || len(notes) != 3 {
+	if notes, err := Disconnect(t.Context(), opts); err != nil || len(notes) != 4 {
 		t.Fatalf("disconnect: %v %v", notes, err)
 	}
 	if got, err := os.ReadFile(paths.CodexConfig); err != nil || string(got) != prefix+suffix {
 		t.Fatalf("Codex config: %q %v", got, err)
 	}
-	for _, path := range []string{paths.CursorConfig, paths.ClaudeDesktopConfig} {
+	for _, path := range []string{paths.CursorConfig, paths.AntigravityConfig, paths.ClaudeDesktopConfig} {
 		got, err := os.ReadFile(path)
 		if err != nil || strings.Contains(string(got), `"grai"`) || !strings.Contains(string(got), "9876543210987654321") {
 			t.Fatalf("unexpected JSON config: %q %v", got, err)
@@ -88,6 +91,7 @@ func TestDisconnectProtectsCustomEntries(t *testing.T) {
 	for path, body := range map[string]string{
 		paths.CodexConfig:         codexTOMLBlock(opts.BinaryPath) + "\n# custom\nenabled = false\n",
 		paths.CursorConfig:        `{"mcpServers":{"grai":{"command":` + string(bin) + `,"args":["mcp","--client","cursor"],"env":{}}}}`,
+		paths.AntigravityConfig:   `{"mcpServers":{"grai":{"command":` + string(bin) + `,"args":["mcp","--client","antigravity"],"disabled":true}}}`,
 		paths.ClaudeDesktopConfig: `{"mcpServers":{"grai":`,
 	} {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {

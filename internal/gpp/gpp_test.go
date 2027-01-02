@@ -446,6 +446,11 @@ func TestMacSandboxProfileAlwaysDeniesVault(t *testing.T) {
 		if allowIdx > vaultDenyIdx {
 			t.Fatalf("mode %s: vault allow appeared after vault deny!", mode)
 		}
+		for _, settings := range []string{"/Users/test/.codex", "/Users/test/.gemini", "/Users/test/Library/Application Support/Antigravity"} {
+			if !strings.Contains(profile, "  (subpath \""+settings+"\")\n") {
+				t.Errorf("mode %s: connectors can read the settings of an AI app in %s", mode, settings)
+			}
+		}
 		if !strings.Contains(profile, `(remote ip "*:7465")`) || !strings.Contains(profile, `(local ip "*:7466")`) {
 			t.Fatalf("mode %s: missing core port denials", mode)
 		}

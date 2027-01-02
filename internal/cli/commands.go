@@ -50,7 +50,7 @@ func (a *App) cmdVersion(args []string) error {
 
 func (a *App) cmdMCP(ctx context.Context, args []string) error {
 	fs := a.newFlagSet("mcp")
-	client := fs.String("client", "mcp-client", "MCP client name (e.g. codex, claude-desktop, claude-code, cursor)")
+	client := fs.String("client", "mcp-client", "MCP client name (e.g. codex, claude-desktop, claude-code, antigravity, cursor)")
 	endpoint := fs.String("endpoint", "default", "Target endpoint slug")
 	if err := parseFlags(fs, args); err != nil {
 		return err
@@ -1002,7 +1002,7 @@ func (a *App) reportForgetGateRook(out daemon.ForgetGateRookResult) error {
 
 func (a *App) cmdClients(ctx context.Context, args []string) error {
 	if len(args) == 0 || isHelpArg(args[0]) {
-		fmt.Fprintln(a.Stdout, "Usage: grai clients <list|refresh|connect <codex|claude-desktop|claude-code|cursor>|revoke <id>|forget-gaterook> [flags]")
+		fmt.Fprintln(a.Stdout, "Usage: grai clients <list|refresh|connect <codex|claude-desktop|claude-code|antigravity|cursor>|revoke <id>|forget-gaterook> [flags]")
 		return nil
 	}
 	sub := strings.ToLower(args[0])
@@ -1066,7 +1066,7 @@ func (a *App) cmdClients(ctx context.Context, args []string) error {
 
 	case "connect":
 		if len(rest) == 0 || isHelpArg(rest[0]) {
-			fmt.Fprintln(a.Stdout, "Usage: grai clients connect <codex|claude-desktop|claude-code|cursor> [--output ...] [--no-open] [--dry-run] [--mode plugin|toml] [--replace] [--config-json]")
+			fmt.Fprintln(a.Stdout, "Usage: grai clients connect <codex|claude-desktop|claude-code|antigravity|cursor> [--output ...] [--no-open] [--dry-run] [--mode plugin|toml] [--replace] [--config-json]")
 			return nil
 		}
 		target := strings.ToLower(strings.TrimSpace(rest[0]))
@@ -1106,10 +1106,12 @@ func (a *App) cmdClients(ctx context.Context, args []string) error {
 			res, err = clients.ConnectCodex(opts)
 		case "claude-code":
 			res, err = clients.ConnectClaudeCode(opts)
+		case "antigravity":
+			res, err = clients.ConnectAntigravity(opts)
 		case "cursor", "grok-build": // Cursor calls itself Grok Build now.
 			res, err = clients.ConnectCursor(opts)
 		default:
-			return fmt.Errorf("unsupported client %q (supported: codex, claude-desktop, claude-code, cursor)", target)
+			return fmt.Errorf("unsupported client %q (supported: codex, claude-desktop, claude-code, antigravity, cursor)", target)
 		}
 		if err != nil {
 			return err

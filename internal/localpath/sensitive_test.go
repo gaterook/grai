@@ -76,6 +76,7 @@ func TestCheckFileRefusesCredentialFolders(t *testing.T) {
 	wantSensitive(t, tr.roots.CheckFile(filepath.Join(tr.home, ".aws", "new.db")), homeDisplay(".aws"), false)
 	wantSensitive(t, tr.roots.CheckFile(filepath.Join(tr.home, ".config", "gcloud", "x.db")), homeDisplay(".config", "gcloud"), false)
 	wantSensitive(t, tr.roots.CheckFile(filepath.Join(tr.home, "snap", "firefox", "common", ".mozilla", "p", "x.db")), homeDisplay("snap", "firefox", "common", ".mozilla"), false)
+	wantSensitive(t, tr.roots.CheckFile(filepath.Join(tr.home, ".gemini", "config", "mcp_config.json")), homeDisplay(".gemini"), false)
 	wantSensitive(t, tr.roots.CheckFile(filepath.Join(tr.grai, "store.db")), tr.grai, false)
 	for _, ok := range []string{
 		filepath.Join(tr.home, "projects", "app.db"),
@@ -262,7 +263,7 @@ func TestSensitiveRootsList(t *testing.T) {
 		"/home/me/.config/google-chrome-beta", "/home/me/.config/microsoft-edge-dev", "/home/me/.config/environment.d",
 		"/home/me/.config/autostart-scripts", "/home/me/.config/plasma-workspace/env", "/home/me/.local/share/systemd/user",
 		"/cfg/gcloud", "/cfg/google-chrome-unstable", "/cfg/plasma-workspace/env", "/data/keyrings", "/data/kwalletd",
-		"/home/me/.grai", "/home/me/.claude.json", "/home/me/.vault-token",
+		"/home/me/.grai", "/home/me/.gemini", "/home/me/.claude.json", "/home/me/.vault-token",
 	} {
 		if !slices.Contains(linux, want) {
 			t.Errorf("linux roots lack %q", want)
@@ -273,7 +274,7 @@ func TestSensitiveRootsList(t *testing.T) {
 		"/Users/me/Library/Application Support/Google", "/Users/me/Library/Application Support/Microsoft Edge Canary",
 		"/Users/me/Library/Application Support/Arc/User Data", "/Users/me/Library/Application Support/com.operasoftware.OperaGX",
 		"/Users/me/Library/Keychains", "/Users/me/Library/Group Containers/2BUA8C4S2C.com.1password",
-		"/Library/LaunchAgents", "/Library/LaunchDaemons",
+		"/Users/me/Library/Application Support/Antigravity", "/Library/LaunchAgents", "/Library/LaunchDaemons",
 	} {
 		if !slices.Contains(darwin, want) {
 			t.Errorf("darwin roots lack %q", want)
@@ -285,6 +286,7 @@ func TestSensitiveRootsList(t *testing.T) {
 		`C:\Users\me\.ssh`, `C:\Users\me\AppData\Roaming\Microsoft\Credentials`, `D:\Profiles\me\Roaming\Microsoft\Credentials`,
 		`C:\Users\me\AppData\Local\Google`, `C:\Users\me\AppData\Local\Microsoft\Edge SxS`,
 		`C:\Users\me\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup`,
+		`C:\Users\me\.gemini`, `D:\Profiles\me\Roaming\Antigravity`,
 	} {
 		if !slices.Contains(windows, want) {
 			t.Errorf("windows roots lack %q", want)

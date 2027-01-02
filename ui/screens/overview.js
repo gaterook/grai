@@ -5,6 +5,7 @@ const GRAI_APPS = [
   { id: 'claude-desktop', name: 'Claude Desktop', review: 'Build the GRAI extension on this computer. Open the bundle in Claude Desktop to finish installing it.' },
   { id: 'cursor', name: 'Grok Build', review: 'Add the GRAI MCP server to the configuration of Grok Build, formerly Cursor.' },
   { id: 'claude-code', name: 'Claude Code', review: 'Stage the local GRAI plugin and register it using the Claude CLI.' },
+  { id: 'antigravity', name: 'Antigravity', review: 'Add the GRAI MCP server to the configuration of Antigravity.' },
 ];
 function mapElement(doc, tag, className, text) {
   const el = doc.createElement(tag);

@@ -113,8 +113,9 @@ var pluginTargets = []pluginTarget{
 //     returned for the person;
 //   - a GRAI .mcpb is rebuilt with the installed CLI, and the person is told
 //     how to update Claude Desktop's own copy;
-//   - GRAI's entries in Codex's config.toml, Cursor's mcp.json and
-//     claude_desktop_config.json that run another binary are rewritten.
+//   - GRAI's entries in Codex's config.toml, Cursor's mcp.json, Antigravity's
+//     mcp_config.json and claude_desktop_config.json that run another binary
+//     are rewritten.
 //
 // Last, it lists the copies of GRAI that the clients still keep. It never
 // writes into a client's own folders.
@@ -212,6 +213,8 @@ func Refresh(ctx context.Context, opts Options) (RefreshResult, error) {
 	}
 	for _, c := range []struct{ client, path string }{
 		{"cursor", paths.CursorConfig},
+		{"antigravity", paths.AntigravityConfig},
+		{"antigravity", paths.AntigravityOldConfig},
 		{"claude-desktop", paths.ClaudeDesktopConfig},
 	} {
 		line, note := refreshJSONEntry(c.path, c.client, opts.BinaryPath)

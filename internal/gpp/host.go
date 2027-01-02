@@ -725,8 +725,9 @@ func BuildMacSandboxProfile(graiHome, userHome, dataDir string, spec HostSpec, c
 		if userHome != "" {
 			for _, rel := range []string{
 				"Library/Keychains", ".gnupg", ".password-store",
-				".codex", ".cursor", ".claude", ".claude.json",
+				".codex", ".cursor", ".gemini", ".claude", ".claude.json",
 				"Library/Application Support/Claude", "Library/Application Support/Cursor",
+				"Library/Application Support/Antigravity",
 			} {
 				denied = append(denied, filepath.Join(userHome, rel))
 			}
