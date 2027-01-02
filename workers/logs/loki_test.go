@@ -207,12 +207,7 @@ func TestLokiCursorRangeAndMask(t *testing.T) {
 		}
 	}
 	x = fixture("loki", srv.URL, "label_values", `{"field":"token"}`)
-	s.Mask = func(_ context.Context, b json.RawMessage) (json.RawMessage, error) {
-		if object(decode(b))["token"] != "never-show" {
-			t.Fatal(string(b))
-		}
-		return raw(obj{"token": "‹masked›"}), nil
-	}
+	s.Mask = workertest.Mask(gpp.EnvDev)
 	r, e := d.Execute(t.Context(), s, x)
 	if e != nil || strings.Contains(string(raw(r)), "never-show") {
 		t.Fatal(e, string(raw(r)))

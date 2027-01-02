@@ -340,7 +340,7 @@ func (e *Engine) SuggestConnection(ctx context.Context, req HelperRequest) (*Sug
 			allowedFields := mergeFieldLists(prep.allSecretFields, mod.SecretPointers)
 			permit, perr := e.hosts.Registry().Open(
 				hp.Instance, mod.Generation, connCfg.ID, callID, allowedFields,
-				provider, e.vault, callTaint, e.callServices(callTaint, "suggest", connCfg.Config), true,
+				provider, e.vault, callTaint, e.callServices(callTaint, "suggest", connCfg.Config, mask.DefaultPolicy(connCfg.Env)), true,
 			)
 			if perr == nil {
 				callCtx, cancel := context.WithTimeout(ctx, timeout+draftCallGrace)
@@ -915,7 +915,7 @@ func (e *Engine) DiscoverDatabases(ctx context.Context, req HelperRequest) (*Dis
 		}
 		permit, perr := e.hosts.Registry().Open(
 			hp.Instance, mod.Generation, connCfg.ID, callID, mergeFieldLists(prep.allSecretFields, mod.SecretPointers),
-			provider, e.vault, callTaint, e.callServices(callTaint, "discover", connCfg.Config), true,
+			provider, e.vault, callTaint, e.callServices(callTaint, "discover", connCfg.Config, mask.DefaultPolicy(connCfg.Env)), true,
 		)
 		if perr != nil {
 			release()
@@ -1079,7 +1079,7 @@ func (e *Engine) DiscoverProjects(ctx context.Context, req HelperRequest) (*Disc
 	}
 	permit, perr := e.hosts.Registry().Open(
 		hp.Instance, mod.Generation, connCfg.ID, callID, mergeFieldLists(prep.allSecretFields, mod.SecretPointers),
-		provider, e.vault, callTaint, e.callServices(callTaint, "discover", connCfg.Config), true,
+		provider, e.vault, callTaint, e.callServices(callTaint, "discover", connCfg.Config, mask.DefaultPolicy(connCfg.Env)), true,
 	)
 	if perr != nil {
 		return nil, perr
@@ -1247,7 +1247,7 @@ func (e *Engine) BrowseRemoteFiles(ctx context.Context, req HelperRequest) (*Bro
 		}
 		permit, perr := e.hosts.Registry().Open(
 			hp.Instance, mod.Generation, connCfg.ID, callID, mergeFieldLists(prep.allSecretFields, mod.SecretPointers),
-			provider, e.vault, callTaint, e.callServices(callTaint, "browse", connCfg.Config), true,
+			provider, e.vault, callTaint, e.callServices(callTaint, "browse", connCfg.Config, mask.DefaultPolicy(connCfg.Env)), true,
 		)
 		if perr != nil {
 			release()

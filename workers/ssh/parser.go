@@ -1,6 +1,7 @@
 package ssh
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"github.com/gaterook/grai/internal/worker"
@@ -11,6 +12,9 @@ import (
 
 var severityPattern = regexp.MustCompile("(?i)\\b(TRACE|DEBUG|INFO|NOTICE|WARN(?:ING)?|ERROR|ERR|SEVERE|FATAL|CRITICAL|CRIT|ALERT|EMERGENCY|EMERG)\\b")
 var datePrefix = regexp.MustCompile("^[\\[ ]*([0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.,][0-9]{1,9})?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)")
+
+// timeFields are the fields of a JSON record that may hold its time.
+var timeFields = []string{"@timestamp", "timestamp", "time", "ts"}
 
 func level(v string) string {
 	v = strings.ToUpper(strings.TrimSpace(v))
@@ -27,12 +31,18 @@ func level(v string) string {
 	return ""
 }
 func getField(m obj, override string, names ...string) any {
+	_, v := findField(m, override, names...)
+	return v
+}
+
+// findField returns the first field that m has, and its name.
+func findField(m obj, override string, names ...string) (string, any) {
 	if override != "" {
 		names = []string{override}
 	}
 	for _, k := range names {
 		if v, ok := m[k]; ok {
-			return v
+			return k, v
 		}
 		var at any = m
 		for _, part := range strings.Split(k, ".") {
@@ -40,10 +50,10 @@ func getField(m obj, override string, names ...string) any {
 			at = o[part]
 		}
 		if at != nil {
-			return at
+			return k, at
 		}
 	}
-	return nil
+	return "", nil
 }
 func (l logSettings) timestamp(v any) time.Time {
 	if n, ok := v.(json.Number); ok {
@@ -76,6 +86,36 @@ func (l logSettings) timestamp(v any) time.Time {
 	}
 	return time.Time{}
 }
+
+// hiddenTime returns the time of a record whose masked form has none. value is
+// what the record says, in the field of that name or, without a name, in a line
+// of text. A time written without separators can pass for a card number, and a
+// zone with the digits after it for a phone number: a search by time on a PROD
+// connection would miss such records. A time is no personal data, but the policy
+// can name its field, so the daemon says whether that field may be shown. Digits
+// that give a time in the future may be a real card number and stay hidden.
+func (l logSettings) hiddenTime(ctx context.Context, s worker.Session, name string, value any) (time.Time, error) {
+	stamp := l.timestamp(value)
+	if stamp.IsZero() || stamp.After(time.Now().AddDate(0, 0, 2)) {
+		return time.Time{}, nil
+	}
+	if name == "" {
+		return stamp, nil
+	}
+	var probe any = stamp.UTC().Format(time.RFC3339Nano)
+	names := strings.Split(name, ".")
+	for i := len(names) - 1; i >= 0; i-- {
+		probe = obj{names[i]: probe}
+	}
+	shown, e := s.Mask(ctx, raw(probe))
+	if e != nil {
+		return time.Time{}, refused
+	}
+	if !bytes.Equal(shown, raw(probe)) {
+		return time.Time{}, nil
+	}
+	return stamp, nil
+}
 func sanitized(s string) string {
 	return strings.Map(func(r rune) rune {
 		if control(r) && r != '\t' && r != '\n' && r != '\r' {
@@ -103,12 +143,17 @@ func (l logSettings) parse(ctx context.Context, s worker.Session, line string) (
 	if l.Format == "jsonl" || l.Format == "auto" && strings.HasPrefix(strings.TrimSpace(line), "{") {
 		var m obj
 		if decode([]byte(line), &m) == nil && m != nil {
+			name, given := findField(m, l.TimestampField, timeFields...)
 			b, e := s.Mask(ctx, json.RawMessage(line))
 			m = nil
 			if e != nil || decode(b, &m) != nil {
 				return "", "", stamp, refused
 			}
-			stamp = l.timestamp(getField(m, l.TimestampField, "@timestamp", "timestamp", "time", "ts"))
+			if stamp = l.timestamp(getField(m, l.TimestampField, timeFields...)); stamp.IsZero() && name != "" {
+				if stamp, e = l.hiddenTime(ctx, s, name, given); e != nil {
+					return "", "", stamp, e
+				}
+			}
 			lev := level(text(getField(m, l.LevelField, "level", "severity", "log.level")))
 			return sanitized(string(b)), lev, stamp, nil
 		}
@@ -120,5 +165,8 @@ func (l logSettings) parse(ctx context.Context, s worker.Session, line string) (
 	if l.Format == "jsonl" {
 		return masked, "", stamp, nil
 	}
-	return masked, level(severityPattern.FindString(masked)), l.timestamp(masked), nil
+	if stamp = l.timestamp(masked); stamp.IsZero() && masked != line {
+		stamp, e = l.hiddenTime(ctx, s, "", line)
+	}
+	return masked, level(severityPattern.FindString(masked)), stamp, e
 }

@@ -565,13 +565,37 @@ bound:
 	}
 	return out
 }
-func (r request) dockerPS(ctx context.Context, x *session) (obj, error) {
+
+// labelled keeps the containers whose label has the value as ssh_docker_inspect
+// would show it, so that a guess cannot find a value that the masking hides.
+func labelled(ctx context.Context, s worker.Session, items []obj, key, value string) ([]obj, error) {
+	labels := make([]obj, len(items))
+	for i, c := range items {
+		labels[i] = obj{key: object(c["Labels"])[key]}
+	}
+	b, e := s.Mask(ctx, raw(obj{"labels": labels}))
+	var shown struct{ Labels []obj }
+	if e != nil || decode(b, &shown) != nil || len(shown.Labels) != len(items) {
+		return nil, refused
+	}
+	kept := []obj{}
+	for i, c := range items {
+		if v, ok := shown.Labels[i][key].(string); ok && v == value {
+			kept = append(kept, c)
+		}
+	}
+	return kept, nil
+}
+func (r request) dockerPS(ctx context.Context, s worker.Session, x *session) (obj, error) {
 	q := url.Values{}
 	if r.All {
 		q.Set("all", "1")
 	}
+	// Docker gets only the label's key: neither its answer nor the time that it
+	// takes then depends on a value that the masking may hide.
+	key, value, valued := strings.Cut(r.Label, "=")
 	if r.Label != "" {
-		q.Set("filters", string(raw(obj{"label": []string{r.Label}})))
+		q.Set("filters", string(raw(obj{"label": []string{key}})))
 	}
 	b, status, e := r.engine(ctx, x, "GET", "/containers/json?"+q.Encode())
 	if e == answerTooLarge && r.All {
@@ -589,6 +613,11 @@ func (r request) dockerPS(ctx context.Context, x *session) (obj, error) {
 	var items []obj
 	if e := decodeAnswer(b, &items); e != nil {
 		return nil, e
+	}
+	if valued {
+		if items, e = labelled(ctx, s, items, key, value); e != nil {
+			return nil, e
+		}
 	}
 	return r.psListing(items), nil
 }
@@ -966,7 +995,7 @@ func (r request) docker(ctx context.Context, s worker.Session, x *session, appro
 	var out obj
 	var e error
 	if r.tool == psTool {
-		out, e = r.dockerPS(ctx, x)
+		out, e = r.dockerPS(ctx, s, x)
 	} else {
 		c, err := r.container(ctx, x)
 		if err != nil {

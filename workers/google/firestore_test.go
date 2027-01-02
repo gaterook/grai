@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gaterook/grai/internal/gpp"
+	"github.com/gaterook/grai/internal/workertest"
 )
 
 func identityMask(_ context.Context, p json.RawMessage) (json.RawMessage, error) { return p, nil }
@@ -132,15 +133,13 @@ func TestFirestoreAdmin(t *testing.T) {
 	if v := f.json("check_rules", obj{"source": "invalid"}); v["valid"] != false {
 		t.Fatal(v)
 	}
-	f.s.Mask = func(_ context.Context, p json.RawMessage) (json.RawMessage, error) {
-		if string(p) != string(raw(obj{"salary": obj{"total": 123}})) {
-			t.Fatalf("unexpected mask input %s", p)
+	// The policy names the field as an answer with documents shows it, or alone.
+	for field, want := range map[string]any{"salary": "‹masked›", "salary.total": "‹masked›", "documents.fields.salary": "‹masked›", "total": "‹masked›", "gross": 123.0, "documents.total": 123.0} {
+		f.s.Mask = workertest.Mask(gpp.EnvDev, field)
+		v := f.json("count", obj{"collection": "orders", "aggregations": []obj{{"op": "sum", "field": "salary.total", "alias": "gross"}}})
+		if got := at(array(v["aggregations"])[0], "value"); got != want {
+			t.Errorf("a policy that names %s: %v, want %v", field, got, want)
 		}
-		return raw(obj{"salary": "‹masked›"}), nil
-	}
-	v := f.json("count", obj{"collection": "orders", "aggregations": []obj{{"op": "sum", "field": "salary.total", "alias": "gross"}}})
-	if at(array(v["aggregations"])[0], "value") != "‹masked›" {
-		t.Fatal(v)
 	}
 }
 

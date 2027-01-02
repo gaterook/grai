@@ -57,29 +57,52 @@ func (p plan) discoverLoki(ctx context.Context, c client, l gpp.Limits) (gpp.Too
 	return p.discoveryResult(ctx, c, l, items, true, false, 1)
 }
 
-// Mask values under their original field path before aggregating into a
-// generic "values" array and rendering text, where that context would be lost.
-func maskValue(ctx context.Context, s worker.Session, field, value string) (string, error) {
-	names := strings.Split(field, ".")
-	var v any = value
-	for i := len(names) - 1; i >= 0; i-- {
-		v = obj{names[i]: v}
-	}
+// shown returns a discovered name or value as the answer may show it. The answer
+// lists them under names of its own, where a field that the policy names would not
+// be recognized. So a value is masked where a search shows it: at the path of its
+// field, among the labels or the fields of an entry.
+func (p plan) shown(ctx context.Context, s worker.Session, found string) (string, error) {
 	if s.Mask == nil {
 		return "", worker.PublicError("Result masking is unavailable.")
 	}
-	b, e := s.Mask(ctx, raw(v))
-	if e != nil {
+	paths := [][]string{{"names", "name"}}
+	if p.values() {
+		// gcpPath takes the quotes off: labels."user" is the label user.
+		field, _ := gcpPath(p.field)
+		if field == nil {
+			field = strings.Split(p.field, ".")
+		}
+		paths = [][]string{
+			slices.Concat([]string{"values", "value", "labels"}, field),
+			slices.Concat([]string{"values", "value", "fields"}, field),
+		}
+	}
+	trees := make([]any, len(paths))
+	for i, path := range paths {
+		trees[i] = found
+		for _, k := range slices.Backward(path) {
+			trees[i] = obj{k: trees[i]}
+		}
+	}
+	b, e := s.Mask(ctx, raw(trees))
+	masked := array(decode(b))
+	if e != nil || len(masked) != len(paths) {
 		return "", worker.PublicError("Unable to mask the discovered value.")
 	}
-	v = decode(b)
-	for _, k := range names {
-		v = object(v)[k]
+	out := ""
+	for i, path := range paths {
+		v := masked[i]
+		for _, k := range path {
+			v = object(v)[k]
+		}
+		text, ok := v.(string)
+		if !ok || i > 0 && text != out {
+			// The policy hides the field in one of the two places.
+			return "‹masked›", nil
+		}
+		out = text
 	}
-	if text, ok := v.(string); ok {
-		return text, nil
-	}
-	return "‹masked›", nil
+	return out, nil
 }
 
 // matches reports whether a discovered name passes the match filter.
@@ -126,11 +149,14 @@ func (p plan) discoveryResult(ctx context.Context, c client, l gpp.Limits, items
 			reason = "limit"
 			break
 		}
-		if p.values() {
+		if p.values() || p.match != "" {
 			var err error
-			name, err = maskValue(ctx, c.s, p.field, name)
-			if err != nil {
+			if name, err = p.shown(ctx, c.s, name); err != nil {
 				return gpp.ToolResult{}, err
+			}
+			// match must not find what the masking hides.
+			if !p.matches(name) {
+				continue
 			}
 		}
 		line := cut(clean(name), n)

@@ -61,7 +61,7 @@ type TaintSink interface {
 // CallServices optionally provides module-only core callbacks (quota, mask preview, caller scope, ssh cert, progress, client logs).
 type CallServices struct {
 	AcquireQuota func(key string, permitsPerMinute int) bool
-	MaskPreview  func(tree json.RawMessage) (json.RawMessage, error)
+	MaskPreview  func(tree json.RawMessage) (json.RawMessage, error) // with the policy that masks the call's result
 	CallerScope  func() string
 	SignSSHCert  func(ctx context.Context, connID string, params SecretSSHCertParams) (SecretSSHCertResult, error)
 	OnProgress   func(progress float64, total *float64, message string)
