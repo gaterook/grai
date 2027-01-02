@@ -92,41 +92,52 @@ func (l logSettings) timestamp(v any) time.Time {
 	return time.Time{}
 }
 
+// probeTime stands for the time of a record in a timeProbe.
+const probeTime = "2000-01-01T00:00:00Z"
+
+// timeProbe holds a time in each field that may hold the time of a record. The
+// daemon masks it beside the lines of a batch, which takes no request of its own:
+// a field that comes back with another value is one that the policy hides.
+func (l logSettings) timeProbe() obj {
+	names := timeFields
+	if l.TimestampField != "" {
+		names = []string{l.TimestampField}
+	}
+	probe := obj{}
+	for _, name := range names {
+		parts := strings.Split(name, ".")
+		var v any = probeTime
+		for i := len(parts) - 1; i > 0; i-- {
+			v = obj{parts[i]: v}
+		}
+		probe[parts[0]] = v
+	}
+	return probe
+}
+
 // hiddenTime returns the time of a record whose masked form has none, given the
-// record itself. A time written without separators can pass for a card number, and
-// a zone with the digits after it for a phone number: a search by time on a PROD
-// connection would miss such records. A time is no personal data, but the policy
-// can name its field, so the daemon says whether that field may be shown. Digits
-// that give a time in the future may be a real card number and stay hidden.
-func (l logSettings) hiddenTime(ctx context.Context, s worker.Session, line string, object bool) (time.Time, error) {
-	name, value := "", any(line)
+// record itself and the masked timeProbe. A time written without separators can
+// pass for a card number, and a zone with the digits after it for a phone number: a
+// search by time on a PROD connection would miss such records. A time is no
+// personal data, but one in a field that the policy names stays hidden. So do
+// digits that give a time in the future, which may be a real card number.
+func (l logSettings) hiddenTime(line []byte, object bool, shown obj) time.Time {
+	var value any = string(line)
 	if object {
 		var m obj
-		if decode([]byte(line), &m) != nil {
-			return time.Time{}, refused
+		if decode(line, &m) != nil {
+			return time.Time{}
 		}
-		name, value = findField(m, l.TimestampField, timeFields...)
+		var name string
+		if name, value = findField(m, l.TimestampField, timeFields...); getField(shown, name) != probeTime {
+			return time.Time{}
+		}
 	}
 	stamp := l.timestamp(value)
-	if stamp.IsZero() || stamp.After(time.Now().AddDate(0, 0, 2)) {
-		return time.Time{}, nil
+	if stamp.After(time.Now().AddDate(0, 0, 2)) {
+		return time.Time{}
 	}
-	if !object {
-		return stamp, nil
-	}
-	var probe any = stamp.UTC().Format(time.RFC3339Nano)
-	names := strings.Split(name, ".")
-	for i := len(names) - 1; i >= 0; i-- {
-		probe = obj{names[i]: probe}
-	}
-	shown, e := s.Mask(ctx, raw(probe))
-	if e != nil {
-		return time.Time{}, refused
-	}
-	if !bytes.Equal(shown, raw(probe)) {
-		return time.Time{}, nil
-	}
-	return stamp, nil
+	return stamp
 }
 func sanitized(s string) string {
 	plain := true
@@ -186,16 +197,18 @@ func (l logSettings) read(ctx context.Context, s worker.Session, q *logQuery, ba
 	if len(lines) == 0 {
 		return nil
 	}
+	trees = append(trees, raw(l.timeProbe()))
 	data, e := s.Mask(ctx, slices.Concat([]byte{'['}, bytes.Join(trees, []byte{','}), []byte{']'}))
 	if e != nil {
 		return refused
 	}
 	var masked []json.RawMessage
-	if json.Unmarshal(data, &masked) != nil || len(masked) != len(lines) {
+	var shown obj
+	if json.Unmarshal(data, &masked) != nil || len(masked) != len(trees) || decode(masked[len(lines)], &shown) != nil {
 		return refused
 	}
 	for i, r := range lines {
-		if e := l.judge(ctx, s, q, r, masked[i]); e != nil {
+		if e := l.judge(q, r, masked[i], shown); e != nil {
 			return e
 		}
 	}
@@ -216,7 +229,7 @@ func (l logSettings) readSafely(ctx context.Context, s worker.Session, q *logQue
 }
 
 // judge reads a masked line and applies the filters to it.
-func (l logSettings) judge(ctx context.Context, s worker.Session, q *logQuery, r *record, masked json.RawMessage) error {
+func (l logSettings) judge(q *logQuery, r *record, masked json.RawMessage, shown obj) error {
 	if r.object {
 		r.text = string(masked)
 	} else if json.Unmarshal(masked, &r.text) != nil {
@@ -237,10 +250,7 @@ func (l logSettings) judge(ctx context.Context, s worker.Session, q *logQuery, r
 		r.stamp = l.timestamp(r.text)
 	}
 	if r.stamp.IsZero() && (r.object || l.Format != "jsonl") {
-		var e error
-		if r.stamp, e = l.hiddenTime(ctx, s, string(r.data), r.object); e != nil {
-			return e
-		}
+		r.stamp = l.hiddenTime(r.data, r.object, shown)
 	}
 	if r.undated = timed && r.stamp.IsZero(); r.undated || timed && (r.stamp.Before(q.from) || !r.stamp.Before(q.to)) || !matches {
 		return nil

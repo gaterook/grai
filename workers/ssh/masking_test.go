@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gaterook/grai/internal/gpp"
@@ -65,7 +66,8 @@ func TestLogSearchFindsOnlyWhatItShows(t *testing.T) {
 					}
 				}
 			}
-			// Levels and times are read as before.
+			// Levels and times are read as before, and a line is masked among others, in
+			// one request to the daemon, as it is alone.
 			if got := search(obj{"levels": []string{"ERROR", "WARN"}, "from": "2026-11-12T10:00:00Z", "to": "2026-11-12T10:00:02Z"}); len(got) != 1 || got[0].(obj)["level"] != "ERROR" || got[0].(obj)["timestamp"] != "2026-11-12T10:00:01Z" {
 				t.Errorf("by level and time: %v", got)
 			}
@@ -132,6 +134,39 @@ func TestLogTimesSurviveTheMasking(t *testing.T) {
 					t.Errorf("a search by time found %v", got)
 				}
 			})
+		}
+	}
+}
+
+// Lines whose time the masking takes, or whose time field the policy names, cost no
+// requests of their own: a search would then be as slow as one request for each line.
+func TestHiddenTimesTakeNoRequestsOfTheirOwn(t *testing.T) {
+	for _, field := range []string{"none", "time"} {
+		f := server(t, nil)
+		f.cfg["logs"] = obj{"root": f.root, "allowedFiles": []string{"a.log"}, "timestampPattern": "yyyyMMddHHmmss"}
+		f.conn.Config = raw(f.cfg)
+		if e := os.WriteFile(filepath.Join(f.root, "a.log"), []byte(strings.Repeat(`{"time":"20261112101500","msg":"failed"}`+"\n", 2*batchLines)), 0600); e != nil {
+			t.Fatal(e)
+		}
+		var requests atomic.Int32
+		mask := workertest.Mask(gpp.EnvProd, field)
+		f.session.Mask = func(ctx context.Context, tree json.RawMessage) (json.RawMessage, error) {
+			requests.Add(1)
+			return mask(ctx, tree)
+		}
+		v, e := Drivers()["ssh-logs"].Execute(t.Context(), f.session, gpp.ExecuteParams{Connection: f.conn, Tool: logSearch, Arguments: raw(obj{"from": "2026-11-12T00:00:00Z", "to": "2026-11-13T00:00:00Z", "maxLines": 1000})})
+		var out struct {
+			Entries       []obj
+			UnparsedLines int
+		}
+		if e != nil || json.Unmarshal(v.StructuredContent, &out) != nil {
+			t.Fatal(e)
+		}
+		if field == "none" && len(out.Entries) != 1000 || field == "time" && (len(out.Entries) != 0 || out.UnparsedLines != 2*batchLines) {
+			t.Errorf("a policy that names %s: %d lines found, %d without a time", field, len(out.Entries), out.UnparsedLines)
+		}
+		if n := requests.Load(); n < 1 || n > 4 {
+			t.Errorf("a policy that names %s: %d requests for %d lines", field, n, 2*batchLines)
 		}
 	}
 }
