@@ -156,13 +156,13 @@ macOS normally counts a program as a part of the app that started it and gives i
 
 **A permission of `grai` covers everything that GRAI runs**, for every AI app that uses it. Allow only what all of your MCP servers may have.
 
-- Claude Desktop's extension has its own copy of GRAI. macOS can ask about that copy separately and list `grai` twice. From GRAI 0.7.7 on, the extension starts the installed GRAI instead, if that one is not older and has GateRook's signature.
+- Claude Desktop's extension has its own copy of GRAI. macOS can ask about that copy separately and list `grai` twice. From GRAI 0.7.7 on, the extension starts the installed GRAI instead, if that one has GateRook's signature.
 - MCP servers cannot use the camera or the microphone, and cannot read Calendar, Contacts, Reminders or Photos directly. macOS refuses that to the signed release without a question. A server can still control these apps if you allow it under **Automation**.
 - GRAI 0.7.3 and earlier have the permissions of the app that started them. After the update macOS can ask you about things that this app was allowed to do.
 
 ## Updates
 
-GRAI updates itself when it was installed from a signed release. It waits until it is idle: no call or shared call runs, no request waits for you, no connection is being prepared, and nobody used GRAI for 10 minutes or its page for 30. Your AI apps stay connected. What they ask during the restart, which takes a few seconds, waits or fails with a message that nothing ran.
+GRAI updates itself when it was installed from a signed release. It waits until it is idle: no call or shared call runs, no request waits for you, no connection is being prepared, and nobody used GRAI for 10 minutes or its page for 30. An app that only refreshes its list of connections and tools does not count. Your AI apps stay connected. What they ask during the restart, which takes a few seconds, waits or fails with a message that nothing ran.
 
 **Settings → Updates** and `grai status` show the version and what happened last. **Activity** has an entry for each automatic update. Turn it off in Settings or with `grai update --automatic off` in your terminal. AI apps cannot change this. `GRAI_NO_AUTO_UPDATE=1` in the environment of GRAI turns off automatic updates and the checks for them.
 
@@ -184,7 +184,7 @@ An automatic update does not run the programs of Codex and Claude Code. Their pl
 Run `grai update --check` to check for a newer release and `grai update --apply` to install it. Read any notices after installation. If refreshing a client or restarting the daemon fails, the new CLI is already installed. Check `grai status` and retry client setup with `grai clients refresh`.
 
 - **Codex and Claude Code** plugins use the installed CLI's absolute path. Restart the app after updating and follow any printed instructions if it still runs an older copy. To print client commands without running them, use `grai clients refresh --no-cli`. This still updates GRAI's plugin files and managed configuration entries.
-- **Claude Desktop's extension** on macOS starts the installed GRAI from version 0.7.7 on, unless that one is older or was not signed by GateRook. Update the extension to 0.7.7 once. After that it may stay behind. An older extension, and any extension on Windows, runs its own copy. To update the extension, open the rebuilt `$GRAI_HOME/clients/claude-desktop/grai.mcpb` and confirm the update in Claude Desktop. If the bundle is missing or you use a custom output path, rebuild it with `grai clients connect claude-desktop` and your original options.
+- **Claude Desktop's extension** on macOS starts the installed GRAI from version 0.7.7 on, unless that one was not signed by GateRook. After you updated the extension once, it may stay behind. From 0.7.8 on it may also be newer, and the installed GRAI, 0.7.6 or later, then catches up by itself. Update GRAI first if the extension would become 0.7.7. An older extension, and any extension on Windows, runs its own copy. To update the extension, open the rebuilt `$GRAI_HOME/clients/claude-desktop/grai.mcpb` and confirm the update in Claude Desktop. If the bundle is missing or you use a custom output path, rebuild it with `grai clients connect claude-desktop` and your original options.
 - **Custom setups** may still point to a different executable. Check custom configuration files and any hand-edited server entries separately.
 
 GRAI records the installed CLI in `$GRAI_HOME/run/installed.json`. A client with an older copy can still connect to a running newer daemon. Copies that support the record refuse to start an older daemon while the recorded installation can be verified. This guards against an accidental rollback. Any program that can write to GRAI's home can change the record. Claude Desktop's extension therefore starts the recorded CLI only if macOS confirms that GateRook signed it and it reports the recorded version. Otherwise it uses its own copy.

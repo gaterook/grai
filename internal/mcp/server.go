@@ -87,7 +87,7 @@ type SessionOptions struct {
 	OnActiveCallDec func()
 	// Gate, when set, admits each tools/call and is told when it ended. A call
 	// it refuses does not run, and its answer is the error Restarting.
-	Gate       func() (leave func(), ok bool)
+	Gate       func(use bool) (leave func(), ok bool)
 	Restarting string
 }
 
@@ -339,7 +339,8 @@ func ServeSession(ctx context.Context, engine *ops.Engine, webSrv *web.Server, r
 		}
 		leave := func() {}
 		if opts.Gate != nil && req.Method == "tools/call" {
-			if leave, run = opts.Gate(); !run {
+			name, _, err := parseToolCall(req.Params)
+			if leave, run = opts.Gate(err != nil || !lookingTools[name]); !run {
 				sess.cancels.finish(key, running)
 				if err := sess.send(rpcAnswer(req.ID, nil, &rpcError{Code: -32000, Message: opts.Restarting})); err != nil {
 					return err
@@ -379,6 +380,11 @@ func ServeSession(ctx context.Context, engine *ops.Engine, webSrv *web.Server, r
 		}
 	}
 }
+
+// lookingTools only say what GRAI has. Apps call them by themselves, over and over, to
+// keep a list up to date, so they are no sign that somebody uses GRAI. A bridge can send
+// them again after a restart.
+var lookingTools = map[string]bool{"grai_status": true, "list_connections": true, "find_tools": true}
 
 // maxWaitsBeside bounds the approval waits that run beside a session's request loop. One
 // more approval_status runs in the loop, where it gives the status at once.

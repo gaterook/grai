@@ -370,7 +370,7 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn) {
 		_ = mcp.ServeSession(ctx, d.engine, d.webSrv, br, conn, mcp.SessionOptions{
 			ClientName:   hs.Client,
 			EndpointSlug: hs.Endpoint,
-			Gate:         d.gate.enterCall,
+			Gate:         d.gate.enterTool,
 			Restarting:   restartingMessage,
 			OnSessionStart: func(s *mcp.Session) {
 				d.sessMu.Lock()

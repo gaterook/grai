@@ -325,11 +325,25 @@ func TestWhatCountsAsUse(t *testing.T) {
 	*clock = clock.Add(d.gate.timing.Quiet - time.Second)
 	busy("used GRAI a moment ago")
 	quiet("a command")
-	mcpCall(t, d, "grai_status", nil)
+	mcpCall(t, d, "list_connector_types", nil)
 	busy("used GRAI a moment ago")
 	quiet("a call")
+	// An app that keeps its list up to date asks these every minute.
+	for _, tool := range []string{"grai_status", "list_connections", "find_tools"} {
+		mcpCall(t, d, tool, nil)
+		if why := d.busy(ctx); why != "" {
+			t.Fatalf("after %s: %s", tool, why)
+		}
+	}
+	// A restart still waits for the answer.
+	leave, _ := d.gate.enterTool(false)
+	busy("a call runs")
+	leave()
+	if why := d.busy(ctx); why != "" {
+		t.Fatal(why)
+	}
 
-	leave, _ := d.gate.enterCall()
+	leave, _ = d.gate.enterCall()
 	*clock = clock.Add(time.Hour) // however long it takes
 	busy("a call runs")
 	leave()

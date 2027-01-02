@@ -54,12 +54,12 @@ Before it goes back, GRAI compares the layout of the database and the vault with
 
 The extension contains a whole GRAI that only the person can update. On macOS it starts the installed GRAI instead, so that this one can update itself, if all of this is true:
 
-- `$GRAI_HOME/run/installed.json` names a GRAI that is not older than the extension.
+- `$GRAI_HOME/run/installed.json` names GRAI 0.7.6 or later, which updates itself. It may be older than the extension. The extension of 0.7.7 still requires one that is not.
 - The file is in place with the recorded SHA-256.
 - `codesign` confirms GateRook's Developer ID Application certificate, the identifier `com.gaterook.grai` and that debuggers may not attach.
-- The program reports the recorded version. GRAI asks it only after the signature is confirmed.
+- The program reports the recorded version and understands the extension. GRAI asks it only after the signature is confirmed.
 
-Otherwise the extension starts its own copy, which refuses to run a daemon while a newer GRAI is installed. After GRAI tried to go back from an update, the extension checks the executable again before it starts it. Windows and Linux programs carry no signature of their own, so the extension always starts its own copy there.
+Otherwise, and if an older installed GRAI does not start, the extension starts its own copy, which refuses to run a daemon while a newer GRAI is installed. After GRAI tried to go back from an update, the extension checks the executable again before it starts it. Windows and Linux programs carry no signature of their own, so the extension always starts its own copy there.
 
 ## Choosing a source
 

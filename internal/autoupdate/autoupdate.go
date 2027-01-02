@@ -68,6 +68,9 @@ func Check(home string, self updater.Build, next string) error {
 		return off("GRAI was installed from another source.")
 	}
 	if InBundle(self.Path) {
+		if rec, err := updater.ReadInstallRecord(home); err == nil && updater.CompareSemver(rec.Version, self.Version) < 0 {
+			return off("GRAI runs from Claude Desktop's extension, which is newer than the installed GRAI " + rec.Version + ". Run grai update --apply.")
+		}
 		return off("This GRAI is a part of Claude Desktop's extension. Update it there.")
 	}
 	rec, err := updater.ReadInstallRecord(home)

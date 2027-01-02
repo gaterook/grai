@@ -95,7 +95,7 @@ func startLocked(ctx context.Context, homeDir, exePath, installed string, downgr
 			return Meta{}, err
 		}
 	}
-	return spawnOrUndo(ctx, homeDir, exePath, installed)
+	return spawnForCaller(ctx, homeDir, exePath, installed)
 }
 
 // lockOrFind takes the start lock, or returns the daemon that works meanwhile.
@@ -122,8 +122,11 @@ func lockOrFind(ctx context.Context, homeDir, exePath, installed string) (io.Clo
 // one of exe. That is never so after GRAI went back to an earlier release: a
 // bridge that started before still runs the newer code, but its executable is
 // the earlier release now. It would stop the good daemon again and again.
+//
+// It is not so either for Claude Desktop's extension while the daemon is one of
+// the installed GRAI, which the extension would start again (daemonExecutable).
 func outdated(home, exe string, meta Meta) bool {
-	return needsRestart(meta) && !wentBack(home, exe)
+	return needsRestart(meta) && !wentBack(home, exe) && !ofInstalled(home, exe, meta)
 }
 
 func wentBack(home, exe string) bool {

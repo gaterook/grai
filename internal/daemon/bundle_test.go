@@ -16,10 +16,10 @@ import (
 // returns the extension's executable, a stand-in that works.
 func asExtension(t *testing.T, check func(updater.InstallRecord) error) string {
 	t.Helper()
-	commit, real := version.Commit, checkInstalled
-	version.Commit = "release"
+	commit, real, can := version.Commit, checkInstalled, canCheckInstalled
+	version.Commit, canCheckInstalled = "release", true
 	checkInstalled = func(_ context.Context, rec updater.InstallRecord) error { return check(rec) }
-	t.Cleanup(func() { version.Commit, checkInstalled = commit, real })
+	t.Cleanup(func() { version.Commit, checkInstalled, canCheckInstalled = commit, real, can })
 	root := t.TempDir()
 	exe := filepath.Join(root, "server", "grai.exe")
 	if err := os.Mkdir(filepath.Dir(exe), 0o755); err != nil {
@@ -44,7 +44,8 @@ func TestExtensionStartsTheInstalledGRAI(t *testing.T) {
 	}{
 		{name: "the same release", installed: version.Version, check: signed},
 		{name: "a newer release", installed: nextVersion, check: signed},
-		{name: "an older release", installed: "0.0.1", check: signed, own: true},
+		{name: "an older release that updates itself", installed: olderVersion, check: signed},
+		{name: "a release that does not update itself", installed: "0.7.5", check: signed, own: true},
 		{name: "a program that GateRook did not sign", installed: nextVersion, check: refuse, own: true},
 		{name: "a system without signed programs", installed: nextVersion, own: true,
 			check: func(updater.InstallRecord) error { return errors.ErrUnsupported }},
@@ -89,6 +90,66 @@ func TestOldExtensionWorksAfterAnUpdate(t *testing.T) {
 	again, err := EnsureDaemon(t.Context(), in.Home, exe)
 	if err != nil || again.Instance != m.Instance {
 		t.Fatalf("%+v %v", again, err)
+	}
+}
+
+const olderVersion = "0.7.6"
+
+// installOlder puts a GRAI that is older than the extension in place.
+func installOlder(t *testing.T, home, mode string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "grai.exe")
+	writeRelease(t, path, olderVersion, mode)
+	if _, err := updater.RecordInstallation(home, updater.RecordRequest{Path: path, Version: olderVersion, Source: updater.SourceInstall}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := Stop(context.Background(), home, false); err != nil {
+			t.Error(err)
+		}
+	})
+	return path
+}
+
+// The installed GRAI updates itself only while its own daemon runs, so a newer
+// extension starts that one and leaves it alone.
+func TestNewerExtensionKeepsTheInstalledGRAI(t *testing.T) {
+	home := testHome(t)
+	installOlder(t, home, "ok")
+	exe := asExtension(t, signed)
+	first, err := EnsureDaemon(t.Context(), home, exe)
+	if err != nil || first.Version != olderVersion {
+		t.Fatalf("%+v %v", first, err)
+	}
+	if again, err := EnsureDaemon(t.Context(), home, exe); err != nil || again.Instance != first.Instance {
+		t.Fatalf("replaced it: %+v %v", again, err)
+	}
+	// A newer terminal or plugin still brings its own version.
+	if !outdated(home, filepath.Join(t.TempDir(), "grai"), first) {
+		t.Fatal("any program accepts the older daemon")
+	}
+	// So does the extension where the daemon is not the installed one.
+	other := first
+	other.Version = "0.7.5"
+	if !outdated(home, exe, other) {
+		t.Fatal("the extension accepts any older daemon")
+	}
+	canCheckInstalled = false
+	if !outdated(home, exe, first) {
+		t.Fatal("the extension leaves the work to a program that it cannot check")
+	}
+}
+
+func TestNewerExtensionHelpsItselfWhenTheInstalledGRAIDoesNotStart(t *testing.T) {
+	home := testHome(t)
+	installOlder(t, home, "exit")
+	exe := asExtension(t, signed)
+	m, err := EnsureDaemon(t.Context(), home, exe)
+	if err != nil || m.Version != version.Version {
+		t.Fatalf("%+v %v", m, err)
+	}
+	if again, err := EnsureDaemon(t.Context(), home, exe); err != nil || again.Instance != m.Instance {
+		t.Fatalf("replaced it: %+v %v", again, err)
 	}
 }
 

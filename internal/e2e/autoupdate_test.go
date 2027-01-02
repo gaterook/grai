@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -139,6 +140,31 @@ func (c *computer) app() *liveMCPClient {
 	app := startLiveMCPWith(c.t, c.env, c.bin, "codex")
 	app.Initialize("codex")
 	return app
+}
+
+// asks is an app that refreshes its list of tools all the time, as a window does
+// that stays open. It does not keep GRAI from updating.
+func (c *computer) asks() {
+	c.t.Helper()
+	app := c.app()
+	app.mu.Lock()
+	in, out := app.stdin, app.stdout
+	app.mu.Unlock()
+	done := make(chan struct{})
+	c.t.Cleanup(func() { close(done) })
+	go func() { _, _ = io.Copy(io.Discard, out) }()
+	go func() {
+		for id := 1000; ; id++ {
+			select {
+			case <-done:
+				return
+			case <-time.After(300 * time.Millisecond):
+			}
+			if _, err := fmt.Fprintf(in, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"find_tools","arguments":{"offset":0,"limit":20}}}`+"\n", id); err != nil {
+				return
+			}
+		}
+	}()
 }
 
 func (c *computer) version(app *liveMCPClient) any {
@@ -276,6 +302,7 @@ func TestAutomaticUpdateE2E(t *testing.T) {
 		c := newComputer(t, old, key)
 		c.releases.publish(t, "9.9.9", next, key)
 		app := c.app()
+		c.asks()
 		before := c.live()
 		if before.Version != "1.0.0" {
 			t.Fatalf("%+v", before)
