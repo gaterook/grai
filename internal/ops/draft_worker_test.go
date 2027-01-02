@@ -35,10 +35,17 @@ import (
 const fakeWorkerName = "grai-ops-fake-worker"
 
 // fakeWorkerTools are the tools of the fake worker and of its manifest.
-const fakeWorkerTools = `[{"name":"fake_read","description":"Reads nothing.","inputSchema":{"type":"object"}}]`
+const fakeWorkerTools = `[{"name":"fake_read","description":"Searches the fake records.","nature":"READ","inputSchema":{"type":"object"}},{"name":"fake_write","description":"Writes nothing.","nature":"MUTATION","inputSchema":{"type":"object"}}]`
 
 // fakeWorkerTypes is the fake worker's type list.
-const fakeWorkerTypes = `[{"id":"prometheus","tools":` + fakeWorkerTools + `}]`
+const fakeWorkerTypes = `[{"id":"prometheus","capabilities":["prepare"],"tools":` + fakeWorkerTools + `}]`
+
+// fakeRecords is what fake_read searches. The secret is put together here, so that no
+// scanner takes it for a key.
+const (
+	fakeSecret  = "sk_" + "live_" + "4eC39HqLyjWDarjtT1zdp7dc"
+	fakeRecords = `[{"customer":"anna@shop.example","buyer":"Anna Berg"},{"note":"key ` + fakeSecret + `"},{"note":"done"}]`
+)
 
 var fakeWorkerCopy struct {
 	once sync.Once
@@ -70,7 +77,9 @@ func TestMain(m *testing.M) {
 // what the configuration's "mode" says: "panic" crashes as a driver goroutine
 // that panics, "cap" ends as a worker at its memory cap, "oom" as the Go
 // runtime out of memory, "stuck" never answers, and "wedged" never answers
-// and outlives the end of its input.
+// and outlives the end of its input. In the mode "mask" it answers with the
+// records as the daemon masks them instead. fake_read returns the masked records
+// that hold its "query", and fake_write shows the person the masked records.
 func fakeDriver() worker.Driver {
 	pid := "pid" + strconv.Itoa(os.Getpid())
 	act := func(raw json.RawMessage) {
@@ -102,36 +111,63 @@ func fakeDriver() worker.Driver {
 		raw, _ := json.Marshal(map[string]any{key: v, "discoveryComplete": true})
 		return raw
 	}
+	masked := func(ctx context.Context, s worker.Session) []json.RawMessage {
+		var records []json.RawMessage
+		tree, err := s.Mask(ctx, json.RawMessage(fakeRecords))
+		if err != nil || json.Unmarshal(tree, &records) != nil {
+			return []json.RawMessage{json.RawMessage(`"not masked"`)}
+		}
+		return records
+	}
+	answer := func(ctx context.Context, s worker.Session, c gpp.ConnectionConfig) string {
+		act(c.Config)
+		if strings.Contains(string(c.Config), `"mask"`) {
+			all, _ := json.Marshal(masked(ctx, s))
+			return string(all)
+		}
+		return pid
+	}
 	return worker.Driver{
-		Tools:    []string{"fake_read"},
-		Classify: func(gpp.ClassifyParams) gpp.Classification { return gpp.Classification{} },
-		Preview:  func(gpp.DescribeActionParams) gpp.ActionPreview { return gpp.ActionPreview{} },
-		Execute: func(context.Context, worker.Session, gpp.ExecuteParams) (gpp.ToolResult, error) {
-			return gpp.ToolResult{}, nil
+		Tools: []string{"fake_read", "fake_write"},
+		Classify: func(p gpp.ClassifyParams) gpp.Classification {
+			if p.Call.Tool == "fake_write" {
+				return gpp.Classification{Kind: gpp.ClassificationMutation}
+			}
+			return gpp.Classification{Kind: gpp.ClassificationRead}
 		},
-		Test: func(_ context.Context, _ worker.Session, p gpp.TestParams) gpp.TestResult {
-			act(p.Connection.Config)
-			return gpp.TestResult{OK: true, Identity: pid}
+		Preview: func(gpp.DescribeActionParams) gpp.ActionPreview { return gpp.ActionPreview{} },
+		Prepare: func(ctx context.Context, s worker.Session, p gpp.PrepareParams) (gpp.PreparedAction, error) {
+			return gpp.PreparedAction{Outcome: gpp.PreparedApproval, Preview: &gpp.ActionPreview{Kind: "TEXT", Text: answer(ctx, s, p.Connection), Payload: json.RawMessage(`{}`)}}, nil
 		},
-		Health: func(_ context.Context, _ worker.Session, p gpp.TestParams) gpp.HealthResult {
-			act(p.Connection.Config)
-			return gpp.HealthResult{State: "healthy", Message: pid}
+		Execute: func(ctx context.Context, s worker.Session, p gpp.ExecuteParams) (gpp.ToolResult, error) {
+			var args struct{ Query string }
+			_ = json.Unmarshal(p.Arguments, &args)
+			found := []string{}
+			for _, record := range masked(ctx, s) {
+				if strings.Contains(string(record), args.Query) {
+					found = append(found, string(record))
+				}
+			}
+			out, err := json.Marshal(map[string]any{"records": found})
+			return gpp.ToolResult{StructuredContent: out}, err
 		},
-		Suggest: func(_ context.Context, _ worker.Session, p gpp.SuggestParams) gpp.Suggestions {
-			act(p.Connection.Config)
-			return gpp.Suggestions{Fields: map[string]gpp.SuggestedField{}, Notes: []string{pid}}
+		Test: func(ctx context.Context, s worker.Session, p gpp.TestParams) gpp.TestResult {
+			return gpp.TestResult{OK: true, Identity: answer(ctx, s, p.Connection)}
 		},
-		DiscoverDatabases: func(_ context.Context, _ worker.Session, p gpp.TestParams) gpp.TestResult {
-			act(p.Connection.Config)
-			return gpp.TestResult{OK: true, Details: details("databases", []string{pid})}
+		Health: func(ctx context.Context, s worker.Session, p gpp.TestParams) gpp.HealthResult {
+			return gpp.HealthResult{State: "healthy", Message: answer(ctx, s, p.Connection)}
 		},
-		DiscoverProjects: func(_ context.Context, _ worker.Session, p gpp.TestParams) gpp.TestResult {
-			act(p.Connection.Config)
-			return gpp.TestResult{OK: true, Details: details("projects", []string{pid})}
+		Suggest: func(ctx context.Context, s worker.Session, p gpp.SuggestParams) gpp.Suggestions {
+			return gpp.Suggestions{Fields: map[string]gpp.SuggestedField{}, Notes: []string{answer(ctx, s, p.Connection)}}
 		},
-		BrowseFiles: func(_ context.Context, _ worker.Session, p gpp.BrowseFilesParams) gpp.TestResult {
-			act(p.Connection.Config)
-			return gpp.TestResult{OK: true, Details: details("entries", []map[string]any{{"name": pid, "type": "file"}})}
+		DiscoverDatabases: func(ctx context.Context, s worker.Session, p gpp.TestParams) gpp.TestResult {
+			return gpp.TestResult{OK: true, Details: details("databases", []string{answer(ctx, s, p.Connection)})}
+		},
+		DiscoverProjects: func(ctx context.Context, s worker.Session, p gpp.TestParams) gpp.TestResult {
+			return gpp.TestResult{OK: true, Details: details("projects", []string{answer(ctx, s, p.Connection)})}
+		},
+		BrowseFiles: func(ctx context.Context, s worker.Session, p gpp.BrowseFilesParams) gpp.TestResult {
+			return gpp.TestResult{OK: true, Details: details("entries", []map[string]any{{"name": answer(ctx, s, p.Connection), "type": "file"}})}
 		},
 	}
 }
@@ -168,7 +204,7 @@ func newFakeWorkerEngine(t *testing.T) *Engine {
 	manifest, _ := json.Marshal(map[string]any{
 		"manifestVersion": 1, "id": "go-fake", "version": "1.0.0", "name": "Fake",
 		"types": []map[string]any{{
-			"id": "prometheus", "name": "Prometheus",
+			"id": "prometheus", "name": "Prometheus", "capabilities": []string{"prepare"},
 			"configSchema": map[string]any{"type": "object", "properties": map[string]any{"mode": map[string]any{"type": "string"}}},
 			"tools":        json.RawMessage(fakeWorkerTools),
 		}},

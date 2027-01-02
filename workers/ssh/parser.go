@@ -18,6 +18,9 @@ import (
 var severityPattern = regexp.MustCompile("(?i)\\b(TRACE|DEBUG|INFO|NOTICE|WARN(?:ING)?|ERROR|ERR|SEVERE|FATAL|CRITICAL|CRIT|ALERT|EMERGENCY|EMERG)\\b")
 var datePrefix = regexp.MustCompile("^[\\[ ]*([0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.,][0-9]{1,9})?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)")
 
+// timeFields are the fields of a JSON record that may hold its time.
+var timeFields = []string{"@timestamp", "timestamp", "time", "ts"}
+
 func level(v string) string {
 	v = strings.ToUpper(strings.TrimSpace(v))
 	switch v {
@@ -33,12 +36,18 @@ func level(v string) string {
 	return ""
 }
 func getField(m obj, override string, names ...string) any {
+	_, v := findField(m, override, names...)
+	return v
+}
+
+// findField returns the first field that m has, and its name.
+func findField(m obj, override string, names ...string) (string, any) {
 	if override != "" {
 		names = []string{override}
 	}
 	for _, k := range names {
 		if v, ok := m[k]; ok {
-			return v
+			return k, v
 		}
 		var at any = m
 		for _, part := range strings.Split(k, ".") {
@@ -46,10 +55,10 @@ func getField(m obj, override string, names ...string) any {
 			at = o[part]
 		}
 		if at != nil {
-			return at
+			return k, at
 		}
 	}
-	return nil
+	return "", nil
 }
 func (l logSettings) timestamp(v any) time.Time {
 	if n, ok := v.(json.Number); ok {
@@ -81,6 +90,54 @@ func (l logSettings) timestamp(v any) time.Time {
 		}
 	}
 	return time.Time{}
+}
+
+// probeTime stands for the time of a record in a timeProbe.
+const probeTime = "2000-01-01T00:00:00Z"
+
+// timeProbe holds a time in each field that may hold the time of a record. The
+// daemon masks it beside the lines of a batch, which takes no request of its own:
+// a field that comes back with another value is one that the policy hides.
+func (l logSettings) timeProbe() obj {
+	names := timeFields
+	if l.TimestampField != "" {
+		names = []string{l.TimestampField}
+	}
+	probe := obj{}
+	for _, name := range names {
+		parts := strings.Split(name, ".")
+		var v any = probeTime
+		for i := len(parts) - 1; i > 0; i-- {
+			v = obj{parts[i]: v}
+		}
+		probe[parts[0]] = v
+	}
+	return probe
+}
+
+// hiddenTime returns the time of a record whose masked form has none, given the
+// record itself and the masked timeProbe. A time written without separators can
+// pass for a card number, and a zone with the digits after it for a phone number: a
+// search by time on a PROD connection would miss such records. A time is no
+// personal data, but one in a field that the policy names stays hidden. So do
+// digits that give a time in the future, which may be a real card number.
+func (l logSettings) hiddenTime(line []byte, object bool, shown obj) time.Time {
+	var value any = string(line)
+	if object {
+		var m obj
+		if decode(line, &m) != nil {
+			return time.Time{}
+		}
+		var name string
+		if name, value = findField(m, l.TimestampField, timeFields...); getField(shown, name) != probeTime {
+			return time.Time{}
+		}
+	}
+	stamp := l.timestamp(value)
+	if stamp.After(time.Now().AddDate(0, 0, 2)) {
+		return time.Time{}
+	}
+	return stamp
 }
 func sanitized(s string) string {
 	plain := true
@@ -140,16 +197,18 @@ func (l logSettings) read(ctx context.Context, s worker.Session, q *logQuery, ba
 	if len(lines) == 0 {
 		return nil
 	}
+	trees = append(trees, raw(l.timeProbe()))
 	data, e := s.Mask(ctx, slices.Concat([]byte{'['}, bytes.Join(trees, []byte{','}), []byte{']'}))
 	if e != nil {
 		return refused
 	}
 	var masked []json.RawMessage
-	if json.Unmarshal(data, &masked) != nil || len(masked) != len(lines) {
+	var shown obj
+	if json.Unmarshal(data, &masked) != nil || len(masked) != len(trees) || decode(masked[len(lines)], &shown) != nil {
 		return refused
 	}
 	for i, r := range lines {
-		if e := l.judge(q, r, masked[i]); e != nil {
+		if e := l.judge(q, r, masked[i], shown); e != nil {
 			return e
 		}
 	}
@@ -170,7 +229,7 @@ func (l logSettings) readSafely(ctx context.Context, s worker.Session, q *logQue
 }
 
 // judge reads a masked line and applies the filters to it.
-func (l logSettings) judge(q *logQuery, r *record, masked json.RawMessage) error {
+func (l logSettings) judge(q *logQuery, r *record, masked json.RawMessage, shown obj) error {
 	if r.object {
 		r.text = string(masked)
 	} else if json.Unmarshal(masked, &r.text) != nil {
@@ -186,9 +245,12 @@ func (l logSettings) judge(q *logQuery, r *record, masked json.RawMessage) error
 		if decode(masked, &fields) != nil {
 			return refused
 		}
-		r.stamp = l.timestamp(getField(fields, l.TimestampField, "@timestamp", "timestamp", "time", "ts"))
+		r.stamp = l.timestamp(getField(fields, l.TimestampField, timeFields...))
 	} else if l.Format != "jsonl" {
 		r.stamp = l.timestamp(r.text)
+	}
+	if r.stamp.IsZero() && (r.object || l.Format != "jsonl") {
+		r.stamp = l.hiddenTime(r.data, r.object, shown)
 	}
 	if r.undated = timed && r.stamp.IsZero(); r.undated || timed && (r.stamp.Before(q.from) || !r.stamp.Before(q.to)) || !matches {
 		return nil

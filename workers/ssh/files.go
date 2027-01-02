@@ -206,10 +206,9 @@ func (r request) prepareWrite(ctx context.Context, s worker.Session, x *session)
 	if e != nil {
 		return gpp.PreparedAction{}, e
 	}
-	newText, e := maskText(ctx, s, r.Content)
-	if e != nil {
-		return gpp.PreparedAction{}, e
-	}
+	// The person approves this text, so the policy's masking of personal data
+	// must not hide any of it. The daemon still masks the secrets in a preview.
+	newText := sanitized(r.Content)
 	head := "--- " + r.Path + "\n+++ " + r.Path + "\n"
 	switch {
 	case info == nil:

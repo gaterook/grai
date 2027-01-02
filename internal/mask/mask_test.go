@@ -341,3 +341,27 @@ func TestBinaryBlocksThatAreSecretsAreWithheld(t *testing.T) {
 		t.Fatalf("rules not counted: %v", mr.Outcome.ByRule)
 	}
 }
+
+// Connectors mask many values in one request, wrapped in an array. An array adds nothing
+// to the path of a field, so the policy hides the same in it as in a value alone.
+func TestFieldPatternsMatchTheSameInsideAnArray(t *testing.T) {
+	m := NewMasker(nil)
+	tree := func(v string, fields ...string) string {
+		t.Helper()
+		b, _, err := m.TreeJSON(json.RawMessage(v), nil, MaskPolicy{Entropy: true, Fields: fields})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	const record = `{"buyer":"Anna Berg","order":{"buyer":"Anna Berg","items":[{"note":"gift"}]},"text":"done"}`
+	for field, hidden := range map[string]int{"buyer": 2, "order.buyer": 1, "*.buyer": 2, "order.*": 2, "order": 2, "items.note": 1, "order.items.note": 1, "text": 1, "*": 4, "record.buyer": 0} {
+		alone := tree(record, field)
+		if n := strings.Count(alone, Mask); n != hidden {
+			t.Errorf("%s hides %d values, want %d: %s", field, n, hidden, alone)
+		}
+		if got, want := tree(`["a line",`+record+`,[`+record+`]]`, field), `["a line",`+alone+`,[`+alone+`]]`; got != want {
+			t.Errorf("%s: in an array %s, want %s", field, got, want)
+		}
+	}
+}

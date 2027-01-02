@@ -364,8 +364,9 @@ func fsMasked(r *request, names []string, value any) (any, error) {
 		return nil, denied
 	}
 	doc := value
-	for i := len(names) - 1; i >= 0; i-- {
-		doc = obj{names[i]: doc}
+	path := append([]string{"documents", "fields"}, names...)
+	for i := len(path) - 1; i >= 0; i-- {
+		doc = obj{path[i]: doc}
 	}
 	data, e := r.s.Mask(r.ctx, raw(doc))
 	if e != nil {
@@ -375,7 +376,7 @@ func fsMasked(r *request, names []string, value any) (any, error) {
 	if decode(data, &v) != nil {
 		return nil, malformed
 	}
-	for _, name := range names {
+	for _, name := range path {
 		var ok bool
 		v, ok = object(v)[name]
 		if !ok {

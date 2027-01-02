@@ -90,13 +90,14 @@ func (r *request) matches(view, props, where obj) (bool, error) {
 	if r.s.Mask == nil {
 		return false, denied
 	}
-	b, e := r.s.Mask(r.ctx, raw(obj{"view": view, "properties": props}))
+	// Masked under the names of the answer, which the policy's field patterns may use.
+	b, e := r.s.Mask(r.ctx, raw(obj{"resources": obj{"tags": view["tags"], "status": view["status"], "properties": props}}))
 	var m obj
 	if e != nil || decode(b, &m) != nil {
 		return false, denied
 	}
-	view = object(m["view"])
-	props = object(m["properties"])
+	view = object(m["resources"])
+	props = object(view["properties"])
 	for k, v := range where {
 		x := at(props, k)
 		if tag, ok := strings.CutPrefix(k, "tags."); ok {

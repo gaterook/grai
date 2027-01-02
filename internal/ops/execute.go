@@ -167,7 +167,7 @@ func (e *Engine) runConnectorTest(ctx context.Context, connCfg gpp.ConnectionCon
 	callID, _ := randomPrefixedID("test_")
 	permit, err := e.hosts.Registry().Open(
 		hp.Instance, mod.Generation, connCfg.ID, callID, allowedFields,
-		provider, e.vault, callTaint, e.callServices(callTaint, "test", connCfg.Config), true,
+		provider, e.vault, callTaint, e.callServices(callTaint, "test", connCfg.Config, mask.DefaultPolicy(connCfg.Env)), true,
 	)
 	if err != nil {
 		return gpp.TestResult{}, err
@@ -403,7 +403,7 @@ func (e *Engine) CheckConnectionHealth(ctx context.Context, idOrName string) (Co
 	callID, _ := randomPrefixedID("hlth_")
 	permit, err := e.hosts.Registry().Open(
 		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
-		&connSecretProvider{store: e.store, conn: conn}, e.vault, callTaint, e.callServices(callTaint, "health", connCfg.Config), true,
+		&connSecretProvider{store: e.store, conn: conn}, e.vault, callTaint, e.callServices(callTaint, "health", connCfg.Config, mask.DefaultPolicy(connCfg.Env)), true,
 	)
 	if err != nil {
 		h := ConnectionHealth{
@@ -608,7 +608,7 @@ func (e *Engine) ListConnectorResources(ctx context.Context, idOrName string) (j
 	callID, _ := randomPrefixedID("res_")
 	permit, err := e.hosts.Registry().Open(
 		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
-		&connSecretProvider{store: e.store, conn: conn}, e.vault, callTaint, e.callServices(callTaint, "resources", conn.ConfigJSON), true,
+		&connSecretProvider{store: e.store, conn: conn}, e.vault, callTaint, e.callServices(callTaint, "resources", conn.ConfigJSON, mask.DefaultPolicy(gpp.ParseEnv(conn.Env))), true,
 	)
 	if err != nil {
 		return nil, err
@@ -672,7 +672,7 @@ func (e *Engine) ReadConnectorResource(ctx context.Context, idOrName, uri string
 	callID, _ := randomPrefixedID("rres_")
 	permit, err := e.hosts.Registry().Open(
 		hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(fields, mod.SecretPointers),
-		&connSecretProvider{store: e.store, conn: conn}, e.vault, callTaint, e.callServices(callTaint, "readResource", conn.ConfigJSON), true,
+		&connSecretProvider{store: e.store, conn: conn}, e.vault, callTaint, e.callServices(callTaint, "readResource", conn.ConfigJSON, mask.DefaultPolicy(gpp.ParseEnv(conn.Env))), true,
 	)
 	if err != nil {
 		return nil, err
@@ -725,8 +725,9 @@ func (e *Engine) FetchLiveConnectorTools(ctx context.Context, endpointSlug, conn
 	callTaint := newCallTaint()
 	defer callTaint.Clear()
 	callID, _ := randomPrefixedID("tools_")
+	// The call is about connections of any environment, so the strictest policy applies.
 	permit, err := e.hosts.Registry().Open(
-		hp.Instance, mod.Generation, "", callID, nil, nil, e.vault, callTaint, e.callServices(callTaint, "tools", nil), true,
+		hp.Instance, mod.Generation, "", callID, nil, nil, e.vault, callTaint, e.callServices(callTaint, "tools", nil, mask.DefaultPolicy(gpp.EnvProd)), true,
 	)
 	if err != nil {
 		return nil, err
@@ -2326,7 +2327,7 @@ func (e *Engine) classifyAndDescribe(
 			defer callTaint.Clear()
 			permit, perr := e.hosts.Registry().Open(
 				hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(connCfg.SecretFields, mod.SecretPointers),
-				&connSecretProvider{store: e.store, conn: conn}, e.vault, callTaint, e.callServices(callTaint, callerScope, conn.ConfigJSON), true,
+				&connSecretProvider{store: e.store, conn: conn}, e.vault, callTaint, e.callServices(callTaint, callerScope, conn.ConfigJSON, e.policy.MaskPolicy(pv, connCfg)), true,
 			)
 			if perr != nil && hp.Spec.Native {
 				return nil, preview, nil, perr
@@ -2443,7 +2444,7 @@ func (e *Engine) executeConnectorTool(
 		}
 		permit, err := e.hosts.Registry().Open(
 			hp.Instance, mod.Generation, conn.ID, callID, mergeFieldLists(connCfg.SecretFields, mod.SecretPointers),
-			&connSecretProvider{store: e.store, conn: conn}, e.vault, callTaint, e.callServices(callTaint, callerScope, connCfg.Config), true,
+			&connSecretProvider{store: e.store, conn: conn}, e.vault, callTaint, e.callServices(callTaint, callerScope, connCfg.Config, dec.Mask), true,
 		)
 		if err != nil {
 			return gpp.ToolResult{}, 0, err
@@ -2486,8 +2487,9 @@ func (e *Engine) executeConnectorTool(
 
 	masked := e.masker.Result(rawRes, callTaint.taint, dec.Mask)
 	limited := limit.Limit(masked.Result, dec.Limits, time.Since(start).Milliseconds())
-	limited.MaskedCount = masked.Outcome.Fields
-	return limited, masked.Outcome.Fields, nil
+	// Values that mask/preview hid came back hidden, so this pass did not count them.
+	limited.MaskedCount = masked.Outcome.Fields + strings.Count(string(rawRes.StructuredContent), mask.Mask)
+	return limited, limited.MaskedCount, nil
 }
 
 // getConnectorHost returns the module's shared worker, which serves the saved
@@ -2506,11 +2508,15 @@ func (e *Engine) getConnectorHost(ctx context.Context, connType string) (ModuleI
 	return mod, hp, nil
 }
 
-func (e *Engine) callServices(callTaint *taintWithFingerprints, callerScope string, configJSON json.RawMessage) *gpp.CallServices {
+// callServices answers a connector's requests during a call. maskPolicy must be the policy
+// that masks the call's result, or the default of the connection's environment where no
+// policy decision exists: a connector filters by what mask/preview returns, so a weaker
+// policy there would let a query find values that the result hides.
+func (e *Engine) callServices(callTaint *taintWithFingerprints, callerScope string, configJSON json.RawMessage, maskPolicy mask.MaskPolicy) *gpp.CallServices {
 	return &gpp.CallServices{
 		AcquireQuota: e.quotas.acquire,
 		MaskPreview: func(tree json.RawMessage) (json.RawMessage, error) {
-			masked, _, err := e.masker.TreeJSON(tree, callTaint.taint, mask.SecretsOnly)
+			masked, _, err := e.masker.TreeJSON(tree, callTaint.taint, maskPolicy)
 			return masked, err
 		},
 		CallerScope: func() string { return callerScope },
