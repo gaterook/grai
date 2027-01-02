@@ -114,6 +114,20 @@ func TestCLIVersionScanClientsAndDaemonLifecycle(t *testing.T) {
 		t.Fatalf("clients connect cursor failed: code=%d out=%q err=%q", code, out, stderr)
 	}
 
+	// The same for Antigravity, and the names that connect knows.
+	antigravityCfg := filepath.Join(t.TempDir(), "mcp_config.json")
+	code, out, stderr = run("", "clients", "connect", "antigravity", "--config", antigravityCfg, "--dry-run", "--json")
+	if _, err := os.Stat(antigravityCfg); code != 0 || !strings.Contains(out, `"client": "antigravity"`) || !os.IsNotExist(err) {
+		t.Fatalf("dry run for Antigravity: code=%d out=%q err=%q file=%v", code, out, stderr, err)
+	}
+	code, out, stderr = run("", "clients", "connect", "antigravity", "--config", antigravityCfg)
+	if raw, err := os.ReadFile(antigravityCfg); code != 0 || err != nil || !strings.Contains(string(raw), `"antigravity"`) || !strings.Contains(out, antigravityCfg) {
+		t.Fatalf("clients connect antigravity: code=%d out=%q err=%q file=%s %v", code, out, stderr, raw, err)
+	}
+	if code, _, stderr = run("", "clients", "connect", "gravity"); code == 0 || !strings.Contains(stderr, "claude-code, antigravity, cursor") {
+		t.Fatalf("an unknown app: code=%d err=%q", code, stderr)
+	}
+
 	// 4. Start in-process daemon so CLI secret import + secret set + connections + approvals + activity all run end-to-end!
 	ready := make(chan struct{})
 	done := make(chan error, 1)

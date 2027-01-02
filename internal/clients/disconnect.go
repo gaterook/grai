@@ -28,6 +28,8 @@ func Disconnect(ctx context.Context, opts Options) ([]string, error) {
 	for _, cfg := range []struct{ client, path string }{
 		{"codex", paths.CodexConfig},
 		{"cursor", paths.CursorConfig},
+		{"antigravity", paths.AntigravityConfig},
+		{"antigravity", paths.AntigravityOldConfig},
 		{"claude-desktop", paths.ClaudeDesktopConfig},
 	} {
 		if err := ctx.Err(); err != nil {

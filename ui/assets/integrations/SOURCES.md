@@ -887,6 +887,7 @@ transfer of rights:
 | --- | --- |
 | `claude-desktop.png` | 2025 Anthropic PBC. Claude 19.39161.4, `electron.icns`, 128 × 128 rendition. |
 | `codex.png` | OpenAI. ChatGPT 26.1215.41732, `icon-codex-light.png`, scaled to 128 × 128. |
+| `antigravity.png` | Copyright © 2026 Google. Antigravity 2.42.0, `icon.icns`, 128 × 128 rendition. |
 | `cursor.png` | Copyright © 2026 Anysphere. All rights reserved. Cursor 3.35.11, `Cursor.icns`, 128 × 128 rendition. |
 
 The other PNG files are the downloaded or extracted bytes, unmodified, and passed a decode check. The SVGs retain their

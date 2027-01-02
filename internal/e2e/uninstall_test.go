@@ -55,6 +55,7 @@ func TestUninstallAndReinstall(t *testing.T) {
 	write(filepath.Join(home, "plugin-data", "db", "data"), []byte("local"))
 	run("clients", "connect", "codex", "--no-cli")
 	run("clients", "connect", "cursor")
+	run("clients", "connect", "antigravity")
 	var draft struct{ ID string }
 	raw := run("connections", "draft", "--name", "keep-me", "--type", "postgres", "--json")
 	if err := json.Unmarshal([]byte(raw), &draft); err != nil {
@@ -104,8 +105,10 @@ func TestUninstallAndReinstall(t *testing.T) {
 	}
 	uninstall("uninstall")
 	absent(exe, filepath.Join(home, "runtime"), filepath.Join(home, "plugins"), filepath.Join(home, "run"))
-	if raw, err := os.ReadFile(filepath.Join(user, ".cursor", "mcp.json")); err != nil || strings.Contains(string(raw), "grai") {
-		t.Fatalf("Cursor still registered or config lost: %s, %v", raw, err)
+	for _, cfg := range []string{".cursor/mcp.json", ".gemini/config/mcp_config.json"} {
+		if raw, err := os.ReadFile(filepath.Join(user, cfg)); err != nil || strings.Contains(string(raw), "grai") {
+			t.Fatalf("%s still has GRAI or is lost: %s, %v", cfg, raw, err)
+		}
 	}
 	for _, path := range []string{"grai.db", "vault/master.key", "vault/keyring.json", "plugin-data/db/data"} {
 		if _, err := os.Stat(filepath.Join(home, path)); err != nil {

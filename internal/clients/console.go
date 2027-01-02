@@ -47,11 +47,14 @@ func connectFromConsole(ctx context.Context, target string, opts Options) (Resul
 	case "cursor":
 		connect = ConnectCursor
 		opts.KeepCustomJSON, opts.ConfigPath = true, paths.CursorConfig
+	case "antigravity":
+		connect = ConnectAntigravity
+		opts.KeepCustomJSON, opts.ConfigPath = true, antigravityConfig(paths)
 	default:
 		return Result{}, ErrUnknownTarget
 	}
 
-	if (target == "codex-toml" || target == "cursor") && !filepath.IsAbs(opts.ConfigPath) {
+	if (target == "codex-toml" || target == "cursor" || target == "antigravity") && !filepath.IsAbs(opts.ConfigPath) {
 		return Result{}, errors.New("clients: no absolute client config path")
 	}
 	binary, err := consoleBinary(opts.HomeDir, opts.BinaryPath, target)

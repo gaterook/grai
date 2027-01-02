@@ -711,6 +711,7 @@ Next steps — connect your AI client(s):
   grai clients connect codex            # Codex plugin marketplace (or add --mode toml)
   grai clients connect claude-desktop   # Builds & opens grai.mcpb (or add --config-json)
   grai clients connect claude-code      # Claude Code local plugin marketplace
+  grai clients connect antigravity      # Merges into ~/.gemini/config/mcp_config.json
   grai clients connect cursor           # Merges into ~/.cursor/mcp.json
   grai doctor                           # Check this installation
 EOF
